@@ -28,7 +28,12 @@ from services.executor_rollout import (
     rollout_grace_reason,
     session_kept_hotkeys,
 )
-from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetReport, renter_gpu_reset_recent
+from services.gpu_reset import (
+    RECENT_RENTER_GPU_RESET_SECONDS,
+    GpuResetReport,
+    ResetRunCheck,
+    renter_gpu_reset_recent,
+)
 from services.docker_service import POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
 from services.redis_service import (
     GPU_RESET_PENDING_KIND,
@@ -855,6 +860,51 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
         None,
         False,
     )
+
+
+async def _check_interrupted(state, **connect):
+    payload = ResetPodGpuRequest(
+        miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=["GPU-1"], request_id="r1"
+    )
+    executor_info = MagicMock(address="203.0.113.5", ssh_port=22, tdx_quote=None)
+    reset = AsyncMock()
+    with patch("services.docker_service.asyncssh.import_private_key"), \
+            patch("services.docker_service.require_rental_docker_ssh_host_key"), \
+            patch("services.node_host.public_host_sock", AsyncMock(return_value={})), \
+            patch("services.docker_service.asyncssh.connect", **connect), \
+            patch("services.docker_service.interrupted_reset_state", state), \
+            patch("services.docker_service.reset_pod_gpus", reset):
+        result = await _reset_service(_redis_service()).check_interrupted_reset(
+            payload, executor_info, MagicMock(), "encrypted"
+        )
+    reset.assert_not_awaited()
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [True, False])
+async def test_an_interrupted_reset_check_answers_the_container_state_the_host_shows(running):
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    result = await _check_interrupted(AsyncMock(return_value=running), return_value=connection)
+
+    assert result == ResetRunCheck(container_running=running)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_check_answers_nothing_while_a_step_may_be_active():
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    result = await _check_interrupted(AsyncMock(return_value=None), return_value=connection)
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_check_answers_nothing_when_the_host_is_not_reached():
+    result = await _check_interrupted(AsyncMock(), side_effect=OSError("unreachable"))
+
+    assert result is None
 
 
 @pytest.mark.asyncio

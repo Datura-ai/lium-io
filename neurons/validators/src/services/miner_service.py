@@ -129,6 +129,11 @@ logger = logging.getLogger(__name__)
 _KEY_REMOVALS_AFTER_STOP_RETRY: set[asyncio.Task] = set()
 
 
+class InterruptedResetCheck(ResetPodGpuRequest):
+    """The validator's own host check of a kept reset a connector start cut off (never sent or received): reads the
+    host only, answered by a ResetRunCheck, or None while a step of that run may still be active."""
+
+
 async def _remove_ssh_key_after_stop_retry(stop_retry: asyncio.Task, remove_ssh_key: Awaitable[bool]) -> bool:
     """A failed start's background stop retry reconnects with the request's key: the key goes once that retry is done,
     and at once if this wait is cancelled, so it never outlives the request's steps."""
@@ -2830,6 +2835,10 @@ class MinerService:
                     result = await docker_service.remove_ssh_keys(payload, executor, my_key, private_key.decode("utf-8"))
                 elif isinstance(payload, InstallJupyterServerRequest):
                     result = await docker_service.install_jupyter_server(payload, executor, my_key, private_key.decode("utf-8"))
+                elif isinstance(payload, InterruptedResetCheck):
+                    result = await docker_service.check_interrupted_reset(
+                        payload, executor, my_key, private_key.decode("utf-8")
+                    )
                 elif isinstance(payload, ResetPodGpuRequest):
                     result = await docker_service.reset_pod_gpus(payload, executor, my_key, private_key.decode("utf-8"))
                 elif isinstance(payload, LockPodGpuClocksRequest):

@@ -37,9 +37,7 @@ import json
 import logging
 import re
 import shlex
-import time
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -249,27 +247,6 @@ EXIT_WAIT_SECONDS = 90
 KILL_WAIT_SECONDS = 30
 _QUERY_TIMEOUT_SECONDS = 30
 _RESET_TIMEOUT_SECONDS = 120
-_STOP_TIMEOUT_SECONDS = 60
-_FABRIC_RESET_TIMEOUT_SECONDS = _RESET_TIMEOUT_SECONDS + 120
-# a kept reset's run takes no host step after started_at + this: its steps' limits on the main path (the holder scan,
-# the stop, the fabric reset, the exit wait, two restore starts) plus ten queries
-RESET_RUN_BOUND_SECONDS = (
-    _HOLDER_SCAN_TIMEOUT_SECONDS
-    + _STOP_TIMEOUT_SECONDS
-    + _FABRIC_RESET_TIMEOUT_SECONDS
-    + EXIT_WAIT_SECONDS + 30
-    + 2 * _RESET_TIMEOUT_SECONDS
-    + 10 * _QUERY_TIMEOUT_SECONDS
-)
-_HOST_KILL_GRACE_SECONDS = 2
-# validators and hosts disagree on the time by NTP's error; a margin far above it
-_CLOCK_SKEW_MARGIN_SECONDS = 60
-# a step sent before the deadline ends on the host within its own limit: past this, a cut-off run has ended
-RESET_RUN_ENDED_AFTER_SECONDS = (
-    RESET_RUN_BOUND_SECONDS + _FABRIC_RESET_TIMEOUT_SECONDS + _HOST_KILL_GRACE_SECONDS + _CLOCK_SKEW_MARGIN_SECONDS
-)
-# time.time() past which a kept reset's run takes no host step (set by the connector around the run)
-reset_run_deadline: ContextVar[float | None] = ContextVar("reset_run_deadline", default=None)
 _DETAIL_TAIL_CHARS = 300
 _LOG_OUTPUT_CHARS = 4000
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -288,49 +265,6 @@ class GpuResetRefused(Exception):
 class ContainerNotRunning(GpuResetRefused):
     def __init__(self):
         super().__init__(GpuResetErrorCode.ResetNotSupported, "the container is not running")
-
-
-class ResetRunOutOfTime(GpuResetRefused):
-    def __init__(self):
-        super().__init__(GpuResetErrorCode.ExecutorUnreachable, "the GPU reset ran past its time limit: a step did not run")
-
-
-def deadline_command(cmd: str, host_deadline: int, timeout: int) -> str:
-    """Refused by the host when it arrives at or after host_deadline (a validator frozen after sending), and stopped on
-    the host after its own limit, which the SSH timeout alone never does."""
-    return (
-        f'[ "$(date +%s)" -lt {host_deadline} ] || exit 124; '
-        f"exec timeout -k {_HOST_KILL_GRACE_SECONDS} {int(timeout)} /bin/sh -c {shlex.quote(cmd)}"
-    )
-
-
-class _DeadlineRunner:
-    """The runner of a kept reset's run: no host step at or after its deadline, checked by the validator before each
-    send and by the host on arrival, by a deadline moved onto the host's clock once per run."""
-
-    def __init__(self, runner: SSHCommandRunner, deadline: float):
-        self._runner = runner
-        self._deadline = deadline
-        self._host_offset: float | None = None
-
-    def check(self) -> None:
-        if time.time() >= self._deadline:
-            raise ResetRunOutOfTime()
-
-    async def run(self, cmd: str, *, timeout: int = 60, retryable: bool = False, **kwargs):
-        self.check()
-        if self._host_offset is None:
-            clock = await self._runner.run("date +%s", timeout=_QUERY_TIMEOUT_SECONDS, retryable=False)
-            # read after the reply: the host deadline errs early, never late
-            now = time.time()
-            if clock.exit_code != 0 or not (clock.stdout or "").strip().isdigit():
-                raise GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, "could not read the host clock")
-            self._host_offset = int(clock.stdout.strip()) - now
-            self.check()
-        host_deadline = int(self._deadline + self._host_offset)
-        return await self._runner.run(
-            deadline_command(cmd, host_deadline, timeout), timeout=timeout, retryable=retryable, **kwargs
-        )
 
 
 @dataclass
@@ -1009,15 +943,6 @@ async def reset_pod_gpus(
             local_volume_path=local_volume_path,
         )
 
-    if (deadline := reset_run_deadline.get()) is not None:
-        runner = _DeadlineRunner(runner, deadline)
-        start_pod = start_container
-
-        async def start_container() -> None:
-            # the start goes over the Docker API, not a shell: checked by the validator only
-            runner.check()
-            await start_pod()
-
     report = GpuResetReport(ok=False)
     notes: list[str] = []
     fabric_manager_problem: str | None = None
@@ -1102,7 +1027,7 @@ async def reset_pod_gpus(
     report.stopped_during_reset = True if report.stopped_during_reset else None
     try:
         stopped = await _run(
-            runner, f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}", timeout=_STOP_TIMEOUT_SECONDS
+            runner, f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}", timeout=60
         )
         if stopped.exit_code >= 0:  # docker ran the stop, even one that then failed
             report.stopped_during_reset = True
@@ -1140,7 +1065,7 @@ async def reset_pod_gpus(
                 reset = await _run(
                     runner,
                     build_fabric_reset_command(plan.host_services, command, plan.holder_containers),
-                    timeout=_FABRIC_RESET_TIMEOUT_SECONDS,
+                    timeout=_RESET_TIMEOUT_SECONDS + 120,
                 )
             finally:
                 # a reset that did not return (timeout, dropped session) may still hold the GPUs and the fabric
@@ -1242,6 +1167,55 @@ async def _wait_exited(runner: SSHCommandRunner, container_name: str) -> None:
         )
     except Exception:  # best effort: the start runs over its own session either way
         pass
+
+
+def run_steps_pattern(container_name: str) -> str:
+    """pgrep -f pattern of any host step a reset run of this container takes outside the host unit: a docker stop,
+    start, wait or kill of it, an `nvidia-smi -r`, a latch cure. The brackets keep the probe's own shell from matching."""
+    return (
+        f"[d]ocker (stop|start|wait|kill) .*{re.escape(container_name)}"
+        "|[n]vidia-smi -r|[c]uCtxCreate"
+    )
+
+
+@dataclass(frozen=True)
+class ResetRunCheck:
+    """The host showed no step of an interrupted reset run still active; the container's state it then showed."""
+
+    container_running: bool
+
+
+# a stop dockerd accepted before the run was cut off ends within its grace plus the kill: a read past it must agree
+INTERRUPTED_RESET_SETTLE_SECONDS = STOP_GRACE_SECONDS + 20
+
+
+async def interrupted_reset_state(
+    runner: SSHCommandRunner, container_name: str, settle_seconds: float = INTERRUPTED_RESET_SETTLE_SECONDS
+) -> bool | None:
+    """Whether the container runs, once two host reads settle_seconds apart agree and each shows no step of a reset run
+    of it still active; None while one may be, or when the host could not be read."""
+    first = await _interrupted_reset_read(runner, container_name)
+    if first is None:
+        return None
+    await asyncio.sleep(settle_seconds)
+    return first if await _interrupted_reset_read(runner, container_name) == first else None
+
+
+async def _interrupted_reset_read(runner: SSHCommandRunner, container_name: str) -> bool | None:
+    """Whether the container runs, read once the host shows no step of a reset run of it still active (no host unit,
+    no step process, no container mid-transition); None while one may be, or when the host could not be read."""
+    if await _reset_unit_pending(runner):
+        return None
+    steps = await _run(runner, f"pgrep -f -- {shlex.quote(run_steps_pattern(container_name))}")
+    if steps.exit_code != 1:  # 0: a step still runs; any other exit: unknown
+        return None
+    state = await _run(runner, f"{DOCKER} inspect -f '{{{{.State.Status}}}}' {shlex.quote(container_name)}")
+    status = (state.stdout or "").strip() if state.exit_code == 0 else ""
+    if status == "running":
+        return True
+    if status in ("created", "exited", "paused", "dead"):
+        return False
+    return None  # restarting, removing, or unreadable
 
 
 # a scrape this soon after a renter's reset can still miss the cards the driver is bringing back

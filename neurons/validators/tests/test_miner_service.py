@@ -500,6 +500,25 @@ async def test_a_container_start_request_reaches_start_container(mocker, miner_s
     start_mock.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_check_only_reads_the_host_and_never_resets(mocker, miner_service):
+    from services.miner_service import InterruptedResetCheck
+
+    executor_id = str(uuid4())
+    _wire_common_mocks(mocker, miner_service, executor_id)
+    checked = Mock()
+    check = mocker.patch("services.miner_service.DockerService.check_interrupted_reset", AsyncMock(return_value=checked))
+    reset = mocker.patch("services.miner_service.DockerService.reset_pod_gpus", AsyncMock())
+    payload = InterruptedResetCheck(
+        miner_hotkey="5TestMiner", executor_id=executor_id, miner_address="192.0.2.1", miner_port=8000,
+        pod_id=str(uuid4()), container_name="pod_x", gpu_uuids=["GPU-1"], request_id="r1",
+    )
+
+    assert await miner_service._handle_container(payload) is checked
+    reset.assert_not_awaited()
+    assert check.await_args.args[0] is payload
+
+
 def _start_leaving_a_stop_retry(mocker, miner_service, retry_done: asyncio.Event):
     """A start request whose start failed and left a background stop retry, which reconnects with the request's key."""
     import services.docker_service as docker_service_module

@@ -94,15 +94,8 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 from clients.subtensor_client import SubtensorClient
 from services.docker_service import create_steps_after_reply, executor_key, inflight_creates
-from services.gpu_reset import (
-    RESET_RUN_BOUND_SECONDS,
-    RESET_RUN_ENDED_AFTER_SECONDS,
-    renter_gpu_reset_in_progress,
-    renter_gpu_reset_recent,
-    reset_caused,
-    reset_run_deadline,
-)
-from services.miner_service import _KEY_REMOVALS_AFTER_STOP_RETRY, MinerService
+from services.gpu_reset import ResetRunCheck, renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
+from services.miner_service import _KEY_REMOVALS_AFTER_STOP_RETRY, InterruptedResetCheck, MinerService
 from services.task.event_report_fit import MAX_FRAME_BYTES
 from incentive.rental_price import ExecutorEstimateParams, RentalPriceSnapshot, estimate_executor
 from services.redis_service import (
@@ -279,6 +272,8 @@ class ComputeClient:
         self.report_awaiting: dict[str, str] = {}
         # a create the backend sent while the report waited: a later socket's report would fail it as lost
         self.create_accepted_while_report_pending = False
+        # command_id -> the host check answering a kept reset a connector start cut off
+        self.interrupted_reset_checks: dict[str, asyncio.Task] = {}
 
         self.logging_extra = {
             "validator_hotkey": self.my_hotkey(),
@@ -352,6 +347,7 @@ class ComputeClient:
                 CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
             ),
         )
+        await self.check_interrupted_resets()
         await self.fail_creates_cut_off_by_restart_until_done()
         asyncio.create_task(self.handle_send_messages())
         asyncio.create_task(self.subscribe_mesages_from_redis())
@@ -1163,8 +1159,10 @@ class ComputeClient:
         redis_service = self.miner_service.redis_service
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
-        started_at = time.time() if kept else None
-        claim = BackendCommand(state="running", owner=uuid4().hex, kept=kept, started_at=started_at).model_dump_json()
+        claim = BackendCommand(
+            # kept so that a run a connector start cuts off can still be checked on its host and answered
+            state="running", owner=uuid4().hex, kept=kept, request=job_request.model_dump_json() if kept else None
+        ).model_dump_json()
         while True:
             try:
                 # the token is read on each try: the lead keeper re-takes an expired lead under a new one
@@ -1192,7 +1190,7 @@ class ComputeClient:
                 lambda: redis_service.index_kept_reset_answer(job_request.pod_id, command_id),
             )
         # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
-        # leader's to answer. A freeze after this check is closed by the reset run's deadline on every host step
+        # leader's to answer
         lead_lasts_until = await self._until_stored(
             f"check the claim of backend command {command_id}",
             lambda: redis_service.holds_backend_command(
@@ -1216,14 +1214,12 @@ class ComputeClient:
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
-        deadline_token = reset_run_deadline.set(started_at + RESET_RUN_BOUND_SECONDS if kept else None)
         succeeded = False
         try:
             result = await self._run_miner_job(job_request)
             succeeded = True
             return result
         finally:
-            reset_run_deadline.reset(deadline_token)
             _held_kept_answers.reset(held_token)
             command_responses.reset(token)
             # A failure without any answer releases the claim so a retry can run.
@@ -1254,37 +1250,70 @@ class ComputeClient:
                 logger.exception("Failed to %s; retrying", what)
                 await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
 
+    def _check_interrupted_reset(self, command_id: str, request: ResetPodGpuRequest) -> None:
+        """One host check per interrupted reset in this process, kept referenced until it ends."""
+        if command_id in self.interrupted_reset_checks:
+            return
+        task = asyncio.create_task(self._answer_interrupted_reset(command_id, request))
+        self.interrupted_reset_checks[command_id] = task
+        task.add_done_callback(lambda _: self.interrupted_reset_checks.pop(command_id, None))
+
+    async def _answer_interrupted_reset(self, command_id: str, request: ResetPodGpuRequest) -> None:
+        """Answers a kept reset a connector start cut off, once its host shows no step of that run still active: failed
+        with the container state the host then shows, stored for every resend to replay, and sent."""
+        redis_service = self.miner_service.redis_service
+        check = InterruptedResetCheck.model_validate(request.model_dump())
+        extra = get_extra_info({**self.logging_extra, "command_id": command_id, "pod_id": request.pod_id})
+        while True:
+            held = await self._until_stored(
+                f"read interrupted reset {command_id}", lambda: redis_service.backend_command(command_id)
+            )
+            if held is None or held.owner != CUT_OFF_OWNER or held.responses:
+                return  # answered, or dropped by its receipt or the pod's delete
+            try:
+                miner = await self.get_miner_axon_info(check.miner_hotkey)
+                check.miner_address, check.miner_port = miner.ip, miner.port
+                result = await self.miner_service.handle_container(check)
+            except Exception:
+                logger.exception(_m("Interrupted GPU reset check failed", extra=extra))
+                result = None
+            if isinstance(result, ResetRunCheck):
+                break
+            logger.info(_m("Interrupted GPU reset not confirmed ended on the host: checked again", extra=extra))
+            await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+        answer = PodGpuResetResult(
+            miner_hotkey=request.miner_hotkey,
+            executor_id=request.executor_id,
+            pod_id=request.pod_id,
+            workload_kind=request.workload_kind,
+            request_id=request.request_id,
+            ok=False,
+            # the code an old validator and the backend already read as "the reset's effect on the pod is not known"
+            error_code=GpuResetErrorCode.ExecutorUnreachable,
+            container_restarted=result.container_running,
+            detail="interrupted by a validator restart and not run again; the container state is the host's after it",
+            pod_stopped=None,
+        ).model_dump_json()
+        stored = await self._until_stored(
+            f"answer interrupted reset {command_id}", lambda: redis_service.answer_cut_off_reset(command_id, answer)
+        )
+        if stored is None:
+            return  # its receipt or the pod's delete dropped it meanwhile
+        replies = [BaseValidatorResponse.parse(raw) for raw in stored.responses]
+        async with self.lock:
+            for reply in replies:
+                self.message_queue.append(reply)
+
     async def _handle_backend_command_duplicate(
         self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
         command_id = job_request.command_id
         if existing.owner == CUT_OFF_OWNER and not existing.responses:
-            # a reset cut off by a connector start is never run again; once its run has surely ended on the host, the
-            # resend gets a failed "outcome unknown", stored so every later resend replays the same answer
-            if existing.started_at is not None and time.time() < existing.started_at + RESET_RUN_ENDED_AFTER_SECONDS:
-                logger.info(_m(
-                    "Cut-off GPU reset may still run on the host: not answered yet",
-                    extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
-                ))
-                return
-            answer = PodGpuResetResult(
-                miner_hotkey=job_request.miner_hotkey,
-                executor_id=job_request.executor_id,
-                pod_id=job_request.pod_id,
-                workload_kind=job_request.workload_kind,
-                request_id=job_request.request_id,
-                ok=False,
-                error_code=GpuResetErrorCode.OutcomeUnknown,
-                detail="a validator restart cut this reset off: it was not run again, and its effect on the pod is unknown",
-                pod_stopped=None,
-            ).model_dump_json()
-            stored = await self._until_stored(
-                f"answer cut-off reset {command_id}",
-                lambda: self.miner_service.redis_service.answer_cut_off_reset(command_id, answer),
-            )
-            if stored is None:
-                return  # its receipt or the pod's delete dropped it meanwhile
-            existing = stored
+            # never run again: answered by its host check (this resend's request serves a record stored without one),
+            # and that stored answer is what later resends replay
+            if isinstance(job_request, ResetPodGpuRequest):
+                self._check_interrupted_reset(command_id, job_request)
+            return
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
@@ -1693,6 +1722,16 @@ class ComputeClient:
                         os._exit(1)
             except Exception as exc:
                 logger.warning(_m("Could not renew the connector lead", extra={**extra, "error": str(exc)}))
+
+    async def check_interrupted_resets(self) -> None:
+        """A connector start: every kept reset cut off and not answered yet gets its host check (one stored without its
+        request waits for a resend to bring it)."""
+        interrupted = await self._until_stored(
+            "read interrupted resets", self.miner_service.redis_service.unanswered_cut_off_resets
+        )
+        for command_id, command in interrupted:
+            if command.request:
+                self._check_interrupted_reset(command_id, ResetPodGpuRequest.model_validate_json(command.request))
 
     async def fail_creates_cut_off_by_restart_until_done(self) -> None:
         # retried before any new create is accepted: a record left by a failed sweep would keep the

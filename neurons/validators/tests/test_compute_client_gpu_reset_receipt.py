@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,6 +16,8 @@ from payload_models.payloads import (
     PodGpuResetResult,
     ResetPodGpuRequest,
 )
+from services.gpu_reset import ResetRunCheck
+from services.miner_service import InterruptedResetCheck
 from services.redis_service import BACKEND_COMMAND_PREFIX, CUT_OFF_OWNER, BackendCommand, RedisService
 from test_compute_client_command_dedup import LEAD_KEY, LEAD_TOKEN, FakeRedis
 
@@ -54,6 +55,7 @@ def client():
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}
     client.resume_by_pod_id = {}
+    client.interrupted_reset_checks = {}
     client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="127.0.0.1", port=8000))
     client.miner_service.handle_container = AsyncMock(
         return_value=PodGpuResetResult(**POD, request_id="reset", ok=True)
@@ -355,6 +357,8 @@ async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_rese
     runs = []
 
     async def handle_container(job):
+        if isinstance(job, InterruptedResetCheck):
+            return None  # the host still shows a step of the frozen run active
         runs.append(job)
         started.set()
         await finish.wait()
@@ -370,77 +374,124 @@ async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_rese
     finish.set()  # the frozen leader's run ends; its answer has no claim left to store into
     await asyncio.gather(task, resend)
     await client.miner_driver(reset())  # a later resend
+    stop_checks(client)
 
     assert len(runs) == 1
-    # its result is unknown: nothing is published, not even the frozen run's own result, while it may still run
+    # nothing is published, not even the frozen run's own result, while the host may still run a step of it
     assert client.message_queue == []
     marker = BackendCommand.model_validate_json(await kept_answer(client))
     assert (marker.state, marker.owner, marker.responses) == ("finished", CUT_OFF_OWNER, [])
 
 
-A_DAY = 24 * 3600  # far past any reset run's bound
+def stop_checks(client):
+    for task in client.interrupted_reset_checks.values():
+        task.cancel()
 
 
-async def cut_off(client, started_at):
-    marker = BackendCommand(state="finished", owner=CUT_OFF_OWNER, kept=True, started_at=started_at)
+async def cut_off(client, request: str | None):
+    marker = BackendCommand(state="finished", owner=CUT_OFF_OWNER, kept=True, request=request)
     await client.miner_service.redis_service.redis.set(BACKEND_COMMAND_PREFIX + "reset", marker.model_dump_json())
 
 
+async def checks_done(client):
+    await asyncio.gather(*list(client.interrupted_reset_checks.values()))
+
+
+def host_shows(*states):
+    """handle_container for the host check: each call's ResetRunCheck, or None while a step may still be active."""
+    answers = iter(states)
+
+    async def handle_container(job):
+        assert isinstance(job, InterruptedResetCheck), f"a reset ran: {job}"
+        state = next(answers)
+        return None if state is None else ResetRunCheck(container_running=state)
+
+    return handle_container
+
+
 @pytest.mark.asyncio
-async def test_the_cut_off_keeps_the_runs_start_time(client):
+async def test_the_cut_off_keeps_the_runs_request(client):
     service = client.miner_service.redis_service
-    claim = BackendCommand(state="running", owner="run", kept=True, started_at=123.0).model_dump_json()
-    await service.claim_backend_command("reset", claim, LEAD_KEY, LEAD_TOKEN)
+    claim = BackendCommand(state="running", owner="run", kept=True, request=reset().model_dump_json())
+    await service.claim_backend_command("reset", claim.model_dump_json(), LEAD_KEY, LEAD_TOKEN)
 
     await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
 
     marker = BackendCommand.model_validate_json(await kept_answer(client))
-    assert (marker.owner, marker.started_at) == (CUT_OFF_OWNER, 123.0)
+    assert (marker.owner, marker.request) == (CUT_OFF_OWNER, claim.request)
 
 
 @pytest.mark.asyncio
-async def test_a_resend_of_a_cut_off_reset_that_may_still_run_gets_no_answer(client):
-    await cut_off(client, time.time())
+async def test_a_connector_start_answers_an_interrupted_reset_once_its_host_shows_no_step_active(client):
+    await cut_off(client, reset().model_dump_json())
+    client.miner_service.handle_container.side_effect = host_shows(True)
 
-    await client.miner_driver(reset())
-
-    assert client.message_queue == []
-    client.miner_service.handle_container.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_resend_of_a_cut_off_reset_past_its_bound_gets_one_outcome_unknown_and_no_run(client):
-    await cut_off(client, time.time() - A_DAY)
-
-    await client.miner_driver(reset())
+    await client.check_interrupted_resets()
+    await checks_done(client)
 
     [answer] = client.message_queue
-    assert (answer.ok, answer.error_code, answer.pod_stopped) == (False, GpuResetErrorCode.OutcomeUnknown, None)
-    client.miner_service.handle_container.assert_not_awaited()
+    assert (answer.ok, answer.error_code, answer.pod_stopped, answer.container_restarted, answer.gpus) == (
+        False, GpuResetErrorCode.ExecutorUnreachable, None, True, []
+    )
+    [check] = [call.args[0] for call in client.miner_service.handle_container.await_args_list]
+    assert (check.pod_id, check.container_name, check.miner_address) == ("pod", "container", "127.0.0.1")
+    assert BackendCommand.model_validate_json(await kept_answer(client)).responses == [answer.model_dump_json()]
 
 
 @pytest.mark.asyncio
-async def test_a_later_resend_of_a_cut_off_reset_replays_the_stored_outcome_unknown(client):
-    await cut_off(client, time.time() - A_DAY)
-    await client.miner_driver(reset())
+async def test_an_interrupted_reset_is_not_answered_while_a_step_may_be_active_and_is_checked_again(
+    client, monkeypatch
+):
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    await cut_off(client, reset().model_dump_json())
+    client.miner_service.handle_container.side_effect = host_shows(None, None, False)
+
+    await client.check_interrupted_resets()
+    await checks_done(client)
+
+    assert client.miner_service.handle_container.await_count == 3
+    [answer] = client.message_queue
+    assert (answer.error_code, answer.container_restarted) == (GpuResetErrorCode.ExecutorUnreachable, False)
+
+
+@pytest.mark.asyncio
+async def test_a_resend_before_the_host_check_answers_replays_nothing_and_after_it_replays_the_stored_answer(client):
+    await cut_off(client, reset().model_dump_json())
+    confirmed = asyncio.Event()
+
+    async def handle_container(job):
+        assert isinstance(job, InterruptedResetCheck), f"a reset ran: {job}"
+        await confirmed.wait()
+        return ResetRunCheck(container_running=True)
+
+    client.miner_service.handle_container.side_effect = handle_container
+    await client.check_interrupted_resets()
+    await client.miner_driver(reset())  # resent while the host check waits on the host
+    assert client.message_queue == []
+    confirmed.set()
+    await checks_done(client)
 
     await client.miner_driver(reset())
 
     first, second = client.message_queue
-    assert first == second and first.error_code == GpuResetErrorCode.OutcomeUnknown
-    assert len(BackendCommand.model_validate_json(await kept_answer(client)).responses) == 1
+    assert first == second and first.error_code == GpuResetErrorCode.ExecutorUnreachable
+    assert client.miner_service.handle_container.await_count == 1
 
 
 @pytest.mark.asyncio
-async def test_a_cut_off_reset_stored_without_a_start_time_is_answered_at_once(client):
-    # written by a validator from before the start time existed
-    old = json.dumps({"state": "finished", "owner": CUT_OFF_OWNER, "responses": [], "kept": True})
+async def test_an_interrupted_reset_stored_without_its_request_is_checked_with_the_resends(client):
+    # written before the cut-off kept the run's request
+    old = json.dumps({"state": "finished", "owner": CUT_OFF_OWNER, "responses": [], "kept": True, "started_at": 1.0})
     await client.miner_service.redis_service.redis.set(BACKEND_COMMAND_PREFIX + "reset", old)
+    client.miner_service.handle_container.side_effect = host_shows(False)
+    await client.check_interrupted_resets()
+    assert client.interrupted_reset_checks == {}
 
     await client.miner_driver(reset())
+    await checks_done(client)
 
     [answer] = client.message_queue
-    assert answer.error_code == GpuResetErrorCode.OutcomeUnknown
+    assert (answer.error_code, answer.container_restarted) == (GpuResetErrorCode.ExecutorUnreachable, False)
 
 
 @pytest.mark.asyncio
@@ -474,6 +525,8 @@ async def test_a_rollback_after_a_takeover_never_runs_the_cut_off_reset_again(cl
     runs = []
 
     async def handle_container(job):
+        if isinstance(job, InterruptedResetCheck):
+            return None  # the host still shows a step of the frozen run active
         runs.append(job)
         started.set()
         await finish.wait()
@@ -488,6 +541,7 @@ async def test_a_rollback_after_a_takeover_never_runs_the_cut_off_reset_again(cl
     await asyncio.sleep(0.01)
     finish.set()
     await asyncio.gather(task, resend)
+    stop_checks(client)
 
     assert len(runs) == 1
     assert client.message_queue == []

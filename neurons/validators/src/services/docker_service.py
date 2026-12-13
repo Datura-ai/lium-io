@@ -164,7 +164,14 @@ from services.gpu_clocks import (
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
 )
-from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetRefused, GpuResetReport, reset_pod_gpus
+from services.gpu_reset import (
+    RECENT_RENTER_GPU_RESET_SECONDS,
+    GpuResetRefused,
+    GpuResetReport,
+    ResetRunCheck,
+    interrupted_reset_state,
+    reset_pod_gpus,
+)
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
@@ -17690,6 +17697,35 @@ class DockerService:
             pod_stopped=report.stopped_during_reset,
             stopped_by_reset=report.pod_stopped,
         )
+
+    async def check_interrupted_reset(
+        self,
+        payload: ResetPodGpuRequest,
+        executor_info: ExecutorSSHInfo,
+        keypair: bittensor.Keypair,
+        private_key: str,
+    ) -> ResetRunCheck | None:
+        """A kept reset a connector start cut off: the container's state once the host shows no step of that run still
+        active, else None. Reads only, under the same pod lock and pending mark as a reset."""
+
+        async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
+            running = await interrupted_reset_state(runner, payload.container_name)
+            if running is None:
+                return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
+            return GpuResetReport(ok=True, container_restarted=running)
+
+        report: GpuResetReport = await self._pod_gpu_operation(
+            payload,
+            executor_info,
+            keypair,
+            private_key,
+            label="Check interrupted pod GPU reset",
+            kind=GPU_RESET_PENDING_KIND,
+            operate=operate,
+            failed=lambda detail: GpuResetReport(ok=False, detail=detail),
+            gpu_uuids=payload.gpu_uuids,
+        )
+        return ResetRunCheck(container_running=report.container_restarted) if report.ok else None
 
     async def lock_pod_gpu_clocks(
         self,

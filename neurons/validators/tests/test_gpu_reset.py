@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import time
+from shutil import which as shutil_which
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -295,79 +296,6 @@ async def test_resets_the_pods_gpus_and_starts_the_container_again():
         f"nvidia-smi -r -i {U[1]},{U[0]}"
     )
     start.assert_awaited_once()
-
-
-_DEADLINE_PREFIX = re.compile(r'\[ "\$\(date \+%s\)" -lt (\d+) \] \|\| exit 124; exec timeout -k 2 (\d+) /bin/sh -c ')
-
-
-class HostWithClock(FakeHost):
-    """A host whose clock reads clock_offset seconds ahead; a step carrying the host deadline runs its own command."""
-
-    def __init__(self, clock_offset=0, **kwargs):
-        super().__init__(**kwargs)
-        self.clock_offset = clock_offset
-        self.sent: list[str] = []
-
-    async def run(self, cmd: str, *, timeout: int = 60, retryable: bool = True, **_):
-        if cmd == "date +%s":
-            return make_command_result(True, f"{int(time.time() + self.clock_offset)}\n")
-        self.sent.append(cmd)
-        prefix = _DEADLINE_PREFIX.match(cmd)
-        assert prefix, f"a host step without the host deadline: {cmd}"
-        return await super().run(shlex.split(cmd[prefix.end():])[0], timeout=timeout, retryable=retryable)
-
-
-async def _kept_reset(host: FakeHost, deadline: float, **kwargs):
-    token = gpu_reset.reset_run_deadline.set(deadline)
-    try:
-        return await _reset(host, **kwargs)
-    finally:
-        gpu_reset.reset_run_deadline.reset(token)
-
-
-@pytest.mark.asyncio
-async def test_every_host_step_of_a_kept_reset_carries_the_hosts_deadline_and_its_own_limit():
-    host = HostWithClock(clock_offset=1000, apps=[(4242, U[1])])
-    deadline = time.time() + 600
-
-    report, start = await _kept_reset(host, deadline)
-
-    assert report.ok and report.container_restarted
-    host_deadline = int(deadline + 1000)
-    assert host.sent and all(host_deadline - 2 <= int(_DEADLINE_PREFIX.match(c).group(1)) <= host_deadline for c in host.sent)
-    stop = next(c for c in host.sent if "docker stop" in c)
-    assert _DEADLINE_PREFIX.match(stop).group(2) == str(gpu_reset._STOP_TIMEOUT_SECONDS)
-
-
-@pytest.mark.asyncio
-async def test_a_kept_reset_past_its_deadline_sends_no_host_step_and_starts_nothing():
-    host = HostWithClock()
-
-    report, start = await _kept_reset(host, time.time() - 1)
-
-    assert host.sent == [] and not report.ok
-    start.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_kept_reset_frozen_past_its_deadline_after_its_stop_takes_no_further_host_step(monkeypatch):
-    now = [1000.0]
-    monkeypatch.setattr(gpu_reset.time, "time", lambda: now[0])
-
-    class FreezesAfterTheStop(HostWithClock):
-        async def run(self, cmd: str, **kwargs):
-            result = await super().run(cmd, **kwargs)
-            if "docker stop" in cmd:
-                now[0] += 3600
-            return result
-
-    host = FreezesAfterTheStop(apps=[(4242, U[1])])
-
-    report, start = await _kept_reset(host, 1600.0)
-
-    assert host.commands[-1] == f"/usr/bin/docker stop -t 10 {NAME}"
-    assert not report.ok and not report.container_restarted
-    start.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2200,3 +2128,89 @@ async def test_an_executor_container_process_holding_the_gpu_refuses_the_reset()
     # Assert
     assert report.error_code == GpuResetErrorCode.GpuInUseOutsidePod and "python (pid 1700)" in report.detail
     _no_change(host, start)
+
+
+class InterruptedRunHost:
+    """Answers an interrupted reset's host reads: unit processes, the step probe's exit, then each read's status."""
+
+    def __init__(self, *, unit_procs="0", steps_exit=1, statuses=("exited", "exited")):
+        self.unit_procs, self.steps_exit, self.statuses = unit_procs, steps_exit, list(statuses)
+        self.commands: list[str] = []
+
+    async def run(self, cmd: str, *, timeout: int = 60, retryable: bool = True, **_):
+        self.commands.append(cmd)
+        if cmd == gpu_reset.FABRIC_RESET_UNIT_PROCS:
+            return make_command_result(True, f"{self.unit_procs}\n")
+        if cmd.startswith("pgrep -f"):
+            return make_command_result(self.steps_exit == 0, exit_code=self.steps_exit)
+        if "inspect -f '{{.State.Status}}'" in cmd:
+            return make_command_result(True, f"{self.statuses.pop(0)}\n")
+        raise AssertionError(f"an interrupted reset check sent a step: {cmd}")
+
+
+async def _interrupted_state(host):
+    with patch.object(gpu_reset.asyncio, "sleep", AsyncMock()) as sleep:
+        return await gpu_reset.interrupted_reset_state(host, NAME), sleep
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_the_container_state_once_two_reads_past_a_stops_grace_agree():
+    host = InterruptedRunHost(statuses=("exited", "exited"))
+
+    running, sleep = await _interrupted_state(host)
+
+    assert running is False
+    assert sleep.await_args.args[0] > gpu_reset.STOP_GRACE_SECONDS
+    assert all(c.startswith(("pgrep", "nsenter", "/usr/bin/docker inspect")) for c in host.commands)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_nothing_while_a_step_process_of_it_runs():
+    running, _ = await _interrupted_state(InterruptedRunHost(steps_exit=0))
+
+    assert running is None
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_nothing_while_its_host_unit_runs():
+    running, _ = await _interrupted_state(InterruptedRunHost(unit_procs="2"))
+
+    assert running is None
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_nothing_when_the_container_changed_between_the_reads():
+    # a stop dockerd accepted before the cut: still running at the first read, exited at the second
+    running, _ = await _interrupted_state(InterruptedRunHost(statuses=("running", "exited")))
+
+    assert running is None
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_nothing_while_the_container_restarts():
+    running, _ = await _interrupted_state(InterruptedRunHost(statuses=("restarting", "restarting")))
+
+    assert running is None
+
+
+@pytest.mark.skipif(not shutil_which("pgrep"), reason="no pgrep")
+@pytest.mark.parametrize(
+    "step",
+    [
+        ["docker", "stop", "-t", "10", NAME],
+        ["timeout", "90", "/usr/bin/docker", "wait", NAME],
+        ["nvidia-smi", "-r", "-i", U[0]],
+        ["python3", "-c", "lib.cuCtxCreate_v2"],
+    ],
+)
+def test_the_step_probe_finds_a_running_step_and_never_itself(step):
+    probe = f"pgrep -f -- {shlex.quote(gpu_reset.run_steps_pattern(NAME))}"
+    assert subprocess.run(["sh", "-c", probe]).returncode == 1  # nothing running: the probe did not match itself
+    # a process whose command line is the step's
+    process = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)", *step])
+    try:
+        time.sleep(0.3)
+        assert subprocess.run(["sh", "-c", probe], capture_output=True).returncode == 0
+    finally:
+        process.kill()
+        process.wait()
