@@ -100,6 +100,9 @@ class FailedContainerErrorCodes(enum.Enum):
     NotTheNodeLeft = "NotTheNodeLeft"
     # DAH-6737: the validator's own step left no container of the pod running: not billed, not a host fault
     PodDownNotHostFault = "PodDownNotHostFault"
+    # an AddSSkeyFailed add that can no longer change the pod's keys (nothing ran in the container, its exec exited,
+    # or its append deadline passed) and did not install every key: a removal may run. UnknownError stays unsettled
+    SshKeyAddEnded = "SshKeyAddEnded"
 
 
 class FailedContainerErrorTypes(enum.Enum):

@@ -21,8 +21,10 @@ from payload_models.payloads import (
     ContainerWarningCode,
     CustomOptions,
     ExternalVolumeInfo,
+    FailedContainerErrorCodes,
     PayloadPortMapping,
     RemoveSshPublicKeysRequest,
+    SshPubKeyAdded,
     WorkloadKind,
 )
 import services.docker_service as docker_service_module
@@ -1361,6 +1363,84 @@ async def test_add_ssh_key_writes_public_keys_as_stdin_data(
     assert spec.container_name == HOSTILE_CONTAINER_NAME
     assert HOSTILE_PUBLIC_KEY not in " ".join(spec.argv)
     assert spec.stdin == f"{HOSTILE_PUBLIC_KEY}\n"
+
+
+class AddThenReadClient(RecordingRentalDockerClient):
+    """The add exec answers `add` (a result, or an exception to raise); the read exec answers `read` likewise."""
+
+    def __init__(self, add, read):
+        super().__init__()
+        self.add, self.read = add, read
+
+    async def exec_in_container(self, spec) -> ContainerExecResult:
+        self.exec_specs.append(spec)
+        answer = self.add if spec.stdin else self.read
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+async def _add_one_key(docker_service, executor_info, keypair, monkeypatch, client, *, connect_error=None):
+    _patch_common(monkeypatch, docker_service, RecordingSSHClient())
+    docker_service.rental_docker_client_factory.client = client
+    if connect_error is not None:
+        docker_service.rental_docker_client_factory.connect = Mock(side_effect=connect_error)
+    sleep = AsyncMock()
+    monkeypatch.setattr(docker_service_module.asyncio, "sleep", sleep)
+    payload = AddSshPublicKeyRequest(
+        miner_hotkey="miner-hotkey",
+        executor_id=str(uuid4()),
+        pod_id="pod-id",
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        container_name="pod_add",
+        user_public_keys=["ssh-ed25519 AAAAKEY renter"],
+    )
+    return await docker_service.add_ssh_key(payload, executor_info, keypair, "encrypted-private-key"), sleep
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_that_never_connected_ends_the_add(docker_service, executor_info, keypair, monkeypatch):
+    result, sleep = await _add_one_key(
+        docker_service, executor_info, keypair, monkeypatch, AddThenReadClient(None, None),
+        connect_error=OSError("connection refused"),
+    )
+
+    assert result.error_code == FailedContainerErrorCodes.SshKeyAddEnded
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_whose_exec_exited_reads_the_keys_at_once(docker_service, executor_info, keypair, monkeypatch):
+    client = AddThenReadClient(ContainerExecResult(exit_status=75), ContainerExecResult(exit_status=0, stdout="other\n"))
+
+    result, sleep = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
+
+    assert result.error_code == FailedContainerErrorCodes.SshKeyAddEnded
+    sleep.assert_not_awaited()
+    assert client.exec_specs[1].stdin is None  # the read sends no key data
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_dropped_mid_exec_reads_after_the_deadline(docker_service, executor_info, keypair, monkeypatch):
+    client = AddThenReadClient(
+        RentalDockerOperationError("transport dropped"),
+        ContainerExecResult(exit_status=0, stdout="other\nssh-ed25519 AAAAKEY renter\n"),
+    )
+
+    result, sleep = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
+
+    assert isinstance(result, SshPubKeyAdded)
+    assert result.user_public_keys == ["ssh-ed25519 AAAAKEY renter"]
+    sleep.assert_awaited_once_with(docker_service_module.SSH_KEY_ADD_SETTLE_WAIT_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_whose_keys_cannot_be_read_stays_unknown(docker_service, executor_info, keypair, monkeypatch):
+    client = AddThenReadClient(RentalDockerOperationError("transport dropped"), OSError("unreachable"))
+
+    result, _ = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
+
+    assert result.error_code == FailedContainerErrorCodes.UnknownError
 
 
 @pytest.mark.asyncio

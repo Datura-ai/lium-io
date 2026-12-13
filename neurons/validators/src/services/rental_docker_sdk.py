@@ -1881,6 +1881,22 @@ def build_authorized_keys_exec_spec(
     )
 
 
+def build_read_authorized_keys_exec_spec(
+    *,
+    container_name: str,
+    target_path: str = "/root/.ssh/authorized_keys",
+) -> ContainerExecSpec:
+    import shlex
+
+    # a missing file holds no key: empty output, exit 0
+    quoted_path = shlex.quote(target_path)
+    return ContainerExecSpec(
+        container_name=container_name,
+        argv=("sh", "-c", f"if [ -e {quoted_path} ]; then cat {quoted_path}; fi"),
+        idempotent=True,
+    )
+
+
 def build_remove_authorized_keys_exec_spec(
     *,
     container_name: str,
