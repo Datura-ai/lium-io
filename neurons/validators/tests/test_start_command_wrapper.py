@@ -19,6 +19,8 @@ from neurons.validators.src.services.task.checks.rented_machine import (
 from payload_models.payloads import ContainerCreateRequest, CustomOptions, WorkloadKind
 from services.docker_service import DockerService
 from services.rental_docker_sdk import (
+    IMAGE_SHELL_PROBE_LABEL,
+    IMAGE_SHELL_PROBE_SECONDS,
     START_COMMAND_EXIT_CODE_FILE,
     START_COMMAND_WRAPPER_ENTRYPOINT,
     START_COMMAND_WRAPPER_SCRIPT,
@@ -211,7 +213,41 @@ async def test_the_shell_probe_runs_sh_from_the_image_path_and_removes_its_conta
     api_client.wait.return_value = wait
     assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is expected
     assert api_client.create_container.call_args.kwargs["entrypoint"] == ["sh", "-c", ":"]
-    api_client.remove_container.assert_called_once_with("probe", force=True)
+    api_client.remove_container.assert_called_once_with("probe", force=True, v=True)  # anonymous volumes too
+
+
+class NotFound(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_the_shell_probe_is_auto_removed_and_labelled_so_a_dead_validator_leaves_nothing():
+    api_client = Mock()
+    api_client.containers.return_value = []
+    api_client.create_container.return_value = {"Id": "probe"}
+    api_client.wait.side_effect = NotFound("gone")  # exited and auto-removed before the wait
+    api_client.remove_container.side_effect = NotFound("gone")
+    assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is True
+    # init as the wrapped pod runs (init=bool(start_argv)), so a host with no docker-init answers no, not a failed pod
+    api_client.create_host_config.assert_called_once_with(network_mode="none", auto_remove=True, init=True)
+    assert api_client.create_container.call_args.kwargs["labels"] == {IMAGE_SHELL_PROBE_LABEL: "1"}
+    assert api_client.wait.call_args.kwargs["condition"] == "removed"
+
+
+@pytest.mark.asyncio
+async def test_the_next_probe_removes_only_leftover_probes_older_than_the_probe_deadline():
+    api_client = Mock()
+    now = time.time()
+    api_client.containers.return_value = [
+        {"Id": "orphan", "Created": int(now) - IMAGE_SHELL_PROBE_SECONDS - 60},
+        {"Id": "concurrent", "Created": int(now) - 2},
+    ]
+    api_client.create_container.return_value = {"Id": "probe"}
+    api_client.wait.return_value = {"StatusCode": 0}
+    assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is True
+    api_client.containers.assert_called_once_with(all=True, filters={"label": IMAGE_SHELL_PROBE_LABEL})
+    removed = [(c.args[0], c.kwargs) for c in api_client.remove_container.call_args_list]
+    assert removed == [("orphan", {"force": True, "v": True}), ("probe", {"force": True, "v": True})]
 
 
 @pytest.mark.asyncio
