@@ -22,7 +22,6 @@ from services.redis_service import (
     GPU_ANCHOR_KEY,
     INSPECTOR_EVENT_CHANNEL,
     RedisService,
-    anchor_uuids,
 )
 
 from core.config import settings
@@ -190,13 +189,12 @@ class ResultHandler:
         else:
             logger.info("DRY_RUN: Skipping Redis persistence")
         # a full set of other cards the anchor did not take (an identity check refused it, or the claim was lost): in
-        # every mode only the cards the kept anchor holds are published, so the backend's GPU sync never takes the
-        # refused set. The result's own spec stays the scrape, for scoring and the checks that read it.
-        anchor_refused = context.gpu_reanchor and (
+        # every mode the specs are published as None, so the backend's GPU sync never takes the refused set. The
+        # result's own spec stays the scrape, for scoring and the checks that read it.
+        specs_withheld = bool(context.gpu_reanchor) and (
             claim_lost
             or not (context.gpu_reanchor_identity_cleared and context.gpu_reanchor_hardware_cleared)
         )
-        gpu_publish_only = anchor_uuids(verified_job_info) if anchor_refused else None
         if claim_lost and not settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED:
             # shadow: the anchor stayed on its old cards; the refusal is only logged
             logger.warning(
@@ -326,7 +324,7 @@ class ResultHandler:
             executor_info=executor_info,
             score=0.0 if claim_lost else context.score,
             job_score=0.0 if claim_lost else context.job_score,
-            gpu_publish_only=gpu_publish_only,
+            specs_withheld=specs_withheld,
             collateral_deposited=context.collateral_deposited,
             job_batch_id=miner_info.job_batch_id,
             log_status=log_status,

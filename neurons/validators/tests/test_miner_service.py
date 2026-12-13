@@ -483,20 +483,21 @@ async def test_a_failed_report_under_the_new_gpu_uuid_does_not_hide_the_recovery
 
 
 @pytest.mark.asyncio
-async def test_a_refused_gpu_set_is_published_cut_to_the_kept_anchor_and_the_result_keeps_the_scrape(
-    mocker, miner_service
-):
+async def test_a_refused_gpu_set_publishes_no_specs_and_the_result_keeps_the_scrape(mocker, miner_service):
     mocker.patch("services.miner_service.settings.DRY_RUN", False)
     node = str(uuid4())
+    await miner_service.publish_machine_specs([_passed_result(node, "GPU-old")], "hk", "ck")
+    miner_service.redis_service.publish.reset_mock()
     result = _passed_result(node, "GPU-new").model_copy(
         update={
             "spec": {"gpu": {"count": 2, "details": [{"uuid": "GPU-old"}, {"uuid": "GPU-new"}]}},
-            "gpu_publish_only": ["gpu-old"],
+            "specs_withheld": True,
         }
     )
     await miner_service.publish_machine_specs([result], "hk", "ck")
     [spec] = [call.args[1] for call in miner_service.redis_service.publish.await_args_list]
-    assert spec["specs"]["gpu"] == {"count": 1, "details": [{"uuid": "GPU-old"}]}
+    # no zero-card spec: None keeps the stored node and its rentals on the backend
+    assert spec["specs"] is None
     assert miner_service.published_gpu_uuids[node] == {"gpu-old"}
     assert result.spec["gpu"]["count"] == 2
 

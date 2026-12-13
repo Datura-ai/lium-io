@@ -454,13 +454,13 @@ async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anch
         assert losing.score == 0 and losing.job_score == 0 and losing.log_status == "warning"
     else:
         assert (losing.score, losing.job_score) == (5.0, 3.0)
-    # the result keeps the scrape for scoring and the checks; in every mode only the published spec is cut to the
-    # cards the record still anchors, so the backend's GPU sync never moves a pod onto the refused set
+    # the result keeps the scrape for scoring and the checks; in every mode the lost set's specs are published as
+    # None, so the backend keeps the stored node (and its rentals) and its GPU sync never takes the refused set
     assert winning.spec["gpu"] == losing.spec["gpu"] == {"count": 1, "details": [{"uuid": "gpu-005"}]}
     from services.miner_service import published_spec
 
-    assert published_spec(winning)["gpu"]["details"] == [{"uuid": "gpu-005"}]
-    assert published_spec(losing)["gpu"] == {"count": 0, "details": []}
+    assert published_spec(winning) == winning.spec
+    assert published_spec(losing) is None
     # in every mode the lost write keeps the old anchor and adds nothing to the count the index build ranks records by
     after = await service.get_verified_job_info("hk2", OTHER)
     assert (after["uuids"], after["count"]) == (second["uuids"], second["count"])
@@ -469,11 +469,9 @@ async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anch
 
 
 @pytest.mark.asyncio
-async def test_a_reanchor_the_identity_check_refused_keeps_its_score_and_publishes_only_the_kept_anchor(
-    context_factory, monkeypatch
-):
+async def test_a_reanchor_the_identity_check_refused_keeps_its_score_and_publishes_no_specs(context_factory, monkeypatch):
     """Shadow: the identity check refused the new set but the cycle passes. The score is kept, the anchor stays on
-    the old cards, and the backend is sent only those, so its sync of the scored spec moves no pod onto the new set."""
+    the old cards, and the backend is sent no specs, so its sync of the scored spec moves no pod onto the new set."""
     from core.config import settings
     from services.miner_service import published_spec
 
@@ -488,7 +486,7 @@ async def test_a_reanchor_the_identity_check_refused_keeps_its_score_and_publish
     assert (result.score, result.job_score) == (5.0, 3.0)
     assert anchor_uuids(await _record(service)) == ["gpu-001", "gpu-002"]
     assert [d["uuid"] for d in result.spec["gpu"]["details"]] == ["gpu-002", "gpu-007"]
-    assert published_spec(result)["gpu"] == {"count": 1, "details": [{"uuid": "gpu-002"}]}
+    assert published_spec(result) is None
 
 
 @pytest.mark.asyncio

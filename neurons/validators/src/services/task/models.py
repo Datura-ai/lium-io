@@ -37,10 +37,9 @@ VALIDATOR_REDIS_UNAVAILABLE = "VALIDATOR_REDIS_UNAVAILABLE"
 
 class JobResult(BaseModel):
     spec: dict | None = None
-    # None: the spec is published as scraped. A list: a full set of other cards the GPU anchor refused; the published
-    # spec lists only these cards (the kept anchor's), so the backend's GPU sync never takes the refused set. `spec`
-    # itself stays the scrape for scoring and the checks that read it.
-    gpu_publish_only: list[str] | None = None
+    # the GPU anchor refused the scraped set: specs are published as None (the backend keeps the stored node and its
+    # rentals, and no GPU sync runs on the refused set); `spec` stays the scrape for scoring and the checks that read it
+    specs_withheld: bool = False
     executor_info: ExecutorSSHInfo
     score: float
     job_score: float

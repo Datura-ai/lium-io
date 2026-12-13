@@ -94,7 +94,7 @@ from services.node_host import (
     resolve_node_host,
     trusted_session,
 )
-from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService, gpu_uuid_key
+from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.efa_link_probe import measure_and_attach as measure_and_attach_efa
 from services.roce_link_probe import CYCLE_JOB_WAIT_SECONDS, PROBE_TAIL_MARGIN_SECONDS, measure_and_attach
 from services.ssh_service import SSHService
@@ -424,17 +424,8 @@ def _miner_base_url(address: str | None, port: int | str | None) -> str:
 
 
 def published_spec(result: JobResult) -> dict | None:
-    """The spec as published to the backend: the scrape, or (gpu_publish_only set) its GPU list cut to those cards."""
-    spec, keep = result.spec, result.gpu_publish_only
-    if keep is None or not isinstance(spec, dict) or not isinstance(spec.get("gpu"), dict):
-        return spec
-    kept = {gpu_uuid_key(u) for u in keep}
-    details = [
-        d
-        for d in spec["gpu"].get("details") or []
-        if isinstance(d, dict) and gpu_uuid_key(str(d.get("uuid") or "")) in kept
-    ]
-    return {**spec, "gpu": {**spec["gpu"], "count": len(details), "details": details}}
+    """The spec as published to the backend: the scrape, or None when the GPU anchor refused the scraped set."""
+    return None if result.specs_withheld else result.spec
 
 
 class MinerService:
@@ -1612,9 +1603,8 @@ class MinerService:
             elif result.availability_errors and not published_early:
                 self.cycle_published_availability.pop(published_key, None)
             # only a passed spec moves the backend to these UUIDs; a failed one must not hide the recovery
-            # the cards the backend was sent, not the scrape a refused anchor kept back
-            sent = result.model_copy(update={"spec": published_spec(result)})
-            if result.is_successful and (gpu_uuids := _gpu_uuids(sent)):
+            # a withheld spec sent no cards, so the backend did not move to these UUIDs
+            if result.is_successful and not result.specs_withheld and (gpu_uuids := _gpu_uuids(result)):
                 self.published_gpu_uuids[str(result.executor_info.uuid).lower()] = set(gpu_uuids)
             await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, default_extra=default_extra)
 
