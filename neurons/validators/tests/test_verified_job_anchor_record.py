@@ -401,8 +401,9 @@ async def test_an_anchor_names_its_node_for_each_card_and_releases_the_cards_it_
     assert [await _holder(service, u) for u in ("gpu-003", "gpu-004")] == [f"hk:{EXECUTOR}"] * 2
 
 
-async def _reanchor_result(service, context_factory, hotkey, executor_id, uuids, record):
-    """The ResultHandler's result for a cycle whose identity checks cleared a re-anchor onto `uuids`, each seen free."""
+async def _reanchor_result(service, context_factory, hotkey, executor_id, uuids, record, cleared=True):
+    """The ResultHandler's result for a cycle whose identity checks cleared a re-anchor onto `uuids`, each seen free
+    (`cleared` False: the identity check refused it, as a shadow cycle still passes)."""
     ctx = context_factory(
         executor=default_executor().model_copy(update={"uuid": executor_id}),
         miner_hotkey=hotkey,
@@ -415,7 +416,7 @@ async def _reanchor_result(service, context_factory, hotkey, executor_id, uuids,
         score=5.0,
         job_score=3.0,
         gpu_reanchor=True,
-        gpu_reanchor_identity_cleared=True,
+        gpu_reanchor_identity_cleared=cleared,
         gpu_reanchor_hardware_cleared=True,
         gpu_anchor_holders_seen={u: None for u in uuids.split(",")},
     )
@@ -453,15 +454,41 @@ async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anch
         assert losing.score == 0 and losing.job_score == 0 and losing.log_status == "warning"
     else:
         assert (losing.score, losing.job_score) == (5.0, 3.0)
-    # in every mode the published spec lists only the cards the record still anchors: the backend's GPU sync of a
-    # scored result never moves a pod onto the refused set
-    assert [d["uuid"] for d in winning.spec["gpu"]["details"]] == ["gpu-005"]
-    assert losing.spec["gpu"] == {"count": 0, "details": []}
+    # the result keeps the scrape for scoring and the checks; in every mode only the published spec is cut to the
+    # cards the record still anchors, so the backend's GPU sync never moves a pod onto the refused set
+    assert winning.spec["gpu"] == losing.spec["gpu"] == {"count": 1, "details": [{"uuid": "gpu-005"}]}
+    from services.miner_service import published_spec
+
+    assert published_spec(winning)["gpu"]["details"] == [{"uuid": "gpu-005"}]
+    assert published_spec(losing)["gpu"] == {"count": 0, "details": []}
     # in every mode the lost write keeps the old anchor and adds nothing to the count the index build ranks records by
     after = await service.get_verified_job_info("hk2", OTHER)
     assert (after["uuids"], after["count"]) == (second["uuids"], second["count"])
     assert await _holder(service, "gpu-005") == f"hk:{EXECUTOR}"
     assert await _holder(service, "gpu-009") == f"hk2:{OTHER}"
+
+
+@pytest.mark.asyncio
+async def test_a_reanchor_the_identity_check_refused_keeps_its_score_and_publishes_only_the_kept_anchor(
+    context_factory, monkeypatch
+):
+    """Shadow: the identity check refused the new set but the cycle passes. The score is kept, the anchor stays on
+    the old cards, and the backend is sent only those, so its sync of the scored spec moves no pod onto the new set."""
+    from core.config import settings
+    from services.miner_service import published_spec
+
+    monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", False)
+    service = _redis_service()
+    service.publish = AsyncMock()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001,gpu-002", holders_seen={})
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+
+    result = await _reanchor_result(service, context_factory, "hk", EXECUTOR, "gpu-002,gpu-007", record, cleared=False)
+
+    assert (result.score, result.job_score) == (5.0, 3.0)
+    assert anchor_uuids(await _record(service)) == ["gpu-001", "gpu-002"]
+    assert [d["uuid"] for d in result.spec["gpu"]["details"]] == ["gpu-002", "gpu-007"]
+    assert published_spec(result)["gpu"] == {"count": 1, "details": [{"uuid": "gpu-002"}]}
 
 
 @pytest.mark.asyncio

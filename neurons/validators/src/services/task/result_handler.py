@@ -23,7 +23,6 @@ from services.redis_service import (
     INSPECTOR_EVENT_CHANNEL,
     RedisService,
     anchor_uuids,
-    gpu_uuid_key,
 )
 
 from core.config import settings
@@ -190,9 +189,14 @@ class ResultHandler:
             )
         else:
             logger.info("DRY_RUN: Skipping Redis persistence")
-        # a lost claim kept the old anchor: in every mode the published GPU list is the cards that anchor still holds,
-        # so the backend's GPU sync never takes the refused set
-        gpu_kept = {gpu_uuid_key(u) for u in anchor_uuids(verified_job_info)} if claim_lost else None
+        # a full set of other cards the anchor did not take (an identity check refused it, or the claim was lost): in
+        # every mode only the cards the kept anchor holds are published, so the backend's GPU sync never takes the
+        # refused set. The result's own spec stays the scrape, for scoring and the checks that read it.
+        anchor_refused = context.gpu_reanchor and (
+            claim_lost
+            or not (context.gpu_reanchor_identity_cleared and context.gpu_reanchor_hardware_cleared)
+        )
+        gpu_publish_only = anchor_uuids(verified_job_info) if anchor_refused else None
         if claim_lost and not settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED:
             # shadow: the anchor stayed on its old cards; the refusal is only logged
             logger.warning(
@@ -273,13 +277,6 @@ class ResultHandler:
             }
         )
         specs = self._specs_with_verifyx_ema_hold(context, specs, validation_event)
-        if gpu_kept is not None and isinstance(specs.get("gpu"), dict):
-            details = [
-                d
-                for d in specs["gpu"].get("details") or []
-                if isinstance(d, dict) and gpu_uuid_key(str(d.get("uuid") or "")) in gpu_kept
-            ]
-            specs = {**specs, "gpu": {**specs["gpu"], "count": len(details), "details": details}}
         # G1 — NVIDIA CC GPU attestation outcome. Only added when a verification
         # was actually performed (None → key omitted), mirroring gpu_metrics.
         # Rides executor.specs to the backend like tdx_attestation_passed.
@@ -329,6 +326,7 @@ class ResultHandler:
             executor_info=executor_info,
             score=0.0 if claim_lost else context.score,
             job_score=0.0 if claim_lost else context.job_score,
+            gpu_publish_only=gpu_publish_only,
             collateral_deposited=context.collateral_deposited,
             job_batch_id=miner_info.job_batch_id,
             log_status=log_status,
