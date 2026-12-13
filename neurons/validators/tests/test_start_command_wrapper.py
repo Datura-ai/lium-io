@@ -253,6 +253,41 @@ async def test_a_hanging_exit_code_read_does_not_make_a_healthy_pod_unreachable(
     assert (state.container_state.value, result.updates["rented"]) == ("running", True)
 
 
+SECOND_POD_ID = "bfc8838d-7967-43b0-90b9-2917ffbffe5a"
+
+
+class _TwoPodHost:
+    """Pod 1's exit-code read hangs, pod 2's answers 0 (DAH-7429 QA, two pods on one node)."""
+
+    async def run(self, command, *args, **kwargs):
+        if "docker ps" in command:
+            container_id = "fastcid" if SECOND_POD_ID in command else "slowcid"
+            return SimpleNamespace(stdout=f"{container_id}\n", stderr="", exit_status=0)
+        if START_COMMAND_EXIT_CODE_FILE in command:
+            if "slowcid" in command:
+                await asyncio.sleep(3)
+            return SimpleNamespace(stdout="0\n", stderr="", exit_status=0)
+        return SimpleNamespace(stdout="", stderr="", exit_status=0)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_exit_code_read_on_one_pod_keeps_both_pods_rented_and_reads_the_other(context_factory):
+    snapshot = _snapshot_with_pod(last_verifyx_download_speed=800.0)
+    (executor,) = snapshot.executors.values()
+    first = executor.pods[0]
+    executor.pods.append(first.model_copy(update={"pod_id": SECOND_POD_ID, "container_name": f"pod_{SECOND_POD_ID}"}))
+    ctx = _scored_ctx(lambda **kw: context_factory(ssh=_TwoPodHost(), **kw), rented_data=snapshot)
+    with (
+        patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=31.5),
+        patch(f"{RENTED_MACHINE}._restore_missing_volume_mount", AsyncMock(return_value=True)),
+    ):
+        result = await TenantEnforcementCheck().run(ctx)
+    states = {s.pod_id: s for s in result.updates["state"].pod_states}
+    assert result.updates["rented"] is True
+    assert {p: s.container_state.value for p, s in states.items()} == {first.pod_id: "running", SECOND_POD_ID: "running"}
+    assert (states[first.pod_id].start_command_exit_code, states[SECOND_POD_ID].start_command_exit_code) == (None, 0)
+
+
 @pytest.mark.asyncio
 async def test_an_unanswered_exit_code_read_keeps_the_running_verdict(context_factory):
     # review lio#2768: a slow optional read must not turn a healthy pod's cycle into an unreachable node
