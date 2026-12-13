@@ -3797,8 +3797,8 @@ class _PodGpuOperationLocks:
 
 pod_gpu_operation_locks = _PodGpuOperationLocks()
 
-# One capped build per executor, from its free-disk read to its build container's start; from then on the host's own
-# build container and its labelled volumes keep the next one out until both are gone, also across a validator restart
+# One capped build per executor, held from its free-disk read until its teardown has removed its volumes; the host's own
+# build container and labelled volumes keep the next one out too, also across a validator restart
 _capped_build_admission: defaultdict[ExecutorKey, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # In-process like inflight_creates: the backend re-asks the validator that owns the executor. A
@@ -11444,7 +11444,11 @@ class DockerService:
                 )
                 # each build is sized to all of the spare it measures, so a second one beside it would be given the
                 # same disk: admitted only while no other build container and no other build volume is on the host
-                await admission.enter_async_context(_capped_build_admission[executor_key(payload)])
+                admission_lock = _capped_build_admission[executor_key(payload)]
+                if admission_lock.locked():  # held until that build's volumes are gone: refused, not queued behind it
+                    await self.stream_log("Another build is in progress on this node", "error", log_tag)
+                    return CustomBuildOutcome(False, "build_node_busy", "another build is in progress on this node")
+                await admission.enter_async_context(admission_lock)
                 others = await ssh_client.run(
                     f"/usr/bin/docker ps -aq --filter {shlex.quote('name=^/' + self._dind_container_name(''))} && "
                     f"/usr/bin/docker volume ls -q --filter label={CUSTOM_BUILD_VOLUME_LABEL}",
@@ -11500,7 +11504,6 @@ class DockerService:
                     )
                 )
                 return CustomBuildOutcome(False, "build_dind_start", "isolated build container failed to start")
-            await admission.aclose()  # the build container now on the host is what the next admission reads
             if start_res.exit_status == 124:
                 # coreutils `timeout` exit code: the start (usually its image pull) outlived the bound.
                 await self.stream_log(
