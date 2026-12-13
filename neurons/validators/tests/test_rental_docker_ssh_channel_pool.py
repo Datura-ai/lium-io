@@ -23,7 +23,9 @@ from services.rental_docker_sdk import (
     _DOCKER_SDK_SSH_ADAPTER_LOCK,
     RentalDockerSdkClientFactory,
     _create_docker_api_client_with_rental_ssh_adapter,
+    _in_docker_thread,
 )
+from services.reset_fence import RESET_FENCE, ResetFence, fenced_command
 
 BASE_URL = "ssh://root@203.0.113.10:2222"
 RAW_STREAM_BYTES = b"bytes of the exec stream"
@@ -345,3 +347,22 @@ def test_a_host_that_never_opens_a_channel_does_not_hold_another_hosts_client_bu
     healthy_api.close()
     silent_host.close()
     healthy_host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fenced", [True, False])
+async def test_a_kept_reset_runs_docker_api_channels_under_its_host_fence(monkeypatch, tmp_path, host, fenced):
+    # DAH-7508: the client a kept GPU reset run builds (in a docker-sdk thread) dials every channel fenced
+    monkeypatch.setattr(paramiko, "SSHClient", lambda: _FakeSSHClient(host))
+    fence = ResetFence("container_1f2e", 4)
+    token = RESET_FENCE.set(fence if fenced else None)
+    try:
+        api = await _in_docker_thread(_build_client, tmp_path, BASE_URL, "1.45")
+    finally:
+        RESET_FENCE.reset(token)
+
+    await _in_docker_thread(api.inspect_container, "pod-1")
+
+    dial = "docker system dial-stdio"
+    assert host.channels[0].command == (fenced_command(fence, dial) if fenced else dial)
+    api.close()

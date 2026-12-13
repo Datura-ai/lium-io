@@ -19,6 +19,7 @@ from payload_models.payloads import (
 from services.gpu_reset import ResetRunCheck
 from services.miner_service import InterruptedResetCheck
 from services.redis_service import BACKEND_COMMAND_PREFIX, CUT_OFF_OWNER, BackendCommand, RedisService
+from services.reset_fence import RESET_FENCE, ResetFence, fence_epoch_key
 from test_compute_client_command_dedup import LEAD_KEY, LEAD_TOKEN, FakeRedis
 
 POD = dict(miner_hotkey="miner", executor_id="executor", pod_id="pod")
@@ -553,3 +554,71 @@ async def test_a_backend_that_sends_no_list_leaves_the_kept_answer(client):
     client.miner_service.redis_service.redis.now += 10 * 900
 
     assert await kept_answer(client) is not None
+
+
+FENCE_KEY = fence_epoch_key("miner", "executor", "container")
+
+
+def fence_seen(client, answer):
+    """handle_container recording the host fence each call ran under."""
+    seen = []
+
+    async def handle_container(job):
+        seen.append(RESET_FENCE.get())
+        return answer(job)
+
+    client.miner_service.handle_container.side_effect = handle_container
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_a_kept_reset_runs_under_a_host_fence_epoch_newer_than_every_earlier_one(client):
+    redis = client.miner_service.redis_service.redis
+    await redis.set(FENCE_KEY, 4)  # earlier runs and checks of this pod
+    seen = fence_seen(client, lambda job: PodGpuResetResult(**POD, request_id="reset", ok=True))
+
+    await client.miner_driver(reset())
+
+    assert seen == [ResetFence("container", 5)]
+    assert RESET_FENCE.get() is None
+
+
+@pytest.mark.asyncio
+async def test_a_reset_cut_off_before_it_took_its_fence_epoch_runs_nothing(client):
+    service = client.miner_service.redis_service
+    take = service.take_reset_fence_epoch
+
+    async def cut_off_before_the_take(*args):
+        await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
+        return await take(*args)
+
+    service.take_reset_fence_epoch = cut_off_before_the_take
+    await client.miner_driver(reset())
+    stop_checks(client)
+
+    client.miner_service.handle_container.assert_not_awaited()
+    assert client.message_queue == []
+    assert await service.redis.get(FENCE_KEY) is None  # no epoch was taken for it
+
+
+@pytest.mark.asyncio
+async def test_the_interrupted_reset_check_reads_the_host_under_an_epoch_newer_than_the_cut_off_runs(
+    client, monkeypatch
+):
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    service = client.miner_service.redis_service
+    await service.redis.set(FENCE_KEY, 1)  # the cut-off run's
+    await cut_off(client, reset().model_dump_json())
+    seen = fence_seen(client, lambda job: ResetRunCheck(container_running=True))
+    take = service.take_reset_fence_epoch
+    leads = iter([False, True])
+
+    async def take_once_the_lead_holds(*args):
+        return await take(*args) if next(leads) else None
+
+    service.take_reset_fence_epoch = take_once_the_lead_holds
+    await client.check_interrupted_resets()
+    await checks_done(client)
+
+    assert seen == [ResetFence("container", 2)]  # no read without an epoch; checked again once one was taken
+    assert len(client.message_queue) == 1

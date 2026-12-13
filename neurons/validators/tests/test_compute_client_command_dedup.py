@@ -24,6 +24,7 @@ from services.redis_service import (
     BACKEND_COMMAND_PREFIX,
     CLAIM_BACKEND_COMMAND,
     HOLDS_BACKEND_COMMAND,
+    TAKE_RESET_FENCE_EPOCH,
     ConnectorLeadLost,
     RedisService,
 )
@@ -61,6 +62,13 @@ class FakeRedis:
                 await self.set(key, claim)
                 return 0
             return held
+        if script == TAKE_RESET_FENCE_EPOCH:
+            key, lead_key, fence_key, claim, lead_token = args
+            if await self.get(lead_key) != lead_token or (claim and await self.get(key) != claim):
+                return 0
+            epoch = int(await self.get(fence_key) or 0) + 1
+            await self.set(fence_key, epoch)
+            return epoch
         if numkeys == 2 and len(args) == 4:  # the check right before a run: lead and claim both still held
             key, lead_key, claim, lead_token = args
             return int(await self.get(lead_key) == lead_token and await self.get(key) == claim)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import http.client
 import ipaddress
 import logging
@@ -25,6 +26,7 @@ from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rent
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
+from services.reset_fence import RESET_FENCE, fenced_command
 from services.static_sshd import ENVIRONMENT_SCRIPT
 
 
@@ -125,7 +127,9 @@ logger = logging.getLogger(__name__)
 async def _in_docker_thread(func: Callable, /, *args, **kwargs):
     # runs a blocking Docker SDK call in the dedicated pool instead of the loop's default executor
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_DOCKER_EXECUTOR, partial(func, *args, **kwargs))
+    # with the caller's context: a kept GPU reset run's fence (reset_fence.RESET_FENCE) reaches the client it builds
+    context = contextvars.copy_context()
+    return await loop.run_in_executor(_DOCKER_EXECUTOR, partial(context.run, func, *args, **kwargs))
 
 
 class RentalDockerConnectionError(RuntimeError):
@@ -2021,6 +2025,10 @@ def _build_rental_ssh_http_adapter_class(
     again; paramiko still checks the host key against the name. Empty for an IP literal."""
     from docker.transport.sshconn import SSHConnection, SSHConnectionPool, SSHHTTPAdapter
 
+    # read once, at the client's build in the caller's context: every channel it ever opens (reopens included) is fenced
+    fence = RESET_FENCE.get()
+    dial_stdio = "docker system dial-stdio" if fence is None else fenced_command(fence, "docker system dial-stdio")
+
     class RentalSSHConnection(SSHConnection):
         """docker-py's SSH channel connection with the dropped-transport cases made typed.
 
@@ -2051,7 +2059,7 @@ def _build_rental_ssh_http_adapter_class(
                     "the SSH session returned no channel for the Docker API"
                 )
             channel.settimeout(self.timeout)
-            channel.exec_command("docker system dial-stdio")
+            channel.exec_command(dial_stdio)
             self.sock = channel
             self.hijacked = False
 

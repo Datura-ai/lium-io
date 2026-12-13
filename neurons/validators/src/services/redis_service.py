@@ -363,6 +363,15 @@ end
 return 0
 """
 
+# KEYS: the command, the connector lead, the pod's reset fence epoch; ARGV: the claim ('' for the interrupted-run check,
+# which holds no claim), the lead token. The next epoch while both still hold, else 0: a run cut off before it gets none
+TAKE_RESET_FENCE_EPOCH = """
+if redis.call('GET', KEYS[2]) == ARGV[2] and (ARGV[1] == '' or redis.call('GET', KEYS[1]) == ARGV[1]) then
+    return redis.call('INCR', KEYS[3])
+end
+return 0
+"""
+
 # KEYS: the command, the connector lead; ARGV: the claim, the lead token. -1: the lead is another connector's; 0: claimed;
 # else the value already held (this claim itself when an earlier try's reply was lost)
 CLAIM_BACKEND_COMMAND = """
@@ -1453,6 +1462,16 @@ class RedisService:
             HOLDS_BACKEND_COMMAND, 2, f"{BACKEND_COMMAND_PREFIX}{command_id}", lead_key, claim, lead_token
         )
         return asked_at + lead_ms / 1000 if lead_ms > 0 else None
+
+    async def take_reset_fence_epoch(
+        self, fence_key: str, command_id: str, claim: str, lead_key: str, lead_token: bytes | str
+    ) -> int | None:
+        """A kept reset run's (claim) or an interrupted-run check's (claim '') host fence epoch, newer than every one
+        taken before; None once the lead or the claim no longer holds. The counter is never deleted or reset."""
+        epoch = await self.redis.eval(
+            TAKE_RESET_FENCE_EPOCH, 3, f"{BACKEND_COMMAND_PREFIX}{command_id}", lead_key, fence_key, claim, lead_token
+        )
+        return int(epoch) or None
 
     async def answer_cut_off_reset(self, command_id: str, answer: str) -> BackendCommand | None:
         """Stores answer as the only response of a cut-off reset that has none; the command as stored afterwards (None:

@@ -173,6 +173,7 @@ from services.gpu_reset import (
     reset_pod_gpus,
 )
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
+from services.reset_fence import ResetFenceRefused, raise_host_fence
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
 from services.host_memory_guard import apply_host_memory_guard
@@ -17657,6 +17658,8 @@ class DockerService:
                     # a pod this start brought up
                     raise GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, str(refused)) from refused
 
+            # a kept run fences the pod on the host before its first step: a run cut off before it never acts again
+            await raise_host_fence(runner.ssh)
             return await reset_pod_gpus(
                 runner,
                 container_name=payload.container_name,
@@ -17709,6 +17712,11 @@ class DockerService:
         active, else None. Reads only, under the same pod lock and pending mark as a reset."""
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
+            try:
+                # its newer epoch, raised once every step in flight has ended: the cut-off run takes no step after this
+                await raise_host_fence(runner.ssh)
+            except ResetFenceRefused as refused:
+                return GpuResetReport(ok=False, detail=str(refused))
             running = await interrupted_reset_state(runner, payload.container_name)
             if running is None:
                 return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
