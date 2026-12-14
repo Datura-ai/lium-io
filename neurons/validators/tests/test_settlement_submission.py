@@ -585,6 +585,24 @@ async def test_a_failed_window_is_kept_across_a_restart_and_waits_while_the_chai
 
 
 @pytest.mark.asyncio
+async def test_after_a_restart_an_unreadable_failed_window_key_holds_the_window_instead_of_skipping_it():
+    validator = _validator(window=WINDOW, accepted=True)
+    async def get(key):
+        if key == UNLANDED_WINDOW_KEY:
+            raise ConnectionError("redis down")
+        return None
+
+    validator.redis_service.get = AsyncMock(side_effect=get)
+
+    settled = await validator.submit_settled_window()
+
+    assert settled is False
+    validator.backend_client.get_settled_weights.assert_not_awaited()
+    validator.subtensor_client.set_weights.assert_not_awaited()
+    assert validator._unlanded_window is None  # not cached as "none", so the key is read again next tempo
+
+
+@pytest.mark.asyncio
 async def test_a_cycle_report_the_backend_rejects_is_dropped_not_replayed():
     validator = _validator(window=None, accepted=True)
     queue = _with_report_queue(validator)

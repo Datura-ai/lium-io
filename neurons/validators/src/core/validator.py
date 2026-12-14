@@ -1519,8 +1519,15 @@ class Validator:
             try:
                 kept = await self.redis_service.get(UNLANDED_WINDOW_KEY)
                 kept = json.loads(kept) if kept else None
-            except Exception:
-                kept = None
+            except Exception as exc:
+                # an unread failed window is not "no failed window": skipping ahead would lose its cycles
+                logger.error(
+                    _m(
+                        "[settlement] cannot read the kept failed window; this tempo's window waits",
+                        extra=get_extra_info({**self.default_extra, "tempo_index": index, "error": str(exc)}),
+                    )
+                )
+                return None
             unlanded = self._unlanded_window = tuple(kept) if isinstance(kept, list) and len(kept) == 2 else None
         if unlanded is None or unlanded[0] == index:
             return index
