@@ -16,9 +16,9 @@ from services.task.models import IncentiveFields, JobResult, MixedFormulaInputs
 
 
 class ScoringMiner(BaseModel, frozen=True, from_attributes=True):
-    uid: int
+    uid: int | None
     hotkey: str
-    coldkey: str
+    coldkey: str | None
 
 
 class ScoringInputs(BaseModel, frozen=True):

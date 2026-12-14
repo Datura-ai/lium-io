@@ -279,3 +279,26 @@ async def test_default_algorithm_captures_rates_for_unlisted_model(
     assert inputs.rates.miner_pool_ratio is None
     assert inputs.rates.gpu_portions == {model: 0.1}
     assert scored.publication_results(scored_at=None)["miner"][0].mining_score == pytest.approx(0.1)
+
+
+async def test_debug_miner_without_uid_or_coldkey_replays_as_a_regular_miner(
+    rental_validator, create_job_result, monkeypatch
+):
+    monkeypatch.setattr(settings, "DRY_RUN", True)
+    monkeypatch.setattr(settings.debug, "MINER_ADDRESS", "127.0.0.1")
+    monkeypatch.setattr(settings.debug, "MINER_PORT", 8000)
+    monkeypatch.setattr(settings.debug, "MINER_HOTKEY", "miner")
+    monkeypatch.setattr(settings.debug, "MINER_UID", None)
+    monkeypatch.setattr(settings.debug, "MINER_COLDKEY", None)
+    node = create_job_result(gpu_model=GPU, gpu_count=2)
+    node.is_rented = True
+    settled = SettledWave({"miner": [node]}, [], {GPU: 2}, [])
+
+    inputs = await rental_validator.read_scoring_inputs([settings.get_debug_miner()], settled)
+    replay = ScoringInputs.model_validate_json(inputs.model_dump_json())
+    scored = calculate_incentive(replay)
+
+    assert replay.miners[0].uid is None
+    assert replay.miners[0].coldkey is None
+    assert scored.cycle_scores["miner"] > 0
+    assert scored == calculate_incentive(inputs)
