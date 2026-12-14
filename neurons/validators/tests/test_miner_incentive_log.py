@@ -7,13 +7,13 @@ fields, and that a line actually lands in JobResult.incentive_logs.
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
-from incentive.rental_price import (
+from incentive.rental_limits import (
     InsufficientDisk,
     MissingFull8xCapability,
     PortLimitedRemainder,
     PowerCapIncapable,
-    RentalPriceIncentive,
 )
+from incentive.rental_price import RentalPriceIncentive
 from services.task_service import JobResult
 
 H200 = "NVIDIA H200"

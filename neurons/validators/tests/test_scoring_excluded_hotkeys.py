@@ -5,7 +5,6 @@ published as before, but scores 0 in every pool (mining, unrented, spot pay) wit
 reason, is never a referral recipient, and any score left on it at final weights moves to burn.
 """
 
-from unittest.mock import AsyncMock
 
 import pytest
 from constants import TOTAL_BURN_EMISSION
@@ -13,9 +12,11 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.config import IncentiveConfig
 from incentive.default import DefaultIncentive
 from incentive.miner_incentive_log import ZeroIncentiveReason
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from tests.helpers import scoring_rates
 from services.task_service import JobResult
-from tests.test_referral_emission_pool import BURN_HOTKEY, BURN_UID, _StubReferralFeed
+from tests.test_referral_emission_pool import BURN_HOTKEY, BURN_UID
 from tests.test_rental_price_incentive_flow import _make_pcc_config, _make_pcc_job, _run_pcc_incentive
 
 from core.config import settings
@@ -44,8 +45,7 @@ def test_setting_is_empty_by_default(monkeypatch):
     assert settings.get_scoring_excluded_hotkeys() == set()
 
 
-@pytest.mark.asyncio
-async def test_idle_and_rented_executors_of_an_excluded_hotkey_earn_nothing(exclude, monkeypatch):
+def test_idle_and_rented_executors_of_an_excluded_hotkey_earn_nothing(exclude, monkeypatch):
     jobs = {
         EXCLUDED: [
             _make_pcc_job("exec-idle", B200, 1),
@@ -57,7 +57,7 @@ async def test_idle_and_rented_executors_of_an_excluded_hotkey_earn_nothing(excl
         ],
     }
 
-    incentive = await _run_pcc_incentive(_make_pcc_config(), jobs, monkeypatch)
+    incentive = _run_pcc_incentive(_make_pcc_config(), jobs, monkeypatch)
 
     for result in jobs[EXCLUDED]:
         assert result.is_hotkey_excluded_from_scoring
@@ -75,20 +75,18 @@ async def test_idle_and_rented_executors_of_an_excluded_hotkey_earn_nothing(excl
         assert ZeroIncentiveReason.HOTKEY_EXCLUDED_FROM_SCORING not in _codes(result)
 
 
-@pytest.mark.asyncio
-async def test_unlisted_hotkeys_score_as_before(monkeypatch):
+def test_unlisted_hotkeys_score_as_before(monkeypatch):
     monkeypatch.setattr(settings, "SCORING_EXCLUDED_HOTKEYS", "")
     jobs = {EXCLUDED: [_make_pcc_job("exec-idle", B200, 1)]}
 
-    await _run_pcc_incentive(_make_pcc_config(), jobs, monkeypatch)
+    _run_pcc_incentive(_make_pcc_config(), jobs, monkeypatch)
 
     result = jobs[EXCLUDED][0]
     assert not result.is_hotkey_excluded_from_scoring
     assert result.incentive > 0
 
 
-@pytest.mark.asyncio
-async def test_idle_only_exclusion_drops_idle_and_keeps_rented(monkeypatch):
+def test_idle_only_exclusion_drops_idle_and_keeps_rented(monkeypatch):
     monkeypatch.setattr(settings, "SCORING_EXCLUDED_HOTKEYS", "")
     monkeypatch.setattr(settings, "IDLE_INCENTIVE_EXCLUDED_HOTKEYS", f" {EXCLUDED} ,")
     jobs = {
@@ -99,7 +97,7 @@ async def test_idle_only_exclusion_drops_idle_and_keeps_rented(monkeypatch):
         "miner_b": [_make_pcc_job("exec-b-idle", B200, 1)],
     }
 
-    await _run_pcc_incentive(_make_pcc_config(), jobs, monkeypatch)
+    _run_pcc_incentive(_make_pcc_config(), jobs, monkeypatch)
 
     idle, rented = jobs[EXCLUDED]
     assert idle.is_hotkey_excluded_from_scoring
@@ -135,9 +133,8 @@ def _job(**overrides) -> JobResult:
     return JobResult(**fields)
 
 
-@pytest.mark.asyncio
-async def test_an_excluded_spot_node_gets_no_spot_pay():
-    incentive = RentalPriceIncentive(IncentiveConfig(), AsyncMock(), {}, {})
+def test_an_excluded_spot_node_gets_no_spot_pay():
+    incentive = RentalPriceIncentive(IncentiveConfig(), scoring_rates(), {}, {}, policy=ScoringPolicy.current())
     spot = _job(
         is_spot=True,
         is_on_spot_pay_list=True,
@@ -146,18 +143,17 @@ async def test_an_excluded_spot_node_gets_no_spot_pay():
         is_hotkey_excluded_from_scoring=True,
     )
 
-    result = await incentive.calculate_executor_score(spot)
+    result = incentive.calculate_executor_score(spot)
 
     assert not result.spot_pay_candidate
     assert result.mining_score == 0
     assert _codes(result) == [ZeroIncentiveReason.HOTKEY_EXCLUDED_FROM_SCORING]
 
 
-@pytest.mark.asyncio
-async def test_default_algorithm_zeroes_an_excluded_executor(incentive_redis_service):
-    incentive = DefaultIncentive(IncentiveConfig(), incentive_redis_service, {}, {"NVIDIA H200": 8})
+def test_default_algorithm_zeroes_an_excluded_executor():
+    incentive = DefaultIncentive(IncentiveConfig(), scoring_rates(), {}, {"NVIDIA H200": 8}, policy=ScoringPolicy.current())
 
-    result = await incentive.calculate_executor_score(_job(is_rented=True, is_hotkey_excluded_from_scoring=True))
+    result = incentive.calculate_executor_score(_job(is_rented=True, is_hotkey_excluded_from_scoring=True))
 
     assert result.mining_score == 0
     assert _codes(result) == [ZeroIncentiveReason.HOTKEY_EXCLUDED_FROM_SCORING]
@@ -179,13 +175,12 @@ def miners(create_neuron_info):
     ]
 
 
-@pytest.mark.asyncio
-async def test_a_score_left_on_an_excluded_hotkey_moves_to_burn(burn_env, exclude, miners, monkeypatch):
+def test_a_score_left_on_an_excluded_hotkey_moves_to_burn(burn_env, exclude, miners, monkeypatch):
     monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.0)
-    incentive = DefaultIncentive(IncentiveConfig(), AsyncMock(), {}, {})
+    incentive = DefaultIncentive(IncentiveConfig(), scoring_rates(), {}, {}, policy=ScoringPolicy.current())
     incentive.miner_incentives = {"miner_a": 0.08, EXCLUDED: 0.05}
 
-    scores = await incentive.calculate_final_weights(miners)
+    scores = incentive.calculate_final_weights(miners)
 
     assert scores[EXCLUDED] == 0
     assert scores["miner_a"] == pytest.approx(0.08)
@@ -193,14 +188,15 @@ async def test_a_score_left_on_an_excluded_hotkey_moves_to_burn(burn_env, exclud
     assert sum(scores.values()) == pytest.approx(TOTAL_BURN_EMISSION + 0.08 + 0.05)
 
 
-@pytest.mark.asyncio
-async def test_an_excluded_hotkey_is_never_a_referral_recipient(burn_env, exclude, miners, monkeypatch):
+def test_an_excluded_hotkey_is_never_a_referral_recipient(burn_env, exclude, miners, monkeypatch):
     monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.1)
-    incentive = DefaultIncentive(IncentiveConfig(), AsyncMock(), {}, {})
+    incentive = DefaultIncentive(
+        IncentiveConfig(), scoring_rates(referral_weights={EXCLUDED: 5.0, "referrer_1": 1.0}),
+        {}, {}, policy=ScoringPolicy.current(),
+    )
     incentive.miner_incentives = {"miner_a": 0.08}
-    incentive.referral_feed = _StubReferralFeed({EXCLUDED: 5.0, "referrer_1": 1.0})
 
-    scores = await incentive.calculate_final_weights(miners)
+    scores = incentive.calculate_final_weights(miners)
 
     assert scores[EXCLUDED] == 0
     assert scores["referrer_1"] > 0

@@ -89,24 +89,12 @@ def _wallet(keypair: MagicMock) -> MagicMock:
 
 
 def _miner_service() -> MinerService:
-    service = MinerService.__new__(MinerService)
-    service.ssh_service = MagicMock()
-    service.ssh_service.generate_ssh_key.return_value = (
-        b"private-key",
-        b"public-key",
+    service = MinerService(
+        ssh_service=MagicMock(), task_service=MagicMock(),
+        redis_service=MagicMock(), attestation_service=MagicMock(),
     )
-    service.task_service = MagicMock()
-    service.redis_service = MagicMock()
-    service.attestation_service = MagicMock()
-    # request_job_to_miner awaits this before submitting the SSH key (G3);
-    # None = no attestation event, the legacy path.
+    service.ssh_service.generate_ssh_key.return_value = (b"private-key", b"public-key")
     service.attestation_service.maybe_issue_nonce = AsyncMock(return_value=None)
-    # __new__ skips __init__: give the service the lane map _claim_for_cycle reads (DAH-2958)
-    service.in_flight = {}
-    service.express_queued = frozenset()
-    service.miners_awaiting_wave_list = {}
-    # the one-cycle not-listed grace (DAH-4829) reads this on every answer
-    service.rented_missed_last_cycle = {}
     return service
 
 
@@ -294,8 +282,8 @@ async def test_rest_request_job_validates_paused_unrented_executors(monkeypatch)
     """The REST miner path also validates paused executors."""
     service = _miner_service()
     service.task_service.create_task = AsyncMock(side_effect=_create_task_result)
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(
             200,
             _accepted_response(
@@ -304,7 +292,7 @@ async def test_rest_request_job_validates_paused_unrented_executors(monkeypatch)
             ).model_dump(mode="json"),
         )
     )
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.remove_ssh_key = AsyncMock()
     keypair = _keypair()
     rented_data = _rented_data(paused_ids=["paused-executor"])
 
@@ -342,9 +330,9 @@ async def test_each_check_gets_the_time_the_miner_answered_with_the_address_it_c
         return await _create_task_result(**kwargs)
 
     service.task_service.create_task = AsyncMock(side_effect=create_task)
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(return_value=(200, _accepted_response("node").model_dump(mode="json")))
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(return_value=(200, _accepted_response("node").model_dump(mode="json")))
+    service.rest.remove_ssh_key = AsyncMock()
     keypair = _keypair()
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet(keypair))

@@ -253,7 +253,7 @@ _GATE_FLAGS = (
 
 
 def _unofficial(ctx):
-    report = SimpleNamespace(status=ImageVerdict.UNOFFICIAL)
+    report = SimpleNamespace(status=ImageVerdict.UNOFFICIAL, observed_digest=None)
     return ctx.model_copy(update={"state": replace(ctx.state, executor_image_report=report)})
 
 

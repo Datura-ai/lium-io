@@ -14,6 +14,7 @@ import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from services.container_service import ContainerService
 from payload_models.payloads import GpuResetErrorCode
 from services.gpu_reset import (
     build_fabric_reset_command,
@@ -1736,7 +1737,7 @@ async def test_no_verified_job_reset_is_sent_for_a_node_whose_renter_is_resettin
     client.lock = asyncio.Lock()
     client.message_queue = []
     client.logging_extra = {}
-    client.miner_service = MagicMock(redis_service=redis)
+    client.container_service = MagicMock(redis_service=redis)
     client.my_hotkey = MagicMock(return_value="validator-hotkey")
 
     with pytest.raises(asyncio.CancelledError):
@@ -1781,7 +1782,7 @@ async def test_the_forwarded_reset_carries_its_idle_only_mark_as_its_own_field()
     client.lock = asyncio.Lock()
     client.message_queue = []
     client.logging_extra = {}
-    client.miner_service = MagicMock(redis_service=redis)
+    client.container_service = MagicMock(redis_service=redis)
     client.my_hotkey = MagicMock(return_value="validator-hotkey")
 
     with pytest.raises(asyncio.CancelledError):
@@ -1802,14 +1803,12 @@ async def test_a_reset_that_never_reached_the_executor_answers_with_a_reset_resu
         PodGpuResetResult,
         ResetPodGpuRequest,
     )
-    from services.miner_service import MinerService
 
     payload = ResetPodGpuRequest(
         miner_hotkey="hk", executor_id="ex", pod_id="pod1", container_name=NAME, gpu_uuids=U[:2], request_id="r1"
     )
-    service = MinerService.__new__(MinerService)
-    busy = service._handle_container_error(payload, "busy", FailedContainerErrorCodes.RentingInProgress)
-    gone = service._handle_container_error(payload, "gone", FailedContainerErrorCodes.UnknownError)
+    busy = ContainerService.container_error_reply(payload, "busy", FailedContainerErrorCodes.RentingInProgress)
+    gone = ContainerService.container_error_reply(payload, "gone", FailedContainerErrorCodes.UnknownError)
 
     assert isinstance(busy, PodGpuResetResult) and busy.request_id == "r1" and not busy.ok
     assert busy.error_code == GpuResetErrorCode.OperationInProgress

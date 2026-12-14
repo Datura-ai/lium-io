@@ -377,29 +377,6 @@ class PriceProvider:
 
         logger.debug(_m("PriceProvider cache cleared"))
 
-    def set_mock_prices(self, tao_price: float, alpha_rate: float, miner_pool_ratio: float) -> None:
-        """
-        Set cached values directly for testing purposes.
-
-        Args:
-            tao_price: Mock TAO price in USD
-            alpha_rate: Mock alpha rate (TAO per block)
-            miner_pool_ratio: Mock alpha per block paid to miners
-        """
-        self._cached_tao_price = tao_price
-        self._tao_price_timestamp = time.time()
-        self._cached_alpha_rate = alpha_rate
-        self._alpha_rate_timestamp = time.time()
-        self._cached_miner_pool_ratio = miner_pool_ratio
-        self._miner_pool_timestamp = time.time()
-
-        logger.debug(
-            _m(
-                "Mock prices set for testing",
-                extra={"tao_price": tao_price, "alpha_rate": alpha_rate}
-            )
-        )
-
     def get_cache_status(self) -> dict:
         """
         Get the current cache state for debugging.
@@ -424,3 +401,6 @@ class PriceProvider:
             },
             "cache_ttl_seconds": self._cache_ttl
         }
+
+
+cycle_prices = PriceProvider()

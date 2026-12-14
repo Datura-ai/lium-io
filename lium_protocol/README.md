@@ -45,9 +45,9 @@ Consumers pin a tag `lium-protocol-v<PROTOCOL_VERSION>` of this repository.
 
 ## Changing the wire, and releasing
 
-A pull request that changes the wire never touches the version. It adds a fragment `lium_protocol/changes/<short-name>.md`: the first line `minor` or `major` (the rules above), then the one-line entry for the version list below. Do not write the coming version number anywhere; nobody knows it until the release.
+A pull request that changes the wire never touches the version. It adds a fragment `lium_protocol/changes/<short-name>.md`: the first line `minor` or `major` (the rules above), then the one-line entry for the version list below. Do not write the coming version number anywhere; nobody knows it until the release. Add the fragment's file name as a line of `neurons/validators/unreleased_protocol_changes` too (the validator tests hold that file equal to `changes/`): the validator image build sees only `neurons/validators`, and its prod build refuses while the file lists a change, because no backend reads an unreleased change yet.
 
-A release is its own pull request: run `python lium_protocol/scripts/release.py`, commit what it changed and open the PR. It takes the highest bump among the fragments, writes the new version to `__init__.py`, `pyproject.toml`, `uv.lock`, this README and the snapshot, adds one line to the version list and deletes the fragments. When that PR merges, tag its merge commit:
+A release is its own pull request: run `python lium_protocol/scripts/release.py`, commit what it changed and open the PR. It takes the highest bump among the fragments, writes the new version to `__init__.py`, `pyproject.toml`, `uv.lock`, this README and the snapshot, adds one line to the version list, deletes the fragments and empties `neurons/validators/unreleased_protocol_changes`. When that PR merges, tag its merge commit:
 
 ```bash
 git tag lium-protocol-v<version> <merge commit> && git push origin lium-protocol-v<version>
@@ -55,7 +55,7 @@ git tag lium-protocol-v<version> <merge commit> && git push origin lium-protocol
 
 CI (`scripts/check_version.py`, job `protocol`) fails a PR that changes `PROTOCOL_VERSION` without deleting a fragment (deleting fragments is what marks a release PR); a release PR that does not set exactly the version its base's fragments call for, that leaves one of them, or that changes the wire; a PR that edits a fragment already on main, adds one `release.py` cannot read, or puts one in a subfolder of `changes/` (only `changes/*.md` is read); and a PR that changes the wire without adding a fragment. The wire is the committed schema snapshot under `lium_protocol/lium_protocol/snapshots/` apart from its `protocol_version` line; CI holds the snapshot equal to the models, so a change that does not alter the snapshot (a comment, a docstring, a refactor) needs no fragment. Locally: `python lium_protocol/scripts/check_version.py $(git merge-base origin/main HEAD)`.
 
-To undo a wire change that is not released yet, `git revert` alone is not enough: it deletes the change's fragment, and CI reads a deleted fragment as a release. Put the fragment back (`git checkout origin/main -- lium_protocol/changes/<name>.md`) and add a new fragment for the revert itself, with the bump its own wire change calls for. The next release then lists both lines.
+To undo a wire change that is not released yet, `git revert` alone is not enough: it deletes the change's fragment, and CI reads a deleted fragment as a release. Put the fragment back (`git checkout origin/main -- lium_protocol/changes/<name>.md`) and add a new fragment for the revert itself, with the bump its own wire change calls for; `unreleased_protocol_changes` lists both. The next release then lists both lines.
 
 ## Versions
 

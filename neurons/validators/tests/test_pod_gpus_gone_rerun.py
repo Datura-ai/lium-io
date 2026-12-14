@@ -27,7 +27,7 @@ def _runs(rest_service, *results):  # noqa: F811
         return queue.pop(0)
 
     rest_service.task_service.create_task = AsyncMock(side_effect=create_task)
-    rest_service.publish_machine_specs = AsyncMock()
+    rest_service.spec_publisher.publish_machine_specs = AsyncMock()
 
 
 @pytest.fixture(autouse=True)
@@ -44,7 +44,7 @@ async def test_a_pod_left_on_old_gpus_is_checked_again_and_its_pass_published(re
 
     assert rest_service.task_service.create_task.await_count == 2
     assert [r.score for r in out["results"] if r.executor_info.uuid == LISTED] == [1.0]
-    published = rest_service.publish_machine_specs.await_args.args[0]
+    published = rest_service.spec_publisher.publish_machine_specs.await_args.args[0]
     assert [r.executor_info.uuid for r in published] == [LISTED]
 
 
@@ -57,7 +57,7 @@ async def test_a_rerun_that_fails_again_keeps_the_result_and_publishes_nothing(r
 
     assert rest_service.task_service.create_task.await_count == 2
     assert [r.score for r in out["results"] if r.executor_info.uuid == LISTED] == [0.0]
-    rest_service.publish_machine_specs.assert_not_awaited()
+    rest_service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -91,7 +91,7 @@ async def test_an_express_recheck_waits_for_the_moved_pod_and_returns_its_pass(r
 
     assert rest_service.task_service.create_task.await_count == 2
     assert [r.score for r in out["results"] if r.executor_info.uuid == LISTED] == [1.0]
-    rest_service.publish_machine_specs.assert_not_awaited()
+    rest_service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -106,7 +106,7 @@ async def test_a_failed_rerun_is_the_result_not_the_stale_first_one(rest_service
 
     (result,) = [r for r in out["results"] if r.executor_info.uuid == LISTED]
     assert result is other
-    rest_service.publish_machine_specs.assert_not_awaited()
+    rest_service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -133,7 +133,7 @@ async def test_a_rerun_with_no_verdict_keeps_the_first(rest_service, rerun):  # 
         raise TimeoutError
 
     rest_service.task_service.create_task = AsyncMock(side_effect=create_task)
-    rest_service.publish_machine_specs = AsyncMock()
+    rest_service.spec_publisher.publish_machine_specs = AsyncMock()
 
     out = await request(rest_service, RentedExecutorsResponse(executors={LISTED: rented()}))
 
