@@ -14119,17 +14119,30 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
     first, _ = await docker_service.generate_portMappings(
         test_miner_hotkey, test_executor_id, first_id, None, 2, available_ports_raw=list(offer), pod_mapping_raw=[]
     )
+    import time
+
+    queued = uuid4()
+    await store.accept_create_dispatch(str(queued), "queued", time.time_ns())
     # Rent finished reaches the validator while the sibling still holds its original offer.
     store._update_pending_pods = AsyncMock()
     store._remove_unacked_container_created_unless = AsyncMock()
     await store.remove_pending_pod(test_miner_hotkey, test_executor_id, str(first_id), command_id="first", created=True)
     second, _ = await docker_service.generate_portMappings(
-        test_miner_hotkey, test_executor_id, uuid4(), None, 2, available_ports_raw=list(offer), pod_mapping_raw=[]
+        test_miner_hotkey, test_executor_id, queued, None, 2, available_ports_raw=list(offer), pod_mapping_raw=[], command_id="queued"
     )
 
     assert first and second
     assert not {m[2] for m in first} & {m[2] for m in second}
     assert not {m[1] for m in first} & {m[1] for m in second}
+
+    # On deletion the backend can offer the first three ports again, with no others left.
+    fresh = uuid4()
+    await store.accept_create_dispatch(str(fresh), "fresh", time.time_ns())
+    offered = [p for p in offer if p.external_port in {m[2] for m in first}]
+    reused, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, fresh, None, 2, available_ports_raw=offered, pod_mapping_raw=[], command_id="fresh"
+    )
+    assert {m[2] for m in reused} == {m[2] for m in first}
 
 
 @pytest.mark.asyncio

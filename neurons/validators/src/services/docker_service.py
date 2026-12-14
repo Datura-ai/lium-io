@@ -6233,14 +6233,14 @@ class DockerService:
         return free
 
     async def _skip_sibling_pending_ports(
-        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict
+        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict, command_id: str
     ) -> dict:
         """The backend's free ports less those this validator gave another pod's create on the node that has not ended.
         The backend lists a pod's ports as busy only once its create reports, so two creates on one node read the same
         offer; SSH takes the highest free port and the rest the lowest, so both would get the same host ports. Not
         skipped when too few are left: those ports are held, and using them fails the bind."""
         try:
-            pending = await self.redis_service.pending_pod_ports(executor_id, exclude_pod=pod_id)
+            pending = await self.redis_service.pending_pod_ports(executor_id, exclude_pod=pod_id, command_id=command_id)
         except Exception as e:
             logger.warning(f"pending pod ports unknown for executor {executor_id}: {str(e)[:100]}")
             return available_ports
@@ -6271,6 +6271,7 @@ class DockerService:
         available_ports_raw: list[PayloadPortMapping] | None = None,
         pod_mapping_raw: list[PayloadPortMapping] | None = None,
         workload_kind: WorkloadKind | None = None,
+        command_id: str = "",
     ) -> tuple[list[tuple[int, int, int]], tuple[int, int] | None]:
         UUID(executor_id)  # validates the id format, raises ValueError otherwise
 
@@ -6293,7 +6294,7 @@ class DockerService:
                 # them fails to bind it ("port is already allocated"). The backend's list does not know them.
                 available_ports = await self._skip_probe_held_ports(executor_id, available_ports, required_port_count)
                 available_ports = await self._skip_sibling_pending_ports(
-                    executor_id, str(pod_id), available_ports, pod_mapping
+                    executor_id, str(pod_id), available_ports, pod_mapping, command_id
                 )
                 if not pod_mapping and len(available_ports) < required_port_count:
                     logger.warning(
@@ -12216,6 +12217,7 @@ class DockerService:
                 payload.available_ports,
                 payload.pod_mapping,
                 payload.workload_kind,
+                command_id=payload.command_id,
             )
             # the UI shows the SSH command from this line while the pod is still being built
             ssh_port_map = self._find_mapping_by_docker_port(port_maps, 22)
@@ -14313,7 +14315,6 @@ class DockerService:
                         payload.executor_id,
                         payload.pod_id,
                         command_id=payload.command_id,
-                        created=True,
                     )
 
                 # DAH-1524: one structured, Loki-queryable summary of the deploy
