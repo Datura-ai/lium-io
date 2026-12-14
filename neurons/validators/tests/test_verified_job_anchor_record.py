@@ -457,7 +457,7 @@ async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anch
     # the result keeps the scrape for scoring and the checks; in every mode the lost set's specs are published as
     # None, so the backend keeps the stored node (and its rentals) and its GPU sync never takes the refused set
     assert winning.spec["gpu"] == losing.spec["gpu"] == {"count": 1, "details": [{"uuid": "gpu-005"}]}
-    from services.miner_service import published_spec
+    from services.machine_spec_publisher import published_spec
 
     assert published_spec(winning) == winning.spec
     assert published_spec(losing) is None
@@ -473,7 +473,7 @@ async def test_a_reanchor_the_identity_check_refused_keeps_its_score_and_publish
     """Shadow: the identity check refused the new set but the cycle passes. The score is kept, the anchor stays on
     the old cards, and the backend is sent no specs, so its sync of the scored spec moves no pod onto the new set."""
     from core.config import settings
-    from services.miner_service import published_spec
+    from services.machine_spec_publisher import published_spec
 
     monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", False)
     service = _redis_service()
@@ -496,7 +496,7 @@ async def test_a_first_anchor_that_loses_its_claim_in_shadow_keeps_its_score_and
     """A node with no anchor yet lists a card another node's write took in the same cycle: the write keeps no anchor
     for it. Shadow keeps the score, and the set's specs still never reach the backend's sync."""
     from core.config import settings
-    from services.miner_service import published_spec
+    from services.machine_spec_publisher import published_spec
 
     monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", False)
     service = _redis_service()
@@ -535,7 +535,7 @@ async def test_a_set_the_identity_check_refused_on_a_live_rental_keeps_its_score
 ):
     """The refusal is not fatal on a live rental and turns gpu_reanchor off; the score stays, and the refused set's
     specs still never reach the backend's sync."""
-    from services.miner_service import published_spec
+    from services.machine_spec_publisher import published_spec
 
     service = _redis_service()
     service.publish = AsyncMock()

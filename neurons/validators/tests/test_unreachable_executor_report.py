@@ -186,18 +186,18 @@ def test_a_node_the_express_lane_passed_this_cycle_gets_no_unreachable_row(flag_
     msg = accepted([LISTED], [LISTED, UNREACHABLE])
     service = make_service()
     payload = make_payload()
-    service.express_published[UNREACHABLE] = payload.job_batch_id
-    service.express_published_miner[UNREACHABLE] = payload.miner_hotkey
+    service.spec_publisher.express_published[UNREACHABLE] = payload.job_batch_id
+    service.spec_publisher.express_published_miner[UNREACHABLE] = payload.miner_hotkey
 
     assert service._build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None) == []
 
     # a pass for another miner that reports the same uuid hides nothing for this one
-    service.express_published_miner[UNREACHABLE] = "another miner"
+    service.spec_publisher.express_published_miner[UNREACHABLE] = "another miner"
     [result] = service._build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
     assert result.executor_info.uuid == UNREACHABLE
 
-    service.express_published_miner[UNREACHABLE] = payload.miner_hotkey
-    service.express_published[UNREACHABLE] = "an older cycle"
+    service.spec_publisher.express_published_miner[UNREACHABLE] = payload.miner_hotkey
+    service.spec_publisher.express_published[UNREACHABLE] = "an older cycle"
     [result] = service._build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
     assert result.executor_info.uuid == UNREACHABLE
 
@@ -211,16 +211,16 @@ async def test_an_express_pass_after_the_row_was_built_keeps_it_off_the_publish(
     service.redis_service.publish = AsyncMock(return_value=1)
     payload = make_payload()
     [row] = service._build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
-    service.express_published[UNREACHABLE] = payload.job_batch_id
-    service.express_published_miner[UNREACHABLE] = "another miner"
-    service.express_passed_at[UNREACHABLE] = row.observed_at + 1
+    service.spec_publisher.express_published[UNREACHABLE] = payload.job_batch_id
+    service.spec_publisher.express_published_miner[UNREACHABLE] = "another miner"
+    service.spec_publisher.express_passed_at[UNREACHABLE] = row.observed_at + 1
 
-    await service.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
+    await service.spec_publisher.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
     assert service.redis_service.publish.await_count == 1
 
     service.redis_service.publish.reset_mock()
-    service.express_published_miner[UNREACHABLE] = payload.miner_hotkey
-    await service.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
+    service.spec_publisher.express_published_miner[UNREACHABLE] = payload.miner_hotkey
+    await service.spec_publisher.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
     service.redis_service.publish.assert_not_awaited()
 
 

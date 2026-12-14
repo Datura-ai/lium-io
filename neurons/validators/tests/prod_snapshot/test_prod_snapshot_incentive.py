@@ -27,7 +27,8 @@ import pytest
 
 from core.config import settings
 from core.settlement import cycle_node_shares
-from core.validator import SettledWave, Validator
+from core.miner_wave import SettledWave
+from core.validator import Validator
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.base import BaseIncentive
 from incentive.config import IncentiveConfig

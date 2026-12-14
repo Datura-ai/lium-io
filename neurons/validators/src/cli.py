@@ -78,7 +78,7 @@ def debug_send_machine_specs_to_connector():
             "os": "Ubuntu 22.04.4 LTS",
         }
         asyncio.run(
-            miner_service.publish_machine_specs(
+            miner_service.spec_publisher.publish_machine_specs(
                 results=[
                     (
                         debug_specs,
@@ -99,7 +99,7 @@ def debug_send_machine_specs_to_connector():
         )
 
         asyncio.run(
-            miner_service.publish_machine_specs(
+            miner_service.spec_publisher.publish_machine_specs(
                 results=[
                     (
                         debug_specs,

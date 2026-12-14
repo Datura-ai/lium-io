@@ -1943,7 +1943,7 @@ class ComputeClient:
             reply = self.miner_service._handle_container_error(job_request, msg, error_code)
             if isinstance(job_request, _STORAGE_REQUESTS):
                 # a storage outcome goes to its own report, never the reply queue, as a miner-side failure does
-                await self.miner_service._report_storage_dispatch_failure(job_request, reply)
+                await self.miner_service.storage.report_dispatch_failure(job_request, reply)
                 return
             if isinstance(
                 job_request,

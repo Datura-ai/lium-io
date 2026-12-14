@@ -13,7 +13,8 @@ import logging
 
 import pytest
 from core import validator as validator_module
-from core.validator import settle_cycle_results, specs_to_publish
+from core.validator import settle_cycle_results
+from core.wave_publisher import specs_to_publish
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.miner_incentive_log import MinerLogLine
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse

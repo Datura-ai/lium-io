@@ -11,6 +11,7 @@ from pathlib import Path
 import asyncssh
 import pytest
 import pytest_asyncio
+from core.wave_rollout import WaveRollout
 from datura.requests.miner_requests import ExecutorSSHInfo
 
 from services.task.checks.node_account import NodeAccountCheck
@@ -484,10 +485,8 @@ async def wave_create_task(run, redis, *, open_batch="batch-1", service=None, ha
 
 async def cycle_end(service, redis, result, case):
     """The cycle-end withhold and reset decision of batch-1 in a covering window, or outside one."""
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
-    from core.validator import Validator
     from services.executor_rollout import RolloutWindow
 
     window = RolloutWindow(
@@ -495,16 +494,11 @@ async def cycle_end(service, redis, result, case):
         opened_job_block=7500 if case in ("withheld", "job_timed_out", "raised_after_holding", "read_stalled") else None,
         cycles_seen=1, grace_cycles=2,
     )
-    validator = Validator.__new__(Validator)
-    validator.default_extra = {}
-    validator.redis_service = redis
-    validator.miner_service = SimpleNamespace(task_service=service, outage_tally=None)
-    validator.rollout_tracker = MagicMock(record_withheld=AsyncMock())
-    validator.fetch_executor_digest_or_none = AsyncMock(return_value=window.digest)
-    validator.observe_executor_rollout = AsyncMock(return_value=window)
+    tracker = MagicMock(redis_service=redis, record_withheld=AsyncMock())
+    rollout = WaveRollout(tracker, service, {})
     # a timed-out miner job was cancelled: its results never reach the cycle end
     cycle = {} if result is None or case.startswith("job_timed_out") or case == "raised_after_holding" else {POOL: [result]}
-    _, withheld = await validator.withhold_verdicts_for_rollout(cycle, 7500, "batch-1", window)
+    _, withheld = await rollout.withhold_verdicts_for_rollout(cycle, 7500, "batch-1", window)
     assert service.held_resets == {} and service.open_hold_batch is None
     return withheld
 
