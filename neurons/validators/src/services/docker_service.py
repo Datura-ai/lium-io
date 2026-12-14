@@ -248,6 +248,8 @@ from services.rental_docker_sdk import (
     DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     FILLER_VOLUME_LABELS,
     HOST_KILL_EXIT_CODES,
+    PULL_STALL_MIN_BYTES,
+    PULL_STALL_WINDOW_SECONDS,
     ContainerCreateRefused,
     ContainerExecSpec,
     ContainerNameHeldByOtherCreate,
@@ -264,6 +266,7 @@ from services.rental_docker_sdk import (
     RentalDockerConnectionError,
     RentalDockerContainerRestartingError,
     RentalDockerOperationError,
+    RentalDockerPullStalled,
     RentalPodBridgeGone,
     created_container_id,
     RentalPodNetworkMoveFailed,
@@ -1873,6 +1876,10 @@ class DockerLoginFailed(RentalDockerOperationError):
         super().__init__(text)
 
 
+PULL_STALLED_SENTENCE = (
+    f"The image download on this node stopped making progress (under {PULL_STALL_MIN_BYTES // (1024 * 1024)} MB in "
+    f"{PULL_STALL_WINDOW_SECONDS // 60} minutes), so the pod was not created; another node may pull this image faster"
+)
 IMAGE_ACCESS_UNCONFIRMED_SENTENCE = (
     "The image registry did not confirm access to this image; check the template's registry credentials and retry"
 )
@@ -12800,6 +12807,9 @@ class DockerService:
                             )
                         except _CreateCancelledByDelete:
                             raise
+                        except RentalDockerPullStalled as exc:
+                            # the renter is told why at once, not left on a pull that cannot finish
+                            raise RequestedCapabilityUnavailable(PULL_STALLED_SENTENCE) from exc
                         except Exception as exc:
                             # a node that stopped answering is not the login's fault: report the dead transport
                             if login_error is None or is_transport_not_reopened(exc):
