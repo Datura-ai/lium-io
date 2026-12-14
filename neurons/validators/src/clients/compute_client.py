@@ -1034,13 +1034,9 @@ class ComputeClient:
                 )
                 return
             if self.draining and not isinstance(job_request, _NO_MINER_CALL_REQUESTS):
-                # started now, it may outlast the drain and be cut with no reply; the new leader runs it instead
-                existing = await self._backend_command_if_known(job_request)
-                if existing is not None:
-                    # a resend of a command that already ran or is running: its cached answer, never a hand-back
-                    await self._handle_backend_command_duplicate(job_request, existing)
-                    return
-                await self._hand_back_during_drain(job_request)
+                # started now, it may outlast the drain and be cut with no reply; the new leader runs it instead. Tracked,
+                # so the drain waits for its Redis reads and writes and the exit never cuts the hand-back
+                self.track_in_flight_driver(asyncio.create_task(self._handle_during_drain(job_request)))
                 return
             if isinstance(job_request, ContainerCreateRequest) and self.resumed_creates_report is not None:
                 self.create_accepted_while_report_pending = True
@@ -1230,18 +1226,21 @@ class ComputeClient:
             self.message_queue.append(reply)
 
     async def _handle_backend_command_duplicate(
-        self, job_request: BaseServerRequest, existing: BackendCommand
+        self, job_request: BaseServerRequest, existing: BackendCommand, replay_only: bool = False
     ) -> None:
+        """`replay_only` (the SIGTERM drain): a cached answer that cannot be decoded is not run again, as nothing
+        new may start once the drain began."""
         command_id = job_request.command_id
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
             except Exception:
                 logger.exception(_m(
-                    "Backend command reply replay failed open",
+                    "Backend command reply replay failed" + (", not run during the drain" if replay_only else " open"),
                     extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
                 ))
-                await self._run_miner_job(job_request)
+                if not replay_only:
+                    await self._run_miner_job(job_request)
                 return
             for reply in replies:
                 if isinstance(reply, FailedContainerRequest | ContainerDeleted):
@@ -1757,26 +1756,36 @@ class ComputeClient:
         # DAH-5437: only a sweep that read the records reports; an empty list is the point (Redis lost them)
         self.resumed_creates_report = ResumedCreatesReport(pod_ids=resumed)
 
-    async def _backend_command_if_known(self, job_request: BaseServerRequest) -> BackendCommand | None:
-        if not job_request.command_id:
-            return None
-        try:
-            return await self.miner_service.redis_service.get_backend_command(job_request.command_id)
-        except Exception:
-            logger.exception(_m(
-                "Backend command read failed during the drain, handed back",
-                extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
-            ))
-            return None
+    async def _handle_during_drain(self, job_request: BaseServerRequest) -> None:
+        """A resend of a command that already ran or is running gets its cached answer (never a run); anything else is
+        handed back. A failed read is not a missing record: the command may be running, so it is not called
+        unstarted."""
+        existing = None
+        known_unstarted = True
+        if job_request.command_id:
+            try:
+                existing = await self.miner_service.redis_service.get_backend_command(job_request.command_id)
+            except Exception:
+                known_unstarted = False
+                logger.exception(_m(
+                    "Backend command read failed during the drain, handed back",
+                    extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
+                ))
+        if existing is not None:
+            await self._handle_backend_command_duplicate(job_request, existing, replay_only=True)
+            return
+        await self._hand_back_during_drain(job_request, known_unstarted)
 
-    async def _hand_back_during_drain(self, job_request: BaseServerRequest) -> None:
+    async def _hand_back_during_drain(self, job_request: BaseServerRequest, known_unstarted: bool = True) -> None:
         """A command received after the rollout SIGTERM is never started here. No backend command claim is taken, so
         the backend's resend runs on the new leader. A create of a new pod goes to the in-flight create record, which
-        the new leader's restart sweep asks the backend to send again; a reboot of a running pod is answered as not
-        started (that sweep retires a running pod's record with no reply). A delete is left unanswered: the backend
-        re-sends an unanswered delete without counting it as a retry. A key add is refused with NoSshKeys, the code
-        that settles only that unstarted add, so a later removal is not held. Anything else is answered as not
-        started."""
+        the new leader's restart sweep asks the backend to send again. A reboot or edit (its request names the pod's
+        kept volume, or the pod's container is listed) is answered as not started: the backend resends only a
+        PENDING create from the sweep's report, so a recorded reboot would never be answered. A delete is left
+        unanswered: the backend re-sends an unanswered delete without counting it as a retry. A key add known not to
+        have started is refused with NoSshKeys, the code that settles only that add, so a later removal is not held;
+        one whose state could not be read gets the generic failure, which keeps removals held. Anything else is
+        answered as not started."""
         logger.info(
             _m(
                 "SIGTERM drain: command left for the new leader",
@@ -1790,8 +1799,9 @@ class ComputeClient:
             # a resent resumed create keeps its count, so restarts never resume it forever
             resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
             try:
-                # a running pod's reboot is not recorded: the sweep would retire its record with no reply
-                if pod_id not in await self.miner_service.redis_service.rented_pod_ids():
+                # a reboot is told by its request, the cache only backs it up: a stale cache must not record one
+                redis_service = self.miner_service.redis_service
+                if not job_request.local_volume and pod_id not in await redis_service.rented_pod_ids():
                     await self.miner_service.redis_service.add_inflight_backend_create(
                         pod_id,
                         job_request.miner_hotkey,
@@ -1805,7 +1815,7 @@ class ComputeClient:
                 self._log_backend_create_tracking_error(pod_id, exc)  # unrecorded: answered as not started below
         error_code = (
             FailedContainerErrorCodes.NoSshKeys
-            if isinstance(job_request, AddSshPublicKeyRequest)
+            if isinstance(job_request, AddSshPublicKeyRequest) and known_unstarted
             else FailedContainerErrorCodes.ExceptionError
         )
         await self._reply_not_started(

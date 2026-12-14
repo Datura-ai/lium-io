@@ -1681,6 +1681,12 @@ def _draining_client(redis_service: RedisService) -> ComputeClient:
     return client
 
 
+async def _drain_message(client: ComputeClient, raw: str) -> None:
+    """received during the drain, and the drain's tracked work for it run to its end"""
+    await client.handle_message(raw)
+    await asyncio.gather(*client.in_flight_drivers)
+
+
 @pytest.mark.asyncio
 async def test_a_create_received_during_the_drain_is_not_run_and_the_new_leader_resumes_it() -> None:
     """Started mid-drain, a create may outlast the drain and be cut. It goes to the in-flight create record instead,
@@ -1688,7 +1694,7 @@ async def test_a_create_received_during_the_drain_is_not_run_and_the_new_leader_
     redis_service = _redis_service()
     client = _draining_client(redis_service)
 
-    await client.handle_message(_create_request().model_dump_json())
+    await _drain_message(client, _create_request().model_dump_json())
 
     client.miner_driver.assert_not_called()
     assert client.miner_drivers.empty() and client.message_queue == []
@@ -1711,7 +1717,7 @@ async def test_a_delete_received_during_the_drain_is_left_unanswered_so_no_retry
     redis_service = _redis_service()
     client = _draining_client(redis_service)
 
-    await client.handle_message(_drain_delete().model_dump_json())
+    await _drain_message(client, _drain_delete().model_dump_json())
 
     client.miner_driver.assert_not_called()
     assert client.message_queue == []
@@ -1730,7 +1736,7 @@ async def test_a_resent_delete_that_already_ran_replays_its_answer_during_the_dr
     await redis_service.redis.set(f"{BACKEND_COMMAND_PREFIX}cmd-d", command.model_dump_json())
     client = _draining_client(redis_service)
 
-    await client.handle_message(_drain_delete().model_dump_json())
+    await _drain_message(client, _drain_delete().model_dump_json())
 
     client.miner_driver.assert_not_called()
     if state == "finished":
@@ -1753,7 +1759,7 @@ async def test_a_reboot_of_a_running_pod_during_the_drain_is_answered_not_droppe
     )
     old_leader = _draining_client(redis_service)
 
-    await old_leader.handle_message(_create_request().model_dump_json())
+    await _drain_message(old_leader, _create_request().model_dump_json())
     new_leader = _client(redis_service)
     await new_leader.fail_creates_cut_off_by_restart()
 
@@ -1783,7 +1789,7 @@ async def test_a_key_add_during_the_drain_is_refused_unstarted_and_a_later_remov
         user_public_keys=["k"], command_id="cmd-add",
     )
 
-    await client.handle_message(add.model_dump_json())
+    await _drain_message(client, add.model_dump_json())
 
     client.miner_driver.assert_not_called()
     [reply] = client.message_queue
@@ -1812,9 +1818,94 @@ async def test_another_command_received_during_the_drain_is_answered_not_started
     client = _draining_client(_redis_service())
     stop = ContainerStopRequest(miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1")
 
-    await client.handle_message(stop.model_dump_json())
+    await _drain_message(client, stop.model_dump_json())
 
     client.miner_driver.assert_not_called()
     [reply] = client.message_queue
     assert reply.error_code == FailedContainerErrorCodes.ExceptionError
     assert "nothing was changed" in reply.msg
+
+
+@pytest.mark.asyncio
+async def test_a_reboot_during_the_drain_with_a_stale_rental_cache_is_answered_not_resumed() -> None:
+    """The backend resends only a PENDING create from the sweep's report and skips a rebooting pod, so a reboot the
+    cache does not list yet would be recorded, resumed and never answered. Its request names the pod's kept volume:
+    it is answered as not started, across the drain and the new leader's sweep."""
+    from payload_models.payloads import FailedContainerErrorCodes
+
+    redis_service = _redis_service()  # empty rental cache
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    old_leader = _draining_client(redis_service)
+
+    await _drain_message(old_leader, reboot.model_dump_json())
+    new_leader = _client(redis_service)
+    await new_leader.fail_creates_cut_off_by_restart()
+
+    old_leader.miner_driver.assert_not_called()
+    [reply] = old_leader.message_queue + new_leader.message_queue
+    assert isinstance(reply, FailedContainerRequest) and reply.command_id == "cmd-1"
+    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
+    assert new_leader.resumed_creates_report.pod_ids == []
+    assert await redis_service.inflight_backend_creates() == {}
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_cached_answer_during_the_drain_is_not_run_again() -> None:
+    from services.redis_service import BACKEND_COMMAND_PREFIX, BackendCommand
+
+    redis_service = _redis_service()
+    command = BackendCommand(state="finished", owner="run-1", responses=["not a reply"])
+    await redis_service.redis.set(f"{BACKEND_COMMAND_PREFIX}cmd-d", command.model_dump_json())
+    client = _draining_client(redis_service)
+    client._run_miner_job = AsyncMock()
+
+    await _drain_message(client, _drain_delete().model_dump_json())
+
+    client._run_miner_job.assert_not_awaited()
+    client.miner_driver.assert_not_called()
+    assert client.message_queue == []
+
+
+@pytest.mark.asyncio
+async def test_a_key_add_whose_state_cannot_be_read_during_the_drain_is_not_called_unstarted() -> None:
+    """A read error is not a missing record: the add may be running, so it gets the generic failure, which keeps the
+    pod's key removals held, never NoSshKeys."""
+    from payload_models.payloads import AddSshPublicKeyRequest, FailedContainerErrorCodes
+
+    redis_service = _redis_service()
+    redis_service.get_backend_command = AsyncMock(side_effect=redis.exceptions.TimeoutError("read timed out"))
+    client = _draining_client(redis_service)
+    add = AddSshPublicKeyRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1",
+        user_public_keys=["k"], command_id="cmd-add",
+    )
+
+    await _drain_message(client, add.model_dump_json())
+
+    client.miner_driver.assert_not_called()
+    [reply] = client.message_queue
+    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
+    assert reply.command_id == "cmd-add"
+
+
+@pytest.mark.asyncio
+async def test_the_drain_waits_for_a_delayed_hand_back_write() -> None:
+    """The drain ends when no tracked work is left; a hand-back write still in progress then must be part of it."""
+    redis_service = _redis_service()
+    write = redis_service.add_inflight_backend_create
+
+    async def slow_write(*args, **kwargs):
+        await asyncio.sleep(0.3)
+        return await write(*args, **kwargs)
+
+    redis_service.add_inflight_backend_create = slow_write
+    client = _draining_client(redis_service)
+    client.is_reply_being_sent = False
+    loop = asyncio.get_running_loop()
+
+    receiving = asyncio.create_task(client.handle_message(_create_request().model_dump_json()))
+    await asyncio.sleep(0.05)  # the hand-back write is in progress
+    await client._finish_in_flight_work(loop.time() + 3)
+
+    assert "pod-1" in await redis_service.inflight_backend_creates()  # written before the exit
+    await receiving
