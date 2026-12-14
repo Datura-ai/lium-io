@@ -18,7 +18,7 @@ from clients.subtensor_client import (
 )
 from clients.validator_portal_api import OptedInMiner, ValidatorPortalAPI
 from core.config import settings
-from core.validator import MINER_SCORES_KEY, Validator
+from core.validator import LIVE_CYCLE_IDS_KEY, MINER_SCORES_KEY, Validator
 
 
 @dataclass
@@ -306,6 +306,7 @@ async def test_sync_skips_cleanly_when_no_provider_snapshot_exists(
     assert "[sync] Unknown error" not in caplog.text
     saved, = validator.redis_service.mset.await_args.args
     assert json.loads(saved[MINER_SCORES_KEY]) == validator.miner_scores
+    assert json.loads(saved[LIVE_CYCLE_IDS_KEY]) == validator.live_cycle_ids
 
 
 @pytest.mark.asyncio

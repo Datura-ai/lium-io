@@ -8,8 +8,8 @@ from incentive.burn_service import verified_burner_hotkey
 from clients.backend_client import BackendClient, BackendRejected
 from clients.subtensor_client import SubtensorClient
 from core.config import settings
+from core.log_message import StructuredLogger
 from core.settlement import share_moved, tempo_index
-from core.utils import _m, get_extra_info
 from services.redis_service import (
     RedisService,
 )
@@ -37,7 +37,7 @@ class SettlementService:
         self.backend_client = backend_client
         self.redis_service = redis_service
         self.subtensor_client = subtensor_client
-        self.default_extra = default_extra
+        self.log = StructuredLogger(logger, default_extra)
         # the tempo index already submitted (or read, in shadow, or found empty): should_set_weights stays true for a
         # tick or two after a submission, and a second attempt for the same frozen window would be rejected as too fast
         self._settled_tempo_done: int | None = None
@@ -62,11 +62,9 @@ class SettlementService:
         """
         if burner_hotkey is None:
             # withheld shares have nowhere safe to go; a substitute recipient is worse than a skipped cycle
-            logger.error(
-                _m(
-                    "[settlement] no verified burner in this cycle's miners; cycle not reported",
-                    extra=get_extra_info({**self.default_extra, "cycle_id": job_batch_id}),
-                )
+            self.log.error(
+                "[settlement] no verified burner in this cycle's miners; cycle not reported",
+                cycle_id=job_batch_id,
             )
             return
         try:
@@ -95,11 +93,9 @@ class SettlementService:
             except TimeoutError:
                 delivered = False
             if not delivered:
-                logger.error(
-                    _m(
-                        "[settlement] cycle report neither kept nor delivered; its scores are lost",
-                        extra=get_extra_info({**self.default_extra, "cycle_id": job_batch_id}),
-                    )
+                self.log.error(
+                    "[settlement] cycle report neither kept nor delivered; its scores are lost",
+                    cycle_id=job_batch_id,
                 )
         await self.deliver_kept_cycle_reports(job_batch_id, deadline)
 
@@ -110,11 +106,9 @@ class SettlementService:
         try:
             await asyncio.wait_for(self._deliver_kept_settlement_reports(), timeout=max(0.0, deadline - loop.time()))
         except TimeoutError:
-            logger.warning(
-                _m(
-                    "[settlement] reporting budget spent; undelivered kept reports wait for the next cycle",
-                    extra=get_extra_info({**self.default_extra, "cycle_id": job_batch_id}),
-                )
+            self.log.warning(
+                "[settlement] reporting budget spent; undelivered kept reports wait for the next cycle",
+                cycle_id=job_batch_id,
             )
         await self._cap_kept_cycle_reports()
 
@@ -127,35 +121,24 @@ class SettlementService:
             receipt = await self.backend_client.report_cycle_scores(payload)
         except BackendRejected as exc:
             # a 4xx is the report itself being wrong; keeping it would block every later report behind it
-            logger.error(
-                _m(
-                    "[settlement] cycle report rejected by the backend; dropped",
-                    extra=get_extra_info({**self.default_extra, "cycle_id": payload["cycle_id"], "error": str(exc)}),
-                )
+            self.log.error(
+                "[settlement] cycle report rejected by the backend; dropped",
+                cycle_id=payload["cycle_id"],
+                error=str(exc),
             )
             return True
         except Exception as exc:
             receipt = None
-            logger.error(
-                _m(
-                    "[settlement] cycle report failed",
-                    extra=get_extra_info({**self.default_extra, "cycle_id": payload["cycle_id"], "error": str(exc)}),
-                )
+            self.log.error(
+                "[settlement] cycle report failed", cycle_id=payload["cycle_id"], error=str(exc)
             )
         if receipt is None:
             return False
-        logger.info(
-            _m(
-                "[settlement] cycle reported",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "cycle_id": receipt.cycle_id,
-                        "created": receipt.created,
-                        "hotkeys": len(payload["hotkey_scores"]),
-                    }
-                ),
-            )
+        self.log.info(
+            "[settlement] cycle reported",
+            cycle_id=receipt.cycle_id,
+            created=receipt.created,
+            hotkeys=len(payload["hotkey_scores"]),
         )
         return True
 
@@ -163,11 +146,10 @@ class SettlementService:
         try:
             await self.redis_service.lpush(UNACKED_CYCLE_REPORTS_KEY, json.dumps(payload).encode())
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[settlement] could not keep the cycle report; sending it once without replay",
-                    extra=get_extra_info({**self.default_extra, "cycle_id": payload["cycle_id"], "error": str(exc)}),
-                )
+            self.log.error(
+                "[settlement] could not keep the cycle report; sending it once without replay",
+                cycle_id=payload["cycle_id"],
+                error=str(exc),
             )
             return False
         return True
@@ -181,24 +163,18 @@ class SettlementService:
                 return
             await self.redis_service.ltrim(UNACKED_CYCLE_REPORTS_KEY, UNACKED_CYCLE_REPORTS_MAX)
         except Exception as exc:
-            logger.warning(
-                _m("[settlement] could not cap the kept cycle reports", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
-            )
+            self.log.warning("[settlement] could not cap the kept cycle reports", error=str(exc))
             return
-        logger.error(
-            _m(
-                "[settlement] kept cycle reports over the cap; the oldest are dropped and their scores lost",
-                extra=get_extra_info({**self.default_extra, "dropped": kept_count - UNACKED_CYCLE_REPORTS_MAX}),
-            )
+        self.log.error(
+            "[settlement] kept cycle reports over the cap; the oldest are dropped and their scores lost",
+            dropped=kept_count - UNACKED_CYCLE_REPORTS_MAX,
         )
 
     async def _replay_unacked_cycle_reports(self) -> None:
         try:
             kept = await self.redis_service.lrange(UNACKED_CYCLE_REPORTS_KEY)
         except Exception as exc:
-            logger.warning(
-                _m("[settlement] could not read kept cycle reports", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
-            )
+            self.log.warning("[settlement] could not read kept cycle reports", error=str(exc))
             return
         # oldest first (lpush puts the newest at the head); the first failure ends the pass, so a backend that is
         # still down costs one timeout per cycle, not one per kept report
@@ -218,11 +194,10 @@ class SettlementService:
         try:
             await self.redis_service.lpush(UNACKED_LIVE_WEIGHTS_KEY, json.dumps(report).encode())
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[settlement] could not keep the live weights report; sending it once without replay",
-                    extra=get_extra_info({**self.default_extra, "inclusion_block": inclusion_block, "error": str(exc)}),
-                )
+            self.log.error(
+                "[settlement] could not keep the live weights report; sending it once without replay",
+                inclusion_block=inclusion_block,
+                error=str(exc),
             )
             await self._send_live_weights(report)
             return
@@ -239,8 +214,8 @@ class SettlementService:
         try:
             kept = list(reversed(await self.redis_service.lrange(UNACKED_LIVE_WEIGHTS_KEY)))
         except Exception as exc:
-            logger.warning(
-                _m("[settlement] could not read kept live weights reports", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
+            self.log.warning(
+                "[settlement] could not read kept live weights reports", error=str(exc)
             )
             return
         for raw in kept:
@@ -261,19 +236,15 @@ class SettlementService:
             )
             return receipt is not None
         except BackendRejected as exc:
-            logger.error(
-                _m(
-                    "[settlement] live weights report rejected by the backend; dropped",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc), **report}),
-                )
+            self.log.bind(**{"error": str(exc), **report}).error(
+                "[settlement] live weights report rejected by the backend; dropped"
             )
             return True
         except Exception as exc:
-            logger.warning(
-                _m(
-                    "[settlement] live weights report failed; kept for the next tempo",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc), "inclusion_block": report["inclusion_block"]}),
-                )
+            self.log.warning(
+                "[settlement] live weights report failed; kept for the next tempo",
+                error=str(exc),
+                inclusion_block=report["inclusion_block"],
             )
             return False
 
@@ -300,11 +271,8 @@ class SettlementService:
         try:
             return await self.backend_client.get_settled_weights(index, tempo)
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[settlement] settled weights request raised",
-                    extra=get_extra_info({**self.default_extra, "tempo_index": index, "error": str(exc)}),
-                )
+            self.log.error(
+                "[settlement] settled weights request raised", tempo_index=index, error=str(exc)
             )
             return None
 
@@ -318,9 +286,7 @@ class SettlementService:
                 include_registered_scored=True,
             )
         except Exception as exc:
-            logger.error(
-                _m("[settlement] set_weights raised", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
-            )
+            self.log.error("[settlement] set_weights raised", error=str(exc))
             return False, None
 
     async def submit_settled_window(self, active_hotkeys: set[str]) -> bool:
@@ -334,11 +300,9 @@ class SettlementService:
         # a window that landed but is not reported reads as not landed, and the next one would decide its deposits
         # again: it waits, and the landed vector stays in force meanwhile
         if not await self._retry_pending_inclusion():
-            logger.error(
-                _m(
-                    "[settlement] an accepted window is not reported yet; the next one waits",
-                    extra=get_extra_info({**self.default_extra, "tempo_index": index}),
-                )
+            self.log.error(
+                "[settlement] an accepted window is not reported yet; the next one waits",
+                tempo_index=index,
             )
             await self._alert_if_near_activity_cutoff()
             return False
@@ -346,17 +310,10 @@ class SettlementService:
         if window is None or not any(window.hotkey_scores.values()):  # all zero would land as uniform weights
             if window is not None:
                 self._settled_tempo_done = index  # frozen empty: asking again only gets the same answer
-            logger.error(
-                _m(
-                    "[settlement] no settled window; the weights in force stay",
-                    extra=get_extra_info(
-                        {
-                            **self.default_extra,
-                            "tempo_index": index,
-                            "reason": "backend unreachable" if window is None else "empty window",
-                        }
-                    ),
-                )
+            self.log.error(
+                "[settlement] no settled window; the weights in force stay",
+                tempo_index=index,
+                reason="backend unreachable" if window is None else "empty window",
             )
             await self._alert_if_near_activity_cutoff()
             return False
@@ -368,23 +325,18 @@ class SettlementService:
             await self._confirm_inclusion(index, block if block is not None else block_before)
         else:
             await self._alert_if_near_activity_cutoff()
-        logger.info(
-            _m(
-                "[settlement] window submitted" if accepted else "[settlement] window submission failed",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "tempo_index": index,
-                        "cycles": len(window.cycle_ids),
-                        "hotkeys": len(window.hotkey_scores),
-                        "withheld_shares": window.withheld_count,
-                        "withheld_total": window.withheld_total,
-                        "refunded_shares": window.refunded_count,
-                        "refunded_total": window.refunded_total,
-                        "mass_inactive_skipped": window.mass_inactive_skipped,
-                    }
-                ),
-            )
+        self.log.info(
+            "[settlement] window submitted"
+            if accepted
+            else "[settlement] window submission failed",
+            tempo_index=index,
+            cycles=len(window.cycle_ids),
+            hotkeys=len(window.hotkey_scores),
+            withheld_shares=window.withheld_count,
+            withheld_total=window.withheld_total,
+            refunded_shares=window.refunded_count,
+            refunded_total=window.refunded_total,
+            mass_inactive_skipped=window.mass_inactive_skipped,
         )
         return accepted
 
@@ -404,11 +356,8 @@ class SettlementService:
         try:
             confirmed = await self.backend_client.report_settled_weights_result(index, block)
         except Exception as exc:
-            logger.warning(
-                _m(
-                    "[settlement] inclusion report raised",
-                    extra=get_extra_info({**self.default_extra, "tempo_index": index, "error": str(exc)}),
-                )
+            self.log.warning(
+                "[settlement] inclusion report raised", tempo_index=index, error=str(exc)
             )
             confirmed = None
         # kept again when unanswered: the keep above may have met a Redis that has recovered since
@@ -423,11 +372,9 @@ class SettlementService:
             self._unacknowledged_inclusions[str(index)] = block
         pending = await self._pending_inclusions()
         if pending is None:
-            logger.warning(
-                _m(
-                    "[settlement] could not read the pending inclusions; left as they are",
-                    extra=get_extra_info({**self.default_extra, "tempo_index": index}),
-                )
+            self.log.warning(
+                "[settlement] could not read the pending inclusions; left as they are",
+                tempo_index=index,
             )
             return
         if block is None:
@@ -437,9 +384,7 @@ class SettlementService:
         try:
             await self.redis_service.set(PENDING_INCLUSION_KEY, json.dumps(pending))
         except Exception as exc:
-            logger.warning(
-                _m("[settlement] could not keep the pending inclusions", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
-            )
+            self.log.warning("[settlement] could not keep the pending inclusions", error=str(exc))
 
     async def _retry_pending_inclusion(self) -> bool:
         """Whether every kept inclusion is acknowledged now; stops at the first one the backend does not take."""
@@ -462,23 +407,14 @@ class SettlementService:
         try:
             blocks_since_update, activity_cutoff = await client.run_chain_read(read_activity)
         except Exception as exc:
-            logger.warning(
-                _m("[settlement] could not read activity cutoff", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
-            )
+            self.log.warning("[settlement] could not read activity cutoff", error=str(exc))
             return
         if blocks_since_update * 2 < activity_cutoff:
             return
-        logger.error(
-            _m(
-                "[settlement] no accepted weights for more than half the activity cutoff; the validator goes inactive at the cutoff",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "blocks_since_update": blocks_since_update,
-                        "activity_cutoff": activity_cutoff,
-                    }
-                ),
-            )
+        self.log.error(
+            "[settlement] no accepted weights for more than half the activity cutoff; the validator goes inactive at the cutoff",
+            blocks_since_update=blocks_since_update,
+            activity_cutoff=activity_cutoff,
         )
 
     async def shadow_settled_window(self, live_scores: dict[str, float]) -> None:
@@ -489,9 +425,7 @@ class SettlementService:
                 self._log_settled_window_against_live(live_scores), timeout=SHADOW_COMPARISON_BUDGET_SECONDS
             )
         except Exception as exc:
-            logger.error(
-                _m("[settlement] shadow comparison failed", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
-            )
+            self.log.error("[settlement] shadow comparison failed", error=str(exc))
 
     async def _log_settled_window_against_live(self, live_scores: dict[str, float]) -> None:
         index, tempo, _ = await self.current_tempo()
@@ -499,27 +433,18 @@ class SettlementService:
             return
         window = await self._fetch_settled_window(index, tempo)
         if window is None:
-            logger.warning(
-                _m("[settlement] shadow: backend unreachable", extra=get_extra_info({**self.default_extra, "tempo_index": index}))
-            )
+            self.log.warning("[settlement] shadow: backend unreachable", tempo_index=index)
             return
         self._settled_tempo_done = index
-        logger.info(
-            _m(
-                "[settlement] shadow window",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "tempo_index": index,
-                        "cycles": len(window.cycle_ids),
-                        "hotkeys": len(window.hotkey_scores),
-                        "withheld_shares": window.withheld_count,
-                        "withheld_total": window.withheld_total,
-                        "refunded_shares": window.refunded_count,
-                        "refunded_total": window.refunded_total,
-                        "mass_inactive_skipped": window.mass_inactive_skipped,
-                        "share_moved_vs_live": round(share_moved(live_scores, window.hotkey_scores), 6),
-                    }
-                ),
-            )
+        self.log.info(
+            "[settlement] shadow window",
+            tempo_index=index,
+            cycles=len(window.cycle_ids),
+            hotkeys=len(window.hotkey_scores),
+            withheld_shares=window.withheld_count,
+            withheld_total=window.withheld_total,
+            refunded_shares=window.refunded_count,
+            refunded_total=window.refunded_total,
+            mass_inactive_skipped=window.mass_inactive_skipped,
+            share_moved_vs_live=round(share_moved(live_scores, window.hotkey_scores), 6),
         )

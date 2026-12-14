@@ -24,7 +24,7 @@ from payload_models.payloads import (
 )
 
 from core.config import settings
-from core.utils import _m, get_extra_info
+from core.log_message import StructuredLogger
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.attestation_service import AttestationService
 from services.default_docker_image_digest_service import fetch_executor_image_digest
@@ -50,6 +50,8 @@ from services.miner_results import MinerResults
 from services.machine_spec_publisher import MachineSpecPublisher
 
 logger = logging.getLogger(__name__)
+log = StructuredLogger(logger)
+
 
 def _log_miner_bindings(msg: AcceptSSHKeyRequest, default_extra: dict) -> None:
     """DAH-6740: log each executor's answer on whether our key was issued for its miner, to count before it is
@@ -59,7 +61,7 @@ def _log_miner_bindings(msg: AcceptSSHKeyRequest, default_extra: dict) -> None:
         # the first entry per uuid, as _first_entry_per_uuid keeps it for verification
         bindings.setdefault(str(executor.uuid), executor.ssh_key_miner_binding or "unknown")
     if bindings:
-        logger.info(_m("ssh_key_miner_binding", extra=get_extra_info({**default_extra, "bindings": bindings})))
+        StructuredLogger(logger, default_extra).info("ssh_key_miner_binding", bindings=bindings)
 
 
 JOB_LENGTH = 30
@@ -157,17 +159,15 @@ class MinerService:
         """
         self._stop_awaiting_wave_list(payload)
         executors = self._first_entry_per_uuid(executors, default_extra)
+        job_log = StructuredLogger(logger, default_extra)
         claimed: list[ExecutorSSHInfo] = []
         for executor in executors:
             if (
                 self.in_flight.get(executor.uuid) == EXPRESS_LANE
                 or executor.uuid in self.express_queued
             ):
-                logger.info(
-                    _m(
-                        "Executor left to the express lane this cycle",
-                        extra=get_extra_info({**default_extra, "executor_uuid": executor.uuid}),
-                    ),
+                job_log.info(
+                    "Executor left to the express lane this cycle", executor_uuid=executor.uuid
                 )
                 continue
             self.in_flight[executor.uuid] = CYCLE_LANE
@@ -185,19 +185,13 @@ class MinerService:
                 repeats[executor.uuid] = repeats.get(executor.uuid, 0) + 1
                 continue
             unique[executor.uuid] = executor
+        job_log = StructuredLogger(logger, default_extra)
         for executor_uuid, dropped in repeats.items():
-            logger.warning(
-                _m(
-                    "Executor listed twice by miner; scored once",
-                    extra=get_extra_info(
-                        {
-                            **default_extra,
-                            "executor_uuid": executor_uuid,
-                            "listed_count": dropped + 1,
-                            "dropped_count": dropped,
-                        }
-                    ),
-                ),
+            job_log.warning(
+                "Executor listed twice by miner; scored once",
+                executor_uuid=executor_uuid,
+                listed_count=dropped + 1,
+                dropped_count=dropped,
             )
         return list(unique.values())
 
@@ -211,17 +205,10 @@ class MinerService:
         Repeats of the requested uuid are dropped too: each entry would start its own pipeline."""
         requested = [executor for executor in executors if executor.uuid == executor_id]
         if len(requested) != len(executors):
-            logger.warning(
-                _m(
-                    "Miner returned executors the express lane did not ask for; ignoring them",
-                    extra=get_extra_info(
-                        {
-                            **default_extra,
-                            "executor_uuid": executor_id,
-                            "ignored": [e.uuid for e in executors if e.uuid != executor_id],
-                        }
-                    ),
-                )
+            StructuredLogger(logger, default_extra).warning(
+                "Miner returned executors the express lane did not ask for; ignoring them",
+                executor_uuid=executor_id,
+                ignored=[e.uuid for e in executors if e.uuid != executor_id],
             )
         return self._first_entry_per_uuid(requested, default_extra)
 
@@ -251,9 +238,11 @@ class MinerService:
             - (time.monotonic() - job_started_at)
             - POD_GPUS_GONE_RERUN_DELAY_SECONDS
         )
-        extra = {**default_extra, "executor_uuids": [str(executors[i].uuid) for i in stranded]}
+        rerun_log = StructuredLogger(logger, default_extra).bind(
+            executor_uuids=[str(executors[i].uuid) for i in stranded]
+        )
         if budget < POD_GPUS_GONE_RERUN_MIN_SECONDS:
-            logger.info(_m("Pod left on old GPUs: no time to check again", extra=get_extra_info(extra)))
+            rerun_log.info("Pod left on old GPUs: no time to check again")
             return
         await asyncio.sleep(POD_GPUS_GONE_RERUN_DELAY_SECONDS)
         timeout = min(settings.JOB_TIME_OUT - 120, budget)
@@ -273,11 +262,9 @@ class MinerService:
             ):
                 raw_results[i] = rerun
         passed = [r for r in reruns if isinstance(r, JobResult) and r.is_successful]
-        logger.info(
-            _m(
-                "Pod left on old GPUs: checked again",
-                extra=get_extra_info({**extra, "passed": [str(r.executor_info.uuid) for r in passed]}),
-            )
+        rerun_log.info(
+            "Pod left on old GPUs: checked again",
+            passed=[str(r.executor_info.uuid) for r in passed],
         )
         if not passed or not publish_early:
             return
@@ -287,12 +274,7 @@ class MinerService:
             )
         except Exception as exc:
             # never costs the miner its wave: the cycle still publishes the node
-            logger.error(
-                _m(
-                    "Pod left on old GPUs: early publish failed",
-                    extra=get_extra_info({**extra, "error": str(exc)}),
-                )
-            )
+            rerun_log.error("Pod left on old GPUs: early publish failed", error=str(exc))
 
     def _release_cycle_claims(self, executors: list[ExecutorSSHInfo]) -> None:
         """The wave is done with these executors; they stay in in_flight as CYCLE_DONE until the
@@ -330,23 +312,15 @@ class MinerService:
             await self.spec_publisher.publish_machine_specs(
                 new, job["miner_hotkey"], job["miner_coldkey"], is_whole_miner_batch=False
             )
-            logger.info(
-                _m(
-                    "[sync] New executors published at pass, ahead of the cycle",
-                    extra=get_extra_info(
-                        {
-                            "miner_hotkey": job["miner_hotkey"],
-                            "executor_uuids": [r.executor_info.uuid for r in new],
-                        }
-                    ),
-                )
+            log.info(
+                "[sync] New executors published at pass, ahead of the cycle",
+                miner_hotkey=job["miner_hotkey"],
+                executor_uuids=[r.executor_info.uuid for r in new],
             )
         except Exception as exc:
-            logger.warning(
-                _m(
-                    "[sync] Could not publish new executors at pass; the cycle publishes them",
-                    extra=get_extra_info({"error": str(exc)}),
-                )
+            log.warning(
+                "[sync] Could not publish new executors at pass; the cycle publishes them",
+                error=str(exc),
             )
 
     @for_payload_miner
@@ -406,14 +380,7 @@ class MinerService:
         deadline); the pod-left-on-old-GPUs rerun must finish inside it.
         hold_rollout_resets (DAH-6951): set by the cycle's wave only; handed to TaskService.create_task.
         """
-        logger.info(
-            _m(
-                "Routing request_job_to_miner to REST API",
-                extra=get_extra_info({
-                    "miner_hotkey": payload.miner_hotkey,
-                }),
-            ),
-        )
+        log.info("Routing request_job_to_miner to REST API", miner_hotkey=payload.miner_hotkey)
         return await self._request_job_to_miner(
             payload,
             encrypted_files,
@@ -455,26 +422,17 @@ class MinerService:
                     changed.append(result)
             if not changed:
                 return
-            logger.info(
-                _m(
-                    "Publishing nodes whose GPU UUIDs changed ahead of the cycle",
-                    extra=get_extra_info(
-                        {
-                            "miner_hotkey": job["miner_hotkey"],
-                            "executor_uuids": [str(result.executor_info.uuid) for result in changed],
-                        }
-                    ),
-                ),
+            log.info(
+                "Publishing nodes whose GPU UUIDs changed ahead of the cycle",
+                miner_hotkey=job["miner_hotkey"],
+                executor_uuids=[str(result.executor_info.uuid) for result in changed],
             )
             await self.spec_publisher.publish_machine_specs(
                 changed, job["miner_hotkey"], job["miner_coldkey"], is_whole_miner_batch=False
             )
         except Exception as exc:
             # never costs the miner its cycle result: the cycle still publishes the node
-            logger.error(
-                _m("Early publish of changed GPU UUIDs failed", extra=get_extra_info({"error": str(exc)})),
-                exc_info=True,
-            )
+            log.error("Early publish of changed GPU UUIDs failed", error=str(exc), exc_info=True)
 
     async def publish_unreachable_early(self, job: dict | None) -> None:
         """DAH-5635: publish an unrented node that failed with an availability error as soon as its
@@ -501,23 +459,14 @@ class MinerService:
             await self.spec_publisher.publish_machine_specs(
                 early, job["miner_hotkey"], job["miner_coldkey"], is_whole_miner_batch=False, published_early=True
             )
-            logger.info(
-                _m(
-                    "[sync] Unreachable nodes published ahead of the cycle",
-                    extra=get_extra_info(
-                        {
-                            "miner_hotkey": job["miner_hotkey"],
-                            "executor_uuids": [str(result.executor_info.uuid) for result in early],
-                        }
-                    ),
-                )
+            log.info(
+                "[sync] Unreachable nodes published ahead of the cycle",
+                miner_hotkey=job["miner_hotkey"],
+                executor_uuids=[str(result.executor_info.uuid) for result in early],
             )
         except Exception as exc:
             # never costs the miner its cycle result: the cycle still publishes the node
-            logger.error(
-                _m("Early publish of unreachable nodes failed", extra=get_extra_info({"error": str(exc)})),
-                exc_info=True,
-            )
+            log.error("Early publish of unreachable nodes failed", error=str(exc), exc_info=True)
 
     @staticmethod
     async def _rollout_window_may_open(tally: RunningOutageTally) -> bool:
@@ -567,11 +516,8 @@ class MinerService:
                 raise ValueError(f"status {status}")
             return [executor.uuid for executor in ExecutorListResponse.model_validate(data).executors]
         except Exception as exc:
-            logger.info(
-                _m(
-                    "[express] Miner did not list its executors",
-                    extra=get_extra_info({**extra, "error": str(exc) or type(exc).__name__}),
-                )
+            StructuredLogger(logger, extra).info(
+                "[express] Miner did not list its executors", error=str(exc) or type(exc).__name__
             )
             return None
 
@@ -599,8 +545,9 @@ class MinerService:
             "miner_port": payload.miner_port,
         }
 
+        job_log = StructuredLogger(logger, default_extra)
         try:
-            logger.info(_m("Requesting job to miner via REST API", extra=get_extra_info(default_extra)))
+            job_log.info("Requesting job to miner via REST API")
             
             # Generate SSH key
             private_key, public_key = self.ssh_service.generate_ssh_key(my_key.ss58_address)
@@ -659,13 +606,9 @@ class MinerService:
             
             if isinstance(msg, AcceptSSHKeyRequest):
                 ssh_key_accepted = True
-                logger.info(
-                    _m(
-                        "Received AcceptSSHKeyRequest for miner via REST API. Running tasks for executors",
-                        extra=get_extra_info(
-                            {**default_extra, "executors": len(msg.executors)}
-                        ),
-                    ),
+                job_log.info(
+                    "Received AcceptSSHKeyRequest for miner via REST API. Running tasks for executors",
+                    executors=len(msg.executors),
                 )
                 _log_miner_bindings(msg, default_extra)
                 if not self.results.should_process_miner_answer(payload, rented_data, msg, executor_id):
@@ -732,12 +675,7 @@ class MinerService:
                 # DAH-5932: EFA pairs the same way, in whatever budget the RoCE sweep left.
                 await measure_and_attach_efa(results, decrypted_key, default_extra, job_started_at)
 
-                logger.info(
-                    _m(
-                        "Finished running tasks for executors",
-                        extra=get_extra_info({**default_extra, "executors": len(results)}),
-                    ),
-                )
+                job_log.info("Finished running tasks for executors", executors=len(results))
 
                 # Remove SSH key only if it was successfully accepted
                 if ssh_key_accepted:
@@ -762,31 +700,19 @@ class MinerService:
                     "results": results,
                 }
             elif isinstance(msg, FailedRequest):
-                logger.warning(
-                    _m(
-                        "Requesting job failed for miner via REST API",
-                        extra=get_extra_info({**default_extra, "msg": str(msg)}),
-                    ),
-                )
+                job_log.warning("Requesting job failed for miner via REST API", msg=str(msg))
                 return self.results.build_failed_job_result(
                     payload,
                     f"Miner returned FailedRequest: {msg.details or 'unknown reason'}",
                 )
             else:
-                logger.error(
-                    _m(
-                        "Unexpected response from miner via REST API",
-                        extra=get_extra_info({**default_extra, "msg": str(msg)}),
-                    ),
-                )
+                job_log.error("Unexpected response from miner via REST API", msg=str(msg))
                 return self.results.build_failed_job_result(
                     payload,
                     f"Unexpected response from miner: {msg}",
                 )
         except asyncio.CancelledError:
-            logger.error(
-                _m("Requesting job to miner via REST API was cancelled", extra=get_extra_info(default_extra)),
-            )
+            job_log.error("Requesting job to miner via REST API was cancelled")
             return self.results.build_failed_job_result(
                 payload,
                 "Requesting job to miner via REST API was cancelled",
@@ -801,14 +727,9 @@ class MinerService:
             if is_miner_unreachable_error(e):
                 self._log_miner_unreachable(payload, rented_data, default_extra, e)
             else:
-                logger.error(
-                    _m(
-                        "Requesting job to miner via REST API resulted in an exception",
-                        extra=get_extra_info({
-                            **default_extra,
-                            "error": get_error_details(e),
-                        }),
-                    ),
+                job_log.error(
+                    "Requesting job to miner via REST API resulted in an exception",
+                    error=get_error_details(e),
                 )
             return self.results.build_failed_job_result(
                 payload,
@@ -834,16 +755,11 @@ class MinerService:
             for executor in (rented_data.executors.values() if rented_data else ())
             if executor.miner_hotkey == payload.miner_hotkey
         )
-        logger.warning(
-            _m(
-                "Miner did not answer the REST job request; its executors are skipped this cycle",
-                extra=get_extra_info({
-                    **default_extra,
-                    "reason": "miner_unreachable",
-                    "error": get_error_details(error),
-                    "rented_executors_skipped": rented_executors_skipped,
-                }),
-            ),
+        StructuredLogger(logger, default_extra).warning(
+            "Miner did not answer the REST job request; its executors are skipped this cycle",
+            reason="miner_unreachable",
+            error=get_error_details(error),
+            rented_executors_skipped=rented_executors_skipped,
         )
 
 
