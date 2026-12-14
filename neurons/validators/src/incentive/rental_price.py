@@ -31,7 +31,6 @@ from incentive.default import DefaultIncentive, get_min_driver_multiplier
 from incentive.price_provider import PriceProvider
 from services.const import (
     DEFAULT_JOB_OWNER_MINER,
-    FIXED_RATIO,
     MIN_PORT_COUNT,
     SECONDS_PER_BLOCK,
     TEMPO,
@@ -193,6 +192,8 @@ class RentalShareState(BaseModel):
 
 class RentalPriceSnapshot(BaseModel):
     epoch_subnet_emission: float
+    # None in a snapshot saved before the miner pool was read: its estimates price no USD pay
+    miner_pool_ratio: float | None = None
     rental_share: float
     burn_share: float
     mining: RentalMiningState
@@ -313,6 +314,8 @@ class RentalPriceIncentive(DefaultIncentive):
         self.epoch_subnet_emission: float = 0.0
         self.validator_tao_price_usd: float | None = None
         self.validator_alpha_rate_tao_per_block: float | None = None
+        # alpha per block the chain pays miners, read from the metagraph; None means no pay can be converted
+        self.miner_pool_ratio: float | None = None
         # Store the snapshot so estimation can derive per-model totals from it.
         self._seed_snapshot = snapshot
 
@@ -327,6 +330,7 @@ class RentalPriceIncentive(DefaultIncentive):
             self._seed_state_from_snapshot(snapshot)
             self.total_mining_score = snapshot.mining.total_mining_score
             self.epoch_subnet_emission = snapshot.epoch_subnet_emission
+            self.miner_pool_ratio = snapshot.miner_pool_ratio
 
     def _seed_state_from_snapshot(self, snapshot: "RentalPriceSnapshot") -> None:
         """Restore bucket-keyed state from a snapshot."""
@@ -1153,9 +1157,9 @@ class RentalPriceIncentive(DefaultIncentive):
 
     def _share_for_rental_cost(self, rental_cost: float) -> float:
         """The emission share a USD/hour cost is worth this cycle: the rental-share formula."""
-        if self.epoch_subnet_emission <= 0:
+        if self.epoch_subnet_emission <= 0 or not self.miner_pool_ratio:
             return 0.0
-        return rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600 / FIXED_RATIO / self.epoch_subnet_emission
+        return rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600 / self.miner_pool_ratio / self.epoch_subnet_emission
 
     def _pay_unbucketed(self, result: JobResult, top_up_rate: float) -> float:
         """Incentive for `top_up_rate` USD/hour per GPU paid from the unbucketed share."""
@@ -1292,7 +1296,7 @@ class RentalPriceIncentive(DefaultIncentive):
         result.estimated_epoch_emission_usd = self.epoch_subnet_emission
         result.tempo_blocks = TEMPO
         result.seconds_per_block = SECONDS_PER_BLOCK
-        result.fixed_ratio = FIXED_RATIO
+        result.fixed_ratio = self.miner_pool_ratio
 
     def _explain_zero_effective_rate(self, result: JobResult, bucket: int) -> None:
         """DAH-2327: an eligible unrented executor still finalizes at 0 when any factor of
@@ -1831,7 +1835,7 @@ class RentalPriceIncentive(DefaultIncentive):
             base_model=base_model,
             gpu_count=fake_result.gpu_count,
             is_rented=fake_result.is_rented,
-            usd_per_epoch=(fake_result.incentive or 0.0) * self.epoch_subnet_emission * FIXED_RATIO,
+            usd_per_epoch=(fake_result.incentive or 0.0) * self.epoch_subnet_emission * (self.miner_pool_ratio or 0.0),
             count_bucket=fake_result.count_bucket,
             mining_score=fake_result.mining_score,
             sysbox_multiplier=fake_result.sysbox_multiplier,
@@ -1878,7 +1882,8 @@ class RentalPriceIncentive(DefaultIncentive):
         Formula:
         epoch_subnet_emission = TEMPO * tao_price * alpha_rate
         rental_share = (total_rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600
-                       / FIXED_RATIO / epoch_subnet_emission)
+                       / miner_pool_ratio / epoch_subnet_emission)
+        miner_pool_ratio = alpha per block the chain pays miners, read from the metagraph
 
         Args:
             total_rental_cost: Total rental cost in USD per hour
@@ -1892,16 +1897,18 @@ class RentalPriceIncentive(DefaultIncentive):
         else:
             tao_price = await self.price_provider.get_tao_price(self.redis_service)
             alpha_rate = await self.price_provider.get_alpha_rate()
+            miner_pool_ratio = await self.price_provider.get_miner_pool_ratio()
 
-            if tao_price is None or alpha_rate is None:
+            if tao_price is None or alpha_rate is None or miner_pool_ratio is None:
                 # the validator loop keeps the previous weights for this cycle (price_missing)
                 self.price_missing = True
                 logger.warning(
                     _m(
-                        "Failed to fetch TAO price or alpha rate - this cycle changes no weights",
+                        "Failed to fetch TAO price, alpha rate or miner pool - this cycle changes no weights",
                         extra={
                             "tao_price": tao_price,
                             "alpha_rate": alpha_rate,
+                            "miner_pool_ratio": miner_pool_ratio,
                             "total_rental_cost": total_rental_cost,
                             "rental_share": 0.0,
                             "reason": "missing_price_data",
@@ -1913,6 +1920,7 @@ class RentalPriceIncentive(DefaultIncentive):
 
             self.validator_tao_price_usd = tao_price
             self.validator_alpha_rate_tao_per_block = alpha_rate
+            self.miner_pool_ratio = miner_pool_ratio
 
             # Calculate epoch subnet emission and store for estimation use
             epoch_subnet_emission = TEMPO * tao_price * alpha_rate
@@ -1922,7 +1930,11 @@ class RentalPriceIncentive(DefaultIncentive):
         rental_cost_per_epoch = total_rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600
 
         # Calculate rental share (before capping)
-        rental_share_raw = rental_cost_per_epoch / FIXED_RATIO / epoch_subnet_emission if epoch_subnet_emission > 0 else 0.0
+        rental_share_raw = (
+            rental_cost_per_epoch / self.miner_pool_ratio / epoch_subnet_emission
+            if epoch_subnet_emission > 0 and self.miner_pool_ratio
+            else 0.0
+        )
 
         logger.info(
             _m(
@@ -1931,11 +1943,11 @@ class RentalPriceIncentive(DefaultIncentive):
                     "total_rental_cost_per_hour": total_rental_cost,
                     "tempo": TEMPO,
                     "seconds_per_block": SECONDS_PER_BLOCK,
-                    "fixed_ratio": FIXED_RATIO,
+                    "fixed_ratio": self.miner_pool_ratio,
                     "epoch_subnet_emission": epoch_subnet_emission,
                     "rental_cost_per_epoch": rental_cost_per_epoch,
                     "rental_share_raw": rental_share_raw,
-                    "formula": f"({total_rental_cost} * ({TEMPO} * {SECONDS_PER_BLOCK}) / 3600) / {FIXED_RATIO} / {epoch_subnet_emission}",
+                    "formula": f"({total_rental_cost} * ({TEMPO} * {SECONDS_PER_BLOCK}) / 3600) / {self.miner_pool_ratio} / {epoch_subnet_emission}",
                 },
             )
         )
@@ -1975,6 +1987,7 @@ class RentalPriceIncentive(DefaultIncentive):
 
         return RentalPriceSnapshot(
             epoch_subnet_emission=self.epoch_subnet_emission,
+            miner_pool_ratio=self.miner_pool_ratio,
             rental_share=self.rental_share,
             burn_share=self.burn_share,
             mining=RentalMiningState(

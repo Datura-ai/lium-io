@@ -25,7 +25,7 @@ from incentive import rental_price
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
 from incentive.rental_price import ExecutorEstimateParams, RentalPriceIncentive
 from incentive.utils import log_for_monitoring
-from services.const import FIXED_RATIO, SECONDS_PER_BLOCK, TEMPO
+from services.const import SECONDS_PER_BLOCK, TEMPO
 from protocol.vc_protocol.compute_requests import FillerRevenueByGpuConfig, RentedExecutorsResponse
 from services.task.result_handler import ResultHandler, rental_pay_flags
 from services.task_service import JobResult
@@ -40,6 +40,7 @@ TAO_PRICE = 1_000_000.0
 # small enough that the rental share is capped at the burn emission
 AT_CAP_TAO_PRICE = 1e-6
 ALPHA_RATE = 1.0
+MINER_POOL_RATIO = 0.5
 # the owner's factors, written out rather than imported so that a change to either constant fails here
 SPOT_FACTOR = 0.9
 FLOOR_FACTOR = 1.0
@@ -106,6 +107,7 @@ async def _run(
     incentive.price_provider = AsyncMock()
     incentive.price_provider.get_tao_price.return_value = tao_price
     incentive.price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    incentive.price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
     await incentive.calculate_mining_scores()
     return incentive
 
@@ -133,7 +135,7 @@ def _paid_cost(incentive: RentalPriceIncentive) -> float:
 
 
 def _share_per_usd_hour(tao_price: float) -> float:
-    return (TEMPO * SECONDS_PER_BLOCK) / 3600 / FIXED_RATIO / (TEMPO * tao_price * ALPHA_RATE)
+    return (TEMPO * SECONDS_PER_BLOCK) / 3600 / MINER_POOL_RATIO / (TEMPO * tao_price * ALPHA_RATE)
 
 
 def _assert_pool_pays_exactly(incentive: RentalPriceIncentive) -> None:
@@ -506,6 +508,7 @@ async def test_rented_spot_earns_half_of_a_rented_secure_node(spot_rental_on):
     incentive.price_provider = AsyncMock()
     incentive.price_provider.get_tao_price.return_value = TAO_PRICE
     incentive.price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    incentive.price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
 
     await incentive.calculate_mining_scores()
 
@@ -631,6 +634,7 @@ async def test_a_spot_remainder_and_its_rented_part_are_each_paid_once(spot_rent
     incentive.price_provider = AsyncMock()
     incentive.price_provider.get_tao_price.return_value = TAO_PRICE
     incentive.price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    incentive.price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
 
     await incentive.calculate_mining_scores()
 
@@ -1642,6 +1646,7 @@ async def _run_with_gpu_totals(results: list[JobResult], config: IncentiveConfig
     incentive.price_provider = AsyncMock()
     incentive.price_provider.get_tao_price.return_value = TAO_PRICE
     incentive.price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    incentive.price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
     await incentive.calculate_mining_scores()
 
 

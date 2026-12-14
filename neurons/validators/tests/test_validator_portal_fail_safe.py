@@ -291,8 +291,7 @@ async def test_portal_failure_without_any_snapshot_is_explicit(
 async def test_sync_skips_cleanly_when_no_provider_snapshot_exists(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    validator = Validator.__new__(Validator)
-    validator.default_extra = {}
+    validator = Validator()
     validator.miner_scores = {"portal-provider": 1.0}
     validator.subtensor_client = MagicMock()
     validator.subtensor_client.get_miners = AsyncMock(
@@ -305,9 +304,8 @@ async def test_sync_skips_cleanly_when_no_provider_snapshot_exists(
 
     assert "[sync] No reliable provider snapshot, skipping iteration" in caplog.text
     assert "[sync] Unknown error" not in caplog.text
-    cache_key, scores_json = validator.redis_service.set.await_args.args
-    assert cache_key == MINER_SCORES_KEY
-    assert json.loads(scores_json) == validator.miner_scores
+    saved, = validator.redis_service.mset.await_args.args
+    assert json.loads(saved[MINER_SCORES_KEY]) == validator.miner_scores
 
 
 @pytest.mark.asyncio
