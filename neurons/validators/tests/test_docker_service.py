@@ -9699,6 +9699,44 @@ async def test_volume_holds_gocryptfs_reports_a_kept_volume_docker_no_longer_has
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_volume_holds_gocryptfs_repairs_a_stale_vloopback_mountpoint_and_reads_again(
+    docker_service, monkeypatch, encrypted
+):
+    # a kept vloopback volume whose empty plugin mountpoint dir was left behind: the helper's mount
+    # fails with "file exists" exactly as the pod's own launch would, so the same repair runs first
+    stale = _make_ssh_command_result(
+        exit_status=125,
+        stderr="docker: Error response from daemon: VolumeDriver.Mount: cannot create mount point dir: file exists",
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=[stale, _make_ssh_command_result(exit_status=0 if encrypted else 1)])
+    repair = AsyncMock(return_value=True)
+    monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", repair)
+
+    assert await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused") is encrypted
+    repair.assert_awaited_once()
+    assert ssh_client.run.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_volume_holds_gocryptfs_still_refuses_when_the_stale_mountpoint_cannot_be_repaired(
+    docker_service, monkeypatch
+):
+    stale = _make_ssh_command_result(
+        exit_status=125,
+        stderr="docker: Error response from daemon: VolumeDriver.Mount: cannot create mount point dir: file exists",
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(return_value=stale)
+    monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", AsyncMock(return_value=False))
+
+    with pytest.raises(RuntimeError, match="could not read whether"):
+        await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+    assert ssh_client.run.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_a_recreate_whose_kept_encrypted_volume_is_gone_fails_as_workspace_volume_missing(
     docker_service, monkeypatch
 ):

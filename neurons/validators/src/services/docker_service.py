@@ -8542,17 +8542,27 @@ class DockerService:
             )
         return value == "1"
 
-    async def _volume_holds_gocryptfs(self, ssh_client: asyncssh.SSHClientConnection, local_volume: str) -> bool:
+    async def _volume_holds_gocryptfs(
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, default_extra: dict | None = None
+    ) -> bool:
         """Whether a kept workspace volume is a gocryptfs ciphertext root. Read in a helper container that mounts it by
         name, as the cache sweep does: the SSH session lands in the executor, where the volume's host path is not."""
         if not _is_safe_docker_volume_name(local_volume):
             raise RuntimeError(f"workspace volume name {local_volume!r} is not one Docker accepts")
         volume = shlex.quote(local_volume)
-        result = await ssh_client.run(
+        command = (
             f"/usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
-            f"timeout 60 /usr/bin/docker run --rm -v {volume}:/v:ro {ALPINE_HELPER_IMAGE} test -f /v/gocryptfs.conf",
-            check=False,
+            f"timeout 60 /usr/bin/docker run --rm -v {volume}:/v:ro {ALPINE_HELPER_IMAGE} test -f /v/gocryptfs.conf"
         )
+        result = await ssh_client.run(command, check=False)
+        # the helper is this volume's first mount since the stop, so it meets the same left-behind plugin
+        # mountpoint the pod's own launch would; repair it the same way, once, before reading again
+        if (
+            result.exit_status not in (0, 1)
+            and _is_stale_vloopback_mountpoint_error(f"{result.stderr or ''}{result.stdout or ''}")
+            and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra or {})
+        ):
+            result = await ssh_client.run(command, check=False)
         if result.exit_status not in (0, 1):
             if "no such volume" in f"{result.stderr or ''}{result.stdout or ''}".lower():
                 raise WorkspaceVolumeMissingError(
@@ -13212,7 +13222,9 @@ class DockerService:
                 ):
                     current_step = "encrypted_volume_check"
                     try:
-                        holds_gocryptfs = await self._volume_holds_gocryptfs(ssh_client, payload.local_volume)
+                        holds_gocryptfs = await self._volume_holds_gocryptfs(
+                            ssh_client, payload.local_volume, default_extra
+                        )
                     except WorkspaceVolumeMissingError:
                         current_step = WORKSPACE_VOLUME_MISSING_STEP
                         raise
