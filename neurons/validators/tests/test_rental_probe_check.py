@@ -2899,6 +2899,45 @@ async def test_once_enforced_an_unreadable_idleness_keeps_a_driver_held_nodes_st
     assert await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), []) is None
 
 
+class _StampUnreadable(FakeRedis):
+    async def get(self, key):
+        from services.redis_service import create_started_at_key
+
+        if key == create_started_at_key(MINER, EXECUTOR.uuid):
+            import redis.exceptions
+
+            raise redis.exceptions.ConnectionError("down")
+        return await super().get(key)
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_an_unreadable_create_stamp_is_not_read_as_no_rent(monkeypatch):
+    """Review of lio#2745: the backend says free, but the create-stamp read fails, and a renter's create that came and
+    went would show only there. The node is neither held for its driver nor listed again: the stored listing stays."""
+    _floors_enforced(monkeypatch)
+    ctx, docker, _ = make_probe_context(redis=_StampUnreadable(last_ok=time.time() - 60), rented_now=[rented_data()])
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code == Msg.NOT_RUN_ON_VALIDATOR.reason
+    assert run_availability_errors(False, [result.event]) is None and docker.create_calls == []
+
+    ctx, _, _ = make_probe_context(redis=_StampUnreadable(last_ok=time.time() - 60), rented_now=[rented_data()])
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    assert await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), []) is None
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_an_unreadable_idleness_still_sends_the_runs_own_errors(monkeypatch):
+    """Review of lio#2745: an unread idleness keeps the stored listing only when the run found nothing itself; an earlier
+    check's availability error still goes."""
+    _floors_enforced(monkeypatch)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented_now=[None])
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    own = [{"code": "EARLIER_CHECK", "what_we_saw": {}}]
+    assert await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), own) == own
+
+
 @pytest.mark.asyncio
 async def test_an_unread_image_list_keeps_an_unproven_nodes_stored_listing():
     """Follow-up of lio#2442: the validator's own image-list read can get no answer (an SSH outage of ours times it

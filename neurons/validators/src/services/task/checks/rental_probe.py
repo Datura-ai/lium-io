@@ -827,10 +827,13 @@ async def _driver_hold(ctx: Context) -> str | None:
     if busy is None:
         return _IDLENESS_UNREAD
     # a renter's create that started and finished between the backend read and the pending-pod read leaves only its
-    # durable create stamp (review of lio#2745)
-    if busy or await renter_pod_created_since_cycle_start(ctx):
+    # durable create stamp (review of lio#2745); an unreadable stamp may hide one, so it is not "no rent"
+    if busy:
         return None
-    return minimum
+    created = await renter_pod_created_since_cycle_start(ctx, unread=_IDLENESS_UNREAD)
+    if created == _IDLENESS_UNREAD:
+        return _IDLENESS_UNREAD
+    return None if created else minimum
 
 
 def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
@@ -1354,8 +1357,9 @@ async def with_the_unproven_hold(
         return errors
     minimum = await _driver_hold(ctx)
     if minimum == _IDLENESS_UNREAD:
-        # neither held nor listed again on a failed read: the backend keeps the stored listing
-        return None
+        # neither held nor listed again on a failed read: the run's own errors still go, and with none the
+        # backend keeps the stored listing
+        return errors or None
     if minimum:
         # a free node below the minimum driver stays held however early the run ended
         hold = failed_check_event(False, [_driver_below_minimum_event(ctx, _node_driver(ctx), minimum)])
