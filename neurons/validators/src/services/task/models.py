@@ -35,7 +35,86 @@ class MixedFormulaInputs(BaseModel):
 VALIDATOR_REDIS_UNAVAILABLE = "VALIDATOR_REDIS_UNAVAILABLE"
 
 
-class JobResult(BaseModel):
+class IncentiveFields(BaseModel):
+    """Scoring outputs shared by the completed calculation and the flat publication format."""
+
+    # an idle is_flex node: the weight of each half of its pay, and the halves in USD/hour per GPU after its
+    # multipliers. flex_secure_half_rate = effective_rate + floor_top_up_rate, both at that weight; the spot
+    # half is paid from the unbucketed share next to floor_top_up_rate.
+    flex_midpoint_weight: float | None = None
+    flex_secure_half_rate: float | None = None
+    flex_spot_half_rate: float | None = None
+    # the miner hotkey is in settings.SCORING_EXCLUDED_HOTKEYS (or, while unrented, in
+    # IDLE_INCENTIVE_EXCLUDED_HOTKEYS): no incentive from any pool, set by BaseIncentive.calculate_mining_scores. Validation, listing and rentals are unchanged.
+    is_hotkey_excluded_from_scoring: bool = False
+    # Incentive relevant fields
+    mining_score: float | None = None                   # Score for mining pool for scoring logic
+    sysbox_multiplier: float | None = None              # Multiplier for sysbox runtime for scoring logic
+    driver_multiplier: float | None = None              # Multiplier for the minimum NVIDIA driver requirement
+    uptime_multiplier: float | None = None              # Multiplier for uptime
+    gpu_portion: float | None = None                    # Portion of the GPU model for scoring logic
+    total_gpu_count: int | None = None                  # Total number of GPUs of the same model
+    incentive: float | None = None                      # Incentive score for the executor in this cycle
+    # DAH-2467: how `incentive` splits across the two pools. Always sums to `incentive`.
+    incentive_rented: float | None = None
+    incentive_idle: float | None = None
+    mining_share: float | None = None
+    total_mining_score: float | None = None
+
+    # V2 incentive relevant fields
+    effective_rate: float | None = None              # Effective rate for the executor in this cycle for scoring logic
+    hourly_rate: float | None = None                  # Hourly rate for the executor in this cycle for scoring logic
+    max_cap: int | None = None                        # Max cap for GPU counts in this cycle for scoring logic
+    count_bucket: int | None = None                    # gpu_count_bucket the executor is accounted against; 0 = aggregate-cap path
+    bucket_reassigned_from: int | None = None          # DAH-2528: gpu_count bucket the executor left because it was over cap
+    bucket_reassigned_from_multiplier: float | None = None  # source bucket's cap multiplier at reassignment time
+    total_unrented_by_gpu_type: float | None = None          # Weighted GPU count for the executor in this cycle for scoring logic
+    cap_dilution_applied: bool | None = None           # Whether the cap dilution is applied for the executor in this cycle for scoring logic
+    eligible_for_rental_share: bool = False
+    # spot-node pay: set on a spot node that qualifies; its effective_rate is then the paid rate
+    spot_pay_candidate: bool = False
+    # the share of its own spot rate a spot node is paid: below 1 when its GPU model's spot nodes would
+    # together be paid more than the model's fillers earn per hour (filler_revenue_usd_per_hour)
+    spot_pool_multiplier: float | None = None
+    # DAH-5944: idle spot GPUs have their own cap per (GPU model, bucket) at the secure numbers. Kept apart
+    # from max_cap / total_unrented_by_gpu_type / unrented_cap_multiplier, which mean a secure tier.
+    spot_cap: int | None = None
+    spot_gpus_in_bucket: int | None = None
+    spot_cap_multiplier: float | None = None
+    # Spot pay and secure-floor top-ups are paid on top of the burn-capped rental share:
+    # unbucketed_share is the emission share that pays them, unbucketed_rental_cost their USD/hour,
+    # floor_top_up_rate the per-GPU USD/hour the floor added to this node (after its multipliers),
+    # on top of its effective_rate, which stays the listed or diluted rate.
+    # Set only on a node paid from that share, so every other node's output is unchanged.
+    unbucketed_share: float | None = None
+    unbucketed_rental_cost: float | None = None
+    floor_top_up_rate: float | None = None
+    unrented_cap_multiplier: float | None = None          # Cap dilution multiplier: min(count, cap) / count
+    rental_share: float | None = None                  # Rental share for the executor in this cycle for scoring logic
+    burn_share: float | None = None                    # Burn share for the executor in this cycle for scoring logic
+    total_rental_cost: float | None = None              # Total rental cost for the executor in this cycle for scoring logic
+    rental_share_raw: float | None = None
+    total_burn_emission: float | None = None
+    validator_tao_price_usd: float | None = None
+    validator_alpha_rate_tao_per_block: float | None = None
+    estimated_epoch_emission_usd: float | None = None
+    tempo_blocks: int | None = None
+    seconds_per_block: int | None = None
+    fixed_ratio: float | None = None
+
+
+    # Delivery buffers with dedicated export paths (full_log_text, direct publish);
+    # excluded so no model_dump ever serializes them raw.
+    incentive_logs: list[str] = Field(default_factory=list, exclude=True)
+    # DAH-2340 wire reasons for the backend; [] when no catalogued reason was recorded.
+    zero_incentive_reasons: list[IncentiveReason] = Field(default_factory=list, exclude=True)
+
+    def scoring_values(self) -> dict[str, Any]:
+        # Public serialization omits the log and reason buffers.
+        return {name: getattr(self, name) for name in IncentiveFields.model_fields}
+
+
+class JobResult(IncentiveFields):
     spec: dict | None = None
     executor_info: ExecutorSSHInfo
     score: float
@@ -83,19 +162,10 @@ class JobResult(BaseModel):
     # a secure node's pay and a spot node's, rented FLEX_RENTAL_INCENTIVE_FACTOR of a rented secure node's.
     # Such a node is neither is_spot nor is_on_spot_pay_list.
     is_flex: bool = False
-    # an idle is_flex node: the weight of each half of its pay, and the halves in USD/hour per GPU after its
-    # multipliers. flex_secure_half_rate = effective_rate + floor_top_up_rate, both at that weight; the spot
-    # half is paid from the unbucketed share next to floor_top_up_rate.
-    flex_midpoint_weight: float | None = None
-    flex_secure_half_rate: float | None = None
-    flex_spot_half_rate: float | None = None
     is_new_rentals_paused: bool = False
     is_filler_low_output: bool = False  # the backend reports a problem on a filler entry: no unrented incentive
     is_in_maintenance: bool = False  # inside a running provider maintenance window: no incentive, rented or not
     is_provider_banned: bool = False
-    # the miner hotkey is in settings.SCORING_EXCLUDED_HOTKEYS (or, while unrented, in
-    # IDLE_INCENTIVE_EXCLUDED_HOTKEYS): no incentive from any pool, set by BaseIncentive.calculate_mining_scores. Validation, listing and rentals are unchanged.
-    is_hotkey_excluded_from_scoring: bool = False
     provider_discord_connected: bool = True
     is_provider_email_held: bool = False
     rental_created_at: datetime | None = None
@@ -167,69 +237,16 @@ class JobResult(BaseModel):
     # only the findings of the checks that finished are published
     session_lost_in_port_check: bool = Field(default=False, exclude=True)
 
-    # Incentive relevant fields
-    mining_score: float | None = None                   # Score for mining pool for scoring logic
-    sysbox_multiplier: float | None = None              # Multiplier for sysbox runtime for scoring logic
-    driver_multiplier: float | None = None              # Multiplier for the minimum NVIDIA driver requirement
-    uptime_multiplier: float | None = None              # Multiplier for uptime
-    gpu_portion: float | None = None                    # Portion of the GPU model for scoring logic
-    total_gpu_count: int | None = None                  # Total number of GPUs of the same model
-    incentive: float | None = None                      # Incentive score for the executor in this cycle
-    # DAH-2467: how `incentive` splits across the two pools. Always sums to `incentive`.
-    incentive_rented: float | None = None
-    incentive_idle: float | None = None
-    mining_share: float | None = None
-    total_mining_score: float | None = None
-
-    # V2 incentive relevant fields
-    effective_rate: float | None = None              # Effective rate for the executor in this cycle for scoring logic
-    hourly_rate: float | None = None                  # Hourly rate for the executor in this cycle for scoring logic
-    max_cap: int | None = None                        # Max cap for GPU counts in this cycle for scoring logic
-    count_bucket: int | None = None                    # gpu_count_bucket the executor is accounted against; 0 = aggregate-cap path
-    bucket_reassigned_from: int | None = None          # DAH-2528: gpu_count bucket the executor left because it was over cap
-    bucket_reassigned_from_multiplier: float | None = None  # source bucket's cap multiplier at reassignment time
-    total_unrented_by_gpu_type: float | None = None          # Weighted GPU count for the executor in this cycle for scoring logic
-    cap_dilution_applied: bool | None = None           # Whether the cap dilution is applied for the executor in this cycle for scoring logic
-    eligible_for_rental_share: bool = False
-    # spot-node pay: set on a spot node that qualifies; its effective_rate is then the paid rate
-    spot_pay_candidate: bool = False
-    # the share of its own spot rate a spot node is paid: below 1 when its GPU model's spot nodes would
-    # together be paid more than the model's fillers earn per hour (filler_revenue_usd_per_hour)
-    spot_pool_multiplier: float | None = None
-    # DAH-5944: idle spot GPUs have their own cap per (GPU model, bucket) at the secure numbers. Kept apart
-    # from max_cap / total_unrented_by_gpu_type / unrented_cap_multiplier, which mean a secure tier.
-    spot_cap: int | None = None
-    spot_gpus_in_bucket: int | None = None
-    spot_cap_multiplier: float | None = None
-    # Spot pay and secure-floor top-ups are paid on top of the burn-capped rental share:
-    # unbucketed_share is the emission share that pays them, unbucketed_rental_cost their USD/hour,
-    # floor_top_up_rate the per-GPU USD/hour the floor added to this node (after its multipliers),
-    # on top of its effective_rate, which stays the listed or diluted rate.
-    # Set only on a node paid from that share, so every other node's output is unchanged.
-    unbucketed_share: float | None = None
-    unbucketed_rental_cost: float | None = None
-    floor_top_up_rate: float | None = None
-    unrented_cap_multiplier: float | None = None          # Cap dilution multiplier: min(count, cap) / count
-    rental_share: float | None = None                  # Rental share for the executor in this cycle for scoring logic
-    burn_share: float | None = None                    # Burn share for the executor in this cycle for scoring logic
-    total_rental_cost: float | None = None              # Total rental cost for the executor in this cycle for scoring logic
-    rental_share_raw: float | None = None
-    total_burn_emission: float | None = None
-    validator_tao_price_usd: float | None = None
-    validator_alpha_rate_tao_per_block: float | None = None
-    estimated_epoch_emission_usd: float | None = None
-    tempo_blocks: int | None = None
-    seconds_per_block: int | None = None
-    fixed_ratio: float | None = None
-
-
-    # Delivery buffers with dedicated export paths (full_log_text, direct publish);
-    # excluded so no model_dump ever serializes them raw.
-    incentive_logs: list[str] = Field(default_factory=list, exclude=True)
-    # DAH-2340 wire reasons for the backend; [] when no catalogued reason was recorded.
-    zero_incentive_reasons: list[IncentiveReason] = Field(default_factory=list, exclude=True)
-
     _mixed_formula_inputs: "MixedFormulaInputs | None" = PrivateAttr(default=None)
+
+    def copy_for_scoring(self) -> "JobResult":
+        # Only these lists are extended in place. Scoring reads the large spec without modifying it.
+        return self.model_copy(
+            update={
+                "incentive_logs": self.incentive_logs.copy(),
+                "zero_incentive_reasons": self.zero_incentive_reasons.copy(),
+            }
+        )
 
     def set_incentive_split(self, rented: float, idle: float) -> None:
         """Record the two-pool breakdown and keep `incentive` equal to their sum."""

@@ -254,16 +254,12 @@ async def test_the_8_sep_prod_cycle_is_104_requests_not_483(client):
 
 def _miner_service_recording(order: list[str]) -> MinerService:
     """A MinerService whose task_service records the order of the start report and each create_task."""
-    service = MinerService.__new__(MinerService)
-    service.ssh_service = MagicMock()
+    service = MinerService(
+        ssh_service=MagicMock(), task_service=MagicMock(),
+        redis_service=MagicMock(), attestation_service=MagicMock(),
+    )
     service.ssh_service.generate_ssh_key.return_value = (b"private-key", b"public-key")
-    service.redis_service = MagicMock()
-    service.attestation_service = MagicMock()
     service.attestation_service.maybe_issue_nonce = AsyncMock(return_value=None)
-    service.in_flight = {}
-    service.express_queued = frozenset()
-    service.miners_awaiting_wave_list = {}
-    service.rented_missed_last_cycle = {}
     service.deadlines = []
 
     def report(miner_info, executors):
@@ -300,11 +296,11 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
     order: list[str] = []
     service = _miner_service_recording(order)
     uuids = ["exec-a", "exec-b"]
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(200, _accepted(*uuids).model_dump(mode="json"))
     )
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.remove_ssh_key = AsyncMock()
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 
@@ -322,9 +318,9 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
 async def test_an_express_recheck_deadline_reaches_the_task(monkeypatch, job_timeout):
     # DAH-5933 review: a recheck's wait ends before JOB_TIME_OUT; its checks budget against that deadline
     service = _miner_service_recording([])
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(return_value=(200, _accepted("exec-a").model_dump(mode="json")))
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(return_value=(200, _accepted("exec-a").model_dump(mode="json")))
+    service.rest.remove_ssh_key = AsyncMock()
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 900)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
     before = time.monotonic()
@@ -349,11 +345,11 @@ async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_hol
     order: list[str] = []
     service = _miner_service_recording(order)
     service.in_flight = {"exec-b": EXPRESS_LANE}
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(200, _accepted("exec-a", "exec-b", "exec-c").model_dump(mode="json"))
     )
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.remove_ssh_key = AsyncMock()
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 
@@ -374,11 +370,11 @@ async def test_an_express_lane_run_reports_its_one_executor(monkeypatch):
     answers with more."""
     order: list[str] = []
     service = _miner_service_recording(order)
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(200, _accepted("exec-a", "exec-b").model_dump(mode="json"))
     )
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.remove_ssh_key = AsyncMock()
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 
@@ -497,11 +493,11 @@ async def test_the_validators_key_is_removed_only_after_the_passed_probe_teardow
         return await create_task(**kwargs)
 
     service.task_service.create_task = create_task_and_pass_the_probe
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(200, _accepted("exec-a").model_dump(mode="json"))
     )
-    service._remove_ssh_key_via_rest = AsyncMock(side_effect=lambda **_: order.append("remove_key"))
+    service.rest.remove_ssh_key = AsyncMock(side_effect=lambda **_: order.append("remove_key"))
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 

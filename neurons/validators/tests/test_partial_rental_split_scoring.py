@@ -6,14 +6,16 @@ pool. The engine models it as two virtual JobResults and merges them back into
 one executor result after scoring.
 """
 
-from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.config import IncentiveConfig
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
-from services.task_service import JobResult
 
+from services.task_service import JobResult
+from tests.helpers import scoring_rates
 
 H200 = "NVIDIA H200"  # base model H200 is rental-eligible by default
 MINER_HOTKEY = "miner-hotkey-1"
@@ -54,25 +56,23 @@ def _make_job(
 
 
 def _build_incentive(job: JobResult) -> RentalPriceIncentive:
-    redis_service = AsyncMock()
-    redis_service.get_portion_per_gpu_type = AsyncMock(return_value=0.3)
     return RentalPriceIncentive(
         IncentiveConfig(),
-        redis_service,
+        scoring_rates({H200: 0.3}),
         {MINER_HOTKEY: [job]},
         {H200: job.gpu_count},
+        policy=ScoringPolicy.current(),
     )
 
 
-@pytest.mark.asyncio
-async def test_calculate_mining_scores_pays_both_pools_and_merges_back(monkeypatch):
+def test_calculate_mining_scores_pays_both_pools_and_merges_back(monkeypatch):
     # Arrange — 8-GPU split node, 1 GPU rented; rental share pinned so the test is deterministic.
     job = _make_job(gpu_count=8, rented_gpu_count=1)
     incentive = _build_incentive(job)
-    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
 
     # Act
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
 
     # Assert — merged back into ONE result with the full GPU count.
     results = incentive.job_results[MINER_HOTKEY]
@@ -96,15 +96,14 @@ async def test_calculate_mining_scores_pays_both_pools_and_merges_back(monkeypat
     assert incentive.unrented_count_by_bucket.get(("H200", 1)) == 7
 
 
-@pytest.mark.asyncio
-async def test_calculate_mining_scores_whole_box_when_backend_lacks_gpu_counts(monkeypatch):
+def test_calculate_mining_scores_whole_box_when_backend_lacks_gpu_counts(monkeypatch):
     # Arrange — same node, but the backend didn't report per-pod gpu_count.
     job = _make_job(gpu_count=8, rented_gpu_count=None)
     incentive = _build_incentive(job)
-    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
 
     # Act
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
 
     # Assert — today's behavior: the whole box is scored in the mining pool only.
     assert incentive.job_results[MINER_HOTKEY] == [job]
@@ -112,15 +111,14 @@ async def test_calculate_mining_scores_whole_box_when_backend_lacks_gpu_counts(m
     assert incentive.unrented_count_by_bucket == {}
 
 
-@pytest.mark.asyncio
-async def test_plain_idle_node_earns_only_in_the_unrented_pool(monkeypatch):
+def test_plain_idle_node_earns_only_in_the_unrented_pool(monkeypatch):
     # Arrange
     job = _make_job(gpu_count=8, rented_gpu_count=None, is_rented=False)
     incentive = _build_incentive(job)
-    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
 
     # Act
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
 
     # Assert
     assert job.incentive_rented == 0.0
@@ -130,10 +128,9 @@ async def test_plain_idle_node_earns_only_in_the_unrented_pool(monkeypatch):
     assert job.incentive_formula_version == "rental_price_v2"
 
 
-@pytest.mark.asyncio
-async def test_an_outdated_image_on_a_partly_rented_node_keeps_the_idle_pay_of_its_free_gpus(monkeypatch):
+def test_an_outdated_image_on_a_partly_rented_node_keeps_the_idle_pay_of_its_free_gpus(monkeypatch):
     # DAH-6845: a rented node keeps its rewards on an outdated image, its free split GPUs included
-    async def scored(status: str) -> JobResult:
+    def scored(status: str) -> JobResult:
         job = _make_job(gpu_count=8, rented_gpu_count=1)
         job.executor_image_report = {
             "status": status,
@@ -141,29 +138,28 @@ async def test_an_outdated_image_on_a_partly_rented_node_keeps_the_idle_pay_of_i
             "rented_when_read": True,
         }
         incentive = _build_incentive(job)
-        monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
-        await incentive.calculate_mining_scores()
+        monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
+        incentive.calculate_mining_scores()
         return job
 
-    current, outdated = await scored("CURRENT"), await scored("OUTDATED")
+    current, outdated = scored("CURRENT"), scored("OUTDATED")
 
     assert outdated.incentive == pytest.approx(current.incentive)
     assert outdated.mining_score == pytest.approx(current.mining_score)
     assert "outdated_executor_image" not in [r.reason for r in outdated.zero_incentive_reasons]
     # an image that was never released still excludes the whole node
-    assert (await scored("UNOFFICIAL")).incentive == 0
+    assert scored("UNOFFICIAL").incentive == 0
 
 
-@pytest.mark.asyncio
-async def test_node_wide_exclusion_reaches_the_backend_once_on_a_partially_rented_split_node(monkeypatch):
+def test_node_wide_exclusion_reaches_the_backend_once_on_a_partially_rented_split_node(monkeypatch):
     # Arrange — both portions are scored and each records the node-wide Discord exclusion.
     job = _make_job(gpu_count=2, rented_gpu_count=1)
     job.provider_discord_connected = False
     incentive = _build_incentive(job)
-    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
 
     # Act
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
 
     # Assert — one node, one reason
     assert [reason.reason for reason in job.zero_incentive_reasons] == ["provider_discord_not_connected"]
