@@ -2391,7 +2391,9 @@ def _encrypted_volume_files_check(container: str) -> str:
         f"p=$(/usr/bin/docker inspect --format '{{{{.State.Pid}}}}' {name}) || exit 3; d=/proc/$p/root{_LIUM_CIPHER_MOUNT}; "
         # a link would resolve against the host's root here, not the pod's: one the check cannot follow is unknown
         "{ [ \"$p\" != 0 ] && [ -d \"$d\" ] && [ ! -L \"$d\" ]; } || exit 4; r=missing:; "
-        "for f in gocryptfs.conf gocryptfs.diriv; do [ -L \"$d/$f\" ] && exit 4; [ -f \"$d/$f\" ] || r=\"$r $f\"; done; "
+        # present is not enough: gocryptfs reads both at mount, so a file whose read fails leaves the answer unknown
+        "for f in gocryptfs.conf gocryptfs.diriv; do [ -L \"$d/$f\" ] && exit 4; "
+        "if [ -f \"$d/$f\" ]; then cat -- \"$d/$f\" >/dev/null 2>&1 || exit 4; else r=\"$r $f\"; fi; done; "
         "echo \"$r\""
     )
 
@@ -2673,13 +2675,18 @@ class _EditSwap:
         self.copied_to_kept = True
 
     async def _plaintext_mounted(self, container: str) -> bool | None:
-        """Whether the container has a mount at the plaintext path (a stopped one has none); None when that cannot be read."""
+        """Whether the container has a mount at the plaintext path, or its own /lium-cipher gocryptfs mount wherever that
+        sits (a stopped one has none); None when that cannot be read. The kernel lists a mount at the path's target, so a
+        workspace that is a link inside the pod shows its encrypted mount under another path: the mount's source and type
+        name it, not where the link points."""
         if not self.plaintext_path:
             return None
         read = await self._run(
             f"p=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {shlex.quote(container)}) && "
             f"{{ [ \"$p\" = 0 ] && echo unmounted || {{ [ -r /proc/$p/mountinfo ] && awk -v m={shlex.quote(self.plaintext_path.rstrip('/'))} "
-            "'$5 == m {f=1} END {print f ? \"mounted\" : \"unmounted\"}' /proc/$p/mountinfo; }; }"
+            f"-v c={_LIUM_CIPHER_MOUNT} "
+            "'{t=\"\"; s=\"\"; for (i = 7; i < NF; i++) if ($i == \"-\") {t=$(i+1); s=$(i+2); break}} "
+            "$5 == m || (t == \"fuse.gocryptfs\" && s == c) {f=1} END {print f ? \"mounted\" : \"unmounted\"}' /proc/$p/mountinfo; }; }"
         )
         out = (read.stdout or "").strip() if read.exit_status == 0 else ""
         return {"mounted": True, "unmounted": False}.get(out)

@@ -1642,6 +1642,9 @@ _BOTH = {"gocryptfs.conf": "file", "gocryptfs.diriv": "file"}
         ({**_BOTH, "gocryptfs.diriv": "dir_link"}, "4242", (4, "")),
         # a stopped pod has no root to read
         (_BOTH, "0", (4, "")),
+        # present but its read fails: gocryptfs could not read it at mount either, so the park refuses as unchecked
+        ({**_BOTH, "gocryptfs.conf": "unreadable"}, "4242", (4, "")),
+        ({**_BOTH, "gocryptfs.diriv": "unreadable"}, "4242", (4, "")),
     ],
     ids=[
         "both_present",
@@ -1651,6 +1654,8 @@ _BOTH = {"gocryptfs.conf": "file", "gocryptfs.diriv": "file"}
         "dangling_conf_link",
         "diriv_is_link_to_directory",
         "stopped",
+        "conf_unreadable",
+        "diriv_unreadable",
     ],
 )
 def test_the_volume_check_reads_the_files_from_the_host_without_starting_anything_in_the_pod(
@@ -1658,15 +1663,21 @@ def test_the_volume_check_reads_the_files_from_the_host_without_starting_anythin
 ):
     # run against a docker stand-in that answers like dockerd 29 for a sysbox pod with a /var/lib/docker volume, over a
     # real ciphertext dir at the pod's /proc/<pid>/root; `docker exec` fails the way it does on a paused pod
+    import os
     import subprocess
 
     from services.docker_service import _encrypted_volume_files_check
 
+    if "unreadable" in cipher_dir.values() and os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 file, so no read error can be made here")
     root = tmp_path / "proc" / pid / "root" / "lium-cipher"
     root.mkdir(parents=True)
     for name, kind in cipher_dir.items():
         if kind == "file":
             (root / name).write_bytes(b"x")
+        elif kind == "unreadable":
+            (root / name).write_bytes(b"x")
+            (root / name).chmod(0)
         elif kind == "dir":
             (root / name).mkdir()
         elif kind == "dir_link":
@@ -2917,6 +2928,45 @@ def test_the_mount_read_runs_in_a_real_shell(pid, path, out):
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
 
     assert (done.stdout.strip() if done.returncode == 0 else None) == out
+
+
+@pytest.mark.parametrize(
+    ("mountinfo", "out"),
+    [
+        # the workspace path is a link inside the pod: the kernel lists the encrypted mount at the link's target
+        ("40 30 0:50 / /data/ws rw,nosuid shared:9 - fuse.gocryptfs /lium-cipher rw,user_id=0\n", "mounted"),
+        ("40 30 0:50 / /workspace rw - fuse.gocryptfs /lium-cipher rw,user_id=0\n", "mounted"),
+        # a renter's own gocryptfs mount of another dir is not the pod's encrypted volume
+        ("40 30 0:50 / /data/mine rw - fuse.gocryptfs /home/me/cipher rw\n", "unmounted"),
+        ("40 30 0:50 / /data rw - ext4 /dev/sda1 rw\n", "unmounted"),
+    ],
+    ids=["linked_workspace", "workspace", "renters_own_gocryptfs", "no_encrypted_mount"],
+)
+def test_the_mount_read_finds_the_encrypted_mount_wherever_the_workspace_resolves(tmp_path, mountinfo, out):
+    import subprocess
+
+    from services.docker_service import _EditSwap
+
+    (tmp_path / "proc" / "4242").mkdir(parents=True)
+    (tmp_path / "proc" / "4242" / "mountinfo").write_text(mountinfo)
+    swap = _EditSwap(Mock(), "pod_x", {})
+    swap.plaintext_path = "/workspace"
+    commands = []
+
+    async def _record(cmd):
+        commands.append(cmd)
+        return _ssh_result(exit_status=1)
+
+    swap._run = _record
+    asyncio.run(swap._plaintext_mounted("pod_x"))
+    command = (
+        commands[0]
+        .replace("/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x", "echo 4242")
+        .replace("/proc/$p/mountinfo", f"{tmp_path}/proc/$p/mountinfo")
+    )
+    done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+
+    assert (done.returncode, done.stdout.strip()) == (0, out)
 
 
 @pytest.mark.asyncio
