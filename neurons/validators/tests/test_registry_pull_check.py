@@ -113,6 +113,84 @@ def test_a_connection_reset_on_the_way_to_docker_hub_is_unreachable_and_fails(te
     assert "unreachable" in module.FAILING_OUTCOMES
 
 
+# dockerd's own text when the host's DNS or proxy answers ghcr.io with another site's certificate (example names)
+TLS_TEXT = (
+    'Error response from daemon: Get "https://ghcr.io/v2/": tls: failed to verify certificate: '
+    "x509: certificate is valid for *.example.net, example.net, not ghcr.io"
+)
+
+
+def _pull_output(text: str = "") -> str:
+    exit_code = 1 if text else 0
+    return (
+        "lium_pull driver=overlayfs mirrors=[]\nlium_pull cached=no cache=removed\n"
+        f"lium_pull exit={exit_code} seconds=1\n{text}\n"
+    )
+
+
+class _PerImageRunner:
+    """Answers each image's pull with its own output; records which images were pulled."""
+
+    def __init__(self, outputs: dict[str, str]):
+        self.outputs = outputs
+        self.pulled: list[str] = []
+
+    async def run(self, cmd, *, timeout=60, check=False, retryable=True, stdin_text=None):
+        image = next(image for image in self.outputs if image in cmd)
+        self.pulled.append(image)
+        return _ssh_result(self.outputs[image])
+
+
+def test_a_certificate_for_another_host_is_a_tls_error_that_fails():
+    """Regression: an intercepted registry read `other`, no verdict, and the node kept failing renters' logins and pulls."""
+    assert module.classify_pull_error(1, TLS_TEXT) == "tls_error"
+    assert module.classify_pull_error(1, "x509: certificate signed by unknown authority") == "tls_error"
+    assert "tls_error" in module.FAILING_OUTCOMES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ghcr_output", "registry_up", "expect_fail"),
+    [
+        (_pull_output(TLS_TEXT), True, True),  # intercepted ghcr.io: fails on the second reading
+        (_pull_output("received unexpected HTTP status: 503 Service Unavailable"), True, False),  # the registry's 5xx
+        (_pull_output(TLS_TEXT), False, False),  # the validator cannot reach ghcr.io either: no verdict
+        (_pull_output(), True, False),  # both registries pull
+    ],
+    ids=["intercepted", "registry-5xx", "registry-down", "ok"],
+)
+async def test_the_node_must_pull_from_ghcr_too(context_factory, ghcr_output, registry_up, expect_fail):
+    clock = SimpleNamespace(now=1_790_000_000.0)
+    clock.time = lambda: clock.now
+    probed: list[str] = []
+
+    async def registry(url=module.DOCKER_HUB_CONTROL_URL):
+        probed.append(url)
+        return module.DockerHubAnswer(registry_up, "HTTP 401" if registry_up else "ClientConnectorError")
+
+    runner = _PerImageRunner({module.REGISTRY_PULL_IMAGE: _pull_output(), module.GHCR_PULL_IMAGE: ghcr_output})
+    ctx = context_factory(runner=runner, services=build_services(redis=FakeRedis()))
+    check = module.RegistryPullCheck()
+    with (
+        patch.object(module, "time", clock),
+        patch.object(module, "probe_docker_hub", registry),
+        patch.object(module, "_HUB_CONTROL_LOCK", asyncio.Lock()),
+        patch.object(module, "scheduled_pull_offset_seconds", lambda uuid: clock.now % (6 * 3600)),
+        patch.object(module, "_is_rented", lambda ctx: False),
+    ):
+        first = await check.run(ctx)
+        clock.now += 7 * 3600
+        second = await check.run(ctx)
+
+    assert runner.pulled.count(module.GHCR_PULL_IMAGE) == 2
+    assert first.passed
+    assert second.passed is (not expect_fail)
+    if expect_fail:
+        assert second.event.what_we_saw["pull"]["image"] == module.GHCR_PULL_IMAGE
+        assert second.event.what_we_saw["pull"]["outcome"] == "tls_error"
+        assert probed and set(probed) == {"https://ghcr.io/v2/"}
+
+
 def test_a_reset_on_the_daemon_socket_says_nothing_about_the_registry():
     assert module.classify_pull_error(1, "read unix @->/var/run/docker.sock: read: connection reset by peer") == "other"
 
@@ -125,7 +203,7 @@ async def test_resets_fail_the_node_only_twice_in_a_row_and_only_while_the_valid
     clock = SimpleNamespace(now=1_790_000_000.0)
     clock.time = lambda: clock.now
 
-    async def hub():
+    async def hub(url=module.DOCKER_HUB_CONTROL_URL):
         return module.DockerHubAnswer(hub_up, "HTTP 401" if hub_up else "ClientConnectorError")
 
     ctx = context_factory(runner=_Runner(), services=build_services(redis=FakeRedis()))
@@ -147,5 +225,5 @@ async def test_resets_fail_the_node_only_twice_in_a_row_and_only_while_the_valid
         assert first.event.what_we_saw["failures_in_a_row"] == 1
         assert second.passed is False and second.event.what_we_saw["failures_in_a_row"] == 2
     else:
-        assert second.passed and second.event.what_we_saw["no_verdict"] == "docker_hub_down"
+        assert second.passed and second.event.what_we_saw["no_verdict"] == "registry_down"
         assert second.event.what_we_saw["failures_in_a_row"] == 0
