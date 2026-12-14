@@ -614,8 +614,8 @@ async def test_registry_digest_raises_when_the_registry_refuses_this_rent():
         (None, 401, "unreachable", None),
         (401, "hang", "refused", None),  # the fallback running out of the deadline must not hide the refusal
         ("hang", 401, "timeout", None),
-        # the daemon answered the anonymous ask: the dropped connection was recovered, the registry's refusal stands
-        ("reset", 401, "refused", None),
+        # a dropped session is no registry answer: it is retried, never asked anonymously, and a second drop is transport
+        ("reset", 401, "unreachable", "transport"),
         # the connection never came back: still the host's transport failure
         ("reset", "eof", "unreachable", "transport"),
         # refused, then the connection was lost on the anonymous ask: the host's transport failure, not the refusal
