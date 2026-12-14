@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import redis.asyncio as aioredis
+import redis.exceptions
 from payload_models.payloads import GpuResetErrorCode, ResetPodGpuRequest
 from incentive.config import IncentiveConfig
 from incentive.rental_price import RentalPriceIncentive
@@ -935,6 +936,27 @@ async def test_only_a_conclusive_interrupted_reset_check_removes_the_runs_pendin
     marks = [mark["pod_id"] for mark in await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)]
     assert marks == ([POD_ID] if kept else [])
     assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID) is kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [True, False])
+async def test_a_conclusive_check_whose_mark_removal_fails_answers_nothing_and_the_next_check_removes_it(running):
+    # the answer is terminal, so it never goes out with the run's mark left behind to decline the renter's delete
+    service = _redis_service()
+    await _reset_in_progress(service)
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    remove = service.remove_pending_pod
+    with patch.object(service, "remove_pending_pod", AsyncMock(side_effect=redis.exceptions.ConnectionError("blip"))):
+        failed = await _check_interrupted(AsyncMock(return_value=running), service=service, return_value=connection)
+
+    assert failed is None
+    assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID) is True
+
+    with patch.object(service, "remove_pending_pod", remove):
+        checked = await _check_interrupted(AsyncMock(return_value=running), service=service, return_value=connection)
+
+    assert checked == ResetRunCheck(container_running=running)
+    assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID) is False
 
 
 @pytest.mark.asyncio

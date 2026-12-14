@@ -17888,12 +17888,8 @@ class DockerService:
                 executor_info, private_key, payload.container_name, payload.local_volume_path or ""
             ) not in (0, 2):
                 return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
-            return GpuResetReport(ok=True, container_restarted=running)
-
-        async def retire_the_runs_mark(report: GpuResetReport | None, default_extra: dict) -> None:
-            # conclusive only: no step of the run is active, so its leftover mark would just decline the pod's delete
-            if report is None or not report.ok:
-                return
+            # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
+            # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
             try:
                 await self.redis_service.remove_pending_pod(
                     payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND
@@ -17902,6 +17898,8 @@ class DockerService:
                 logger.warning(
                     _m("Interrupted GPU reset mark not removed", extra=get_extra_info({**default_extra, "error": str(exc)}))
                 )
+                return GpuResetReport(ok=False, detail="the interrupted run's pending mark was not removed")
+            return GpuResetReport(ok=True, container_restarted=running)
 
         report: GpuResetReport = await self._pod_gpu_operation(
             payload,
@@ -17914,7 +17912,6 @@ class DockerService:
             operate=operate,
             failed=lambda detail: GpuResetReport(ok=False, detail=detail),
             gpu_uuids=payload.gpu_uuids,
-            after=retire_the_runs_mark,
         )
         return ResetRunCheck(container_running=report.container_restarted) if report.ok else None
 

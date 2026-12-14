@@ -286,14 +286,11 @@ async def test_a_claim_without_the_lead_ends_at_once_and_claims_and_runs_nothing
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "error",
-    [TypeError("eval() takes 6 positional arguments but 7 were given"), redis.exceptions.ResponseError("OOM")],
-)
+@pytest.mark.parametrize("error", [TypeError("eval() takes 6 positional arguments but 7 were given")])
 async def test_a_claim_that_fails_with_a_non_transient_error_is_tried_once_and_answered_not_run(
     client, monkeypatch, error
 ):
-    # only a connection or timeout error is retried; any other fails the same way, so the command is answered failed
+    # a fault in the claim's own code fails the same way on every resend, so the command is answered failed, never run
     service = client.miner_service.redis_service
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0.001)
     calls = []
@@ -317,8 +314,20 @@ async def test_a_claim_that_fails_with_a_non_transient_error_is_tried_once_and_a
 
 
 @pytest.mark.asyncio
-async def test_a_redis_error_on_the_claim_is_retried_and_a_lead_refusal_then_ends_it_without_a_run(client, monkeypatch):
-    # a Redis error is retried (the claim may have landed with its reply lost); the lead refusal is never retried
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionError("redis down"),
+        # a server rejection is recoverable too: answering it "not run" would be contradicted when a resend runs it
+        redis.exceptions.ResponseError("OOM command not allowed when used memory > 'maxmemory'"),
+        redis.exceptions.BusyLoadingError("Redis is loading the dataset in memory"),
+    ],
+)
+async def test_a_redis_error_on_the_claim_is_retried_and_a_lead_refusal_then_ends_it_without_a_run(
+    client, monkeypatch, error
+):
+    # a Redis error is retried with the same claim (its owner token too: one that landed with its reply lost is found
+    # this run's), never answered first; the lead refusal is never retried
     service = client.miner_service.redis_service
     await service.redis.set(LEAD_KEY, "new-leader")
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0.001)
@@ -327,15 +336,17 @@ async def test_a_redis_error_on_the_claim_is_retried_and_a_lead_refusal_then_end
     async def redis_fails_once(*args):
         calls.append(args)
         if len(calls) == 1:
-            raise ConnectionError("redis down")
+            raise error
         return await claim(*args)
 
     service.claim_backend_command = redis_fails_once
 
     assert await asyncio.wait_for(client.miner_driver(request()), 30) is None  # hang guard only
 
-    assert len(calls) == 2
+    assert len(calls) == 2 and calls[0] == calls[1]
     client.miner_service.handle_container.assert_not_awaited()
+    client.miner_service._handle_container_error.assert_not_called()
+    assert not client.message_queue
 
 
 @pytest.mark.asyncio

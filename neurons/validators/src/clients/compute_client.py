@@ -1216,13 +1216,14 @@ class ComputeClient:
                     extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
                 ))
                 return None
-            except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, ConnectionError, TimeoutError):
-                # never run unclaimed: the claim may have landed with its reply lost, and the same claim again finds it
-                # this run's, so its answer is stored for a resend to replay
+            except (redis.exceptions.RedisError, ConnectionError, TimeoutError):
+                # any Redis failure, a server rejection (OOM, busy, read-only) included, is recoverable: never answered
+                # here, since a resend would then run what was answered not run. Retried with the same claim and owner
+                # token: one that landed with its reply lost is found this run's, so its answer is stored for a resend
                 logger.exception("Failed to claim backend command %s; retrying", command_id)
             except Exception:
-                # not transient (a code, script or OOM error): not retried and not run, but answered, so the backend
-                # never waits on a command with no outcome
+                # a fault in the claim's own code fails the same way on every resend: not retried and not run, but
+                # answered, so the backend never waits on a command with no outcome
                 logger.exception("Backend command %s not run: its claim failed", command_id)
                 await self._reply_not_started(
                     job_request, "The validator could not record the request; nothing was changed. Please try again.",
