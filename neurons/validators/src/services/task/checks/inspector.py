@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import shlex
 import time
 from dataclasses import replace
 from typing import Any
@@ -8,6 +9,7 @@ from typing import Any
 from core.utils import _m, get_extra_info
 from services.const import SECONDS_PER_BLOCK
 from services.inspector_validation_service import InspectorValidationResponse
+from services.redis_service import RENTAL_PROBE_PODS_PREFIX
 
 from core.config import settings
 
@@ -134,8 +136,8 @@ class InspectorRentedCheck:
             findings,
             rented_pod_ids=[p.pod_id for p in rented_pods],
             sensor_attested=sensor_attested,
-            off_platform_names=await _never_lium_pods(
-                ctx, unmatched_pod_names(findings, [p.pod_id for p in rented_pods])
+            off_platform_names=await _off_platform_names(
+                ctx, unmatched_pod_names(findings, [p.pod_id for p in rented_pods]), rented_pods
             ),
         )
         if verdict.provider_origin:
@@ -306,20 +308,51 @@ class InspectorRentedCheck:
         )
 
 
-async def _never_lium_pods(ctx: Context, names: set[str]) -> set[str]:
-    """The pod-named containers that were never a Lium pod: the name holds no pod id, or the backend has no
-    pod and no rental under it. A pod the backend knows, anywhere, and no answer keep the finding a
-    provider finding; past the first few names nothing more is asked, so a flood of names stays one too."""
+async def _off_platform_names(ctx: Context, names: set[str], rented_pods: list[RentedPod]) -> set[str]:
+    """The pod-named containers shown never to have been a Lium pod on this executor. Both must hold: every rented
+    pod here is present under its own name, and the name holds no pod id, or the id is neither a probe this
+    validator recorded on the executor nor a pod the backend ever had here. Any missing, failed or unclear answer
+    keeps the finding a provider finding, as without this check; past the first few names nothing more is asked."""
+    if not names or not await _rented_pods_present(ctx, rented_pods):
+        return set()
+    try:
+        recorded = await ctx.services.redis.hgetall(f"{RENTAL_PROBE_PODS_PREFIX}{ctx.executor.uuid}") or {}
+    except Exception:
+        logger.warning(_m("INSPECTOR_PROBE_RECORD_UNREADABLE", extra=get_extra_info(ctx.default_extra)), exc_info=True)
+        return set()
+    probe_ids = {raw.decode() if isinstance(raw, bytes) else str(raw) for raw in recorded}
     never: set[str] = set()
     for name in sorted(names)[:_MAX_POD_LOOKUPS]:
         pod_id = lium_pod_uuid(name)
         if pod_id is None:
             never.add(name)
             continue
-        answer = await ctx.services.backend.get_pod_rental_active(pod_id)
-        if answer is not None and (answer.status, answer.executor_id, answer.rental_closed_at) == (None, None, None):
+        if pod_id in probe_ids:
+            continue
+        try:
+            answer = await ctx.services.backend.get_pod_existed_on_executor(pod_id, ctx.executor.uuid)
+        except Exception:
+            continue
+        if answer is not None and answer.existed is False:
             never.add(name)
     return never
+
+
+async def _rented_pods_present(ctx: Context, rented_pods: list[RentedPod]) -> bool:
+    """True only when `docker inspect` shows every rented pod's container under its own name (and under the id the
+    validator created it with, when the backend recorded one). An unclear answer is not presence."""
+    for pod in rented_pods:
+        name = pod.docker_container_name
+        try:
+            result = await ctx.ssh.run(f"/usr/bin/docker inspect -f '{{{{.Id}}}} {{{{.Name}}}}' {shlex.quote(name)}")
+        except Exception:
+            return False
+        fields = str(result.stdout or "").split()
+        if result.exit_status != 0 or len(fields) != 2 or fields[1] != f"/{name}":
+            return False
+        if pod.container_id and not fields[0].startswith(pod.container_id):
+            return False
+    return True
 
 
 async def _record_blind_streak(ctx: Context, outcome: str) -> None:

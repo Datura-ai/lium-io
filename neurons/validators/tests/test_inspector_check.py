@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from helpers import build_context_config, build_services, build_state
-from neurons.validators.src.protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+from helpers import FakeRedis, build_context_config, build_services, build_state
+from neurons.validators.src.protocol.vc_protocol.compute_requests import PodExistedOnExecutorResponse
 from neurons.validators.src.services.const import SECONDS_PER_BLOCK
 from neurons.validators.src.services.inspector_validation_service import (
     InspectorValidationResponse,
@@ -329,81 +329,140 @@ async def test_inspector_check_collector_not_running(context_factory):
 NEVER_A_POD = "3b7ece63-1d2e-4f5a-9b6c-7d8e9f0a1b2c"
 
 
-def _off_platform_case(context_factory, container: str, answer):
+def _ssh(presence: str) -> AsyncMock:
+    """The rented pod `pod_pod-1` as `docker inspect` sees it: under its own name, gone, or no answer."""
+    ssh = AsyncMock()
+    if presence == "unclear":
+        ssh.run.side_effect = TimeoutError()
+    elif presence == "missing":
+        ssh.run.return_value = MagicMock(exit_status=1, stdout="", stderr="Error: No such object: pod_pod-1")
+    else:
+        ssh.run.return_value = MagicMock(exit_status=0, stdout="0123abcd /pod_pod-1\n", stderr="")
+    return ssh
+
+
+def _off_platform_case(
+    context_factory,
+    container: str,
+    *,
+    existed: Any = False,
+    presence: str = "present",
+    probe_ids: tuple[str, ...] = (),
+    redis_failing: bool = False,
+):
     report = {
         **_healthy_report(),
         "findings": [{"kind": "DockerRun", "host": True, "container": container, "command": "docker run alpine"}],
         "summary": {"findings": 1},
     }
-    services = build_services(inspector=DummyInspectorService(InspectorValidationResponse(report=report)))
-    services.backend.get_pod_rental_active.return_value = answer
+    redis = FakeRedis(failing=redis_failing)
+    if probe_ids:
+        redis.hashes["rental_probe_pods:executor-123"] = {pod_id: "miner" for pod_id in probe_ids}
+    services = build_services(inspector=DummyInspectorService(InspectorValidationResponse(report=report)), redis=redis)
+    if isinstance(existed, Exception):
+        services.backend.get_pod_existed_on_executor.side_effect = existed
+    else:
+        services.backend.get_pod_existed_on_executor.return_value = (
+            None if existed is None else PodExistedOnExecutorResponse(existed=existed)
+        )
     ctx = _inspector_context(
-        context_factory, services=services, state=build_state(rented_data=_rented_data("executor-123"))
+        context_factory,
+        services=services,
+        state=build_state(rented_data=_rented_data("executor-123")),
+        ssh=_ssh(presence),
     )
     return ctx, services
 
 
+@pytest.mark.parametrize(
+    "container",
+    ["pod_3b7ece63", f"pod_{NEVER_A_POD}"],
+    ids=["id-is-not-a-pod-id", "no-backend-rows-and-no-probe-record"],
+)
 @pytest.mark.asyncio
-async def test_a_pod_named_container_whose_id_is_not_a_pod_id_is_off_platform_not_malicious(context_factory):
-    ctx, services = _off_platform_case(context_factory, "pod_3b7ece63", PodRentalActiveResponse(active=False))
+async def test_a_pod_named_container_that_was_never_on_this_node_is_off_platform_not_malicious(
+    context_factory, container
+):
+    ctx, services = _off_platform_case(context_factory, container)
 
     result = await InspectorRentedCheck().run(ctx)
 
     assert result.event.reason_code == Msg.CLEAN.reason
     assert result.updates["state"].inspector_event["outcome"] == "CLEAN"
-    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == ["pod_3b7ece63"]
-    services.backend.get_pod_rental_active.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_pod_id_the_backend_never_had_is_off_platform_not_malicious(context_factory):
-    ctx, _ = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", PodRentalActiveResponse(active=False))
-
-    result = await InspectorRentedCheck().run(ctx)
-
-    assert result.event.reason_code == Msg.CLEAN.reason
-    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == [f"pod_{NEVER_A_POD}"]
+    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == [container]
+    if container == f"pod_{NEVER_A_POD}":
+        services.backend.get_pod_existed_on_executor.assert_awaited_once_with(NEVER_A_POD, "executor-123")
 
 
 @pytest.mark.parametrize(
-    "answer",
+    "case",
     [
-        PodRentalActiveResponse(active=False, rental_closed_at=datetime.now(timezone.utc), executor_id="executor-123"),
-        PodRentalActiveResponse(active=True, status="RUNNING", executor_id="another-node"),
-        None,
+        {"probe_ids": (NEVER_A_POD,)},
+        {"existed": True},
+        {"existed": None},
+        {"existed": TimeoutError()},
+        {"redis_failing": True},
+        {"presence": "missing"},
+        {"presence": "unclear"},
     ],
-    ids=["ended-rental-here", "live-pod-elsewhere", "no-answer"],
+    ids=[
+        "left-from-a-probe-of-this-validator",
+        "pod-was-on-this-node-before-a-move",
+        "lookup-failed",
+        "lookup-timed-out",
+        "probe-record-unreadable",
+        "a-rented-pod-is-not-under-its-own-name",
+        "rented-pod-presence-unclear",
+    ],
 )
 @pytest.mark.asyncio
-async def test_a_pod_the_backend_knows_or_cannot_answer_about_stays_a_provider_finding(context_factory, answer):
-    ctx, _ = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", answer)
+async def test_a_pod_named_container_not_shown_to_be_off_platform_stays_a_provider_finding(context_factory, case):
+    ctx, _ = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", **case)
 
     result = await InspectorRentedCheck().run(ctx)
 
     assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
-    assert result.event.what_we_saw["verdict"]["unmatched_containers"] == [f"pod_{NEVER_A_POD}"]
+    verdict = result.event.what_we_saw["verdict"]
+    assert verdict["unmatched_containers"] == [f"pod_{NEVER_A_POD}"]
+    # a container left from a probe is never taken for a rented pod either
+    assert (verdict["affected_pod_ids"], verdict["off_platform_containers"]) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_an_unclear_presence_answer_alone_never_makes_a_round_malicious(context_factory):
+    services = build_services(inspector=DummyInspectorService(InspectorValidationResponse(report=_healthy_report())))
+    ctx = _inspector_context(
+        context_factory,
+        services=services,
+        state=build_state(rented_data=_rented_data("executor-123")),
+        ssh=_ssh("unclear"),
+    )
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.CLEAN.reason
+    ctx.ssh.run.assert_not_awaited()
 
 
 @pytest.mark.parametrize("suffix", ["__prev", "__stopped"])
 @pytest.mark.asyncio
 async def test_the_rented_pods_own_parked_container_is_a_finding_on_that_pod(context_factory, suffix):
-    ctx, services = _off_platform_case(context_factory, f"pod_pod-1{suffix}", None)
+    ctx, services = _off_platform_case(context_factory, f"pod_pod-1{suffix}")
 
     result = await InspectorRentedCheck().run(ctx)
 
     assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
     verdict = result.event.what_we_saw["verdict"]
     assert (verdict["affected_pod_ids"], verdict["off_platform_containers"]) == (["pod-1"], [])
-    services.backend.get_pod_rental_active.assert_not_awaited()
+    services.backend.get_pod_existed_on_executor.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_a_parked_container_of_a_pod_the_backend_knows_stays_a_provider_finding(context_factory):
-    answer = PodRentalActiveResponse(active=True, status="RUNNING", executor_id="another-node")
-    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}__prev", answer)
+async def test_a_parked_container_of_a_pod_that_was_on_this_node_stays_a_provider_finding(context_factory):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}__prev", existed=True)
 
     result = await InspectorRentedCheck().run(ctx)
 
     assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
     assert result.event.what_we_saw["verdict"]["off_platform_containers"] == []
-    services.backend.get_pod_rental_active.assert_awaited_once_with(NEVER_A_POD)
+    services.backend.get_pod_existed_on_executor.assert_awaited_once_with(NEVER_A_POD, "executor-123")

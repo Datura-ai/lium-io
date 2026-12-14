@@ -438,6 +438,11 @@ class PodRentalActiveResponse(BaseModel):
     cleanup_allowed: bool = False
 
 
+class PodExistedOnExecutorResponse(BaseModel):
+    # whether the backend ever had the pod on this executor: its pod row, or any rental of it there
+    existed: bool
+
+
 class PodHostRebootRecoveredResponse(BaseModel):
     recorded: bool
 
