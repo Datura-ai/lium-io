@@ -376,7 +376,7 @@ def log_full_8x_capability_limit(
 def power_cap_incapable(result: JobResult, log_if_cannot_measure: bool = True) -> PowerCapIncapable | None:
     # None whenever the scrape does not PROVE the container cannot cap: a missing or
     # unreadable probe (validator older than DAH-2705, probe error) must never cost a
-    # miner the incentive, so every unknown fails open. log_if_cannot_measure as in _insufficient_disk
+    # miner the incentive, so every unknown fails open. log_if_cannot_measure as in insufficient_disk
     if result.spec is None:
         # no scrape at all: a synthetic or estimated job result, nothing to measure
         return None
