@@ -9761,7 +9761,7 @@ class DockerService:
         # so a non-root pod user could not reopen its own 0600 file; umask=0000 makes
         # s3fs report and check 0777 for every object.
         # s3fs caps an upload at 10,000 parts; its default 10 MB part stops one file at ~97.7 GiB, 30 MB parts allow ~300 GB.
-        # Two parallel parts keep the upload buffer near what the default used (s3fs keeps parallel_count parts in memory).
+        # parallel_count=2 keeps the read prefetch (part size x parallel_count) at 60 MB, near the default 50 MB; transfers move 2 parts at a time instead of 5.
         mount_options: str = "allow_other,umask=0000,multipart_size=30,parallel_count=2"
         if sysbox_subuid_base is not None:
             mount_options = f"{mount_options},uid={sysbox_subuid_base},gid={sysbox_subuid_base}"
