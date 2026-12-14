@@ -1221,8 +1221,13 @@ class ComputeClient:
                 # this run's, so its answer is stored for a resend to replay
                 logger.exception("Failed to claim backend command %s; retrying", command_id)
             except Exception:
-                # not transient (a code or script error): a retry fails the same way, so nothing is claimed or run
+                # not transient (a code, script or OOM error): not retried and not run, but answered, so the backend
+                # never waits on a command with no outcome
                 logger.exception("Backend command %s not run: its claim failed", command_id)
+                await self._reply_not_started(
+                    job_request, "The validator could not record the request; nothing was changed. Please try again.",
+                    FailedContainerErrorCodes.ExceptionError,
+                )
                 return None
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         if existing is not None:
@@ -1348,8 +1353,10 @@ class ComputeClient:
             ok=False,
             # the code an old validator and the backend already read as "the reset's effect on the pod is not known"
             error_code=GpuResetErrorCode.ExecutorUnreachable,
-            container_restarted=result.container_running,
-            detail="interrupted by a validator restart and not run again; the container state is the host's after it",
+            # never confirmed: the run may have ended before its stop, so a running container proves no restart
+            container_restarted=False,
+            detail="interrupted by a validator restart and not run again; the container is now "
+            + ("running" if result.container_running else "stopped"),
             pod_stopped=None,
         ).model_dump_json()
         stored = await self._until_stored(

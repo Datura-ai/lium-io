@@ -4,6 +4,7 @@ from fnmatch import fnmatch
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import redis.exceptions
 
 from clients.compute_client import ComputeClient, OutgoingMessages
 from core.config import settings
@@ -285,15 +286,21 @@ async def test_a_claim_without_the_lead_ends_at_once_and_claims_and_runs_nothing
 
 
 @pytest.mark.asyncio
-async def test_a_claim_that_fails_with_a_code_error_is_tried_once_and_runs_nothing(client, monkeypatch):
-    # only a connection or timeout error is retried: a script or code error fails the same way every time
+@pytest.mark.parametrize(
+    "error",
+    [TypeError("eval() takes 6 positional arguments but 7 were given"), redis.exceptions.ResponseError("OOM")],
+)
+async def test_a_claim_that_fails_with_a_non_transient_error_is_tried_once_and_answered_not_run(
+    client, monkeypatch, error
+):
+    # only a connection or timeout error is retried; any other fails the same way, so the command is answered failed
     service = client.miner_service.redis_service
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0.001)
     calls = []
 
     async def broken_claim(*args):
         calls.append(args)
-        raise TypeError("eval() takes 6 positional arguments but 7 were given")
+        raise error
 
     service.claim_backend_command = broken_claim
 
@@ -301,7 +308,12 @@ async def test_a_claim_that_fails_with_a_code_error_is_tried_once_and_runs_nothi
 
     assert len(calls) == 1
     client.miner_service.handle_container.assert_not_awaited()
-    assert client.message_queue == []
+    # never a create left with no outcome: its own failure reply, matched to its send
+    [reply] = client.message_queue
+    failed = client.miner_service._handle_container_error
+    failed.assert_called_once()
+    assert failed.call_args.args[2] == FailedContainerErrorCodes.ExceptionError
+    assert reply is failed.return_value and reply.command_id == "command"
 
 
 @pytest.mark.asyncio

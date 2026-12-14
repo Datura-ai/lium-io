@@ -431,9 +431,11 @@ async def test_a_connector_start_answers_an_interrupted_reset_once_its_host_show
     await checks_done(client)
 
     [answer] = client.message_queue
+    # a running container proves no restart: the run may have ended before its stop
     assert (answer.ok, answer.error_code, answer.pod_stopped, answer.container_restarted, answer.gpus) == (
-        False, GpuResetErrorCode.ExecutorUnreachable, None, True, []
+        False, GpuResetErrorCode.ExecutorUnreachable, None, False, []
     )
+    assert answer.detail.endswith("the container is now running")
     [check] = [call.args[0] for call in client.miner_service.handle_container.await_args_list]
     assert (check.pod_id, check.container_name, check.miner_address) == ("pod", "container", "127.0.0.1")
     assert BackendCommand.model_validate_json(await kept_answer(client)).responses == [answer.model_dump_json()]
