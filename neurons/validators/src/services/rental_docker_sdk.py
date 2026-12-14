@@ -806,33 +806,63 @@ class RentalDockerSdkClient:
         return await _in_docker_thread(self._read_container_file_sync, container_name, path, max_bytes)
 
     def _read_container_file_sync(self, container_name: str, path: str, max_bytes: int) -> bytes | None:
+        from docker.utils import decode_json_header
+
+        api = self._api_client
         try:
-            stream, stat = self._api_client.get_archive(container_name, path)
+            # not get_archive(): its stream turns the socket's read timeout off, so a daemon that stops sending would
+            # hold this shared Docker thread for good
+            response = api._get(
+                api._url("/containers/{0}/archive", container_name), params={"path": path}, stream=True
+            )
+            api._raise_for_status(response)
         except Exception as exc:
             if _is_docker_not_found_error(exc):
                 return b""
             raise
+        timed_out = threading.Event()
+
+        def end_the_read() -> None:
+            timed_out.set()
+            _end_blocked_read(api._get_raw_response_socket(response))
+
+        # the wall-clock bound: ending the socket wakes a read that is stalled or trickling, whatever its chunking
+        watchdog = threading.Timer(CONTAINER_FILE_READ_DEADLINE_SECONDS, end_the_read)
+        watchdog.daemon = True
+        watchdog.start()
         try:
+            encoded_stat = response.headers.get("X-Docker-Container-Path-Stat")
+            if not encoded_stat:
+                return None
+            stat = decode_json_header(encoded_stat)
             if int(stat.get("mode", 0)) & _GO_FILE_MODE_TYPE or int(stat.get("size", 0)) > max_bytes:
                 return None
             limit = max_bytes + 64 * 1024  # the tar headers (a PAX one for xattrs), padding and end blocks
-            # a trickling stream holds this pool's thread at most this long past one socket read's timeout
-            deadline = time.monotonic() + CONTAINER_FILE_READ_DEADLINE_SECONDS
             data = bytearray()
-            for chunk in stream:
-                data += chunk
-                if len(data) > limit or time.monotonic() > deadline:
+            try:
+                for chunk in response.iter_content(64 * 1024):
+                    data += chunk
+                    if len(data) > limit or timed_out.is_set():
+                        return None
+            except Exception:
+                if timed_out.is_set():
                     return None
-        finally:
-            close = getattr(stream, "close", None)
-            if close is not None:
-                close()
-        with tarfile.open(fileobj=io.BytesIO(bytes(data))) as archive:
-            member = archive.next()
-            if member is None or not member.isreg() or member.size > max_bytes:
+                raise
+            if timed_out.is_set():  # the stream ended because the deadline cut it, not because it was complete
                 return None
-            extracted = archive.extractfile(member)
-            return extracted.read() if extracted is not None else None
+        finally:
+            watchdog.cancel()
+            response.close()
+        # "r:" reads plain tar only (the daemon sends no other): a compressed stream could expand far past `limit`
+        try:
+            with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode="r:") as archive:
+                member = archive.next()
+                if member is None or not member.isreg() or member.size > max_bytes:
+                    return None
+                extracted = archive.extractfile(member)
+                return extracted.read() if extracted is not None else None
+        except tarfile.TarError:
+            return None
 
     async def _exec_in_container_once(self, spec: ContainerExecSpec) -> ContainerExecResult:
         last_restart_error: Exception | None = None
@@ -2618,6 +2648,17 @@ def _pull_moved(progress: dict[str, list]) -> tuple[int, int]:
 
 def _with_default_tag(driver: str) -> str:
     return driver if ":" in driver else f"{driver}:latest"
+
+
+def _end_blocked_read(sock) -> None:
+    """Wake a thread blocked reading this response: a paramiko channel wakes on close(); a TCP or unix socket only on
+    shutdown() (a close() from another thread leaves its recv blocked)."""
+    sock = getattr(sock, "_sock", sock)  # an http socket's SocketIO wraps it
+    with suppress(Exception):
+        if isinstance(sock, socket_module.socket):
+            sock.shutdown(socket_module.SHUT_RDWR)
+        else:
+            sock.close()
 
 
 def _is_docker_not_found_error(exc: Exception) -> bool:

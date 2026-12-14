@@ -2129,9 +2129,17 @@ def _file_archive(content: bytes, name: str = "authorized_keys") -> bytes:
     return buffer.getvalue()
 
 
-def _archive_api(chunks, stat):
+def _archive_api(chunks, stat, sock=None):
+    """The archive request as the client sends it: a streamed GET whose stat rides in a header."""
+    import base64
+    import json
+
+    response = Mock()
+    response.headers = {"X-Docker-Container-Path-Stat": base64.b64encode(json.dumps(stat).encode()).decode()}
+    response.iter_content = Mock(return_value=chunks if not isinstance(chunks, list) else iter(chunks))
     api = Mock()
-    api.get_archive = Mock(return_value=(iter(chunks), stat))
+    api._get = Mock(return_value=response)
+    api._get_raw_response_socket = Mock(return_value=sock or Mock())
     return api
 
 
@@ -2150,8 +2158,7 @@ def test_read_container_file_stops_reading_past_max_bytes():
         while True:
             yield b"\0" * 4096
 
-    api = Mock()
-    api.get_archive = Mock(return_value=(endless(), {"mode": 0o600, "size": 10}))  # a stat that lies about the size
+    api = _archive_api(endless(), {"mode": 0o600, "size": 10})  # a stat that lies about the size
 
     assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
 
@@ -2172,16 +2179,55 @@ def test_read_container_file_refuses_a_file_over_max_bytes_unread():
     assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
 
 
-def test_read_container_file_stops_at_its_deadline(monkeypatch):
-    clock = iter([0.0, 0.0, 1000.0])
-    monkeypatch.setattr(rental_docker_sdk.time, "monotonic", lambda: next(clock))
-    api = _archive_api([b"a" * 10, b"b" * 10], {"mode": 0o600, "size": 20})
+def test_read_container_file_ends_a_stalled_read_at_its_deadline(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(rental_docker_sdk, "CONTAINER_FILE_READ_DEADLINE_SECONDS", 0.05)
+    woken = threading.Event()
+
+    class Channel:  # a paramiko channel: its close() wakes the blocked read
+        def close(self):
+            woken.set()
+
+    def stalled():
+        yield b"a" * 10
+        assert woken.wait(10), "the read was never woken"  # a daemon that stops sending
+        return
+
+    api = _archive_api(stalled(), {"mode": 0o600, "size": 20}, sock=Channel())
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+    api._get.return_value.close.assert_called_once()
+
+
+def test_end_blocked_read_wakes_a_socket_recv():
+    import socket
+    import threading
+
+    reader, writer = socket.socketpair()
+    try:
+        got = []
+        thread = threading.Thread(target=lambda: got.append(reader.recv(1)))
+        thread.start()
+        rental_docker_sdk._end_blocked_read(reader)
+        thread.join(5)
+        assert not thread.is_alive() and got == [b""]
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_read_container_file_refuses_a_compressed_archive():
+    import gzip
+
+    data = gzip.compress(_file_archive(b"ssh-ed25519 AAAAKEY renter\n"))
+    api = _archive_api([data], {"mode": 0o600, "size": 27})
 
     assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
 
 
 def test_read_container_file_missing_holds_nothing():
     api = Mock()
-    api.get_archive = Mock(side_effect=NotFound("no such file"))
+    api._get = Mock(side_effect=NotFound("no such file"))
 
     assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) == b""
