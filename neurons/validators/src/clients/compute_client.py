@@ -1585,15 +1585,33 @@ class ComputeClient:
         new pod and exits 0, instead of being SIGKILLed at the end of the grace holding the lock."""
 
         def on_sigterm() -> None:
+            if self.draining:  # already draining after a lost lead: one drain, one exit
+                return
             task = loop.create_task(self._release_lead_and_exit())
             _sigterm_exits.add(task)
             task.add_done_callback(_sigterm_exits.discard)
 
         loop.add_signal_handler(signal.SIGTERM, on_sigterm)
 
-    async def _release_lead_and_exit(self) -> None:
+    def _hand_back_lead(self, reason: str, exc: BaseException | None = None) -> None:
+        """The lead may be lost (or lapse before it is renewed): another connector can lead now, so this one takes no
+        new command from here on, and lets the commands already running finish and report before it exits."""
+        if self.draining:
+            return
+        self.draining = True  # at once: a command received from here on is never run here
+        logger.error(
+            _m(
+                "Connector lead not renewed; taking no new command and handing the lead back",
+                extra={**get_extra_info(self.logging_extra), "reason": reason, "error": str(exc) if exc else None},
+            )
+        )
+        task = asyncio.get_running_loop().create_task(self._release_lead_and_exit("Lead not renewed"))
+        _sigterm_exits.add(task)
+        task.add_done_callback(_sigterm_exits.discard)
+
+    async def _release_lead_and_exit(self, cause: str = "SIGTERM") -> None:
         extra = get_extra_info(self.logging_extra)
-        logger.info(_m("SIGTERM: finishing in-flight work, then releasing the connector lead", extra=extra))
+        logger.info(_m(f"{cause}: finishing in-flight work, then releasing the connector lead", extra=extra))
         mark_connector_unready()
         self.draining = True
         # the lead is kept through the drain: the new pod's restart sweep, which resumes every recorded create, starts
@@ -1637,18 +1655,23 @@ class ComputeClient:
         )
 
     async def _keep_connector_lead(self, lock: aioredis.lock.Lock) -> None:
-        extra = get_extra_info(self.logging_extra)
+        """Fails closed: once a renewal fails, or the lease would lapse before the next one, another connector may
+        lead, so this one hands the lead back (_hand_back_lead) instead of leading on with a lease it cannot prove."""
+        loop = asyncio.get_running_loop()
+        # from the lead's acquire (just before this task starts); each renewal restarts the lease from its own start
+        lease_ends = loop.time() + CONNECTOR_LEAD_LOCK_TTL_SECONDS
         while True:
             await asyncio.sleep(LEAD_RENEWAL_INTERVAL_SECONDS)
+            started = loop.time()
+            if started >= lease_ends:
+                return self._hand_back_lead("the lease lapsed before its renewal (a stalled loop)")
             try:
-                await lock.reacquire()
-            except redis.exceptions.LockNotOwnedError:
-                # expired in a Redis outage or a stalled loop: lead on if nobody took over, else stop
-                if not await lock.acquire(blocking=False):
-                    logger.error(_m("Another connector took the lead; exiting", extra=extra))
-                    os._exit(1)
+                await asyncio.wait_for(lock.reacquire(), lease_ends - started)
             except Exception as exc:
-                logger.warning(_m("Could not renew the connector lead", extra={**extra, "error": str(exc)}))
+                return self._hand_back_lead("the renewal failed", exc)
+            lease_ends = started + CONNECTOR_LEAD_LOCK_TTL_SECONDS
+            if loop.time() + LEAD_RENEWAL_INTERVAL_SECONDS >= lease_ends:
+                return self._hand_back_lead("the renewal was too slow: the lease would lapse before the next one")
 
     async def fail_creates_cut_off_by_restart_until_done(self) -> None:
         # retried before any new create is accepted: a record left by a failed sweep would keep the

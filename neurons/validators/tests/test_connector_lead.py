@@ -260,6 +260,91 @@ async def test_a_running_driver_finishes_and_a_command_received_during_the_drain
     assert client.miner_drivers.empty()
 
 
+async def _renewal_fails(how: str):
+    if how == "hangs":
+        await asyncio.Event().wait()
+    if how == "lost":
+        raise redis.exceptions.LockNotOwnedError("expired")
+    raise redis.exceptions.ConnectionError("Redis down")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["down", "lost", "hangs"])
+async def test_a_lead_it_cannot_renew_takes_no_new_command_and_lets_the_running_one_finish_and_report(
+    tmp_path, monkeypatch, how
+) -> None:
+    """A Redis outage longer than the lock's TTL lets another connector lead; a command reaching this one then must
+    not run here too (it would run on two runners), while the one already running finishes and reports."""
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
+    outage = asyncio.Event()
+
+    async def reacquire(self):
+        if outage.is_set():
+            return await _renewal_fails(how)
+        # shortcut: fakeredis runs no Lua without lupa (not a dependency); renew with a plain PEXPIRE here
+        await self.redis.pexpire(self.name, int(self.timeout * 1000))
+
+    async def do_release(self, expected_token):
+        raise redis.exceptions.ConnectionError("Redis down")
+
+    monkeypatch.setattr(aioredis.lock.Lock, "reacquire", reacquire)
+    monkeypatch.setattr(aioredis.lock.Lock, "do_release", do_release)
+    exited, codes = _fake_exit(monkeypatch)
+    client = _client(FakeServer())
+    client.miner_service.redis_service.get_backend_command = AsyncMock(
+        side_effect=redis.exceptions.ConnectionError("Redis down")
+    )
+    client.miner_drivers = asyncio.Queue()
+    client.resumed_creates_report = None
+    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace(command_id="cmd-new"))
+    client.miner_driver = MagicMock(side_effect=lambda job_request: asyncio.sleep(0))  # a run here
+    await client.take_connector_lead()
+    finish = asyncio.Event()
+    reported = []
+
+    async def running() -> None:
+        await finish.wait()
+        client.message_queue.append(MagicMock())  # its reply
+        await asyncio.sleep(0.1)
+        reported.append(client.message_queue.pop())  # the send loop sent it
+
+    client.track_in_flight_driver(asyncio.create_task(running()))
+    outage.set()
+    await asyncio.sleep(1.5)  # longer than the lock's TTL: another connector may lead by now
+    await client.handle_message('{"command": 1}')  # a new command reaches the old process
+
+    client.miner_driver.assert_not_called()  # no run here
+    assert client.miner_drivers.empty()
+    assert not exited.is_set()  # the running command is not cut
+    finish.set()
+    await asyncio.wait_for(exited.wait(), 3)
+    assert len(reported) == 1 and not client.message_queue  # it finished and reported
+    assert codes == [0]
+
+
+@pytest.mark.asyncio
+async def test_sigterm_after_a_lost_lead_starts_no_second_drain(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    exited, codes = _fake_exit(monkeypatch)
+    client = _client(FakeServer())
+    hold = asyncio.Event()
+    client.track_in_flight_driver(asyncio.create_task(hold.wait()))
+    client._hand_back_lead("test")
+    loop = asyncio.get_running_loop()
+    client.exit_on_sigterm(loop)
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.sleep(0.1)
+        hold.set()
+        await asyncio.wait_for(exited.wait(), 3)
+        await asyncio.sleep(0.1)
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+    assert codes == [0]  # one drain, one exit
+
+
 @pytest.mark.asyncio
 async def test_the_drain_waits_for_a_reply_being_sent(tmp_path, monkeypatch) -> None:
     """The send loop pops a reply before its send ends: an empty queue is not a sent reply."""
