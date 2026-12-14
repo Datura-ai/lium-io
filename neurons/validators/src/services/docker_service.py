@@ -2545,8 +2545,6 @@ class _EditSwap:
         self.copied_to_kept = False
         # commit_parked read the parked container's cards and not all of them are the pod's now: an undo cannot start it
         self.parked_cards_moved = False
-        # a platform recreate started fresh from the image without the parked layer: the parked container stays
-        self.keep_unused_layer = False
         # the overlay upper dir the last layer read used
         self._upper_dir: str | None = None
         # the plaintext path was mounted when parked (None: unknown); a failed edit restores that, kept or not
@@ -3037,11 +3035,6 @@ class _EditSwap:
                     # the renter's files written while the volume was unmounted live only in this container's layer
                     logger.error(
                         _m("PARKED_CONTAINER_KEPT_VOLUME_UNMOUNTED", extra=get_extra_info({**self.default_extra, "kept_as": self.parked_name}))
-                    )
-                elif self.keep_unused_layer:
-                    # the replacement started without the renter's layer: this container is its only copy
-                    logger.error(
-                        _m("PARKED_CONTAINER_KEPT_LAYER_NOT_STARTED", extra=get_extra_info({**self.default_extra, "kept_as": self.parked_name}))
                     )
                 else:
                     removed = await self._run(f"/usr/bin/docker rm -fv {shlex.quote(self.parked_id)}")
@@ -13854,16 +13847,13 @@ class DockerService:
                     and run_spec.storage_limit_gb * 1024**3 < _KEEP_LAYER_MIN_QUOTA_LEFT_BYTES
                 ):
                     # the commits fill the pod's layer allowance (it died of a full layer) and started from them it
-                    # dies again: a fresh start from the image, the parked container kept with the renter's layer
-                    logger.warning(
-                        _m(
-                            "KEEP_LAYER_LEAVES_NO_QUOTA",
-                            extra=get_extra_info({**default_extra, "layer_bytes": layer_bytes, "parked": edit_swap.parked_name}),
-                        )
+                    # dies again; an empty start beside a kept copy loses that copy at the next park, so refuse like
+                    # the other keep-layer refusals: the undo gives the parked container the pod's name back
+                    current_step = "keep_container_layer"
+                    raise _KeepLayerRefused(
+                        f"[keep_container_layer] the pod's commits hold {layer_bytes} bytes and leave under "
+                        f"{_KEEP_LAYER_MIN_QUOTA_LEFT_BYTES} bytes of its layer quota; the pod was not recreated"
                     )
-                    edit_swap.keep_unused_layer = True
-                    layer_image, layer_bytes = None, 0
-                    run_spec = self._build_rental_container_run_spec(**spec_args)
 
                 logger.info(
                     _m(
@@ -17415,7 +17405,11 @@ class DockerService:
             return self._failed_delete(payload, msg="A create of the pod started during the removal; not confirmed deleted")
         if layer_error is not None:
             log.warning("The pod's layer commits on the node it left are not removed", error=str(layer_error))
-            return self._failed_delete(payload, msg=f"The pod's layer commits on the node it left are not removed: {layer_error}")
+            return self._failed_delete(
+                payload,
+                msg=f"The pod's layer commits on the node it left are not removed: {layer_error}",
+                error_code=FailedContainerErrorCodes.KeptLayerCommitsNotRemoved,
+            )
         log.info("Deleted the container on the node a moved pod left")
         return self._container_deleted(payload)
 

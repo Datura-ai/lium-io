@@ -98,6 +98,9 @@ class FailedContainerErrorCodes(enum.Enum):
     # a ContainerDeleteOnNodeLeftRequest found a container under the pod's name that the left placement did not
     # make, or reached another boot; nothing was deleted
     NotTheNodeLeft = "NotTheNodeLeft"
+    # a ContainerDeleteOnNodeLeftRequest removed the container, but the pod's layer commits (keep_container_layer)
+    # stay on that host because a kept container still uses them
+    KeptLayerCommitsNotRemoved = "KeptLayerCommitsNotRemoved"
     # DAH-6737: the validator's own step left no container of the pod running: not billed, not a host fault
     PodDownNotHostFault = "PodDownNotHostFault"
 

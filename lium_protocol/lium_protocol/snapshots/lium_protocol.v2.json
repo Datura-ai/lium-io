@@ -3119,6 +3119,7 @@
         "ContainerVanished",
         "ExecutorUnreachable",
         "NotTheNodeLeft",
+        "KeptLayerCommitsNotRemoved",
         "PodDownNotHostFault"
       ],
       "title": "FailedContainerErrorCodes",

@@ -160,7 +160,7 @@ async def test_a_failed_commit_refuses_the_recreate_and_keeps_the_parked_contain
 @pytest.mark.asyncio
 async def test_a_failed_run_after_the_commit_removes_the_commit_and_keeps_the_parked_container(svc, monkeypatch):
     # review: the parked container comes back with its own layer, so the commit would be a second copy of it on disk
-    payload = _edit_payload(keep_container_layer=True)
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
     _keep_layer_host(ssh, payload)
     answer = ssh.run.side_effect
@@ -223,7 +223,7 @@ async def test_a_recreate_asking_another_image_never_starts_from_the_parked_laye
 async def test_the_requested_image_is_read_from_the_label_else_from_the_image_it_runs(svc, monkeypatch, labelled, run_image):
     # a flattened sysbox pod runs from lium-flattened:<id>, a recommitted one from its layer image: the label decides;
     # a container from before the label ran from the requested tag itself
-    payload = _edit_payload(keep_container_layer=True)
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
     _keep_layer_host(ssh, payload, labelled=labelled, run_image=run_image or payload.docker_image)
     _patch_happy(svc, monkeypatch, ssh)
@@ -236,7 +236,7 @@ async def test_the_requested_image_is_read_from_the_label_else_from_the_image_it
 
 @pytest.mark.asyncio
 async def test_every_pod_container_is_labelled_with_the_requested_image(svc, monkeypatch):
-    payload = _edit_payload(keep_container_layer=True)
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
     _keep_layer_host(ssh, payload)
     _patch_happy(svc, monkeypatch, ssh)
@@ -419,20 +419,36 @@ async def test_a_bytes_label_that_is_not_a_byte_count_refuses_the_commit_and_kee
 
 
 @pytest.mark.asyncio
-async def test_a_pod_whose_commits_fill_its_layer_quota_starts_fresh_and_keeps_the_parked_container(svc, monkeypatch):
-    # review: a pod that died of a full layer got a 1 MiB quota and could not come back
+async def test_a_pod_whose_commits_fill_its_layer_quota_refuses_the_recreate_and_keeps_the_parked_container(
+    svc, monkeypatch
+):
+    # review: a pod that died of a full layer got a 1 MiB quota and could not come back; an empty start beside a kept
+    # copy lost that copy at the next park, so it is refused like the other keep-layer refusals
     payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
     _keep_layer_host(ssh, payload, written=GIB, earlier=str(19 * GIB))
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker commit" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout="sha256:full\n")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
     _patch_happy(svc, monkeypatch, ssh)
-    name = _pod_name(payload)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    name, parked = _pod_name(payload), _kept(payload)
 
     result = await _run(svc, payload)
 
-    assert isinstance(result, ContainerCreated)
-    assert _started_image(svc) == payload.docker_image
-    assert _storage_limit_gb(svc) == 20
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "keep_container_layer"
+    assert "the pod was not recreated" in result.detail
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
     assert f"/usr/bin/docker rm -fv id-{name}" not in ssh.commands
+    assert "/usr/bin/docker image rm sha256:full 2>/dev/null || true" in ssh.commands
+    assert f"/usr/bin/docker rename {parked} {name}" in ssh.commands
 
 
 @pytest.mark.asyncio
@@ -459,7 +475,7 @@ async def test_the_create_lock_is_kept_alive_through_the_commit(svc, monkeypatch
     # review: the 360 s create lock lapsed during a commit of up to 900 s, before the destructive steps
     monkeypatch.setattr(redis_service_module, "EXECUTOR_CREATE_LOCK_TIMEOUT", 0.03)
     lock = Mock(reacquire=AsyncMock())
-    payload = _edit_payload(keep_container_layer=True)
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
     _keep_layer_host(ssh, payload)
     answer = ssh.run.side_effect

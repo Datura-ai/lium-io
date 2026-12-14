@@ -175,6 +175,8 @@ async def test_a_layer_commit_left_on_the_node_left_is_never_answered_as_deleted
     result = await _delete(docker_service, _payload())
 
     assert isinstance(result, FailedContainerRequest) and "layer commits" in result.msg
+    # the backend holds the pod's removal on this code only, never on a delete that failed for another reason
+    assert result.error_code == FailedContainerErrorCodes.KeptLayerCommitsNotRemoved
     assert len(rm_seen) == 1
 
 

@@ -901,6 +901,9 @@ class FailedContainerErrorCodes(enum.Enum):
     ContainerVanished = "ContainerVanished"
     # a delete for the node a moved pod left found another placement's container or another boot; nothing deleted
     NotTheNodeLeft = "NotTheNodeLeft"
+    # the delete on the node a moved pod left removed the container, but a kept container still uses the pod's layer
+    # commits there; the backend holds the pod's removal only on this
+    KeptLayerCommitsNotRemoved = "KeptLayerCommitsNotRemoved"
     # DAH-6737: our own step (the undo's egress guard refused) left no container of the pod running, as Docker
     # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
     # is ExecutorUnreachable, the host's
