@@ -223,7 +223,7 @@ class FakeRedis:
             if name == "set":
                 key, value = args
                 self.store[key] = value
-                self.ttl[key] = kwargs.get("ex")
+                self.ttl[key] = self.ttl.get(key) if kwargs.get("keepttl") else kwargs.get("ex")
             elif name == "delete":
                 (key,) = args
                 self.store.pop(key, None)

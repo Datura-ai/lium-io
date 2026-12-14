@@ -436,8 +436,8 @@ class RedisWrites:
         self.read.update(read)
         return self
 
-    def set(self, key: str, value: str, ex: int | None = None) -> "RedisWrites":
-        self.ops.append(RedisWrite("set", (key, value), {"ex": ex}))
+    def set(self, key: str, value: str, ex: int | None = None, keepttl: bool = False) -> "RedisWrites":
+        self.ops.append(RedisWrite("set", (key, value), {"keepttl": True} if keepttl else {"ex": ex}))
         return self
 
     def delete(self, key: str) -> "RedisWrites":

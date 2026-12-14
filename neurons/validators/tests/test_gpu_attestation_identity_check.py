@@ -374,6 +374,34 @@ async def test_a_reanchor_handed_no_pins_meets_the_binding_both_ways(key, value,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True])
+async def test_a_contradicted_proof_entry_is_dropped_by_the_check_when_a_later_check_ends_the_cycle(
+    context_factory, enforce
+):
+    from services.redis_service import anchor_holder, gpu_identity_attested_key, gpu_identity_pass_key
+
+    ca = FakeCa()
+    a, b, c = ca.card(), ca.card(), ca.card()
+    service = _service()
+    gpus = ("GPU-a", "GPU-b")
+    first = _ctx(context_factory, ca, lambda n: [_row("GPU-a", a, n), _row("GPU-b", b, n)], gpus=gpus, redis=service)
+    assert (await _run(first, ca, enforce=enforce, anchor=True)).passed is True
+    holder = anchor_holder(first.miner_hotkey, str(first.executor.uuid))
+    proof_key = gpu_identity_attested_key(holder)
+    before = json.loads(await service.redis.get(proof_key))
+    ttl = await service.redis.ttl(proof_key)
+    pass_mark = await service.redis.get(gpu_identity_pass_key(holder))
+    assert set(before) == {"gpu-a", "gpu-b"}
+    # the next cycle verifies another card under GPU-b, then a later check raises: no record write follows
+    again = _ctx(context_factory, ca, lambda n: [_row("GPU-a", a, n), _row("GPU-b", c, n)], gpus=gpus, redis=service)
+    await _run(again, ca, enforce=enforce)
+    # the contradicted entry is gone; nothing renewed: the other entry keeps its expiry, the key its TTL
+    assert json.loads(await service.redis.get(proof_key)) == {"gpu-a": before["gpu-a"]}
+    assert 0 < await service.redis.ttl(proof_key) <= ttl
+    assert await service.redis.get(gpu_identity_pass_key(holder)) == pass_mark
+
+
+@pytest.mark.asyncio
 async def test_an_eight_gpu_node_reads_and_writes_in_three_redis_round_trips(context_factory):
     # Each Redis call waits on the validator-wide lock; one per key kept multi-GPU nodes minutes in this check.
     # Counted on FakeRedis, where write_atomically is one call; the real write adds its WATCH and re-read, which hold

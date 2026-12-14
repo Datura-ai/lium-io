@@ -9,6 +9,7 @@ import logging
 import re
 import secrets
 import shlex
+import time
 from functools import cache
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from services.redis_service import (
     VERIFIED_JOB_COUNT_KEY,
     ReadChanged,
     RedisWrites,
+    _proof,
     pin_spellings,
     anchor_holder,
     anchor_uuids,
@@ -629,6 +631,18 @@ class GpuAttestationIdentityCheck:
                 # the pass mark and proof that keep the node holding its cards are not written here: the anchor write
                 # renews them, in its own transaction, only when this check and HardwareIdentityCheck both passed
                 writes = RedisWrites()
+                # an own proof entry this cycle's verified identity contradicts proves nothing: dropped here, in the
+                # watched read's transaction, so a later check failing the cycle (no record write) cannot keep it.
+                # Nothing is renewed: the other entries keep their expiries, the key its TTL
+                own_proof_key = gpu_identity_attested_key(own)
+                own_proof = stored[own_proof_key]
+                contradicted = {u for u, i in _proof(own_proof, time.time()).items() if attested_ids.get(u, i) != i}
+                if contradicted:
+                    writes.set(
+                        own_proof_key,
+                        json.dumps({u: e for u, e in json.loads(own_proof).items() if u not in contradicted}),
+                        keepttl=True,
+                    )
                 # a node under a finding cannot rewrite its per-card pins, nor can a set the anchor write refuses (a filler
                 # UUID, or a card another node holds, in shadow too): its pins would land on the holder's card. The pins
                 # are handed to the anchor write (key -> [as read here, new value]), which commits them only with a
