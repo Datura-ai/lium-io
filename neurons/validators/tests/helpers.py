@@ -169,13 +169,16 @@ class FakeRedis:
         self.recheck_requests.append(executor_id)
         return True
 
-    async def set(self, key: str, value: str, ex: int | None = None):
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
         self._touch()
         if isinstance(ex, float):
             raise redis.exceptions.DataError("ex must be datetime.timedelta or int")  # as redis-py does
         self._set_hook(key)
+        if nx and key in self.store:
+            return False
         self.store[key] = value
         self.ttl[key] = ex
+        return True
 
     async def pttl(self, key: str) -> int:
         self._touch()

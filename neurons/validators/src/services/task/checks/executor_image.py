@@ -104,8 +104,12 @@ class ExecutorImageCheck:
         else:
             passed = is_rented
             impact = None  # the OUTDATED templates carry their own impact
+            remediation = outdated_image_remediation(report.expected_ref, report.status.value)
             if report.status is ImageVerdict.UNOFFICIAL:
                 template = Msg.UNOFFICIAL
+                if report.observed_digest is None:
+                    # same verdict, but nothing showed a mismatch: the scrape could not bind the executor's container
+                    template, remediation = Msg.UNVERIFIED, None
                 if is_rented:
                     impact = "Rental can continue, but no incentive until the image is official"
                 else:
@@ -118,7 +122,7 @@ class ExecutorImageCheck:
                 check_id=self.check_id,
                 what=what,
                 impact=impact,
-                remediation=outdated_image_remediation(report.expected_ref, report.status.value),
+                remediation=remediation,
                 extra={"executor_image_status": report.status.value},
             )
         return CheckResult(

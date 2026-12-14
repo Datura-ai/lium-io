@@ -309,3 +309,32 @@ async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_ke
         ssh_client=MagicMock(run=run), pod_id="pod-1", default_extra={}, unless_create_runs=True
     )
     assert len(ran) == registers_after + 2  # no create: both go
+
+
+@pytest.mark.asyncio
+async def test_a_create_the_delete_cancelled_never_keeps_the_build_artifacts(docker_service):
+    # its abort may outlast the delete's wait and exit without its own removal: nothing else removes them
+    executor = ("miner-a", "executor-a")
+    ran: list[str] = []
+
+    async def run(command: str, check: bool = False):
+        ran.append(command)
+
+    with inflight_creates.track("pod-1", executor):
+        assert inflight_creates.cancel("pod-1", executor)
+        await docker_service._cleanup_custom_build_artifacts(
+            ssh_client=MagicMock(run=run), pod_id="pod-1", default_extra={}, unless_create_runs=True
+        )
+
+    assert len(ran) == 2
+
+
+def test_overlapping_node_left_deletes_each_see_the_creates_started_in_their_block():
+    # the lists start equal: the inner block leaving must not take the outer block's list with it
+    executor = ("miner-a", "executor-a")
+    with inflight_creates.watch_starts("pod-1", executor) as outer:
+        with inflight_creates.watch_starts("pod-1", executor):
+            pass
+        with inflight_creates.track("pod-1", executor):
+            pass
+        assert outer

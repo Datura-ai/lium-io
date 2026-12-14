@@ -466,6 +466,15 @@ def test_the_storage_driver_reaches_the_backend_under_its_model_name():
     assert normalize_liumd_specs({"data_store_driver": "overlayfs"}) == {"docker_storage_driver": "overlayfs"}
 
 
+def test_normalization_keeps_what_each_volume_stores_beside_its_host_held_size():
+    # DAH-8014: a preallocated /root volume's host-held size is its whole allotment; the pod page reads the stored bytes
+    raw = {"data_hard_disk": {"hard_disk_by_volume": {"volume_a": 372}, "hard_disk_stored_by_volume": {"volume_a": 2}}}
+
+    normalized = normalize_liumd_specs(raw)
+
+    assert normalized["hard_disk"] == {"by_volume": {"volume_a": 372}, "stored_by_volume": {"volume_a": 2}}
+
+
 LIUMD_ONLY_HOST_MEMORY = {
     "hm_kreclaimable_kb": 3000000,
     "hm_sunreclaim_kb": 700000,

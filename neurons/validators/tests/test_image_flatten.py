@@ -130,7 +130,10 @@ async def test_the_no_disk_refusal_names_the_shortfall_when_measured(stderr, sho
     if short_gb is None:
         assert exc.value.renter_sentence == FLATTEN_NO_DISK_RENTER_SENTENCE and exc.value.short_bytes is None
     else:
-        assert exc.value.renter_sentence.endswith(f"({short_words}); use a smaller image or one with fewer layers")
+        assert f"({short_words})" in exc.value.renter_sentence
+        # the route that works is another node that needs no copy; a bigger disk grows the pod's too, so never offered
+        assert "another node, which may run the image without that copy" in exc.value.renter_sentence
+        assert "bigger" not in exc.value.renter_sentence
         assert exc.value.short_bytes == short_gb * 1024**3
     assert 'echo "flatten avail=$avail" >&2' in ssh.run.await_args_list[-1].args[0]
 
@@ -912,6 +915,68 @@ async def test_flatten_copy_bytes_before_docker_29_8_budgets_the_listed_size(ver
         return
     got = await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang")
     assert got == 2 * image_flatten.listed_size_bytes("30GB") + FLATTEN_DISK_MARGIN_BYTES
+
+
+_CONTAINERD_STATUS = '[["driver-type","io.containerd.snapshotter.v1"]]'
+_OVERLAY2_STATUS = '[["Backing Filesystem","extfs"],["Supports d_type","true"]]'
+
+
+def _sysbox(version: str) -> str:
+    return f"sysbox-runc\n\tedition: \tCommunity Edition (CE)\n\tversion: \t{version}\n\tcommit: \tabc\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "store, docker_version, listed, expected",
+    [
+        # containerd store with Sysbox 0.7+: starts the image as is, so no copy room and no size read (the
+        # unreadable size on Docker < 29.8 used to stop the create)
+        (_CONTAINERD_STATUS + "\n" + _sysbox("0.7.2"), "29.4.3\n", "", None),
+        (_CONTAINERD_STATUS + "\n" + _sysbox("0.7.0"), "29.8.0\n", "", None),
+        # containerd store with an older Sysbox: still copies
+        (_CONTAINERD_STATUS + "\n" + _sysbox("0.6.6"), "29.8.0\n", "", "copy"),
+        (_CONTAINERD_STATUS + "\n" + _sysbox("0.6.6"), "29.4.3\n", "", "unreadable"),
+        # overlay2 with Docker below 29.8, even on Sysbox 0.7: still copies
+        (_OVERLAY2_STATUS + "\n" + _sysbox("0.7.2"), "29.4.3\n", "", "copy"),
+        # docker info or the Sysbox version unreadable: keeps the copy as before
+        (RuntimeError("ssh"), "29.8.0\n", "", "copy"),
+        (_CONTAINERD_STATUS + "\n", "29.8.0\n", "", "copy"),
+        ("not json\n" + _sysbox("0.7.2"), "29.8.0\n", "", "copy"),
+    ],
+)
+async def test_flatten_copy_bytes_skips_the_copy_only_where_the_node_starts_the_image_as_is(
+    store, docker_version, listed, expected
+):
+    driver = "overlay2" if _OVERLAY2_STATUS in str(store) else "overlayfs"
+
+    async def run(command, **kwargs):
+        if "{{json .DriverStatus}}' && " in command:
+            if isinstance(store, Exception):
+                raise store
+            return Mock(stdout=store)
+        if command.startswith("/usr/bin/docker version"):
+            return Mock(stdout=docker_version)
+        if command.startswith("/usr/bin/docker image ls"):
+            return Mock(stdout=listed)
+        if "--format" in command:
+            return Mock(stdout=f"{_GIB24} {_MANY} sha256:abc\n{driver}\n")
+        return Mock(exit_status=1)
+
+    if expected == "unreadable":
+        with pytest.raises(image_flatten.FlattenSizeUnreadable):
+            await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang")
+        return
+    got = await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang")
+    if expected is None:
+        assert got is None
+    else:
+        assert got == (1 if driver == "overlay2" else 2) * _GIB24 + FLATTEN_DISK_MARGIN_BYTES
+
+
+def test_the_image_store_read_runs_the_host_sysbox_runc():
+    command = image_flatten.node_image_store_command()
+    assert command.startswith("/usr/bin/docker info --format '{{json .DriverStatus}}' && nsenter -t 1 -m -- sh -c ")
+    assert "/usr/bin/sysbox-runc" in command and "--version" in command
 
 
 @pytest.mark.asyncio
