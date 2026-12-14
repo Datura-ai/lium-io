@@ -409,6 +409,7 @@ class FileEncryptService:
             'hard_disk_data_root_free': "",
             'hard_disk_by_container': "",
             'hard_disk_by_volume': "",
+            'hard_disk_stored_by_volume': "",
             'hard_disk_unsized_containers': "",
             'data_os': "",
             'data_kernel': "",
