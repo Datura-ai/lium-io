@@ -3,7 +3,9 @@ SplitDiskCheck lists (`specs.split_disk`: none while the host is under the free-
 per-split port rule (DAH-3698)."""
 
 import pytest
+from incentive import rental_limits
 from incentive.miner_incentive_log import ZeroIncentiveReason
+from incentive.split_portions import expand_split_portions
 from services.task.checks.disk_space import SplitDiskCheck
 from tests.test_disk_space_check import _split_state
 from tests.test_split_remainder_port_floor import MINER_HOTKEY, _build_incentive, _make_job, _reason_codes, _score_split
@@ -63,9 +65,9 @@ async def test_scoring_pays_exactly_the_gpus_the_listing_offers(context_factory,
     job = _make_job(available_port_count=8, gpu_count=8, rented_gpu_count=1, min_count=2)
     job.spec["split_disk"] = sizing
     incentive = _build_incentive(job)
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
-    limited = incentive._disk_limited_remainder(remainder)
+    limited = rental_limits.disk_limited_remainder(remainder)
 
     assert sizing["listable_gpu_count"] == listed
     assert remainder.gpu_count - (limited.unpaid_gpu_count if limited else 0) == sizing["listable_gpu_count"]

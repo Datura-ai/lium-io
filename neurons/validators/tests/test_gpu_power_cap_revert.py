@@ -24,8 +24,8 @@ from core.config import settings
 from core.miner_wave import SettledWave
 from core.validator import Validator
 from incentive.config import IncentiveConfig
+from incentive.rental_limits import NCU_PROFILING_UNRESTRICTED
 from incentive.scoring import calculate_incentive
-from incentive.rental_price import NCU_PROFILING_UNRESTRICTED
 from payload_models.payloads import GpuPowerLimit
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.const import DEFAULT_JOB_OWNER_LIUM

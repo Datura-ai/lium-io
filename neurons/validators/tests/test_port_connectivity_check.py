@@ -40,6 +40,8 @@ from neurons.validators.src.services.task.pipeline import CheckResult, Pipeline
 from neurons.validators.src.services.task.service import TaskService
 
 from core.config import settings
+from incentive import rental_limits
+from incentive.split_portions import expand_split_portions
 from tests.helpers import build_context_config, build_services, build_state
 from tests.test_container_download_speed_check import FakeRunner
 from tests.test_host_disk import output as pressure_output
@@ -1154,7 +1156,6 @@ async def test_an_idle_node_defers_once_in_a_row(context_factory, monkeypatch):
 async def test_a_replayed_memory_keeps_the_listing_but_never_pays_free_gpus_across_the_deferral_cadence(context_factory, monkeypatch):
     """Review on #1964: three deferrals then one briefly healthy forced check, repeated. Only the forced
     check's own measurement reaches the free GPUs' idle pay; the rental stays, and so does the listing (DAH-5851)."""
-    from incentive.rental_price import RentalPriceIncentive
 
     from neurons.validators.src.services.task.checks.port_count import PortCountCheck
     from tests.test_split_remainder_port_floor import MINER_HOTKEY, _build_incentive, _make_job
@@ -1174,8 +1175,8 @@ async def test_a_replayed_memory_keeps_the_listing_but_never_pays_free_gpus_acro
         incentive = _build_incentive(
             _make_job(spec=counted.updates["state"].specs, gpu_count=8, rented_gpu_count=1, is_rented=True)
         )
-        incentive._expand_partially_rented_split_results()
-        limited = RentalPriceIncentive._port_limited_remainder(incentive.job_results[MINER_HOTKEY][1])
+        expand_split_portions(incentive.job_results)
+        limited = rental_limits.port_limited_remainder(incentive.job_results[MINER_HOTKEY][1])
         unpaid.append(limited.unpaid_gpu_count if limited else 0)
         flagged.append(limited.port_check_deferred if limited else None)
 

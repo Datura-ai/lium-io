@@ -17,6 +17,7 @@ from payload_models.payloads import GpuResetErrorCode, ResetPodGpuRequest
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from incentive.split_portions import expand_split_portions
 from tests.helpers import scoring_rates
 from services.docker_service import DockerService
 from core.config import settings
@@ -297,7 +298,7 @@ async def test_a_carried_split_node_keeps_only_its_rented_gpus_in_the_mining_poo
     assert carried.carried_for_renter_gpu_reset is True
     assert (carried.is_rented, carried.gpu_count, carried.rented_gpu_count) == (True, 8, 4)
     incentive = RentalPriceIncentive(IncentiveConfig(), scoring_rates(), job_results, {"NVIDIA H200": 8}, policy=ScoringPolicy.current())
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     assert [(result.is_rented, result.gpu_count) for result in job_results[RENTAL_OWNER]] == [(True, 4), (False, 4)]
 
 

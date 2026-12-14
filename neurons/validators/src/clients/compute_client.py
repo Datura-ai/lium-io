@@ -92,11 +92,12 @@ from websockets.asyncio.client import ClientConnection
 from core.config import settings
 from core.utils import _m, get_extra_info
 from clients.subtensor_client import SubtensorClient
+from incentive.estimates import estimate_executor
+from incentive.rental_models import ExecutorEstimateParams, RentalPriceSnapshot
 from services.docker_service import create_steps_after_reply, executor_key, inflight_creates
 from services.gpu_reset import renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
 from services.container_service import _KEY_REMOVALS_AFTER_STOP_RETRY, ContainerService
 from services.task.event_report_fit import MAX_FRAME_BYTES
-from incentive.rental_price import ExecutorEstimateParams, RentalPriceSnapshot, estimate_executor
 from services.redis_service import (
     BackendCommand,
     DUPLICATED_MACHINE_SET,

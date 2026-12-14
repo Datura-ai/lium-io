@@ -2,6 +2,7 @@
 
 import pytest
 
+from incentive import rental_limits
 from tests.test_every_zero_incentive_reason import _codes, _idle_full_8x, _incentive
 
 GIB_KB = 1024**2
@@ -57,7 +58,7 @@ def test_a_scrape_without_ram_fails_open_and_says_so(caplog):
 @pytest.mark.parametrize("vram", [32, 48, 80, 141, 21])
 def test_the_ram_the_rejection_names_earns_idle_pay(vram):
     # 32 GB VRAM: 16/1.05 = 15.238 rounded to nearest named 15.2 GB, which the gate still rejected
-    measured = _incentive()._insufficient_ram(_node(1, vram, 8))
+    measured = rental_limits.insufficient_ram(_node(1, vram, 8))
 
     result = _incentive().calculate_executor_score(_node(1, vram, measured.required_ram_gb))
 
