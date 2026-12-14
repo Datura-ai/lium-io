@@ -202,6 +202,17 @@ VERIFIED_PORTS_PREFIX = "verified_ports"
 # DAH-6376: external ports a port check is probing on an executor, and ports a pod was just given there
 PROBE_HELD_PORTS_PREFIX = "probe_held_ports"
 POD_PORTS_PENDING_PREFIX = "pod_ports_pending"
+
+
+def _pending_port_member(port: int, pod_id: str) -> str:
+    return f"{port}:{pod_id}" if pod_id else str(port)
+
+
+def _parse_pending_port_member(member: bytes | str) -> tuple[int, str]:
+    """(port, pod id); a member written before pod ids (a bare port) has no pod."""
+    port, _, pod_id = (member.decode() if isinstance(member, bytes) else member).partition(":")
+    return int(port), pod_id
+
 # DAH-5244: one key per executor counting port checks deferred in a row (":shadow" for the simulated count).
 DISK_PRESSURE_DEFERRALS_PREFIX = "disk_pressure_deferrals"
 # One key per executor: when this validator first found it without its recommended default image
@@ -884,21 +895,32 @@ class RedisService:
     async def probe_held_ports(self, executor_id: str) -> set[int]:
         return {int(port) for port in await self.redis.smembers(f"{PROBE_HELD_PORTS_PREFIX}:{executor_id}")}
 
-    async def record_pending_pod_ports(self, executor_id: str, external_ports: list[int], ttl_seconds: int) -> None:
+    async def record_pending_pod_ports(
+        self, executor_id: str, external_ports: list[int], ttl_seconds: int, pod_id: str = ""
+    ) -> None:
         """A pod was just given these external ports; the backend's rental list may not show them yet.
-        Each port expires on its own (sorted-set score = expiry time), so a later pod never extends an earlier one's."""
+        Each port expires on its own (sorted-set score = expiry time), so a later pod never extends an earlier one's.
+        A member is `port:pod_id`, so the pod's own create skips none of them and its pending mark's removal frees them."""
         if not external_ports:
             return
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         expires_at = time.time() + ttl_seconds
-        await self.redis.zadd(key, {str(port): expires_at for port in external_ports})
+        await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
         await self.redis.expire(key, ttl_seconds)
 
-    async def pending_pod_ports(self, executor_id: str) -> set[int]:
+    async def pending_pod_ports(self, executor_id: str, exclude_pod: str = "") -> set[int]:
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         now = time.time()
         await self.redis.zremrangebyscore(key, "-inf", now)
-        return {int(port) for port in await self.redis.zrangebyscore(key, now, "+inf")}
+        members = map(_parse_pending_port_member, await self.redis.zrangebyscore(key, now, "+inf"))
+        return {port for port, pod in members if not (exclude_pod and pod == exclude_pod)}
+
+    async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
+        """The pod's create ended: failed, or acknowledged once the backend's rental list holds its ports."""
+        key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
+        mine = [m for m in await self.redis.zrange(key, 0, -1) if _parse_pending_port_member(m)[1] == pod_id]
+        if mine:
+            await self.redis.zrem(key, *mine)
 
     @staticmethod
     def _verified_ports_key(miner_hotkey: str, executor_id: str) -> str:
@@ -1343,6 +1365,8 @@ class RedisService:
         if kind is None:  # clearing one kind of mark (a GPU reset's) is no create's receipt
             # rent-finished is the ContainerCreated's receipt; nothing is resent for a pod no longer pending
             await self._remove_unacked_container_created_unless(pod_id, other_dispatch)
+            # the create ended (failed, or the backend now lists its ports), so another create may take them
+            await self.release_pending_pod_ports(executor_id, pod_id)
 
     async def accept_create_dispatch(self, pod_id: str, command_id: str, accepted_ns: int) -> None:
         """Records a create the backend sent, placed by `accepted_ns`, the time the receive loop took its message: the
