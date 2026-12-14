@@ -16,13 +16,8 @@ from clients.backend_client import (
 )
 from clients.subtensor_client import fold_unregistered_into_burner, scored_registered_neurons
 from core.settlement import cycle_node_shares, share_moved, tempo_index
-from core.validator import (
-    PENDING_INCLUSION_KEY,
-    UNACKED_CYCLE_REPORTS_MAX,
-    UNACKED_LIVE_WEIGHTS_KEY,
-    UNLANDED_WINDOW_KEY,
-    Validator,
-)
+from core.validator import Validator
+from core.settlement_service import SettlementService, UNLANDED_WINDOW_KEY, PENDING_INCLUSION_KEY, UNACKED_CYCLE_REPORTS_MAX, UNACKED_LIVE_WEIGHTS_KEY
 from incentive.burn_service import verified_burner_hotkey
 
 WINDOW = SettledWeights(
@@ -41,8 +36,6 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
     validator = Validator()
     validator.miner_scores = {"hk": 0.5, "burn": 0.5}
     validator.live_cycle_ids = ["c1"]
-    validator._unacknowledged_inclusions = {}
-    validator._unlanded_window = None
     validator.backend_client = MagicMock(
         get_settled_weights=AsyncMock(return_value=window),
         report_settled_weights_result=AsyncMock(return_value=None),
@@ -82,6 +75,9 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
             return True, None
 
     validator.subtensor_client.set_weights = AsyncMock(side_effect=set_weights)
+    validator.settlement = SettlementService(
+        validator.backend_client, validator.redis_service, validator.subtensor_client, validator.default_extra
+    )
     return validator
 
 
@@ -89,7 +85,7 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
 async def test_the_settled_window_is_submitted_and_its_inclusion_reported():
     validator = _validator(window=WINDOW, accepted=True)
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.backend_client.get_settled_weights.assert_awaited_once_with(342, 360)
     validator.subtensor_client.set_weights.assert_awaited_once_with(
@@ -105,7 +101,7 @@ async def test_the_settled_window_is_submitted_and_its_inclusion_reported():
 async def test_a_rejected_submission_reports_no_inclusion():
     validator = _validator(window=WINDOW, accepted=False)
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.backend_client.report_settled_weights_result.assert_not_awaited()
 
@@ -114,9 +110,9 @@ async def test_a_rejected_submission_reports_no_inclusion():
 async def test_backend_unreachable_submits_nothing_and_asks_again_on_the_next_tick():
     validator = _validator(window=None, accepted=True)
 
-    first = await validator.submit_settled_window()
+    first = await validator.settlement.submit_settled_window(validator.active_hotkeys)
     validator.backend_client.get_settled_weights = AsyncMock(return_value=WINDOW)
-    second = await validator.submit_settled_window()
+    second = await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert (first, second) == (False, True)
     validator.subtensor_client.set_weights.assert_awaited_once()
@@ -128,8 +124,8 @@ async def test_an_empty_window_submits_nothing_and_is_not_asked_for_again_in_its
     empty = WINDOW.model_copy(update={"cycle_ids": [], "hotkey_scores": {}})
     validator = _validator(window=empty, accepted=True)
 
-    await validator.submit_settled_window()
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.subtensor_client.set_weights.assert_not_awaited()
     validator.backend_client.get_settled_weights.assert_awaited_once()
@@ -140,7 +136,7 @@ async def test_a_window_whose_scores_are_all_zero_submits_nothing():
     zeros = WINDOW.model_copy(update={"hotkey_scores": {"hk": 0.0, "burn": 0.0}})
     validator = _validator(window=zeros, accepted=True)
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.subtensor_client.set_weights.assert_not_awaited()
 
@@ -150,7 +146,7 @@ async def test_set_weights_raising_is_a_failure_with_no_inclusion_report():
     validator = _validator(window=WINDOW, accepted=True)
     validator.subtensor_client.set_weights = AsyncMock(side_effect=RuntimeError("rpc down"))
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.backend_client.report_settled_weights_result.assert_not_awaited()
 
@@ -159,7 +155,7 @@ async def test_set_weights_raising_is_a_failure_with_no_inclusion_report():
 async def test_shadow_reads_the_window_and_submits_nothing_itself():
     validator = _validator(window=WINDOW, accepted=True)
 
-    await validator.shadow_settled_window({"hk": 0.5, "burn": 0.5})
+    await validator.settlement.shadow_settled_window({"hk": 0.5, "burn": 0.5})
 
     validator.backend_client.get_settled_weights.assert_awaited_once_with(342, 360)
     validator.subtensor_client.set_weights.assert_not_awaited()
@@ -229,7 +225,7 @@ async def test_an_unacknowledged_cycle_report_is_kept_and_replayed_next_cycle():
     scored_at = datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
     rows = [{"executor_id": "e1", "hotkey": "hk", "rented": 0.0, "idle": 0.8, "spot": False}]
 
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 0.8, "burn": 0.2}, rows, "burn", "2026-10-06 10:00:00", 500, scored_at
     )
 
@@ -239,7 +235,7 @@ async def test_an_unacknowledged_cycle_report_is_kept_and_replayed_next_cycle():
     validator.backend_client.report_cycle_scores = AsyncMock(
         return_value=MagicMock(cycle_id="any", created=True)
     )
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 1.0}, [], "burn", "2026-10-06 10:15:00", 575, scored_at
     )
 
@@ -250,7 +246,7 @@ async def test_an_unacknowledged_cycle_report_is_kept_and_replayed_next_cycle():
 
 @pytest.mark.asyncio
 async def test_a_hanging_backend_is_cut_off_at_the_reporting_budget_and_the_report_stays_kept(monkeypatch):
-    monkeypatch.setattr("core.validator.SETTLEMENT_REPORTING_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr("core.settlement_service.SETTLEMENT_REPORTING_BUDGET_SECONDS", 0.05)
     validator = _validator(window=None, accepted=True)
     queue = _with_report_queue(validator)
 
@@ -260,7 +256,7 @@ async def test_a_hanging_backend_is_cut_off_at_the_reporting_budget_and_the_repo
     validator.backend_client.report_cycle_scores = hang
 
     await asyncio.wait_for(
-        validator.report_cycle_scores(
+        validator.settlement.report_cycle_scores(
             {"hk": 1.0}, [], "burn", "2026-10-06 10:00:00", 500, datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
         ),
         timeout=1,
@@ -276,7 +272,7 @@ async def test_a_full_queue_is_delivered_whole_once_the_backend_is_back():
     queue.items = [_report(str(i)) for i in reversed(range(UNACKED_CYCLE_REPORTS_MAX))]  # newest at the head
     validator.backend_client.report_cycle_scores = AsyncMock(return_value=MagicMock(cycle_id="any", created=True))
 
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 1.0}, [], "burn", "2026-10-06 10:00:00", 500, datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
     )
 
@@ -291,7 +287,7 @@ async def test_past_the_cap_during_an_outage_the_oldest_report_is_dropped_after_
     queue = _with_report_queue(validator)
     queue.items = [_report(str(i)) for i in reversed(range(UNACKED_CYCLE_REPORTS_MAX))]
 
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 1.0}, [], "burn", "2026-10-06 10:00:00", 500, datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
     )
 
@@ -303,7 +299,7 @@ async def test_past_the_cap_during_an_outage_the_oldest_report_is_dropped_after_
 
 @pytest.mark.asyncio
 async def test_a_slowly_failing_redis_cannot_spend_the_budget_before_the_unkept_report_is_sent(monkeypatch):
-    monkeypatch.setattr("core.validator.SETTLEMENT_REPORTING_BUDGET_SECONDS", 0.06)
+    monkeypatch.setattr("core.settlement_service.SETTLEMENT_REPORTING_BUDGET_SECONDS", 0.06)
     validator = _validator(window=None, accepted=True)
 
     async def slow_failure(*args):
@@ -318,7 +314,7 @@ async def test_a_slowly_failing_redis_cannot_spend_the_budget_before_the_unkept_
         return_value=MagicMock(cycle_id="2026-10-06 10:00:00", created=True)
     )
 
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 1.0}, [], "burn", "2026-10-06 10:00:00", 500, datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
     )
 
@@ -333,7 +329,7 @@ async def test_a_report_redis_cannot_keep_is_sent_once_directly():
         return_value=MagicMock(cycle_id="2026-10-06 10:00:00", created=True)
     )
 
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 1.0}, [], "burn", "2026-10-06 10:00:00", 500, datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
     )
 
@@ -351,7 +347,7 @@ async def test_replay_stops_at_the_first_report_that_still_fails():
         return_value=[newer, older]
     )  # lpush order: newest first
 
-    await validator._replay_unacked_cycle_reports()
+    await validator.settlement._replay_unacked_cycle_reports()
 
     validator.backend_client.report_cycle_scores.assert_awaited_once()  # the oldest, which failed; the newer one waits
     assert validator.backend_client.report_cycle_scores.await_args.args[0]["cycle_id"] == "older"
@@ -359,7 +355,7 @@ async def test_replay_stops_at_the_first_report_that_still_fails():
 
 @pytest.mark.asyncio
 async def test_a_hanging_shadow_read_is_cut_off_and_never_raises(monkeypatch):
-    monkeypatch.setattr("core.validator.SHADOW_COMPARISON_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr("core.settlement_service.SHADOW_COMPARISON_BUDGET_SECONDS", 0.05)
     validator = _validator(window=WINDOW, accepted=True)
 
     async def hang(index, tempo):
@@ -367,16 +363,16 @@ async def test_a_hanging_shadow_read_is_cut_off_and_never_raises(monkeypatch):
 
     validator.backend_client.get_settled_weights = hang
 
-    await asyncio.wait_for(validator.shadow_settled_window({"hk": 1.0}), timeout=1)
+    await asyncio.wait_for(validator.settlement.shadow_settled_window({"hk": 1.0}), timeout=1)
 
-    assert getattr(validator, "_settled_tempo_done", None) is None
+    assert validator.settlement._settled_tempo_done is None
 
 
 @pytest.mark.asyncio
 async def test_a_cycle_with_no_burner_is_not_reported():
     validator = _validator(window=None, accepted=True)
 
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 1.0}, [], None, "2026-10-06 10:00:00", 500, datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
     )
 
@@ -385,12 +381,12 @@ async def test_a_cycle_with_no_burner_is_not_reported():
 
 def test_our_hotkey_stands_in_for_the_burner_on_a_test_network_never_on_mainnet(monkeypatch):
     validator = _validator(window=None, accepted=True)
-    monkeypatch.setattr("core.validator.verified_burner_hotkey", lambda miners: None)
+    monkeypatch.setattr("core.settlement_service.verified_burner_hotkey", lambda miners: None)
 
     monkeypatch.setattr("core.config.settings.BITTENSOR_NETWORK", "finney")
-    on_mainnet = validator._settlement_burner([])
+    on_mainnet = validator.settlement.settlement_burner([])
     monkeypatch.setattr("core.config.settings.BITTENSOR_NETWORK", "test")
-    on_testnet = validator._settlement_burner([])
+    on_testnet = validator.settlement.settlement_burner([])
 
     assert (on_mainnet, on_testnet) == (None, "validator-hotkey")
 
@@ -508,12 +504,12 @@ async def test_a_tempo_is_submitted_once_even_while_should_set_weights_stays_tru
     validator = _validator(window=WINDOW, accepted=True)
     validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=123456))
 
-    await validator.submit_settled_window()
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.subtensor_client.set_weights.assert_awaited_once()
     validator.subtensor_client.get_current_block.return_value = 123456 + 360
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
     assert validator.subtensor_client.set_weights.await_count == 2
 
 
@@ -521,8 +517,8 @@ async def test_a_tempo_is_submitted_once_even_while_should_set_weights_stays_tru
 async def test_a_rejected_submission_is_retried_on_the_next_tick():
     validator = _validator(window=WINDOW, accepted=False)
 
-    await validator.submit_settled_window()
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert validator.subtensor_client.set_weights.await_count == 2
 
@@ -532,39 +528,39 @@ async def test_a_window_that_landed_while_the_client_saw_an_error_has_its_inclus
     # DAH-8118 tempo 26885: the weights went in, the client got 'Block not found'
     validator = _validator(window=WINDOW, accepted=True)
     validator.subtensor_client.set_weights = AsyncMock(side_effect=RuntimeError("Block not found"))
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.subtensor_client.set_weights = AsyncMock(return_value=(True, 123456 + 360))
     validator.subtensor_client.get_last_update_block.return_value = 123460
     validator.subtensor_client.get_current_block.return_value = 123456 + 360
     validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=1))
     validator.backend_client.get_settled_weights = AsyncMock(return_value=WINDOW.model_copy(update={"tempo_index": 343}))
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert validator.backend_client.report_settled_weights_result.await_args_list[0].args == (342, 123460)
     validator.backend_client.get_settled_weights.assert_awaited_once_with(343, 360)
-    assert validator._unlanded_window is None
+    assert validator.settlement._unlanded_window is None
 
 
 @pytest.mark.asyncio
 async def test_a_window_that_never_landed_is_sent_in_the_next_tempo_and_not_skipped():
     # DAH-8118 tempo 26918: the extrinsic sat in the pool and the retries were refused until the tempo ended
     validator = _validator(window=WINDOW, accepted=False)
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.subtensor_client.set_weights = AsyncMock(return_value=(True, 123456 + 360))
     validator.subtensor_client.get_last_update_block.return_value = 120000
     validator.subtensor_client.get_current_block.return_value = 123456 + 360
     validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=1))
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert validator.backend_client.get_settled_weights.await_args_list[-1].args == (342, 360)
     validator.subtensor_client.set_weights.assert_awaited_once()
     validator.backend_client.report_settled_weights_result.assert_awaited_once_with(342, 123456 + 360)
-    assert validator._unlanded_window is None
+    assert validator.settlement._unlanded_window is None
     # this tempo's window is never read, so its cycles fold into the next one the backend serves
     validator.subtensor_client.get_current_block.return_value = 123456 + 720
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
     assert validator.backend_client.get_settled_weights.await_args_list[-1].args == (344, 360)
 
 
@@ -576,7 +572,7 @@ async def test_a_failed_window_is_kept_across_a_restart_and_waits_while_the_chai
     )
     validator.subtensor_client.get_last_update_block.side_effect = RuntimeError("rpc down")
 
-    settled = await validator.submit_settled_window()
+    settled = await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert settled is False
     validator.backend_client.get_settled_weights.assert_not_awaited()
@@ -593,12 +589,12 @@ async def test_after_a_restart_an_unreadable_failed_window_key_holds_the_window_
 
     validator.redis_service.get = AsyncMock(side_effect=get)
 
-    settled = await validator.submit_settled_window()
+    settled = await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert settled is False
     validator.backend_client.get_settled_weights.assert_not_awaited()
     validator.subtensor_client.set_weights.assert_not_awaited()
-    assert validator._unlanded_window is None  # not cached as "none", so the key is read again next tempo
+    assert validator.settlement._unlanded_window is None  # not cached as "none", so the key is read again next tempo
 
 
 @pytest.mark.asyncio
@@ -608,7 +604,7 @@ async def test_a_cycle_report_the_backend_rejects_is_dropped_not_replayed():
     validator.backend_client.report_cycle_scores = AsyncMock(side_effect=BackendRejected(422))
     scored_at = datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
 
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 1.0}, [], "burn", "2026-10-06 10:00:00", 500, scored_at
     )
 
@@ -621,7 +617,7 @@ async def test_an_unacknowledged_inclusion_is_kept_and_retried_next_cycle():
     validator = _validator(window=WINDOW, accepted=True)
     validator.backend_client.report_settled_weights_result = AsyncMock(return_value=None)
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.redis_service.set.assert_any_await(PENDING_INCLUSION_KEY, json.dumps({"342": 123456}))
 
@@ -629,7 +625,7 @@ async def test_an_unacknowledged_inclusion_is_kept_and_retried_next_cycle():
     validator.backend_client.report_settled_weights_result = AsyncMock(
         return_value=MagicMock(inclusion_block=123456)
     )
-    await validator.report_cycle_scores(
+    await validator.settlement.report_cycle_scores(
         {"hk": 1.0},
         [],
         "burn",
@@ -652,7 +648,7 @@ async def test_a_later_confirmation_does_not_clear_an_earlier_pending_one():
 
     validator.backend_client.report_settled_weights_result = AsyncMock(side_effect=answer)
 
-    await validator._confirm_inclusion(343, 123800)
+    await validator.settlement._confirm_inclusion(343, 123800)
 
     validator.redis_service.set.assert_awaited_with(
         PENDING_INCLUSION_KEY, json.dumps({"342": 123456})
@@ -669,7 +665,7 @@ async def test_the_inclusion_is_kept_before_it_is_reported():
 
     validator.backend_client.report_settled_weights_result = AsyncMock(side_effect=report)
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert (PENDING_INCLUSION_KEY, json.dumps({"342": 123456})) in kept_when_reported
 
@@ -686,7 +682,7 @@ async def test_a_pending_inclusion_is_reported_before_the_next_window_is_read():
         side_effect=lambda index, tempo: calls.append(("read", index)) or WINDOW
     )
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert calls[:2] == [("report", 341), ("read", 342)]
 
@@ -696,7 +692,7 @@ async def test_the_inclusion_is_reported_with_the_block_before_submission_when_t
     validator = _validator(window=WINDOW, accepted=True)
     validator.subtensor_client.get_current_block = MagicMock(side_effect=[123456, RuntimeError("rpc down")])
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.backend_client.report_settled_weights_result.assert_awaited_once_with(342, 123456)
 
@@ -706,7 +702,7 @@ async def test_a_redis_read_failure_never_overwrites_the_pending_inclusions():
     validator = _validator(window=WINDOW, accepted=True)
     validator.redis_service.get = AsyncMock(side_effect=ConnectionError("redis down"))
 
-    await validator._confirm_inclusion(343, 123800)
+    await validator.settlement._confirm_inclusion(343, 123800)
 
     validator.redis_service.set.assert_not_awaited()
 
@@ -716,7 +712,7 @@ async def test_the_next_window_waits_while_an_accepted_one_is_not_reported():
     validator = _validator(window=WINDOW, accepted=True)
     validator.redis_service.get = AsyncMock(return_value=json.dumps({"341": 123000, "340": 122600}))
 
-    settled = await validator.submit_settled_window()
+    settled = await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert settled is False
     validator.backend_client.report_settled_weights_result.assert_awaited_once_with(340, 122600)
@@ -731,7 +727,7 @@ async def test_an_inclusion_redis_could_not_keep_before_the_report_is_kept_after
     validator.redis_service.get = AsyncMock(side_effect=[ConnectionError("redis down"), None])
     validator.backend_client.report_settled_weights_result = report
 
-    await validator._confirm_inclusion(342, 123456)
+    await validator.settlement._confirm_inclusion(342, 123456)
 
     validator.redis_service.set.assert_awaited_once_with(PENDING_INCLUSION_KEY, json.dumps({"342": 123456}))
 
@@ -741,10 +737,10 @@ async def test_an_inclusion_redis_never_kept_still_holds_the_next_window_back():
     validator = _validator(window=WINDOW, accepted=True)
     validator.redis_service.set = AsyncMock(side_effect=ConnectionError("redis down"))
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
     validator.redis_service.set = AsyncMock()
     validator.subtensor_client.get_current_block.return_value = 123456 + 360
-    settled = await validator.submit_settled_window()
+    settled = await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     assert settled is False
     validator.backend_client.get_settled_weights.assert_awaited_once_with(342, 360)
@@ -763,7 +759,7 @@ async def test_live_weights_are_reported_with_their_cycles_and_dropped_from_redi
     validator.redis_service.lrange = AsyncMock(return_value=[kept])
     validator.backend_client.report_live_weights = AsyncMock(return_value=MagicMock(created=True))
 
-    await validator.report_live_weights(900, ["c1", "c2"])
+    await validator.settlement.report_live_weights(900, ["c1", "c2"])
 
     validator.redis_service.lpush.assert_awaited_once_with(UNACKED_LIVE_WEIGHTS_KEY, kept)
     validator.backend_client.report_live_weights.assert_awaited_once_with(900, ["c1", "c2"])
@@ -779,7 +775,7 @@ async def test_an_unacknowledged_live_weights_report_is_kept_and_sent_first_next
     validator.redis_service.lrange = AsyncMock(return_value=[newer, older])  # lpush order: newest first
     validator.backend_client.report_live_weights = AsyncMock(return_value=None)  # backend down
 
-    await validator.report_live_weights(900, ["c1"])
+    await validator.settlement.report_live_weights(900, ["c1"])
 
     validator.backend_client.report_live_weights.assert_awaited_once_with(800, ["c0"])  # oldest first, then stop
     validator.redis_service.lrem.assert_not_awaited()
@@ -787,7 +783,7 @@ async def test_an_unacknowledged_live_weights_report_is_kept_and_sent_first_next
 
 @pytest.mark.asyncio
 async def test_a_hung_backend_holds_a_live_weights_report_no_longer_than_the_reporting_budget(monkeypatch):
-    monkeypatch.setattr("core.validator.SETTLEMENT_REPORTING_BUDGET_SECONDS", 0.01)
+    monkeypatch.setattr("core.settlement_service.SETTLEMENT_REPORTING_BUDGET_SECONDS", 0.01)
     validator = _validator(window=None, accepted=True)
     kept = json.dumps({"inclusion_block": 900, "cycle_ids": ["c1"]}).encode()
     validator.redis_service.lrange = AsyncMock(return_value=[kept])
@@ -797,7 +793,7 @@ async def test_a_hung_backend_holds_a_live_weights_report_no_longer_than_the_rep
 
     validator.backend_client.report_live_weights = AsyncMock(side_effect=hang)
 
-    await asyncio.wait_for(validator.report_live_weights(900, ["c1"]), timeout=5)
+    await asyncio.wait_for(validator.settlement.report_live_weights(900, ["c1"]), timeout=5)
 
     validator.redis_service.lrem.assert_not_awaited()  # kept for the next tempo
 
@@ -811,7 +807,7 @@ async def test_an_enforce_tempo_drains_live_weights_reports_left_from_before_the
     validator.subtensor_client.get_miners = AsyncMock(return_value=[])
     validator.subtensor_client.should_set_weights = AsyncMock(return_value=True)
     validator.subtensor_client.get_current_block = MagicMock(side_effect=RuntimeError("stop the tick"))
-    validator.submit_settled_window = AsyncMock(return_value=True)
+    validator.settlement.submit_settled_window = AsyncMock(return_value=True)
     left = json.dumps({"inclusion_block": 800, "cycle_ids": ["c0"]}).encode()
     validator.redis_service.lrange = AsyncMock(return_value=[left])
     validator.backend_client.report_live_weights = AsyncMock(return_value=MagicMock(created=True))
@@ -821,3 +817,18 @@ async def test_an_enforce_tempo_drains_live_weights_reports_left_from_before_the
     validator.backend_client.report_live_weights.assert_awaited_once_with(800, ["c0"])
     validator.redis_service.lrem.assert_awaited_once_with(UNACKED_LIVE_WEIGHTS_KEY, left)
 
+
+@pytest.mark.asyncio
+async def test_enforce_uses_the_active_hotkeys_at_each_submission(monkeypatch):
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "enforce")
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    validator = _validator(window=WINDOW, accepted=False)
+    validator.completed_cycles_since_start = 1
+    validator.subtensor_client.should_set_weights = AsyncMock(return_value=True)
+
+    for hotkey in ("first", "second"):
+        validator.active_hotkeys = {hotkey}
+        await validator.set_weights_if_due()
+
+    submissions = validator.subtensor_client.set_weights.await_args_list
+    assert [call.kwargs["active_hotkeys"] for call in submissions] == [{"first"}, {"second"}]

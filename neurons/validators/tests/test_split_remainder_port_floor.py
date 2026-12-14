@@ -15,10 +15,12 @@ from unittest.mock import Mock
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
+from incentive import rental_limits
 from incentive.config import IncentiveConfig
 from incentive.miner_incentive_log import ZeroIncentiveReason
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from incentive.split_portions import expand_split_portions
 
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT
 from services.task_service import JobResult
@@ -88,11 +90,11 @@ def _reason_codes(job: JobResult) -> list[str]:
 def test_remainder_with_two_free_ports_is_port_limited():
     # Arrange — the prod case: 4 of 8 GPUs rented, the tenant holds all but 2 verified ports.
     incentive = _build_incentive(_make_job(available_port_count=2))
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
 
     # Act
-    limited = incentive._port_limited_remainder(remainder)
+    limited = rental_limits.port_limited_remainder(remainder)
 
     # Assert
     assert limited is not None
@@ -105,32 +107,32 @@ def test_remainder_with_two_free_ports_is_port_limited():
 def test_remainder_with_a_port_per_split_is_not_port_limited():
     # Arrange — 4 free 1-GPU splits, 4 free ports: every split can be rented at once.
     incentive = _build_incentive(_make_job(available_port_count=4))
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
 
     # Act / Assert
-    assert incentive._port_limited_remainder(remainder) is None
+    assert rental_limits.port_limited_remainder(remainder) is None
 
 
 def test_rented_portion_is_never_port_limited():
     # Arrange — the rented GPUs earn in the mining pool whatever the free-port count.
     incentive = _build_incentive(_make_job(available_port_count=0))
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     rented_portion, _ = incentive.job_results[MINER_HOTKEY]
 
     # Act / Assert
-    assert incentive._port_limited_remainder(rented_portion) is None
+    assert rental_limits.port_limited_remainder(rented_portion) is None
 
 
 def test_lium_filler_remainder_below_the_floor_is_port_limited():
     # Arrange — a Lium filler on the free GPUs does not make them rentable on Lium
     incentive = _build_incentive(_make_job(available_port_count=2))
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
     remainder.default_job_owner = DEFAULT_JOB_OWNER_LIUM
 
     # Act
-    port_limited = incentive._port_limited_remainder(remainder)
+    port_limited = rental_limits.port_limited_remainder(remainder)
 
     # Assert
     assert port_limited is not None
@@ -143,7 +145,7 @@ def test_whole_idle_node_is_out_of_scope():
     incentive = _build_incentive(_make_job(available_port_count=2, is_rented=False, rented_gpu_count=None))
 
     # Act / Assert
-    assert incentive._port_limited_remainder(incentive.job_results[MINER_HOTKEY][0]) is None
+    assert rental_limits.port_limited_remainder(incentive.job_results[MINER_HOTKEY][0]) is None
 
 
 @pytest.mark.parametrize(
@@ -162,11 +164,11 @@ def test_unreadable_port_count_fails_open(spec):
     if spec is None:
         job.spec = None
     incentive = _build_incentive(job)
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
 
     # Act / Assert — nobody loses incentive over telemetry
-    assert incentive._port_limited_remainder(remainder) is None
+    assert rental_limits.port_limited_remainder(remainder) is None
 
 
 # ── the scoring decision ──────────────────────────────────────────────────────
@@ -304,10 +306,10 @@ def test_partial_remainder_is_paid_pro_rata_against_a_fully_ported_twin():
 def test_4x2_remainder_needs_a_port_per_2_gpu_split(ports, unpaid_gpus):
     # 10 GPUs in 2-GPU splits, 2 rented: 8 free GPUs are 4 splits, so 4 ports pay them all.
     incentive = _build_incentive(_make_job(available_port_count=ports, gpu_count=10, rented_gpu_count=2, min_count=2))
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
 
-    limited = incentive._port_limited_remainder(remainder)
+    limited = rental_limits.port_limited_remainder(remainder)
 
     assert (limited.unpaid_gpu_count if limited else None) == unpaid_gpus
 
@@ -315,9 +317,9 @@ def test_4x2_remainder_needs_a_port_per_2_gpu_split(ports, unpaid_gpus):
 def test_leftover_gpus_below_one_split_ride_with_the_last_paid_split():
     # 5 free GPUs in 2-GPU splits = 2 splits (the 5th GPU joins a 3-GPU rental); 3 ports pay all
     incentive = _build_incentive(_make_job(available_port_count=3, gpu_count=8, rented_gpu_count=3, min_count=2))
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
-    assert incentive._port_limited_remainder(remainder) is None
+    assert rental_limits.port_limited_remainder(remainder) is None
 
 
 @pytest.mark.parametrize(
@@ -330,10 +332,10 @@ def test_remainder_below_one_whole_split_earns_no_idle_pay(rented, unpaid_gpus):
     incentive = _build_incentive(
         _make_job(available_port_count=3, gpu_count=10, rented_gpu_count=rented, min_count=8)
     )
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
 
-    limited = incentive._port_limited_remainder(remainder)
+    limited = rental_limits.port_limited_remainder(remainder)
 
     assert (limited.unpaid_gpu_count if limited else None) == unpaid_gpus
     if limited:
@@ -347,9 +349,9 @@ def test_ports_held_by_the_rental_are_not_free_ports():
         _make_job(spec={"available_port_count": 6, "verified_ports": [20001, 20002, 20003, 20004, 20005, 20006]},
                   gpu_count=9, rented_gpu_count=1)
     )
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
-    limited = incentive._port_limited_remainder(remainder)
+    limited = rental_limits.port_limited_remainder(remainder)
     assert limited is not None
     assert (limited.available_port_count, limited.paid_split_count, limited.unpaid_gpu_count) == (6, 6, 2)
 
@@ -360,9 +362,9 @@ def test_colliding_ports_count_once():
         _make_job(spec={"available_port_count": 8, "verified_ports": [20001, 20001, 20002, 20002, 20003, 20004, 20005, 20006]},
                   gpu_count=9, rented_gpu_count=1)
     )
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
-    limited = incentive._port_limited_remainder(remainder)
+    limited = rental_limits.port_limited_remainder(remainder)
     assert limited is not None
     assert (limited.available_port_count, limited.paid_split_count) == (6, 6)
 

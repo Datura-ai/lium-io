@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from incentive.config import IncentiveConfig
-from incentive.rental_price import RentalPriceSnapshot
+from incentive.rental_models import RentalPriceSnapshot
 from incentive.scoring import ScoringInputs, calculate_incentive
 from payload_models.payloads import GetEstimateRequest
 from test_executor_rollout_grace import J0, _open_window
@@ -18,7 +18,8 @@ from test_rented_host_gpu_fault_reset import _redis_service
 from clients.compute_client import ComputeClient, OutgoingMessages
 from core.config import settings
 from core.miner_wave import WaveResults
-from core.validator import SettledWave, settle_cycle_results
+from core.miner_wave import SettledWave
+from core.validator import settle_cycle_results
 from services.executor_rollout import log_would_credit
 from services.redis_service import (
     INCENTIVE_SNAPSHOT_KEY,
@@ -107,7 +108,7 @@ async def test_connector_reads_previous_snapshot_and_live_rates_and_policy(
     client.logging_extra = {}
     client.lock = asyncio.Lock()
     client.message_queue = OutgoingMessages()
-    client.miner_service = SimpleNamespace(redis_service=service)
+    client.container_service = SimpleNamespace(redis_service=service)
 
     for portion, skip_penalty, multiplier in ((0.3, True, 1), (0.6, True, 1), (0.6, False, 0.8)):
         monkeypatch.setattr(settings, "SKIP_COLLATERAL_PENALTY", skip_penalty)
@@ -184,7 +185,7 @@ async def test_rollout_withheld_gpus_count_for_mining_but_not_for_estimates(
         rented_executors=_listed(),
     )
     wave = WaveResults({"miner": [paid, held]}, {"miner": "owner"}, 0)
-    rental_validator.record_withheld_verdicts = AsyncMock()
+    rental_validator.rollout.record_withheld_verdicts = AsyncMock()
 
     settled, _ = await rental_validator.settle_wave(start, wave, None, _open_window())
     inputs, _ = await rental_validator.prepare_scoring([create_neuron_info(2, "miner")], settled)

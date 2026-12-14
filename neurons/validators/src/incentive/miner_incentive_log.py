@@ -81,7 +81,7 @@ from services.executor_image_policy import image_remediation
 from services.const import MIN_PORT_COUNT
 
 if TYPE_CHECKING:
-    from incentive.rental_price import (
+    from incentive.rental_limits import (
         DiskLimitedRemainder,
         InsufficientDisk,
         InsufficientRam,

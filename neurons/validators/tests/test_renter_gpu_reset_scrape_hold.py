@@ -17,10 +17,11 @@ from payload_models.payloads import GpuResetErrorCode, ResetPodGpuRequest
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from incentive.split_portions import expand_split_portions
 from tests.helpers import scoring_rates
 from services.docker_service import DockerService
 from core.config import settings
-from core.validator import specs_to_publish
+from core.wave_publisher import specs_to_publish
 from services.executor_rollout import (
     ExecutorRolloutTracker,
     _idle_passes,
@@ -297,7 +298,7 @@ async def test_a_carried_split_node_keeps_only_its_rented_gpus_in_the_mining_poo
     assert carried.carried_for_renter_gpu_reset is True
     assert (carried.is_rented, carried.gpu_count, carried.rented_gpu_count) == (True, 8, 4)
     incentive = RentalPriceIncentive(IncentiveConfig(), scoring_rates(), job_results, {"NVIDIA H200": 8}, policy=ScoringPolicy.current())
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     assert [(result.is_rented, result.gpu_count) for result in job_results[RENTAL_OWNER]] == [(True, 4), (False, 4)]
 
 
@@ -337,14 +338,13 @@ async def test_an_unreadable_recent_reset_mark_is_no_mark():
 @pytest.mark.asyncio
 async def test_the_held_result_gets_no_verdict_this_cycle():
     validator_process = _validator_process(ExecutorRolloutTracker(redis_service=MagicMock(), grace_cycles=0))
-    validator_process.fetch_executor_digest_or_none = AsyncMock(return_value=None)
-    validator_process.observe_executor_rollout = AsyncMock(return_value=MagicMock(covers=lambda _: False))
+    window = MagicMock(covers=lambda _: False)
     held = _failed("node-1", Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason)
     failed = _failed("node-2", Msg.SCRAPE_FAILED_NO_GPU.reason)
     healthy = _scored("node-3")
 
-    kept, withheld = await validator_process.withhold_verdicts_for_rollout(
-        {"5Miner": [held, failed, healthy]}, 7500, "batch-1", MagicMock()
+    kept, withheld = await validator_process.rollout.withhold_verdicts_for_rollout(
+        {"5Miner": [held, failed, healthy]}, 7500, "batch-1", window
     )
 
     assert kept == {"5Miner": [failed, healthy]}
@@ -379,9 +379,8 @@ async def _carry_then_withhold(service, results, rented_executor_ids=frozenset({
     at_end = _rented_executors(*rented_executor_ids)
     await carry_renter_gpu_reset_results(job_results, service, rented_executor_ids, at_end, {}, at_end, job_block=JOB_BLOCK)
     validator_process = _validator_process(ExecutorRolloutTracker(redis_service=MagicMock(), grace_cycles=0))
-    validator_process.fetch_executor_digest_or_none = AsyncMock(return_value=None)
-    validator_process.observe_executor_rollout = AsyncMock(return_value=MagicMock(covers=lambda _: False))
-    return await validator_process.withhold_verdicts_for_rollout(job_results, 7500, "batch-2", MagicMock())
+    window = MagicMock(covers=lambda _: False)
+    return await validator_process.rollout.withhold_verdicts_for_rollout(job_results, 7500, "batch-2", window)
 
 
 @pytest.mark.asyncio
@@ -1295,7 +1294,7 @@ async def test_no_verified_job_reset_is_sent_just_after_a_renter_reset():
     client.lock = asyncio.Lock()
     client.message_queue = []
     client.logging_extra = {}
-    client.miner_service = MagicMock(redis_service=service)
+    client.container_service = MagicMock(redis_service=service)
     client.my_hotkey = MagicMock(return_value="validator-hotkey")
 
     with pytest.raises(asyncio.CancelledError):
@@ -1423,9 +1422,8 @@ async def test_a_split_node_rented_during_the_check_never_puts_all_its_gpus_in_t
     [result] = job_results["5Miner"]
     assert result.carried_for_renter_gpu_reset is False
     validator_process = _validator_process(ExecutorRolloutTracker(redis_service=MagicMock(), grace_cycles=0))
-    validator_process.fetch_executor_digest_or_none = AsyncMock(return_value=None)
-    validator_process.observe_executor_rollout = AsyncMock(return_value=MagicMock(covers=lambda _: False))
-    kept, withheld = await validator_process.withhold_verdicts_for_rollout(job_results, 7500, "batch-2", MagicMock())
+    window = MagicMock(covers=lambda _: False)
+    kept, withheld = await validator_process.rollout.withhold_verdicts_for_rollout(job_results, 7500, "batch-2", window)
 
     assert kept == {"5Miner": []}
     assert [w.result.executor_info.uuid for w in withheld] == ["node-1"]
@@ -1531,9 +1529,8 @@ async def test_a_rental_that_starts_and_closes_inside_the_cycle_pays_nothing_for
 
     await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, _listed(), job_block=JOB_BLOCK)
     validator_process = _validator_process(ExecutorRolloutTracker(redis_service=MagicMock(), grace_cycles=0))
-    validator_process.fetch_executor_digest_or_none = AsyncMock(return_value=None)
-    validator_process.observe_executor_rollout = AsyncMock(return_value=MagicMock(covers=lambda _: False))
-    kept, withheld = await validator_process.withhold_verdicts_for_rollout(job_results, 7500, "batch-2", MagicMock())
+    window = MagicMock(covers=lambda _: False)
+    kept, withheld = await validator_process.rollout.withhold_verdicts_for_rollout(job_results, 7500, "batch-2", window)
 
     assert kept == {"5Miner": []}  # nothing scored, so nothing paid
     assert [w.result.executor_info.uuid for w in withheld] == ["node-1"]
@@ -1567,9 +1564,8 @@ async def _idle_cycle(service, reason: str, job_block: int) -> list[float]:
     job_results = {"5Miner": [_failed("node-1", reason)]}
     await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, _listed(), job_block=job_block)
     validator_process = _validator_process(ExecutorRolloutTracker(redis_service=MagicMock(), grace_cycles=0))
-    validator_process.fetch_executor_digest_or_none = AsyncMock(return_value=None)
-    validator_process.observe_executor_rollout = AsyncMock(return_value=MagicMock(covers=lambda _: False))
-    standing, _ = await validator_process.withhold_verdicts_for_rollout(job_results, job_block, "batch", MagicMock())
+    window = MagicMock(covers=lambda _: False)
+    standing, _ = await validator_process.rollout.withhold_verdicts_for_rollout(job_results, job_block, "batch", window)
     await remember_rented_scored_results(standing, service, job_block=job_block)
     return [result.score for results in standing.values() for result in results]
 

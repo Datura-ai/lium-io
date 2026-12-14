@@ -10,11 +10,11 @@ from uuid import uuid4
 import pytest
 
 from core.config import settings
-from core.validator import settle_cycle_results, specs_to_publish
-from incentive import rental_price
+from core.validator import settle_cycle_results
+from core.wave_publisher import specs_to_publish
 from incentive.default import DefaultIncentive
+from incentive.estimates import score_added_result
 from incentive.policy import ScoringPolicy
-from incentive.rental_price import score_added_result
 from tests.helpers import scoring_rates
 from protocol.vc_protocol.compute_requests import ExecutorConfig, FillerInfo, FillerRevenueByGpuConfig
 from services import executor_rollout
@@ -395,16 +395,16 @@ async def test_a_result_the_rollout_window_withholds_is_not_credited_and_its_pas
 @pytest.mark.asyncio
 async def test_the_withhold_uses_the_window_sync_read_at_cycle_end_without_a_second_registry_read():
     validator_process = _validator_process(_tracker(_FakeRedis()))
-    validator_process.fetch_executor_digest_or_none = AsyncMock()
-    validator_process.record_withheld_verdicts = AsyncMock()
+    validator_process.rollout.fetch_executor_digest_or_none = AsyncMock()
+    validator_process.rollout.record_withheld_verdicts = AsyncMock()
     outdated = _fail(ExecutorImageMessages.OUTDATED.reason)
 
-    standing, withheld = await validator_process.withhold_verdicts_for_rollout(
-        {MINER: [outdated]}, J0, "batch-1", _open_window(), window_read_at_end=True
+    standing, withheld = await validator_process.rollout.withhold_verdicts_for_rollout(
+        {MINER: [outdated]}, J0, "batch-1", _open_window()
     )
 
     assert standing == {MINER: []} and [w.result for w in withheld] == [outdated]
-    validator_process.fetch_executor_digest_or_none.assert_not_awaited()
+    validator_process.rollout.fetch_executor_digest_or_none.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -466,7 +466,7 @@ async def test_the_flag_off_changes_nothing_and_consumes_nothing(monkeypatch, ca
         assert (snapshot, miner_hotkey, row) == ("snap", MINER, credited)
         return row.model_copy(update={"incentive": 0.25})
 
-    monkeypatch.setattr(rental_price, "score_added_result", scored)
+    monkeypatch.setattr(executor_rollout, "score_added_result", scored)
     with caplog.at_level("INFO"):
         await log_would_credit(would_credit, None, service, "snap")
         await log_would_credit(would_credit, None, service, None)
