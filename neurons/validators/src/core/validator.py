@@ -71,7 +71,8 @@ from services.verifyx_validation_service import NETWORK_GATE_TALLY, VerifyXValid
 
 from core.config import settings
 from core.express_lane import CycleInputs, ExpressLane
-from core.utils import _m, get_extra_info, get_logger
+from core.log_message import StructuredLogger
+from core.utils import get_logger
 from services.ssh_service import SSHService
 
 logger = get_logger(__name__)
@@ -104,8 +105,9 @@ def settle_cycle_results(
         keep_one_miner_per_executor(all_job_results, default_extra, rental_hotkeys)
         keep_one_executor_per_gpu(all_job_results, default_extra)
     except Exception as exc:
-        logger.error(
-            _m("[sync] Duplicate-executor pass failed; results left as they are", extra=get_extra_info({**default_extra, "error": str(exc)})),
+        StructuredLogger(logger, default_extra).error(
+            "[sync] Duplicate-executor pass failed; results left as they are",
+            error=str(exc),
             exc_info=True,
         )
     total_gpu_model_count_map: dict[str, int] = {}
@@ -135,6 +137,7 @@ class Validator:
         self.last_completed_job_block: int | None = None
         self._score_restore_pending = False
         self.default_extra = {}
+        self.log = StructuredLogger(logger, self.default_extra)
         # DAH-2958: the current cycle's job files / digests / image snapshot, reused by the
         # express lane so its verifications are the cycle's pipeline. None before the first cycle.
         self.cycle_inputs: CycleInputs | None = None
@@ -229,12 +232,7 @@ class Validator:
         try:
             await self.redis_service.delete(PENDING_PODS_PREFIX)
         except Exception as e:
-            logger.error(
-                _m(
-                    "[initiate_services] Failed to clear pending pods",
-                    extra=get_extra_info({**self.default_extra, "error": str(e)}),
-                ),
-            )
+            self.log.error("[initiate_services] Failed to clear pending pods", error=str(e))
 
     async def restore_miner_scores(self) -> None:
         # Restore the checkpoint and its scores from the same Redis snapshot.
@@ -249,25 +247,10 @@ class Validator:
                 self.last_completed_job_block = int(completed)
             self._score_restore_pending = False
         except Exception as e:
-            logger.error(
-                _m(
-                    "[initiate_services] Failed to initialize miner_scores",
-                    extra=get_extra_info({**self.default_extra, "error": str(e)}),
-                ),
-            )
+            self.log.error("[initiate_services] Failed to initialize miner_scores", error=str(e))
             return
 
-        logger.info(
-            _m(
-                "[initiate_services] miner scores",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        **self.miner_scores,
-                    }
-                ),
-            ),
-        )
+        self.log.info("[initiate_services] miner scores", **self.miner_scores)
 
     def express_lane_cycle_inputs(self) -> CycleInputs | None:
         """DAH-2958: the express lane runs once the first cycle since start has begun (None before).
@@ -295,22 +278,14 @@ class Validator:
         try:
             return await self.redis_service.is_forced_validation_cycle_requested()
         except Exception as exc:
-            logger.warning(
-                _m(
-                    "[sync] Could not read the forced validation cycle request",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc)}),
-                ),
+            self.log.warning(
+                "[sync] Could not read the forced validation cycle request", error=str(exc)
             )
             return False
 
     async def sync(self):
         try:
-            logger.info(
-                _m(
-                    "[sync] Syncing at subtensor",
-                    extra=get_extra_info(self.default_extra),
-                ),
-            )
+            self.log.info("[sync] Syncing at subtensor")
 
             if self._score_restore_pending:
                 await self.restore_miner_scores()
@@ -324,17 +299,7 @@ class Validator:
             await self.set_weights_if_due()
 
             current_block = await self.subtensor_client.run_chain_read(self.subtensor_client.get_current_block)
-            logger.info(
-                _m(
-                    "[sync] Current block",
-                    extra=get_extra_info(
-                        {
-                            **self.default_extra,
-                            "current_block": current_block,
-                        }
-                    ),
-                ),
-            )
+            self.log.info("[sync] Current block", current_block=current_block)
 
             # Kept out of last_job_run_blocks on purpose: that field is the throttle's memory of
             # the previous cycle, and sync() can still return early below. Zeroing it would leave
@@ -349,18 +314,7 @@ class Validator:
             else:
                 self.log_remaining_blocks(current_block)
         except Exception as e:
-            logger.error(
-                _m(
-                    "[sync] Unknown error",
-                    extra=get_extra_info(
-                        {
-                            **self.default_extra,
-                            "error": str(e),
-                        }
-                    ),
-                ),
-                exc_info=True,
-            )
+            self.log.error("[sync] Unknown error", error=str(e), exc_info=True)
         finally:
             await self.persist_miner_scores()
 
@@ -369,13 +323,8 @@ class Validator:
         try:
             return await self.subtensor_client.get_miners()
         except ProviderPortalDataUnavailable as exc:
-            logger.error(
-                _m(
-                    "[sync] No reliable provider snapshot, skipping iteration",
-                    extra=get_extra_info(
-                        {**self.default_extra, "error": str(exc)}
-                    ),
-                )
+            self.log.error(
+                "[sync] No reliable provider snapshot, skipping iteration", error=str(exc)
             )
             return None
 
@@ -385,24 +334,15 @@ class Validator:
             if not await self.subtensor_client.should_set_weights():
                 return
             if self.completed_cycles_since_start < 1:
-                logger.warning(
-                    _m(
-                        "[set_weights] post-restart warm-up: skipping until first cycle completes",
-                        extra=get_extra_info(
-                            {
-                                **self.default_extra,
-                                "completed_cycles_since_start": self.completed_cycles_since_start,
-                                "miner_scores_size": len(self.miner_scores),
-                            }
-                        ),
-                    ),
+                self.log.warning(
+                    "[set_weights] post-restart warm-up: skipping until first cycle completes",
+                    completed_cycles_since_start=self.completed_cycles_since_start,
+                    miner_scores_size=len(self.miner_scores),
                 )
             elif settings.DRY_RUN:
-                logger.info(
-                    _m(
-                        "[sync] DRY_RUN: Skipping set_weights to Bittensor",
-                        extra=get_extra_info({**self.default_extra, "miner_scores": self.miner_scores}),
-                    )
+                self.log.info(
+                    "[sync] DRY_RUN: Skipping set_weights to Bittensor",
+                    miner_scores=self.miner_scores,
                 )
                 self.miner_scores = {}
                 self.live_cycle_ids = []
@@ -416,17 +356,7 @@ class Validator:
             else:
                 await self.submit_live_weights()
         except Exception as e:
-            logger.error(
-                _m(
-                    "[sync] Error setting weights",
-                    extra=get_extra_info(
-                        {
-                            **self.default_extra,
-                            "error": str(e),
-                        }
-                    ),
-                ),
-            )
+            self.log.error("[sync] Error setting weights", error=str(e))
 
     async def submit_live_weights(self) -> None:
         # the accumulator goes on chain as is; the backend learns the block it landed in
@@ -445,11 +375,8 @@ class Validator:
             if block is not None:
                 await self.settlement.report_live_weights(block, live_cycle_ids)
             else:
-                logger.warning(
-                    _m(
-                        "[settlement] live weights landed but no block could be read; not reported",
-                        extra=get_extra_info(self.default_extra),
-                    )
+                self.log.warning(
+                    "[settlement] live weights landed but no block could be read; not reported"
                 )
         # after the live submission: a slow or failing backend must not delay or skip it
         if settings.SETTLEMENT_MODE == SETTLEMENT_SHADOW:
@@ -460,18 +387,11 @@ class Validator:
             current_block // settings.BLOCKS_FOR_JOB + 1
         ) * settings.BLOCKS_FOR_JOB - current_block
 
-        logger.info(
-            _m(
-                "[sync] Remaining blocks for next job",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "remaining_blocks": remaining_blocks,
-                        "last_job_run_blocks": self.last_job_run_blocks,
-                        "current_block": current_block,
-                    }
-                ),
-            ),
+        self.log.info(
+            "[sync] Remaining blocks for next job",
+            remaining_blocks=remaining_blocks,
+            last_job_run_blocks=self.last_job_run_blocks,
+            current_block=current_block,
         )
 
     @property
@@ -494,14 +414,7 @@ class Validator:
                 state[self.completed_job_block_key] = str(self.last_completed_job_block)
             await self.redis_service.mset(state)
         except Exception as e:
-            logger.warning(
-                _m(
-                    "[sync] Failed to persist miner_scores",
-                    extra=get_extra_info(
-                        {**self.default_extra, "error": str(e)}
-                    ),
-                ),
-            )
+            self.log.warning("[sync] Failed to persist miner_scores", error=str(e))
 
     async def run_cycle(
         self, miners: list[bittensor.NeuronInfo], current_block: int, cycle_asked_for_now: bool
@@ -553,18 +466,8 @@ class Validator:
             self.log_cycle_finished(start, wave, settled, scored, open_fd_count)
 
         except Exception as e:
-            logger.error(
-                _m(
-                    "[sync] Unexpected error",
-                    extra=get_extra_info(
-                        {
-                            **self.default_extra,
-                            "job_batch_id": job_batch_id,
-                            "error": str(e),
-                        }
-                    ),
-                ),
-                exc_info=True,
+            self.log.error(
+                "[sync] Unexpected error", job_batch_id=job_batch_id, error=str(e), exc_info=True
             )
         finally:
             # DAH-6951: a cycle that raised before its withhold decides its held resets here, with the window
@@ -593,12 +496,7 @@ class Validator:
             cycle_snapshot_block=job_block
         )
         if rented_executors is None:
-            logger.error(
-                _m(
-                    "[sync] Failed to fetch rented executors, skipping this iteration",
-                    extra=get_extra_info(self.default_extra),
-                ),
-            )
+            self.log.error("[sync] Failed to fetch rented executors, skipping this iteration")
             return None
 
         # A fresh job-files directory for this cycle; the ones an express verification
@@ -617,18 +515,11 @@ class Validator:
 
         started_at = time.monotonic()
         cpu_started_at = time.process_time()
-        logger.info(
-            _m(
-                "[sync] Send jobs to miners",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "miners": len(miners),
-                        "current_block": current_block,
-                        "job_batch_id": job_batch_id,
-                    }
-                ),
-            ),
+        self.log.info(
+            "[sync] Send jobs to miners",
+            miners=len(miners),
+            current_block=current_block,
+            job_batch_id=job_batch_id,
         )
 
         self.last_job_run_blocks = current_block
@@ -672,11 +563,9 @@ class Validator:
         try:
             return await fetch_default_image_digests()
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[sync] default docker image digest fetch failed; digest checks skip this cycle",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc)}),
-                ),
+            self.log.error(
+                "[sync] default docker image digest fetch failed; digest checks skip this cycle",
+                error=str(exc),
             )
             return {}
 
@@ -705,12 +594,7 @@ class Validator:
             try:
                 await self.express_lane.tick()
             except Exception as exc:
-                logger.error(
-                    _m(
-                        "[express] Restart queue pass failed",
-                        extra=get_extra_info({**self.default_extra, "error": str(exc)}),
-                    ),
-                )
+                self.log.error("[express] Restart queue pass failed", error=str(exc))
         self.open_wave_tally_and_holds(
             job_batch_id, start.inputs.rollout_window, start.inputs.job_block, start.rented_executors
         )
@@ -720,11 +604,8 @@ class Validator:
             await self.redis_service.clear_forced_validation_cycle_request()
         except Exception as exc:
             # the cycle has started and its job files are built; a lost clear only means one more forced cycle
-            logger.error(
-                _m(
-                    "[sync] Failed to clear the forced validation cycle request",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc)}),
-                ),
+            self.log.error(
+                "[sync] Failed to clear the forced validation cycle request", error=str(exc)
             )
 
     async def settle_wave(
@@ -761,17 +642,8 @@ class Validator:
             open_fd_count = -1
             logger.error("Failed to get open file descriptor count. Defaulting to -1.")
 
-        logger.info(
-            _m(
-                "Total GPU model count",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "job_batch_id": job_batch_id,
-                        "data": total_gpu_model_count_map,
-                    }
-                ),
-            ),
+        self.log.info(
+            "Total GPU model count", job_batch_id=job_batch_id, data=total_gpu_model_count_map
         )
         NETWORK_GATE_TALLY.log_and_reset(
             MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS,
@@ -896,28 +768,13 @@ class Validator:
             )
             await self.redis_service.set_gpu_estimates(estimates)
             await self.redis_service.publish(GPU_ESTIMATES_CHANNEL, {"updated": True})
-            logger.info(
-                _m(
-                    "[sync] GPU estimates calculated successfully",
-                    extra=get_extra_info(
-                        {
-                            **self.default_extra,
-                            "duration_ms": round(
-                                (time.perf_counter() - estimates_started_at) * 1000, 2
-                            ),
-                            "gpu_models_count": len(estimates),
-                        }
-                    ),
-                )
+            self.log.info(
+                "[sync] GPU estimates calculated successfully",
+                duration_ms=round((time.perf_counter() - estimates_started_at) * 1000, 2),
+                gpu_models_count=len(estimates),
             )
         except Exception as e:
-            logger.error(
-                _m(
-                    "[sync] Failed to precompute GPU estimates",
-                    extra=get_extra_info({**self.default_extra, "error": str(e)}),
-                ),
-                exc_info=True,
-            )
+            self.log.error("[sync] Failed to precompute GPU estimates", error=str(e), exc_info=True)
 
     async def current_epoch_or_none(self) -> int | None:
         # Current subnet epoch for the referral feed's staleness guard. This MUST use
@@ -940,11 +797,9 @@ class Validator:
         if scored_at is None:
             # with no TAO price or miner pool, skip this weight update and keep the previous weights,
             # so a made-up price never moves pay
-            logger.error(
-                _m(
-                    "[sync] No TAO price or miner pool: this cycle is not scored into the weights",
-                    extra=get_extra_info({**self.default_extra, "job_batch_id": job_batch_id}),
-                ),
+            self.log.error(
+                "[sync] No TAO price or miner pool: this cycle is not scored into the weights",
+                job_batch_id=job_batch_id,
             )
             if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
                 await self.settlement.deliver_kept_cycle_reports(
@@ -976,11 +831,8 @@ class Validator:
             await self.redis_service.mark_executors_validated(published_executor_ids)
             self.miner_service.forget_cycle_done()
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[sync] Failed to record validated executors for the express lane",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc)}),
-                ),
+            self.log.error(
+                "[sync] Failed to record validated executors for the express lane", error=str(exc)
             )
 
     def log_cycle_finished(
@@ -991,28 +843,21 @@ class Validator:
         scored: ScoredWave,
         open_fd_count: int,
     ) -> None:
-        logger.info(
-            _m(
-                "[sync] All Jobs finished",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "job_batch_id": start.inputs.job_batch_id,
-                        "cycle_scores": scored.cycle_scores,
-                        "accumulated_miner_scores": self.miner_scores,
-                        "open_fd_count": open_fd_count,
-                        "total_executors": scored.total_executors,
-                        "successful_executors": scored.successful_executors,
-                        "failed_executors": scored.failed_executors,
-                        "withheld_executors": len(settled.withheld_results),
-                        "completed_cycles_since_start": self.completed_cycles_since_start,
-                        "wave_duration_seconds": round(time.monotonic() - start.started_at, 1),
-                        "miners": len(start.miners),
-                        "timed_out_miners": wave.timed_out_miners,
-                        "wave_cpu_seconds": round(time.process_time() - start.cpu_started_at, 1),
-                    }
-                ),
-            ),
+        self.log.info(
+            "[sync] All Jobs finished",
+            job_batch_id=start.inputs.job_batch_id,
+            cycle_scores=scored.cycle_scores,
+            accumulated_miner_scores=self.miner_scores,
+            open_fd_count=open_fd_count,
+            total_executors=scored.total_executors,
+            successful_executors=scored.successful_executors,
+            failed_executors=scored.failed_executors,
+            withheld_executors=len(settled.withheld_results),
+            completed_cycles_since_start=self.completed_cycles_since_start,
+            wave_duration_seconds=round(time.monotonic() - start.started_at, 1),
+            miners=len(start.miners),
+            timed_out_miners=wave.timed_out_miners,
+            wave_cpu_seconds=round(time.process_time() - start.cpu_started_at, 1),
         )
 
     def open_wave_tally_and_holds(
@@ -1059,13 +904,10 @@ class Validator:
                 job_batch_id=job_batch_id,
             )
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[sync] rented pod SSH probe failed; this cycle reports no observations",
-                    extra=get_extra_info(
-                        {**self.default_extra, "job_batch_id": job_batch_id, "error_type": type(exc).__name__}
-                    ),
-                ),
+            self.log.error(
+                "[sync] rented pod SSH probe failed; this cycle reports no observations",
+                job_batch_id=job_batch_id,
+                error_type=type(exc).__name__,
                 exc_info=True,
             )
             return {}
@@ -1114,18 +956,11 @@ class Validator:
         try:
             return await self.backend_client.get_rented_executors_now()
         except Exception as exc:
-            logger.warning(
-                _m("[sync] Cycle-end rented list unreadable", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
-            )
+            self.log.warning("[sync] Cycle-end rented list unreadable", error=str(exc))
             return None
 
     async def start(self):
-        logger.info(
-            _m(
-                "[start] Starting Validator in background",
-                extra=get_extra_info({**self.default_extra, "dry_run": settings.DRY_RUN}),
-            ),
-        )
+        self.log.info("[start] Starting Validator in background", dry_run=settings.DRY_RUN)
         try:
             await self.initiate_services()
 
@@ -1151,20 +986,10 @@ class Validator:
                     await asyncio.sleep(SYNC_CYCLE)
 
         except KeyboardInterrupt:
-            logger.info(
-                _m(
-                    "[start] Validator killed by keyboard interrupt",
-                    extra=get_extra_info(self.default_extra),
-                ),
-            )
+            self.log.info("[start] Validator killed by keyboard interrupt")
             exit()
         except Exception as e:
-            logger.info(
-                _m(
-                    "[start] Unknown error",
-                    extra=get_extra_info({**self.default_extra, "error": str(e)}),
-                ),
-            )
+            self.log.info("[start] Unknown error", error=str(e))
 
     async def finish_running_cycle(self, task: asyncio.Task, wait_seconds: float = STOP_CYCLE_WAIT_SECONDS) -> bool:
         """DAH-6011: no new cycle starts, and the running one (if any) finishes, within `wait_seconds`.
@@ -1177,21 +1002,13 @@ class Validator:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-            logger.warning(
-                _m(
-                    "[stop] Running cycle did not finish in time; cancelled",
-                    extra=get_extra_info({**self.default_extra, "wait_seconds": wait_seconds}),
-                ),
+            self.log.warning(
+                "[stop] Running cycle did not finish in time; cancelled", wait_seconds=wait_seconds
             )
             return False
 
     async def stop(self):
-        logger.info(
-            _m(
-                "[stop] Stopping Validator process",
-                extra=get_extra_info(self.default_extra),
-            ),
-        )
+        self.log.info("[stop] Stopping Validator process")
 
         self.should_exit = True
         if getattr(self, "loop_sampler_stop", None) is not None:
