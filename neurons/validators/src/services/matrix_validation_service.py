@@ -31,9 +31,9 @@ MATRIX_VERIFY_TIMEOUT_SECONDS = 120
 
 # DAH-2671 item 3: aggregate wall-clock (seconds) per wave of MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS cards for the
 # all-claimed-cards work-proof; a 9-14 card host runs in two waves (the gate below). Rationale: DAH-6576.
-# DAH-7388: a calibrated model's wave gets MARGIN x its slowest honest pass for the work it is sized to
-# (gpu_spec_table.MATMUL_PROOF_SECONDS_PER_GB), never more than the fixed bound; an uncalibrated model keeps the fixed
-# bound. The margin is under 2 (reasoning on the ticket).
+# DAH-7388: a calibrated model's wave is also measured against MARGIN x its slowest honest pass for the work it is sized
+# to (gpu_spec_table.MATMUL_PROOF_SECONDS_PER_GB), never more than the fixed bound; that per-model bound is logged only.
+# The margin is under 2 (reasoning on the ticket).
 MATMUL_ALLCARDS_WALL_CLOCK_SECONDS = 90
 MATMUL_ALLCARDS_WALL_CLOCK_MARGIN = 1.5
 
@@ -400,13 +400,9 @@ class ValidationService:
             return _not_probed("cipher text generation failed (native error)")
         per_card, elapsed = run
         waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        # the per-model bound is only logged (statistics, Mikhail on DAH-7388 14 Dec); the fixed bound decides
         model_wall_clock_threshold = allcards_wall_clock_seconds(gpu_model, sized_vram_mb) * waves
-        # the per-model bound decides only under enforcement; until then the fixed bound does and the per-model one is logged
-        wall_clock_threshold = (
-            model_wall_clock_threshold
-            if settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
-            else MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
-        )
+        wall_clock_threshold = MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
         timed_out = any(outcome["reason"] == "timeout" for outcome in per_card)
         # a slow run where every card answered right is retried the same way (DAH-6576)
         slow = elapsed > wall_clock_threshold and all(outcome["ok"] for outcome in per_card)

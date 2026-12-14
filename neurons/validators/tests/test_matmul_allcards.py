@@ -336,7 +336,7 @@ async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch
 
 
 @pytest.mark.parametrize(
-    ("model", "cards", "elapsed", "over"),
+    ("model", "cards", "elapsed", "over_model"),
     [
         # a model whose margin over its slowest pass is over the fixed bound keeps the fixed bound
         ("NVIDIA B300 SXM6 AC", 8, 89.9, False),
@@ -352,34 +352,24 @@ async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch
         ("NVIDIA H100 PCIe", 8, 90.5, True),
     ],
 )
+@pytest.mark.parametrize("enforce", [False, True])
 @pytest.mark.asyncio
-async def test_the_wall_clock_follows_the_work_a_calibrated_model_is_sized_to(svc, monkeypatch, model, cards, elapsed, over):
-    _flags(monkeypatch, enforce=True)
-    ticks = iter([0.0, elapsed, 0.0, elapsed])
-    monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
-
-    probe = await svc.probe_all_claimed_cards(_ssh(real_cards=cards), _executor(), {}, _spec(cards, model))
-
-    assert probe.over_wall_clock is over
-    assert probe.passed is not over
-
-
-@pytest.mark.parametrize(("elapsed", "over"), [(60.0, False), (90.5, True)])
-@pytest.mark.asyncio
-async def test_without_enforcement_the_fixed_bound_decides_and_the_per_model_bound_is_only_logged(
-    svc, monkeypatch, elapsed, over
+async def test_the_per_model_bound_is_only_logged_and_the_fixed_bound_decides(
+    svc, monkeypatch, model, cards, elapsed, over_model, enforce
 ):
-    _flags(monkeypatch, enforce=False)
+    # Mikhail, DAH-7388 14 Dec: statistics only, enforcement unchanged, so the fixed 90 s per wave decides either way
+    _flags(monkeypatch, enforce=enforce)
     ticks = iter([0.0, elapsed, 0.0, elapsed])
     monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
     logged = []
     monkeypatch.setattr(mvs, "_m", lambda msg, extra=None: logged.append(extra or {}) or msg)
+    over_fixed = elapsed > mvs.MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * -(-cards // mvs.MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
 
-    probe = await svc.probe_all_claimed_cards(_ssh(real_cards=8), _executor(), {}, _spec(8, "NVIDIA H200"))
+    probe = await svc.probe_all_claimed_cards(_ssh(real_cards=cards), _executor(), {}, _spec(cards, model))
 
-    assert probe.over_wall_clock is over
-    assert probe.passed is not over
-    assert any(extra.get("over_model_wall_clock") is True for extra in logged)
+    assert probe.over_wall_clock is over_fixed
+    assert probe.passed is not over_fixed
+    assert [extra["over_model_wall_clock"] for extra in logged if "over_model_wall_clock" in extra][-1] is over_model
 
 
 def test_a_wave_bound_is_the_margin_over_the_slowest_pass_never_over_the_fixed_bound():
