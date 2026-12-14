@@ -8542,6 +8542,25 @@ class DockerService:
             )
         return value == "1"
 
+    async def _volume_holds_gocryptfs(self, ssh_client: asyncssh.SSHClientConnection, local_volume: str) -> bool:
+        """Whether a kept workspace volume is a gocryptfs ciphertext root. Read in a helper container that mounts it by
+        name, as the cache sweep does: the SSH session lands in the executor, where the volume's host path is not."""
+        if not _is_safe_docker_volume_name(local_volume):
+            raise RuntimeError(f"workspace volume name {local_volume!r} is not one Docker accepts")
+        volume = shlex.quote(local_volume)
+        result = await ssh_client.run(
+            f"/usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
+            f"timeout 60 /usr/bin/docker run --rm -v {volume}:/v:ro {ALPINE_HELPER_IMAGE} test -f /v/gocryptfs.conf",
+            check=False,
+        )
+        if result.exit_status not in (0, 1):
+            # never read as "plain": that would mount an encrypted volume's ciphertext as the renter's files
+            raise RuntimeError(
+                f"could not read whether workspace volume {local_volume} is encrypted "
+                f"(exit_status={result.exit_status}): stderr={(result.stderr or '')[:200]!r}"
+            )
+        return result.exit_status == 0
+
     async def _encrypted_local_volume_name(
         self,
         docker_client: RentalDockerSdkClient,
@@ -13178,6 +13197,25 @@ class DockerService:
                                 }),
                             ),
                         )
+
+                # A kept volume stays as it was made: a gocryptfs volume mounted plain shows the renter its
+                # ciphertext and backs that up, so a recreate that cannot open it is refused instead.
+                if (
+                    payload.local_volume
+                    and payload.enable_volume_encryption
+                    and not use_encrypted_volume
+                    and payload.workload_kind != WorkloadKind.FILLER
+                ):
+                    current_step = "encrypted_volume_check"
+                    if await self._volume_holds_gocryptfs(ssh_client, payload.local_volume):
+                        if payload.is_sysbox:
+                            current_step = "encrypted_volume_image_unsupported"
+                            raise RuntimeError(
+                                "this image cannot open the pod's encrypted volume: it lacks the "
+                                f"{_ENCRYPTED_VOLUME_IMAGE_LABEL}=1 label"
+                            )
+                        current_step = "encrypted_volume_node_unsupported"
+                        raise RuntimeError("this node cannot open the pod's encrypted volume: it does not run sysbox")
 
                 if payload.bootstrap_restore and use_encrypted_volume:
                     if _ENCRYPTED_BOOTSTRAP_RESTORE_ON_HOLD:
