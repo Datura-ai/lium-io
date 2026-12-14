@@ -18,7 +18,8 @@ from test_rented_host_gpu_fault_reset import _redis_service
 from clients.compute_client import ComputeClient, OutgoingMessages
 from core.config import settings
 from core.miner_wave import WaveResults
-from core.validator import SettledWave, settle_cycle_results
+from core.miner_wave import SettledWave
+from core.validator import settle_cycle_results
 from services.executor_rollout import log_would_credit
 from services.redis_service import (
     INCENTIVE_SNAPSHOT_KEY,
@@ -184,7 +185,7 @@ async def test_rollout_withheld_gpus_count_for_mining_but_not_for_estimates(
         rented_executors=_listed(),
     )
     wave = WaveResults({"miner": [paid, held]}, {"miner": "owner"}, 0)
-    rental_validator.record_withheld_verdicts = AsyncMock()
+    rental_validator.rollout.record_withheld_verdicts = AsyncMock()
 
     settled, _ = await rental_validator.settle_wave(start, wave, None, _open_window())
     inputs, _ = await rental_validator.prepare_scoring([create_neuron_info(2, "miner")], settled)

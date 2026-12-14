@@ -51,7 +51,7 @@ async def test_descriptor_read_error_stops_the_cycle_before_booking_or_publishin
     filesystem.listdir.assert_called_once_with("/proc/self/fd")
     assert validator.live_cycle_ids == []
     assert validator.completed_cycles_since_start == 0
-    validator.miner_service.publish_machine_specs.assert_not_awaited()
+    validator.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
     validator.redis_service.mark_executors_validated.assert_not_awaited()
 
 
@@ -68,7 +68,7 @@ async def test_missing_descriptor_directory_still_finishes_the_cycle(
         await _run_sync_with_jobs(validator, [miner], {})
 
     assert validator.completed_cycles_since_start == 1
-    validator.miner_service.publish_machine_specs.assert_awaited_once()
+    validator.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
     finished = [record.msg for record in caplog.records if record.getMessage() == "[sync] All Jobs finished"]
     assert [message.extra["open_fd_count"] for message in finished] == [-1]
 
@@ -133,11 +133,10 @@ async def test_operator_can_repeat_a_completed_cycle(validator_with_mocks, creat
 async def test_interrupted_publication_does_not_mark_the_cycle_complete(validator_with_mocks, create_neuron_info):
     validator = validator_with_mocks
     validator.redis_service.hgetall.return_value = {}
-    validator.publish_cycle = AsyncMock(side_effect=ConnectionError("publication interrupted"))
+    with patch("core.validator.WavePublisher.publish_cycle", side_effect=ConnectionError("publication interrupted")) as publish:
+        await _run_sync_with_jobs(validator, [create_neuron_info(uid=2, hotkey="miner")], {})
 
-    await _run_sync_with_jobs(validator, [create_neuron_info(uid=2, hotkey="miner")], {})
-
-    validator.publish_cycle.assert_awaited_once()
+    publish.assert_awaited_once()
     assert validator.live_cycle_ids
     saved, = validator.redis_service.mset.await_args.args
     assert validator.completed_job_block_key not in saved
