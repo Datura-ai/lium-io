@@ -38,9 +38,7 @@ WINDOW = SettledWeights(
 
 
 def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
-    validator = Validator.__new__(Validator)
-    validator.default_extra = {}
-    validator.active_hotkeys = set()
+    validator = Validator()
     validator.miner_scores = {"hk": 0.5, "burn": 0.5}
     validator.live_cycle_ids = ["c1"]
     validator._unacknowledged_inclusions = {}
@@ -54,6 +52,7 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
     validator.redis_service = MagicMock(
         get=AsyncMock(return_value=None),
         set=AsyncMock(),
+        mset=AsyncMock(),
         lrange=AsyncMock(return_value=[]),
         lpush=AsyncMock(),
         ltrim=AsyncMock(),

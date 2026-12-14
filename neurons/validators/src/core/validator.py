@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import bittensor
 from clients.backend_client import BackendClient, BackendRejected
+from clients.referral_feed_client import ReferralFeedClient
 from clients.subtensor_client import ProviderPortalDataUnavailable, SubtensorClient
 from core.miner_wave import MinerWave, WaveResults, WaveStart
 from core.loop_sampler import start_loop_sampler
@@ -15,8 +16,12 @@ from core.settlement import cycle_node_shares, share_moved, tempo_index
 from incentive.base import BaseIncentive
 from incentive.burn_service import verified_burner_hotkey
 from incentive.eligibility import earns_spot_rental_incentive, is_missing_discord_after_cutoff
-from incentive.factory import IncentiveFactory
+from incentive.policy import ScoringPolicy
+from incentive.price_provider import cycle_prices
 from incentive.rental_price import precompute_all_estimates
+from incentive.rates import ScoringRates
+from incentive.scoring import ScoredWave, ScoringInputs, build_scored_wave, prepare_mining_scores
+from incentive.utils import cycle_monitor
 import redis.exceptions
 from services.attestation_service import AttestationService
 from services.default_docker_image_digest_service import (
@@ -201,6 +206,8 @@ class Validator:
 
         self.should_exit = False
         self.last_job_run_blocks = 0
+        self.last_completed_job_block: int | None = None
+        self._score_restore_pending = False
         self.default_extra = {}
         # DAH-2958: the current cycle's job files / digests / image snapshot, reused by the
         # express lane so its verifications are the cycle's pipeline. None before the first cycle.
@@ -294,24 +301,29 @@ class Validator:
         # inclusions not acknowledged yet, also held here: a Redis down at both keeps must not lose one
         self._unacknowledged_inclusions: dict[str, int] = {}
         self._unlanded_window: tuple[int, int] | None = None
-        # init miner_scores: always load from Redis if present so accumulated
-        # scores survive an unclean restart (SIGKILL / OOM / liveness preempt).
+        await self.restore_miner_scores()
         try:
-            miner_scores_json = await self.redis_service.get(MINER_SCORES_KEY)
-            if miner_scores_json is None:
-                logger.info(
-                    _m(
-                        "[initiate_services] No data found in Redis for MINER_SCORES_KEY, initializing empty miner_scores.",
-                        extra=get_extra_info(self.default_extra),
-                    ),
-                )
-                self.miner_scores = {}
-            else:
-                self.miner_scores = json.loads(miner_scores_json)
-            self.live_cycle_ids = json.loads(await self.redis_service.get(LIVE_CYCLE_IDS_KEY) or "[]")
-
-            # remove pod renting-in-progress status
             await self.redis_service.delete(PENDING_PODS_PREFIX)
+        except Exception as e:
+            logger.error(
+                _m(
+                    "[initiate_services] Failed to clear pending pods",
+                    extra=get_extra_info({**self.default_extra, "error": str(e)}),
+                ),
+            )
+
+    async def restore_miner_scores(self) -> None:
+        # Restore the checkpoint and its scores from the same Redis snapshot.
+        self._score_restore_pending = True
+        try:
+            scores, cycle_ids, completed = await self.redis_service.mget(
+                [MINER_SCORES_KEY, LIVE_CYCLE_IDS_KEY, self.completed_job_block_key]
+            )
+            self.miner_scores = json.loads(scores) if scores is not None else {}
+            self.live_cycle_ids = json.loads(cycle_ids or "[]")
+            if completed is not None and not settings.DRY_RUN:
+                self.last_completed_job_block = int(completed)
+            self._score_restore_pending = False
         except Exception as e:
             logger.error(
                 _m(
@@ -319,7 +331,7 @@ class Validator:
                     extra=get_extra_info({**self.default_extra, "error": str(e)}),
                 ),
             )
-            self.miner_scores = {}
+            return
 
         logger.info(
             _m(
@@ -375,6 +387,11 @@ class Validator:
                     extra=get_extra_info(self.default_extra),
                 ),
             )
+
+            if self._score_restore_pending:
+                await self.restore_miner_scores()
+                if self._score_restore_pending:
+                    return
 
             miners = await self.get_miners_or_none()
             if miners is None:
@@ -533,15 +550,25 @@ class Validator:
             ),
         )
 
+    @property
+    def completed_job_block_key(self) -> str:
+        return f"completed_job_block:{self.subtensor_client.netuid}:{self.subtensor_client.wallet.hotkey.ss58_address}"
+
     async def persist_miner_scores(self) -> None:
         # Persist the current accumulator on every cycle so an unclean
         # restart (SIGKILL / OOM / liveness preempt) does not lose the
         # in-memory state — graceful stop() alone is not enough.
+        if self._score_restore_pending:
+            return
         try:
-            await self.redis_service.set(
-                MINER_SCORES_KEY, json.dumps(self.miner_scores)
-            )
-            await self.redis_service.set(LIVE_CYCLE_IDS_KEY, json.dumps(self.live_cycle_ids))
+            state = {
+                MINER_SCORES_KEY: json.dumps(self.miner_scores),
+                LIVE_CYCLE_IDS_KEY: json.dumps(self.live_cycle_ids),
+            }
+            # A restart must never skip a cycle whose scores were not saved.
+            if self.last_completed_job_block is not None:
+                state[self.completed_job_block_key] = str(self.last_completed_job_block)
+            await self.redis_service.mset(state)
         except Exception as e:
             logger.warning(
                 _m(
@@ -582,15 +609,20 @@ class Validator:
                 await self.fetch_executor_digest_or_none(), job_block, fallback=rollout_window
             )
             settled, open_fd_count = await self.settle_wave(start, wave, rented_at_end, rollout_window)
-            incentive, cycle_scores = await self.score_cycle(start, settled)
-            await self.publish_cycle(start, wave, settled, incentive, pod_ssh_probe)
+            scored = await self.score_cycle(start.miners, settled)
+            # One accounting boundary for the cycle report and every published executor.
+            scored_at = None if scored.price_missing else datetime.now(UTC)
+            await self.book_cycle_scores(start, scored, scored_at)
+            await self.publish_cycle(start, wave, settled, scored, scored_at, pod_ssh_probe)
 
             # A cycle with no miners validated nobody, so it keeps the post-restart
             # warm-up closed: set_weights and the express lane wait for a scored cycle.
             if jobs:
                 self.completed_cycles_since_start += 1
+                if not settings.DRY_RUN and not scored.price_missing:
+                    self.last_completed_job_block = job_block
 
-            self.log_cycle_finished(start, wave, settled, incentive, cycle_scores, open_fd_count)
+            self.log_cycle_finished(start, wave, settled, scored, open_fd_count)
 
         except Exception as e:
             logger.error(
@@ -617,6 +649,10 @@ class Validator:
     ) -> WaveStart | None:
         # A missing rented list skips this cycle and leaves a forced request pending.
         job_block = (current_block // settings.BLOCKS_FOR_JOB) * settings.BLOCKS_FOR_JOB
+        if not cycle_asked_for_now and job_block == self.last_completed_job_block:
+            # Wait for the next bucket, without counting a restored cycle as warm-up.
+            self.last_job_run_blocks = job_block
+            return None
         job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
         default_image_digests = await self.fetch_default_image_digests_or_empty()
@@ -835,42 +871,78 @@ class Validator:
         )
         return settled, open_fd_count
 
-    async def score_cycle(self, start: WaveStart, settled: SettledWave) -> tuple[BaseIncentive, dict[str, float]]:
-        # the settled results turned into this cycle's per-miner weights, added to the accumulator
-        incentive = IncentiveFactory.create(
-            config=self.incentive,
-            redis_service=self.redis_service,
-            # pass results from synthetic job
-            jobs_results=settled.results_by_hotkey,
+    async def prepare_scoring(
+        self, miners: list[bittensor.NeuronInfo], settled: SettledWave
+    ) -> tuple[ScoringInputs, BaseIncentive]:
+        # Freeze rates and eligibility for the miners this cycle asked, even across a refresh.
+        policy = ScoringPolicy.current()
+        config = self.incentive.model_copy(deep=True)
+        portions = {
+            model: await self.redis_service.get_portion_per_gpu_type(model)
+            for model in settled.total_gpu_model_count_map
+        }
+        uptime_minutes = {}
+        if not policy.skip_collateral_penalty:
+            for rows in settled.results_by_hotkey.values():
+                for row in rows:
+                    if row.collateral_deposited or not row.score or row.gpu_model not in portions:
+                        continue
+                    executor = row.executor_info
+                    key = ScoringRates.uptime_key(executor)
+                    if key not in uptime_minutes:
+                        uptime_minutes[key] = await self.redis_service.get_executor_uptime(executor)
+
+        inputs = ScoringInputs(
+            config=config,
+            policy=policy,
+            rates=ScoringRates(
+                gpu_portions=portions,
+                uptime_minutes=uptime_minutes,
+                tao_price=None,
+                alpha_rate=None,
+                miner_pool_ratio=None,
+                referral_weights={},
+            ),
+            miners=miners,
+            results_by_hotkey=settled.results_by_hotkey,
             total_gpu_model_count_map=settled.total_gpu_model_count_map,
         )
-        await incentive.calculate_mining_scores()
 
+        incentive = prepare_mining_scores(inputs)
+        if config.algorithm == "rental_price":
+            # A cached price can expire while the rental cost is being calculated.
+            rates = inputs.rates.model_copy(
+                update={
+                    "tao_price": await cycle_prices.get_tao_price(self.redis_service),
+                    "alpha_rate": await cycle_prices.get_alpha_rate(),
+                    "miner_pool_ratio": await cycle_prices.get_miner_pool_ratio(),
+                }
+            )
+            inputs = inputs.model_copy(update={"rates": rates})
+        return inputs, incentive
+
+    async def score_cycle(self, miners: list[bittensor.NeuronInfo], settled: SettledWave) -> ScoredWave:
+        # Publishing estimates can cross an epoch boundary, so read the epoch afterwards.
+        inputs, incentive = await self.prepare_scoring(miners, settled)
+        incentive.finish_mining_scores(inputs.rates, observe_portions=cycle_monitor())
         snapshot = incentive.get_snapshot()
         await log_would_credit(settled.would_credit, self.incentive, self.redis_service, snapshot)
-        # a cycle with no TAO price has no emission to estimate from: the last published estimates stay
         if snapshot is not None and not incentive.price_missing:
             await self.publish_gpu_estimates(snapshot)
 
-        # PHASE 2: Calculate final weights with burning logic per cycle, over the miners this cycle
-        # asked: a list refreshed meanwhile would drop a hotkey whose node rows the cycle still reports
-        cycle_scores = await incentive.calculate_final_weights(
-            miners=start.miners,
-            current_epoch=await self.current_epoch_or_none(),
-        )
+        epoch = await self.current_epoch_or_none()
+        cycle_scores, burn_scores = incentive.weights_before_referrals(inputs.miners)
+        inputs = await self.read_referral_weights(inputs, epoch)
+        incentive.apply_referral_pool(cycle_scores, burn_scores, inputs.miners, inputs.rates.referral_weights)
+        return build_scored_wave(inputs, incentive, snapshot, cycle_scores)
 
-        # A cycle can run across wall-clock boundaries. Stamp every executor
-        # once, after scoring is final, so accounting and UTC day bucketing use
-        # one stable boundary across all downstream views. A cycle with no TAO price is not scored:
-        # its specs go out spec-only (scored_at None), so the backend books no emission row or notice
-        scored_at = datetime.now(UTC)
-        if not incentive.price_missing:
-            for results in incentive.job_results.values():
-                for result in results:
-                    result.scored_at = scored_at
-
-        await self.book_cycle_scores(start, incentive, cycle_scores, scored_at)
-        return incentive, cycle_scores
+    async def read_referral_weights(self, inputs: ScoringInputs, epoch: int | None) -> ScoringInputs:
+        # The completed inputs can be replayed without contacting the feed.
+        if not (inputs.policy.referral_emission_share > 0):
+            return inputs
+        weights = await ReferralFeedClient().get_weights(current_epoch=epoch)
+        rates = inputs.rates.model_copy(update={"referral_weights": weights})
+        return inputs.model_copy(update={"rates": rates})
 
     async def publish_gpu_estimates(self, snapshot) -> None:
         estimates_started_at = time.perf_counter()
@@ -921,13 +993,11 @@ class Validator:
         except Exception:
             return None
 
-    async def book_cycle_scores(
-        self, start: WaveStart, incentive: BaseIncentive, cycle_scores: dict[str, float], scored_at: datetime
-    ) -> None:
+    async def book_cycle_scores(self, start: WaveStart, scored: ScoredWave, scored_at: datetime | None) -> None:
         # the cycle's weights go into the accumulator and the settlement report, unless the TAO price or miner pool was missing
         job_batch_id = start.inputs.job_batch_id
-        if incentive.price_missing:
-            # with no TAO price, live or saved, skip this weight update and keep the previous weights,
+        if scored_at is None:
+            # with no TAO price or miner pool, skip this weight update and keep the previous weights,
             # so a made-up price never moves pay
             logger.error(
                 _m(
@@ -942,14 +1012,14 @@ class Validator:
             return
 
         # PHASE 3: Accumulate scores with burning applied
-        for miner_hotkey, score in cycle_scores.items():
+        for miner_hotkey, score in scored.cycle_scores.items():
             self.miner_scores[miner_hotkey] = self.miner_scores.get(miner_hotkey, 0) + score
         self.live_cycle_ids.append(job_batch_id)
 
         if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
             await self.report_cycle_scores(
-                cycle_scores,
-                cycle_node_shares(incentive.job_results),
+                scored.cycle_scores,
+                cycle_node_shares(scored.results_by_hotkey),
                 self._settlement_burner(start.miners),
                 job_batch_id,
                 start.inputs.job_block,
@@ -961,20 +1031,23 @@ class Validator:
         start: WaveStart,
         wave: WaveResults,
         settled: SettledWave,
-        incentive: BaseIncentive,
+        scored: ScoredWave,
+        scored_at: datetime | None,
         pod_ssh_probe: asyncio.Task,
     ) -> None:
         # every node the cycle has a word on goes to the backend, then counts as validated for the express lane
         job_batch_id = start.inputs.job_batch_id
-        self.silence_availability_errors_if_cycle_was_our_outage(incentive)
+        # Publication attaches SSH observations and can suppress availability errors.
+        publication = scored.publication_results(scored_at)
+        self.silence_availability_errors_if_cycle_was_our_outage(publication)
 
         # each node's pod SSH observations ride on its result; a probed rented
         # node the cycle has no result for gets one carrying only them. A withheld
         # executor has a result this cycle, held back, so it gets none.
         pod_ssh = await pod_ssh_probe
-        with_result = attach_pod_ssh(incentive.job_results, pod_ssh)
+        with_result = attach_pod_ssh(publication, pod_ssh)
 
-        published_executor_ids = await self.publish_cycle_specs(incentive, wave.coldkeys)
+        published_executor_ids = await self.publish_cycle_specs(publication, wave.coldkeys)
 
         # built after the spec publish awaits: an express pass landing meanwhile must count too
         reported = (
@@ -1001,10 +1074,10 @@ class Validator:
         )
         await self.mark_executors_validated(published_executor_ids)
 
-    def silence_availability_errors_if_cycle_was_our_outage(self, incentive: BaseIncentive) -> None:
+    def silence_availability_errors_if_cycle_was_our_outage(self, publication: dict[str, list[JobResult]]) -> None:
         # DAH-2748: a cycle where most nodes failed at the connect is our own
         # outage, not theirs; reporting it would empty the market in one cycle.
-        cycle_results = [result for results in incentive.job_results.values() for result in results]
+        cycle_results = [result for results in publication.values() for result in results]
         silenced_count = silence_availability_errors_on_our_own_outage(cycle_results)
         if not silenced_count:
             return
@@ -1017,14 +1090,14 @@ class Validator:
         # DAH-5635: a node published early gets back what the last cycle published for it
         if self.miner_service.outage_tally is not None:
             published = self.miner_service.cycle_published_availability
-            for miner_hotkey, results in incentive.job_results.items():
+            for miner_hotkey, results in publication.items():
                 mine = {uuid: e for (hotkey, uuid), e in published.items() if hotkey == miner_hotkey}
                 self.miner_service.outage_tally.restore_published_early(results, mine)
 
-    async def publish_cycle_specs(self, incentive: BaseIncentive, miner_coldkeys: dict[str, str | None]) -> list[str]:
+    async def publish_cycle_specs(self, publication: dict[str, list[JobResult]], miner_coldkeys: dict[str, str | None]) -> list[str]:
         # the scored specs of every miner that answered; returns the executor ids the cycle handled
         published_executor_ids: list[str] = []
-        for miner_hotkey, results in incentive.job_results.items():
+        for miner_hotkey, results in publication.items():
             miner_coldkey = miner_coldkeys.get(miner_hotkey)
             if miner_coldkey:
                 await self.miner_service.publish_machine_specs(
@@ -1060,8 +1133,7 @@ class Validator:
         start: WaveStart,
         wave: WaveResults,
         settled: SettledWave,
-        incentive: BaseIncentive,
-        cycle_scores: dict[str, float],
+        scored: ScoredWave,
         open_fd_count: int,
     ) -> None:
         logger.info(
@@ -1071,12 +1143,12 @@ class Validator:
                     {
                         **self.default_extra,
                         "job_batch_id": start.inputs.job_batch_id,
-                        "cycle_scores": cycle_scores,
+                        "cycle_scores": scored.cycle_scores,
                         "accumulated_miner_scores": self.miner_scores,
                         "open_fd_count": open_fd_count,
-                        "total_executors": incentive.total_executors,
-                        "successful_executors": incentive.successful_executors,
-                        "failed_executors": incentive.failed_executors,
+                        "total_executors": scored.total_executors,
+                        "successful_executors": scored.successful_executors,
+                        "failed_executors": scored.failed_executors,
                         "withheld_executors": len(settled.withheld_results),
                         "completed_cycles_since_start": self.completed_cycles_since_start,
                         "wave_duration_seconds": round(time.monotonic() - start.started_at, 1),
@@ -2050,13 +2122,4 @@ class Validator:
         if hasattr(self, 'subtensor_client'):
             await SubtensorClient.shutdown()
 
-        try:
-            await self.redis_service.set(MINER_SCORES_KEY, json.dumps(self.miner_scores))
-            await self.redis_service.set(LIVE_CYCLE_IDS_KEY, json.dumps(self.live_cycle_ids))
-        except Exception as e:
-            logger.info(
-                _m(
-                    "[stop] Failed to save miner_scores",
-                    extra=get_extra_info({**self.default_extra, "error": str(e)}),
-                ),
-            )
+        await self.persist_miner_scores()

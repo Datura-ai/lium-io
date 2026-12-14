@@ -36,6 +36,145 @@ _DIND_IMAGE_FOR_HOST_CPU = (
     f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
 )
 
+# $1: a container's full id (64 hex, checked by the caller). Kills every process of the cgroup docker itself places
+# that container in: system.slice/docker-<id>.scope (systemd driver) or docker/<id> (cgroupfs driver), the same two
+# paths remove_stale_container_cgroup uses, in the v2 tree and in the v1 freezer tree. A cgroup is never looked up by
+# name: a name says nothing about who owns it. cgroup.kill where the kernel has it (v2, 5.14+). No pid read from a
+# cgroup is ever signalled: the pod can thaw its own cgroup or move a task out, so a listed pid may name another's
+# process by the time a signal lands. Without cgroup.kill the init's SIGKILL (the caller's, before this runs) has the
+# kernel kill every task of the pod's pid namespace, nested ones included; `th` thaws the cgroup and every sub-cgroup
+# (one the renter froze itself included) so those kills land. `killed` only once no live (non-zombie) process is left
+# in the cgroup tree; a process that outlives that reads `failed`, and the caller must not count the container as
+# removed. Prints killed, none (no such cgroup: nothing left) or failed
+_CGROUP_KILL_SCRIPT = (
+    # th <dir> <freeze file> <thaw value>
+    'th() { find "$1" -name "$2" | while read -r t; do echo "$3" > "$t"; done 2>/dev/null; }; '
+    # gone <dir>: up to 3 s for every member of the tree to have exited (a zombie has; its state is Z)
+    'gone() { i=0; while [ $i -lt 30 ]; do n=0; '
+    'for p in $(find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null); do '
+    's=$(sed "s/.*) //" /proc/$p/stat 2>/dev/null | cut -d" " -f1); [ -n "$s" ] && [ "$s" != Z ] && n=1 && break; done; '
+    '[ $n = 0 ] && return 0; sleep 0.1; i=$((i+1)); done; return 1; }; '
+    'k=0; f=0; for d in "/sys/fs/cgroup/system.slice/docker-$1.scope" "/sys/fs/cgroup/docker/$1"; do '
+    '[ -d "$d" ] || continue; '
+    '{ [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill"; } 2>/dev/null || th "$d" cgroup.freeze 0; '
+    'if gone "$d"; then k=$((k+1)); else f=$((f+1)); fi; done; '
+    'for d in "/sys/fs/cgroup/freezer/system.slice/docker-$1.scope" "/sys/fs/cgroup/freezer/docker/$1"; do '
+    '[ -d "$d" ] || continue; th "$d" freezer.state THAWED; '
+    'if gone "$d"; '
+    'then k=$((k+1)); else f=$((f+1)); fi; done; '
+    'if [ $f -gt 0 ]; then echo failed; elif [ $k -gt 0 ]; then echo killed; else echo none; fi'
+)
+
+# The FUSE abort's bound: the tightest caller (an edit's kill wait, _PARK_KILL_WAIT_SECONDS = 30) keeps time for the
+# cgroup kill (up to 6 s per cgroup) and the init check's 3 s sleep
+_FUSE_ABORT_SECONDS = 10
+
+# $1: a container's full id. A task blocked on a FUSE mount whose daemon no longer answers sleeps uninterruptibly and
+# outlives any SIGKILL, so this aborts (fusectl `abort`) each FUSE connection mounted only in mount namespaces whose
+# every task belongs to the container (its thread ids from the cgroups _CGROUP_KILL_SCRIPT kills, sub-cgroups
+# included). A connection any other namespace has (the host's, the executor's, another pod's) is never aborted, and
+# when any other namespace's table cannot be read and confirmed, nothing is. A pod task's table counts only while its
+# cgroup still names the container, and every task of a pod-only namespace is re-checked before any abort: one no longer
+# in the container's cgroup aborts nothing. Prints the aborted connection ids comma-separated, or none
+_FUSE_ABORT_SCRIPT = (
+    'C=/sys/fs/cgroup; T=$(for r in "$C/system.slice/docker-$1.scope" "$C/docker/$1" '
+    '"$C/freezer/system.slice/docker-$1.scope" "$C/freezer/docker/$1"; do [ -d "$r" ] && '
+    'find "$r" \\( -name cgroup.threads -o -name tasks \\) -exec cat {} +; done 2>/dev/null); '
+    '[ -n "$T" ] || { echo none; exit 0; }; '
+    # one line per mount namespace: P (only the pod's tasks) or O (any other task), its inode, one member's pid and tid.
+    # The scan must be whole: a task missing from it could hide another's namespace, so any stat error other than a
+    # task that exited meanwhile, or a listing that did not finish, prints BAD and nothing is aborted
+    'R=$( { printf "%s\\nEND\\n" "$T"; printf "%s\\n" /proc/[0-9]*/task/[0-9]*/ns/mnt '
+    '| LC_ALL=C xargs -r stat -L -c "%i %n" 2>&1; echo "XR $?"; } | awk \''
+    's == 0 { if ($0 == "END") s = 1; else P[$0] = 1; next } '
+    '/^XR / { x = $2; next } '
+    '/^[0-9]+ \\// { k = split($2, a, "/"); if (!($1 in M)) M[$1] = a[k-4] " " a[k-2]; if (!(a[k-2] in P)) O[$1] = 1; '
+    'W[$1] = W[$1] " " a[k-4] "/" a[k-2]; next } '
+    '/: (No such file or directory|No such process)$/ { next } { bad = 1 } '
+    'END { if (bad || (x != "0" && x != "123")) { print "BAD"; exit } '
+    'for (n in M) print ((n in O) ? "O" : "P"), n, M[n], W[n] }\'); '
+    'case "$R" in *BAD*|"") echo none; exit 0;; esac; '
+    'printf "%s\\n" "$R" | { own=; shr=; ok=1; while read -r k n p t w; do [ -n "$k" ] || continue; '
+    # every task the scan put in a pod-only namespace must still be the pod's (a thread id read from its cgroup may
+    # have been reused since by another's task): one that is not, and is not gone, aborts nothing at all
+    'if [ "$k" = P ]; then for e in $w; do c=/proc/${e%/*}/task/${e#*/}/cgroup; '
+    '[ ! -e "$c" ] || grep -qF "$1" "$c" 2>/dev/null || ok=; done; fi; '
+    'f=/proc/$p/task/$t; m=$(cat "$f/mountinfo" 2>/dev/null); '
+    # read through the member, then confirm it is still that namespace's (and, for the pod's, still in its cgroup)
+    'if [ -z "$m" ] || [ "$(stat -L -c %i "$f/ns/mnt" 2>/dev/null)" != "$n" ] '
+    '|| { [ "$k" = P ] && ! grep -qF "$1" "$f/cgroup" 2>/dev/null; }; then [ "$k" = O ] && ok=; continue; fi; '
+    # the connection id is the mount's dev_t, major<<20|minor; %d so a large major never prints in exponent form
+    'ids=$(printf "%s\\n" "$m" | awk \'{ for (i = 7; i <= NF; i++) if ($i == "-") { t = $(i+1); '
+    'if (t == "fuse" || t == "fuseblk" || t ~ /^fuse[.]/) { split($3, d, ":"); printf "%d ", d[1] * 1048576 + d[2] } '
+    'break } }\'); if [ "$k" = P ]; then own="$own $ids"; else shr="$shr $ids"; fi; done; '
+    '[ -n "$ok" ] || own=; a=; for c in $own; do case " $shr ,$a" in *" $c "*|*",$c,"*) continue;; esac; '
+    'x=/sys/fs/fuse/connections/$c/abort; [ -e "$x" ] && { echo 1 > "$x"; } 2>/dev/null && a="$a$c,"; done; '
+    'a=${a%,}; echo "${a:-none}"; }'
+)
+
+
+# argv: the init's pid (empty: none), the container's full id, then the FUSE abort command. The init and its shim are
+# bound to pidfds before the abort runs (up to _FUSE_ABORT_SECONDS) and signalled only through them, so a pid reused
+# meanwhile is never signalled. The init counts only while its cgroup names the container, the shim only while it is a
+# containerd-shim and still the live init's parent; each /proc read is trusted only if its pidfd is still live after
+# it. No pidfd (kernel before 5.3) signals nothing. Prints started=, shim= and fuse= lines
+_INIT_BIND_SCAN_KILL_CODE = """
+import os, signal, subprocess, sys
+pid, cid, scan = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+def bind(p):
+    try:
+        return os.pidfd_open(int(p))
+    except (OSError, ValueError):
+        return None
+
+def live(fd):
+    try:
+        signal.pidfd_send_signal(fd, 0)
+        return True
+    except OSError:
+        return False
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+def ppid(p):
+    return next((line.split()[1] for line in read(f"/proc/{p}/status").splitlines() if line.startswith("PPid:")), "")
+
+init = bind(pid) if pid else None
+shim = None
+started = shim_pid = ""
+if init is not None:
+    fields = read(f"/proc/{pid}/stat").rpartition(") ")[2].split()
+    if cid in read(f"/proc/{pid}/cgroup") and len(fields) > 19 and live(init):
+        started = fields[19]
+        parent = ppid(pid)
+        shim = bind(parent) if parent else None
+        if shim is not None and not ("containerd-shim" in read(f"/proc/{parent}/cmdline") and ppid(pid) == parent
+                                     and live(init) and live(shim)):
+            shim = None
+        shim_pid = parent if shim is not None else ""
+    else:
+        init = None
+try:
+    fuse = subprocess.run(scan, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+except OSError:
+    fuse = ""
+for fd in (init, shim):
+    if fd is not None:
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except OSError:
+            pass
+print(f"started={started}")
+print(f"shim={shim_pid}")
+print("fuse=" + (fuse or "none"))
+"""
+
 
 class DockerCommand:
     """Builds safe docker command strings."""
@@ -116,7 +255,17 @@ class DockerCommand:
         event": the process is wedged, typically in uninterruptible I/O on a dead mount), `docker rm -f`
         fails forever and the container keeps its published ports. The executor runs `pid: host` and
         privileged, so the host pids are visible: killing the shim makes containerd report the task
-        as exited and dockerd then lets `docker rm -f` through. Prints what was killed and
+        as exited and dockerd then lets `docker rm -f` through. Before any kill, the pod's own FUSE connections are
+        aborted (``fuse_aborted=<ids>|none|skipped``, see ``_FUSE_ABORT_SCRIPT``). Then the container's own cgroup (docker's path for
+        its full id) is killed (cgroup.kill; where the kernel has none, the init's death kills the pod's pid namespace
+        and the cgroup is thawed and watched; no listed pid is ever signalled), so none of
+        the pod's processes outlives it on the host: ``others=killed|none|failed`` (``killed`` only once no live
+        process is left in it; ``failed``: one outlived the kill, and the caller
+        must then not count the container as removed, see ``processes_left``; ``skipped``: no full id, and then nothing is read or killed). The name is resolved to the full id
+        once and every read after it uses the id. The init (only while its cgroup names the container) and its shim
+        are bound to pidfds before the FUSE scan and signalled only through them, never by a pid number that may have
+        been reused meanwhile (see ``_INIT_BIND_SCAN_KILL_CODE``). The cgroup kill runs even when Docker reports no init pid, which then
+        prints ``killed pid=none others=...`` only. Otherwise prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
         """
@@ -124,19 +273,43 @@ class DockerCommand:
         # /proc/<pid>/stat after the comm's closing paren: field 1 is the state, field 20 the start time
         stat = "sed 's/.*) //' /proc/$pid/stat 2>/dev/null"
         return (
-            f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
-            "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
-            f"started=$({stat} | cut -d' ' -f20); "
-            "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
-            "kill -9 $pid 2>/dev/null; "
-            "if [ -n \"$shim\" ] && grep -qa containerd-shim /proc/$shim/cmdline 2>/dev/null; "
-            "then kill -9 $shim 2>/dev/null; else shim=; fi; "
+            # the name is resolved to the full id once; every later read uses that id, so a new container given the same
+            # name meanwhile is never read or killed
+            f"cid=$(/usr/bin/docker inspect -f '{{{{.Id}}}}' {quoted} 2>/dev/null); "
+            "case \"$cid\" in *[!0-9a-f]*) cid= ;; esac; [ ${#cid} -eq 64 ] || cid=; pid=; "
+            "[ -n \"$cid\" ] && pid=$(/usr/bin/docker inspect -f '{{.State.Pid}}' \"$cid\" 2>/dev/null); "
+            "live=; [ -n \"$pid\" ] && [ \"$pid\" != 0 ] && live=1; "
+            # the pod's own FUSE connections are aborted before any kill, whatever Docker reports of the init, so no
+            # task blocked on one outlives the kill; bounded, and a scan cut short aborts nothing new. The init and its
+            # shim are bound to pidfds before that scan and signalled only through them (_INIT_BIND_SCAN_KILL_CODE)
+            "fuse=skipped; started=; shim=; if [ -n \"$cid\" ]; then "
+            f"r=$(python3 -c {shlex.quote(_INIT_BIND_SCAN_KILL_CODE)} \"${{live:+$pid}}\" \"$cid\" "
+            f"timeout -s KILL {_FUSE_ABORT_SECONDS} nsenter -t 1 -m -C -- /bin/sh -c "
+            f"{shlex.quote(_FUSE_ABORT_SCRIPT)} sh \"$cid\" 2>/dev/null); "
+            "started=$(printf '%s\\n' \"$r\" | sed -n 's/^started=//p'); "
+            "shim=$(printf '%s\\n' \"$r\" | sed -n 's/^shim=//p'); "
+            "fuse=$(printf '%s\\n' \"$r\" | sed -n 's/^fuse=//p'); [ -n \"$fuse\" ] || fuse=none; fi; "
+            # every other process of the container: the kernel kills the whole cgroup (cgroup.kill), so no pid is
+            # matched and then signalled; the host's cgroup tree, entered like gpu_reset's host reads. Runs whatever
+            # pid Docker reports: with init gone (pid 0) the container's other processes can still be running
+            "others=skipped; if [ -n \"$cid\" ]; then "
+            f"others=$(nsenter -t 1 -m -C -- /bin/sh -c {shlex.quote(_CGROUP_KILL_SCRIPT)} sh \"$cid\" 2>/dev/null) "
+            "|| others=failed; [ -n \"$others\" ] || others=failed; fi; "
+            "if [ -n \"$live\" ]; then "
             f"sleep 3; now=$({stat} | cut -d' ' -f1,20); init=gone; "
             # no /proc entry at all: init exited and was reaped before the lookup, Docker just has not caught up
             "if [ -z \"$started\" ]; then [ -e /proc/$pid ] && init=unknown; "
             "elif [ \"${now#* }\" = \"$started\" ] && [ \"${now%% *}\" != Z ]; then init=alive; fi; "
-            "echo \"killed pid=$pid started=$started shim=${shim:-none} init=$init\"; fi; true"
+            "echo \"killed pid=$pid started=$started shim=${shim:-none} fuse_aborted=$fuse others=$others init=$init\"; "
+            "else echo \"killed pid=none fuse_aborted=$fuse others=$others\"; fi; true"
         )
+
+    @staticmethod
+    def processes_left(direct: str) -> bool:
+        """True when a direct kill's output says processes of the container may still run (``others=failed``, or
+        ``others=skipped``: no verified full id, so nothing was killed): the container must then not be counted as
+        removed, even if a later `docker rm -f` succeeds."""
+        return "others=failed" in (direct or "") or "others=skipped" in (direct or "")
 
     @staticmethod
     def init_state(direct: str) -> str | None:

@@ -44,7 +44,6 @@ from services.task.checks.executor_image import observed_executor_digest
 from services.task.messages import (
     CYCLE_END_READ_REASONS,
     ExecutorImageMessages,
-    FinalizeMessages,
     GpuPowerLimitMessages,
     GpuUsageMessages,
     MachineSpecMessages,
@@ -117,15 +116,6 @@ ROLLOUT_FAILURE_REASONS = frozenset(
 ROLLOUT_RESET_CAUSES = ROLLOUT_FAILURE_REASONS | {AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value}
 _OUTDATED = ExecutorImageMessages.OUTDATED.reason
 _NODE_ACCOUNT_UNVERIFIED = AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value
-# The ways a run ends with score 0 and the OUTDATED report attached instead of failing at the
-# image check: a rented executor's image check passes and the tenant-enforcement halt ends the run
-# (RENTED); a run that reaches finalize ends on VALIDATION_COMPLETED.
-RUN_ENDED_WITHOUT_FAILING = frozenset(
-    {
-        FinalizeMessages.COMPLETED.reason,
-        TenantEnforcementMessages.ALREADY_RENTED.reason,
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -1308,8 +1298,7 @@ async def remember_rented_scored_results(
             writes.delete(key)
             writes.delete(vouch)
             if result.is_successful:
-                # a copy as it stands now, as the rented pass's Redis copy is: scoring later sets flags on `result`
-                idle_passes[(miner_hotkey, result.executor_info.uuid)] = (result.model_copy(deep=True), job_block)
+                idle_passes[(miner_hotkey, result.executor_info.uuid)] = (result.copy_for_scoring(), job_block)
     _idle_passes.clear()
     _idle_passes.update(idle_passes)
     _passed_last_cycle.clear()

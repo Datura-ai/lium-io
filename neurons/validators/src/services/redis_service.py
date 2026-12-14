@@ -160,8 +160,10 @@ async def get_or_adopt_legacy(redis, key: str, legacy_key: str):
     pttl_ms = await redis.pttl(legacy_key)
     if pttl_ms == -2:  # expired between the two reads
         return None
-    await redis.set(key, raw, ex=None if pttl_ms < 0 else max(1, math.ceil(pttl_ms / 1000)))
-    return raw
+    # NX: a value written under `key` meanwhile (a newer hold or reading) is never replaced by the older legacy one
+    if await redis.set(key, raw, ex=None if pttl_ms < 0 else max(1, math.ceil(pttl_ms / 1000)), nx=True):
+        return raw
+    return await redis.get(key)
 
 
 # sshd_bootstrap.sh's verify_sshd line: sshd is installed but not running or listening
@@ -985,9 +987,10 @@ class RedisService:
             value = await self.redis.get(key)
         return float(value) if value is not None else now
 
-    async def set(self, key: str, value: str, ex: int | None = None):
-        """Set a key-value pair in Redis; `ex` is the key's lifetime in seconds (none = no expiry)."""
-        await self.redis.set(key, value, ex=ex)
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
+        """Set a key-value pair in Redis; `ex` is the key's lifetime in seconds (none = no expiry). With `nx`
+        the write happens only when `key` does not exist; returns whether it was written."""
+        return bool(await self.redis.set(key, value, ex=ex, nx=nx))
 
     async def add_volume_hold(self, key: str, token: str, exclusive: bool, ex: int, now: float | None = None) -> bool:
         """Adds `token` with a deadline `ex` seconds on (or renews its own) in one atomic step and returns True,
@@ -1015,6 +1018,9 @@ class RedisService:
     async def pttl(self, key: str) -> int:
         """Milliseconds `key` has left; -1 with no expiry, -2 when it does not exist."""
         return await self.redis.pttl(key)
+
+    async def mset(self, values: dict[str, str]) -> None:
+        await self.redis.mset(values)
 
     async def mget(self, keys: list[str]) -> list:
         """Several GETs in one round trip; None for a missing key."""

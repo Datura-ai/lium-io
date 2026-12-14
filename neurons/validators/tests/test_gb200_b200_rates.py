@@ -15,15 +15,14 @@ B200 = "NVIDIA B200"
 GB200 = "NVIDIA GB200"
 
 
-@pytest.mark.asyncio
-async def test_an_idle_4x_gb200_is_paid_in_its_own_1x_tier_only_when_split_to_one_card():
+def test_an_idle_4x_gb200_is_paid_in_its_own_1x_tier_only_when_split_to_one_card():
     jobs = {
         "unsplit": [_make_pcc_job("gb200-4x", GB200, 4)],
         "split": [_make_pcc_job("gb200-4x-split", GB200, 4, supports_gpu_splitting=True, gpu_splitting_min_count=1)],
         "b200": [_make_pcc_job("b200-1x", B200, 1)],
     }
 
-    incentive = await _run_with_production_config(jobs)
+    incentive = _run_with_production_config(jobs)
 
     unsplit, split, b200 = jobs["unsplit"][0], jobs["split"][0], jobs["b200"][0]
     assert unsplit.effective_rate == 0.0
