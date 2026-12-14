@@ -1,7 +1,6 @@
 import asyncio
 import json
 import time
-from collections import Counter
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -73,7 +72,7 @@ def _client(redis_service: RedisService) -> ComputeClient:
     client.unrecorded_create_acceptances = {}
     client.miner_drivers = asyncio.Queue()
     client.in_flight_drivers = set()
-    client.driven_command_ids = Counter()
+    client.accepted_command_ids = {}
     client.resumed_creates_report = None
     client.report_awaiting = {}
     client.create_accepted_while_report_pending = False
@@ -1906,6 +1905,7 @@ async def test_a_same_id_retry_whose_state_read_times_out_during_the_drain_leave
             client.message_queue.append(success)
 
     client._run_miner_job = original_run
+    client._note_accepted_command("cmd-1")  # as handle_message does when it accepts the original
     original = asyncio.create_task(ComputeClient.miner_driver(client, _same_id_retry(kind)))
     await asyncio.sleep(0)  # running, its claim taken
     redis_service.get_backend_command = AsyncMock(side_effect=redis.exceptions.TimeoutError("read timed out"))
@@ -1917,7 +1917,92 @@ async def test_a_same_id_retry_whose_state_read_times_out_during_the_drain_leave
     client.miner_driver.assert_not_called()
     assert client.message_queue == [success]
     assert await redis_service.inflight_backend_creates() == {}
-    assert not client.driven_command_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind, original, rental_lookup",
+    [
+        ("create", "still being accepted", "answers"),
+        ("create", "still being accepted", "times out"),
+        ("create", "answered before the read", "answers"),
+        ("reboot", "still being accepted", "answers"),
+        ("reboot", "answered before the read", "answers"),
+        ("reboot", "answered during the read", "answers"),
+    ],
+)
+async def test_a_same_id_copy_whose_state_read_times_out_during_the_drain_never_adds_to_the_original_answer(
+    kind: str, original: str, rental_lookup: str
+) -> None:
+    """Accepted here before the SIGTERM, the original is answered by its own run only: whether no driver of it runs
+    yet (its acceptance record still being written), or it answered before or while the copy's read was pending and
+    its driver is gone. The copy gets no failure and is never listed for the backend to send again."""
+    redis_service = _redis_service()
+    client = _draining_client(redis_service)
+    success = MagicMock(name="the original's answer")
+
+    async def original_run(job_request) -> None:
+        async with client.lock:
+            client.message_queue.append(success)
+
+    async def read_while_the_original_answers(command_id):
+        await ComputeClient.miner_driver(client, _same_id_retry(kind))
+        raise redis.exceptions.TimeoutError("read timed out")
+
+    client._run_miner_job = original_run
+    client._note_accepted_command("cmd-1")  # as handle_message does when it accepts the original
+    if original == "answered before the read":
+        await ComputeClient.miner_driver(client, _same_id_retry(kind))
+    redis_service.get_backend_command = (
+        read_while_the_original_answers
+        if original == "answered during the read"
+        else AsyncMock(side_effect=redis.exceptions.TimeoutError("read timed out"))
+    )
+    if rental_lookup == "times out":
+        redis_service.rented_pod_ids = AsyncMock(side_effect=redis.exceptions.TimeoutError("read timed out"))
+
+    await _drain_message(client, _same_id_retry(kind).model_dump_json())
+    if original == "still being accepted":
+        await ComputeClient.miner_driver(client, _same_id_retry(kind))
+
+    client.miner_driver.assert_not_called()
+    assert client.message_queue == [success]
+    assert await redis_service.inflight_backend_creates() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_command_is_recorded_as_accepted_before_its_acceptance_record_is_written() -> None:
+    """The acceptance write may retry for a while before the driver starts; a copy arriving then must already
+    find the command accepted here."""
+    client = _client(_redis_service())
+    client.lock = asyncio.Lock()
+    client.draining = False
+    client.miner_driver = AsyncMock()
+    seen: list[bool] = []
+
+    async def accept(job_request, accepted_ns) -> bool:
+        seen.append("cmd-1" in client.accepted_command_ids)
+        return True
+
+    client._accept_create_dispatch = accept
+
+    await client.handle_message(_create_request().model_dump_json())
+    await asyncio.gather(*client.in_flight_drivers)
+
+    assert seen == [True]
+
+
+def test_accepted_command_ids_are_kept_only_as_long_as_their_answer(monkeypatch) -> None:
+    from clients import compute_client
+
+    client = _client(_redis_service())
+    now = [1000.0]
+    monkeypatch.setattr(compute_client.time, "monotonic", lambda: now[0])
+    client._note_accepted_command("old")
+    now[0] += compute_client.settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS + 1
+    client._note_accepted_command("new")
+
+    assert list(client.accepted_command_ids) == ["new"]
 
 
 @pytest.mark.asyncio

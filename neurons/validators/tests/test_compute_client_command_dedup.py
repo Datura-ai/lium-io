@@ -1,6 +1,5 @@
 import asyncio
 import json
-from collections import Counter
 from fnmatch import fnmatch
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -85,7 +84,7 @@ def client(monkeypatch):
     client.message_queue = OutgoingMessages()
     client.lock = asyncio.Lock()
     client.logging_extra = {}
-    client.driven_command_ids = Counter()
+    client.accepted_command_ids = {}
     client.miner_service = MagicMock(redis_service=service)
     client._write_backend_create_record = AsyncMock(return_value=True)
     client.deleted_pod_ids = set()

@@ -6,7 +6,6 @@ import logging
 import os
 import signal
 import time
-from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import Awaitable, Callable, NoReturn
@@ -242,8 +241,9 @@ class ComputeClient:
         self.miner_drivers = asyncio.Queue()
         # the drivers not yet done, which a rollout's SIGTERM lets finish
         self.in_flight_drivers: set[asyncio.Task] = set()
-        # command_id -> drivers of it live in this process: during the drain, only these can answer a command
-        self.driven_command_ids: Counter[str] = Counter()
+        # command_id -> when this process accepted it (kept after it finishes, for the answer's lifetime): during the
+        # drain, a command accepted here is answered only by its own run, whether still queued, running or done
+        self.accepted_command_ids: dict[str, float] = {}
         # a reply popped from the queue whose send has not ended
         self.is_reply_being_sent = False
         # set by a rollout's SIGTERM: storage operations arriving now are left to the new leader (DAH-7696)
@@ -1043,6 +1043,8 @@ class ComputeClient:
                 return
             if isinstance(job_request, ContainerCreateRequest) and self.resumed_creates_report is not None:
                 self.create_accepted_while_report_pending = True
+            if job_request.command_id:
+                self._note_accepted_command(job_request.command_id)
             driver = self.miner_driver(job_request)
             if isinstance(job_request, ContainerCreateRequest) and job_request.command_id:
                 key = (job_request.pod_id, job_request.command_id)
@@ -1150,16 +1152,18 @@ class ComputeClient:
         miner = await self.subtensor_client.get_miner(hotkey, settings.MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS)
         return miner.axon_info
 
+    def _note_accepted_command(self, command_id: str) -> None:
+        """Recorded at acceptance, before any await, and kept as long as Redis keeps its answer: then a resend
+        whose state read fails during the drain is known to be this process's own, from queued through done."""
+        now = time.monotonic()
+        horizon = now - settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+        for old in [cid for cid, at in self.accepted_command_ids.items() if at < horizon]:
+            del self.accepted_command_ids[old]
+        self.accepted_command_ids[command_id] = now
+
     async def miner_driver(self, job_request: BaseServerRequest):
         if not job_request.command_id:
             return await self._run_miner_job(job_request)
-        self.driven_command_ids[job_request.command_id] += 1
-        try:
-            return await self._drive_backend_command(job_request)
-        finally:
-            self.driven_command_ids -= Counter([job_request.command_id])
-
-    async def _drive_backend_command(self, job_request: BaseServerRequest):
         command_id = job_request.command_id
         redis_service = self.miner_service.redis_service
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
@@ -1771,22 +1775,22 @@ class ComputeClient:
 
     async def _handle_during_drain(self, job_request: BaseServerRequest) -> None:
         """A resend of a command that already ran or is running gets its cached answer (never a run); anything else is
-        handed back. When the state read fails, this process's own drivers decide: it keeps the lead through the drain
-        (one connector leads at a time), so only a driver of the command live here can be running it. With one, only
-        it answers and this copy is dropped; with none, this is a first delivery and is handed back like any other
-        (the backend never resends a dropped reboot)."""
+        handed back. When the state read fails, this process's own acceptances decide: it keeps the lead through the
+        drain (one connector leads at a time), so a command it did not accept was accepted nowhere. One it accepted,
+        whether still being accepted, running or already answered, is answered only by that run and this copy is
+        dropped; any other is a first delivery and is handed back (the backend never resends a dropped reboot)."""
         existing = None
         if job_request.command_id:
             try:
                 existing = await self.miner_service.redis_service.get_backend_command(job_request.command_id)
             except Exception:
-                running = job_request.command_id in self.driven_command_ids
+                accepted = job_request.command_id in self.accepted_command_ids
                 logger.exception(_m(
                     "Backend command read failed during the drain; "
-                    + ("left to its running driver" if running else "no driver runs it, handed back"),
+                    + ("accepted here, left to its own run" if accepted else "not accepted here, handed back"),
                     extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
                 ))
-                if running:
+                if accepted:
                     return
         if existing is not None:
             await self._handle_backend_command_duplicate(job_request, existing)
