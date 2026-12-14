@@ -48,6 +48,7 @@ def client(monkeypatch):
     client.message_queue = OutgoingMessages()
     client.lock = asyncio.Lock()
     client.logging_extra = {}
+    client.accepted_command_ids = {}
     client.miner_service = MagicMock(redis_service=service)
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}

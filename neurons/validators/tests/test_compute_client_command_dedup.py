@@ -84,6 +84,7 @@ def client(monkeypatch):
     client.message_queue = OutgoingMessages()
     client.lock = asyncio.Lock()
     client.logging_extra = {}
+    client.accepted_command_ids = {}
     client.miner_service = MagicMock(redis_service=service)
     client._write_backend_create_record = AsyncMock(return_value=True)
     client.deleted_pod_ids = set()
@@ -210,17 +211,11 @@ async def test_restart_clears_only_running_claims_and_retry_answers(client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "operation", ["claim_backend_command", "update_backend_command", "invalid_reply", "retried_set"]
+    "operation", ["claim_backend_command", "update_backend_command", "retried_set"]
 )
 async def test_redis_failure_fails_open(client, monkeypatch, operation):
     service = client.miner_service.redis_service
-    if operation == "invalid_reply":
-        await service.redis.set(
-            BACKEND_COMMAND_PREFIX + "command",
-            json.dumps({"state": "finished", "responses": ["{}"]}),
-            ex=900,
-        )
-    elif operation == "retried_set":
+    if operation == "retried_set":
         original_set = service.redis.set
 
         async def retried_set(*args, **kwargs):
@@ -233,6 +228,26 @@ async def test_redis_failure_fails_open(client, monkeypatch, operation):
     await client.miner_driver(request())
     assert client.miner_service.handle_container.await_count == 1
     assert len(client.message_queue) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_finished_command_whose_cached_answer_cannot_be_read_is_answered_failed_not_run_again(client):
+    """The command ran: running it again on a resend repeats it on the host. It gets one definite failure with its
+    command_id, and the failure never says nothing was changed."""
+    from services.miner_service import MinerService
+
+    client.miner_service._handle_container_error = lambda *args: MinerService._handle_container_error(None, *args)
+    await client.miner_service.redis_service.redis.set(
+        BACKEND_COMMAND_PREFIX + "command", json.dumps({"state": "finished", "responses": ["{}"]}), ex=900
+    )
+
+    await client.miner_driver(request())
+
+    client.miner_service.handle_container.assert_not_awaited()
+    [reply] = client.message_queue
+    assert isinstance(reply, FailedContainerRequest) and reply.command_id == "command"
+    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
+    assert "not run again" in reply.msg and "nothing was changed" not in reply.msg
 
 
 @pytest.mark.asyncio

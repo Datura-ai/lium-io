@@ -149,6 +149,8 @@ LEAD_RENEWAL_INTERVAL_SECONDS = CONNECTOR_LEAD_LOCK_TTL_SECONDS / 3
 # after a rollout's SIGTERM, in-flight creates, deletes and GPU resets and their replies finish up to this: above a
 # delete's 30 s container stop grace plus the volume wipe (~33 s), and inside the deployment's 60 s termination grace
 SIGTERM_DRAIN_SECONDS = 50
+# exit status after a lost lead's drain: a fault, so an on-failure restart brings the connector back; a SIGTERM exits 0
+LEAD_LOST_EXIT_CODE = 3
 # the SIGTERM handler's task, held so it is not collected before it exits
 _sigterm_exits: set[asyncio.Task] = set()
 
@@ -241,6 +243,9 @@ class ComputeClient:
         self.miner_drivers = asyncio.Queue()
         # the drivers not yet done, which a rollout's SIGTERM lets finish
         self.in_flight_drivers: set[asyncio.Task] = set()
+        # command_id -> when this process accepted it (kept after it finishes, for the answer's lifetime): during the
+        # drain, a command accepted here is answered only by its own run, whether still queued, running or done
+        self.accepted_command_ids: dict[str, tuple[int, float]] = {}  # command id -> (runs still going, last end)
         # a reply popped from the queue whose send has not ended
         self.is_reply_being_sent = False
         # set by a rollout's SIGTERM: storage operations arriving now are left to the new leader (DAH-7696)
@@ -1040,15 +1045,25 @@ class ComputeClient:
                 return
             if isinstance(job_request, ContainerCreateRequest) and self.resumed_creates_report is not None:
                 self.create_accepted_while_report_pending = True
-            driver = self.miner_driver(job_request)
-            if isinstance(job_request, ContainerCreateRequest) and job_request.command_id:
-                key = (job_request.pod_id, job_request.command_id)
-                accepted_ns = self.unrecorded_create_acceptances.setdefault(key, time.time_ns())
-                if await self._accept_create_dispatch(job_request, accepted_ns):
-                    self.unrecorded_create_acceptances.pop(key, None)
-                else:
-                    driver = self._accept_then_drive(job_request, accepted_ns, driver)
-            task = asyncio.create_task(driver)
+            if job_request.command_id:
+                self._note_accepted_command(job_request.command_id)
+            task = None
+            try:
+                driver = self.miner_driver(job_request)
+                if isinstance(job_request, ContainerCreateRequest) and job_request.command_id:
+                    key = (job_request.pod_id, job_request.command_id)
+                    accepted_ns = self.unrecorded_create_acceptances.setdefault(key, time.time_ns())
+                    if await self._accept_create_dispatch(job_request, accepted_ns):
+                        self.unrecorded_create_acceptances.pop(key, None)
+                    else:
+                        driver = self._accept_then_drive(job_request, accepted_ns, driver)
+                task = asyncio.create_task(driver)
+            finally:
+                if task is None and job_request.command_id:  # cancelled before any run started: this is its end
+                    self._end_accepted_command(job_request.command_id)
+            if job_request.command_id:
+                # every end of the run passes here: miner_driver's own end, a create given up or cancelled before it ran
+                task.add_done_callback(lambda _t, cid=job_request.command_id: self._end_accepted_command(cid))
             self.track_in_flight_driver(task)
             await self.miner_drivers.put(task)
             return
@@ -1147,6 +1162,22 @@ class ComputeClient:
         miner = await self.subtensor_client.get_miner(hotkey, settings.MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS)
         return miner.axon_info
 
+    def _note_accepted_command(self, command_id: str) -> None:
+        """Recorded at acceptance, before any await, and kept while any run of it lasts and then as long as Redis
+        keeps its answer: then a resend whose state read fails during the drain is known to be this process's own,
+        from queued through done, however long the run takes."""
+        horizon = time.monotonic() - settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+        for old in [cid for cid, (live, ended) in self.accepted_command_ids.items() if not live and ended < horizon]:
+            del self.accepted_command_ids[old]
+        live, _ = self.accepted_command_ids.get(command_id, (0, 0.0))
+        self.accepted_command_ids[command_id] = (live + 1, 0.0)
+
+    def _end_accepted_command(self, command_id: str) -> None:
+        """Stamped when a run ends, however it ends: its answer lives from then on."""
+        if command_id in self.accepted_command_ids:
+            live, _ = self.accepted_command_ids[command_id]
+            self.accepted_command_ids[command_id] = (live - 1, time.monotonic())
+
     async def miner_driver(self, job_request: BaseServerRequest):
         if not job_request.command_id:
             return await self._run_miner_job(job_request)
@@ -1226,21 +1257,24 @@ class ComputeClient:
             self.message_queue.append(reply)
 
     async def _handle_backend_command_duplicate(
-        self, job_request: BaseServerRequest, existing: BackendCommand, replay_only: bool = False
+        self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
-        """`replay_only` (the SIGTERM drain): a cached answer that cannot be decoded is not run again, as nothing
-        new may start once the drain began."""
+        """A finished command is never run again: its cached answer is replayed, and one that cannot be decoded is
+        answered with a failure that does not claim nothing changed (the command ran)."""
         command_id = job_request.command_id
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
             except Exception:
                 logger.exception(_m(
-                    "Backend command reply replay failed" + (", not run during the drain" if replay_only else " open"),
+                    "Backend command reply replay failed; answered as failed, not run again",
                     extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
                 ))
-                if not replay_only:
-                    await self._run_miner_job(job_request)
+                await self._reply_not_started(
+                    job_request,
+                    "The command already ran, but its answer could not be read; it was not run again",
+                    FailedContainerErrorCodes.ExceptionError,
+                )
                 return
             for reply in replies:
                 if isinstance(reply, FailedContainerRequest | ContainerDeleted):
@@ -1585,15 +1619,35 @@ class ComputeClient:
         new pod and exits 0, instead of being SIGKILLed at the end of the grace holding the lock."""
 
         def on_sigterm() -> None:
+            if self.draining:  # already draining after a lost lead: one drain, one exit
+                return
             task = loop.create_task(self._release_lead_and_exit())
             _sigterm_exits.add(task)
             task.add_done_callback(_sigterm_exits.discard)
 
         loop.add_signal_handler(signal.SIGTERM, on_sigterm)
 
-    async def _release_lead_and_exit(self) -> None:
+    def _hand_back_lead(self, reason: str, exc: BaseException | None = None) -> None:
+        """The lead may be lost (or lapse before it is renewed): another connector can lead now, so this one takes no
+        new command from here on, and lets the commands already running finish and report before it exits."""
+        if self.draining:
+            return
+        self.draining = True  # at once: a command received from here on is never run here
+        logger.error(
+            _m(
+                "Connector lead not renewed; taking no new command and handing the lead back",
+                extra={**get_extra_info(self.logging_extra), "reason": reason, "error": str(exc) if exc else None},
+            )
+        )
+        task = asyncio.get_running_loop().create_task(
+            self._release_lead_and_exit("Lead not renewed", LEAD_LOST_EXIT_CODE)
+        )
+        _sigterm_exits.add(task)
+        task.add_done_callback(_sigterm_exits.discard)
+
+    async def _release_lead_and_exit(self, cause: str = "SIGTERM", exit_code: int = 0) -> None:
         extra = get_extra_info(self.logging_extra)
-        logger.info(_m("SIGTERM: finishing in-flight work, then releasing the connector lead", extra=extra))
+        logger.info(_m(f"{cause}: finishing in-flight work, then releasing the connector lead", extra=extra))
         mark_connector_unready()
         self.draining = True
         # the lead is kept through the drain: the new pod's restart sweep, which resumes every recorded create, starts
@@ -1608,7 +1662,7 @@ class ComputeClient:
                 logger.warning(
                     _m("Could not release the connector lead; it expires", extra={**extra, "error": str(exc)})
                 )
-        os._exit(0)
+        os._exit(exit_code)
 
     async def _finish_in_flight_work(self, deadline: float) -> None:
         """The drivers, their steps after the reply, the SSH key removals after a stop retry and the replies still
@@ -1637,18 +1691,23 @@ class ComputeClient:
         )
 
     async def _keep_connector_lead(self, lock: aioredis.lock.Lock) -> None:
-        extra = get_extra_info(self.logging_extra)
+        """Fails closed: once a renewal fails, or the lease would lapse before the next one, another connector may
+        lead, so this one hands the lead back (_hand_back_lead) instead of leading on with a lease it cannot prove."""
+        loop = asyncio.get_running_loop()
+        # from the lead's acquire (just before this task starts); each renewal restarts the lease from its own start
+        lease_ends = loop.time() + CONNECTOR_LEAD_LOCK_TTL_SECONDS
         while True:
             await asyncio.sleep(LEAD_RENEWAL_INTERVAL_SECONDS)
+            started = loop.time()
+            if started >= lease_ends:
+                return self._hand_back_lead("the lease lapsed before its renewal (a stalled loop)")
             try:
-                await lock.reacquire()
-            except redis.exceptions.LockNotOwnedError:
-                # expired in a Redis outage or a stalled loop: lead on if nobody took over, else stop
-                if not await lock.acquire(blocking=False):
-                    logger.error(_m("Another connector took the lead; exiting", extra=extra))
-                    os._exit(1)
+                await asyncio.wait_for(lock.reacquire(), lease_ends - started)
             except Exception as exc:
-                logger.warning(_m("Could not renew the connector lead", extra={**extra, "error": str(exc)}))
+                return self._hand_back_lead("the renewal failed", exc)
+            lease_ends = started + CONNECTOR_LEAD_LOCK_TTL_SECONDS
+            if loop.time() + LEAD_RENEWAL_INTERVAL_SECONDS >= lease_ends:
+                return self._hand_back_lead("the renewal was too slow: the lease would lapse before the next one")
 
     async def fail_creates_cut_off_by_restart_until_done(self) -> None:
         # retried before any new create is accepted: a record left by a failed sweep would keep the
@@ -1758,21 +1817,25 @@ class ComputeClient:
 
     async def _handle_during_drain(self, job_request: BaseServerRequest) -> None:
         """A resend of a command that already ran or is running gets its cached answer (never a run); anything else is
-        handed back. A failed read is not a missing record: the command may be running, and only it may answer, so
-        this copy is neither answered nor recorded (the backend's resend reaches the new leader, which reads the claim
-        again)."""
+        handed back. When the state read fails, this process's own acceptances decide: it keeps the lead through the
+        drain (one connector leads at a time), so a command it did not accept was accepted nowhere. One it accepted,
+        whether still being accepted, running or already answered, is answered only by that run and this copy is
+        dropped; any other is a first delivery and is handed back (the backend never resends a dropped reboot)."""
         existing = None
         if job_request.command_id:
             try:
                 existing = await self.miner_service.redis_service.get_backend_command(job_request.command_id)
             except Exception:
+                accepted = job_request.command_id in self.accepted_command_ids
                 logger.exception(_m(
-                    "Backend command read failed during the drain; this copy is left unanswered",
+                    "Backend command read failed during the drain; "
+                    + ("accepted here, left to its own run" if accepted else "not accepted here, handed back"),
                     extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
                 ))
-                return
+                if accepted:
+                    return
         if existing is not None:
-            await self._handle_backend_command_duplicate(job_request, existing, replay_only=True)
+            await self._handle_backend_command_duplicate(job_request, existing)
             return
         await self._hand_back_during_drain(job_request)
 
@@ -1843,7 +1906,7 @@ class ComputeClient:
     async def _reply_not_started(
         self, job_request: BaseServerRequest, msg: str, error_code: FailedContainerErrorCodes
     ) -> None:
-        """The request's failure reply when nothing reached the executor."""
+        """The request's own failure reply, built without reaching the executor."""
         if isinstance(job_request, GetPodLogsRequestFromServer):
             reply = FailedGetPodLogs(
                 miner_hotkey=job_request.miner_hotkey,
