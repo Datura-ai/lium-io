@@ -17809,7 +17809,8 @@ class DockerService:
         private_key: str,
     ) -> ResetRunCheck | None:
         """A kept reset a connector start cut off: the container's state once the host shows no step of that run still
-        active, else None. Reads only, under the same pod lock as a reset; it leaves the pending marks as they are."""
+        active, else None. Reads only, under the same pod lock as a reset; only a conclusive check removes the run's
+        gpu_reset mark."""
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
             running = await interrupted_reset_state(runner, payload.container_name)
@@ -17823,17 +17824,31 @@ class DockerService:
                 return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
             return GpuResetReport(ok=True, container_restarted=running)
 
+        async def retire_the_runs_mark(report: GpuResetReport | None, default_extra: dict) -> None:
+            # conclusive only: no step of the run is active, so its leftover mark would just decline the pod's delete
+            if report is None or not report.ok:
+                return
+            try:
+                await self.redis_service.remove_pending_pod(
+                    payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND
+                )
+            except Exception as exc:
+                logger.warning(
+                    _m("Interrupted GPU reset mark not removed", extra=get_extra_info({**default_extra, "error": str(exc)}))
+                )
+
         report: GpuResetReport = await self._pod_gpu_operation(
             payload,
             executor_info,
             keypair,
             private_key,
             label="Check interrupted pod GPU reset",
-            # no mark written or cleared: an inconclusive check must leave a reset still running elsewhere its mark
+            # writes no mark; an inconclusive check leaves the run's mark to a reset that may still be running elsewhere
             kind=None,
             operate=operate,
             failed=lambda detail: GpuResetReport(ok=False, detail=detail),
             gpu_uuids=payload.gpu_uuids,
+            after=retire_the_runs_mark,
         )
         return ResetRunCheck(container_running=report.container_restarted) if report.ok else None
 

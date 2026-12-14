@@ -914,25 +914,27 @@ async def test_an_interrupted_reset_check_answers_nothing_while_a_step_may_be_ac
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "state, connect",
+    "state, mount, connect, kept",
     [
-        (None, {"side_effect": OSError("unreachable")}),
-        ("active", None),  # a step of the run may still be active elsewhere
-        ("ended", None),
+        (None, 0, {"side_effect": OSError("unreachable")}, True),
+        (None, 0, None, True),  # a step of the run may still be active elsewhere
+        (True, 1, None, True),  # running without its encrypted mount verified
+        (False, 0, None, False),  # conclusive: the mark goes, so the pod's delete is not declined
+        (True, 0, None, False),
     ],
 )
-async def test_an_interrupted_reset_check_leaves_the_runs_pending_mark_as_it_is(state, connect):
+async def test_only_a_conclusive_interrupted_reset_check_removes_the_runs_pending_mark(state, mount, connect, kept):
     service = _redis_service()
     await _reset_in_progress(service)
     connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
 
     await _check_interrupted(
-        AsyncMock(return_value=None if state == "active" else False),
-        service=service,
-        **(connect or {"return_value": connection}),
+        AsyncMock(return_value=state), mount=mount, service=service, **(connect or {"return_value": connection})
     )
 
-    assert [mark["pod_id"] for mark in await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)] == [POD_ID]
+    marks = [mark["pod_id"] for mark in await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)]
+    assert marks == ([POD_ID] if kept else [])
+    assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID) is kept
 
 
 @pytest.mark.asyncio
