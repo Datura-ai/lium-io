@@ -691,6 +691,43 @@ async def test_a_pass_that_cannot_attest_an_anchored_card_keeps_its_last_proof_u
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["failed", "reset"])
+async def test_a_contradicted_proof_is_dropped_by_a_failed_cycle_and_blocks_no_claim_of_the_card_it_named(write):
+    service = _redis_service()
+    await service.set_verified_job_info(
+        "hk", EXECUTOR, uuids="gpu-001,gpu-002", holders_seen={}, attested={"gpu-001": "id-1", "gpu-002": "id-2"}
+    )
+    before = json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}"))
+    pass_mark = await service.redis.get(gpu_identity_pass_key(f"hk:{EXECUTOR}"))
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    # the holder's check verified another card under gpu-002, then a later check failed the cycle
+    own = {"gpu-001": f"hk:{EXECUTOR}", "gpu-002": f"hk:{EXECUTOR}"}
+    identities = dict(attested={"gpu-001": "id-1"}, claimed={"gpu-001": "id-1", "gpu-002": "id-9"})
+    if write == "failed":
+        await service.set_verified_job_info(
+            "hk", EXECUTOR, prev_info=record, success=False, holders_seen=own, **identities
+        )
+    else:
+        await service.clear_verified_job_info("hk", EXECUTOR, prev_info=record, holders_seen=own, **identities)
+    # the contradicted entry goes; nothing is renewed: the other entry keeps its expiry, the pass mark its time
+    assert json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")) == {"gpu-001": before["gpu-001"]}
+    assert await service.redis.get(gpu_identity_pass_key(f"hk:{EXECUTOR}")) == pass_mark
+    # the node now attesting id-2 under gpu-002 is not held off by the proof the holder's own check contradicted
+    await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={})
+    other = await service.get_verified_job_info("hk2", OTHER)
+    lost = await service.set_verified_job_info(
+        "hk2",
+        OTHER,
+        prev_info={**other, "uuids": ""},
+        uuids="gpu-002",
+        holders_seen={"gpu-002": f"hk:{EXECUTOR}"},
+        attested={"gpu-002": "id-2"},
+    )
+    assert lost is False
+    assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == "gpu-002"
+
+
+@pytest.mark.asyncio
 async def test_a_claim_whose_card_has_a_pin_finding_is_still_held_by_the_live_holder_of_that_card():
     service = _redis_service()
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={}, attested={"gpu-001": "id-1"})
@@ -714,30 +751,37 @@ async def test_a_claim_whose_card_has_a_pin_finding_is_still_held_by_the_live_ho
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("other_anchors", "other_passed", "write", "kept"),
+    ("free", "other_anchors", "other_passed", "write", "after"),
     [
-        (True, True, "pass", True),
-        (True, False, "pass", False),
-        (False, True, "pass", False),
-        (False, False, "pass", False),
+        (False, True, True, "pass", "other"),
+        (False, True, False, "pass", "own"),
+        (False, False, True, "pass", "own"),
+        (False, False, False, "pass", "own"),
         # released (pass lapsed), but this cycle did not pass on the card with the check reading that holder
-        *[(True, False, w, True) for w in ("no-identity-pass", "other-holder-seen", "failed", "reset", "held-reset")],
+        *[(False, True, False, w, "other") for w in ("no-identity-pass", "other-holder-seen", "failed", "reset",
+                                                    "held-reset")],
+        # a free entry, the node's earlier pass mark still fresh: taken only on a pass that read it free
+        (True, False, False, "pass", "own"),
+        *[(True, False, False, w, None) for w in ("no-identity-pass", "failed", "reset")],
     ],
     ids=["live", "pass-lapsed", "record-moved", "gone", "no-identity-pass", "other-holder-seen", "failed", "reset",
-         "held-reset"],
+         "held-reset", "free-pass", "free-no-identity-pass", "free-failed", "free-reset"],
 )
-async def test_a_node_keeping_its_anchor_reclaims_only_a_released_entry_on_a_pass_that_read_its_holder(
-    other_anchors, other_passed, write, kept
+async def test_a_node_keeping_its_anchor_reclaims_only_a_released_or_free_entry_on_a_pass_that_read_it(
+    free, other_anchors, other_passed, write, after
 ):
     service = _redis_service()
-    await service.redis.set("gpu_anchor:holder:gpu-001", f"hk2:{OTHER}")
+    if free:
+        await service.redis.set(f"gpu_identity:pass:hk:{EXECUTOR}", str(time.time()))
+    else:
+        await service.redis.set("gpu_anchor:holder:gpu-001", f"hk2:{OTHER}")
     if other_anchors:
         await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk2:{OTHER}", json.dumps({"count": 2, "uuids": "gpu-001"}))
     if other_passed:
         await service.redis.set(f"gpu_identity:pass:hk2:{OTHER}", str(time.time()))
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 3, "uuids": "gpu-001"}))
     record = await service.get_verified_job_info("hk", EXECUTOR)
-    seen = {"gpu-001": f"hk2:{OTHER}"}
+    seen = {"gpu-001": None if free else f"hk2:{OTHER}"}
     if write == "pass":
         await service.set_verified_job_info("hk", EXECUTOR, prev_info=record, uuids="gpu-001", holders_seen=seen)
         assert (await service.get_verified_job_info("hk", EXECUTOR))["count"] == 4
@@ -755,29 +799,8 @@ async def test_a_node_keeping_its_anchor_reclaims_only_a_released_entry_on_a_pas
         await service.clear_verified_job_info(
             "hk", EXECUTOR, prev_info=record, held=write == "held-reset", holders_seen=seen
         )
-    # a live holder keeps its entry; a released one moves only to an anchor that passed with the check reading it
-    assert await _holder(service, "gpu-001") == (f"hk2:{OTHER}" if kept else f"hk:{EXECUTOR}")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("write", ["failed", "no-identity-pass", "reset", "pass"])
-async def test_a_free_entry_of_a_card_the_node_already_anchors_goes_to_it_only_on_a_pass_that_read_it_free(write):
-    service = _redis_service()
-    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 3, "uuids": "gpu-001"}))
-    await service.redis.set(f"gpu_identity:pass:hk:{EXECUTOR}", str(time.time()))  # an earlier pass, still fresh
-    record = await service.get_verified_job_info("hk", EXECUTOR)
-    seen = {"gpu-001": None}
-    if write == "pass":
-        await service.set_verified_job_info("hk", EXECUTOR, prev_info=record, uuids="gpu-001", holders_seen=seen)
-    elif write == "no-identity-pass":
-        await service.set_verified_job_info("hk", EXECUTOR, prev_info=record, uuids="gpu-001")
-    elif write == "failed":
-        await service.set_verified_job_info(
-            "hk", EXECUTOR, prev_info=record, success=False, uuids="gpu-001", holders_seen=seen
-        )
-    else:
-        await service.clear_verified_job_info("hk", EXECUTOR, prev_info=record, holders_seen=seen)
-    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if write == "pass" else None)
+    # a live holder keeps its entry; a released or free one moves only to an anchor that passed with the check reading it
+    assert await _holder(service, "gpu-001") == {"other": f"hk2:{OTHER}", "own": f"hk:{EXECUTOR}", None: None}[after]
 
 
 @pytest.mark.asyncio

@@ -1490,6 +1490,24 @@ async def test_new_cards_whose_attestation_read_failed_are_not_cleared(context_f
     assert await _judge(ctx, ca) == "identity_unread"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["raises", "no-marker"])
+@pytest.mark.parametrize("enforce", [False, True])
+async def test_a_reanchor_whose_attestation_read_failed_does_not_clear_the_new_cards(context_factory, answer, enforce):
+    ca = FakeCa()
+
+    async def fails(cmd, *args, **kwargs):
+        if answer == "raises":
+            raise ConnectionError("session dropped")
+        return SimpleNamespace(exit_status=-1, stdout="", stderr="")
+
+    ctx = _ctx(context_factory, ca, lambda n: [], gpus=(NEW,)).model_copy(update={"ssh": SimpleNamespace(run=fails)})
+    result = await _run(_reanchoring(ctx), ca, enforce=enforce)
+    assert result.event.what_we_saw["identity_unread"] is True
+    # the recording run too: without the clearance the anchor stays on the old cards and the specs are withheld
+    assert "gpu_reanchor_identity_cleared" not in result.updates
+
+
 # --- a claim is cleared only on a complete anchor index
 
 

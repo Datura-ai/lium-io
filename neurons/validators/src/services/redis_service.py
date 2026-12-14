@@ -2042,10 +2042,13 @@ class RedisService:
                         else {}
                     )
                     own_proof = None
-                    if renew or set(new) != set(old):
+                    if renew or set(new) != set(old) or claims:
                         # the proof is rewritten from the one there now: watched, so a write since re-runs this
                         await pipe.watch(gpu_identity_attested_key(field))
                         own_proof = _decoded(await pipe.get(gpu_identity_attested_key(field)))
+                    # an entry this cycle's own verified identity contradicts proves nothing: dropped on every write, a
+                    # failed one too, or it would hold the card against the node that now attests it
+                    contradicted = {u for u, i in _proof(own_proof, time.time()).items() if claims.get(u, i) != i}
                     # an anchor that only dropped cards keeps the time it took the rest with
                     added = bool(set(new) - set(old))
                     anchored_at = (
@@ -2075,6 +2078,13 @@ class RedisService:
                                 own_proof, {u: attested[u] for u in new if u in (attested or {})}, new, claims
                             ),
                             ex=GPU_HOLDER_RELEASE_SECONDS,
+                        )
+                    elif contradicted:
+                        # without renewing: the other entries keep their expiries, the key its TTL
+                        pipe.set(
+                            gpu_identity_attested_key(field),
+                            json.dumps({u: e for u, e in json.loads(own_proof).items() if u not in contradicted}),
+                            keepttl=True,
                         )
                     for u, nx in holder_nx.items():
                         pipe.set(gpu_anchor_holder_key(u), field, nx=nx)

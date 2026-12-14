@@ -749,7 +749,8 @@ class GpuAttestationIdentityCheck:
                     **({"gpu_identity_pins": pins} if self.record and pins else {}),
                 }
             ),
-            **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
+            # cards the host's answer never covered were not judged: the new set waits for a completed read
+            **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor and not attest_unread else {}),
         }
         if findings:
             if cc_vbios_fails and not enforce:  # identity is shadow-only here: lead with the enforced VBIOS finding
