@@ -58,16 +58,21 @@ EXECUTOR_STOPPED_DIR=""
 EXECUTOR_STOPPED_IDS=""
 DAEMON_JSON_BACKUP=""
 UPGRADE_ATTEMPT_FILE="/var/lib/lium/sysbox-upgrade.attempt"
+# one line the validator reads on its next visit: how the last unattended run ended (its stdout goes to the journal)
+UPGRADE_OUTCOME_FILE="/var/lib/lium/sysbox-upgrade.outcome"
+LAST_STEP=0
+LAST_FAIL=""
 
 G='\033[0;32m' Y='\033[1;33m' R='\033[0;31m' B='\033[1;34m' N='\033[0m'
 ok()   { echo -e "  ${G}✓${N} $1"; }
 warn() { echo -e "  ${Y}!${N} $1"; }
-fail() { echo -e "  ${R}✗${N} $1"; }
-step() { echo -e "\n${B}[$1/$2]${N} $3"; }
+fail() { LAST_FAIL=$1; echo -e "  ${R}✗${N} $1"; }
+step() { LAST_STEP=$1; echo -e "\n${B}[$1/$2]${N} $3"; }
 
 # an `if`, not `[ … ] && rm`: under `set -e` the failing test made the EXIT trap end every run
 # with status 1, including "Nothing to do." and SUCCESS
 cleanup() {
+    local rc=$?
     if [ -n "$DOWNLOADED_DEB" ]; then rm -f "$DOWNLOADED_DEB"; fi
     if [ -n "$VLOOPBACK_TEST_NAME" ]; then vloopback_remove_test_objects >/dev/null 2>&1 || true; fi
     if [ "$UNATTENDED_UPGRADE" = true ]; then
@@ -94,6 +99,9 @@ cleanup() {
         if [ -n "$EXECUTOR_STOPPED_DIR" ]; then
             docker compose -f "$EXECUTOR_STOPPED_DIR/docker-compose.yml" up -d >/dev/null 2>&1 || true
         fi
+        # printable ASCII, one bounded line: the validator puts it into its event as it is
+        { printf '%s %s rc=%s step=%s %s' "$SYSBOX_VERSION" "$(date +%s)" "$rc" "$LAST_STEP" "$LAST_FAIL" \
+            | tr -cd '\040-\176' | head -c 200 > "$UPGRADE_OUTCOME_FILE"; } 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
@@ -217,13 +225,15 @@ unattended_upgrade_gate() {
     local installed attempt quiet=0
     installed=$(sysbox_runc_version || true)
     if [ -z "$installed" ] || version3_ge "$installed" "$SYSBOX_VERSION"; then
-        echo "upgrade_skipped not_older"
+        LAST_FAIL="upgrade_skipped not_older"
+        echo "$LAST_FAIL"
         return 1
     fi
     attempt=$(cat "$UPGRADE_ATTEMPT_FILE" 2>/dev/null || true)
     if [[ "$attempt" =~ ^([0-9.]+)\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" = "$SYSBOX_VERSION" ] \
         && [ $(( $(date +%s) - BASH_REMATCH[2] )) -lt 86400 ]; then
-        echo "upgrade_skipped attempted_today"
+        LAST_FAIL="upgrade_skipped attempted_today"
+        echo "$LAST_FAIL"
         return 1
     fi
     # the validator launches this from inside its check cycle: stopping the executor under it would fail that cycle
@@ -237,7 +247,8 @@ unattended_upgrade_gate() {
         sleep 5
     done
     if [ "$quiet" -lt 12 ]; then
-        echo "upgrade_skipped validator_busy"
+        LAST_FAIL="upgrade_skipped validator_busy"
+        echo "$LAST_FAIL"
         return 1
     fi
     mkdir -p "$(dirname "$UPGRADE_ATTEMPT_FILE")"
@@ -294,6 +305,7 @@ pf_skip() { PREFLIGHT_SKIP=$((PREFLIGHT_SKIP + 1)); echo -e "  ${Y}SKIP${N} $1";
 pf_fix() {
     # $1 what is wrong; every further argument is one line of the fix
     PREFLIGHT_FIX=$((PREFLIGHT_FIX + 1))
+    PREFLIGHT_FIRST_FIX=${PREFLIGHT_FIRST_FIX:-$1}
     echo -e "  ${R}FIX${N}  $1"
     shift
     local line
@@ -1896,18 +1908,27 @@ vloopback_mount_test() {
     return "$rc"
 }
 
+# a size=1g container must see a root of at most this many KiB, the same proof as the executor's storage probe
+STORAGE_PROBE_MAX_ROOT_KIB=$((2 * 1024 * 1024))
+
 vloopback_storage_opt_unsupported() {
-    # the scrape's CHECK_STORAGE_LIMIT_ABILITY without the GPU: a node whose Docker refuses --storage-opt is rented
-    # without a disk limit, so no rental there ever gets a vloopback volume. Only Docker's own refusal counts: a
-    # timeout or any other error leaves the plugin repair and mount test to run.
-    local out
-    out=$(timeout "$VLOOPBACK_CLEANUP_TIMEOUT" docker run --rm --storage-opt size=1g "$VERIFY_IMAGE" true 2>&1) && return 1
+    # the executor's storage probe without the GPU: a node whose Docker refuses --storage-opt, or accepts it and does
+    # not apply it (the containerd snapshotter ignores it, so the container sees the whole host disk), is rented
+    # without a disk limit, so no rental there ever gets a vloopback volume. A timeout or any other error leaves the
+    # plugin repair and mount test to run.
+    local out kib
+    if out=$(timeout "$VLOOPBACK_CLEANUP_TIMEOUT" docker run --rm --storage-opt size=1g "$VERIFY_IMAGE" df -kP / 2>&1); then
+        kib=$(echo "$out" | awk 'NF { last = $2 } END { print last }')
+        case "$kib" in ''|*[!0-9]*) return 0 ;; esac   # no size read: not proven
+        [ "$kib" -gt "$STORAGE_PROBE_MAX_ROOT_KIB" ]
+        return
+    fi
     echo "$out" | grep -qi -e 'storage-opt' -e 'storage opt'
 }
 
-VLOOPBACK_NOT_USED="Docker here does not accept --storage-opt, so rentals run without a disk limit and never use the plugin."
+VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so rentals run without a disk limit and never use the plugin."
 # a renter filling an uncapped disk fills the Docker data-root and takes the host down; validators score such a node 0
-STORAGE_LIMIT_MISSING="Docker here cannot limit a container's disk (needs overlay2 on xfs mounted with pquota); one renter can fill it and take the node down, and validators will reject such nodes (not released yet)."
+STORAGE_LIMIT_MISSING="Docker here cannot limit a container's disk (needs overlay2 on xfs mounted with pquota, not the containerd image store; a size=1g container must see a root of about 1 GiB in df -kP /); one renter can fill it and take the node down."
 STORAGE_LIMIT_FIX="sudo lium gpu-splitting setup --device <spare disk>   # guide: https://docs.lium.io/providers/nodes/docker-storage"
 
 check_vloopback() {
@@ -1975,10 +1996,14 @@ preflight_blocking() {
     # ID-mapped mounts (or the override), Docker installed and running (the runtime is registered in its
     # daemon.json and it is restarted). Returns 1 when any of them is a FIX; install mode stops there.
     local fixes_before=$PREFLIGHT_FIX
+    PREFLIGHT_FIRST_FIX=""
     check_arch || true
     check_kernel || true
     check_docker || true
-    [ "$PREFLIGHT_FIX" -eq "$fixes_before" ]
+    [ "$PREFLIGHT_FIX" -eq "$fixes_before" ] && return 0
+    # an unattended run's outcome line says which requirement refused it, not only its exit code
+    LAST_FAIL="preflight_refused $PREFLIGHT_FIRST_FIX"
+    return 1
 }
 
 preflight_advisory() {

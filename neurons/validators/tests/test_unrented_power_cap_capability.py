@@ -6,13 +6,14 @@ the unrented rental incentive while staying active. Enforcement is always on.
 """
 
 import logging
-from unittest.mock import AsyncMock
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 
 from incentive.config import IncentiveConfig
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from tests.helpers import scoring_rates
 from services.task_service import JobResult
 
 H200 = "NVIDIA H200"  # base model H200 is rental-eligible by default
@@ -27,7 +28,7 @@ def _no_full_8x_gate(monkeypatch):
 
 
 def _build_incentive() -> RentalPriceIncentive:
-    return RentalPriceIncentive(IncentiveConfig(), AsyncMock(), {}, {})
+    return RentalPriceIncentive(IncentiveConfig(), scoring_rates(), {}, {}, policy=ScoringPolicy.current())
 
 
 def _make_job(
@@ -90,13 +91,12 @@ def test_unproven_probe_is_never_flagged(spec):
     assert incentive._power_cap_incapable(_make_job(spec=spec)) is None
 
 
-@pytest.mark.asyncio
-async def test_breach_emits_the_measurement_log(caplog):
+def test_breach_emits_the_measurement_log(caplog):
     # these fields are a dashboard contract
     incentive = _build_incentive()
 
     with caplog.at_level(logging.INFO):
-        await incentive.calculate_executor_score(_make_job())
+        incentive.calculate_executor_score(_make_job())
 
     breach = next(
         r.msg for r in caplog.records
@@ -108,13 +108,12 @@ async def test_breach_emits_the_measurement_log(caplog):
     assert breach.extra["pool"] == "rental_excluded"
 
 
-@pytest.mark.asyncio
-async def test_enforced_drops_rental_eligibility():
+def test_enforced_drops_rental_eligibility():
     # Arrange — incapable container
     incentive = _build_incentive()
 
     # Act
-    result = await incentive.calculate_executor_score(_make_job())
+    result = incentive.calculate_executor_score(_make_job())
 
     # Assert — excluded from the rental pool, no mining either (active but no incentive)
     assert result.eligible_for_rental_share is False

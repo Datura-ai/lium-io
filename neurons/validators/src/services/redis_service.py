@@ -57,6 +57,8 @@ CREATE_DISPATCH_ORDER_PREFIX = "create_dispatch_order:"
 CREATE_DISPATCH_ORDER_TTL_SECONDS = 24 * 3600
 CREATE_DISPATCH_ORDER_KEPT = 20
 BACKEND_COMMAND_PREFIX = "backend_command:"
+# a pod's GPU reset answers kept until their receipt (command ids), so the pod's delete drops them too
+KEPT_RESET_ANSWERS_PREFIX = "kept_reset_answers:"
 # DAH-5592: a create's replies that failed it for a host fault (the backend stops billing on these), by command id; sent
 # again on every backend socket for HOST_FAULT_FAILURE_RESEND_SECONDS, since one the backend lost (its database and
 # broker down, then a restart) is not otherwise sent again. The backend ignores a copy of one it already has.
@@ -103,16 +105,24 @@ RECENT_FILLER_PREFIX = "recent_filler:"
 # a filler stopped for a customer rent leaves the snapshot at once but stays on the host until its delete lands:
 # one cycle (~17 min) plus RENTAL_TEARDOWN_GRACE_MINUTES, with margin, from its create or the last cycle that listed it
 RECENT_FILLER_TTL_SECONDS = 45 * 60
-# filler container name -> set when the validator removed that filler itself (GPU recheck, failed sshd). The backend
-# closes the run only after ~30 min of missing reports; until then the container's absence is not a host kill.
+# "<executor uuid>:<filler container name>" -> set just before the validator removes that filler itself (GPU recheck,
+# failed sshd), running or already stopped, and dropped if the removal fails. The backend closes the run only after
+# ~30 min of missing reports; until then that container's absence is not a host kill (see filler_removed_by_validator_key).
 FILLER_REMOVED_BY_VALIDATOR_PREFIX = "filler_removed_by_validator:"
 FILLER_REMOVED_BY_VALIDATOR_TTL_SECONDS = 2 * 3600
+# the mark's value when the host had already stopped that filler before our removal: the stop is the host's and books
+FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL = "stopped_by_host"
 # set by a filler create whose sshd never came up in the container, cleared by one where it did or by
 # SshdBootstrapCheck's re-probe in a fresh container of the same image
 SSHD_BOOTSTRAP_FAILED_PREFIX = "sshd_bootstrap_failed"
 # prod, 24 h: failed filler creates on a broken node came 5 min to 2.7 h apart, so 6 h outlives the
 # longest gap about twice over; a stale stamp ends by itself
 SSHD_BOOTSTRAP_FAILED_TTL_SECONDS = 6 * 3600
+
+
+def filler_removed_by_validator_key(executor_uuid: str, filler_container: str) -> str:
+    # the node plus the filler's own container (filler_<run id>, new for every run): a later filler is never covered
+    return f"{FILLER_REMOVED_BY_VALIDATOR_PREFIX}{executor_uuid}:{filler_container}"
 
 
 def create_started_at_key(miner_hotkey: str, executor_id: str) -> str:
@@ -150,8 +160,10 @@ async def get_or_adopt_legacy(redis, key: str, legacy_key: str):
     pttl_ms = await redis.pttl(legacy_key)
     if pttl_ms == -2:  # expired between the two reads
         return None
-    await redis.set(key, raw, ex=None if pttl_ms < 0 else max(1, math.ceil(pttl_ms / 1000)))
-    return raw
+    # NX: a value written under `key` meanwhile (a newer hold or reading) is never replaced by the older legacy one
+    if await redis.set(key, raw, ex=None if pttl_ms < 0 else max(1, math.ceil(pttl_ms / 1000)), nx=True):
+        return raw
+    return await redis.get(key)
 
 
 # sshd_bootstrap.sh's verify_sshd line: sshd is installed but not running or listening
@@ -975,9 +987,10 @@ class RedisService:
             value = await self.redis.get(key)
         return float(value) if value is not None else now
 
-    async def set(self, key: str, value: str, ex: int | None = None):
-        """Set a key-value pair in Redis; `ex` is the key's lifetime in seconds (none = no expiry)."""
-        await self.redis.set(key, value, ex=ex)
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
+        """Set a key-value pair in Redis; `ex` is the key's lifetime in seconds (none = no expiry). With `nx`
+        the write happens only when `key` does not exist; returns whether it was written."""
+        return bool(await self.redis.set(key, value, ex=ex, nx=nx))
 
     async def add_volume_hold(self, key: str, token: str, exclusive: bool, ex: int, now: float | None = None) -> bool:
         """Adds `token` with a deadline `ex` seconds on (or renews its own) in one atomic step and returns True,
@@ -994,9 +1007,20 @@ class RedisService:
         """Get a value by key from Redis."""
         return await self.redis.get(key)
 
+    async def incr(self, key: str, ex: int | None = None) -> int:
+        """Increment a counter and return its new value; `ex` is a lifetime in seconds."""
+        async with self.lock:
+            value = await self.redis.incr(key)
+            if ex is not None:
+                await self.redis.expire(key, ex)
+            return int(value)
+
     async def pttl(self, key: str) -> int:
         """Milliseconds `key` has left; -1 with no expiry, -2 when it does not exist."""
         return await self.redis.pttl(key)
+
+    async def mset(self, values: dict[str, str]) -> None:
+        await self.redis.mset(values)
 
     async def mget(self, keys: list[str]) -> list:
         """Several GETs in one round trip; None for a missing key."""
@@ -1393,15 +1417,24 @@ class RedisService:
                 # Redis may retry SET NX after storing our claim but losing the reply.
                 return None if existing == BackendCommand.model_validate_json(claim) else existing
 
+    async def get_backend_command(self, command_id: str) -> BackendCommand | None:
+        """the command's claim or cached answer, read without claiming it"""
+        existing = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        return None if existing is None else BackendCommand.model_validate_json(existing)
+
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
     ) -> None:
+        """ttl 0 keeps the value until it is deleted."""
         # Compare ownership atomically: a stale job must not touch a retry's claim.
         await self.redis.eval(
             """
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 if ARGV[2] == '' then
                     return redis.call('DEL', KEYS[1])
+                end
+                if ARGV[3] == '0' then
+                    return redis.call('SET', KEYS[1], ARGV[2])
                 end
                 return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
             end
@@ -1412,6 +1445,41 @@ class RedisService:
             value,
             ttl,
         )
+
+    async def index_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
+        await self.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
+        """A receipt: the backend has the result, a resend would only replay it."""
+        await self._drop_finished_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def _drop_finished_reset_answer(self, index_key: str, command_id: str) -> None:
+        """Only a finished answer goes, compared and deleted in one step: a reset still running keeps its claim, so a
+        resend of it can never start a second run."""
+        value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        if value is not None:
+            if BackendCommand.model_validate_json(value).state == "running":
+                return
+            await self.update_backend_command(command_id, value, "", 0)
+        await self.redis.srem(index_key, command_id)
+
+    async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:
+        """The pod's delete: no reset of it is resent any more."""
+        key = f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}"
+        for command_id in await self.redis.smembers(key):
+            if isinstance(command_id, bytes):
+                command_id = command_id.decode()
+            await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        await self.redis.delete(key)
+
+    async def keep_only_awaited_reset_answers(self, awaited: frozenset[str]) -> None:
+        """The backend's list on connect: an answer it no longer awaits is never resent, so it goes."""
+        async for key in self.redis.scan_iter(match=f"{KEPT_RESET_ANSWERS_PREFIX}*", count=100):
+            for command_id in await self.redis.smembers(key):
+                if isinstance(command_id, bytes):
+                    command_id = command_id.decode()
+                if command_id not in awaited:
+                    await self._drop_finished_reset_answer(key, command_id)
 
     async def clear_running_backend_commands(self) -> None:
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):

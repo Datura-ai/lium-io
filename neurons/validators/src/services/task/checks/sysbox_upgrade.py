@@ -15,21 +15,30 @@ UNIT = "lium-sysbox-upgrade"
 HOST_SCRIPT = "/var/lib/lium/sysbox-upgrade.sh"
 ATTEMPT_FILE = "/var/lib/lium/sysbox-upgrade.attempt"
 ENGY_IMAGE = "engy-golden-serve"
-# a host unit, not a child of this session: the upgrade stops the executor container this session runs through.
-# mv, not a write in place: a unit still running reads the old file. systemd-run refuses a unit name still in use.
+OUTCOME_FILE = "/var/lib/lium/sysbox-upgrade.outcome"
+# Asked before the script is sent: a host that will not run it never reads its stdin, so sending the script there
+# races the channel close and a skip came back as a failed launch. Also returns the last unattended run's outcome
+# line (the script writes it on exit). The script records its attempt in ATTEMPT_FILE and allows one a day.
 # An Engy container is a default job, not a rental, so host_may_be_rented does not see it; the upgrade kills it and
 # it cannot start again. .Config.Image: `docker ps` shows an image id once the tag has moved to a newer image.
-# The script records its attempt in ATTEMPT_FILE and allows one a day; asking here keeps a host that cannot upgrade
-# from being handed the script every cycle.
-LAUNCH_COMMAND = (
+PRECHECK_COMMAND = (
     "if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c '"
+    f'echo "last_outcome $(head -c 200 {OUTCOME_FILE} 2>/dev/null)"; '
     f'if [ -n "$(find {ATTEMPT_FILE} -mmin -1440 2>/dev/null)" ]; then echo upgrade_skipped attempted_today; '
     f'elif docker inspect --format "{{{{.Config.Image}}}}" $(docker ps -q) | grep -q {ENGY_IMAGE}; '
-    "then echo upgrade_skipped engy_container_runs; else "
-    f"mkdir -p /var/lib/lium && cat > {HOST_SCRIPT}.new && mv {HOST_SCRIPT}.new {HOST_SCRIPT} && "
-    f"systemd-run --quiet --collect --unit={UNIT} bash {HOST_SCRIPT} --upgrade-sysbox && echo upgrade_launched; fi"
-    "' 2>/dev/null || echo upgrade_failed launch; else echo upgrade_skipped no_nsenter; fi"
+    "then echo upgrade_skipped engy_container_runs; "
+    "else echo upgrade_ready; fi"
+    "' 2>/dev/null || echo upgrade_failed precheck; else echo upgrade_skipped no_nsenter; fi"
 )
+# a host unit, not a child of this session: the upgrade stops the executor container this session runs through.
+# mv, not a write in place: a unit still running reads the old file. systemd-run refuses a unit name still in use.
+LAUNCH_COMMAND = (
+    "nsenter -t 1 -m -- sh -c '"
+    f"mkdir -p /var/lib/lium && cat > {HOST_SCRIPT}.new && mv {HOST_SCRIPT}.new {HOST_SCRIPT} && "
+    f"systemd-run --quiet --collect --unit={UNIT} bash {HOST_SCRIPT} --upgrade-sysbox && echo upgrade_launched"
+    "' 2>/dev/null || echo upgrade_failed launch"
+)
+PRECHECK_TIMEOUT_SECONDS = 30
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _PINNED = re.compile(r'^SYSBOX_VERSION="(\d+\.\d+\.\d+)"$', re.M)
 
@@ -46,6 +55,21 @@ def in_slot(executor_uuid: str) -> bool:
     return slot == int(time.time() // SLOT_SECONDS) % SLOTS
 
 
+def _ascii(text: str) -> str:
+    return re.sub(r"[^\x20-\x7e]", "?", text).strip()[:200]
+
+
+async def _precheck(ssh) -> tuple[str, str]:
+    """(answer, last outcome): answer is "upgrade_ready", "upgrade_skipped <why>" or "failed <why>". Never raises."""
+    try:
+        res = await ssh.run(PRECHECK_COMMAND, timeout=PRECHECK_TIMEOUT_SECONDS, check=False)
+    except Exception as exc:  # noqa: BLE001
+        return _ascii(f"failed ssh {exc!r}"), ""
+    lines = (getattr(res, "stdout", "") or "").strip().splitlines()
+    outcome = next((ln.removeprefix("last_outcome") for ln in lines if ln.startswith("last_outcome")), "")
+    return (_ascii(lines[-1]) if lines else "failed no_answer"), _ascii(outcome)
+
+
 def _version(text: object) -> tuple[int, ...] | None:
     match = _VERSION.search(text) if isinstance(text, str) else None
     return tuple(int(part) for part in match.groups()) if match else None
@@ -54,7 +78,8 @@ def _version(text: object) -> tuple[int, ...] | None:
 class SysboxUpgradeCheck:
     """Start the bundled setup script's unattended Sysbox upgrade on a host with no rental whose Sysbox is older than
     that script pins. After the score: the script waits for this cycle's containers to go, then stops the
-    executor. The next cycle's scrape shows the result; the host allows one attempt per version a day. Non-fatal.
+    executor. The next cycle's scrape shows the result, and its event carries the last run's outcome line
+    (last_outcome); the host allows one attempt per version a day. Non-fatal.
     SYSBOX_UPGRADE all spreads the fleet over 48 hours (in_slot); a hotkey on SYSBOX_UPGRADE_HOTKEYS does not wait."""
 
     check_id = "executor.validate.sysbox_upgrade"
@@ -72,7 +97,10 @@ class SysboxUpgradeCheck:
         wanted = (mode != "off" and ctx.miner_hotkey in allowlist) or (mode == "all" and in_slot(ctx.executor.uuid))
         if not wanted or host_may_be_rented(ctx):
             return CheckResult(passed=True, event=render_message(Msg.OUTDATED, ctx=ctx, check_id=self.check_id, what=what))
-        what["launch"] = await run_setup_option(ctx.ssh, shipped[0], LAUNCH_COMMAND)
+        answer, what["last_outcome"] = await _precheck(ctx.ssh)
+        what["launch"] = answer
+        if answer == "upgrade_ready":
+            what["launch"] = await run_setup_option(ctx.ssh, shipped[0], LAUNCH_COMMAND)
         if what["launch"] == "upgrade_launched":
             template = Msg.LAUNCHED
         else:

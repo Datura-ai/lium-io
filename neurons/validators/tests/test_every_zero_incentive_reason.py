@@ -6,19 +6,26 @@ failed earned 0 with an empty reason list. Both cases now reach the backend as d
 """
 import logging
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from core.config import settings, shared_client
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.config import IncentiveConfig
 from incentive.default import DefaultIncentive
 from incentive.miner_incentive_log import UNCLASSIFIED_VALIDATION_FAILURE, ZeroIncentiveReason
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+
+from core.config import settings, shared_client
 from services.miner_service import MinerService
-from services.task.messages import ExecutorImageMessages, FinalizeMessages, TenantEnforcementMessages
+from services.task.messages import (
+    ExecutorImageMessages,
+    FinalizeMessages,
+    TenantEnforcementMessages,
+)
 from services.task.models import build_msg
 from services.task_service import JobResult
+from tests.helpers import scoring_rates
 
 H200 = "NVIDIA H200"
 # a scrape without the NCU observation: the full 8x gate reads it as "not unrestricted"
@@ -28,7 +35,7 @@ SHORT_DISK_SPEC: dict = {**FULL_8X_SPEC, "hard_disk": {"total": 200 * 1024**2}}
 
 
 def _incentive() -> RentalPriceIncentive:
-    return RentalPriceIncentive(IncentiveConfig(), AsyncMock(), {}, {})
+    return RentalPriceIncentive(IncentiveConfig(), scoring_rates(), {}, {}, policy=ScoringPolicy.current())
 
 
 def _idle_full_8x(**overrides) -> JobResult:
@@ -68,10 +75,9 @@ def _codes(result: JobResult) -> list[str]:
     return [reason.reason for reason in result.zero_incentive_reasons]
 
 
-@pytest.mark.asyncio
-async def test_full_8x_gate_is_recorded_even_when_discord_blocks(monkeypatch):
+def test_full_8x_gate_is_recorded_even_when_discord_blocks(monkeypatch):
 
-    result = await _incentive().calculate_executor_score(_idle_full_8x(provider_discord_connected=False))
+    result = _incentive().calculate_executor_score(_idle_full_8x(provider_discord_connected=False))
 
     # the first entry is the one the old first-match evaluation reported
     assert _codes(result) == ["provider_discord_not_connected", "flagship_without_ncu_or_split"]
@@ -79,14 +85,13 @@ async def test_full_8x_gate_is_recorded_even_when_discord_blocks(monkeypatch):
     assert result.eligible_for_rental_share is False
 
 
-@pytest.mark.asyncio
-async def test_every_hard_exclusion_and_every_enforced_gate_is_recorded_in_order(
+def test_every_hard_exclusion_and_every_enforced_gate_is_recorded_in_order(
     monkeypatch
 ):
     new_cfg = shared_client.config.model_copy(update={"machine_prices_p90": {H200: 0.5}})
     monkeypatch.setattr(shared_client, "_config", new_cfg)
 
-    result = await _incentive().calculate_executor_score(
+    result = _incentive().calculate_executor_score(
         _idle_full_8x(
             provider_discord_connected=False,
             is_new_rentals_paused=True,
@@ -107,13 +112,12 @@ async def test_every_hard_exclusion_and_every_enforced_gate_is_recorded_in_order
     assert result.mining_score == 0
 
 
-@pytest.mark.asyncio
-async def test_two_idle_pool_gates_are_both_recorded(monkeypatch):
+def test_two_idle_pool_gates_are_both_recorded(monkeypatch):
     # price used to stop the chain: a node over the price limit never heard about its disk
     new_cfg = shared_client.config.model_copy(update={"machine_prices_p90": {H200: 0.5}})
     monkeypatch.setattr(shared_client, "_config", new_cfg)
 
-    result = await _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, spec=dict(SHORT_DISK_SPEC)))
+    result = _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, spec=dict(SHORT_DISK_SPEC)))
 
     assert _codes(result) == ["price_above_market_p90_soft_limit", "insufficient_disk_for_vram"]
     assert result.eligible_for_rental_share is False
@@ -139,10 +143,9 @@ GATE_LOG_CASES = [
 ]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("enforced", [False, True], ids=["shadow", "enforced"])
 @pytest.mark.parametrize(("flag", "node", "reason", "log_reason"), GATE_LOG_CASES, ids=lambda v: v if isinstance(v, str) else None)
-async def test_a_gate_logs_only_while_the_node_is_still_eligible(
+def test_a_gate_logs_only_while_the_node_is_still_eligible(
     monkeypatch, caplog, enforced, flag, node, reason, log_reason
 ):
     # the gate lines count eligible nodes only, as before every reason was recorded; an enforced
@@ -153,7 +156,7 @@ async def test_a_gate_logs_only_while_the_node_is_still_eligible(
         monkeypatch.setattr(settings, flag, enforced)
 
     with caplog.at_level(logging.INFO):
-        blocked = await _incentive().calculate_executor_score(
+        blocked = _incentive().calculate_executor_score(
             _idle_full_8x(provider_discord_connected=False, **node)
         )
 
@@ -163,16 +166,15 @@ async def test_a_gate_logs_only_while_the_node_is_still_eligible(
     # the same node, not blocked: the line is there, so the zero above is not a blind caplog
     caplog.clear()
     with caplog.at_level(logging.INFO):
-        await _incentive().calculate_executor_score(_idle_full_8x(**node))
+        _incentive().calculate_executor_score(_idle_full_8x(**node))
     assert _logged(caplog, log_reason) == 1
 
 
-@pytest.mark.asyncio
-async def test_driver_and_sysbox_are_recorded_on_a_node_blocked_before_pricing(
+def test_driver_and_sysbox_are_recorded_on_a_node_blocked_before_pricing(
     monkeypatch
 ):
 
-    result = await _incentive().calculate_executor_score(
+    result = _incentive().calculate_executor_score(
         _idle_full_8x(
             gpu_count=4,
             provider_discord_connected=False,
@@ -189,8 +191,7 @@ async def test_driver_and_sysbox_are_recorded_on_a_node_blocked_before_pricing(
     assert result.zero_incentive_reasons[1].context["driver_multiplier"] == 0.0
 
 
-@pytest.mark.asyncio
-async def test_an_eligible_node_whose_rate_collapses_on_two_factors_gets_both(monkeypatch):
+def test_an_eligible_node_whose_rate_collapses_on_two_factors_gets_both(monkeypatch):
     incentive = _incentive()
     job = _idle_full_8x(gpu_count=1)
     job.eligible_for_rental_share = True
@@ -201,7 +202,7 @@ async def test_an_eligible_node_whose_rate_collapses_on_two_factors_gets_both(mo
     job.count_bucket = 1
     job.max_cap = 0
 
-    await incentive._post_process_job_result("hk", job)
+    incentive._post_process_job_result("hk", job)
 
     assert _codes(job) == [
         "no_unrented_capacity_for_gpu_count",
@@ -210,9 +211,8 @@ async def test_an_eligible_node_whose_rate_collapses_on_two_factors_gets_both(mo
     ]
 
 
-@pytest.mark.asyncio
-async def test_a_healthy_idle_node_has_no_reason():
-    result = await _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, spec=None))
+def test_a_healthy_idle_node_has_no_reason():
+    result = _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, spec=None))
 
     assert result.zero_incentive_reasons == []
     assert result.eligible_for_rental_share is True
@@ -232,14 +232,13 @@ def _failed_check_event(reason: str, check_id: str) -> object:
     )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("engine", [RentalPriceIncentive, DefaultIncentive])
-async def test_failed_validation_zero_carries_the_check_reason_code(engine):
+def test_failed_validation_zero_carries_the_check_reason_code(engine):
     event = _failed_check_event("RECOMMENDED_IMAGE_NOT_CACHED", "recommended_image")
     result = _failed(validation_event=event, failure_reason_code="RECOMMENDED_IMAGE_NOT_CACHED")
-    incentive = engine(IncentiveConfig(), AsyncMock(), {"hk": [result]}, {})
+    incentive = engine(IncentiveConfig(), scoring_rates(), {"hk": [result]}, {}, policy=ScoringPolicy.current())
 
-    await incentive._pre_process_job_result("hk", result)
+    incentive._pre_process_job_result("hk", result)
 
     assert _codes(result) == [ZeroIncentiveReason.VALIDATION_FAILED]
     context = result.zero_incentive_reasons[0].context
@@ -249,25 +248,23 @@ async def test_failed_validation_zero_carries_the_check_reason_code(engine):
     assert "RECOMMENDED_IMAGE_NOT_CACHED" in result.zero_incentive_reasons[0].message_for_miner
 
 
-@pytest.mark.asyncio
-async def test_failed_validation_code_comes_from_the_run_not_a_later_event():
+def test_failed_validation_code_comes_from_the_run_not_a_later_event():
     # the check that ended the run wins; an unrelated event's check_id is not borrowed
     event = _failed_check_event("SOMETHING_ELSE", "other_check")
     result = _failed(validation_event=event, failure_reason_code="VERIFYX_FAILED_GPU_MISMATCH")
 
-    await _incentive()._pre_process_job_result("hk", result)
+    _incentive()._pre_process_job_result("hk", result)
 
     context = result.zero_incentive_reasons[0].context
     assert context["reason_code"] == "VERIFYX_FAILED_GPU_MISMATCH"
     assert context["check_id"] is None
 
 
-@pytest.mark.asyncio
-async def test_failed_validation_without_any_code_is_never_empty():
+def test_failed_validation_without_any_code_is_never_empty():
     # an exception in the pipeline produces no event and no code
     result = _failed()
 
-    await _incentive()._pre_process_job_result("hk", result)
+    _incentive()._pre_process_job_result("hk", result)
 
     assert _codes(result) == [ZeroIncentiveReason.VALIDATION_FAILED]
     assert result.zero_incentive_reasons[0].context["reason_code"] == UNCLASSIFIED_VALIDATION_FAILURE
@@ -279,14 +276,15 @@ async def test_a_full_cycle_publishes_the_failed_node_reason_once(monkeypatch):
     healthy = _idle_full_8x(
         gpu_count=4, spec=None, executor_info=failed.executor_info.model_copy(update={"uuid": "exec-2"})
     )
-    redis = AsyncMock()
-    redis.get_portion_per_gpu_type = AsyncMock(return_value=0.3)
-    incentive = RentalPriceIncentive(IncentiveConfig(), redis, {"hk": [failed, healthy]}, {H200: 4})
-    incentive.price_provider = AsyncMock(
-        get_tao_price=AsyncMock(return_value=300.0), get_alpha_rate=AsyncMock(return_value=0.001)
+    incentive = RentalPriceIncentive(
+        IncentiveConfig(),
+        scoring_rates({H200: 0.3}, tao_price=300.0, alpha_rate=0.001),
+        {"hk": [failed, healthy]},
+        {H200: 4},
+        policy=ScoringPolicy.current(),
     )
 
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
     failed.scored_at = datetime.now(UTC)
     redis_service = MagicMock(publish=AsyncMock())
     service = MinerService(
@@ -329,27 +327,25 @@ PASSED_BUT_ZERO = [
 ]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("engine", [RentalPriceIncentive, DefaultIncentive])
 @pytest.mark.parametrize(("event_reason", "remediation", "overrides"), PASSED_BUT_ZERO, ids=["finalize", "rented"])
-async def test_a_run_that_passed_every_check_gets_no_validation_failed(engine, event_reason, remediation, overrides):
+def test_a_run_that_passed_every_check_gets_no_validation_failed(engine, event_reason, remediation, overrides):
     result = _passed_but_zero(event_reason, remediation, **overrides)
-    incentive = engine(IncentiveConfig(), AsyncMock(), {"hk": [result]}, {})
+    incentive = engine(IncentiveConfig(), scoring_rates(), {"hk": [result]}, {}, policy=ScoringPolicy.current())
 
-    await incentive._pre_process_job_result("hk", result)
+    incentive._pre_process_job_result("hk", result)
 
     # no "fix the failed check" for a node that failed none; nothing new is recorded for it
     assert _codes(result) == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("engine", [RentalPriceIncentive, DefaultIncentive])
 @pytest.mark.parametrize(
     ("failure_reason_code", "overrides"),
     [(ExecutorImageMessages.OUTDATED.reason, {})],
     ids=["image-check-failed"],
 )
-async def test_an_outdated_image_is_one_reason_for_one_cause(engine, failure_reason_code, overrides):
+def test_an_outdated_image_is_one_reason_for_one_cause(engine, failure_reason_code, overrides):
     result = _idle_full_8x(
         score=0,
         job_score=0,
@@ -358,16 +354,15 @@ async def test_an_outdated_image_is_one_reason_for_one_cause(engine, failure_rea
         executor_image_report={"status": "OUTDATED", "expected_ref": "daturaai/compute-subnet-executor:latest"},
         **overrides,
     )
-    incentive = engine(IncentiveConfig(), AsyncMock(), {"hk": [result]}, {})
+    incentive = engine(IncentiveConfig(), scoring_rates(), {"hk": [result]}, {}, policy=ScoringPolicy.current())
 
-    await incentive._pre_process_job_result("hk", result)
+    incentive._pre_process_job_result("hk", result)
 
     assert _codes(result) == ["outdated_executor_image"]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("engine", [RentalPriceIncentive, DefaultIncentive])
-async def test_an_unofficial_image_is_one_reason_for_one_cause(engine):
+def test_an_unofficial_image_is_one_reason_for_one_cause(engine):
     result = _idle_full_8x(
         score=0,
         job_score=0,
@@ -375,9 +370,9 @@ async def test_an_unofficial_image_is_one_reason_for_one_cause(engine):
         failure_reason_code=ExecutorImageMessages.UNOFFICIAL.reason,
         executor_image_report={"status": "UNOFFICIAL", "expected_ref": "daturaai/compute-subnet-executor:latest"},
     )
-    incentive = engine(IncentiveConfig(), AsyncMock(), {"hk": [result]}, {})
+    incentive = engine(IncentiveConfig(), scoring_rates(), {"hk": [result]}, {}, policy=ScoringPolicy.current())
 
-    await incentive._pre_process_job_result("hk", result)
+    incentive._pre_process_job_result("hk", result)
 
     assert _codes(result) == ["outdated_executor_image"]
 
@@ -385,15 +380,19 @@ async def test_an_unofficial_image_is_one_reason_for_one_cause(engine):
 # ── excluded nodes: scored 0, never an exception ──────────────────────────────
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("exclusion", [{"is_spot": True}, {"is_provider_banned": True}], ids=["spot", "banned"])
-async def test_a_rented_excluded_node_scores_zero(exclusion):
+def test_a_rented_excluded_node_scores_zero(exclusion):
     rented_healthy = _idle_full_8x(gpu_count=4, spec=None, is_rented=True)
-    redis = AsyncMock(get_portion_per_gpu_type=AsyncMock(return_value=0.3))
-    incentive = RentalPriceIncentive(IncentiveConfig(), redis, {"hk": [rented_healthy]}, {H200: 4})
-    assert (await incentive.calculate_executor_score(rented_healthy)).mining_score > 0
+    incentive = RentalPriceIncentive(
+        IncentiveConfig(),
+        scoring_rates({H200: 0.3}),
+        {"hk": [rented_healthy]},
+        {H200: 4},
+        policy=ScoringPolicy.current(),
+    )
+    assert incentive.calculate_executor_score(rented_healthy).mining_score > 0
 
-    result = await incentive.calculate_executor_score(
+    result = incentive.calculate_executor_score(
         _idle_full_8x(gpu_count=4, spec=None, is_rented=True, **exclusion)
     )
 
@@ -402,10 +401,9 @@ async def test_a_rented_excluded_node_scores_zero(exclusion):
     assert len(_codes(result)) == 1
 
 
-@pytest.mark.asyncio
-async def test_an_excluded_node_with_a_model_the_validator_does_not_know_scores_zero():
+def test_an_excluded_node_with_a_model_the_validator_does_not_know_scores_zero():
     # get_base_model_for_gpu raises on an unknown model; the exclusion is its reason, not a crash
-    result = await _incentive().calculate_executor_score(_idle_full_8x(gpu_model="NVIDIA FAKE 9000", is_spot=True))
+    result = _incentive().calculate_executor_score(_idle_full_8x(gpu_model="NVIDIA FAKE 9000", is_spot=True))
 
     assert _codes(result) == ["spot_tier"]
     assert result.mining_score == 0
@@ -421,21 +419,22 @@ def _rented(rental_created_at: datetime = datetime(2030, 1, 1), **overrides) -> 
     )
 
 
-async def _score_one_cycle(result: JobResult) -> JobResult:
-    redis = AsyncMock(get_portion_per_gpu_type=AsyncMock(return_value=0.3))
-    incentive = RentalPriceIncentive(IncentiveConfig(), redis, {"hk": [result]}, {H200: 4})
-    incentive.price_provider = AsyncMock(
-        get_tao_price=AsyncMock(return_value=300.0), get_alpha_rate=AsyncMock(return_value=0.001)
+def _score_one_cycle(result: JobResult) -> JobResult:
+    incentive = RentalPriceIncentive(
+        IncentiveConfig(),
+        scoring_rates({H200: 0.3}, tao_price=300.0, alpha_rate=0.001),
+        {"hk": [result]},
+        {H200: 4},
+        policy=ScoringPolicy.current(),
     )
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
     return result
 
 
-@pytest.mark.asyncio
-async def test_a_rented_node_without_confirmed_sysbox_names_the_reason(monkeypatch):
+def test_a_rented_node_without_confirmed_sysbox_names_the_reason(monkeypatch):
     rented = _rented(sysbox_runtime=False)
 
-    result = await _score_one_cycle(rented)
+    result = _score_one_cycle(rented)
 
     assert _codes(result) == [ZeroIncentiveReason.RENTED_SYSBOX_NOT_CONFIRMED]
     assert result.sysbox_multiplier == 0
@@ -443,40 +442,36 @@ async def test_a_rented_node_without_confirmed_sysbox_names_the_reason(monkeypat
     assert result.zero_incentive_reasons[0].message_for_miner.startswith("Rented node")
 
 
-@pytest.mark.asyncio
-async def test_a_rental_older_than_april_2026_without_sysbox_also_scores_zero():
+def test_a_rental_older_than_april_2026_without_sysbox_also_scores_zero():
     # the old rule only cut 20% from a rental created before 3 Apr 2026; sysbox is now required for every rental
-    result = await _score_one_cycle(_rented(rental_created_at=datetime(2026, 1, 1), sysbox_runtime=False))
+    result = _score_one_cycle(_rented(rental_created_at=datetime(2026, 1, 1), sysbox_runtime=False))
 
     assert _codes(result) == [ZeroIncentiveReason.RENTED_SYSBOX_NOT_CONFIRMED]
     assert result.sysbox_multiplier == 0
     assert result.mining_score == 0
 
 
-@pytest.mark.asyncio
-async def test_a_rented_node_with_confirmed_sysbox_has_no_reason(monkeypatch):
+def test_a_rented_node_with_confirmed_sysbox_has_no_reason(monkeypatch):
     rented = _rented(sysbox_runtime=True)
 
-    result = await _score_one_cycle(rented)
+    result = _score_one_cycle(rented)
 
     assert _codes(result) == []
     assert result.mining_score > 0
 
 
-@pytest.mark.asyncio
-async def test_an_idle_node_without_sysbox_keeps_only_the_idle_reason(monkeypatch):
+def test_an_idle_node_without_sysbox_keeps_only_the_idle_reason(monkeypatch):
     idle = _idle_full_8x(gpu_count=4, spec=None, sysbox_runtime=False)
 
-    result = await _score_one_cycle(idle)
+    result = _score_one_cycle(idle)
 
     # unchanged: the idle reasons only, never the rented one
     assert _codes(result) == ["no_unrented_capacity_for_gpu_count", "sysbox_not_enabled"]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("is_rented", [False, True])
-async def test_a_node_in_a_maintenance_window_earns_nothing_rented_or_not(is_rented):
-    result = await _incentive().calculate_executor_score(
+def test_a_node_in_a_maintenance_window_earns_nothing_rented_or_not(is_rented):
+    result = _incentive().calculate_executor_score(
         _idle_full_8x(gpu_count=4, is_rented=is_rented, is_in_maintenance=True)
     )
 
@@ -488,12 +483,11 @@ async def test_a_node_in_a_maintenance_window_earns_nothing_rented_or_not(is_ren
 # ── the backend reports a problem on a filler entry (DAH-7419) ───────────────
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tier", [{}, {"is_spot": True, "is_on_spot_pay_list": True}], ids=["secure", "spot"]
 )
-async def test_an_unrented_node_with_a_reported_filler_problem_gets_no_unrented_incentive(tier):
-    result = await _incentive().calculate_executor_score(
+def test_an_unrented_node_with_a_reported_filler_problem_gets_no_unrented_incentive(tier):
+    result = _incentive().calculate_executor_score(
         _idle_full_8x(gpu_count=4, is_filler_low_output=True, **tier)
     )
 
@@ -503,26 +497,24 @@ async def test_an_unrented_node_with_a_reported_filler_problem_gets_no_unrented_
     assert result.eligible_for_rental_share is False
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tier", [{}, {"is_spot": True, "is_on_spot_pay_list": True}], ids=["secure", "spot"]
 )
-async def test_an_unrented_node_without_a_reported_filler_problem_keeps_its_unrented_incentive(tier):
-    result = await _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, **tier))
+def test_an_unrented_node_without_a_reported_filler_problem_keeps_its_unrented_incentive(tier):
+    result = _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, **tier))
 
     assert "filler_low_output" not in _codes(result)
 
 
-@pytest.mark.asyncio
-async def test_a_rented_node_with_a_reported_filler_problem_is_paid_as_before():
-    flagged = await _score_one_cycle(_rented(sysbox_runtime=True, is_filler_low_output=True))
-    unflagged = await _score_one_cycle(_rented(sysbox_runtime=True))
+def test_a_rented_node_with_a_reported_filler_problem_is_paid_as_before():
+    flagged = _score_one_cycle(_rented(sysbox_runtime=True, is_filler_low_output=True))
+    unflagged = _score_one_cycle(_rented(sysbox_runtime=True))
 
     assert _codes(flagged) == []
     assert flagged.mining_score == unflagged.mining_score > 0
 
 
-async def _score_partly_rented(monkeypatch, **overrides) -> JobResult:
+def _score_partly_rented(monkeypatch, **overrides) -> JobResult:
     # 8 GPUs, 2 rented: scored as a rented and a free portion, merged back into one result
     result = _idle_full_8x(
         gpu_count=8,
@@ -534,17 +526,21 @@ async def _score_partly_rented(monkeypatch, **overrides) -> JobResult:
         rental_created_at=datetime(2030, 1, 1),
         **overrides,
     )
-    redis = AsyncMock(get_portion_per_gpu_type=AsyncMock(return_value=0.3))
-    incentive = RentalPriceIncentive(IncentiveConfig(), redis, {"hk": [result]}, {H200: 8})
-    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
-    await incentive.calculate_mining_scores()
+    incentive = RentalPriceIncentive(
+        IncentiveConfig(),
+        scoring_rates({H200: 0.3}),
+        {"hk": [result]},
+        {H200: 8},
+        policy=ScoringPolicy.current(),
+    )
+    monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
+    incentive.calculate_mining_scores()
     return result
 
 
-@pytest.mark.asyncio
-async def test_a_partly_rented_node_with_a_reported_filler_problem_loses_only_the_free_part(monkeypatch):
-    flagged = await _score_partly_rented(monkeypatch, is_filler_low_output=True)
-    unflagged = await _score_partly_rented(monkeypatch)
+def test_a_partly_rented_node_with_a_reported_filler_problem_loses_only_the_free_part(monkeypatch):
+    flagged = _score_partly_rented(monkeypatch, is_filler_low_output=True)
+    unflagged = _score_partly_rented(monkeypatch)
 
     assert unflagged.incentive_idle > 0
     assert flagged.incentive_idle == 0

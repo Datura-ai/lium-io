@@ -23,6 +23,7 @@ from protocol.vc_protocol.compute_requests import (
 
 from core.config import settings
 from services.executor_connectivity.models import DindLogCause
+from services.task.availability import NODE_GPU_FAULT_CODES, AvailabilityErrorCode
 from tests.helpers import build_state
 
 
@@ -366,13 +367,37 @@ async def test_unrented_node_below_the_minimum_sysbox_fails_when_enforced(contex
 
 
 @pytest.mark.asyncio
-async def test_rented_node_below_the_minimum_sysbox_passes_when_enforced(context_factory, monkeypatch):
+async def test_rented_node_below_the_minimum_sysbox_takes_no_new_rentals_when_on(context_factory, monkeypatch):
+    """The rented host's free GPUs are hidden from new rentals; the running rental runs on (not fatal)."""
     monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
     ctx = context_factory(state=_sysbox_state("0.7.1", rented_data=_rented_data()))
 
     result = await SysboxRequiredCheck().run(ctx)
 
+    assert result.passed is False
+    assert result.fatal is False
+    assert result.event.is_availability_error
+    assert result.event.reason_code == AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION
+    assert result.event.what_we_saw["sysbox_below_minimum"] == "0.7.1"
+    assert settings.SYSBOX_MIN_VERSION in result.event.remediation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["log", "off"])
+async def test_rented_node_below_the_minimum_sysbox_passes_unless_on(context_factory, monkeypatch, mode):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", mode)
+    ctx = context_factory(state=_sysbox_state("0.7.1", rented_data=_rented_data()))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
     assert result.passed is True
+    assert result.event.reason_code == Msg.SYSBOX_OK.reason
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+def test_sysbox_below_minimum_is_the_nodes_own_fault():
+    """Read off the node's own report, so never silenced as our own outage."""
+    assert AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION in NODE_GPU_FAULT_CODES
 
 
 @pytest.mark.asyncio

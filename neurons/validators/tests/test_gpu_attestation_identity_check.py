@@ -449,6 +449,37 @@ async def test_uuid_changing_model_across_cycles_is_inconsistent(context_factory
     assert result.event.what_we_saw["hardware_changed"] == {"GPU-a": ["name", "capacity"]}
 
 
+RAW_NAME, LISTED_NAME = "NVIDIA RTX PRO 5000 72GB Blackwell", "NVIDIA RTX PRO 5000 Blackwell"
+
+
+def _named(uuids, name):
+    rows, gpus, _ = _set(uuids)
+    return rows, gpus, [{"uuid": u, "name": name, "capacity": 73000} for u in uuids]
+
+
+@pytest.mark.asyncio
+async def test_cards_pinned_under_the_raw_driver_name_pass_under_the_listed_name(context_factory):
+    # pins written before a naming rule hold the raw driver name; the same cards listed under its model are no change
+    results = await _cycles(
+        context_factory,
+        _named(("GPU-a", "GPU-b"), RAW_NAME),
+        _named(("GPU-a", "GPU-b"), LISTED_NAME),
+        _named(("GPU-a", "GPU-b"), LISTED_NAME),
+    )
+    assert [r.passed for r in results] == [True, True, True]
+    assert all(r.event.what_we_saw["findings"] == [] for r in results)
+    assert all(r.event.what_we_saw["hardware_changed"] == {} for r in results)
+
+
+@pytest.mark.asyncio
+async def test_every_uuid_new_in_slots_pinned_under_the_raw_name_is_a_swap(context_factory):
+    _, changed = await _cycles(
+        context_factory, _named(("GPU-a", "GPU-b"), RAW_NAME), _named(("GPU-y", "GPU-z"), LISTED_NAME)
+    )
+    assert changed.passed is False
+    assert changed.event.what_we_saw["findings"] == ["uuids_changed_same_slots"]
+
+
 ADAPTER_SPECS = {
     "gpu": {"count": 2, "details": [{"name": "NVIDIA H100 80GB HBM3"}] * 2},
     "interconnect": {"nvlink": False, "nvlink_pairs": 0},

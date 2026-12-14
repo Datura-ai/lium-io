@@ -117,11 +117,17 @@ class BackendVerdict(Enum):
 
     OURS = "ours"
     NOT_OURS = "not ours"
+    # a filler run the backend places on a different node: not ours here, and a copy of that node's job
+    ANOTHER_NODES_RUN = "another node's run"
     NO_ANSWER = "no answer"
 
     @classmethod
     def of(cls, is_ours: bool) -> "BackendVerdict":
         return cls.OURS if is_ours else cls.NOT_OURS
+
+    @property
+    def disowns(self) -> bool:
+        return self in (BackendVerdict.NOT_OURS, BackendVerdict.ANOTHER_NODES_RUN)
 
 
 class GpuUsageCheck:
@@ -337,7 +343,11 @@ class GpuUsageCheck:
             **(
                 _foreign_process_remediation(foreign_in_fillers)
                 if foreign_in_fillers
-                else _measured_usage_remediation(violation, filler_containers)
+                else _measured_usage_remediation(
+                    violation,
+                    filler_containers,
+                    _copies_of_another_nodes_fillers(ctx, backend_verdicts),
+                )
             ),
         )
         return CheckResult(passed=False, event=event)
@@ -702,7 +712,7 @@ async def _drop_containers_the_backend_still_owns(
     return [
         process
         for process in foreign_processes
-        if verdicts.get(process.container_name, BackendVerdict.NOT_OURS) is BackendVerdict.NOT_OURS
+        if verdicts.get(process.container_name, BackendVerdict.NOT_OURS).disowns
     ]
 
 
@@ -756,7 +766,7 @@ async def the_backend_still_owns(ctx: Context, container_name: str) -> bool:
     Mirrors the filler re-check in rental_verification. Fail-open on an unreachable backend
     (no answer): an inability to measure never withholds money here.
     """
-    return await _backend_ownership(ctx, container_name) is not BackendVerdict.NOT_OURS
+    return not (await _backend_ownership(ctx, container_name)).disowns
 
 
 async def _backend_ownership(ctx: Context, container_name: str) -> BackendVerdict:
@@ -780,6 +790,8 @@ async def _backend_ownership(ctx: Context, container_name: str) -> BackendVerdic
         )
         if filler_run is None:
             return BackendVerdict.NO_ANSWER
+        if filler_run.executor_id is not None and str(filler_run.executor_id) != str(ctx.executor.uuid):
+            return BackendVerdict.ANOTHER_NODES_RUN
         if not _the_answer_is_about_this_node(ctx, filler_run.executor_id):
             return BackendVerdict.NOT_OURS
         # `active` alone means RUNNING. The status carries the two transitional states, which is
@@ -862,7 +874,22 @@ def _time_since_the_rental_closed(rental_closed_at: datetime) -> timedelta:
     return datetime.now(timezone.utc) - closed_at
 
 
-def _measured_usage_remediation(violation: dict, filler_containers: set[str]) -> dict:
+def _copies_of_another_nodes_fillers(ctx: Context, backend_verdicts: dict[str, BackendVerdict]) -> set[str]:
+    """Filler-named containers that are Lium's idle job of ANOTHER node, copied onto this one.
+
+    Such a copy is not a workload of the provider's own, so the advice must not read as "stop your
+    processes". The fleet snapshot names the other node, or, for a run started after the snapshot,
+    the backend's answer already given this cycle does (no second question).
+    """
+    claimed: set[str] = _containers_claimed_by_another_executor(ctx) if ctx.state.rented_data else set()
+    return {name for name in claimed if name.startswith(FILLER_CONTAINER_PREFIX)} | {
+        name for name, verdict in backend_verdicts.items() if verdict is BackendVerdict.ANOTHER_NODES_RUN
+    }
+
+
+def _measured_usage_remediation(
+    violation: dict, filler_containers: set[str], copied_fillers: set[str] = frozenset()
+) -> dict:
     """DAH-5957: the GPU, its measured load against the limit and what runs on it.
 
     A filler-off-image violation has no load reading and keeps the template's text."""
@@ -876,7 +903,9 @@ def _measured_usage_remediation(violation: dict, filler_containers: set[str]) ->
     # Lium's filler is on the node: never name it to stop, and the idle limit does not apply to it
     beside_a_filler = len(outside) < len(violation["gpu_processes"])
     template = (
-        Msg.USAGE_HIGH_BESIDE_A_FILLER_REMEDIATION
+        Msg.USAGE_HIGH_FILLER_COPY_REMEDIATION
+        if all(p.get("container_name") in copied_fillers for p in outside)
+        else Msg.USAGE_HIGH_BESIDE_A_FILLER_REMEDIATION
         if beside_a_filler
         else Msg.USAGE_HIGH_MEASURED_REMEDIATION
     )

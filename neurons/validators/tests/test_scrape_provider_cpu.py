@@ -175,7 +175,8 @@ def test_an_unparsable_traffic_reading_is_left_out_and_keeps_the_cpu_reading():
 
 def test_the_traffic_keys_are_registered_in_both_obfuscation_tables():
     original_keys, mapped_keys = _obfuscation_tables()
-    emitted = {"each_net_rx_bytes", "each_net_tx_bytes"}
+    # the ssh ones are liumd's: the pod bridge's counts from the executor's LIUM-SSH-COUNT chain
+    emitted = {"each_net_rx_bytes", "each_net_tx_bytes", "each_ssh_rx_bytes", "each_ssh_tx_bytes"}
 
     assert emitted <= original_keys
     assert emitted <= mapped_keys

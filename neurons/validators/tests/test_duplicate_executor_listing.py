@@ -8,12 +8,13 @@ miner's list to the wave as is, and each entry started its own task.
 The wave now keeps the first entry per executor uuid, with the express lane on and off.
 """
 
-from unittest.mock import AsyncMock
 
 import pytest
 from fixtures.rest_miner_fixtures import executor_info as _executor_info
 from incentive.config import IncentiveConfig
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from tests.helpers import scoring_rates
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.miner_service import MinerService
@@ -68,33 +69,29 @@ async def _request(service: MinerService, **kwargs) -> dict:
     )
 
 
-async def _score(job_results: dict[str, list[JobResult]]) -> RentalPriceIncentive:
-    redis = AsyncMock()
-    redis.get_portion_per_gpu_type = AsyncMock(return_value=0.3)
-    redis.get_executor_uptime = AsyncMock(return_value=9999)
+def _score(job_results: dict[str, list[JobResult]]) -> RentalPriceIncentive:
     incentive = RentalPriceIncentive(
-        IncentiveConfig(), redis, job_results,
+        IncentiveConfig(),
+        scoring_rates({row.gpu_model: 0.3 for rows in job_results.values() for row in rows}),
+        job_results,
+        policy=ScoringPolicy.current(),
         total_gpu_model_count_map={B300: sum(j.gpu_count for jobs in job_results.values() for j in jobs)},
     )
-    price_provider = AsyncMock()
-    price_provider.get_tao_price.return_value = 500.0
-    price_provider.get_alpha_rate.return_value = 0.5
-    incentive.price_provider = price_provider
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
     return incentive
 
 
 @pytest.mark.asyncio
 async def test_an_executor_listed_twice_is_one_gpu_in_its_idle_tier(rest_miner_service):
-    """End to end: the 23-25 Sep shape (a repeated 1x B300 beside three distinct ones, cap 4)
-    fills the tier with 4 GPUs, not 5, so every node is paid in full."""
+    """End to end: the 23-25 Sep shape (a repeated 1x B300 beside three distinct ones)
+    fills the tier with 4 GPUs, not 5, so the cap of 2 is shared by 4 cards, not by 5."""
     rest_miner_service.miner_returns("exec-twin", "exec-twin", "exec-b", "exec-c", "exec-d")
 
     job = await _request(rest_miner_service)
-    incentive = await _score({"miner-a": job["results"]})
+    incentive = _score({"miner-a": job["results"]})
 
     assert incentive.unrented_count_by_bucket[("B300", 1)] == 4
-    assert incentive.cap_multiplier_by_bucket[("B300", 1)] == pytest.approx(1.0)
+    assert incentive.cap_multiplier_by_bucket[("B300", 1)] == pytest.approx(2 / 4)
 
 
 def test_a_list_without_repeats_is_handed_on_unchanged(rest_miner_service):

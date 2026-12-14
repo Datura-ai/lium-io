@@ -72,7 +72,9 @@ downloads and the five `--load`s) and the whole `e2e-gate` job took 4 min 20 s a
 needs the Actions cache URL and token in the environment and a builder that can export cache: `test.yml` adds
 `docker/setup-buildx-action` and `crazy-max/ghaction-github-runtime` before `gate.sh` for that. `make build` also builds the
 `pod` image on the host (cache scope `e2e-pod`) and `seed` loads it onto the executor host's dockerd (dind; on the GPU
-path the executor uses the host's daemon, which already has it), so `make up` needs a `make build` first. Cache reads follow the
+path the executor uses the host's daemon, which already has it), so `make up` needs a `make build` first. `seed` also
+pushes it to a registry (`registry:2`, `e2e-registry`) on that daemon's loopback, `E2E_POD_REGISTRY`: the validator
+starts an image already on the host only once a registry confirms the rent may read it. Cache reads follow the
 Actions cache rules: a `pull_request` run reads the entries of its merge ref (`refs/pull/N/merge`) and of main, and
 writes to its merge ref; a push to main writes main's, which every later PR reads.
 

@@ -862,12 +862,22 @@ def _device_count(mp) -> int:
 
 
 NVML_FI_DEV_GET_GPU_RECOVERY_ACTION = 230
+# NVML_ERROR_RESET_REQUIRED: the card is waiting for a GPU reset, not a field the driver cannot answer
+NVML_ERROR_RESET_REQUIRED = 16
+RECOVERY_ACTION_GPU_RESET = 1
 
 
 def nvml_recovery_action(handle):
     import pynvml
 
-    field = pynvml.nvmlDeviceGetFieldValues(handle, [NVML_FI_DEV_GET_GPU_RECOVERY_ACTION])[0]
+    try:
+        field = pynvml.nvmlDeviceGetFieldValues(handle, [NVML_FI_DEV_GET_GPU_RECOVERY_ACTION])[0]
+    except pynvml.NVMLError as exc:
+        if getattr(exc, "value", None) == NVML_ERROR_RESET_REQUIRED:
+            return RECOVERY_ACTION_GPU_RESET
+        raise
+    if field.nvmlReturn == NVML_ERROR_RESET_REQUIRED:
+        return RECOVERY_ACTION_GPU_RESET
     if field.nvmlReturn != pynvml.NVML_SUCCESS:
         raise pynvml.NVMLError(field.nvmlReturn)  # driver older than R570 or card without the field
     return field.value.uiVal

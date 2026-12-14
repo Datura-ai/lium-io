@@ -13,10 +13,10 @@ from typing import Any, Callable
 
 from services.liumd_binary_refresh import ensure_liumd_binary, refresh_liumd_from_answer
 from services.liumd_exec_client import LiumdExecClient
-from services.local_verify_client import (
+from services.executor_api_client import (
     DETAIL_MAX_CHARS,
-    LocalVerifyAnswer,
-    LocalVerifyUnavailable,
+    LiumdAnswer,
+    LiumdUnavailable,
     build_intent,
     executor_deadline_s,
 )
@@ -50,7 +50,7 @@ def start_liumd_facts(
 
 
 async def _facts_only(ctx: Context, client_factory: Callable[[Context, float], Any]) -> Any:
-    """The liumd answer to a facts-only intent, or the LocalVerifyUnavailable it failed with."""
+    """The liumd answer to a facts-only intent, or the LiumdUnavailable it failed with."""
     budget = float(settings.LIUMD_SHADOW_TIMEOUT_SECONDS)
 
     def make_intent() -> dict[str, Any]:
@@ -67,14 +67,14 @@ async def _facts_only(ctx: Context, client_factory: Callable[[Context, float], A
 
     try:
         answer = await client_factory(ctx, budget).run(ctx.ssh, make_intent())
-    except LocalVerifyUnavailable as exc:
+    except LiumdUnavailable as exc:
         answer = exc
     except Exception as exc:  # noqa: BLE001 — the task is awaited later; never fail the cycle
-        return LocalVerifyUnavailable("internal_error", f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS])
+        return LiumdUnavailable("internal_error", f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS])
 
     if not settings.LIUMD_BINARY_REFRESH_ENABLED:
         return answer
-    if isinstance(answer, LocalVerifyAnswer):
+    if isinstance(answer, LiumdAnswer):
         refresh = await refresh_liumd_from_answer(
             ctx, answer.build_sha, answer.target, budget_seconds=budget
         )
@@ -97,7 +97,7 @@ async def _facts_only(ctx: Context, client_factory: Callable[[Context, float], A
                 extra=get_extra_info({**ctx.default_extra, "detail": refresh.detail[:300]}),
             )
         )
-        return LocalVerifyUnavailable("binary_refresh_failed", refresh.detail[:DETAIL_MAX_CHARS])
+        return LiumdUnavailable("binary_refresh_failed", refresh.detail[:DETAIL_MAX_CHARS])
     if not refresh.changed:
         return answer
     logger.info(
@@ -108,10 +108,10 @@ async def _facts_only(ctx: Context, client_factory: Callable[[Context, float], A
     )
     try:
         return await client_factory(ctx, budget).run(ctx.ssh, make_intent())
-    except LocalVerifyUnavailable as exc:
+    except LiumdUnavailable as exc:
         return exc
     except Exception as exc:  # noqa: BLE001 — the task is awaited later; never fail the cycle
-        return LocalVerifyUnavailable("internal_error", f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS])
+        return LiumdUnavailable("internal_error", f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS])
 
 
 def _default_client(ctx: Context, timeout_s: float) -> LiumdExecClient:

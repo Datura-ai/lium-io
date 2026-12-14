@@ -149,6 +149,20 @@ async def test_a_reset_waiting_behind_a_stuck_chain_read_still_answers(stuck_cha
 
 
 @pytest.mark.asyncio
+async def test_a_reset_behind_a_stuck_unbounded_warm_up_still_answers(stuck_chain):
+    """The connector's warm-up loads the miners with no bound and holds the first load while its chain read hangs."""
+    warm_up = asyncio.create_task(stuck_chain.subtensor_client.get_miners())
+    await asyncio.sleep(0.05)  # the warm-up now holds the first load
+
+    await asyncio.wait_for(stuck_chain._drive_miner_job(REQUESTS[0][0].model_copy()), 1.5)
+
+    replies = list(stuck_chain.message_queue)
+    assert [type(reply) for reply in replies] == [PodGpuResetResult]
+    assert replies[0].ok is False and replies[0].request_id == "req"
+    warm_up.cancel()
+
+
+@pytest.mark.asyncio
 async def test_a_portal_slower_than_the_bound_still_falls_back_to_the_cached_snapshot(client, monkeypatch):  # noqa: F811
     """A cold cache asks the portal first; when it runs into its own timeout, the cached snapshot still answers."""
     monkeypatch.setattr(settings, "MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS", 0.2)
