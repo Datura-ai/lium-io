@@ -40,6 +40,9 @@ from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
+# /proc/sys/kernel/random/boot_id: a lowercase UUID, so it needs no escaping in the signed request target
+_BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
 # The canonical 8-4-4-4-12 form only. Executor uuids are the miner's own strings; the backend parses
 # the batch as a list of UUIDs and rejects the whole request on one bad value, so a value that is not
 # a UUID is dropped here and the rest of the miner's batch still goes out.
@@ -587,6 +590,7 @@ class BackendClient:
         filler_run_id: str,
         *,
         container_missing: bool = False,
+        boot_id: str | None = None,
         gpu_set_moved: bool = False,
         check_started_at: datetime | None = None,
     ) -> FillerRunActiveResponse | None:
@@ -595,7 +599,8 @@ class BackendClient:
         container_missing=True tells the backend this re-check was triggered by the filler
         container being ABSENT on the host: the backend accumulates those reports and closes a
         run the validator keeps seeing containerless (DAH-2471 zombie reconciliation). Older
-        backends simply ignore the query param.
+        backends simply ignore the query param. boot_id is the host's kernel boot id
+        this cycle read; it rides along only on such a report and only in the form a boot id has.
         gpu_set_moved=True: this cycle's GPU check found no card of the node's anchored GPU set.
         check_started_at: when this node's check started; sent only together with gpu_set_moved,
         so a re-check without the flag is the same call as before.
@@ -603,6 +608,8 @@ class BackendClient:
         params: dict[str, str] = {}
         if container_missing:
             params["container_missing"] = "true"
+            if boot_id and _BOOT_ID.fullmatch(boot_id):
+                params["boot_id"] = boot_id
         if gpu_set_moved:
             params["gpu_set_moved"] = "true"
             if check_started_at is not None:

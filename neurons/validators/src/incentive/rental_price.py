@@ -11,35 +11,36 @@ rental subsidy. See `incentive/config.py:MAX_UNRENTED_GPUS_BY_TYPE`.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from datura.requests.miner_requests import ExecutorSSHInfo
 from pydantic import BaseModel, Field
 
-from core.config import get_total_burn_emission, settings, shared_client
+from core.log_message import _m
 from core.nvidia_driver import compliant_driver_version
-from core.utils import _m, get_logger
-from incentive.config import BASE_GPU_MAP
+from incentive import config as incentive_config
+from incentive.base import PortionObserver
+from incentive.default import DefaultIncentive, get_min_driver_multiplier
 from incentive.eligibility import earns_spot_rental_incentive, is_missing_discord_after_cutoff
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
-
-if TYPE_CHECKING:
-    from incentive.config import IncentiveConfig
-    from services.redis_service import RedisService
+from incentive.policy import ScoringPolicy
+from incentive.rates import ScoringRates
 from incentive.utils import get_hourly_rate
-from incentive.default import DefaultIncentive, get_min_driver_multiplier
-from incentive.price_provider import PriceProvider
 from services.const import (
     DEFAULT_JOB_OWNER_MINER,
-    FIXED_RATIO,
     MIN_PORT_COUNT,
     SECONDS_PER_BLOCK,
     TEMPO,
 )
-from services.task.models import MixedFormulaInputs
-from services.task_service import JobResult
+from services.task.models import JobResult, MixedFormulaInputs
 
-logger = get_logger(__name__)
+if TYPE_CHECKING:
+    from incentive.config import IncentiveConfig
+    from services.redis_service import RedisService
+
+logger = logging.getLogger(__name__)
 
 # DAH-2520 — unrented incentive disk/VRAM gate. An unrented executor whose total disk
 # is below its summed GPU VRAM times this multiplier forfeits the unrented rental
@@ -193,6 +194,8 @@ class RentalShareState(BaseModel):
 
 class RentalPriceSnapshot(BaseModel):
     epoch_subnet_emission: float
+    # None in a snapshot saved before the miner pool was read: its estimates price no USD pay
+    miner_pool_ratio: float | None = None
     rental_share: float
     burn_share: float
     mining: RentalMiningState
@@ -207,6 +210,12 @@ class ExecutorEstimateParams(BaseModel):
     gpu_splitting_min_count: int | None = None
     sysbox_runtime: bool = True
     collateral_deposited: bool = True
+
+    @property
+    def executor_info(self) -> ExecutorSSHInfo:
+        return ExecutorSSHInfo(
+            uuid="estimate", address="0.0.0.0", port=0, ssh_username="", ssh_port=0, python_path="", root_dir=""
+        )
 
 
 # ── Estimate model ────────────────────────────────────────────────────────────
@@ -267,8 +276,6 @@ class RentalPriceIncentive(DefaultIncentive):
     fits under the split tier's cap.
     """
 
-    price_provider: PriceProvider = PriceProvider()
-
     def __init__(self, *args, snapshot: "RentalPriceSnapshot | None" = None, **kwargs):
         """Initialize rental price incentive algorithm.
 
@@ -276,8 +283,7 @@ class RentalPriceIncentive(DefaultIncentive):
             config: Incentive configuration with rental_incentive_gpu_types,
                    max_unrented_gpus (dict[base_model, dict[bucket, cap]]),
                    and rental_prices_per_hour
-            redis_service: Redis service for accessing shared state
-            burn_service: Burn emission distribution service
+            rates: Prices and GPU rates for this calculation
             snapshot: Optional snapshot to seed accumulated state (for estimation)
         """
         super().__init__(*args, **kwargs)
@@ -309,24 +315,27 @@ class RentalPriceIncentive(DefaultIncentive):
         self.rental_share = 0.0
         self.rental_share_raw = 0.0
         self.burn_share = 0.0
-        self.total_burn_emission = get_total_burn_emission()
+        self.total_burn_emission = self.policy.total_burn_emission
         self.epoch_subnet_emission: float = 0.0
         self.validator_tao_price_usd: float | None = None
         self.validator_alpha_rate_tao_per_block: float | None = None
+        # alpha per block the chain pays miners, read from the metagraph; None means no pay can be converted
+        self.miner_pool_ratio: float | None = None
         # Store the snapshot so estimation can derive per-model totals from it.
         self._seed_snapshot = snapshot
 
         # validate configs
         for base_model in self.config.rental_incentive_gpu_types:
-            assert base_model in BASE_GPU_MAP.values(), f"Base model {base_model} not found in BASE_GPU_MAP"
+            assert base_model in self.policy.base_gpu_map.values(), f"Base model {base_model} not found in BASE_GPU_MAP"
 
         for gpu_type in self.config.rental_prices_per_hour.keys():
-            assert gpu_type in BASE_GPU_MAP.keys(), f"GPU type {gpu_type} not found in BASE_GPU_MAP"
+            assert gpu_type in self.policy.base_gpu_map, f"GPU type {gpu_type} not found in BASE_GPU_MAP"
 
         if snapshot:
             self._seed_state_from_snapshot(snapshot)
             self.total_mining_score = snapshot.mining.total_mining_score
             self.epoch_subnet_emission = snapshot.epoch_subnet_emission
+            self.miner_pool_ratio = snapshot.miner_pool_ratio
 
     def _seed_state_from_snapshot(self, snapshot: "RentalPriceSnapshot") -> None:
         """Restore bucket-keyed state from a snapshot."""
@@ -341,7 +350,7 @@ class RentalPriceIncentive(DefaultIncentive):
         self._unbucketed_rental_cost = snapshot.rental.unbucketed_rental_cost
 
     def get_base_model_for_gpu(self, gpu_model: str) -> str:
-        base_model = BASE_GPU_MAP[gpu_model]
+        base_model = self.policy.base_gpu_map[gpu_model]
         return base_model
 
     def _is_over_soft_price_limit(self, result: JobResult) -> bool:
@@ -350,15 +359,15 @@ class RentalPriceIncentive(DefaultIncentive):
         if not price_per_gpu:
             return False
         # machine_prices_p90 is partial: GPUs without market data keep full incentive
-        p90 = shared_client.config.machine_prices_p90.get(result.gpu_model)
+        p90 = self.policy.machine_prices_p90.get(result.gpu_model)
         if not p90:
             return False
-        return price_per_gpu > p90 * shared_client.config.soft_limit_price_rate
+        return price_per_gpu > p90 * self.policy.soft_limit_price_rate
 
     def _log_soft_price_limit(self, result: JobResult) -> None:
         # structured log for every unrented executor over the p90 soft ceiling
-        p90 = shared_client.config.machine_prices_p90.get(result.gpu_model)
-        rate = shared_client.config.soft_limit_price_rate
+        p90 = self.policy.machine_prices_p90.get(result.gpu_model)
+        rate = self.policy.soft_limit_price_rate
         logger.info(
             _m(
                 "Unrented executor over market p90 soft price limit",
@@ -778,7 +787,7 @@ class RentalPriceIncentive(DefaultIncentive):
         if job_result.is_provider_banned:
             exclusions.append(MinerLogLine.no_payout_because_banned_network_abuse(job_result))
         if job_result.is_spot and not (
-            self._on_spot_pay_path(job_result) or earns_spot_rental_incentive(job_result)
+            self._on_spot_pay_path(job_result) or earns_spot_rental_incentive(job_result, enabled=self.policy.enable_spot_rental_incentive)
         ):
             exclusions.append(MinerLogLine.no_payout_because_spot_tier(job_result))
         if job_result.is_provider_email_held:
@@ -820,18 +829,17 @@ class RentalPriceIncentive(DefaultIncentive):
     def _bucket_key_str(base_model: str, bucket: int) -> str:
         return f"{base_model}·{bucket}"
 
-    async def calculate_mining_scores(self) -> None:
-        """Score all job results, first expanding partially rented split nodes (DAH-2467).
+    def prepare_mining_scores(self) -> None:
+        # Partial rentals earn in both pools. Cost includes both portions before prices are read.
+        self._split_portions = self._expand_partially_rented_split_results()
+        super().prepare_mining_scores()
+        self._calculate_rental_cost()
 
-        A split-opted-in executor with only part of its GPUs rented earns in BOTH pools: the
-        rented GPUs in the mining pool, the free GPUs in the unrented (rental-share) pool. It is
-        modeled as two virtual JobResults so every existing eligibility and formula rule applies
-        to each portion unchanged, then merged back into the single executor result — downstream
-        consumers (machine-spec publish, backend accounting) expect one message per executor.
-        """
-        split_portions: list[_PartiallyRentedSplitPortions] = self._expand_partially_rented_split_results()
-        await super().calculate_mining_scores()
-        self._merge_partially_rented_split_results(split_portions)
+    def finish_mining_scores(self, rates: ScoringRates, observe_portions: PortionObserver | None = None) -> None:
+        # Observe the portions before restoring whole nodes for publication.
+        super().finish_mining_scores(rates, observe_portions)
+        self._merge_partially_rented_split_results(self._split_portions)
+        self._split_portions.clear()
 
     def _expand_partially_rented_split_results(self) -> list[_PartiallyRentedSplitPortions]:
         split_portions: list[_PartiallyRentedSplitPortions] = []
@@ -841,7 +849,7 @@ class RentalPriceIncentive(DefaultIncentive):
                 if free_gpu_count is None:
                     continue
                 rented_gpu_count: int = result.rented_gpu_count
-                free_portion: JobResult = result.model_copy(deep=True)
+                free_portion = result.model_copy(update={"incentive_logs": [], "zero_incentive_reasons": []})
                 free_portion.gpu_count = free_gpu_count
                 free_portion.is_rented = False
                 free_portion.is_split_remainder = True
@@ -852,8 +860,6 @@ class RentalPriceIncentive(DefaultIncentive):
                     free_portion.filler_revenue_per_gpu_hour = None
                 free_portion.rental_created_at = None
                 free_portion.rented_gpu_count = None
-                free_portion.incentive_logs = []
-                free_portion.zero_incentive_reasons = []
                 result.gpu_count = rented_gpu_count
                 sibling_results.append(free_portion)
                 split_portions.append(_PartiallyRentedSplitPortions(sibling_results, result, free_portion))
@@ -931,7 +937,7 @@ class RentalPriceIncentive(DefaultIncentive):
                 )
             )
 
-    async def _pre_process_job_result(self, hotkey: str, result: JobResult) -> None:
+    def _pre_process_job_result(self, hotkey: str, result: JobResult) -> None:
         """Aggregate per-`(base_model, bucket)` metrics for the rental-share
         algorithm. A split-capable executor lands in its `gpu_count` bucket when
         that bucket has a configured cap (falling back to its
@@ -945,7 +951,7 @@ class RentalPriceIncentive(DefaultIncentive):
             self._record_validation_failed_reason(result)
             return
 
-        await super()._pre_process_job_result(hotkey, result)
+        super()._pre_process_job_result(hotkey, result)
 
         if result.spot_pay_candidate:
             self._price_spot_node(result)
@@ -964,7 +970,7 @@ class RentalPriceIncentive(DefaultIncentive):
             result.sysbox_multiplier = 1.0 if result.sysbox_runtime else 0.0
 
             # Minimum NVIDIA driver penalty: applied later via effective_rate
-            result.driver_multiplier = get_min_driver_multiplier(result.nvidia_driver_version)
+            result.driver_multiplier = get_min_driver_multiplier(result.nvidia_driver_version, policy=self.policy.driver)
 
             cap_spec = self.config.max_unrented_gpus.get(base_model, {})
             bucket = self._resolve_bucket(result, cap_spec)
@@ -1057,11 +1063,7 @@ class RentalPriceIncentive(DefaultIncentive):
             result.count_bucket = tgt_bucket
             result.max_cap = tgt_cap
 
-    async def _on_finish_pre_process(self) -> None:
-        """Callback after pre-processing all job results.
-
-        - Calculate rental share
-        """
+    def _calculate_rental_cost(self) -> None:
         # DAH-2528: rebalance split-capable nodes before multipliers are computed.
         self._reassign_split_candidates()
 
@@ -1081,7 +1083,9 @@ class RentalPriceIncentive(DefaultIncentive):
         self._unbucketed_rental_cost += self._spot_pay_within_filler_earnings()
         self._unbucketed_rental_cost += self._secure_floor_top_up()
 
-        rental_share_raw = await self._calculate_rental_share(self.total_rental_cost)
+    def _on_finish_pre_process(self) -> None:
+        # Convert the prepared cost using this cycle's prices.
+        rental_share_raw = self._calculate_rental_share(self.total_rental_cost)
         self.rental_share_raw = rental_share_raw
 
         # Cap rental_share at the burn-emission share (sourced from shared config, DAH-2274)
@@ -1151,9 +1155,9 @@ class RentalPriceIncentive(DefaultIncentive):
 
     def _share_for_rental_cost(self, rental_cost: float) -> float:
         """The emission share a USD/hour cost is worth this cycle: the rental-share formula."""
-        if self.epoch_subnet_emission <= 0:
+        if self.epoch_subnet_emission <= 0 or not self.miner_pool_ratio:
             return 0.0
-        return rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600 / FIXED_RATIO / self.epoch_subnet_emission
+        return rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600 / self.miner_pool_ratio / self.epoch_subnet_emission
 
     def _pay_unbucketed(self, result: JobResult, top_up_rate: float) -> float:
         """Incentive for `top_up_rate` USD/hour per GPU paid from the unbucketed share."""
@@ -1168,7 +1172,7 @@ class RentalPriceIncentive(DefaultIncentive):
     def _unbucketed_clamped_to_zero(self) -> bool:
         return self.unbucketed_share_raw > 0 and self.unbucketed_share <= 0
 
-    async def _post_process_job_result(self, hotkey: str, result: JobResult) -> JobResult | None:
+    def _post_process_job_result(self, hotkey: str, result: JobResult) -> JobResult | None:
         """Process a job result.
 
         Calculate incentive score for the executor.
@@ -1201,7 +1205,7 @@ class RentalPriceIncentive(DefaultIncentive):
             return result
 
         if not result.eligible_for_rental_share:
-            result = await super()._post_process_job_result(hotkey, result) # use default incentive logic.
+            result = super()._post_process_job_result(hotkey, result) # use default incentive logic.
             self._set_cycle_formula_context(result)
             return result
 
@@ -1290,7 +1294,7 @@ class RentalPriceIncentive(DefaultIncentive):
         result.estimated_epoch_emission_usd = self.epoch_subnet_emission
         result.tempo_blocks = TEMPO
         result.seconds_per_block = SECONDS_PER_BLOCK
-        result.fixed_ratio = FIXED_RATIO
+        result.fixed_ratio = self.miner_pool_ratio
 
     def _explain_zero_effective_rate(self, result: JobResult, bucket: int) -> None:
         """DAH-2327: an eligible unrented executor still finalizes at 0 when any factor of
@@ -1368,7 +1372,7 @@ class RentalPriceIncentive(DefaultIncentive):
         # own fields, not max_cap & co: those mark a Secure tier member for every reader (portal tier breakdown)
         result.spot_cap = cap_spec.get(bucket, 0)
         result.sysbox_multiplier = 1.0 if result.sysbox_runtime else 0.0
-        result.driver_multiplier = get_min_driver_multiplier(result.nvidia_driver_version)
+        result.driver_multiplier = get_min_driver_multiplier(result.nvidia_driver_version, policy=self.policy.driver)
         if base_model not in self.config.rental_incentive_gpu_types:
             result.hourly_rate = 0.0
             result.record_incentive_log(MinerLogLine.no_payout_because_gpu_model_not_in_unrented_program(result))
@@ -1552,11 +1556,13 @@ class RentalPriceIncentive(DefaultIncentive):
                 job_result.gpu_count -= newly_unpaid
                 job_result.port_unpaid_gpu_count += newly_unpaid
             job_result.record_incentive_log(
-                MinerLogLine.no_payout_because_disk_limited_remainder(job_result, disk_limited_remainder)
+                MinerLogLine.no_payout_because_disk_limited_remainder(
+                    job_result, disk_limited_remainder, self.policy.min_free_disk_gb
+                )
             )
         return eligible_for_rental_share
 
-    async def calculate_executor_score(
+    def calculate_executor_score(
         self,
         job_result: JobResult,
     ) -> JobResult:
@@ -1592,7 +1598,7 @@ class RentalPriceIncentive(DefaultIncentive):
                 job_result, job_result.score > 0 or job_result.job_score > 0, not excluded_from_both_pools
             )
             return self._qualify_spot_node(job_result, not payable)
-        if excluded_from_both_pools and job_result.gpu_model not in BASE_GPU_MAP:
+        if excluded_from_both_pools and job_result.gpu_model not in self.policy.base_gpu_map:
             # get_base_model_for_gpu raises on a model it does not know, and nothing above this
             # guards it: an excluded node keeps its reasons and scores 0 instead of stopping the cycle
             job_result.eligible_for_rental_share = False
@@ -1625,9 +1631,9 @@ class RentalPriceIncentive(DefaultIncentive):
             if eligible_for_rental_share:
                 self._log_soft_price_limit(job_result)
             eligible_for_rental_share = False
-            p90: float | None = shared_client.config.machine_prices_p90.get(job_result.gpu_model)
+            p90: float | None = self.policy.machine_prices_p90.get(job_result.gpu_model)
             reason: MinerLogLine = MinerLogLine.no_payout_because_price_above_market_soft_limit(
-                job_result, p90, shared_client.config.soft_limit_price_rate
+                job_result, p90, self.policy.soft_limit_price_rate
             )
             job_result.record_incentive_log(reason)
 
@@ -1701,7 +1707,7 @@ class RentalPriceIncentive(DefaultIncentive):
         if idle_pool_candidate and not eligible_for_rental_share:
             self._record_zero_driver_and_sysbox_reasons(
                 job_result,
-                get_min_driver_multiplier(job_result.nvidia_driver_version),
+                get_min_driver_multiplier(job_result.nvidia_driver_version, policy=self.policy.driver),
                 1.0 if job_result.sysbox_runtime else 0.0,
             )
 
@@ -1746,15 +1752,15 @@ class RentalPriceIncentive(DefaultIncentive):
             return job_result
 
         # For rented or non-eligible GPUs, use parent's default scoring logic
-        return await super().calculate_executor_score(job_result)
+        return super().calculate_executor_score(job_result)
 
     def _rental_tier_factor(self, job_result: JobResult) -> float:
         # A rented FLEX or spot node is scored as a rented secure node, then paid a fixed share of it.
         if job_result.is_flex:
             return FLEX_RENTAL_INCENTIVE_FACTOR
-        return SPOT_RENTAL_INCENTIVE_FACTOR if earns_spot_rental_incentive(job_result) else 1.0
+        return SPOT_RENTAL_INCENTIVE_FACTOR if earns_spot_rental_incentive(job_result, enabled=self.policy.enable_spot_rental_incentive) else 1.0
 
-    async def estimate_executor(
+    def estimate_executor(
         self,
         params: ExecutorEstimateParams,
     ) -> RentalPriceEstimate:
@@ -1769,13 +1775,11 @@ class RentalPriceIncentive(DefaultIncentive):
         if self._seed_snapshot is None:
             raise ValueError("estimate_executor requires RentalPriceIncentive initialized with snapshot=")
 
-        from datura.requests.miner_requests import ExecutorSSHInfo
-
         gpu_model = params.gpu_model
         gpu_count = params.gpu_count
         is_rented = params.is_rented
 
-        base_model = BASE_GPU_MAP.get(gpu_model)
+        base_model = self.policy.base_gpu_map.get(gpu_model)
         cap_spec = self.config.max_unrented_gpus.get(base_model, {}) if base_model else {}
         eligible_for_unrented_estimate = (
             base_model is not None and any(v > 0 for v in cap_spec.values())
@@ -1793,15 +1797,7 @@ class RentalPriceIncentive(DefaultIncentive):
         # No filler_revenue_per_gpu_hour: the estimate pays the bucket rate and never a floor top-up,
         # while the seeded unbucketed cost still carries the live cycle's spot pay and top-ups.
         fake_result = JobResult(
-            executor_info=ExecutorSSHInfo(
-                uuid="estimate",
-                address="0.0.0.0",
-                port=0,
-                ssh_username="",
-                ssh_port=0,
-                python_path="",
-                root_dir="",
-            ),
+            executor_info=params.executor_info,
             score=1.0,
             job_score=1.0,
             job_batch_id="estimate",
@@ -1815,17 +1811,17 @@ class RentalPriceIncentive(DefaultIncentive):
             collateral_deposited=params.collateral_deposited,
             sysbox_runtime=params.sysbox_runtime,
             # Price estimates assume a compliant driver (no requirement penalty).
-            nvidia_driver_version=compliant_driver_version(),
+            nvidia_driver_version=compliant_driver_version(self.policy.driver),
         )
 
-        await self.score_added_result("estimate", fake_result)
+        self.score_added_result("estimate", fake_result)
 
         return RentalPriceEstimate(
             gpu_model=gpu_model,
             base_model=base_model,
             gpu_count=fake_result.gpu_count,
             is_rented=fake_result.is_rented,
-            usd_per_epoch=(fake_result.incentive or 0.0) * self.epoch_subnet_emission * FIXED_RATIO,
+            usd_per_epoch=(fake_result.incentive or 0.0) * self.epoch_subnet_emission * (self.miner_pool_ratio or 0.0),
             count_bucket=fake_result.count_bucket,
             mining_score=fake_result.mining_score,
             sysbox_multiplier=fake_result.sysbox_multiplier,
@@ -1846,7 +1842,7 @@ class RentalPriceIncentive(DefaultIncentive):
             total_rental_cost=fake_result.total_rental_cost,
         )
 
-    async def score_added_result(self, hotkey: str, result: JobResult) -> JobResult:
+    def score_added_result(self, hotkey: str, result: JobResult) -> JobResult:
         """Score `result` in place as one more result of this instance's snapshot cycle, through the same 3 stages as
         real scoring, with per-model totals that include it (DefaultIncentive normalizes per `JobResult.gpu_model`)."""
         if self._seed_snapshot is None:
@@ -1859,20 +1855,22 @@ class RentalPriceIncentive(DefaultIncentive):
         split_portions = self._expand_partially_rented_split_results()
         portions = list(self.job_results[hotkey])
         for portion in portions:
-            await self._pre_process_job_result(hotkey, portion)
-        await self._on_finish_pre_process()
+            self._pre_process_job_result(hotkey, portion)
+        self._calculate_rental_cost()
+        self._on_finish_pre_process()
         for portion in portions:
-            await self._post_process_job_result(hotkey, portion)
+            self._post_process_job_result(hotkey, portion)
         self._merge_partially_rented_split_results(split_portions)
         return result
 
-    async def _calculate_rental_share(self, total_rental_cost: float) -> float:
+    def _calculate_rental_share(self, total_rental_cost: float) -> float:
         """Calculate rental emission share (X).
 
         Formula:
         epoch_subnet_emission = TEMPO * tao_price * alpha_rate
         rental_share = (total_rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600
-                       / FIXED_RATIO / epoch_subnet_emission)
+                       / miner_pool_ratio / epoch_subnet_emission)
+        miner_pool_ratio = alpha per block the chain pays miners, read from the metagraph
 
         Args:
             total_rental_cost: Total rental cost in USD per hour
@@ -1884,18 +1882,20 @@ class RentalPriceIncentive(DefaultIncentive):
         if self._seed_snapshot is not None:
             epoch_subnet_emission = self.epoch_subnet_emission
         else:
-            tao_price = await self.price_provider.get_tao_price(self.redis_service)
-            alpha_rate = await self.price_provider.get_alpha_rate()
+            tao_price = self.rates.tao_price
+            alpha_rate = self.rates.alpha_rate
+            miner_pool_ratio = self.rates.miner_pool_ratio
 
-            if tao_price is None or alpha_rate is None:
+            if tao_price is None or alpha_rate is None or miner_pool_ratio is None:
                 # the validator loop keeps the previous weights for this cycle (price_missing)
                 self.price_missing = True
                 logger.warning(
                     _m(
-                        "Failed to fetch TAO price or alpha rate - this cycle changes no weights",
+                        "Failed to fetch TAO price, alpha rate or miner pool - this cycle changes no weights",
                         extra={
                             "tao_price": tao_price,
                             "alpha_rate": alpha_rate,
+                            "miner_pool_ratio": miner_pool_ratio,
                             "total_rental_cost": total_rental_cost,
                             "rental_share": 0.0,
                             "reason": "missing_price_data",
@@ -1907,6 +1907,7 @@ class RentalPriceIncentive(DefaultIncentive):
 
             self.validator_tao_price_usd = tao_price
             self.validator_alpha_rate_tao_per_block = alpha_rate
+            self.miner_pool_ratio = miner_pool_ratio
 
             # Calculate epoch subnet emission and store for estimation use
             epoch_subnet_emission = TEMPO * tao_price * alpha_rate
@@ -1916,7 +1917,11 @@ class RentalPriceIncentive(DefaultIncentive):
         rental_cost_per_epoch = total_rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600
 
         # Calculate rental share (before capping)
-        rental_share_raw = rental_cost_per_epoch / FIXED_RATIO / epoch_subnet_emission if epoch_subnet_emission > 0 else 0.0
+        rental_share_raw = (
+            rental_cost_per_epoch / self.miner_pool_ratio / epoch_subnet_emission
+            if epoch_subnet_emission > 0 and self.miner_pool_ratio
+            else 0.0
+        )
 
         logger.info(
             _m(
@@ -1925,11 +1930,11 @@ class RentalPriceIncentive(DefaultIncentive):
                     "total_rental_cost_per_hour": total_rental_cost,
                     "tempo": TEMPO,
                     "seconds_per_block": SECONDS_PER_BLOCK,
-                    "fixed_ratio": FIXED_RATIO,
+                    "fixed_ratio": self.miner_pool_ratio,
                     "epoch_subnet_emission": epoch_subnet_emission,
                     "rental_cost_per_epoch": rental_cost_per_epoch,
                     "rental_share_raw": rental_share_raw,
-                    "formula": f"({total_rental_cost} * ({TEMPO} * {SECONDS_PER_BLOCK}) / 3600) / {FIXED_RATIO} / {epoch_subnet_emission}",
+                    "formula": f"({total_rental_cost} * ({TEMPO} * {SECONDS_PER_BLOCK}) / 3600) / {self.miner_pool_ratio} / {epoch_subnet_emission}",
                 },
             )
         )
@@ -1945,7 +1950,7 @@ class RentalPriceIncentive(DefaultIncentive):
                     continue
                 # Keep snapshot totals aligned with live scoring denominators:
                 # executors excluded from incentive pools should not inflate estimates.
-                if result.is_spot and not earns_spot_rental_incentive(result):
+                if result.is_spot and not earns_spot_rental_incentive(result, enabled=self.policy.enable_spot_rental_incentive):
                     continue
                 if is_missing_discord_after_cutoff(result):
                     continue
@@ -1969,6 +1974,7 @@ class RentalPriceIncentive(DefaultIncentive):
 
         return RentalPriceSnapshot(
             epoch_subnet_emission=self.epoch_subnet_emission,
+            miner_pool_ratio=self.miner_pool_ratio,
             rental_share=self.rental_share,
             burn_share=self.burn_share,
             mining=RentalMiningState(
@@ -1986,6 +1992,24 @@ class RentalPriceIncentive(DefaultIncentive):
 
 # ── Module-level standalone estimation functions ──────────────────────────────
 
+async def _estimate_rates(
+    redis_service: RedisService,
+    policy: ScoringPolicy,
+    node: ExecutorEstimateParams | JobResult,
+) -> ScoringRates:
+    # The snapshot supplies emission. Only rented GPUs enter the mining pool.
+    portions = {}
+    uptime = {}
+    if node.is_rented and node.gpu_model is not None:
+        portions[node.gpu_model] = await redis_service.get_portion_per_gpu_type(node.gpu_model)
+        if not policy.skip_collateral_penalty and not node.collateral_deposited:
+            executor = node.executor_info
+            uptime[ScoringRates.uptime_key(executor)] = await redis_service.get_executor_uptime(executor)
+    return ScoringRates(
+        gpu_portions=portions, uptime_minutes=uptime, tao_price=None, alpha_rate=None, miner_pool_ratio=None, referral_weights={}
+    )
+
+
 async def estimate_executor(
     config: IncentiveConfig,
     redis_service: RedisService,
@@ -1993,14 +2017,16 @@ async def estimate_executor(
     params: ExecutorEstimateParams,
 ) -> RentalPriceEstimate:
     """Estimate USD/epoch reward for a single hypothetical executor against a snapshot."""
+    policy = ScoringPolicy.current()
     estimator = RentalPriceIncentive(
         config,
-        redis_service,
+        await _estimate_rates(redis_service, policy, params),
+        policy=policy,
         jobs_results={},
         total_gpu_model_count_map=snapshot.mining.total_gpu_model_count_map or {},
         snapshot=snapshot,
     )
-    return await estimator.estimate_executor(params=params)
+    return estimator.estimate_executor(params=params)
 
 
 async def score_added_result(
@@ -2014,19 +2040,20 @@ async def score_added_result(
     no other result of its GPU model scored in the cycle.
     shortcut: same-model results keep the mining score they had at the model's old GPU total, so the reward is off by
     about the row's share of that model's GPUs (under 1% at fleet size). Upgrade to a full re-score of the cycle if the credit is ever sized from this log alone."""
-    added = result.model_copy(deep=True)
-    excluded = hotkey in settings.get_scoring_excluded_hotkeys() or (
-        hotkey in settings.get_idle_incentive_excluded_hotkeys() and not added.is_rented
+    policy = ScoringPolicy.current()
+    added = result.copy_for_scoring()
+    added.is_hotkey_excluded_from_scoring = hotkey in policy.excluded_hotkeys or (
+        hotkey in policy.idle_excluded_hotkeys and not added.is_rented
     )
-    added.is_hotkey_excluded_from_scoring = excluded
     estimator = RentalPriceIncentive(
         config,
-        redis_service,
+        await _estimate_rates(redis_service, policy, added),
+        policy=policy,
         jobs_results={},
         total_gpu_model_count_map=snapshot.mining.total_gpu_model_count_map or {},
         snapshot=snapshot,
     )
-    return await estimator.score_added_result(hotkey, added)
+    return estimator.score_added_result(hotkey, added)
 
 
 async def precompute_all_estimates(
@@ -2042,7 +2069,7 @@ async def precompute_all_estimates(
     downstream consumers can render network-wide bucket fill state without an extra
     on-demand request to the validator.
     """
-    gpu_models = list(BASE_GPU_MAP.keys())
+    gpu_models = list(incentive_config.BASE_GPU_MAP.keys())
     estimates: dict[str, dict] = {}
     for gpu_model in gpu_models:
         estimates[gpu_model] = {

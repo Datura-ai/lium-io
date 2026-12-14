@@ -29,8 +29,13 @@ from services.static_sshd import ENVIRONMENT_SCRIPT
 
 
 # 1 h: no rental pull that succeeded in 30 days took more than 44 min (DAH-3720).
-# A stuck pull looks like a slow pull, so only this deadline stops it.
 DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS = 60 * 60
+# A stuck pull is told from a slow one by its own progress: a pull that moves under this many bytes and
+# advances in no other unit (a layer status change, an unpack's seconds counter) in a whole window has stalled,
+# and fails then instead of at the 1 h deadline.
+# 64 MiB in 10 min is under 1 Mbps; the slowest rental pulls that finished moved far more.
+PULL_STALL_WINDOW_SECONDS = 10 * 60
+PULL_STALL_MIN_BYTES = 64 * 1024 * 1024
 _REGISTRY_DIGEST_TIMEOUT_SECONDS = 10
 _DOCKER_EXEC_READY_TIMEOUT_SECONDS = 15
 _DOCKER_EXEC_READY_POLL_INTERVAL_SECONDS = 0.5
@@ -139,6 +144,10 @@ class ContainerCreateRefused(Exception):
 
 class RentalDockerOperationError(RuntimeError):
     """Raised when Docker SDK reports a rental Docker operation failure."""
+
+
+class RentalDockerPullStalled(RentalDockerOperationError):
+    """The pull moved under PULL_STALL_MIN_BYTES and advanced no other way in a PULL_STALL_WINDOW_SECONDS window."""
 
 
 class InflightCreateNameStillHeld(RentalDockerOperationError):
@@ -562,10 +571,12 @@ class RentalDockerSdkClient:
         api_client,
         *,
         pull_timeout_seconds: int | float | None = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
+        pull_stall_window_seconds: float = PULL_STALL_WINDOW_SECONDS,
     ):
         self._api_client = api_client
         self._pull_timeout_seconds = pull_timeout_seconds
-        # DAH-6025: layer id -> [bytes downloaded, done], filled by the running pull for the renter log
+        self._pull_stall_window_seconds = pull_stall_window_seconds
+        # DAH-6025: layer id -> [bytes downloaded, done, bytes extracted], filled by the running pull
         self.pull_progress: dict[str, list] = {}
 
     async def login(self, *, username: str, password: str, image: str) -> None:
@@ -590,8 +601,10 @@ class RentalDockerSdkClient:
         try:
             # a pull is idempotent (dockerd keeps finished layers), so a dropped SSH channel
             # mid-stream gets the same one re-open + retry as other calls, inside the one deadline
-            pull_call = self._retry_once_on_transport_drop(
-                operation="pull", attempt=lambda: _in_docker_thread(self._pull_sync, image)
+            pull_call = self._unless_pull_stalls(
+                self._retry_once_on_transport_drop(
+                    operation="pull", attempt=lambda: _in_docker_thread(self._pull_sync, image)
+                )
             )
             if timeout_seconds is not None:
                 await asyncio.wait_for(
@@ -606,10 +619,46 @@ class RentalDockerSdkClient:
             raise RentalDockerOperationError(
                 f"Docker SDK pull timed out after {timeout_seconds} seconds"
             ) from exc
+        except RentalDockerPullStalled:
+            # closing the client ends the pull's SSH stream, as at the deadline
+            with suppress(Exception):
+                await self.aclose()
+            raise
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK pull failed", exc)
             ) from exc
+
+    async def _unless_pull_stalls(self, pull_call: Awaitable[None]) -> None:
+        """Run the pull, judging its progress once per stall window; raise RentalDockerPullStalled when a whole
+        window moved under PULL_STALL_MIN_BYTES and advanced no step (see _track_pull_progress)."""
+        pull_task = asyncio.ensure_future(pull_call)
+        try:
+            # progress exists only once the registry answered and _pull_sync made a fresh map; until then the
+            # attempt is judged by the 1 h deadline alone, so a late-starting docker thread is never a stall
+            before = self.pull_progress
+            seen, (moved, steps) = before, _pull_moved(before)
+            while True:
+                finished, _ = await asyncio.wait({pull_task}, timeout=self._pull_stall_window_seconds)
+                if finished:
+                    return pull_task.result()
+                now = _pull_moved(self.pull_progress)
+                # a transport retry starts a fresh progress map: judge the new attempt from its own start
+                if (
+                    self.pull_progress is seen
+                    and seen is not before
+                    and now[0] - moved < PULL_STALL_MIN_BYTES
+                    and now[1] <= steps
+                ):
+                    raise RentalDockerPullStalled(
+                        f"Docker image pull stalled: under {PULL_STALL_MIN_BYTES // (1024 * 1024)} MB moved in "
+                        f"{int(self._pull_stall_window_seconds)} s "
+                        f"({pull_progress_text(self.pull_progress) or 'no layer listed'})"
+                    )
+                seen, (moved, steps) = self.pull_progress, now
+        finally:
+            if not pull_task.done():
+                pull_task.cancel()
 
     async def image_exists(self, *, image: str) -> bool:
         return await self._retry_once_on_transport_drop(
@@ -659,7 +708,9 @@ class RentalDockerSdkClient:
 
         Asked with the rent's credentials, then anonymously (a public image whose attached credential expired), inside
         one deadline. Never with credentials this client holds from elsewhere: docker-py reads `auth_config=None` as
-        "use the client's own config", so the anonymous ask sends an explicit `{}`.
+        "use the client's own config", so the anonymous ask sends an explicit `{}`. A dropped SSH session is no
+        registry answer: it gets the one re-open and retry every call gets, never the anonymous ask, and a second
+        drop reaches the caller as a transport failure.
         """
 
         async def digest(auth: dict[str, str]) -> str:
@@ -668,12 +719,19 @@ class RentalDockerSdkClient:
 
         async def ask() -> str:
             if auth_config:
-                with suppress(Exception):
+                try:
                     return await digest(auth_config)
+                except Exception as exc:
+                    if is_rental_docker_transport_error(exc):
+                        raise
             return await digest({})
 
         try:
-            return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            # the deadline bounds each attempt, never the re-open between them: a cut re-open would read as the registry's
+            return await self._retry_once_on_transport_drop(
+                operation="registry digest",
+                attempt=lambda: asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS),
+            )
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
@@ -2462,21 +2520,43 @@ def _raise_pull_event_error(event) -> None:
 _LAYER_DONE_STATUSES = ("Pull complete", "Already exists")
 
 
+_LAYER_STATUSES = (
+    "Pulling fs layer", "Waiting", "Downloading", "Verifying Checksum", "Download complete", "Extracting",
+    *_LAYER_DONE_STATUSES,
+)
+
+
 def _track_pull_progress(progress: dict[str, list], event) -> None:
+    """Per layer: [bytes downloaded, done, bytes extracted, steps, last status, last non-byte counter]. A step is
+    work advancing in a unit other than bytes: the layer moving to a new status, or a non-byte counter growing."""
     if not isinstance(event, dict) or not event.get("id"):
         return
     status = str(event.get("status") or "")
-    if status in ("Pulling fs layer", "Waiting"):
-        progress.setdefault(event["id"], [0, False])
-    elif status == "Downloading":
-        current = (event.get("progressDetail") or {}).get("current")
-        if isinstance(current, int):
-            progress.setdefault(event["id"], [0, False])[0] = current
-    elif status == "Extracting":
+    # "Pulling from <repo>" carries the tag as its id, not a layer
+    if status not in _LAYER_STATUSES:
+        return
+    layer = progress.setdefault(event["id"], [0, False, 0, 0, None, 0])
+    if status != layer[4]:
+        layer[3] += 1
+        layer[4] = status
+    detail = event.get("progressDetail") or {}
+    current = detail.get("current")
+    if not isinstance(current, int):
+        current = None
+    if current is not None and detail.get("units") not in (None, "", "B", "bytes"):
+        # containerd image store: Extracting counts elapsed seconds ("units": "s"), which are not bytes
+        if current > layer[5]:
+            layer[3] += 1
+            layer[5] = current
+    elif status == "Downloading" and current is not None:
+        layer[0] = current
+    elif status == "Extracting" and current is not None:
+        layer[2] = current
+    if status == "Extracting":
         # a cached blob can still need unpacking: Already exists -> Extracting -> Pull complete
-        progress.setdefault(event["id"], [0, False])[1] = False
+        layer[1] = False
     elif status in _LAYER_DONE_STATUSES:
-        progress.setdefault(event["id"], [0, False])[1] = True
+        layer[1] = True
 
 
 def pull_progress_text(progress: dict[str, list] | None) -> str | None:
@@ -2484,9 +2564,15 @@ def pull_progress_text(progress: dict[str, list] | None) -> str | None:
     if not progress:
         return None
     layers = list(progress.values())
-    done = sum(1 for _, finished in layers if finished)
-    downloaded_gb = sum(nbytes for nbytes, _ in layers) / 1e9
+    done = sum(1 for layer in layers if layer[1])
+    downloaded_gb = sum(layer[0] for layer in layers) / 1e9
     return f"{done} of {len(layers)} layers done, {downloaded_gb:.1f} GB downloaded"
+
+
+def _pull_moved(progress: dict[str, list]) -> tuple[int, int]:
+    """(bytes downloaded plus bytes extracted, steps): what the stall check compares across a window. Byte counters
+    sum only byte counters of their own layer and phase; every other advance is a step."""
+    return sum(layer[0] + layer[2] for layer in progress.values()), sum(layer[3] for layer in progress.values())
 
 
 def _with_default_tag(driver: str) -> str:
