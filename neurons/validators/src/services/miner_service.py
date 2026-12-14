@@ -651,6 +651,8 @@ class MinerService:
             msg = parse_miner_response(response_data)
             # DAH-6596: what the miner's answer says is as old as the answer, not as the rows built from it after the run
             answered_at = time.monotonic()
+            # every check below connects to an address from this answer, so it looked at the node no earlier
+            answered_wall_at = datetime.now(UTC)
 
             # Track whether SSH key was successfully accepted
             ssh_key_accepted = False
@@ -679,8 +681,8 @@ class MinerService:
                 # DAH-3019: one start report for the whole miner, as its executors are launched.
                 self.task_service.report_verification_started(payload, executors)
                 async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
-                    # each node check's own start, wave, rerun or express alike: the backend dates the check's look at
-                    # the node by it, not by the batch start, so a later look in the same batch is never judged older
+                    # each node check's own start dates its published result; the filler re-check inside the run keeps
+                    # the answer time, the newest moment the node's address is known
                     check_started_at = datetime.now(UTC)
                     result = await asyncio.wait_for(
                         self.task_service.create_task(
@@ -698,7 +700,7 @@ class MinerService:
                             hold_rollout_resets=hold_rollout_resets,
                             # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
                             deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
-                            check_started_at=check_started_at,
+                            check_started_at=answered_wall_at,
                         ),
                         timeout=timeout,
                     )

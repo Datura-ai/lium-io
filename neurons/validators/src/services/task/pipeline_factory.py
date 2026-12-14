@@ -246,7 +246,7 @@ class PipelineFactory:
                 create_container / delete_container calls (DAH-3436); None disables the probe
             task_started_at: time.monotonic() at the executor task's start, which its timeout counts from
             deadline_monotonic: an express recheck's own earlier deadline (time.monotonic()), or None
-            check_started_at: when this node's check started (after the miner's answer it connects from), or None
+            check_started_at: when the miner's answer this check connects from arrived, or None
             encrypted_files: Encrypted validation files
             tdx_attestation_passed: Whether TDX attestation passed
             gpu_attestation_passed: NVIDIA CC GPU attestation outcome (None = not performed)

@@ -112,9 +112,9 @@ async def test_each_wave_check_and_its_rerun_carry_their_own_start(rest_service)
 
 
 @pytest.mark.asyncio
-async def test_each_check_hands_its_own_start_to_the_moved_node_filler_recheck(rest_service):  # noqa: F811
-    # create_task's check_started_at is what the moved-node filler re-check sends the backend; it must be this check's
-    # own start, the same value its report carries, never the batch's answer time
+async def test_the_filler_recheck_gets_the_answer_time_and_the_report_its_own_start(rest_service):  # noqa: F811
+    # create_task's check_started_at is what the moved-node filler re-check sends the backend: the miner's answer time,
+    # the newest moment the node's address is known. The published results keep each check's own (later) start.
     rest_service.miner_returns(LISTED)
     first, rerun = _pod_gpus_gone(LISTED), _job_result(LISTED)
     _runs(rest_service, first, rerun)
@@ -122,8 +122,8 @@ async def test_each_check_hands_its_own_start_to_the_moved_node_filler_recheck(r
     await request(rest_service, RentedExecutorsResponse(executors={LISTED: rented()}))
 
     sent = [call.kwargs["check_started_at"] for call in rest_service.task_service.create_task.await_args_list]
-    assert sent == [first.check_started_at, rerun.check_started_at]
-    assert sent[0] < sent[1]
+    assert len(sent) == 2 and sent[0] == sent[1]
+    assert sent[0] <= first.check_started_at < rerun.check_started_at
 
 
 @pytest.mark.asyncio
