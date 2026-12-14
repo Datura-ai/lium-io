@@ -363,7 +363,7 @@ def _off_platform_case(
         services.backend.get_pod_existed_on_executor.side_effect = existed
     else:
         services.backend.get_pod_existed_on_executor.return_value = (
-            None if existed is None else PodExistedOnExecutorResponse(existed=existed)
+            None if existed == "no-answer" else PodExistedOnExecutorResponse(existed=existed)
         )
     ctx = _inspector_context(
         context_factory,
@@ -400,6 +400,7 @@ async def test_a_pod_named_container_that_was_never_on_this_node_is_off_platform
         {"probe_ids": (NEVER_A_POD,)},
         {"existed": True},
         {"existed": None},
+        {"existed": "no-answer"},
         {"existed": TimeoutError()},
         {"redis_failing": True},
         {"presence": "missing"},
@@ -408,6 +409,7 @@ async def test_a_pod_named_container_that_was_never_on_this_node_is_off_platform
     ids=[
         "left-from-a-probe-of-this-validator",
         "pod-was-on-this-node-before-a-move",
+        "backend-records-cannot-tell",
         "lookup-failed",
         "lookup-timed-out",
         "probe-record-unreadable",

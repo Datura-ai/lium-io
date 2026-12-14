@@ -439,8 +439,9 @@ class PodRentalActiveResponse(BaseModel):
 
 
 class PodExistedOnExecutorResponse(BaseModel):
-    # whether the backend ever had the pod on this executor: its pod row, or any rental of it there
-    existed: bool
+    # whether the backend ever had the pod on this executor: its pod row, or any rental of it there; None when its
+    # records cannot tell, which is no answer
+    existed: bool | None
 
 
 class PodHostRebootRecoveredResponse(BaseModel):
