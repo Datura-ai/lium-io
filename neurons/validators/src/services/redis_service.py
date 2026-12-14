@@ -1411,6 +1411,11 @@ class RedisService:
                 # Redis may retry SET NX after storing our claim but losing the reply.
                 return None if existing == BackendCommand.model_validate_json(claim) else existing
 
+    async def get_backend_command(self, command_id: str) -> BackendCommand | None:
+        """the command's claim or cached answer, read without claiming it"""
+        existing = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        return None if existing is None else BackendCommand.model_validate_json(existing)
+
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
     ) -> None:
