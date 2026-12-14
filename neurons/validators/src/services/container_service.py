@@ -58,7 +58,7 @@ from clients.miner_rest import (
 )
 from clients.validator_portal_api import first_owner_hotkeys_read
 from core.config import settings
-from core.utils import _m, _StructuredMessage, get_extra_info
+from core.log_message import StructuredLogger, _StructuredMessage
 from services.attestation_service import AttestationService
 from services.docker_service import (
     DockerService,
@@ -79,6 +79,7 @@ from services.storage_dispatch import StorageDispatch
 from services.upload_nonce import upload_nonce_for_miner
 
 logger = logging.getLogger("services.miner_service")
+log = StructuredLogger(logger)
 
 REST_CONTAINER_OP_TIMEOUT = 30  # Timeout for container operations
 REST_POD_LOGS_TIMEOUT = 30  # Timeout for pod logs requests
@@ -101,7 +102,7 @@ async def _remove_ssh_key_after_stop_retry(stop_retry: asyncio.Task, remove_ssh_
 
 
 def _missing_executor_failure(
-    msg: AcceptSSHKeyRequest, executor_id: str, default_extra: dict
+    msg: AcceptSSHKeyRequest, executor_id: str, request_log: StructuredLogger
 ) -> tuple[_StructuredMessage, FailedContainerErrorCodes]:
     """Log text and code for an AcceptSSHKeyRequest that does not carry the requested executor.
 
@@ -113,9 +114,9 @@ def _missing_executor_failure(
     """
     if msg.known_executor_ids is not None and executor_id in msg.known_executor_ids:
         return (
-            _m(
+            request_log.message(
                 "Error: Executor unreachable",
-                extra=get_extra_info({**default_extra, "executors_returned": len(msg.executors)}),
+                executors_returned=len(msg.executors),
             ),
             FailedContainerErrorCodes.ExecutorUnreachable,
         )
@@ -124,19 +125,14 @@ def _missing_executor_failure(
         # re-registered under a new id). Saying "no executor accepted the SSH key" sent readers after a
         # host SSH fault. The code stays InvalidExecutorId, the backend's existing name for this case.
         return (
-            _m(
+            request_log.message(
                 "Error: the miner no longer lists this executor",
-                extra=get_extra_info(
-                    {
-                        **default_extra,
-                        "reason_code": "EXECUTOR_NOT_LISTED_BY_MINER",
-                        "known_executors": len(msg.known_executor_ids),
-                    }
-                ),
+                reason_code="EXECUTOR_NOT_LISTED_BY_MINER",
+                known_executors=len(msg.known_executor_ids),
             ),
             FailedContainerErrorCodes.InvalidExecutorId,
         )
-    return _ssh_key_not_accepted_text(msg.executors, default_extra), FailedContainerErrorCodes.InvalidExecutorId
+    return _ssh_key_not_accepted_text(msg.executors, request_log), FailedContainerErrorCodes.InvalidExecutorId
 
 
 def _bypasses_renting_in_progress(payload: ContainerBaseRequest) -> bool:
@@ -154,7 +150,9 @@ def _bypasses_renting_in_progress(payload: ContainerBaseRequest) -> bool:
     return inflight_creates.is_running(payload.pod_id, executor_key(payload))
 
 
-def _ssh_key_not_accepted_text(executors: list[ExecutorSSHInfo], default_extra: dict) -> _StructuredMessage:
+def _ssh_key_not_accepted_text(
+    executors: list[ExecutorSSHInfo], request_log: StructuredLogger
+) -> _StructuredMessage:
     """Why the miner's answer carried no executor this validator can use (DAH-3508).
 
     An empty list is the usual case and says nothing about the id: the miner lists only the
@@ -162,19 +160,11 @@ def _ssh_key_not_accepted_text(executors: list[ExecutorSSHInfo], default_extra: 
     text for both cases read "Invalid executor id", which sent every reader after a wrong uuid.
     """
     if not executors:
-        return _m(
-            "Error: no executor accepted the SSH key",
-            extra=get_extra_info({**default_extra, "executors_returned": 0}),
-        )
-    return _m(
+        return request_log.message("Error: no executor accepted the SSH key", executors_returned=0)
+    return request_log.message(
         "Error: the miner returned a different executor id",
-        extra=get_extra_info(
-            {
-                **default_extra,
-                "executors_returned": len(executors),
-                "returned_executor_id": str(executors[0].uuid),
-            }
-        ),
+        executors_returned=len(executors),
+        returned_executor_id=str(executors[0].uuid),
     )
 
 
@@ -324,65 +314,52 @@ class ContainerService:
 
     async def _route_container(self, payload: ContainerBaseRequest):
         """Route a container request over the miner's REST API."""
-        logger.info(
-            _m(
-                "Routing handle_container to REST API",
-                extra=get_extra_info({
-                    "miner_hotkey": payload.miner_hotkey,
-                    "executor_id": payload.executor_id,
-                    "request_type": str(payload.message_type),
-                }),
-            ),
+        log.info(
+            "Routing handle_container to REST API",
+            miner_hotkey=payload.miner_hotkey,
+            executor_id=payload.executor_id,
+            request_type=str(payload.message_type),
         )
         return await self._handle_container(payload)
 
     @for_payload_miner
     async def get_pod_logs(self, payload: GetPodLogsRequestFromServer) -> PodLogsResponseToServer:
         """Get pod logs over the miner's REST API."""
-        logger.info(
-            _m(
-                "Routing get_pod_logs to REST API",
-                extra=get_extra_info({
-                    "miner_hotkey": payload.miner_hotkey,
-                    "executor_id": payload.executor_id,
-                }),
-            ),
+        log.info(
+            "Routing get_pod_logs to REST API",
+            miner_hotkey=payload.miner_hotkey,
+            executor_id=payload.executor_id,
         )
         return await self._get_pod_logs(payload)
 
     @for_payload_miner
     async def add_debug_ssh_key(self, payload: AddDebugSshKeyRequest) -> DebugSshKeyAdded:
         """Add debug SSH key over the miner's REST API."""
-        logger.info(
-            _m(
-                "Routing add_debug_ssh_key to REST API",
-                extra=get_extra_info({
-                    "miner_hotkey": payload.miner_hotkey,
-                    "executor_id": payload.executor_id,
-                }),
-            ),
+        log.info(
+            "Routing add_debug_ssh_key to REST API",
+            miner_hotkey=payload.miner_hotkey,
+            executor_id=payload.executor_id,
         )
         return await self._add_debug_ssh_key(payload)
 
-    async def _log_ssh_key_removal_after_reply(self, remove_ssh_key: Awaitable[bool], log_extra: dict) -> None:
+    async def _log_ssh_key_removal_after_reply(
+        self, remove_ssh_key: Awaitable[bool], request_log: StructuredLogger
+    ) -> None:
         # the removal logs its own failure; this line puts it after the reply in the log
         started_ms = now_ms()
         try:
             ssh_key_removed = await remove_ssh_key
         except asyncio.CancelledError:
             # a delete's wait for the steps after the reply timed out, or the connector stops
-            logger.warning(
-                _m(
-                    "Validator SSH key removal after reply cancelled; the key may stay at the miner",
-                    extra=get_extra_info({**log_extra, "duration_ms": now_ms() - started_ms}),
-                )
+            request_log.warning(
+                "Validator SSH key removal after reply cancelled; the key may stay at the miner",
+                duration_ms=now_ms() - started_ms,
             )
             raise
-        logger.info(
-            _m(
-                "Validator SSH key removal after reply finished",
-                extra=get_extra_info({**log_extra, "removed": ssh_key_removed, "duration_ms": now_ms() - started_ms}),
-            )
+        request_log.info(
+            "Validator SSH key removal after reply finished",
+            removed=ssh_key_removed,
+            duration_ms=now_ms() - started_ms,
         )
 
     async def _handle_container(self, payload: ContainerBaseRequest):
@@ -397,6 +374,7 @@ class ContainerService:
             "executor_port": payload.miner_port,
             "container_request_type": str(payload.message_type),
         }
+        request_log = log.bind(**default_extra)
 
         docker_service = DockerService(
             ssh_service=self.ssh_service,
@@ -428,9 +406,7 @@ class ContainerService:
                 nonce=upload_nonce,
             )
 
-            logger.info(
-                _m("Sent SSH key to miner via REST API.", extra=get_extra_info(default_extra)),
-            )
+            request_log.info("Sent SSH key to miner via REST API.")
 
             # A restarting miner refuses connections for about a minute. Every request waits that out instead of
             # failing (a create the renter's pod, a backup its hourly slot); a resubmitted key is harmless, the
@@ -483,12 +459,7 @@ class ContainerService:
 
             if isinstance(msg, AcceptSSHKeyRequest):
                 ssh_key_accepted = True
-                logger.info(
-                    _m(
-                        "Received AcceptSSHKeyRequest via REST API",
-                        extra=get_extra_info({**default_extra, "msg": str(msg)}),
-                    ),
-                )
+                request_log.info("Received AcceptSSHKeyRequest via REST API", msg=str(msg))
 
                 try:
                     executor = msg.executors[0]
@@ -496,7 +467,7 @@ class ContainerService:
                     executor = None
 
                 if executor is None or executor.uuid != payload.executor_id:
-                    log_text, error_code = _missing_executor_failure(msg, payload.executor_id, default_extra)
+                    log_text, error_code = _missing_executor_failure(msg, payload.executor_id, request_log)
 
                     # Remove SSH key only if it was accepted
                     if ssh_key_accepted:
@@ -512,12 +483,7 @@ class ContainerService:
                     # the node-left delete's endpoint may be the replacement's by now: the entry keyed by it is
                     # not the left node's (DAH-6531)
                     if executor and not isinstance(payload, ContainerDeleteOnNodeLeftRequest):
-                        logger.info(
-                            _m(
-                                "Remove rented machine from redis",
-                                extra=get_extra_info(default_extra),
-                            ),
-                        )
+                        request_log.info("Remove rented machine from redis")
                         await self.redis_service.remove_rented_machine(executor)
 
                     return self.container_error_reply(
@@ -528,9 +494,8 @@ class ContainerService:
 
                 renting_in_progress = await self.redis_service.renting_in_progress(payload.miner_hotkey, payload.executor_id, payload.pod_id)
                 if renting_in_progress and not _bypasses_renting_in_progress(payload):
-                    log_text = _m(
+                    log_text = request_log.message(
                         "Decline renting pod request. Renting is still in progress",
-                        extra=get_extra_info(default_extra),
                     )
 
                     # Remove SSH key only if it was accepted
@@ -567,14 +532,7 @@ class ContainerService:
                     # PortConnectivityCheck's renting_in_progress tolerate.
                     # Removing a probe here would run while renting_in_progress
                     # is still False and wrongly ding the miner's sysbox score.
-                    logger.info(
-                        _m(
-                            "Creating container",
-                            extra=get_extra_info(
-                                {**default_extra, "payload": str(payload)}
-                            ),
-                        ),
-                    )
+                    request_log.info("Creating container", payload=str(payload))
                     # DAH-3436 (review): shared with the rental probe's create, see executor_create_exclusion
                     async with self.redis_service.executor_create_exclusion(payload.executor_id, payload.pod_id):
                         customer_creates.reached_create_container(payload)
@@ -585,14 +543,7 @@ class ContainerService:
                             private_key.decode("utf-8"),
                         )
                 elif isinstance(payload, ContainerDeleteRequest):
-                    logger.info(
-                        _m(
-                            "Deleting container",
-                            extra=get_extra_info(
-                                {**default_extra, "payload": str(payload)}
-                            ),
-                        ),
-                    )
+                    request_log.info("Deleting container", payload=str(payload))
                     result = await docker_service.delete_container(
                         payload,
                         executor,
@@ -605,14 +556,7 @@ class ContainerService:
                 elif isinstance(payload, ContainerStartRequest):
                     result = await docker_service.start_container(payload, executor, my_key, private_key.decode("utf-8"))
                 elif isinstance(payload, AddSshPublicKeyRequest):
-                    logger.info(
-                        _m(
-                            "adding ssh key to container",
-                            extra=get_extra_info(
-                                {**default_extra, "payload": str(payload)}
-                            ),
-                        ),
-                    )
+                    request_log.info("adding ssh key to container", payload=str(payload))
                     result = await docker_service.add_ssh_key(
                         payload,
                         executor,
@@ -634,12 +578,7 @@ class ContainerService:
                 elif isinstance(payload, CancelStorageOperationRequest):
                     result = await self.storage.handle_cancel_storage_operation_req(executor, payload, ssh_pkey, docker_service)
                 else:
-                    log_text = _m(
-                        "Unexpected request",
-                        extra=get_extra_info(
-                            {**default_extra, "payload": str(payload)}
-                        ),
-                    )
+                    log_text = request_log.message("Unexpected request", payload=str(payload))
                     result = self.container_error_reply(
                         payload=payload,
                         msg=log_text,
@@ -665,11 +604,11 @@ class ContainerService:
                         create_steps_after_reply.start(
                             payload.pod_id,
                             executor_key(payload),
-                            self._log_ssh_key_removal_after_reply(remove_ssh_key, default_extra),
+                            self._log_ssh_key_removal_after_reply(remove_ssh_key, request_log),
                         )
                     elif stop_retry is not None:
                         # the reply does not wait out the retry's backoff
-                        removal = asyncio.create_task(self._log_ssh_key_removal_after_reply(remove_ssh_key, default_extra))
+                        removal = asyncio.create_task(self._log_ssh_key_removal_after_reply(remove_ssh_key, request_log))
                         _KEY_REMOVALS_AFTER_STOP_RETRY.add(removal)
                         removal.add_done_callback(_KEY_REMOVALS_AFTER_STOP_RETRY.discard)
                     else:
@@ -678,10 +617,7 @@ class ContainerService:
                 return result
 
             elif isinstance(msg, FailedRequest):
-                log_text = _m(
-                    "Error: Miner failed job",
-                    extra=get_extra_info({**default_extra, "msg": str(msg)}),
-                )
+                log_text = request_log.message("Error: Miner failed job", msg=str(msg))
 
                 return self.container_error_reply(
                     payload=payload,
@@ -689,10 +625,7 @@ class ContainerService:
                     error_code=FailedContainerErrorCodes.FailedMsgFromMiner,
                 )
             else:
-                log_text = _m(
-                    "Error: Unexpected msg",
-                    extra=get_extra_info({**default_extra, "msg": str(msg)}),
-                )
+                log_text = request_log.message("Error: Unexpected msg", msg=str(msg))
 
                 return self.container_error_reply(
                     payload=payload,
@@ -700,10 +633,7 @@ class ContainerService:
                     error_code=FailedContainerErrorCodes.UnknownError,
                 )
         except Exception as e:
-            log_text = _m(
-                "Resulted in an exception",
-                extra=get_extra_info({**default_extra, "error": get_error_details(e)}),
-            )
+            log_text = request_log.message("Resulted in an exception", error=get_error_details(e))
             # DAH-7816: a delete whose miner request failed (a timeout, an HTML 502) never reached the node, like one the
             # miner refused. Creates keep ExceptionError.
             error_code = FailedContainerErrorCodes.ExceptionError
@@ -722,6 +652,7 @@ class ContainerService:
             "executor_port": payload.miner_port,
             "container_name": payload.container_name,
         }
+        request_log = log.bind(**default_extra)
 
         try:
             base_url = miner_base_url(payload.miner_address, payload.miner_port)
@@ -735,9 +666,7 @@ class ContainerService:
                 miner_hotkey=payload.miner_hotkey,
             )
 
-            logger.info(
-                _m("Getting logs from executor via REST API", extra=get_extra_info(default_extra)),
-            )
+            request_log.info("Getting logs from executor via REST API")
 
             status, response_data = await self.rest.request(
                 method="POST",
@@ -753,10 +682,7 @@ class ContainerService:
                 error_msg = "Failed to get pod logs"
                 if response_data:
                     error_msg = f"{error_msg}: {response_data}"
-                log_text = _m(
-                    "Error: FailedRequest",
-                    extra=get_extra_info({**default_extra, "error": error_msg}),
-                )
+                log_text = request_log.message("Error: FailedRequest", error=error_msg)
                 logger.error(log_text)
                 return FailedGetPodLogs(
                     miner_hotkey=payload.miner_hotkey,
@@ -769,12 +695,7 @@ class ContainerService:
             msg = parse_miner_response(response_data)
 
             if isinstance(msg, PodLogsResponse):
-                logger.info(
-                    _m(
-                        "Pod Log result via REST API",
-                        extra=get_extra_info({**default_extra, "logs": len(msg.logs)}),
-                    )
-                )
+                request_log.info("Pod Log result via REST API", logs=len(msg.logs))
                 return PodLogsResponseToServer(
                     miner_hotkey=payload.miner_hotkey,
                     pod_id=payload.pod_id,
@@ -784,10 +705,7 @@ class ContainerService:
                 )
 
             elif isinstance(msg, FailedRequest):
-                log_text = _m(
-                    "Error: FailedRequest",
-                    extra=get_extra_info({**default_extra, "msg": str(msg)}),
-                )
+                log_text = request_log.message("Error: FailedRequest", msg=str(msg))
                 logger.error(log_text)
 
                 return FailedGetPodLogs(
@@ -799,10 +717,7 @@ class ContainerService:
                 )
 
             else:
-                log_text = _m(
-                    "Error: Unexpected msg",
-                    extra=get_extra_info({**default_extra, "msg": str(msg)}),
-                )
+                log_text = request_log.message("Error: Unexpected msg", msg=str(msg))
                 logger.error(log_text)
 
                 return FailedGetPodLogs(
@@ -814,10 +729,7 @@ class ContainerService:
                 )
 
         except Exception as e:
-            log_text = _m(
-                "Resulted in an exception",
-                extra=get_extra_info({**default_extra, "error": get_error_details(e)}),
-            )
+            log_text = request_log.message("Resulted in an exception", error=get_error_details(e))
             logger.error(log_text)
 
             return FailedGetPodLogs(
@@ -836,6 +748,7 @@ class ContainerService:
             "executor_ip": payload.miner_address,
             "executor_port": payload.miner_port,
         }
+        request_log = log.bind(**default_extra)
 
         try:
             # DAH-6740: never sign against the empty map of a restart; wait before the 10 s auth headers are made
@@ -860,9 +773,7 @@ class ContainerService:
                 nonce=upload_nonce,
             )
 
-            logger.info(
-                _m("Sent SSH key to miner via REST API.", extra=get_extra_info(default_extra)),
-            )
+            request_log.info("Sent SSH key to miner via REST API.")
 
             status, response_data = await self.rest.request(
                 method="POST",
@@ -878,9 +789,9 @@ class ContainerService:
                 error_msg = "Failed to add debug public key"
                 if response_data:
                     error_msg = f"{error_msg}: {response_data}"
-                log_text = _m(
+                log_text = request_log.message(
                     "Error: Failed to add debug public key",
-                    extra=get_extra_info({**default_extra, "error": error_msg}),
+                    error=error_msg,
                 )
                 logger.error(log_text)
                 return FailedAddDebugSshKey(
@@ -896,12 +807,7 @@ class ContainerService:
 
             if isinstance(msg, AcceptSSHKeyRequest):
                 ssh_key_accepted = True
-                logger.info(
-                    _m(
-                        "Received AcceptSSHKeyRequest via REST API",
-                        extra=get_extra_info({**default_extra, "msg": str(msg)}),
-                    ),
-                )
+                request_log.info("Received AcceptSSHKeyRequest via REST API", msg=str(msg))
 
                 try:
                     executor = msg.executors[0]
@@ -909,7 +815,7 @@ class ContainerService:
                     executor = None
 
                 if executor is None or executor.uuid != payload.executor_id:
-                    log_text = _ssh_key_not_accepted_text(msg.executors, default_extra)
+                    log_text = _ssh_key_not_accepted_text(msg.executors, request_log)
                     logger.error(log_text)
 
                     # Remove SSH key only if it was accepted
@@ -929,12 +835,7 @@ class ContainerService:
                         msg=str(log_text),
                     )
 
-                logger.info(
-                    _m(
-                        "Added debug public key",
-                        extra=get_extra_info(default_extra),
-                    ),
-                )
+                request_log.info("Added debug public key")
 
                 return DebugSshKeyAdded(
                     miner_hotkey=payload.miner_hotkey,
@@ -946,9 +847,9 @@ class ContainerService:
                 )
 
             else:
-                log_text = _m(
+                log_text = request_log.message(
                     "Error: Failed to add debug public key",
-                    extra=get_extra_info({**default_extra, "msg": str(msg)}),
+                    msg=str(msg),
                 )
                 logger.error(log_text)
 
@@ -959,10 +860,7 @@ class ContainerService:
                 )
 
         except Exception as e:
-            log_text = _m(
-                "Resulted in an exception",
-                extra=get_extra_info({**default_extra, "error": get_error_details(e)}),
-            )
+            log_text = request_log.message("Resulted in an exception", error=get_error_details(e))
             logger.error(log_text, exc_info=True)
 
             return FailedAddDebugSshKey(

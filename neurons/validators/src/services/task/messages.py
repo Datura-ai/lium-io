@@ -1028,6 +1028,21 @@ class SysboxRequiredMessages:
             "toolkit; the sysbox check runs again on the next cycle."
         ),
     )
+    # The hook refused before nvidia-container-cli ran: it could not read the container's config.json. The
+    # GPUs themselves work and the error is not sysbox-only, so this names the runtime and toolkit setup.
+    NVIDIA_HOOK_SPEC_UNREADABLE = MessageTemplate(
+        event="NVIDIA container hook cannot read the container spec",
+        reason="NVIDIA_HOOK_SPEC_UNREADABLE",
+        severity="warning",
+        category="runtime",
+        impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
+        remediation=(
+            "The GPUs work, but the NVIDIA hook cannot read the container's spec, usually a container runtime "
+            "or NVIDIA toolkit setup or permission problem after a Docker root change. With no rented pods on "
+            "the host, check AppArmor denials in `dmesg` and re-run the NVIDIA container toolkit setup for the "
+            "runtime Docker uses; the sysbox check runs again on the next cycle."
+        ),
+    )
     NVIDIA_TOOLKIT_CDI_MODE = MessageTemplate(
         event="NVIDIA container toolkit is in CDI mode",
         reason="NVIDIA_TOOLKIT_CDI_MODE",
@@ -2035,10 +2050,13 @@ class GpuUsageMessages:
         "name and io.lium.pod_id label, or free the GPU; otherwise leave it running and contact Lium "
         "support with the container name."
     )
+    # the process runs on this node's own GPU, so a live rental of another node on it means one GPU listed as two nodes
     ORPHANED_CONTAINER_OF_A_LIVE_RENTAL_REMEDIATION = (
-        "{orphaned_container} is named like a Lium pod container{pod}, and no live rental on this "
-        "node uses it: {rental_status}. Do not stop or remove it: contact Lium support with the "
-        "container name."
+        "{orphaned_container}{pod} runs on this node's GPU, but its rental is live on another node: "
+        "the same physical GPU is listed as two nodes. Each GPU can be listed as one node only, so this "
+        "node scores 0 while that rental runs. Do not stop or remove the container: it is a renter's "
+        "live pod. Remove this node's listing and keep the rented one. If this GPU is listed only once, "
+        "contact Lium support with the container name."
     )
     FOREIGN_PROCESS = MessageTemplate(
         event="Foreign GPU process on idle executor",

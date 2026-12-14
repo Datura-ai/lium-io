@@ -239,6 +239,9 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     # the validator's own kernel GPU read of this cycle (ContextState.kernel_gpu_uuids), never taken from specs.
     # None when no read was made or it failed; an older backend ignores the key.
     kernel_gpu_uuids_read: list[str] | None = None
+    # A rented node whose scrape saw sysbox-fs or sysbox-mgr down; `sysbox_runtime` keeps the last verified value.
+    # None from an older validator; an older backend ignores the key.
+    sysbox_daemon_down: bool | None = None
     # lium_protocol 2.17.0: the rented pods this cycle's pod checks judged, each with its host-side fault codes
     # ([] = clean).
     rented_pod_faults: dict[str, list[str]] | None = None
