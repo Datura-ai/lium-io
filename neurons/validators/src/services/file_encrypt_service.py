@@ -453,6 +453,7 @@ class FileEncryptService:
             'data_sysbox_runtime_scrape_error': "",
             'data_sysbox_runtime': "",
             'data_sysbox_version': "",
+            'data_store_driver': "",
             'data_storage_limit_scrape_error': "",
             'data_storage_limit_supported': "",
             'data_vloopback_check': "",
