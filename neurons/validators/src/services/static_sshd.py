@@ -136,9 +136,11 @@ class StaticSshdBuild:
             f"d={shlex.quote(self.host_dir)}",
             f'(cd "$d" && {self._pinned_sums} | sha256sum -c -) >/dev/null 2>&1 || exit {HOST_CACHE_MISSING}',
             'e=$(mktemp) || exit 1; trap \'rm -f "$e"\' EXIT',
-            # r <host file, or - for the pinned SHA256SUMS> <exec argv...>: one step, its stdin re-read on each try
+            # r <host file, or - for the pinned SHA256SUMS> <exec argv...>: one step, its stdin re-read on each try.
+            # Both streams go to $e: docker prints the runtime's refusal on stdout (the SDK check reads both too)
             "r() { f=$1; shift; for w in 0 1 2 4 8; do sleep $w; "
-            f'if [ "$f" = - ]; then {self._pinned_sums} | "$@" 2>"$e"; else "$@" < "$d/$f" 2>"$e"; fi && return 0; '
+            f'if [ "$f" = - ]; then {self._pinned_sums} | "$@" >"$e" 2>&1; else "$@" < "$d/$f" >"$e" 2>&1; fi '
+            "&& return 0; "
             "grep -qi 'oci runtime exec failed' \"$e\" && "
             "grep -qiE 'executing setns process caused|cgroup\\.procs|init\\.scope \\(deleted\\)' \"$e\" || break; "
             'done; cat "$e" >&2; return 1; }',

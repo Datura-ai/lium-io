@@ -441,15 +441,16 @@ async def test_a_failed_host_copy_fails_the_install_and_starts_nothing(tmp_path)
 
 class _RefusingOnceHost(_Host):
     """The container runtime refuses the Nth docker exec once, before it runs (a transient OCI setns error), as
-    Docker can even after the container passed its running checks; every other exec runs."""
+    Docker can even after the container passed its running checks; every other exec runs. Docker prints that
+    refusal on stdout; ``stream`` 2 sends it to stderr instead."""
 
-    def __init__(self, pods, refused_exec):
+    def __init__(self, pods, refused_exec, stream=1):
         super().__init__(pods)
         count, self.refuse = pods.parent / "exec_count", pods.parent / "refuse_once.sh"
         self.refuse.write_text(
             f'n=$(($(cat {count} 2>/dev/null || echo 0) + 1)); echo $n > {count}; [ $n -ne {refused_exec} ] && '
             'exec "$@"; echo "OCI runtime exec failed: exec failed: unable to start container process: '
-            'error executing setns process caused: exit status 1: unknown" >&2; exit 126\n'
+            f'error executing setns process caused: exit status 1: unknown" >&{stream}; exit 126\n'
         )
         self.refuse.chmod(0o755)
 
@@ -459,15 +460,18 @@ class _RefusingOnceHost(_Host):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [1, 2])
 @pytest.mark.parametrize("refused_exec", [1, 6])
-async def test_a_copy_exec_the_runtime_refuses_once_is_retried_and_the_whole_build_goes_in(tmp_path, refused_exec):
+async def test_a_copy_exec_the_runtime_refuses_once_is_retried_and_the_whole_build_goes_in(
+    tmp_path, refused_exec, stream
+):
     # the streamed copy's execs retry this refusal per step; the host copy stopped at it and failed the install
     build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
 
     with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
         assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=_Host(tmp_path / "pods"),
                                container_name="pod_0"))[0]
-        host = _RefusingOnceHost(tmp_path / "pods", refused_exec)
+        host = _RefusingOnceHost(tmp_path / "pods", refused_exec, stream)
         ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_1")
 
     assert ok is True
