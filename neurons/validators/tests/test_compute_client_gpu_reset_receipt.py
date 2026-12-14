@@ -1,6 +1,7 @@
 """A GPU reset whose backend acknowledges results keeps its finished answer until the receipt or the pod's delete."""
 
 import asyncio
+from collections import Counter
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -48,6 +49,7 @@ def client(monkeypatch):
     client.message_queue = OutgoingMessages()
     client.lock = asyncio.Lock()
     client.logging_extra = {}
+    client.driven_command_ids = Counter()
     client.miner_service = MagicMock(redis_service=service)
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}

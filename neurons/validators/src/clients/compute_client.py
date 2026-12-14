@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import time
+from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import Awaitable, Callable, NoReturn
@@ -241,6 +242,8 @@ class ComputeClient:
         self.miner_drivers = asyncio.Queue()
         # the drivers not yet done, which a rollout's SIGTERM lets finish
         self.in_flight_drivers: set[asyncio.Task] = set()
+        # command_id -> drivers of it live in this process: during the drain, only these can answer a command
+        self.driven_command_ids: Counter[str] = Counter()
         # a reply popped from the queue whose send has not ended
         self.is_reply_being_sent = False
         # set by a rollout's SIGTERM: storage operations arriving now are left to the new leader (DAH-7696)
@@ -1150,6 +1153,13 @@ class ComputeClient:
     async def miner_driver(self, job_request: BaseServerRequest):
         if not job_request.command_id:
             return await self._run_miner_job(job_request)
+        self.driven_command_ids[job_request.command_id] += 1
+        try:
+            return await self._drive_backend_command(job_request)
+        finally:
+            self.driven_command_ids -= Counter([job_request.command_id])
+
+    async def _drive_backend_command(self, job_request: BaseServerRequest):
         command_id = job_request.command_id
         redis_service = self.miner_service.redis_service
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
@@ -1226,21 +1236,24 @@ class ComputeClient:
             self.message_queue.append(reply)
 
     async def _handle_backend_command_duplicate(
-        self, job_request: BaseServerRequest, existing: BackendCommand, replay_only: bool = False
+        self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
-        """`replay_only` (the SIGTERM drain): a cached answer that cannot be decoded is not run again, as nothing
-        new may start once the drain began."""
+        """A finished command is never run again: its cached answer is replayed, and one that cannot be decoded is
+        answered with a failure that does not claim nothing changed (the command ran)."""
         command_id = job_request.command_id
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
             except Exception:
                 logger.exception(_m(
-                    "Backend command reply replay failed" + (", not run during the drain" if replay_only else " open"),
+                    "Backend command reply replay failed; answered as failed, not run again",
                     extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
                 ))
-                if not replay_only:
-                    await self._run_miner_job(job_request)
+                await self._reply_not_started(
+                    job_request,
+                    "The command already ran, but its answer could not be read; it was not run again",
+                    FailedContainerErrorCodes.ExceptionError,
+                )
                 return
             for reply in replies:
                 if isinstance(reply, FailedContainerRequest | ContainerDeleted):
@@ -1758,21 +1771,25 @@ class ComputeClient:
 
     async def _handle_during_drain(self, job_request: BaseServerRequest) -> None:
         """A resend of a command that already ran or is running gets its cached answer (never a run); anything else is
-        handed back. A failed read is not a missing record: the command may be running, and only it may answer, so
-        this copy is neither answered nor recorded (the backend's resend reaches the new leader, which reads the claim
-        again)."""
+        handed back. When the state read fails, this process's own drivers decide: it keeps the lead through the drain
+        (one connector leads at a time), so only a driver of the command live here can be running it. With one, only
+        it answers and this copy is dropped; with none, this is a first delivery and is handed back like any other
+        (the backend never resends a dropped reboot)."""
         existing = None
         if job_request.command_id:
             try:
                 existing = await self.miner_service.redis_service.get_backend_command(job_request.command_id)
             except Exception:
+                running = job_request.command_id in self.driven_command_ids
                 logger.exception(_m(
-                    "Backend command read failed during the drain; this copy is left unanswered",
+                    "Backend command read failed during the drain; "
+                    + ("left to its running driver" if running else "no driver runs it, handed back"),
                     extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
                 ))
-                return
+                if running:
+                    return
         if existing is not None:
-            await self._handle_backend_command_duplicate(job_request, existing, replay_only=True)
+            await self._handle_backend_command_duplicate(job_request, existing)
             return
         await self._hand_back_during_drain(job_request)
 
@@ -1843,7 +1860,7 @@ class ComputeClient:
     async def _reply_not_started(
         self, job_request: BaseServerRequest, msg: str, error_code: FailedContainerErrorCodes
     ) -> None:
-        """The request's failure reply when nothing reached the executor."""
+        """The request's own failure reply, built without reaching the executor."""
         if isinstance(job_request, GetPodLogsRequestFromServer):
             reply = FailedGetPodLogs(
                 miner_hotkey=job_request.miner_hotkey,
