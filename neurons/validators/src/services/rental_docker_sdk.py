@@ -245,7 +245,7 @@ def is_rental_docker_transport_error(exc: BaseException) -> bool:
     too. A Docker daemon answer (409, 500, no such image) is never a transport error.
     """
     for item in _iter_exception_chain(exc):
-        if isinstance(item, (RentalDockerTransportDropped, *_TRANSPORT_ERROR_TYPES)):
+        if isinstance(item, _TRANSPORT_DROP_TYPES):
             return True
         # urllib3/requests raise these when the reply over the SSH channel is cut off mid-body
         # ("Connection broken: IncompleteRead", "Response ended prematurely"); by type, as a container's

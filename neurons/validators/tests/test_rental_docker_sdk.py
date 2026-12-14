@@ -616,6 +616,8 @@ async def test_registry_digest_raises_when_the_registry_refuses_this_rent():
         ("hang", 401, "timeout", None),
         # a dropped session is no registry answer: it is retried, never asked anonymously, and a second drop is transport
         ("reset", 401, "unreachable", "transport"),
+        ("connection", 401, "unreachable", "transport"),
+        (401, "connection", "unreachable", "transport"),
         # the connection never came back: still the host's transport failure
         ("reset", "eof", "unreachable", "transport"),
         # refused, then the connection was lost on the anonymous ask: the host's transport failure, not the refusal
@@ -639,6 +641,8 @@ async def test_registry_digest_failure_names_the_answer_to_the_rents_credentials
             raise ConnectionError("registry answered after the deadline")
         if status is None:
             raise ConnectionError("registry unreachable")
+        if status == "connection":
+            raise rental_docker_sdk.requests.exceptions.ConnectionError("connection lost")
         if status == "reset":
             raise ConnectionResetError("Connection reset by peer")
         if status == "eof":
