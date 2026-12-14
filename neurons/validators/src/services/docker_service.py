@@ -17583,7 +17583,7 @@ class DockerService:
         private_key: str,
         *,
         label: str,
-        kind: str,
+        kind: str | None,
         operate: Callable[[SSHCommandRunner, str, Any, dict], Awaitable[_PodGpuReport]],
         failed: Callable[[str], _PodGpuReport],
         gpu_uuids: list[str] | None = None,
@@ -17632,7 +17632,7 @@ class DockerService:
         keypair: bittensor.Keypair,
         private_key: str,
         label: str,
-        kind: str,
+        kind: str | None,
         operate: Callable[[SSHCommandRunner, str, Any, dict], Awaitable[_PodGpuReport]],
         failed: Callable[[str], _PodGpuReport],
         gpu_uuids: list[str] | None,
@@ -17650,9 +17650,10 @@ class DockerService:
             logger.error(_m(f"{label}: executor not trusted", extra=get_extra_info({**default_extra, "error": str(exc)})))
             return failed(str(exc))
 
-        await self.redis_service.add_pending_pod(
-            payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind, gpu_uuids=gpu_uuids
-        )
+        if kind:
+            await self.redis_service.add_pending_pod(
+                payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind, gpu_uuids=gpu_uuids
+            )
         report: _PodGpuReport | None = None
         try:
             async with node_ssh_connect(
@@ -17673,10 +17674,11 @@ class DockerService:
             if after is not None:
                 await after(report, default_extra)
             try:
-                # only this operation's mark: the pod's create mark and saved report are not its to clear
-                await self.redis_service.remove_pending_pod(
-                    payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind
-                )
+                if kind:
+                    # only this operation's mark: the pod's create mark and saved report are not its to clear
+                    await self.redis_service.remove_pending_pod(
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind
+                    )
             except Exception as exc:
                 logger.warning(
                     _m(f"{label}: pending mark not removed", extra=get_extra_info({**default_extra, "error": str(exc)}))
@@ -17807,7 +17809,7 @@ class DockerService:
         private_key: str,
     ) -> ResetRunCheck | None:
         """A kept reset a connector start cut off: the container's state once the host shows no step of that run still
-        active, else None. Reads only, under the same pod lock and pending mark as a reset."""
+        active, else None. Reads only, under the same pod lock as a reset; it leaves the pending marks as they are."""
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
             running = await interrupted_reset_state(runner, payload.container_name)
@@ -17827,7 +17829,8 @@ class DockerService:
             keypair,
             private_key,
             label="Check interrupted pod GPU reset",
-            kind=GPU_RESET_PENDING_KIND,
+            # no mark written or cleared: an inconclusive check must leave a reset still running elsewhere its mark
+            kind=None,
             operate=operate,
             failed=lambda detail: GpuResetReport(ok=False, detail=detail),
             gpu_uuids=payload.gpu_uuids,

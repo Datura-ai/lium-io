@@ -862,7 +862,7 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
     )
 
 
-async def _check_interrupted(state, mount=0, **connect):
+async def _check_interrupted(state, mount=0, service=None, **connect):
     payload = ResetPodGpuRequest(
         miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=["GPU-1"], request_id="r1"
     )
@@ -875,7 +875,7 @@ async def _check_interrupted(state, mount=0, **connect):
             patch("services.docker_service.interrupted_reset_state", state), \
             patch.object(DockerService, "_holds_its_encrypted_mount", AsyncMock(return_value=mount)), \
             patch("services.docker_service.reset_pod_gpus", reset):
-        result = await _reset_service(_redis_service()).check_interrupted_reset(
+        result = await _reset_service(service or _redis_service()).check_interrupted_reset(
             payload, executor_info, MagicMock(), "encrypted"
         )
     reset.assert_not_awaited()
@@ -910,6 +910,29 @@ async def test_an_interrupted_reset_check_answers_nothing_while_a_step_may_be_ac
     result = await _check_interrupted(AsyncMock(return_value=None), return_value=connection)
 
     assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state, connect",
+    [
+        (None, {"side_effect": OSError("unreachable")}),
+        ("active", None),  # a step of the run may still be active elsewhere
+        ("ended", None),
+    ],
+)
+async def test_an_interrupted_reset_check_leaves_the_runs_pending_mark_as_it_is(state, connect):
+    service = _redis_service()
+    await _reset_in_progress(service)
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    await _check_interrupted(
+        AsyncMock(return_value=None if state == "active" else False),
+        service=service,
+        **(connect or {"return_value": connection}),
+    )
+
+    assert [mark["pod_id"] for mark in await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)] == [POD_ID]
 
 
 @pytest.mark.asyncio
