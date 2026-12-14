@@ -130,16 +130,24 @@ class StaticSshdBuild:
         """One host command that runs copy_steps() into the container from the host's copy of this build: the same
         in-container staging, hash checks and install, with the files read on the host. Exits HOST_CACHE_MISSING when
         the host's copy is absent or does not match the pinned SHA256SUMS (upload it with host_upload_steps), 1 when
-        a copy step fails."""
-        lines = [f"d={shlex.quote(self.host_dir)}",
-                 f'(cd "$d" && {self._pinned_sums} | sha256sum -c -) >/dev/null 2>&1 || exit {HOST_CACHE_MISSING}']
+        a copy step fails. Each step's exec is retried when the runtime refused it before it ran, with the streamed
+        copy's delays and markers (rental_docker_sdk._is_transient_oci_exec_result)."""
+        lines = [
+            f"d={shlex.quote(self.host_dir)}",
+            f'(cd "$d" && {self._pinned_sums} | sha256sum -c -) >/dev/null 2>&1 || exit {HOST_CACHE_MISSING}',
+            'e=$(mktemp) || exit 1; trap \'rm -f "$e"\' EXIT',
+            # r <host file, or - for the pinned SHA256SUMS> <exec argv...>: one step, its stdin re-read on each try
+            "r() { f=$1; shift; for w in 0 1 2 4 8; do sleep $w; "
+            f'if [ "$f" = - ]; then {self._pinned_sums} | "$@" 2>"$e"; else "$@" < "$d/$f" 2>"$e"; fi && return 0; '
+            "grep -qi 'oci runtime exec failed' \"$e\" && "
+            "grep -qiE 'executing setns process caused|cgroup\\.procs|init\\.scope \\(deleted\\)' \"$e\" || break; "
+            'done; cat "$e" >&2; return 1; }',
+        ]
         for argv, _ in self.copy_steps():
             # as root like the streamed copy's execs (DAH-2534): an image USER cannot create IN_CONTAINER_DIR
             exec_ = f"/usr/bin/docker exec -u 0 -i {shlex.quote(container_name)} {shlex.join(argv)}"
-            if argv[2] == COPY_SCRIPT:
-                lines.append(f'{exec_} < "$d/{argv[5]}" || exit 1')
-            else:
-                lines.append(f"{self._pinned_sums} | {exec_} || exit 1")
+            source = shlex.quote(argv[5]) if argv[2] == COPY_SCRIPT else "-"
+            lines.append(f"r {source} {exec_} || exit 1")
         return "\n".join(lines)
 
     def host_staging_dir(self, token: str) -> str:
