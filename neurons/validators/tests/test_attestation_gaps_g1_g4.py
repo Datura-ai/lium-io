@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import asyncssh
 import pytest
+from clients.miner_rest import MinerRestClient
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR / ".." / ".." / ".."
@@ -433,17 +434,16 @@ def test_g3_signing_blob_covers_nonce():
 
 def test_miner_bound_signature_covers_the_miner_hotkey():
     import bittensor
-    from services.miner_service import MinerService
 
     kp = bittensor.Keypair.create_from_uri("//LiumTestValidator")
-    svc = MinerService.__new__(MinerService)  # signing needs no service state
+    svc = MinerRestClient()
     key, nonce = "ssh-ed25519 AAAA key", "ab" * 32
-    sig = svc._sign_validator_pubkey(kp, key, nonce=nonce, miner_hotkey="5Miner")
+    sig = svc.sign_validator_pubkey(kp, key, nonce=nonce, miner_hotkey="5Miner")
     assert kp.verify(ssh_pubkey_signing_blob(key, nonce, "5Miner"), sig)
     assert not kp.verify(ssh_pubkey_signing_blob(key, nonce, "5Other"), sig)
     # the legacy validator_signature blob is unchanged, so executors that predate the check keep working
     assert not kp.verify(ssh_pubkey_signing_blob(key, nonce), sig)
-    assert kp.verify(ssh_pubkey_signing_blob(key, nonce), svc._sign_validator_pubkey(kp, key, nonce=nonce))
+    assert kp.verify(ssh_pubkey_signing_blob(key, nonce), svc.sign_validator_pubkey(kp, key, nonce=nonce))
 
 
 # ---------------------------------------------------------------------------

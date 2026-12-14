@@ -117,7 +117,7 @@ async def test_a_chain_that_moves_on_after_the_submission_does_not_date_its_incl
         lambda _module, name, _params: SimpleNamespace(value=storage.get(name, lambda: chain.block)())
     )
     validator = _validator(window=WINDOW, accepted=True)
-    validator.subtensor_client = _validator_client(monkeypatch, chain, neurons)
+    validator.settlement.subtensor_client = _validator_client(monkeypatch, chain, neurons)
     landed_at = chain.block
 
     def submit(**_):
@@ -127,7 +127,7 @@ async def test_a_chain_that_moves_on_after_the_submission_does_not_date_its_incl
 
     chain.set_weights = chain._slow(submit)
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     _, reported_block = validator.backend_client.report_settled_weights_result.await_args.args
     assert reported_block == landed_at
