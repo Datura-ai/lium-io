@@ -436,14 +436,13 @@ async def test_create_task_no_longer_reports_per_executor(monkeypatch):
         )
     )
     handled = SimpleNamespace(attestation_digest=None, tee_type=None, gpu_attestation_passed=None)
-    service = SimpleNamespace(
-        ssh_service=SimpleNamespace(decrypt_payload=lambda *_: "key"),
-        attestation_service=attestation,
-        pipeline_factory=factory,
-        redis_service=MagicMock(),
-        report_verification_started=MagicMock(),
-        backend_client=SimpleNamespace(report_verification_started=AsyncMock()),
-    )
+    service = TaskService.__new__(TaskService)
+    service.ssh_service = SimpleNamespace(decrypt_payload=lambda *_: "key")
+    service.attestation_service = attestation
+    service.pipeline_factory = factory
+    service.redis_service = MagicMock()
+    service.report_verification_started = MagicMock()
+    service.backend_client = SimpleNamespace(report_verification_started=AsyncMock())
     module = TaskService.create_task.__globals__
     monkeypatch.setattr(
         module["InteractiveShellService"], "__init__", _Shell.__init__, raising=False

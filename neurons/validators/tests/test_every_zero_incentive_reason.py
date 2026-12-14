@@ -283,7 +283,8 @@ async def test_a_full_cycle_publishes_the_failed_node_reason_once(monkeypatch):
     redis.get_portion_per_gpu_type = AsyncMock(return_value=0.3)
     incentive = RentalPriceIncentive(IncentiveConfig(), redis, {"hk": [failed, healthy]}, {H200: 4})
     incentive.price_provider = AsyncMock(
-        get_tao_price=AsyncMock(return_value=300.0), get_alpha_rate=AsyncMock(return_value=0.001)
+        get_tao_price=AsyncMock(return_value=300.0), get_alpha_rate=AsyncMock(return_value=0.001),
+        get_miner_pool_ratio=AsyncMock(return_value=0.5),
     )
 
     await incentive.calculate_mining_scores()
@@ -425,7 +426,8 @@ async def _score_one_cycle(result: JobResult) -> JobResult:
     redis = AsyncMock(get_portion_per_gpu_type=AsyncMock(return_value=0.3))
     incentive = RentalPriceIncentive(IncentiveConfig(), redis, {"hk": [result]}, {H200: 4})
     incentive.price_provider = AsyncMock(
-        get_tao_price=AsyncMock(return_value=300.0), get_alpha_rate=AsyncMock(return_value=0.001)
+        get_tao_price=AsyncMock(return_value=300.0), get_alpha_rate=AsyncMock(return_value=0.001),
+        get_miner_pool_ratio=AsyncMock(return_value=0.5),
     )
     await incentive.calculate_mining_scores()
     return result
