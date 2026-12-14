@@ -79,6 +79,7 @@ async def _score(job_results: dict[str, list[JobResult]]) -> RentalPriceIncentiv
     price_provider = AsyncMock()
     price_provider.get_tao_price.return_value = 500.0
     price_provider.get_alpha_rate.return_value = 0.5
+    price_provider.get_miner_pool_ratio.return_value = 0.5
     incentive.price_provider = price_provider
     await incentive.calculate_mining_scores()
     return incentive

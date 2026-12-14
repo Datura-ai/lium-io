@@ -6196,6 +6196,42 @@ async def test_create_container_reports_docker_login_failure_step_when_pull_also
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("login_fails", [False, True])
+async def test_a_stalled_pull_fails_the_create_with_the_renter_sentence(docker_service, monkeypatch, login_fails):
+    """A pull that stopped making progress fails at once with a sentence the renter sees, never as a login fault."""
+    from services.docker_service import PULL_STALLED_SENTENCE
+    from services.rental_docker_sdk import RentalDockerPullStalled
+
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    docker_client = docker_service.rental_docker_client_factory.client
+    if login_fails:
+        docker_client.login_error = Exception("Docker SDK login for registry.digitalocean.com failed: 401")
+    docker_client.pull_error = RentalDockerPullStalled("Docker image pull stalled: under 64 MB moved in 600 s")
+    payload = _private_registry_create_payload()
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "docker_pull"
+    assert result.msg == PULL_STALLED_SENTENCE
+
+
+@pytest.mark.asyncio
 async def test_create_container_reports_a_refused_ssh_reopen_after_a_failed_login_as_the_dropped_transport(
     docker_service,
     monkeypatch,
@@ -13434,8 +13470,16 @@ class _SysboxFailingRentalClient:
         self.events.append(f"rm {container_name}")
 
 
-def _node_ssh(writable_layers=""):
-    return Mock(run=AsyncMock(return_value=Mock(stdout=writable_layers)))
+def _node_ssh(writable_layers="", states=None):
+    # cases are written "name size written [inner]"; the listing adds the full ID ("id_" + the name), whether it runs
+    # and its restart policy (`states` by name, else a running unless-stopped container)
+    states = states or {}
+    stdout = "".join(
+        f"{name} id_{name.lstrip('/')} {states.get(name, 'true unless-stopped')} {rest}" if rest else line
+        for line in writable_layers.splitlines(keepends=True)
+        for name, _, rest in [line.partition(" ")]
+    )
+    return Mock(run=AsyncMock(return_value=Mock(stdout=stdout)))
 
 
 async def _create_with_flatten(
@@ -13572,6 +13616,53 @@ async def test_the_flatten_keeps_every_granted_allowance_free(
             await create
         flatten.assert_not_awaited()
     assert client.events == ["run sglang"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "killed, state, outcome",
+    [
+        (True, "false no", "flattened"),
+        (False, "false no", "sysbox_error"),
+        # running again (a restart policy or a start brought it back): it writes without bound, so it still counts
+        (True, "true unless-stopped", "sysbox_error"),
+        # stopped, but a policy Docker could restart it by is still set: not kept down through the copy
+        (True, "false unless-stopped", "sysbox_error"),
+    ],
+    ids=["killed", "live", "killed_restarted", "killed_restart_policy_left"],
+)
+async def test_a_filler_this_create_killed_does_not_stop_the_flatten(docker_service, killed, state, outcome):
+    # prod 13 Dec: the create's rm of an unsized filler timed out, every process of it was killed and exiting, and
+    # the create went on (DAH-5012); the flatten then counted it as a neighbour that writes without bound
+    client = _SysboxFailingRentalClient({"sglang"})
+    flatten = _flatten_on_disk(1000 * _GIB, 24 * _GIB)
+    exiting = {"id_filler_old"} if killed else set()
+    ssh = _node_ssh("/filler_old  0\n/pod_x 26g 0\n", states={"/filler_old": state})
+    with patch.object(docker_service_module, "fillers_exiting_after_kill", exiting):
+        create = _create_with_flatten(
+            docker_service,
+            client,
+            flatten,
+            reserved_bytes=docker_service_module._flatten_reserved_bytes(26, 53, 1.0),
+            ssh=ssh,
+        )
+        if outcome == "flattened":
+            assert await create == "cid"
+            assert client.events[-1] == "run lium-flattened:abc"
+        else:
+            with pytest.raises(Exception, match="ID-mapped mount"):
+                await create
+            flatten.assert_not_awaited()
+    # the listing first turns off the killed filler's restart policy, so nothing brings it back during the copy
+    listing = next(call.args[0] for call in ssh.run.await_args_list if "inspect --size" in call.args[0])
+    assert listing.startswith("/usr/bin/docker update --restart=no id_filler_old ") == killed
+
+
+def test_the_writable_layers_listing_uses_only_typed_container_fields():
+    # the CLI runs an inspect template on its typed container first; a JSON-only key such as `.Id` sends the whole
+    # template to the raw-JSON fallback, where `index` of a null StorageOpt fails and SizeRw prints as a float
+    fields = set(re.findall(r"\{\{(?:index )?\.(\w+)", docker_service_module._WRITABLE_LAYERS_COMMAND))
+    assert fields == {"Name", "ID", "State", "HostConfig", "SizeRw"}
 
 
 _COPY = 24 * _GIB + image_flatten_module.FLATTEN_DISK_MARGIN_BYTES

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import shlex
 import time
 from types import SimpleNamespace
@@ -958,7 +959,7 @@ async def test_a_kill_without_an_exit_event_falls_back_to_killing_the_processes(
         if cmd.startswith("/usr/bin/docker kill"):
             ssh.commands.append(cmd)
             return _ssh_result(exit_status=1, stderr="cannot kill container: tried to kill container, but did not receive an exit event")
-        if "{{.State.Pid}}" in cmd and "mountinfo" not in cmd:  # not the layer or mount read
+        if "{{.State.Pid}}" in cmd and "echo \"killed pid=" in cmd:  # the direct kill, not the layer or mount read
             killed_directly.append(cmd)
         if "docker inspect -f '{{.State.Running}}'" in cmd and killed_directly:
             return _ssh_result(stdout="false\n" if direct_kill_stops else "true\n")
@@ -980,18 +981,24 @@ async def test_a_kill_without_an_exit_event_falls_back_to_killing_the_processes(
 
 
 @pytest.mark.parametrize(
-    ("init", "docker_catches_up_after", "step"),
+    ("init", "docker_catches_up_after", "step", "others"),
     [
-        ("gone", 3, None),  # a big sysbox pod's teardown: init is dead, dockerd reports the exit a few reads later
-        ("gone", None, "park_current_container"),  # init is dead but dockerd never catches up: not the host's fault
-        ("alive", 2, None),  # a pid-namespace init still reaping its children reads alive, then the container stops
-        ("alive", None, "container_cleanup"),  # init outlived SIGKILL (F-1633) and it never stops: the host's fault
-        ("unknown", None, "container_cleanup"),  # init unreadable and the container never stops
+        ("gone", 3, None, "killed"),  # a big sysbox pod's teardown: init is dead, dockerd reports the exit a few reads later
+        ("gone", None, "park_current_container", "killed"),  # init is dead but dockerd never catches up: not the host's fault
+        ("alive", 2, None, "killed"),  # a pid-namespace init still reaping its children reads alive, then the container stops
+        ("alive", None, "container_cleanup", "killed"),  # init outlived SIGKILL (F-1633) and it never stops: the host's fault
+        ("unknown", None, "container_cleanup", "killed"),  # init unreadable and the container never stops
+        # Docker reports it stopped, but processes of the container outlived the direct kill, or no id was verified
+        ("gone", 1, "park_current_container", "failed"),
+        ("gone", 1, "park_current_container", "skipped"),
     ],
-    ids=["slow_teardown_parks", "dockerd_lags", "reaping_init_parks", "init_survives", "unreadable_and_running"],
+    ids=["slow_teardown_parks", "dockerd_lags", "reaping_init_parks", "init_survives", "unreadable_and_running",
+         "processes_left_fail_the_park", "unverified_id_fails_the_park"],
 )
 @pytest.mark.asyncio
-async def test_only_an_init_that_outlives_sigkill_is_unkillable(svc, monkeypatch, init, docker_catches_up_after, step):
+async def test_only_an_init_that_outlives_sigkill_is_unkillable(
+    svc, monkeypatch, init, docker_catches_up_after, step, others
+):
     # DAH-7025: one State.Running read 3 s after the direct kill called a slow DinD teardown "unkillable"
     monkeypatch.setattr("services.docker_service._PARK_KILL_SETTLE_SECONDS", 0)
     monkeypatch.setattr("services.docker_service._PARK_KILL_WAIT_SECONDS", 10)
@@ -1007,7 +1014,7 @@ async def test_only_an_init_that_outlives_sigkill_is_unkillable(svc, monkeypatch
         if cmd == DockerCommand.kill_container_processes(_kept(payload)):
             ssh.commands.append(cmd)
             reads_after_direct_kill.append(0)
-            return _ssh_result(stdout=f"killed pid=4242 shim=4241 init={init}\n")
+            return _ssh_result(stdout=f"killed pid=4242 shim=4241 others={others} init={init}\n")
         if "docker inspect -f '{{.State.Running}}'" in cmd and reads_after_direct_kill:
             reads_after_direct_kill[0] += 1
             caught_up = docker_catches_up_after is not None and reads_after_direct_kill[0] >= docker_catches_up_after
@@ -1170,40 +1177,318 @@ def test_the_init_reread_tells_a_live_init_from_an_exited_one():
     assert subprocess.run(["sh", "-c", alive], capture_output=True, text=True).stdout.strip() == "init=gone"
 
 
-def test_the_direct_kill_reads_a_killed_init_as_gone():
-    # the script's own /proc reading, on a real process: the pid lookup stands in for docker inspect
+CID = "ab" * 32
+
+
+def _cgroup_kill(tmp_path, cid, dirs, pid=None, files=None, init_cgroup=f"0::/system.slice/docker-{CID}.scope\n",
+                 scan=None, reap=False):
+    """Run the direct kill on a real child (the init), its id lookup answering `cid`, against a fake host cgroup tree
+    (tmp_path/<dir>, with a cgroup.kill file where dirs[dir] is True, and each files[path] written as given); the
+    init's cgroup reads as `init_cgroup`, and `scan` (a format string given the init's pid) stands in for the FUSE
+    abort. Every shell `kill` is logged to tmp_path/kills. Returns (stdout, {dir: cgroup.kill text})."""
     import subprocess
+    import threading
 
-    script = DockerCommand.kill_container_processes("pod_x")
-    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
-    assert lookup in script
-    # the killed child stays a zombie until wait(): the same pid and start time, state Z, so it reads as gone
-    child = subprocess.Popen(["sleep", "60"])
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
+
+    for d, has_kill in dirs.items():
+        (tmp_path / d).mkdir(parents=True, exist_ok=True)
+        if has_kill:
+            (tmp_path / d / "cgroup.kill").write_text("")
+    for path, text in (files or {}).items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            (tmp_path / path).mkdir()   # a file the script can never write
+        else:
+            (tmp_path / path).write_text(text)
+    init = subprocess.Popen(["sleep", "60"])
     try:
-        ran = subprocess.run(
-            ["sh", "-c", script.replace(lookup, str(child.pid))],
-            capture_output=True, text=True, timeout=20,
-        )
+        script = DockerCommand.kill_container_processes("pod_x")
+        id_lookup = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"
+        pid_lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' \"$cid\" 2>/dev/null)"
+        host = "nsenter -t 1 -m -C -- "
+        assert pid_lookup in script and id_lookup in script and host in script and "/sys/fs/cgroup" in script
+        if reap:   # the init is reaped the moment it dies, so its pid is free for reuse
+            threading.Thread(target=init.wait, daemon=True).start()
+        (tmp_path / "init.cgroup").write_text(init_cgroup)
+        if scan is not None:
+            script = script.replace(shlex.quote(_FUSE_ABORT_SCRIPT), shlex.quote(scan.format(pid=init.pid)))
+        script = (script.replace(pid_lookup, str(init.pid) if pid is None else pid).replace(id_lookup, f"'{cid}'")
+                  .replace(host, "").replace("/sys/fs/cgroup", str(tmp_path))
+                  .replace("/proc/{pid}/cgroup", str(tmp_path / "init.cgroup")))
+        log = tmp_path / "kills"
+        script = f'kill() {{ echo "$*" >> {log}; command kill "$@"; }}; ' + script
+        ran = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
     finally:
-        child.kill()
-    child.wait()
-    assert ran.stdout.strip().endswith("init=gone"), ran.stdout
-    assert f"pid={child.pid}" in ran.stdout
+        init.kill()
+        init.wait()
+    return ran.stdout, {d: (tmp_path / d / "cgroup.kill").read_text() for d, has in dirs.items() if has}
 
 
-def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():
+def test_the_direct_kill_reads_a_killed_init_as_gone(tmp_path):
+    # the killed child stays a zombie until wait(): the same pid and start time, state Z, so it reads as gone
+    import re
+
+    out, _ = _cgroup_kill(tmp_path, CID, {})
+    assert re.fullmatch(r"killed pid=\d+ started=\d+ shim=none fuse_aborted=none others=none init=gone", out.strip()), out
+
+
+def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone(tmp_path):
     # Docker can still return the pid of an init that already exited and was reaped: no /proc entry is gone, not unknown
     import subprocess
 
-    script = DockerCommand.kill_container_processes("pod_x")
-    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
     child = subprocess.Popen(["true"])
     child.wait()
-    ran = subprocess.run(
-        ["sh", "-c", script.replace(lookup, str(child.pid))],
-        capture_output=True, text=True, timeout=20,
+    out, _ = _cgroup_kill(tmp_path, CID, {}, pid=str(child.pid))
+    assert out.strip().endswith("init=gone"), out
+
+
+def test_an_init_that_dies_during_the_fuse_scan_is_never_signalled_by_its_pid_number(tmp_path):
+    # the init dies and is reaped while the scan runs, so its pid may name another host process by the end of it: the
+    # init was bound (pidfd, start time) before the scan, and no signal goes to the bare number
+    scan = "kill -9 {pid}; i=0; while [ -e /proc/{pid} ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; echo none"
+    out, _ = _cgroup_kill(tmp_path, CID, {}, scan=scan, reap=True)
+    pid = re.search(r"pid=(\d+)", out).group(1)
+    assert re.fullmatch(rf"killed pid={pid} started=\d+ shim=none fuse_aborted=none others=none init=gone", out.strip()), out
+    kills = (tmp_path / "kills").read_text() if (tmp_path / "kills").exists() else ""
+    assert pid not in kills.split(), kills
+
+
+def test_a_pid_whose_cgroup_does_not_name_the_container_is_never_signalled(tmp_path):
+    # Docker's pid already names another process (the init exited and the pid was reused before the bind)
+    out, _ = _cgroup_kill(tmp_path, CID, {}, init_cgroup="0::/system.slice/cron.service\n")
+    assert re.fullmatch(r"killed pid=\d+ started= shim=none fuse_aborted=none others=none init=unknown", out.strip()), out
+    assert not (tmp_path / "kills").exists() or not (tmp_path / "kills").read_text().strip()
+
+
+def test_the_direct_kill_reads_the_container_by_its_id_after_one_name_lookup():
+    # a new container given the same name during the teardown is never read or killed: only the id lookup names it
+    script = DockerCommand.kill_container_processes("pod_x")
+    assert script.count("pod_x") == 1 and "inspect -f '{{.Id}}' pod_x" in script, script
+
+
+def test_the_direct_kill_kills_the_containers_whole_cgroup(tmp_path):
+    out, kills = _cgroup_kill(tmp_path, CID, {
+        f"system.slice/docker-{CID}.scope": True,
+        f"system.slice/docker-{'cd' * 32}.scope": True,
+    })
+    assert kills == {f"system.slice/docker-{CID}.scope": "1\n", f"system.slice/docker-{'cd' * 32}.scope": ""}, out
+    assert "others=killed " in out and out.strip().endswith("init=gone"), out
+
+
+def test_the_direct_kill_kills_the_cgroupfs_drivers_cgroup(tmp_path):
+    out, kills = _cgroup_kill(tmp_path, CID, {f"docker/{CID}": True})
+    assert kills == {f"docker/{CID}": "1\n"} and "others=killed " in out, out
+
+
+@pytest.mark.parametrize("name", [
+    f"evil-{CID}.scope", f"docker-{CID}.scope.bak", f"x{CID}", f"{CID}x", f"docker-{CID}-x.scope", f"cri-{CID}.scope",
+])
+def test_the_direct_kill_spares_a_cgroup_whose_name_only_contains_the_id(tmp_path, name):
+    # another workload's cgroup carrying the id inside its name is never the container's: its processes must live
+    out, kills = _cgroup_kill(tmp_path, CID, {f"system.slice/{name}": True, f"system.slice/docker-{CID}.scope": True})
+    assert kills == {f"system.slice/{name}": "", f"system.slice/docker-{CID}.scope": "1\n"}, out
+
+
+_SAME_NAME_ELSEWHERE = [
+    f"user.slice/user-1000.slice/docker-{CID}.scope", f"other.slice/{CID}", f"system.slice/other.service/{CID}",
+    f"system.slice/docker-{'cd' * 32}.scope/{CID}",
+]
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_the_direct_kill_spares_a_cgroup_with_the_containers_name_elsewhere_in_the_tree(tmp_path, own):
+    # only docker's own place for the container is its cgroup; the same name anywhere else is another workload's
+    dirs = {d: True for d in _SAME_NAME_ELSEWHERE}
+    if own:
+        dirs[f"system.slice/docker-{CID}.scope"] = True
+    out, kills = _cgroup_kill(tmp_path, CID, dirs)
+    assert all(kills[d] == "" for d in _SAME_NAME_ELSEWHERE), kills
+    assert (f"others={'killed' if own else 'none'} " in out), out
+    if own:
+        assert kills[f"system.slice/docker-{CID}.scope"] == "1\n", kills
+
+
+@pytest.mark.parametrize("pid", ["0", "''"])
+def test_the_cgroup_kill_runs_when_docker_reports_no_init_pid(tmp_path, pid):
+    # init already gone (pid 0) does not mean the container's other processes are: its cgroup is still killed
+    out, kills = _cgroup_kill(tmp_path, CID, {f"system.slice/docker-{CID}.scope": True}, pid=pid)
+    assert kills == {f"system.slice/docker-{CID}.scope": "1\n"}, out
+    assert out.strip() == "killed pid=none fuse_aborted=none others=killed", out
+    assert DockerCommand.init_state(out) is None
+
+
+@pytest.mark.parametrize("cgroup, freeze, thawed", [
+    # cgroup v1: the freezer tree's own cgroup for the container
+    (f"freezer/docker/{CID}", "freezer.state", "THAWED\n"),
+    (f"freezer/system.slice/docker-{CID}.scope", "freezer.state", "THAWED\n"),
+    # cgroup v2 on a kernel before 5.14: no cgroup.kill
+    (f"docker/{CID}", "cgroup.freeze", "0\n"),
+])
+def test_a_cgroup_without_cgroup_kill_signals_no_listed_pid_and_thaws(tmp_path, cgroup, freeze, thawed):
+    # a pid listed in the cgroup may name another's process by the time a signal lands (the pod can thaw its cgroup or
+    # move a task out), so none is signalled: the init's death kills the pod's pid namespace, the thaw lets those kills
+    # land, and a listed process still running reads failed
+    import subprocess
+
+    member, child = subprocess.Popen(["sleep", "60"]), subprocess.Popen(["sleep", "60"])
+    try:
+        frozen = "FROZEN\n" if thawed == "THAWED\n" else "1\n"
+        files = {
+            f"{cgroup}/cgroup.procs": f"{member.pid}\n", f"{cgroup}/{freeze}": frozen,
+            f"{cgroup}/sub/cgroup.procs": f"{child.pid}\n", f"{cgroup}/sub/{freeze}": frozen,   # the renter froze it
+        }
+        out, _ = _cgroup_kill(tmp_path, CID, {}, files=files)
+        assert "others=failed " in out and DockerCommand.processes_left(out), out
+        assert member.poll() is None and child.poll() is None
+        assert (tmp_path / cgroup / freeze).read_text() == thawed
+        assert (tmp_path / cgroup / "sub" / freeze).read_text() == thawed
+    finally:
+        for p in (member, child):
+            p.kill()
+            p.wait()
+
+
+@pytest.mark.parametrize("cgroup", [f"freezer/docker/{CID}", f"docker/{CID}"])
+def test_a_cgroup_without_cgroup_kill_whose_members_died_with_the_init_reads_killed(tmp_path, cgroup):
+    import subprocess
+
+    member = subprocess.Popen(["true"])
+    member.wait()   # gone with the pod's pid namespace
+    out, _ = _cgroup_kill(tmp_path, CID, {}, files={f"{cgroup}/cgroup.procs": f"{member.pid}\n"})
+    assert "others=killed " in out, out
+
+
+def test_a_process_that_outlives_the_kill_reads_as_failed(tmp_path):
+    # pid 1 ignores the SIGKILL (the kernel never delivers it to an init): it stands in for a task stuck in
+    # uninterruptible I/O, which no kill ends. `killed` would let the caller confirm a removal while it still runs
+    out, kills = _cgroup_kill(
+        tmp_path, CID, {f"docker/{CID}": True}, files={f"docker/{CID}/sub/cgroup.procs": "1\n"}
     )
-    assert ran.stdout.strip().endswith("init=gone"), ran.stdout
+    assert kills == {f"docker/{CID}": "1\n"}
+    assert "others=failed " in out and DockerCommand.processes_left(out), out
+
+
+def test_no_cgroup_left_reads_as_none(tmp_path):
+    out, _ = _cgroup_kill(tmp_path, CID, {"system.slice": False})
+    assert "others=none " in out, out
+
+
+_ROOT_MOUNT = "22 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+
+
+def _fuse(dev, at):
+    return f"36 25 {dev} / {at} rw,nosuid,nodev - fuse.sshfs h:/ rw,user_id=0,group_id=0\n"
+
+
+def _fuse_abort(tmp_path, tasks, threads, conns=(50, 51, 314572805), unreadable=()):
+    """Run _FUSE_ABORT_SCRIPT for CID against a fake host: tasks maps "pid/tid" to (namespace name, cgroup text,
+    mountinfo text or None for a table that does not read); threads are the container cgroup's thread ids.
+    Returns (stdout, {connection id: abort file text})."""
+    import subprocess
+
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
+
+    (tmp_path / "ns").mkdir()
+    for key, (ns, cgroup, mounts) in tasks.items():
+        pid, tid = key.split("/")
+        task = tmp_path / "proc" / pid / "task" / tid
+        (task / "ns").mkdir(parents=True)
+        (tmp_path / "ns" / ns).touch()
+        (task / "ns" / "mnt").symlink_to(tmp_path / "ns" / ns)   # one inode per namespace, as nsfs gives
+        (task / "cgroup").write_text(cgroup)
+        if mounts is not None:
+            (task / "mountinfo").write_text(mounts)
+    for key in unreadable:   # a task whose namespace cannot be stat'ed, though it has not exited (a symlink loop)
+        pid, tid = key.split("/")
+        task = tmp_path / "proc" / pid / "task" / tid
+        (task / "ns").mkdir(parents=True)
+        (task / "ns" / "mnt").symlink_to(task / "ns" / "mnt")
+    scope = tmp_path / "cg" / "system.slice" / f"docker-{CID}.scope"
+    scope.mkdir(parents=True)
+    (scope / "cgroup.threads").write_text("".join(f"{t}\n" for t in threads))
+    for c in conns:
+        (tmp_path / "conn" / str(c)).mkdir(parents=True)
+        (tmp_path / "conn" / str(c) / "abort").write_text("")
+    script = (_FUSE_ABORT_SCRIPT.replace("/sys/fs/cgroup", str(tmp_path / "cg"))
+              .replace("/sys/fs/fuse/connections", str(tmp_path / "conn")).replace("/proc/", f"{tmp_path}/proc/"))
+    ran = subprocess.run(["sh", "-c", script, "sh", CID], capture_output=True, text=True, timeout=20)
+    return ran.stdout.strip(), {c: (tmp_path / "conn" / str(c) / "abort").read_text() for c in conns}
+
+
+_POD_CGROUP = f"0::/system.slice/docker-{CID}.scope\n"
+_POD_MOUNTS = _ROOT_MOUNT + _fuse("0:50", "/mnt/own") + _fuse("0:51", "/mnt/hosts") + _fuse("300:5", "/mnt/big")
+
+
+def test_the_fuse_abort_aborts_only_the_pods_own_connections(tmp_path):
+    # 0:51 is also in the host's table: never aborted; 300:5 is major 300 (300<<20|5), printed whole
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT + _fuse("0:51", "/srv/shared")),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+        "100/101": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100, 101])
+    assert sorted(out.split(",")) == ["314572805", "50"], out
+    assert aborts == {50: "1\n", 51: "", 314572805: "1\n"}
+
+
+def test_the_fuse_abort_leaves_a_namespace_another_task_has_joined(tmp_path):
+    # a host process that entered the pod's namespace (nsenter) shares every connection in it
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "7/7": ("pod", "0::/system.slice/ssh.service\n", _POD_MOUNTS),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+@pytest.mark.parametrize(("host_mounts", "unreadable"), [
+    (None, ()),                 # another namespace's table does not read
+    (_ROOT_MOUNT, ["7/7"]),     # a task that could not be stat'ed may be the one member of another's sharing namespace
+])
+def test_the_fuse_abort_aborts_nothing_unless_every_other_namespace_is_read(tmp_path, host_mounts, unreadable):
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", host_mounts),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100], unreadable=unreadable)
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_ignores_a_task_whose_cgroup_no_longer_names_the_container(tmp_path):
+    # the thread id was read from the pod's cgroup, but the task now behind it is another's
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "100/100": ("other", "0::/system.slice/cron.service\n", _POD_MOUNTS),
+    }, threads=[100])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_aborts_nothing_when_any_task_of_a_pod_only_namespace_is_no_longer_the_pods(tmp_path):
+    # thread 102 was read from the pod's cgroup, but the task now behind it is another's: its namespace is shared
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+        "100/102": ("pod", "0::/system.slice/cron.service\n", _POD_MOUNTS),
+    }, threads=[100, 102])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_runs_before_any_kill_whatever_docker_says_of_the_init():
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
+    from core.docker_utils import _INIT_BIND_SCAN_KILL_CODE as code
+
+    script = DockerCommand.kill_container_processes("pod_x")
+    abort = script.index(shlex.quote(_FUSE_ABORT_SCRIPT))
+    assert abort < script.index("cgroup.kill") and abort < script.index("if [ -n \"$live\" ]")
+    assert "kill -9 $pid" not in script   # the init and shim only through the pidfds bound before the scan
+    assert code.index("os.pidfd_open") < code.index("subprocess.run(scan") < code.index("signal.SIGKILL")
+
+
+@pytest.mark.parametrize("cid", ["", "ab", CID[:-1], CID.upper(), "x" * 64, f"{CID[:-1]}*"])
+def test_the_direct_kill_touches_nothing_without_a_full_container_id(tmp_path, cid):
+    out, kills = _cgroup_kill(tmp_path, cid, {f"docker/{CID}": True, "docker": False})
+    assert kills == {f"docker/{CID}": ""}, out
+    assert out.strip() == "killed pid=none fuse_aborted=skipped others=skipped", out
+    assert DockerCommand.processes_left(out)   # nothing verified was killed: never counted as removed
 
 
 @pytest.mark.asyncio

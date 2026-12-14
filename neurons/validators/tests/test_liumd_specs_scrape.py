@@ -461,6 +461,15 @@ def test_normalization_keeps_the_cache_bytes_liumd_counted_as_free():
     assert normalized["hard_disk"] == {"engy_cache_released_gb": 1561, "dphn_cache_released_gb": 590}
 
 
+def test_normalization_keeps_what_each_volume_stores_beside_its_host_held_size():
+    # DAH-8014: a preallocated /root volume's host-held size is its whole allotment; the pod page reads the stored bytes
+    raw = {"data_hard_disk": {"hard_disk_by_volume": {"volume_a": 372}, "hard_disk_stored_by_volume": {"volume_a": 2}}}
+
+    normalized = normalize_liumd_specs(raw)
+
+    assert normalized["hard_disk"] == {"by_volume": {"volume_a": 372}, "stored_by_volume": {"volume_a": 2}}
+
+
 LIUMD_ONLY_HOST_MEMORY = {
     "hm_kreclaimable_kb": 3000000,
     "hm_sunreclaim_kb": 700000,

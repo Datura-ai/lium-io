@@ -84,6 +84,7 @@ async def _score(rows, price=500.0) -> RentalPriceIncentive:
     incentive.price_provider = AsyncMock()
     incentive.price_provider.get_tao_price.return_value = price
     incentive.price_provider.get_alpha_rate.return_value = 0.5
+    incentive.price_provider.get_miner_pool_ratio.return_value = 0.5
     await incentive.calculate_mining_scores()
     if not incentive.price_missing:
         for results in rows.values():

@@ -9,6 +9,7 @@ import time
 
 from core.config import settings
 from services.nvidia_devices import read_kernel_gpu_view
+from services.redis_service import get_or_adopt_legacy
 
 from ..messages import HardwareIdentityMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
@@ -200,17 +201,13 @@ def trusted_boot_id(section: str) -> str:
 
 
 def boot_history(previous: dict | None) -> list[str]:
-    """Trusted boot ids this node was seen with; a record from before the history seeds it with its one boot id."""
-    if not previous:
-        return []
-    return list(previous.get("boots") or ([previous["boot"]] if previous.get("boot") else []))
+    """Trusted boot ids this node was seen with."""
+    return list((previous or {}).get("boots") or [])
 
 
 def dmi_history(previous: dict | None) -> list[str]:
-    """Digests of the DMI identities this node was seen with; a record from before the history seeds it."""
-    if not previous:
-        return []
-    return list(previous.get("dmis") or ([digest([previous["dmi"]])] if previous.get("dmi") else []))
+    """Digests of the DMI identities this node was seen with."""
+    return list((previous or {}).get("dmis") or [])
 
 
 def dmi_identity_drifted(previous: dict | None, gpus: list[str], dmi_identity: str, boot_id: str = "") -> bool:
@@ -294,12 +291,17 @@ class HardwareIdentityCheck:
 
         previous = hold = None
         drifted = False
-        key = f"{HW_ID_KEY_PREFIX}:{ctx.executor.uuid}"
-        hold_key = f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.executor.uuid}"
+        # per miner, like gpu_loss_hold: the executor uuid alone is the miner's own word
+        key = f"{HW_ID_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        hold_key = f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         try:
             raw = await ctx.services.redis.get(key)
             previous = json.loads(raw) if raw else None
-            raw_hold = await ctx.services.redis.get(hold_key)
+            # a hold set under the uuid-only key before the per-miner key carries over with the TTL it had left (a
+            # hold only adds a restriction); the old record itself is never read
+            raw_hold = await get_or_adopt_legacy(
+                ctx.services.redis, hold_key, f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.executor.uuid}"
+            )
             hold = json.loads(raw_hold) if raw_hold else None
             drifted = dmi_identity_drifted(previous, gpus, dmi_identity, boot_id)
             if gpus and dmi_identity and not overlays:
