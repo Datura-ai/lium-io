@@ -9680,9 +9680,50 @@ async def test_volume_holds_gocryptfs_reads_the_helper_exit_and_never_guesses_pl
     ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=1))
     assert not await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
 
-    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=3, stderr="no such volume"))
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=125, stderr="plugin timed out"))
     with pytest.raises(RuntimeError, match="could not read whether"):
         await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+
+@pytest.mark.asyncio
+async def test_volume_holds_gocryptfs_reports_a_kept_volume_docker_no_longer_has_as_missing(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        return_value=_make_ssh_command_result(
+            exit_status=3, stderr="Error response from daemon: get volume_reused: no such volume"
+        )
+    )
+
+    with pytest.raises(docker_service_module.WorkspaceVolumeMissingError):
+        await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+
+@pytest.mark.asyncio
+async def test_a_recreate_whose_kept_encrypted_volume_is_gone_fails_as_workspace_volume_missing(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        docker_service,
+        "_volume_holds_gocryptfs",
+        AsyncMock(side_effect=docker_service_module.WorkspaceVolumeMissingError("volume_reused gone")),
+    )
+    payload = _create_payload(str(uuid4()), encrypted=True).model_copy(
+        update={"bootstrap_restore": None, "local_volume": "volume_reused"}
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "workspace_volume_missing"
+    assert docker_service.rental_docker_client_factory.client.run_specs == []
 
 
 @pytest.mark.asyncio

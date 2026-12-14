@@ -8554,6 +8554,10 @@ class DockerService:
             check=False,
         )
         if result.exit_status not in (0, 1):
+            if "no such volume" in f"{result.stderr or ''}{result.stdout or ''}".lower():
+                raise WorkspaceVolumeMissingError(
+                    f"workspace volume {local_volume} is no longer on the host; the pod's kept disk is gone"
+                )
             # never read as "plain": that would mount an encrypted volume's ciphertext as the renter's files
             raise RuntimeError(
                 f"could not read whether workspace volume {local_volume} is encrypted "
@@ -13207,7 +13211,12 @@ class DockerService:
                     and payload.workload_kind != WorkloadKind.FILLER
                 ):
                     current_step = "encrypted_volume_check"
-                    if await self._volume_holds_gocryptfs(ssh_client, payload.local_volume):
+                    try:
+                        holds_gocryptfs = await self._volume_holds_gocryptfs(ssh_client, payload.local_volume)
+                    except WorkspaceVolumeMissingError:
+                        current_step = WORKSPACE_VOLUME_MISSING_STEP
+                        raise
+                    if holds_gocryptfs:
                         if payload.is_sysbox:
                             current_step = "encrypted_volume_image_unsupported"
                             raise RuntimeError(
