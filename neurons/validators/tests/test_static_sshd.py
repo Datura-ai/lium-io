@@ -329,6 +329,14 @@ async def test_a_host_copy_whose_sums_were_substituted_is_replaced_and_never_rea
     assert (copy / "sshd").read_bytes() == build.files["sshd"]
 
 
+def test_the_pinned_sums_reach_the_host_byte_for_byte_and_a_backslash_is_refused(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    out = subprocess.run(["sh", "-c", build._pinned_sums], capture_output=True, text=True, timeout=30).stdout
+    assert out == build.sums
+    with pytest.raises(ValueError):
+        static_sshd.StaticSshdBuild(arch="x86_64", files={}, sums="abc  sshd\\n")._pinned_sums
+
+
 @pytest.mark.asyncio
 async def test_an_executor_where_no_copy_can_be_kept_still_gets_the_build_streamed(tmp_path):
     # the copy dir cannot be made (under a file: refused even for root); the create used to work and must still

@@ -122,7 +122,8 @@ class StaticSshdBuild:
     def _pinned_sums(self) -> str:
         """A host command that prints this build's pinned SHA256SUMS, sent from the validator on one line. The
         host's own SHA256SUMS file is provider-writable, so it never vouches for the copy or becomes the pod's stamp."""
-        assert "\\" not in self.sums  # printf %b would read a backslash as an escape
+        if "\\" in self.sums:  # printf %b would read a backslash as an escape and print a different manifest
+            raise ValueError("pinned SHA256SUMS contains a backslash")
         return f"printf %b {shlex.quote(self.sums.replace(chr(10), chr(92) + 'n'))}"
 
     def host_install_command(self, container_name: str) -> str:
