@@ -1705,6 +1705,33 @@ def test_the_volume_check_reads_the_files_from_the_host_without_starting_anythin
     assert (done.returncode, done.stdout.strip()) == expected
 
 
+@pytest.mark.parametrize("cp_exit", [1, 0], ids=["copy_fails_silently", "archive_cut_short"])
+def test_a_volume_copy_cut_after_its_first_header_is_no_answer(tmp_path, cp_exit):
+    # the first entry lists fine from a cut archive, so only the copy's or the listing's status can tell it apart
+    import subprocess
+
+    from services.docker_service import _encrypted_volume_files_check
+
+    root = tmp_path / "lium-cipher"
+    root.mkdir()
+    for name in _BOTH:
+        (root / name).write_bytes(b"x")
+    fake = tmp_path / "docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  inspect) echo /lium-cipher ;;\n"
+        f'  cp) f=${{3##*/}}; tar -cf - -C "{root}" "$f" | head -c 512; exit {cp_exit} ;;\n'
+        "esac\n"
+    )
+    fake.chmod(0o755)
+    cmd = _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", str(fake))
+
+    done = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+
+    assert (done.returncode, done.stdout.strip()) == (4, "")
+
+
 def test_the_volume_check_keeps_only_the_first_listing_line_of_a_large_directory(tmp_path):
     # the host shell must not hold a directory's whole listing: one line decides, the rest is read and dropped
     import subprocess
