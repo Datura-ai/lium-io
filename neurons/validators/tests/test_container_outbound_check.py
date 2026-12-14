@@ -338,6 +338,46 @@ async def test_a_renters_create_during_an_idle_probe_is_no_verdict_and_keeps_the
     assert not after.passed and after.fatal is True  # the streak of one was kept, so the next reading confirms it
 
 
+@pytest.mark.parametrize("status", ["PENDING", "REBOOT_PENDING", "STOPPED"])
+async def test_a_rental_whose_pods_run_on_no_network_yet_is_never_probed_or_judged(status):
+    # listed before this cycle's read but still being created (or stopped): no pod network exists to probe, and the
+    # idle bridge is not the renter's, so no probe, no verdict and the stored streak kept
+    redis = FleetRedis()
+    with flags() as clock:
+        runner = FakeRunner(DOWN, DOWN)
+        (first,) = await cycles(clock, make_ctx(runner, redis), 1)
+        pod = RentedPod(pod_id="p-pending", container_name="pod_p-pending", status=status)
+        (during,) = await cycles(clock, make_ctx(runner, redis, rented_data=rented(pod)), 1)
+        (after,) = await cycles(clock, make_ctx(runner, redis), 1)
+    assert first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+    assert during.passed and during.fatal is not True and "rented_throughput_passed" not in (during.updates or {})
+    assert during.event.reason_code == Msg.UNMEASURED.reason
+    assert "p-pending" in during.event.what_we_saw["no_verdict"]
+    assert len(runner.commands) == 2  # the idle cycles only
+    assert not after.passed and after.fatal is True  # the streak of one was kept
+
+
+async def test_a_renters_create_that_starts_after_the_probe_is_still_no_verdict():
+    # the recheck runs last: a create that starts while the validator reads its own control targets still counts
+    redis = FleetRedis()
+
+    async def reaches_while_a_create_starts(url):
+        from services.redis_service import PENDING_RENTER_CREATE
+
+        redis.pending = [{"pod_id": "p-late", PENDING_RENTER_CREATE: True}]
+        return True
+
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN), redis)
+        (first,) = await cycles(clock, ctx, 1)
+        redis.pending = []
+        with patch.object(module, "validator_reaches", reaches_while_a_create_starts):
+            (second,) = await cycles(clock, ctx, 1)
+    assert first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+    assert second.passed and second.event.reason_code == Msg.UNMEASURED.reason
+    assert "p-late" in second.event.what_we_saw["no_verdict"]
+
+
 async def test_recovery_passes_and_clears_the_streak():
     with flags() as clock:
         ctx = make_ctx(FakeRunner(DOWN, DOWN, UP, DOWN), FleetRedis())

@@ -161,6 +161,12 @@ class ContainerOutboundCheck:
         if not settings.NO_OUTBOUND_INTERNET_CHECK_ENABLED:
             return self._result(ctx, Msg.SKIPPED, {"reason": "NO_OUTBOUND_INTERNET_CHECK_ENABLED is off"})
         networks = probed_networks(ctx)
+        rental = rental_of_this_node(ctx)
+        if networks == [RENTAL_NETWORK_NAME] and rental is not None and rental.pods:
+            # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
+            # the pod's network, so a reading here would judge a renter's node on a network the renter does not use
+            pods = {p.pod_id: p.status for p in rental.pods}
+            return self._result(ctx, Msg.UNMEASURED, {"no_verdict": f"the rental's pods run on no network yet: {pods}"})
         timeout = command_timeout_seconds(len(networks))
         if task_seconds_left(ctx) < timeout + _RESERVE_SECONDS:
             return self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
@@ -190,13 +196,6 @@ class ContainerOutboundCheck:
             what["not_on_asked_network"] = fell_back
         if result.error_type:
             what["error"] = f"{result.error_type}: {(result.error_message or '')[-200:]}"
-        if networks == [RENTAL_NETWORK_NAME] and verdict == "no_egress":
-            # an idle node's reading, read after the probe: a renter's create since cycle start (its own bridge, maybe
-            # running already) makes it a reading of a node that is no longer idle, so it is no verdict and no streak
-            if pod := await renter_pod_created_since_cycle_start(ctx):
-                what["no_verdict"] = f"a renter's create started during the probe: {pod}"
-                return self._result(ctx, Msg.UNMEASURED, what)
-
         if verdict != "unmeasured":
             await self._record_fleet(ctx, bad=verdict == "no_egress", now=now)
         counted = verdict
@@ -208,6 +207,13 @@ class ContainerOutboundCheck:
                 logger.error(
                     _m("CONTAINER_OUTBOUND_FLEET_WIDE", extra=get_extra_info({**ctx.default_extra, **what}))
                 )
+        if networks == [RENTAL_NETWORK_NAME] and verdict == "no_egress":
+            # an idle node's reading, read last (after the probe and every read above): a renter's create since cycle
+            # start (its own bridge, maybe running already) makes it a reading of a node that is no longer idle, so it
+            # is no verdict and no streak
+            if pod := await renter_pod_created_since_cycle_start(ctx):
+                what["no_verdict"] = f"a renter's create started during the probe: {pod}"
+                return self._result(ctx, Msg.UNMEASURED, what)
         # per network: another pod's failure never extends this one's streak; a network with no reading keeps its count.
         # Each network's own reading counts even when another network gave none; a cycle where nobody is judged
         # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
