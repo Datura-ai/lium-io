@@ -63,12 +63,17 @@ def _fresh_validator_process_idle_passes():
 
 
 @pytest.fixture(autouse=True)
-def _driver_branch_floors_not_yet_enforced(monkeypatch):
+def _driver_branch_floors_not_yet_enforced():
     """The branch floors take effect at a wall-clock time (NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM): no test may change
     its verdict when that time passes. A test of the enforced floors sets it to 0 itself."""
+    from unittest import mock
+
     from core.config import settings
 
-    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 2**62)
+    # not monkeypatch: an autouse request would set it up first and so undo every test's own patches last, after the
+    # other fixtures' teardowns (a test's patched time.monotonic then ran dry in a teardown)
+    with mock.patch.object(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 2**62):
+        yield
 
 
 @pytest.fixture
