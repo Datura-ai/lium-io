@@ -14121,6 +14121,12 @@ class DockerService:
                             local_volume=local_volume if created_local_volume else None,
                             external_volume_name=external_volume_name,
                         )
+                    # and the image it built, as a failed docker run does; named by pod, so left to another live
+                    # create of the same pod (F-78)
+                    if is_custom_build and inflight_creates.is_only_create(payload.pod_id):
+                        await self._cleanup_custom_build_artifacts(
+                            ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra
+                        )
                     raise
 
                 logger.info(

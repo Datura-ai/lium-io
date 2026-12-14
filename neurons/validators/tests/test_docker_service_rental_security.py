@@ -681,11 +681,13 @@ async def test_only_a_sized_loopback_workspace_counts_as_capped(docker_service, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("custom_dockerfile", [False, True])
 async def test_create_container_refuses_an_image_volume_on_a_docker_without_subpaths(
     docker_service,
     executor_info,
     keypair,
     monkeypatch,
+    custom_dockerfile,
 ):
     ssh_client = RecordingSSHClient()
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
@@ -693,19 +695,28 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
     client = docker_service.rental_docker_client_factory.client
     client.image_volumes = ("/lium-fill",)
     client.volume_subpath = False
+    payload = _base_create_payload()
+    if custom_dockerfile:
+        payload = payload.model_copy(update={"dockerfile_content": 'FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n'})
+        monkeypatch.setattr(docker_service, "_custom_build_image", AsyncMock(return_value=CustomBuildOutcome(True, None, None)))
 
-    result = await docker_service.create_container(
-        payload=_base_create_payload(),
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
+    # registered as miner_service registers a create: the cleanup leaves the pod's build to another live create
+    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=keypair,
+            private_key="encrypted-private-key",
+        )
 
     assert client.run_specs == []
     assert result.msg == IMAGE_VOLUME_UNSUPPORTED_SENTENCE
     assert "/lium-fill" not in result.detail  # the backend classifies host faults on the detail
     # the refused fresh create takes back the workspace volume it made
     assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
+    # and the image it built, before the reply rather than at the orphan sweep
+    image_rm = f"/usr/bin/docker image rm {DockerService._custom_build_image_tag(payload.pod_id)} 2>/dev/null || true"
+    assert (image_rm in ssh_client.commands) is custom_dockerfile
 
 
 @pytest.mark.asyncio
