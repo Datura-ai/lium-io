@@ -19,7 +19,7 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from pydantic import BaseModel, Field
 
 from core.log_message import _m
-from core.nvidia_driver import compliant_driver_version
+from core.nvidia_driver import compliant_driver_version, driver_below_minimum
 from incentive import config as incentive_config
 from incentive.base import PortionObserver
 from incentive.default import DefaultIncentive, get_min_driver_multiplier
@@ -1306,14 +1306,15 @@ class RentalPriceIncentive(DefaultIncentive):
             result.record_incentive_log(reason)
         self._record_zero_driver_and_sysbox_reasons(result, result.driver_multiplier, result.sysbox_multiplier)
 
-    @staticmethod
     def _record_zero_driver_and_sysbox_reasons(
-        result: JobResult, driver_multiplier: float | None, sysbox_multiplier: float | None
+        self, result: JobResult, driver_multiplier: float | None, sysbox_multiplier: float | None
     ) -> None:
         # the two effective_rate factors that are the node's own, not the cohort's
         if driver_multiplier == 0:
+            # a multiplier of 0 means driver_below_minimum named a version (get_min_driver_multiplier)
+            required = driver_below_minimum(result.nvidia_driver_version, self.policy.driver)
             result.record_incentive_log(
-                MinerLogLine.no_payout_because_nvidia_driver_below_minimum(result)
+                MinerLogLine.no_payout_because_nvidia_driver_below_minimum(result, required)
             )
         if sysbox_multiplier == 0:
             result.record_incentive_log(MinerLogLine.no_payout_because_sysbox_not_enabled(result))

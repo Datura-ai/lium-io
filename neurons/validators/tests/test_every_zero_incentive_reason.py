@@ -17,6 +17,7 @@ from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
 
 from core.config import settings, shared_client
+from core.nvidia_driver import driver_below_minimum
 from services.miner_service import MinerService
 from services.task.messages import (
     ExecutorImageMessages,
@@ -189,6 +190,24 @@ def test_driver_and_sysbox_are_recorded_on_a_node_blocked_before_pricing(
         "sysbox_not_enabled",
     ]
     assert result.zero_incentive_reasons[1].context["driver_multiplier"] == 0.0
+    # the version that zeroed the multiplier, as the validator's own rule names it (portal and CLI show this)
+    required = driver_below_minimum("470.0.1")
+    assert required and result.zero_incentive_reasons[1].context["required_nvidia_driver_version"] == required
+    assert f"is below {required}" in result.zero_incentive_reasons[1].message_for_miner
+
+
+def test_the_driver_reason_names_the_branch_floor_once_enforced(monkeypatch):
+    # 580.95.05 clears the network minimum, so only the branch floor zeroes it: the reason must name that floor
+    monkeypatch.setattr(settings, "MIN_NVIDIA_DRIVER_VERSION", "580.65.06")
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOORS", "580.178.04,595.91.07")
+
+    result = _incentive().calculate_executor_score(
+        _idle_full_8x(gpu_count=4, provider_discord_connected=False, nvidia_driver_version="580.95.05")
+    )
+
+    driver = next(r for r in result.zero_incentive_reasons if r.reason == "nvidia_driver_below_minimum")
+    assert driver.context["required_nvidia_driver_version"] == "580.178.04"
 
 
 def test_an_eligible_node_whose_rate_collapses_on_two_factors_gets_both(monkeypatch):
