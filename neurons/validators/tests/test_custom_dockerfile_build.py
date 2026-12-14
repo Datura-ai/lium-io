@@ -1084,7 +1084,7 @@ async def test_A20b_a_large_image_gets_a_size_scaled_export_timeout(svc, monkeyp
         ("", "", "build_export"),
         ("not-a-size", "", "build_export"),
         # pod grants unreadable: no build volume can be sized, so the build refuses before it starts
-        (str(1024**3), "/a-pod bogus-size 0 \n", "build_volume_unmeasured"),
+        (str(1024**3), "/a-pod aaa true no bogus-size 0 \n", "build_volume_unmeasured"),
     ],
 )
 async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(
@@ -1128,7 +1128,7 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
         if "lium-flatten-sized" in cmd:
             return _ssh_result(stdout="2026-12-04 10:00:00.000000000 +0000\n")
         if "inspect --size" in cmd:
-            return _ssh_result(stdout="/pod_a  0 \n/filler_b  0 \n")
+            return _ssh_result(stdout="/pod_a aaa true no  0 \n/filler_b bbb true always  0 \n")
         return await inner_run(cmd, **kw)
 
     ssh_client.run = _run
@@ -1246,7 +1246,8 @@ async def test_a_rebuild_keeps_only_the_neighbours_grants_free_not_the_pods_own(
             return _ssh_result(stdout="2026-12-04 10:00:00.000000000 +0000\n")
         if "inspect --size" in cmd:
             return _ssh_result(stdout=(
-                f"/{own} 40G 0 volume_dind\n/{own}{EDIT_PARKED_SUFFIX} 40G 0 volume_dind_old\n/pod_neighbour 10G 0 \n"
+                f"/{own} aaa true no 40G 0 volume_dind\n/{own}{EDIT_PARKED_SUFFIX} bbb false no 40G 0 volume_dind_old\n"
+                "/pod_neighbour ccc true no 10G 0 \n"
             ))
         return await inner_run(cmd, **kw)
 
@@ -1263,6 +1264,43 @@ async def test_a_rebuild_keeps_only_the_neighbours_grants_free_not_the_pods_own(
     [export] = [c for c in esl.seen if "docker save" in c]
     size = 1024**3  # the built image, as _make_dind_ssh reads it
     assert f"nr={size + FLATTEN_DISK_MARGIN_BYTES + 10 * 1024**3};" in export
+
+
+@pytest.mark.asyncio
+async def test_a_filler_a_customer_create_killed_holds_no_grant_against_the_build(svc, monkeypatch):
+    """The build's grant read turns off the restart policy of each filler a customer create killed, as the flatten's
+    does, so such a filler, listed stopped with no policy, keeps nothing free and the capped build goes ahead."""
+    import services.docker_service as ds_module
+    from services.docker_service import FLATTEN_DISK_MARGIN_BYTES
+
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    payload.storage_limit_gb = 40
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+    reads = []
+
+    async def _run(cmd, **kw):
+        if "lium-flatten-sized" in cmd:
+            return _ssh_result(stdout="2026-12-04 10:00:00.000000000 +0000\n")
+        if "inspect --size" in cmd:
+            reads.append(cmd)
+            return _ssh_result(stdout="/filler_killed fid false no 30G 0 \n/pod_neighbour ccc true no 10G 0 \n")
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    monkeypatch.setattr(ds_module, "fillers_exiting_after_kill", {"fid"})
+
+    outcome = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert outcome.ok
+    assert reads and all(r.startswith("/usr/bin/docker update --restart=no fid ") for r in reads)
+    [export] = [c for c in esl.seen if "docker save" in c]
+    assert f"nr={1024**3 + FLATTEN_DISK_MARGIN_BYTES + 10 * 1024**3};" in export
 
 
 @pytest.mark.asyncio
@@ -1559,7 +1597,7 @@ def test_the_staged_copies_reserve_the_build_volume_size_not_the_image_size(tmp_
         (100 * _GIB, "", 0),
         (1024 * _GIB, "", 0),
         # a neighbour pod granted 20 GiB it has not written: the export's check keeps it free, so sizing must too
-        (100 * _GIB, "/neighbour 20G 0 \n", 20 * _GIB),
+        (100 * _GIB, "/neighbour aaa true no 20G 0 \n", 20 * _GIB),
     ],
 )
 async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_fits(
@@ -1601,7 +1639,7 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free))
     for grants_read in (
         AsyncMock(side_effect=Exception("grants unreadable")),
-        AsyncMock(return_value=Mock(stdout="/pod_x  0 \n")),
+        AsyncMock(return_value=Mock(stdout="/pod_x aaa true no  0 \n")),
     ):
         ssh.run = grants_read
         assert await svc._custom_build_volume_gb(ssh, payload, 5, {}, "vloopback:v2") is None

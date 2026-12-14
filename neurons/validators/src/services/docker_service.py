@@ -11385,7 +11385,7 @@ class DockerService:
             # every grant is kept free even where the plugin's store is not the data root's disk: over-kept, never short
             # under the setup bound like every probe here: this runs inside the node's build admission lock
             avail = await asyncio.wait_for(self._get_fs_available_bytes(ssh_client, store), timeout_s)
-            layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=timeout_s)
+            layers_res = await ssh_client.run(_writable_layers_command(), check=True, timeout=timeout_s)
             granted = _neighbours_unwritten_bytes(str(layers_res.stdout or ""), self.get_container_name(payload))
         except asyncio.CancelledError:
             raise
@@ -11928,7 +11928,7 @@ class DockerService:
                     # a node that cannot cap pod layers grants none, so there is no grant to keep free
                     granted_bytes = 0
                 else:
-                    layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=setup_timeout_s)
+                    layers_res = await ssh_client.run(_writable_layers_command(), check=True, timeout=setup_timeout_s)
                     # the pod's own container (an edit or reboot replaces it after this load) is not a neighbour:
                     # its allowance passes to its replacement, as in the flatten's check
                     granted_bytes = _neighbours_unwritten_bytes(
