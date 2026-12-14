@@ -2385,7 +2385,8 @@ def _encrypted_volume_files_check(container: str) -> str:
         f"m=$(/usr/bin/docker inspect --format '{{{{range .Mounts}}}}{{{{println .Destination}}}}{{{{end}}}}' {name}) "
         f"|| exit 3; printf '%s\\n' \"$m\" | grep -qxF {_LIUM_CIPHER_MOUNT} || {{ echo plain; exit 0; }}; "
         "r=missing:; for f in gocryptfs.conf gocryptfs.diriv; do "
-        f"e=$(/usr/bin/docker cp {name}:{_LIUM_CIPHER_MOUNT}/$f - 2>&1 >/dev/null) || case \"$e\" in "
+        # -L: gocryptfs follows a link at mount, so a link to nothing is a missing file
+        f"e=$(/usr/bin/docker cp -L {name}:{_LIUM_CIPHER_MOUNT}/$f - 2>&1 >/dev/null) || case \"$e\" in "
         "*'Could not find the file'*|*'No such container:path'*) r=\"$r $f\";; *) exit 4;; esac; done; echo \"$r\""
     )
 
