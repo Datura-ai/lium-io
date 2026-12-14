@@ -319,6 +319,32 @@ async def test_a_create_still_driven_in_the_drain_keeps_beating_until_it_ends(cl
 
 
 @pytest.mark.asyncio
+async def test_a_hung_claim_refresh_never_holds_the_next_beat(client, monkeypatch):
+    """The claim refresh runs inside the beat loop; one that never returns must not stop the beats the backend's
+    lease waits on."""
+    monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
+    service = client.miner_service.redis_service
+    update = service.update_backend_command
+
+    async def hang_refresh(command_id, claim, value, ttl):
+        if value == claim:
+            await asyncio.Event().wait()
+        return await update(command_id, claim, value, ttl)
+
+    monkeypatch.setattr(service, "update_backend_command", hang_refresh)
+    started, finish = _long_create(client)
+    task = asyncio.create_task(client.miner_driver(request()))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await _until_beat(client)
+        client.message_queue.clear()
+        await _until_beat(client)  # a second beat after the first refresh hung
+    finally:
+        finish.set()
+        await task
+
+
+@pytest.mark.asyncio
 async def test_only_a_create_beats(client, monkeypatch):
     monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
     started, finish = asyncio.Event(), asyncio.Event()

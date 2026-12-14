@@ -1292,9 +1292,10 @@ class ComputeClient:
             if claim is None:
                 continue
             try:
-                await self.miner_service.redis_service.update_backend_command(
-                    command_id, claim, claim, ttl
-                )
+                # bounded to one beat: a hung Redis call must not hold the next beat past the backend's lease;
+                # asyncio.timeout, not wait_for, which on 3.11 can swallow the driver's cancel and never end this loop
+                async with asyncio.timeout(interval):
+                    await self.miner_service.redis_service.update_backend_command(command_id, claim, claim, ttl)
             except Exception:
                 logger.exception("Failed to refresh backend command claim: %s", command_id)
 
