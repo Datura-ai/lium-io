@@ -204,6 +204,8 @@ async def _anchor_write(ctx, result):
         hotkey, executor, prev_info={**record, "uuids": ""} if ctx.gpu_reanchor else record,
         uuids=ctx.state.gpu_uuids or "",
         holders_seen=result.updates.get("gpu_anchor_holders_seen"),
+        attested=result.updates.get("gpu_attested_identities"),
+        claimed=result.updates.get("gpu_claimed_identities"),
         pins=result.updates.get("gpu_identity_pins"),
     )
 
@@ -1113,17 +1115,25 @@ async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_onc
 
 
 @pytest.mark.asyncio
-async def test_a_passing_check_writes_its_pass_mark_and_attested_cards_for_the_release_time(context_factory):
+async def test_the_pass_mark_and_attested_cards_are_written_only_by_the_passing_anchor_write(context_factory):
     from neurons.validators.src.services.redis_service import GPU_HOLDER_RELEASE_SECONDS
 
     ca = FakeCa()
     card = ca.card()
-    ctx = _ctx(context_factory, ca, lambda n: [_row(NEW, card, n), _hw(OLD, serial="1650000000002")], gpus=(NEW, OLD))
+    service = _service()
+    ctx = _ctx(
+        context_factory, ca, lambda n: [_row(NEW, card, n), _hw(OLD, serial="1650000000002")], gpus=(NEW, OLD),
+        redis=service,
+    )
     result = await _run(ctx, ca, enforce=False)
     assert result.passed is True
-    redis = ctx.services.redis
-    assert redis.ttl["gpu_identity:pass:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
-    assert redis.ttl["gpu_identity:attested:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
+    redis = service.redis
+    # the check alone renews no hold: a cycle HardwareIdentityCheck (or any later check) fails renews none
+    assert await redis.get("gpu_identity:pass:miner-hotkey:executor-123") is None
+    assert await redis.get("gpu_identity:attested:miner-hotkey:executor-123") is None
+    await _anchor_write(ctx, result)
+    assert 0 < await redis.ttl("gpu_identity:pass:miner-hotkey:executor-123") <= GPU_HOLDER_RELEASE_SECONDS
+    assert 0 < await redis.ttl("gpu_identity:attested:miner-hotkey:executor-123") <= GPU_HOLDER_RELEASE_SECONDS
     # only the card NVIDIA's chain verified: the NVML-only one holds nothing against another hotkey
     attested = {u: e[0] for u, e in json.loads(await redis.get("gpu_identity:attested:miner-hotkey:executor-123")).items()}
     assert attested == {NEW.lower(): _identity(ca, card)}
@@ -1142,7 +1152,7 @@ async def test_a_cycle_that_cannot_attest_an_anchored_card_keeps_that_cards_last
     before = json.loads(await redis.get(key))
     # the next cycle GPU-b answers NVML only: shadow mode passes it, and its last proof stays with its own expiry
     ctx = _ctx(context_factory, ca, lambda n: [_row("GPU-a", a, n), _hw("GPU-b")], gpus=gpus, redis=ctx.services.redis)
-    assert (await _run(ctx, ca, enforce=False)).passed is True
+    assert (await _run(ctx, ca, enforce=False, anchor=True)).passed is True
     assert json.loads(await redis.get(key))["gpu-b"] == before["gpu-b"]
 
 
@@ -1463,16 +1473,37 @@ async def test_a_judgement_that_would_pass_the_task_deadline_withholds_the_cards
     assert time.monotonic() - started < 5  # cut at the budget, long before the task deadline cancels the cycle
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["raises", "no-marker"])
+async def test_new_cards_whose_attestation_read_failed_are_not_cleared(context_factory, answer):
+    ca = FakeCa()
+    ctx = _ctx(context_factory, ca, lambda n: [_hw(NEW, serial="1650000000002")], gpus=(NEW,))
+    assert await _judge(ctx, ca) is None  # the same host answering: a card that cannot attest is cleared
+
+    async def fails(cmd, *args, **kwargs):
+        if answer == "raises":
+            raise ConnectionError("session dropped")
+        return SimpleNamespace(exit_status=-1, stdout="", stderr="")
+
+    ctx = _ctx(context_factory, ca, lambda n: [], gpus=(NEW,)).model_copy(update={"ssh": SimpleNamespace(run=fails)})
+    # not read is not "cannot attest": the backend waits for a completed identity check
+    assert await _judge(ctx, ca) == "identity_unread"
+
+
 # --- a claim is cleared only on a complete anchor index
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reanchor", [True, False], ids=["reanchor", "first-anchor"])
 async def test_no_claim_is_cleared_while_the_anchor_index_is_still_being_built(context_factory, reanchor):
+    from services.redis_service import ReadChanged
+
     redis = build_services().redis
     redis.store["gpu_anchor:holders_built"] = "building"  # another validator task is building it
-    result = await _claim(context_factory, FakeCa(), NEW, redis, reanchor=reanchor)
-    assert _refused(result) and result.event.what_we_saw["identity_unread"] is True
+    # a validator-side state, not the node's: the cycle's verdict is withheld (VALIDATOR_REDIS_UNAVAILABLE), never
+    # scored as a refusal
+    with pytest.raises(ReadChanged, match="being built"):
+        await _claim(context_factory, FakeCa(), NEW, redis, reanchor=reanchor)
     ctx = _ctx(context_factory, FakeCa(), lambda n: [_hw(NEW, serial="1650000000002")], gpus=(NEW,), redis=redis)
     assert await _judge(ctx, FakeCa()) == "identity_unread"
     redis.store["gpu_anchor:holders_built"] = "1"

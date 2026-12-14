@@ -760,6 +760,27 @@ async def test_a_node_keeping_its_anchor_reclaims_only_a_released_entry_on_a_pas
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["failed", "no-identity-pass", "reset", "pass"])
+async def test_a_free_entry_of_a_card_the_node_already_anchors_goes_to_it_only_on_a_pass_that_read_it_free(write):
+    service = _redis_service()
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 3, "uuids": "gpu-001"}))
+    await service.redis.set(f"gpu_identity:pass:hk:{EXECUTOR}", str(time.time()))  # an earlier pass, still fresh
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    seen = {"gpu-001": None}
+    if write == "pass":
+        await service.set_verified_job_info("hk", EXECUTOR, prev_info=record, uuids="gpu-001", holders_seen=seen)
+    elif write == "no-identity-pass":
+        await service.set_verified_job_info("hk", EXECUTOR, prev_info=record, uuids="gpu-001")
+    elif write == "failed":
+        await service.set_verified_job_info(
+            "hk", EXECUTOR, prev_info=record, success=False, uuids="gpu-001", holders_seen=seen
+        )
+    else:
+        await service.clear_verified_job_info("hk", EXECUTOR, prev_info=record, holders_seen=seen)
+    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if write == "pass" else None)
+
+
+@pytest.mark.asyncio
 async def test_a_passing_anchor_writes_pins_only_for_the_cards_it_holds_after_the_write():
     service = _redis_service()
     # gpu-001 coexists: this record anchors it, the index names another live holder; gpu-002 is free
@@ -941,6 +962,30 @@ async def test_another_index_write_between_watch_and_exec_aborts_and_the_retry_k
     assert (await service.get_verified_job_info("hk", EXECUTOR))["uuids"] == "gpu-001"
     assert await _holder(service, "gpu-005") == f"hk2:{OTHER}"
     assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_verdict_does_not_stand_when_a_watched_key_changes_before_exec():
+    from unittest.mock import patch
+
+    from redis.asyncio.client import Pipeline as AioPipeline
+
+    from services.redis_service import ReadChanged, RedisWrites
+
+    server = FakeServer()
+    service = _redis_service()
+    service.redis = FakeRedis(server=server)
+    other_client = FakeRedis(server=server)
+    original = AioPipeline.mget
+
+    async def interleaving_mget(self, keys, *args):
+        result = await original(self, keys, *args)
+        # another node's write lands after the re-read, before the transaction ends
+        await other_client.set("gpu_anchor:holder:gpu-001", f"hk2:{OTHER}")
+        return result
+
+    with patch.object(AioPipeline, "mget", interleaving_mget), pytest.raises(ReadChanged):
+        await service.write_atomically(RedisWrites().unchanged({"gpu_anchor:holder:gpu-001": None}))
 
 
 @pytest.mark.asyncio

@@ -978,12 +978,16 @@ class Pipeline:
             # reported, but not one of the run's events: the verdict and its publication read the last of those
             await self.sink.emit(res.event)
             # except an availability error it holds (a confirmed miss a run that ended early never re-read): the run
-            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run whose
-            # own end already decides what is published (hidden at once, or the stored list kept) is left as it is.
+            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run hidden
+            # at once or that lost the transport is left as it is; a partial report (the stored list kept) carries it,
+            # since the backend replaces only the reason codes such a report carries
             if (
                 res.event.is_availability_error
                 and all(e.reason_code != res.event.reason_code for e in events)
-                and not _ending_decides_publication(passed, events)
+                and (
+                    not _ending_decides_publication(passed, events)
+                    or events[-1].reason_code in REASONS_THAT_KEEP_STORED
+                )
             ):
                 events.insert(max(len(events) - 1, 0), res.event)
         return passed, events, end_ctx

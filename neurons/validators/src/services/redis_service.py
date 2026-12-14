@@ -1332,8 +1332,7 @@ class RedisService:
                         now = [_decoded(v) for v in await pipe.mget(list(writes.read))]
                         if now != list(writes.read.values()):
                             raise ReadChanged("a key the write was decided on changed since it was read")
-                        if not writes:  # nothing to write: the read it was decided on still holds
-                            return
+                        # with nothing to write too: only EXEC confirms the watched keys held until now
                         pipe.multi()
                     for write in writes.ops:
                         getattr(pipe, write.command)(*write.args, **write.kwargs)
@@ -2014,19 +2013,22 @@ class RedisService:
                         listed is not None and holders_seen is not None and bool(new) and set(new) <= listed
                         and not pins_moved
                     )
-                    # each card's holder entry after this commit: another hotkey's live entry is kept (nx), a free,
-                    # own or released-and-proved card names this record
+                    # each card's holder entry after this commit: another hotkey's live entry is kept (nx), an own or
+                    # free-or-released-and-proved card names this record, an unproved free card's entry stays free
                     holder_nx: dict[str, bool] = {}
                     for u in new:
-                        # another hotkey's entry moves to this anchor only when it is released (pass lapsed or record
-                        # moved off the card) and this anchor proved the card: a taken card passed the takeover test
-                        # above; a card it already had needs a passing write whose identity check read that holder
+                        # a free entry, or another hotkey's once released (pass lapsed or record moved off the card),
+                        # moves to this anchor only when it proved the card: a taken card passed the takeover test above;
+                        # a card it already had needs a passing write whose identity check read that entry as it is
+                        # (a failed cycle's write takes none, so an earlier pass mark never holds a card it reclaimed)
                         incumbent = holders.get(u)
                         released = (
                             incumbent not in (None, field)
                             and not (u in records.get(incumbent, []) and passes.get(incumbent) is not None)
                         )
                         proved = u in taken or (renew and seen.get(u) == incumbent)
+                        if incumbent is None and not proved:
+                            continue
                         holder_nx[u] = incumbent not in (None, field) and not (released and proved)
                     held_after = {gpu_uuid_key(u) for u, nx in holder_nx.items() if not nx}
                     # the pins go with a passing anchor only, and only for the cards this record holds after the commit:

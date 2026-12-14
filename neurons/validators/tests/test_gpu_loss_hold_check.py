@@ -116,13 +116,15 @@ class _DockerHost:
     """The host's `docker inspect` of the pods' containers: each given `gpus`, or its own list when `gpus` is a list
     of lists, one per container (None = cannot be read)."""
 
-    def __init__(self, gpus, names, status="running"):
-        self.gpus, self.names, self.status, self.calls = gpus, names, status, []
+    def __init__(self, gpus, names, status="running", rows=()):
+        self.gpus, self.names, self.status, self.calls, self.rows = gpus, names, status, [], list(rows)
 
     async def run(self, cmd, timeout=None):
         self.calls.append(cmd)
         if self.gpus is None:
             raise OSError("ssh lost")
+        if "--gpu-attest--" in cmd:  # the GPU identity check's NVML read: no rows is a host whose cards cannot attest
+            return SimpleNamespace(exit_status=0, stdout="--gpu-attest--" + json.dumps(self.rows) + "\n", stderr="")
         per_pod = self.gpus if self.gpus and isinstance(self.gpus[0], list) else [self.gpus] * len(self.names)
         return SimpleNamespace(
             stdout="".join(
@@ -955,13 +957,7 @@ class _AttestingDockerHost(_DockerHost):
     """The docker host above, also answering the GPU identity check's NVML read with these card rows."""
 
     def __init__(self, gpus, names, rows):
-        super().__init__(gpus, names)
-        self.rows = rows
-
-    async def run(self, cmd, timeout=None):
-        if "--gpu-attest--" in cmd:
-            return SimpleNamespace(exit_status=0, stdout="--gpu-attest--" + json.dumps(self.rows) + "\n", stderr="")
-        return await super().run(cmd, timeout=timeout)
+        super().__init__(gpus, names, rows=rows)
 
 
 def _swapped(context_factory, redis, listed, serials=None):
@@ -1103,6 +1099,32 @@ async def test_a_withheld_cycle_keeps_the_stored_restrictions_it_never_rechecked
     # a restriction stored by an earlier cycle (a GPU details mismatch) stays: this run stopped before rechecking it
     stored = {"reason_code": "GPU_DETAILS_MISMATCH"}
     assert stored in list_after_report(sent, [stored], partial)
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_cycle_still_reports_a_fresh_completion_finding(context_factory):
+    from neurons.validators.src.services.task.availability import run_availability_errors
+    from neurons.validators.src.services.task.messages import RentalEgressGuardMessages, render_message
+    from neurons.validators.src.services.task.pipeline import CheckResult
+    from tests.helpers import make_context
+
+    class _Withheld:
+        check_id, fatal = "gpu.validate.loss_hold", True
+
+        async def run(self, ctx):
+            return CheckResult(passed=False, fatal=True, event=render_message(Msg.CARDS_WITHHELD, ctx=ctx, check_id=self.check_id))
+
+    class _EgressMissing:
+        check_id, fatal, on_completion = "executor.rental_egress_guard", False, True
+
+        async def run(self, ctx):
+            return CheckResult(passed=True, event=render_message(RentalEgressGuardMessages.MISSING, ctx=ctx, check_id=self.check_id))
+
+    ok, events, _ = await Pipeline([_Withheld(), _EgressMissing()], _ListSink()).run(make_context())
+    assert not ok and events[-1].reason_code == "GPU_LOST_CARDS_WITHHELD"
+    # a partial report replaces only the codes it carries: the egress finding goes with it, the stored rest stays
+    sent = run_availability_errors(ok, events)
+    assert "RENTAL_EGRESS_RULES_MISSING" in [entry["reason_code"] for entry in sent or []]
 
 
 @pytest.mark.asyncio
