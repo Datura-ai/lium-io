@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from services.container_service import _bypasses_renting_in_progress
 from payload_models.payloads import (
     BaseServerRequest,
     ContainerDeleted,
@@ -259,7 +260,6 @@ async def test_the_removal_never_touches_the_rented_machine_record_the_replaceme
 
 def test_a_node_left_delete_is_never_declined_as_renting_in_progress():
     # the source create's pending flag outlives its run while its receipt is processed
-    from services.miner_service import _bypasses_renting_in_progress
 
     assert _bypasses_renting_in_progress(_payload())
     assert not _bypasses_renting_in_progress(ContainerDeleteRequest(**_delete_payload().model_dump(exclude={"message_type"})))

@@ -1,4 +1,4 @@
-"""Tests for MinerService._build_manual_rental_results — the synthetic forced-pass path for
+"""Tests for MinerResults.build_manual_rental_results — the synthetic forced-pass path for
 special manual (bare-metal) rentals.
 
 See .omc/plans/special-manual-rental.md sections T3, T4 and 5 for the full rationale:
@@ -15,7 +15,7 @@ See .omc/plans/special-manual-rental.md sections T3, T4 and 5 for the full ratio
   the node from the spot-tier or Discord-gate exclusions.
 - 5 (A7/A7b/A7c/A7d/A7e/A8/A12): the acceptance criteria this file maps to, one test per row.
 
-`_build_manual_rental_results` is a pure, non-async method (services/miner_service.py), so it is
+`build_manual_rental_results` is a pure, non-async method (services/miner_results.py), so it is
 exercised directly here rather than by driving the full websocket/REST flow.
 """
 
@@ -34,7 +34,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
     RentedExecutorsResponse,
 )
-from services.miner_service import MinerService
+from services.miner_results import MinerResults
 from services.task.models import JobResult
 
 MINER_HOTKEY = "5MinerHotkeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -82,15 +82,8 @@ def make_real_job_result(*, uuid: str, score: float = 0.42) -> JobResult:
     )
 
 
-def make_miner_service() -> MinerService:
-    """MinerService.__init__ only assigns its four dependencies -- no I/O, no heavy setup -- so
-    plain Mocks are enough; _build_manual_rental_results touches none of them."""
-    return MinerService(
-        ssh_service=Mock(),
-        task_service=Mock(),
-        redis_service=Mock(),
-        attestation_service=Mock(),
-    )
+def make_results() -> MinerResults:
+    return MinerResults(express_passed=Mock(return_value=False))
 
 
 def test_manual_rental_forced_pass_synthesizes_full_scoring_result():
@@ -105,10 +98,10 @@ def test_manual_rental_forced_pass_synthesizes_full_scoring_result():
             EXECUTOR_UUID: ManualRentalInfo(gpu_model="NVIDIA H200", gpu_count=8)
         },
     )
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert -- exactly one synthesized result for the one flagged executor
     assert len(results) == 1
@@ -143,10 +136,10 @@ def test_manual_rental_forced_pass_yields_no_duplicate_when_real_result_exists()
         },
     )
     real_result = make_real_job_result(uuid=EXECUTOR_UUID)
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    synthetic_results = service._build_manual_rental_results(
+    synthetic_results = service.build_manual_rental_results(
         payload, rented_data, existing=[real_result]
     )
 
@@ -170,10 +163,10 @@ def test_manual_rental_forced_pass_skips_executor_owned_by_different_miner():
             EXECUTOR_UUID: ManualRentalInfo(gpu_model="NVIDIA H200", gpu_count=8)
         },
     )
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert -- this job request is for MINER_HOTKEY; the executor belongs to a different miner
     assert results == []
@@ -191,10 +184,10 @@ def test_manual_rental_forced_pass_skips_executor_missing_from_rented_executors(
             EXECUTOR_UUID: ManualRentalInfo(gpu_model="NVIDIA H200", gpu_count=8)
         },
     )
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert -- no exception, and nothing to score without an address
     assert results == []
@@ -220,10 +213,10 @@ def test_manual_rental_forced_pass_skips_gpu_model_absent_from_base_gpu_map():
             EXECUTOR_UUID: ManualRentalInfo(gpu_model="NVIDIA RETIRED-SKU 9000", gpu_count=8)
         },
     )
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert -- skipped rather than synthesised
     assert results == []
@@ -250,10 +243,10 @@ def test_manual_rental_forced_pass_returns_empty_when_nothing_flagged(rented_dat
     backend call failed this cycle) also returns [] rather than raising."""
     # Arrange
     payload = make_payload()
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert -- nothing flagged, nothing synthesized
     assert results == []
@@ -272,10 +265,10 @@ def test_manual_rental_forced_pass_marks_spot_when_executor_in_spot_ids():
         },
         spot_executor_ids=[EXECUTOR_UUID],
     )
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert -- executor id is in spot_executor_ids, so the synthetic result is marked spot
     assert len(results) == 1
@@ -295,10 +288,10 @@ def test_manual_rental_forced_pass_marks_maintenance_when_executor_in_maintenanc
         },
         maintenance_executor_ids=[EXECUTOR_UUID],
     )
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert
     assert len(results) == 1
@@ -317,9 +310,9 @@ def test_manual_rental_forced_pass_marks_provider_chosen_spot_from_the_provider_
         spot_executor_ids=[EXECUTOR_UUID],
         provider_spot_executor_ids=[EXECUTOR_UUID],
     )
-    service = make_miner_service()
+    service = make_results()
 
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     assert len(results) == 1
     assert results[0].is_spot is True
@@ -335,7 +328,7 @@ def test_manual_rental_forced_pass_takes_the_flex_flags_from_the_executor_config
         executor_configs={EXECUTOR_UUID: ExecutorConfig(tier="flex")},
     )
 
-    [forced_pass] = make_miner_service()._build_manual_rental_results(make_payload(), rented_data, existing=[])
+    [forced_pass] = make_results().build_manual_rental_results(make_payload(), rented_data, existing=[])
 
     assert (forced_pass.is_flex, forced_pass.is_spot, forced_pass.is_on_spot_pay_list) == (True, False, False)
 
@@ -353,10 +346,10 @@ def test_manual_rental_forced_pass_discord_disconnected_when_excluded_from_list(
         },
         provider_discord_connected_executor_ids=["some-other-executor-id"],
     )
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert -- executor id is absent from the connected-ids list, so the gate excludes it
     assert len(results) == 1
@@ -375,10 +368,10 @@ def test_manual_rental_forced_pass_discord_connected_defaults_true_when_list_is_
         },
         provider_discord_connected_executor_ids=None,
     )
-    service = make_miner_service()
+    service = make_results()
 
     # Act
-    results = service._build_manual_rental_results(payload, rented_data, existing=[])
+    results = service.build_manual_rental_results(payload, rented_data, existing=[])
 
     # Assert -- None means "gate not populated"; default is connected=True
     assert len(results) == 1

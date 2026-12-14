@@ -334,6 +334,10 @@ class ExecutorSpecRequest(ValidatorMessage):
     # This cycle's DinD test container started on the host and its sshd never answered (a failing container
     # runtime). None from a publisher that predates the field.
     host_runtime_fault: bool | None = None
+    # A rented node whose machine scrape saw the Sysbox daemons down (its sysbox-runc test refused by sysbox-fs or
+    # sysbox-mgr). `sysbox_runtime` still carries the node's last verified value. Separate from `host_runtime_fault`:
+    # it is not a reason to stop billing. None from a publisher that predates the field.
+    sysbox_daemon_down: bool | None = None
     # 2.17.0: the rented pods this cycle's pod checks judged, by pod id, each with the host-side fault codes found on
     # it (`RENTED_POD_PROC_FUSE_DISCONNECTED`); [] = judged and clean. A pod not listed was not judged. None = no check
     # judged a pod, or a publisher that predates the field.

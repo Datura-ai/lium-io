@@ -17,7 +17,7 @@ async def run_forever():
     await initiate_services()
     keypair = settings.get_bittensor_wallet().get_hotkey()
     compute_app_client = ComputeClient(
-        keypair, f"{settings.COMPUTE_APP_URI}/validator/{keypair.ss58_address}", ioc["MinerService"]
+        keypair, f"{settings.COMPUTE_APP_URI}/validator/{keypair.ss58_address}", ioc["ContainerService"]
     )
     compute_app_client.exit_on_sigterm(asyncio.get_running_loop())
     async with compute_app_client:

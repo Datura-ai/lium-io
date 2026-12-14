@@ -13,6 +13,7 @@ import socket
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from services.machine_spec_publisher import MachineSpecPublisher
 from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import (
     ManualRentalInfo,
@@ -414,7 +415,6 @@ def test_a_node_that_left_the_rented_list_gets_nothing():
 
 @pytest.mark.asyncio
 async def test_the_published_spec_carries_the_observations_and_the_backend_reads_them():
-    from services.miner_service import MinerService
 
     result = pod_ssh_only_results(
         _rented({"E2": [_pod("p2")]}),
@@ -428,12 +428,11 @@ async def test_the_published_spec_carries_the_observations_and_the_backend_reads
         reported=set(),
         job_batch_id=JOB_BATCH_ID,
     )["hk-E2"]
-    service = MinerService.__new__(MinerService)
-    service.redis_service = AsyncMock()
+    service = MachineSpecPublisher(AsyncMock())
 
-    with patch("services.miner_service.settings") as settings:
+    with patch("services.machine_spec_publisher.settings") as settings:
         settings.DRY_RUN = False
-        await MinerService.publish_machine_specs(
+        await MachineSpecPublisher.publish_machine_specs(
             service, result, "hk-E2", "ck-E2", is_whole_miner_batch=False
         )
 
@@ -452,7 +451,6 @@ async def test_the_published_spec_carries_the_observations_and_the_backend_reads
 
 @pytest.mark.asyncio
 async def test_the_published_spec_carries_the_ssh_host_key():
-    from services.miner_service import MinerService
 
     results = pod_ssh_only_results(
         _rented({"E2": [_pod("p2")]}),
@@ -462,12 +460,11 @@ async def test_the_published_spec_carries_the_ssh_host_key():
     )["hk-E2"]
     results[0].executor_info.ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey root@node"
     results[0].ssh_host_key_verified = True
-    service = MinerService.__new__(MinerService)
-    service.redis_service = AsyncMock()
+    service = MachineSpecPublisher(AsyncMock())
 
-    with patch("services.miner_service.settings") as settings:
+    with patch("services.machine_spec_publisher.settings") as settings:
         settings.DRY_RUN = False
-        await MinerService.publish_machine_specs(
+        await MachineSpecPublisher.publish_machine_specs(
             service, results, "hk-E2", "ck-E2", is_whole_miner_batch=False
         )
 
@@ -489,15 +486,13 @@ async def test_the_published_spec_carries_host_runtime_fault(fault):
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lium_protocol"))
     from lium_protocol.validator_to_backend import ExecutorSpecRequest as WireExecutorSpecRequest
-    from services.miner_service import MinerService
 
     result = _result("e3").model_copy(update={"host_runtime_fault": fault})
-    service = MinerService.__new__(MinerService)
-    service.redis_service = AsyncMock()
+    service = MachineSpecPublisher(AsyncMock())
 
-    with patch("services.miner_service.settings") as settings:
+    with patch("services.machine_spec_publisher.settings") as settings:
         settings.DRY_RUN = False
-        await MinerService.publish_machine_specs(service, [result], "hk-E3", "ck-E3", is_whole_miner_batch=False)
+        await MachineSpecPublisher.publish_machine_specs(service, [result], "hk-E3", "ck-E3", is_whole_miner_batch=False)
 
     (_channel, payload), _ = service.redis_service.publish.call_args
     assert payload["host_runtime_fault"] is fault
@@ -507,8 +502,33 @@ async def test_the_published_spec_carries_host_runtime_fault(fault):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("down", [True, False])
+async def test_the_published_spec_carries_sysbox_daemon_down_apart_from_host_runtime_fault(down):
+    # JobResult -> the published payload -> both ExecutorSpecRequest models; it never turns into host_runtime_fault
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lium_protocol"))
+    from lium_protocol.validator_to_backend import ExecutorSpecRequest as WireExecutorSpecRequest
+
+    result = _result("e4").model_copy(update={"sysbox_daemon_down": down})
+    service = MachineSpecPublisher(AsyncMock())
+
+    with patch("services.machine_spec_publisher.settings") as settings:
+        settings.DRY_RUN = False
+        await MachineSpecPublisher.publish_machine_specs(service, [result], "hk-E4", "ck-E4", is_whole_miner_batch=False)
+
+    (_channel, payload), _ = service.redis_service.publish.call_args
+    assert payload["sysbox_daemon_down"] is down
+    assert payload["host_runtime_fault"] is False
+    for model in (ExecutorSpecRequest, WireExecutorSpecRequest):
+        spec = model(**{k: v for k, v in payload.items() if k in model.model_fields}, validator_hotkey="v")
+        assert spec.sysbox_daemon_down is down
+        assert spec.host_runtime_fault is False
+
+
+@pytest.mark.asyncio
 async def test_an_unverified_ssh_host_key_is_not_forwarded():
-    from services.miner_service import MinerService
 
     results = pod_ssh_only_results(
         _rented({"E2": [_pod("p2")]}),
@@ -518,12 +538,11 @@ async def test_an_unverified_ssh_host_key_is_not_forwarded():
     )["hk-E2"]
     results[0].executor_info.ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey root@node"
     assert results[0].ssh_host_key_verified is False
-    service = MinerService.__new__(MinerService)
-    service.redis_service = AsyncMock()
+    service = MachineSpecPublisher(AsyncMock())
 
-    with patch("services.miner_service.settings") as settings:
+    with patch("services.machine_spec_publisher.settings") as settings:
         settings.DRY_RUN = False
-        await MinerService.publish_machine_specs(
+        await MachineSpecPublisher.publish_machine_specs(
             service, results, "hk-E2", "ck-E2", is_whole_miner_batch=False
         )
 
