@@ -81,6 +81,8 @@ _WRITE_HELPER_SPEC = (
 # does for encrypted pods, restic gets a private mount namespace where tmpfs covers /proc and the spec directory, so no
 # path in its view reaches a secret; CAP_SYS_ADMIN leaves the bounding set first, so restic cannot unmount them.
 HELPER_HIDDEN_PATHS = ("/proc", HELPER_SPEC_DIR)
+# DAH-7716: the free bytes of the path in argv[1], printed for the restore's size check
+_FREE_BYTES_SOURCE = "import os, sys; s = os.statvfs(sys.argv[1]); print(s.f_bavail * s.f_frsize)"
 _HIDE_HELPER_SECRETS = r"""
 import ctypes, os, sys
 CLONE_NEWNS, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 0x00020000, 2, 4, 8, 16384, 1 << 18
@@ -658,16 +660,23 @@ class ResticStorageRunner:
         if not needed:
             return
         if isinstance(self._workspace, LocalWorkspace):
-            mount = self._volume_root()
+            try:
+                stats = os.statvfs(self._volume_root())
+            except OSError:
+                return  # unreadable: restic's own error stays the report, as before
+            free = stats.f_bavail * stats.f_frsize
         else:
-            # the encrypted volume's mount point in the rental's root, which the resolver checked is a live mount
+            # the gocryptfs mount answers only the rental's user namespace, so it is read from there, as restic is
             volume_path = self._operation.workspace.volume_path.relative_to("/")
             mount = str(PurePosixPath("/proc", str(self._workspace.pid), "root") / volume_path)
-        try:
-            stats = os.statvfs(mount)
-        except OSError:
-            return  # unreadable: restic's own error stays the report, as before
-        free = stats.f_bavail * stats.f_frsize
+            command = ["/usr/local/bin/python3", "-I", "-S", "-c", _FREE_BYTES_SOURCE, mount]
+            try:
+                read = subprocess.run(self._nsenter_command(command), capture_output=True, text=True, timeout=60)
+                free = int(read.stdout) if read.returncode == 0 else None
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                free = None
+            if free is None:
+                return
         if needed > free:
             raise ResticOperationError(
                 f"the restore needs {math.ceil(needed / 1024**3)} GB but the volume has "

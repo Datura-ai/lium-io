@@ -2689,15 +2689,34 @@ def test_a_restore_larger_than_the_volume_free_space_fails_before_restic_starts(
 def test_an_encrypted_restore_reads_free_space_at_the_volume_mount_in_the_rental_root(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    read = _free(monkeypatch, 1024**3)
+    """the gocryptfs mount answers only the rental's user namespace: a statvfs from the helper's own is refused"""
+    helper_reads = _free(monkeypatch, 100 * 1024**3)
     _never_runs_restic(monkeypatch)
+    ran: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        ran.append(command)
+        return SimpleNamespace(returncode=0, stdout=f"{1024**3}\n")
+
+    monkeypatch.setattr(restic.subprocess, "run", run)
     runner = ResticStorageRunner(
         _restore_needing(5 * 1024**3, mode="encrypted_running"), _encrypted_workspace("/root/checkpoints")
     )
 
     with pytest.raises(ResticOperationError, match="needs 5 GB but the volume has 1 GB free"):
         runner._restore()
-    assert read == ["/proc/4321/root/root"]
+    assert helper_reads == []
+    assert ran[0][:5] == ["/usr/bin/nsenter", "-t", "4321", "-U", "--"]
+    assert ran[0][-1] == "/proc/4321/root/root"
+
+
+def test_an_encrypted_free_space_read_that_fails_leaves_the_restore_to_restic(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(restic.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=1, stdout=""))
+    runner = ResticStorageRunner(
+        _restore_needing(5 * 1024**3, mode="encrypted_running"), _encrypted_workspace("/root/checkpoints")
+    )
+
+    runner._refuse_restore_larger_than_free_space()  # no raise
 
 
 @pytest.mark.parametrize("needed", [None, 10 * 1024**3])
