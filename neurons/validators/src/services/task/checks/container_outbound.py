@@ -85,15 +85,13 @@ def command_timeout_seconds(networks: int) -> int:
     return networks * (PROBE_TIMEOUT_SECONDS + 10) + 15
 
 
-def read_networks(stdout: str, count: int) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
-    """``no_egress`` when any network reached no target, ``ok`` when every network reached one, else ``unmeasured``.
-    One reading per probe, in probe order: several probes can land on the same fallback network."""
-    readings = parse_egress_networks(stdout, count, len(OUTBOUND_TARGETS))
-    networks = [(name, probe.as_record()) for name, probe in readings]
-    return verdict_of([probe.verdict for _, probe in readings]), networks
+def read_networks(stdout: str, count: int) -> list[tuple[str, dict[str, Any]]]:
+    """One reading per probe, in probe order, named by the network the probe actually ran on."""
+    return [(name, probe.as_record()) for name, probe in parse_egress_networks(stdout, count, len(OUTBOUND_TARGETS))]
 
 
 def verdict_of(verdicts: list[str]) -> str:
+    """``no_egress`` when any network reached no target, ``ok`` when every network reached one, else ``unmeasured``."""
     if "no_egress" in verdicts:
         return "no_egress"
     if verdicts and all(v == "ok" for v in verdicts):
@@ -139,7 +137,7 @@ class ContainerOutboundCheck:
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
         )
-        _, probes = read_networks("" if result.error_type else result.stdout or "", len(networks))
+        probes = read_networks("" if result.error_type else result.stdout or "", len(networks))
         # a probe whose network was missing ran on another one: it is logged, but says nothing about the pod's own
         # network or the one a new rental gets (its own bridge, made from lium-rentals), so it is no reading here
         readings = [(name, reading) for (name, reading), asked in zip(probes, networks) if name == asked]
@@ -166,29 +164,20 @@ class ContainerOutboundCheck:
         # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
         judged = not (verdict == "no_egress" and counted == "unmeasured")
         failures = dict(before)
-        # in probe order, since several probes can land on one fallback network: a pass clears that network's count,
-        # and a failure adds one, at most once per cycle after the network's last pass (one cycle is one reading)
-        last: dict[str, str] = {}  # each network's last pass or judged failure this cycle
-        added: set[str] = set()
-        for name, reading in readings:
-            here = reading["verdict"]
+        # one reading per asked network (the probed networks are distinct and a fallback reading is dropped above)
+        verdicts = {name: reading["verdict"] for name, reading in readings}
+        for name, here in verdicts.items():
             if here == "ok":
                 failures.pop(name, None)
-                added.discard(name)
             elif here == "no_egress" and judged:  # a cycle that judges no failure still takes each pass
-                if name not in added:
-                    failures[name] = failures.get(name, 0) + 1
-                    added.add(name)
+                failures[name] = failures.get(name, 0) + 1
                 seen[name] = now
-            else:
-                continue  # no reading: the count stays
-            last[name] = here
         failing = [
             name
             for name, n in failures.items()
             if counted == "no_egress"
             and n >= READINGS_BEFORE_VERDICT
-            and last.get(name) == "no_egress"  # a stored count with no reading now is no verdict
+            and verdicts.get(name) == "no_egress"  # a stored count with no reading now is no verdict
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))

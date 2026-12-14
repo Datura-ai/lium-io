@@ -20,6 +20,7 @@ from services.task.checks.container_outbound import (
     ContainerOutboundCheck,
     outbound_command,
     read_networks,
+    verdict_of,
 )
 from services.task.checks.outbound_internet import (
     EGRESS_PROBE_SCRIPT,
@@ -176,19 +177,23 @@ def test_command_uses_the_helper_image_bounds_and_removes_each_probe():
     assert all(url in cmd for _, _, url in module.OUTBOUND_TARGETS)
 
 
+def verdict(stdout: str, count: int) -> str:
+    return verdict_of([reading["verdict"] for _, reading in read_networks(stdout, count)])
+
+
 def test_parse_needs_every_target_to_fail_on_a_network():
-    assert read_networks(UP, 1)[0] == "ok"
-    assert read_networks(DOWN, 1)[0] == "no_egress"
-    assert read_networks(ONE_TARGET_DOWN, 1)[0] == "ok"
+    assert verdict(UP, 1) == "ok"
+    assert verdict(DOWN, 1) == "no_egress"
+    assert verdict(ONE_TARGET_DOWN, 1) == "ok"
     # any HTTP status is outbound working
-    assert read_networks(network(0, "n", pypi="403", hf="000", cf="000"), 1)[0] == "ok"
+    assert verdict(network(0, "n", pypi="403", hf="000", cf="000"), 1) == "ok"
     # a network with no output, or a probe that died before every target, is no reading
-    assert read_networks("", 1)[0] == "unmeasured"
-    assert read_networks("\n".join(DOWN.splitlines()[:3]), 1)[0] == "unmeasured"
+    assert verdict("", 1) == "unmeasured"
+    assert verdict("\n".join(DOWN.splitlines()[:3]), 1) == "unmeasured"
     # one of two pod networks down fails the node
     two = UP + network(1, "lium-rentals-pod_b", pypi="dns", hf="dns", cf="dns")
-    verdict, networks = read_networks(two, 2)
-    assert verdict == "no_egress" and dict(networks)["lium-rentals-pod_b"]["reason"] == "dns_failed"
+    assert verdict(two, 2) == "no_egress"
+    assert dict(read_networks(two, 2))["lium-rentals-pod_b"]["reason"] == "dns_failed"
 
 
 def test_the_shared_script_runs_in_a_real_shell_and_names_each_target(tmp_path):
@@ -209,7 +214,7 @@ def test_the_shared_script_runs_in_a_real_shell_and_names_each_target(tmp_path):
     assert "lium_egress ep=hf dns=fail" in out and "lium_egress ep=pypi tool=curl http=200" in out
     assert "lium_egress ep=cf tool=curl http=000" in out
     assert parse_egress_probe(out, 3).verdict == "ok"
-    assert read_networks("lium_net i=0 name=n\n" + out.replace("http=200", "http=000"), 1)[0] == "no_egress"
+    assert verdict("lium_net i=0 name=n\n" + out.replace("http=200", "http=000"), 1) == "no_egress"
 
 
 @pytest.mark.parametrize(
