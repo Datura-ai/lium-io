@@ -809,28 +809,36 @@ class RentalDockerSdkClient:
         from docker.utils import decode_json_header
 
         api = self._api_client
-        try:
-            # not get_archive(): its stream turns the socket's read timeout off, so a daemon that stops sending would
-            # hold this shared Docker thread for good
-            response = api._get(
-                api._url("/containers/{0}/archive", container_name), params={"path": path}, stream=True
-            )
-            api._raise_for_status(response)
-        except Exception as exc:
-            if _is_docker_not_found_error(exc):
-                return b""
-            raise
+        response = None
         timed_out = threading.Event()
 
         def end_the_read() -> None:
+            # a paramiko channel's close() wakes a read blocked on it. Before the response exists (a trickled header)
+            # its channel is unknown, so the SSH session is closed; the next call re-opens it
             timed_out.set()
-            _end_blocked_read(api._get_raw_response_socket(response))
+            with suppress(Exception):
+                if response is None:
+                    api._custom_adapter.ssh_client.close()
+                else:
+                    api._get_raw_response_socket(response).close()
 
-        # the wall-clock bound: ending the socket wakes a read that is stalled or trickling, whatever its chunking
+        # the wall-clock bound over the whole read, request and error body included, whatever the provider trickles
         watchdog = threading.Timer(CONTAINER_FILE_READ_DEADLINE_SECONDS, end_the_read)
         watchdog.daemon = True
         watchdog.start()
         try:
+            try:
+                # not get_archive(): its stream turns the socket's read timeout off
+                response = api._get(
+                    api._url("/containers/{0}/archive", container_name), params={"path": path}, stream=True
+                )
+                api._raise_for_status(response)
+            except Exception as exc:
+                if timed_out.is_set():
+                    return None
+                if _is_docker_not_found_error(exc):
+                    return b""
+                raise
             encoded_stat = response.headers.get("X-Docker-Container-Path-Stat")
             if not encoded_stat:
                 return None
@@ -852,7 +860,8 @@ class RentalDockerSdkClient:
                 return None
         finally:
             watchdog.cancel()
-            response.close()
+            if response is not None:
+                response.close()
         # "r:" reads plain tar only (the daemon sends no other): a compressed stream could expand far past `limit`
         try:
             with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode="r:") as archive:
@@ -2648,17 +2657,6 @@ def _pull_moved(progress: dict[str, list]) -> tuple[int, int]:
 
 def _with_default_tag(driver: str) -> str:
     return driver if ":" in driver else f"{driver}:latest"
-
-
-def _end_blocked_read(sock) -> None:
-    """Wake a thread blocked reading this response: a paramiko channel wakes on close(); a TCP or unix socket only on
-    shutdown() (a close() from another thread leaves its recv blocked)."""
-    sock = getattr(sock, "_sock", sock)  # an http socket's SocketIO wraps it
-    with suppress(Exception):
-        if isinstance(sock, socket_module.socket):
-            sock.shutdown(socket_module.SHUT_RDWR)
-        else:
-            sock.close()
 
 
 def _is_docker_not_found_error(exc: Exception) -> bool:

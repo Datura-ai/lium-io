@@ -2143,87 +2143,80 @@ def _archive_api(chunks, stat, sock=None):
     return api
 
 
-def test_read_container_file_returns_a_regular_file_read_by_the_daemon():
-    data = _file_archive(b"ssh-ed25519 AAAAKEY renter\n")
-    api = _archive_api([data[:700], data[700:]], {"mode": 0o600, "size": 27})
-
-    content = RentalDockerSdkClient(api)._read_container_file_sync("pod", "/root/.ssh/authorized_keys", 1024)
-
-    assert content == b"ssh-ed25519 AAAAKEY renter\n"
-    api.exec_create.assert_not_called()  # nothing runs in the container
+_KEY = b"ssh-ed25519 AAAAKEY renter\n"
 
 
-def test_read_container_file_stops_reading_past_max_bytes():
-    def endless():
-        while True:
-            yield b"\0" * 4096
+def _endless():
+    while True:
+        yield b"\0" * 4096
 
-    api = _archive_api(endless(), {"mode": 0o600, "size": 10})  # a stat that lies about the size
 
-    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+def _gzipped_archive():
+    import gzip
+
+    return [gzip.compress(_file_archive(_KEY))]
 
 
 @pytest.mark.parametrize(
-    "mode",
-    [1 << 25, 1 << 27, 1 << 31, (1 << 26) | (1 << 21)],  # named pipe, symlink, dir, char device
+    ("chunks", "stat", "expected"),
+    [
+        pytest.param(lambda: [_file_archive(_KEY)[:700], _file_archive(_KEY)[700:]], {"size": 27}, _KEY, id="file"),
+        # a stat that lies about the size
+        pytest.param(_endless, {"size": 10}, None, id="stream-past-max-bytes"),
+        pytest.param(lambda: [], {"size": 2048}, None, id="over-max-bytes-unread"),
+        # "r:" only: a compressed stream could expand far past the byte limit
+        pytest.param(_gzipped_archive, {"size": 27}, None, id="compressed"),
+        *(
+            pytest.param(lambda: [_file_archive(b"x")], {"mode": mode | 0o644, "size": 0}, None, id=name)
+            for mode, name in [
+                (1 << 25, "named-pipe"),
+                (1 << 27, "symlink"),
+                (1 << 31, "dir"),
+                ((1 << 26) | (1 << 21), "char-device"),
+            ]
+        ),
+    ],
 )
-def test_read_container_file_refuses_anything_but_a_regular_file(mode):
-    api = _archive_api([_file_archive(b"x")], {"mode": mode | 0o644, "size": 0})
+def test_read_container_file_returns_only_a_regular_files_bytes(chunks, stat, expected):
+    api = _archive_api(chunks(), {"mode": 0o600, **stat})
 
-    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
-
-
-def test_read_container_file_refuses_a_file_over_max_bytes_unread():
-    api = _archive_api([], {"mode": 0o600, "size": 2048})
-
-    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/root/.ssh/authorized_keys", 1024) == expected
+    api.exec_create.assert_not_called()  # nothing runs in the container
 
 
-def test_read_container_file_ends_a_stalled_read_at_its_deadline(monkeypatch):
-    import threading
-
+@pytest.mark.parametrize(
+    ("phase", "closed"),
+    [
+        # no response yet (a trickled header): only the SSH session is known, the next call re-opens it
+        ("request", "ssh_session"),
+        # a failed response whose error body the SDK reads
+        ("error-body", "channel"),
+        ("archive-body", "channel"),
+    ],
+)
+def test_read_container_file_ends_a_stalled_read_at_its_deadline(monkeypatch, phase, closed):
     monkeypatch.setattr(rental_docker_sdk, "CONTAINER_FILE_READ_DEADLINE_SECONDS", 0.05)
     woken = threading.Event()
 
-    class Channel:  # a paramiko channel: its close() wakes the blocked read
-        def close(self):
-            woken.set()
+    def stalled(*args, **kwargs):  # a provider that stops sending or trickles; a paramiko close() wakes it
+        assert woken.wait(2), "the read was never woken"
+        raise ConnectionError("the SSH channel closed")
 
-    def stalled():
+    def stalled_body():
         yield b"a" * 10
-        assert woken.wait(10), "the read was never woken"  # a daemon that stops sending
-        return
+        stalled()
 
-    api = _archive_api(stalled(), {"mode": 0o600, "size": 20}, sock=Channel())
-
-    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
-    api._get.return_value.close.assert_called_once()
-
-
-def test_end_blocked_read_wakes_a_socket_recv():
-    import socket
-    import threading
-
-    reader, writer = socket.socketpair()
-    try:
-        got = []
-        thread = threading.Thread(target=lambda: got.append(reader.recv(1)))
-        thread.start()
-        rental_docker_sdk._end_blocked_read(reader)
-        thread.join(5)
-        assert not thread.is_alive() and got == [b""]
-    finally:
-        reader.close()
-        writer.close()
-
-
-def test_read_container_file_refuses_a_compressed_archive():
-    import gzip
-
-    data = gzip.compress(_file_archive(b"ssh-ed25519 AAAAKEY renter\n"))
-    api = _archive_api([data], {"mode": 0o600, "size": 27})
+    api = _archive_api(stalled_body(), {"mode": 0o600, "size": 20}, sock=Mock(close=Mock(side_effect=woken.set)))
+    session = api._custom_adapter.ssh_client
+    session.close = Mock(side_effect=woken.set)
+    if phase == "request":
+        api._get.side_effect = stalled
+    if phase == "error-body":
+        api._raise_for_status.side_effect = stalled
 
     assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+    channel = api._get_raw_response_socket.return_value
+    assert (session.close.called, channel.close.called) == (closed == "ssh_session", closed == "channel")
 
 
 def test_read_container_file_missing_holds_nothing():
