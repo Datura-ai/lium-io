@@ -11,7 +11,7 @@ from services.task.messages import ExecutorImageMessages
 from services.task_service import JobResult
 
 from core.config import get_total_burn_emission, settings
-from core.nvidia_driver import driver_below_minimum, driver_below_network_minimum
+from core.nvidia_driver import DriverPolicy, driver_below_minimum, driver_below_network_minimum
 from core.utils import _m, get_extra_info, get_logger
 from incentive.base import BaseIncentive
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
@@ -23,6 +23,7 @@ def get_min_driver_multiplier(
     driver_version: str,
     is_rented: bool = False,
     is_split_remainder: bool = False,
+    policy: DriverPolicy | None = None,
 ) -> float:
     """Minimum NVIDIA driver multiplier.
 
@@ -38,11 +39,14 @@ def get_min_driver_multiplier(
     A missing or unparseable ``driver_version`` means the value was not reported (a real
     GPU always reports a driver string), so the gate fails open rather than penalising an
     unknown reading.
+
+    ``policy`` is the cycle's captured rule (start time already resolved); None reads the current settings. The
+    split-remainder exemption is per node, so a caller passing a captured policy passes ``is_split_remainder`` too.
     """
     if is_rented:
         return 1.0
     below = driver_below_network_minimum if is_split_remainder else driver_below_minimum
-    return 0.0 if below(driver_version) else 1.0
+    return 0.0 if below(driver_version, policy) else 1.0
 
 
 class DefaultIncentive(BaseIncentive):

@@ -543,7 +543,7 @@ class RentalProbeCheck:
         if skip_reason == "rented":
             return self._skipped(ctx, skip_reason, skip_what)
         driver = _node_driver(ctx)
-        if branch_floor_enforced() and (minimum := driver_below_minimum(driver)):
+        if minimum := await _driver_hold(ctx):
             # the node's own driver, the provider's to upgrade: a free node is held before any other skip, whatever
             # pass it has on record (a rented one was skipped above); the first cycle that finds it upgraded lists it
             return self._driver_below_minimum(ctx, driver, minimum)
@@ -801,6 +801,15 @@ class RentalProbeCheck:
             },
         )
         return CheckResult(passed=True, event=event)
+
+
+async def _driver_hold(ctx: Context) -> str | None:
+    """The version a node below the minimum NVIDIA driver must reach, when the floors are enforced and the node is
+    idle right now; else None. The cycle's rental snapshot is minutes old, so idleness is re-read fresh: a node rented
+    since (or being rented, or whose state cannot be read) is never held, which would score its rental zero."""
+    if not branch_floor_enforced() or not (minimum := driver_below_minimum(_node_driver(ctx))):
+        return None
+    return minimum if (await _busy_now(ctx)).busy == "" else None
 
 
 def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
@@ -1322,10 +1331,9 @@ async def with_the_unproven_hold(
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return errors
-    driver = _node_driver(ctx)
-    if branch_floor_enforced() and (minimum := driver_below_minimum(driver)):
+    if minimum := await _driver_hold(ctx):
         # a free node below the minimum driver stays held however early the run ended
-        hold = failed_check_event(False, [_driver_below_minimum_event(ctx, driver, minimum)])
+        hold = failed_check_event(False, [_driver_below_minimum_event(ctx, _node_driver(ctx), minimum)])
         return [*errors, hold.model_dump(mode="json")]
     if not await _held_unproven(ctx):
         return errors
