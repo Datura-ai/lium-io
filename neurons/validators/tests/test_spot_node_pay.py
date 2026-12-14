@@ -23,7 +23,8 @@ from incentive.config import DEFAULT_PRICE, IncentiveConfig
 from incentive import rental_price
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
 from incentive.policy import ScoringPolicy
-from incentive.rental_price import ExecutorEstimateParams, RentalPriceIncentive
+from incentive.rental_models import ExecutorEstimateParams
+from incentive.rental_price import RentalPriceIncentive
 from incentive.utils import cycle_monitor, log_for_monitoring
 from services.const import SECONDS_PER_BLOCK, TEMPO
 from protocol.vc_protocol.compute_requests import FillerRevenueByGpuConfig, RentedExecutorsResponse

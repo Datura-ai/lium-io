@@ -12,10 +12,9 @@ import pytest
 from core.config import settings
 from core.validator import settle_cycle_results
 from core.wave_publisher import specs_to_publish
-from incentive import rental_price
 from incentive.default import DefaultIncentive
+from incentive.estimates import score_added_result
 from incentive.policy import ScoringPolicy
-from incentive.rental_price import score_added_result
 from tests.helpers import scoring_rates
 from protocol.vc_protocol.compute_requests import ExecutorConfig, FillerInfo, FillerRevenueByGpuConfig
 from services import executor_rollout
@@ -467,7 +466,7 @@ async def test_the_flag_off_changes_nothing_and_consumes_nothing(monkeypatch, ca
         assert (snapshot, miner_hotkey, row) == ("snap", MINER, credited)
         return row.model_copy(update={"incentive": 0.25})
 
-    monkeypatch.setattr(rental_price, "score_added_result", scored)
+    monkeypatch.setattr(executor_rollout, "score_added_result", scored)
     with caplog.at_level("INFO"):
         await log_would_credit(would_credit, None, service, "snap")
         await log_would_credit(would_credit, None, service, None)

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from incentive.config import IncentiveConfig
-from incentive.rental_price import RentalPriceSnapshot
+from incentive.rental_models import RentalPriceSnapshot
 from incentive.scoring import ScoringInputs, calculate_incentive
 from payload_models.payloads import GetEstimateRequest
 from test_executor_rollout_grace import J0, _open_window

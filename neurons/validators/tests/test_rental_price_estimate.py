@@ -6,13 +6,10 @@ import pytest
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.config import DEFAULT_PRICE, IncentiveConfig
+from incentive.estimates import score_added_result
 from incentive.policy import ScoringPolicy
-from incentive.rental_price import (
-    ExecutorEstimateParams,
-    RentalPriceEstimate,
-    RentalPriceIncentive,
-    score_added_result,
-)
+from incentive.rental_models import ExecutorEstimateParams, RentalPriceEstimate
+from incentive.rental_price import RentalPriceIncentive
 from services.task_service import JobResult
 from tests.helpers import scoring_rates
 

@@ -17,9 +17,9 @@ from core.settlement_service import SettlementService, SETTLEMENT_REPORTING_BUDG
 from core.settlement import cycle_node_shares
 from incentive.base import BaseIncentive
 from incentive.eligibility import earns_spot_rental_incentive, is_missing_discord_after_cutoff
+from incentive.estimates import precompute_all_estimates
 from incentive.policy import ScoringPolicy
 from incentive.price_provider import cycle_prices
-from incentive.rental_price import precompute_all_estimates
 from incentive.rates import ScoringRates
 from incentive.scoring import ScoredWave, ScoringInputs, build_scored_wave, prepare_mining_scores
 from incentive.utils import cycle_monitor

@@ -11,7 +11,7 @@ from incentive.config import IncentiveConfig
 from incentive.factory import IncentiveFactory
 from incentive.policy import ScoringPolicy
 from incentive.rates import ScoringRates
-from incentive.rental_price import RentalPriceSnapshot
+from incentive.rental_models import RentalPriceSnapshot
 from services.task.models import IncentiveFields, JobResult, MixedFormulaInputs
 
 
