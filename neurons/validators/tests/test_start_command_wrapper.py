@@ -316,8 +316,24 @@ async def test_a_vanished_shell_probe_reads_no_and_the_probe_starts_labelled_wit
     assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is False
     # init as the wrapped pod runs (init=bool(start_argv)), so a host with no docker-init answers no, not a failed pod;
     # no auto-remove, so a fast exit's code is still there to read
-    api_client.create_host_config.assert_called_once_with(network_mode="none", init=True)
+    api_client.create_host_config.assert_called_once_with(
+        network_mode="none", init=True, mem_limit="256m", pids_limit=64
+    )
     assert api_client.create_container.call_args.kwargs["labels"] == {IMAGE_SHELL_PROBE_LABEL: "1"}
+
+
+@pytest.mark.asyncio
+async def test_the_shell_probe_runs_the_renters_sh_with_bounded_memory_and_pids():
+    # the probe runs the renter's own sh for up to the probe deadline: unbounded, a hostile image could OOM or
+    # fork-bomb the pods beside it
+    api_client = Mock()
+    api_client.containers.return_value = []
+    api_client.create_container.return_value = {"Id": "probe"}
+    api_client.wait.return_value = {"StatusCode": 0}
+    await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag")
+    host_config = api_client.create_host_config.call_args.kwargs
+    assert host_config["mem_limit"] == "256m"
+    assert host_config["pids_limit"] == 64
 
 
 class _FakeDaemon:

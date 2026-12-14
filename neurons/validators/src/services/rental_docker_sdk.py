@@ -698,8 +698,11 @@ class RentalDockerSdkClient:
             network_disabled=True,
             labels={IMAGE_SHELL_PROBE_LABEL: "1"},
             # init as the wrapped pod starts (a host whose docker-init is missing answers no, as the pod would fail).
-            # No auto-remove: docker-init exits 127 at once without sh, and a removed probe's code cannot be read
-            host_config=self._api_client.create_host_config(network_mode="none", init=True),
+            # No auto-remove: docker-init exits 127 at once without sh, and a removed probe's code cannot be read.
+            # Bounded: it runs the renter's own sh, so an image must not OOM or fork-bomb the pods beside it
+            host_config=self._api_client.create_host_config(
+                network_mode="none", init=True, mem_limit="256m", pids_limit=64
+            ),
         )
         try:
             self._api_client.start(created["Id"])
