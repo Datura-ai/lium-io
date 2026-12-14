@@ -849,7 +849,7 @@ class Validator:
                         # so a made-up price never moves pay
                         logger.error(
                             _m(
-                                "[sync] No TAO price: this cycle is not scored into the weights",
+                                "[sync] No TAO price or miner pool: this cycle is not scored into the weights",
                                 extra=get_extra_info({**self.default_extra, "job_batch_id": job_batch_id}),
                             ),
                         )

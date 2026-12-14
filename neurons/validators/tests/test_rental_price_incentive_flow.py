@@ -66,6 +66,7 @@ BASE_GPU_MAP = {
 
 TAO_PRICE = 500.0
 ALPHA_RATE = 0.5
+MINER_POOL_RATIO = 0.5
 
 GPU_PORTION = {
     "H100": 0.3,
@@ -93,6 +94,7 @@ def mock_price_provider():
     provider = AsyncMock()
     provider.get_tao_price.return_value = TAO_PRICE
     provider.get_alpha_rate.return_value = ALPHA_RATE
+    provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
     return provider
 
 
@@ -350,6 +352,7 @@ async def test_rental_price_scenario_rental_share_cap(
     price_provider = AsyncMock()
     price_provider.get_tao_price.return_value = 0.01
     price_provider.get_alpha_rate.return_value = 0.01
+    price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
     price_provider_holder["provider"] = price_provider
 
     miners = [
@@ -736,6 +739,7 @@ async def _run_pcc_incentive(
     price_provider = AsyncMock()
     price_provider.get_tao_price.return_value = TAO_PRICE
     price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
     incentive.price_provider = price_provider
 
     await incentive.calculate_mining_scores()
@@ -914,6 +918,7 @@ async def test_a_cycle_with_no_tao_price_keeps_the_previous_weights(
     price_provider = AsyncMock()
     price_provider.get_tao_price.return_value = None
     price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
     price_provider_holder["provider"] = price_provider
     miners = [
         create_neuron_info(uid=100, hotkey="burner1"),
@@ -951,6 +956,7 @@ async def test_a_cycle_with_no_tao_price_still_sends_the_reports_kept_from_earli
     price_provider = AsyncMock()
     price_provider.get_tao_price.return_value = None
     price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
     price_provider_holder["provider"] = price_provider
     miners = [
         create_neuron_info(uid=100, hotkey="burner1"),
