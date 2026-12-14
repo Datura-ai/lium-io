@@ -668,7 +668,7 @@ class MinerService:
                     ),
                 )
                 _log_miner_bindings(msg, default_extra)
-                if not self.results.has_scorable_rows(payload, rented_data, msg, executor_id):
+                if not self.results.should_process_miner_answer(payload, rented_data, msg, executor_id):
                     return self.results.build_failed_job_result(
                         payload,
                         "Miner returned zero executors in AcceptSSHKeyRequest",

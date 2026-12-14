@@ -37,14 +37,14 @@ class MinerResults:
         # shortcut: in memory, so a restart costs one extra cycle before a real outage is reported.
         self.rented_missed_last_cycle: dict[str, set[str]] = {}
 
-    def has_scorable_rows(
+    def should_process_miner_answer(
         self,
         payload: MinerJobRequestPayload,
         rented_data: RentedExecutorsResponse | None,
         msg: AcceptSSHKeyRequest,
         executor_id: str | None,
     ) -> bool:
-        # An empty executor list can still produce rows for manual rentals or missing nodes.
+        # Process empty answers too when manual rentals or missing nodes still need rows.
         return bool(
             msg.executors
             or self.has_manual_rental_executors(payload, rented_data)
