@@ -13737,6 +13737,19 @@ async def test_an_unreadable_image_size_stops_the_sizing_before_the_volume():
     ssh.run.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_the_sizing_hands_the_create_the_images_layers_and_size_for_its_reply():
+    # the create sends these back on success and on a refusal, so the backend can size the image's next placement
+    async def read(ssh_client, image, facts):
+        facts.layers, facts.size_bytes = 42, 7 * _GIB
+        return None
+
+    facts = image_flatten_module.ImageDiskFacts()
+    with patch.object(docker_service_module, "flatten_copy_bytes", read):
+        await docker_service_module._flatten_sizing_budget(_node_ssh(""), "sglang", "pod_x", facts)
+    assert (facts.layers, facts.size_bytes) == (42, 7 * _GIB)
+
+
 def test_others_running_counts_only_the_other_customer_creates_on_the_executor():
     registry = docker_service_module._CustomerCreateRegistry()
     own, other = (Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL) for _ in range(2))

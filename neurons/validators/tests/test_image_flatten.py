@@ -929,6 +929,54 @@ async def test_an_existing_copy_needs_no_size_so_an_unreadable_one_does_not_stop
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inspect, version, copy_exit, layers, size",
+    [
+        # overlay2: the inspect Size is the size on disk, whatever the layer count or an existing copy
+        (f"{_GIB24} {_MANY} sha256:abc\noverlay2\n", "29.8.0\n", 1, _MANY, _GIB24),
+        (f"{_GIB24} {_MANY - 1} sha256:abc\noverlay2\n", "29.8.0\n", 1, _MANY - 1, _GIB24),
+        (f"{_GIB24} {_MANY} sha256:abc\noverlay2\n", "29.8.0\n", 0, _MANY, _GIB24),
+        # containerd store before Docker 29.8: the listed size, which counts the unpacked snapshots
+        (f"{_GIB24} {_MANY} sha256:abc\noverlayfs\n", "29.4.3\n", 1, _MANY, "listed"),
+        # containerd store, size not read (few layers, or a copy already there): the layer count alone
+        (f"{_GIB24} {_MANY - 1} sha256:abc\noverlayfs\n", "29.4.3\n", 1, _MANY - 1, None),
+        (f"{_GIB24} {_MANY} sha256:abc\noverlayfs\n", "29.4.3\n", 0, _MANY, None),
+        ("garbage\n", "29.8.0\n", 1, None, None),
+    ],
+)
+async def test_flatten_copy_bytes_reports_the_images_layers_and_size_on_disk(inspect, version, copy_exit, layers, size):
+    # the backend keeps these per image, so the next placement of the image leaves room for its copy
+    async def run(command, **kwargs):
+        if command.startswith("/usr/bin/docker version"):
+            return Mock(stdout=version)
+        if command.startswith("/usr/bin/docker image ls"):
+            return Mock(stdout="sha256:abc 30GB\n")
+        if "--format" in command:
+            return Mock(stdout=inspect)
+        return Mock(exit_status=copy_exit)
+
+    facts = image_flatten.ImageDiskFacts()
+    await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang", facts)
+    expected_size = image_flatten.listed_size_bytes("30GB") if size == "listed" else size
+    assert (facts.layers, facts.size_bytes) == (layers, expected_size)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_size_still_reports_the_layer_count():
+    async def run(command, **kwargs):
+        if command.startswith("/usr/bin/docker version"):
+            raise RuntimeError("ssh")
+        if "--format" in command:
+            return Mock(stdout=f"{_GIB24} {_MANY} sha256:abc\noverlayfs\n")
+        return Mock(exit_status=1)
+
+    facts = image_flatten.ImageDiskFacts()
+    with pytest.raises(image_flatten.FlattenSizeUnreadable):
+        await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang", facts)
+    assert (facts.layers, facts.size_bytes) == (_MANY, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("driver, copies", [("overlay2", 1), ("overlayfs", 2)])
 async def test_the_flattens_own_disk_check_budgets_the_containerd_import_twice(driver, copies):
     # a snapshots-only image (compressed blobs gone) still has Size ~ its unpacked data; the import writes both again

@@ -1139,6 +1139,30 @@
           "default": null,
           "title": "Forwarded At"
         },
+        "image_layers": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Layers"
+        },
+        "image_size_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Size Bytes"
+        },
         "jupyter_url": {
           "anyOf": [
             {
@@ -3197,6 +3221,30 @@
           ],
           "default": null,
           "title": "Forwarded At"
+        },
+        "image_layers": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Layers"
+        },
+        "image_size_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Size Bytes"
         },
         "message_type": {
           "$ref": "#/$defs/ValidatorMessageType",

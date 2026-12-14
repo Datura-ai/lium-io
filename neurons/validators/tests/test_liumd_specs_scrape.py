@@ -461,6 +461,11 @@ def test_normalization_keeps_the_cache_bytes_liumd_counted_as_free():
     assert normalized["hard_disk"] == {"engy_cache_released_gb": 1561, "dphn_cache_released_gb": 590}
 
 
+def test_the_storage_driver_reaches_the_backend_under_its_model_name():
+    # the backend sizes a many-layer image's one-layer copy by it: twice the image on the containerd store
+    assert normalize_liumd_specs({"data_store_driver": "overlayfs"}) == {"docker_storage_driver": "overlayfs"}
+
+
 LIUMD_ONLY_HOST_MEMORY = {
     "hm_kreclaimable_kb": 3000000,
     "hm_sunreclaim_kb": 700000,
