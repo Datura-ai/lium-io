@@ -2887,6 +2887,18 @@
           "default": null,
           "title": "Synthetic Job Score"
         },
+        "sysbox_daemon_down": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sysbox Daemon Down"
+        },
         "tdx_attestation_passed": {
           "anyOf": [
             {
