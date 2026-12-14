@@ -1705,6 +1705,39 @@ def test_the_volume_check_reads_the_files_from_the_host_without_starting_anythin
     assert (done.returncode, done.stdout.strip()) == expected
 
 
+def test_the_volume_check_keeps_only_the_first_listing_line_of_a_large_directory(tmp_path):
+    # the host shell must not hold a directory's whole listing: one line decides, the rest is read and dropped
+    import subprocess
+
+    from services.docker_service import _encrypted_volume_files_check
+
+    root = tmp_path / "lium-cipher"
+    root.mkdir()
+    (root / "gocryptfs.conf").write_bytes(b"x")
+    (root / "gocryptfs.diriv").mkdir()
+    for i in range(3000):
+        (root / "gocryptfs.diriv" / f"e{i}").write_bytes(b"")
+    fake = tmp_path / "docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  inspect) echo /lium-cipher ;;\n"
+        f'  cp) f=${{3##*/}}; tar -h -cf - -C "{root}" "$f" ;;\n'
+        "esac\n"
+    )
+    fake.chmod(0o755)
+    cmd = _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", str(fake))
+
+    done = subprocess.run(
+        ["sh", "-c", cmd.replace('echo "$r"', "echo \"$r\"; printf '%s\\n' \"$l\" | wc -l")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert (done.returncode, done.stdout.split()) == (0, ["missing:", "gocryptfs.diriv", "1"])
+
+
 def test_the_volume_check_reads_both_files_only_on_a_pod_with_the_cipher_mount():
     from services.docker_service import _encrypted_volume_files_check
 

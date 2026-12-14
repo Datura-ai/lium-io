@@ -2387,8 +2387,9 @@ def _encrypted_volume_files_check(container: str) -> str:
         "e=$(mktemp) || exit 4; trap 'rm -f \"$e\"' EXIT; r=missing:; for f in gocryptfs.conf gocryptfs.diriv; do "
         # -L: gocryptfs follows a link at mount, so a link to nothing is a missing file. The stream is a tar (with PAX
         # headers when Go needs them): tar lists it, and gocryptfs reads only a regular file ('-' starting the listing's
-        # first entry). The whole listing is kept: cutting it short would break the pipe under a directory's copy
-        f"l=$(/usr/bin/docker cp -L {name}:{_LIUM_CIPHER_MOUNT}/$f - 2>\"$e\" | tar -tvf - 2>/dev/null); "
+        # first entry). awk reads the whole listing but keeps only that entry: a directory's copy is drained, never cut
+        # short (a broken pipe), and the host shell holds one line however many entries the pod put there
+        f"l=$(/usr/bin/docker cp -L {name}:{_LIUM_CIPHER_MOUNT}/$f - 2>\"$e\" | tar -tvf - 2>/dev/null | awk 'NR == 1'); "
         "if grep -qe 'Could not find the file' -e 'No such container:path' \"$e\"; then r=\"$r $f\"; "
         "elif [ -s \"$e\" ] || [ -z \"$l\" ]; then exit 4; "
         "else case \"$l\" in -*) ;; *) r=\"$r $f\";; esac; fi; done; echo \"$r\""
