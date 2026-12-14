@@ -2362,6 +2362,34 @@ class _ParkedLayerUnreadable(Exception):
     """The parked layer has no readable upper dir (a container already stopped on the containerd store)."""
 
 
+class EncryptedVolumeNotRemountable(Exception):
+    """The running pod's encrypted volume lacks a file gocryptfs reads only at mount: once an edit or reboot stopped the
+    pod, neither the replacement nor the undo could mount it again, so the park refuses first. ``renter_sentence`` is
+    the wire `msg`, like ContainerKilledDuringBootstrap's."""
+
+    def __init__(self, missing: list[str]):
+        self.renter_sentence = (
+            f"This pod's encrypted volume is missing {' and '.join(missing)}, so it could not be mounted again after a "
+            "restart. The edit or reboot was refused and your running pod was left untouched"
+        )
+        super().__init__(f"[park_current_container] {self.renter_sentence}")
+
+
+def _encrypted_volume_files_check(container: str) -> str:
+    """Prints `plain` for a pod without an encrypted volume, else `missing:` followed by the files a remount needs that
+    are gone from the running pod's ciphertext dir (none: nothing after the colon)."""
+    name = shlex.quote(container)
+    in_pod = (
+        f"r=missing:; for f in gocryptfs.conf gocryptfs.diriv; do [ -f {_LIUM_CIPHER_MOUNT}/$f ] || r=\"$r $f\"; done; "
+        'echo "$r"'
+    )
+    return (
+        f"m=$(/usr/bin/docker inspect --format '{{{{range .Mounts}}}}{{{{println .Destination}}}}{{{{end}}}}' {name}) "
+        f"|| exit 3; printf '%s\\n' \"$m\" | grep -qxF {_LIUM_CIPHER_MOUNT} || {{ echo plain; exit 0; }}; "
+        f"/usr/bin/docker exec -u 0 {name} sh -c {shlex.quote(in_pod)}"
+    )
+
+
 class _EditSwap:
     """DAH-2740: keep the customer's container until its replacement runs, so a failed edit can be undone.
 
@@ -2552,6 +2580,9 @@ class _EditSwap:
             if self.was_mounted is None and self.plaintext_path:
                 # unknown, an undo could not tell whether to remount the workspace: the running pod stays as it is
                 raise Exception("[park_current_container] the pod's volume mount could not be read; the pod was left as it was")
+            if self.was_mounted:
+                # the stop below drops the live mount: only a volume that can be mounted again may be stopped
+                await self._refuse_unless_volume_remountable()
         # a recovered kept container is recorded again too: its earlier edit's record may have expired
         if self.redis is not None and self.executor_id:
             self.parked_record_key = f"{EDIT_PARKED_CONTAINER_PREFIX}{self.executor_id}:{parked}"
@@ -2642,6 +2673,20 @@ class _EditSwap:
         )
         out = (read.stdout or "").strip() if read.exit_status == 0 else ""
         return {"mounted": True, "unmounted": False}.get(out)
+
+    async def _refuse_unless_volume_remountable(self) -> None:
+        """Raise before the stop when the running pod's encrypted volume could not be mounted again, or is unreadable."""
+        read = await self._run(_encrypted_volume_files_check(self.container_name))
+        out = (read.stdout or "").strip() if read.exit_status == 0 else ""
+        if out == "plain":
+            return
+        if not out.startswith("missing:"):
+            raise Exception(
+                "[park_current_container] the pod's encrypted volume could not be checked; the pod was left as it was"
+            )
+        missing = out.removeprefix("missing:").split()
+        if missing:
+            raise EncryptedVolumeNotRemountable(missing)
 
     async def _rename_aside(self, container_id: str, parked: str) -> None:
         """Rename the pod to ``parked``. A failed or timed-out rename may still have been applied: the name Docker
@@ -14430,6 +14475,7 @@ class DockerService:
                         (
                             ContainerKilledDuringBootstrap,
                             DockerLoginFailed,
+                            EncryptedVolumeNotRemountable,
                             ImageFlattenRefused,
                             RequestedCapabilityUnavailable,
                         ),
