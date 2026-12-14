@@ -1624,42 +1624,68 @@ async def test_the_refused_edit_tells_the_renter_which_file_is_missing(svc, monk
 
 
 _NOT_FOUND = "Error response from daemon: Could not find the file /lium-cipher/$f in container pod"
+_BOTH = {"gocryptfs.conf": "file", "gocryptfs.diriv": "file"}
 
 
 @pytest.mark.parametrize(
-    ("missing", "dangling", "cp_error", "expected"),
+    ("cipher_dir", "cp_error", "expected"),
     [
-        ((), (), "", (0, "missing:")),
-        (("gocryptfs.conf",), (), "", (0, "missing: gocryptfs.conf")),
-        (("gocryptfs.diriv",), (), "", (0, "missing: gocryptfs.diriv")),
+        (_BOTH, "", (0, "missing:")),
+        ({"gocryptfs.diriv": "file"}, "", (0, "missing: gocryptfs.conf")),
+        ({"gocryptfs.conf": "file"}, "", (0, "missing: gocryptfs.diriv")),
         # a link to nothing copies fine as a link; gocryptfs follows it at mount and finds no file
-        ((), ("gocryptfs.conf",), "", (0, "missing: gocryptfs.conf")),
+        ({**_BOTH, "gocryptfs.conf": "dangling"}, "", (0, "missing: gocryptfs.conf")),
+        # a directory (or a link to one) copies fine too; gocryptfs cannot read it as its file
+        ({**_BOTH, "gocryptfs.conf": "dir"}, "", (0, "missing: gocryptfs.conf")),
+        ({**_BOTH, "gocryptfs.diriv": "dir_link"}, "", (0, "missing: gocryptfs.diriv")),
         # Docker CLIs before 20.10 print "No such container:path" instead of the daemon's "Could not find the file"
-        ((), (), "Error: No such container:path: pod_abc:/lium-cipher/gocryptfs.conf", (0, "missing: gocryptfs.conf gocryptfs.diriv")),
+        (_BOTH, "Error: No such container:path: pod_abc:/lium-cipher/gocryptfs.conf", (0, "missing: gocryptfs.conf gocryptfs.diriv")),
         # any other error is no answer: the park refuses as unchecked, never as missing
-        ((), (), "Error response from daemon: dial unix docker.sock: connect: timed out", (4, "")),
+        (_BOTH, "Error response from daemon: dial unix docker.sock: connect: timed out", (4, "")),
     ],
-    ids=["both_present", "conf_missing", "diriv_missing", "dangling_conf_link", "old_cli_wording", "other_error"],
+    ids=[
+        "both_present",
+        "conf_missing",
+        "diriv_missing",
+        "dangling_conf_link",
+        "conf_is_directory",
+        "diriv_is_link_to_directory",
+        "old_cli_wording",
+        "other_error",
+    ],
 )
 def test_the_volume_check_reads_the_files_from_the_host_without_starting_anything_in_the_pod(
-    tmp_path, missing, dangling, cp_error, expected
+    tmp_path, cipher_dir, cp_error, expected
 ):
-    # run against a docker stand-in: `docker cp` answers per file like dockerd (a dangling link is found only when
-    # followed), and `docker exec` fails the way it does on a paused or pids-exhausted pod
+    # run against a docker stand-in over a real ciphertext dir: `docker cp` streams it with tar like dockerd (-L follows
+    # links, a path that is not there answers "Could not find the file"), and `docker exec` fails the way it does on a
+    # paused or pids-exhausted pod
     import subprocess
 
     from services.docker_service import _encrypted_volume_files_check
 
+    root = tmp_path / "lium-cipher"
+    root.mkdir()
+    for name, kind in cipher_dir.items():
+        if kind == "file":
+            (root / name).write_bytes(b"x")
+        elif kind == "dir":
+            (root / name).mkdir()
+        elif kind == "dir_link":
+            (tmp_path / "elsewhere").mkdir()
+            (root / name).symlink_to(tmp_path / "elsewhere")
+        else:
+            (root / name).symlink_to(root / "nowhere")
     fake = tmp_path / "docker"
     fake.write_text(
         "#!/bin/sh\n"
         'case "$1" in\n'
         "  inspect) echo /lium-cipher ;;\n"
-        '  cp) if [ "$2" = -L ]; then follow=1; src=$3; else follow=; src=$2; fi; f=${src##*/}\n'
-        f'      for m in {" ".join(missing)}; do [ "$f" = "$m" ] && {{ echo "{_NOT_FOUND}" >&2; exit 1; }}; done\n'
-        f'      for d in {" ".join(dangling)}; do [ "$f" = "$d" ] && [ -n "$follow" ] && {{ echo "{_NOT_FOUND}" >&2; exit 1; }}; done\n'
-        + (f'      echo "{cp_error}" >&2; exit 1 ;;\n' if cp_error else "      exit 0 ;;\n")
-        + '  exec) echo "cannot exec in a paused container" >&2; exit 1 ;;\n'
+        '  cp) if [ "$2" = -L ]; then h=-h; src=$3; else h=; src=$2; fi; f=${src##*/}\n'
+        + (f'      echo "{cp_error}" >&2; exit 1\n' if cp_error else "")
+        + f'      [ -e "{root}/$f" ] || {{ [ -z "$h" ] && [ -L "{root}/$f" ]; }} || {{ echo "{_NOT_FOUND}" >&2; exit 1; }}\n'
+        f'      tar $h -cf - -C "{root}" "$f" ;;\n'
+        '  exec) echo "cannot exec in a paused container" >&2; exit 1 ;;\n'
         "esac\n"
     )
     fake.chmod(0o755)
