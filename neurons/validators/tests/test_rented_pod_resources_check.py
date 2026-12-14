@@ -5,6 +5,7 @@ failed; an inability to measure never fails."""
 from __future__ import annotations
 
 import json
+import tracemalloc
 from types import SimpleNamespace
 from unittest.mock import ANY, patch
 
@@ -13,6 +14,7 @@ import pytest
 from neurons.validators.src.services.task.checks.rented_pod_resources import (
     _INIT_READ_SCRIPT,
     RentedPodResourcesCheck,
+    _numa_memory,
     pod_verdict_updates,
 )
 from neurons.validators.src.services.task.messages import RentedPodResourcesMessages as Msg
@@ -156,6 +158,18 @@ async def test_memory_cut_below_the_deployment_fails(context_factory, memory, me
     result = await _run(_ctx(context_factory, ssh))
     assert _findings(result) == findings
     assert result.passed is (not findings)
+
+
+def test_a_huge_host_mems_range_is_not_expanded():
+    tracemalloc.start()
+    try:
+        assert _numa_memory("0-3000000", FOUR_NODES) is None
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 2**20
+    assert _numa_memory("0-99999999999", FOUR_NODES) is None
+    assert _numa_memory("1-2", FOUR_NODES) == 2 * 65000000 * 1024
 
 
 @pytest.mark.asyncio

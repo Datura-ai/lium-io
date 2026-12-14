@@ -338,8 +338,13 @@ def _numa_memory(mems: str, nodes: str) -> int | None:
         low, _, high = part.partition("-")
         if not low.isdigit() or (high and not high.isdigit()):
             return None
-        allowed.update(range(int(low), int(high or low) + 1))
-    if not allowed or not allowed <= total_kb.keys():
+        low, high = int(low), int(high or low)
+        # the host writes the range: filter the nodes it listed, never expand the range itself
+        listed = {n for n in total_kb if low <= n <= high}
+        if len(listed) != high - low + 1:
+            return None  # a node the host did not list
+        allowed |= listed
+    if not allowed:
         return None
     return sum(total_kb[n] for n in allowed) * 1024
 
