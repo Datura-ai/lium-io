@@ -262,6 +262,9 @@ class PodStatesReport(ValidatorMessage):
     chunk_index: int = pydantic.Field(ge=0)
     chunk_total: int = pydantic.Field(ge=1)
     pod_states: list[PodContainerState] = pydantic.Field(min_length=1, max_length=POD_STATES_MAX_ITEMS)
+    # The same check start as the cycle's `ExecutorSpecRequest.check_started_at`, so the states are dated by the
+    # check that saw them, not by the batch. None from a publisher that predates the field.
+    check_started_at: datetime | None = None
 
 
 @VALIDATOR_MESSAGES.register

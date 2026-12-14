@@ -164,6 +164,8 @@ class PodStatesReport(BaseValidatorRequest):
     chunk_index: int = pydantic.Field(ge=0)
     chunk_total: int = pydantic.Field(ge=1)
     pod_states: list[PodContainerState] = pydantic.Field(min_length=1, max_length=POD_STATES_MAX_ITEMS)
+    # the spec's own check_started_at, so the backend dates these states by the check that saw them, not the batch
+    check_started_at: datetime | None = None
 
 
 class ResumedCreatesReport(BaseValidatorRequest):

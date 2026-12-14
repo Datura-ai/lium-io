@@ -1643,6 +1643,9 @@ class MinerService:
                         "chunk_index": index,
                         "chunk_total": len(chunks),
                         "pod_states": [state.model_dump(mode="json") for state in chunk],
+                        "check_started_at": (
+                            result.check_started_at.isoformat() if result.check_started_at else None
+                        ),
                         "sent_at": time.time(),
                     },
                 )

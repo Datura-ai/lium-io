@@ -596,6 +596,7 @@ class ComputeClient:
                             chunk_index=data["chunk_index"],
                             chunk_total=data["chunk_total"],
                             pod_states=data["pod_states"],
+                            check_started_at=data.get("check_started_at"),
                             sent_at=data.get("sent_at"),
                         )
 
