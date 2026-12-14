@@ -137,6 +137,11 @@ class RentalDockerConnectionError(RuntimeError):
     """Raised when Docker SDK over SSH cannot be constructed safely."""
 
 
+class HostDockerUnresponsive(RentalDockerConnectionError):
+    """The host's dockerd gave no answer over a live SSH session (its version request at connect, or a
+    `docker version` once a filler's rm timed out): a host fault, never retried on the same host."""
+
+
 class ContainerCreateRefused(Exception):
     """Raised by a run spec's `before_create` (nothing was created; on the resume after a dropped create, created
     and never started), `before_start` or `before_start_call` (created, never started)."""
@@ -1760,6 +1765,8 @@ class RentalDockerSdkClientFactory:
             try:
                 try:
                     api_client = await create()
+                except HostDockerUnresponsive:
+                    raise
                 except Exception as exc:
                     # the client asks the daemon for its version: a drop there costs one more
                     # connect (nothing on the host has changed yet), never a third
@@ -1778,6 +1785,8 @@ class RentalDockerSdkClientFactory:
                         )
                     )
                     api_client = await create()
+            except HostDockerUnresponsive:
+                raise
             except Exception as exc:
                 raise RentalDockerConnectionError(
                     _wrap_error_message("Docker SDK client construction failed", exc)
@@ -2042,12 +2051,35 @@ def _create_docker_api_client_with_rental_ssh_adapter(
             # same errors as before (paramiko's own auth/connect failure), just outside the lock
             adapter.connect_deferred()
         if resolve_version:
-            api_client._version = api_client._retrieve_server_version()
+            try:
+                api_client._version = api_client._retrieve_server_version()
+            except Exception as exc:
+                if isinstance(adapter, adapter_class) and _daemon_gave_no_answer(adapter, exc):
+                    raise HostDockerUnresponsive(
+                        f"the host's Docker daemon did not answer its version request: {_error_text(exc)}"
+                    ) from exc
+                raise
     except BaseException:
         with suppress(Exception):
             api_client.close()
         raise
     return api_client
+
+
+def _daemon_gave_no_answer(adapter, exc: BaseException) -> bool:
+    # the SSH session is still up and the failure is not the channel's: the request reached
+    # `docker system dial-stdio` and dockerd did not answer it within the client's timeout, or is down
+    import paramiko
+
+    transport = adapter.ssh_client.get_transport() if adapter.ssh_client else None
+    return (
+        transport is not None
+        and transport.is_active()
+        and not any(
+            isinstance(item, (paramiko.SSHException, RentalDockerTransportDropped))
+            for item in _iter_exception_chain(exc)
+        )
+    )
 
 
 # The Docker SDK SSH session idles through a long build, so it needs a keepalive.

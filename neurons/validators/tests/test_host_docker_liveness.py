@@ -1,20 +1,26 @@
-"""A customer create asks the host's dockerd for its version first, and fails at once when it does not answer.
+"""A customer create whose host dockerd gives no answer fails at once as the host's fault.
 
-A hung dockerd answered nothing, yet the create went on to remove the fillers and pull the image, each waiting on
-the daemon for minutes before the create failed. The liveness read is the create's first daemon call: on no answer
-the create fails at `host_docker_unresponsive`, before any filler removal or pull, and the node is held until a
-rental probe passes (the existing host-fault path).
+Two places ask the daemon. The Docker SDK connect already asks it for its version (`/version`, under the client's own
+timeout) before the create uses the host: no answer over a live SSH session now raises HostDockerUnresponsive, not
+retried on the same host. A filler rm that times out asks `docker version` before the stuck-filler probe and re-list:
+a daemon that stopped answering mid-removal fails the create the same way, instead of at the removal's deadline.
+Either way the create fails at `host_docker_unresponsive`, and the node is held until a rental probe passes (the
+existing host-fault path).
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, Mock
 
+import docker
+import paramiko
 import pytest
 
-from payload_models.payloads import ContainerCreated, FailedContainerRequest, WorkloadKind
+from payload_models.payloads import FailedContainerRequest, WorkloadKind
 from test_deploy_optimizations import _docker_client, _patch_happy, _payload, _run, _ssh_client, _ssh_result
+from test_rental_docker_ssh_channel_pool import BASE_URL, _close_at_once, _FakeDockerHost, _FakeSSHClient
 
 import services.docker_service as ds_module
 from services.docker_service import (
@@ -23,13 +29,13 @@ from services.docker_service import (
     RENTAL_PROBE_FAILED_PREFIX,
     DockerService,
 )
+from services.rental_docker_sdk import (
+    HostDockerUnresponsive,
+    RentalDockerSdkClientFactory,
+    _create_docker_api_client_with_rental_ssh_adapter,
+)
 
 pytestmark = pytest.mark.real_docker_liveness
-
-
-@pytest.fixture(autouse=True)
-def _short_liveness_bound(monkeypatch):
-    monkeypatch.setattr(ds_module, "HOST_DOCKER_LIVENESS_TIMEOUT_SECONDS", 0.05)
 
 
 @pytest.fixture
@@ -46,25 +52,121 @@ def svc():
     return DockerService(ssh_service=Mock(), redis_service=redis, attestation_service=Mock())
 
 
-def _host(svc, monkeypatch, docker_version):
-    # a customer create on a host whose `docker version` is answered by `docker_version(cmd)`
-    ssh_client = _ssh_client(inspect_exit=1)  # image not on the host: the create would pull it
-    _patch_happy(svc, monkeypatch, ssh_client)
-    removal = AsyncMock(
-        return_value=ds_module.FillerRemovalAtSshConnect(
-            listed_id_by_filler_name={}, removed_cleanly_without_volume_rm=False
-        )
+def _assert_held_as_host_fault(svc, result):
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == HOST_DOCKER_UNRESPONSIVE_STEP
+    # the existing host-fault hold: the node scores 0 until a rental probe passes on it
+    key, value = svc.redis_service.set.await_args.args
+    assert key == f"{RENTAL_PROBE_FAILED_PREFIX}:{result.executor_id}"
+    assert value.endswith(HOST_DOCKER_UNRESPONSIVE_STEP)
+
+
+# --- the SDK connect's version request ---
+
+
+class _SilentDaemonHost(_FakeDockerHost):
+    """The SSH session and its channels are fine; dockerd behind `dial-stdio` never answers (hung) or is gone."""
+
+    def __init__(self, *, gone: bool):
+        super().__init__("silent-daemon")
+        self._gone = gone
+        self._released = threading.Event()
+
+    def _serve(self, daemon_end, channel_number):
+        if self._gone:
+            _close_at_once(daemon_end)
+            return
+        daemon_end.recv(65536)
+        self._released.wait(timeout=10)
+
+    def close(self):
+        self._released.set()
+        super().close()
+
+
+class _ChannelRefusingHost(_FakeDockerHost):
+    def open_session(self, timeout=None):
+        raise paramiko.SSHException("Timeout opening channel.")
+
+
+def _build(monkeypatch, tmp_path, host):
+    monkeypatch.setattr(paramiko, "SSHClient", lambda: _FakeSSHClient(host))
+    return _create_docker_api_client_with_rental_ssh_adapter(
+        docker_module=docker,
+        key_path=tmp_path / "id_executor",
+        known_hosts_path=tmp_path / "known_hosts",
+        base_url=BASE_URL,
+        version=None,
+        timeout=0.2,
+        use_ssh_client=False,
     )
-    monkeypatch.setattr(svc, "remove_fillers_at_ssh_connect", removal)
-    default_run = ssh_client.run.side_effect
 
-    async def run(cmd, *args, **kwargs):
-        if cmd == HOST_DOCKER_LIVENESS_COMMAND:
-            return await docker_version(cmd)
-        return default_run(cmd, *args, **kwargs)
 
-    ssh_client.run.side_effect = run
-    return ssh_client, removal
+@pytest.mark.parametrize("gone", [False, True], ids=["hung", "gone"])
+def test_a_daemon_that_does_not_answer_the_connects_version_request_is_a_host_fault(monkeypatch, tmp_path, gone):
+    host = _SilentDaemonHost(gone=gone)
+    try:
+        with pytest.raises(HostDockerUnresponsive, match="did not answer its version request"):
+            _build(monkeypatch, tmp_path, host)
+    finally:
+        host.close()
+
+
+def test_a_channel_the_ssh_session_does_not_open_is_not_the_daemons_fault(monkeypatch, tmp_path):
+    host = _ChannelRefusingHost("no-channel")
+    with pytest.raises(Exception) as raised:
+        _build(monkeypatch, tmp_path, host)
+    assert not isinstance(raised.value, HostDockerUnresponsive)
+
+
+@pytest.mark.asyncio
+async def test_the_connect_does_not_retry_a_silent_daemon(tmp_path):
+    builds = []
+
+    def api_client_factory(**kwargs):
+        builds.append(kwargs)
+        # what the version request raises from the real build; a read timeout under it would read as a transport drop
+        raise HostDockerUnresponsive("the host's Docker daemon did not answer its version request: Read timed out")
+
+    factory = RentalDockerSdkClientFactory(api_client_factory=api_client_factory)
+    executor_info = Mock(address="203.0.113.10", ssh_port=2222, ssh_username="root", ssh_host_key="ssh-ed25519 AAAA")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("services.rental_docker_sdk.require_rental_docker_ssh_host_key", lambda info: "ssh-ed25519 AAAA")
+        patch.setattr("services.rental_docker_sdk.resolve_node_host", AsyncMock(return_value=[]))
+        patch.setattr("services.rental_docker_sdk._build_known_hosts_text", lambda **kwargs: "")
+        patch.setattr("services.rental_docker_sdk._validate_paramiko_known_hosts", lambda path: None)
+        with pytest.raises(HostDockerUnresponsive):
+            async with factory.connect(executor_info=executor_info, private_key="key"):
+                pass
+    assert len(builds) == 1
+
+
+class _SilentDaemonFactory:
+    def connect(self, *, executor_info, private_key):
+        return self
+
+    async def __aenter__(self):
+        raise HostDockerUnresponsive("the host's Docker daemon did not answer its version request: Read timed out")
+
+    async def __aexit__(self, *exc):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_create_whose_daemon_does_not_answer_the_connect_fails_at_once_as_a_host_fault(svc, monkeypatch):
+    ssh_client = _ssh_client(inspect_exit=1)
+    _patch_happy(svc, monkeypatch, ssh_client)
+    svc.rental_docker_client_factory = _SilentDaemonFactory()
+
+    result = await _run(svc, _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL))
+
+    _assert_held_as_host_fault(svc, result)
+    svc.clean_existing_containers.assert_not_awaited()
+
+
+# --- a daemon that stops answering during filler removal ---
+
+_FILLER_ID = "f" * 64
 
 
 async def _hangs(cmd):
@@ -76,33 +178,47 @@ async def _answers(cmd):
 
 
 @pytest.mark.asyncio
-async def test_a_hung_dockerd_fails_the_create_before_filler_removal_and_pull(svc, monkeypatch):
-    _, removal = _host(svc, monkeypatch, _hangs)
+async def test_a_dockerd_that_hangs_during_filler_removal_fails_the_create_at_once(svc, monkeypatch):
+    # the connect's version request was answered (the fake SDK client); then the filler's rm never returns
+    monkeypatch.setattr(ds_module, "_FILLER_ONLY_RM_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_RELIST_SECONDS", 0.01)
+    # a deadline far past the read's bound: a create that waits for it fails the wait_for below
+    monkeypatch.setattr(ds_module, "_CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS", 30.0)
+    ssh_client = _ssh_client(inspect_exit=0)  # image present: the fillers go at SSH connect
+    _patch_happy(svc, monkeypatch, ssh_client)
+    default_run = ssh_client.run.side_effect
+    versions_asked = 0
 
-    result = await _run(svc, _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL))
+    async def run(cmd, *args, **kwargs):
+        nonlocal versions_asked
+        if cmd == HOST_DOCKER_LIVENESS_COMMAND:
+            versions_asked += 1
+            return await _hangs(cmd)
+        if cmd == ds_module.DOCKER_PS_ALL_NAMES_IDS_CMD:
+            return _ssh_result(stdout=f"filler_stuck {_FILLER_ID}\n")
+        if "docker rm -fv" in cmd and _FILLER_ID in cmd:
+            await asyncio.Event().wait()
+        return default_run(cmd, *args, **kwargs)
 
-    assert isinstance(result, FailedContainerRequest)
-    assert result.failure_step == HOST_DOCKER_UNRESPONSIVE_STEP
-    removal.assert_not_awaited()
+    ssh_client.run.side_effect = run
+
+    # its volume kept (the renter's), so the filler-only rm bound applies
+    payload = _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL, active_volume_names=["volume_stuck"])
+
+    result = await asyncio.wait_for(_run(svc, payload), timeout=10)
+
+    _assert_held_as_host_fault(svc, result)
+    assert versions_asked == 1
     assert _docker_client(svc).pulled_images == []
-    svc.clean_existing_containers.assert_not_awaited()
-    # the existing host-fault hold: the node scores 0 until a rental probe passes on it
-    key, value = svc.redis_service.set.await_args.args
-    assert key == f"{RENTAL_PROBE_FAILED_PREFIX}:{result.executor_id}"
-    assert value.endswith(HOST_DOCKER_UNRESPONSIVE_STEP)
 
 
 @pytest.mark.asyncio
-async def test_a_dockerd_that_answers_changes_nothing(svc, monkeypatch):
-    ssh_client, _ = _host(svc, monkeypatch, _answers)
+async def test_a_live_daemon_leaves_a_slow_removal_to_the_stuck_filler_handling(svc, monkeypatch):
+    ssh_client = _ssh_client()
+    ssh_client.run.side_effect = lambda cmd, *a, **k: _ssh_result(exit_status=0, stdout="27.3.1\n")
 
-    result = await _run(svc, _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL))
-
-    assert isinstance(result, ContainerCreated)
-    # a create that pulls removes the fillers in its cleanup step after the pull
-    assert _docker_client(svc).pulled_images
-    svc.clean_existing_containers.assert_awaited()
-    assert [c.args[0] for c in ssh_client.run.await_args_list].count(HOST_DOCKER_LIVENESS_COMMAND) == 1
+    await DockerService._require_host_docker_answers(ssh_client)
 
 
 @pytest.mark.asyncio
@@ -117,15 +233,5 @@ async def test_a_daemon_that_is_down_or_answers_nothing_is_refused(answer):
     ssh_client = _ssh_client()
     ssh_client.run.side_effect = lambda cmd, *a, **k: answer
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(HostDockerUnresponsive):
         await DockerService._require_host_docker_answers(ssh_client)
-
-
-@pytest.mark.asyncio
-async def test_a_filler_create_does_not_read_the_daemon(svc, monkeypatch):
-    ssh_client, _ = _host(svc, monkeypatch, _hangs)
-
-    result = await _run(svc, _payload(workload_kind=WorkloadKind.FILLER))
-
-    assert not isinstance(result, FailedContainerRequest) or result.failure_step != HOST_DOCKER_UNRESPONSIVE_STEP
-    assert HOST_DOCKER_LIVENESS_COMMAND not in [c.args[0] for c in ssh_client.run.await_args_list]

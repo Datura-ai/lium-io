@@ -195,8 +195,8 @@ def pod_ssh_answers_on_create_path(request):
 
 
 @pytest.fixture(autouse=True)
-def host_docker_answers_on_create_path(request):
-    """A customer create first asks the host's dockerd for its version; the fake hosts answer no `docker version`.
+def host_docker_answers_on_stuck_filler_removal(request):
+    """A filler rm that times out asks the host's dockerd for its version; the fake hosts answer no `docker version`.
     test_host_docker_liveness.py covers the read itself (marker real_docker_liveness)."""
     if request.node.get_closest_marker("real_docker_liveness"):
         yield None
