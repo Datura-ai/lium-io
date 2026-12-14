@@ -1998,11 +1998,57 @@ def test_accepted_command_ids_are_kept_only_as_long_as_their_answer(monkeypatch)
     client = _client(_redis_service())
     now = [1000.0]
     monkeypatch.setattr(compute_client.time, "monotonic", lambda: now[0])
+    ttl = compute_client.settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
     client._note_accepted_command("old")
-    now[0] += compute_client.settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS + 1
+    client._note_accepted_command("long build")
+    client._end_accepted_command("old")
+    now[0] += ttl + 1
     client._note_accepted_command("new")
 
-    assert list(client.accepted_command_ids) == ["new"]
+    assert list(client.accepted_command_ids) == ["long build", "new"]  # still running past the TTL: kept
+
+    client._end_accepted_command("long build")
+    now[0] += ttl - 1
+    client._note_accepted_command("newer")
+    assert "long build" in client.accepted_command_ids  # its answer still lives
+    now[0] += 2
+    client._note_accepted_command("newest")
+    assert "long build" not in client.accepted_command_ids
+
+
+def test_a_copy_that_ends_first_does_not_end_the_record_of_a_run_still_going(monkeypatch) -> None:
+    from clients import compute_client
+
+    client = _client(_redis_service())
+    now = [1000.0]
+    monkeypatch.setattr(compute_client.time, "monotonic", lambda: now[0])
+    client._note_accepted_command("cmd-1")
+    client._note_accepted_command("cmd-1")  # a resend while the original runs
+    client._end_accepted_command("cmd-1")
+    now[0] += compute_client.settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS + 1
+    client._note_accepted_command("other")
+
+    assert "cmd-1" in client.accepted_command_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dispatch_record", ["written", "never written"])
+async def test_a_command_run_is_stamped_ended_when_its_driver_ends(monkeypatch, dispatch_record) -> None:
+    """The end is stamped however the run ends, including the create given up because its dispatch was never recorded."""
+    from clients import compute_client
+
+    monkeypatch.setattr(compute_client, "CREATE_DISPATCH_RECORD_RETRY_DELAYS", ())
+    client = _client(_redis_service())
+    client.lock = asyncio.Lock()
+    client.draining = False
+    client.miner_driver = AsyncMock()
+    client._accept_create_dispatch = AsyncMock(return_value=dispatch_record == "written")
+
+    await client.handle_message(_create_request().model_dump_json())
+    await asyncio.gather(*client.in_flight_drivers, return_exceptions=True)
+    await asyncio.sleep(0)
+
+    assert client.accepted_command_ids["cmd-1"][0] == 0
 
 
 @pytest.mark.asyncio

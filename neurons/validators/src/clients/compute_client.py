@@ -243,7 +243,7 @@ class ComputeClient:
         self.in_flight_drivers: set[asyncio.Task] = set()
         # command_id -> when this process accepted it (kept after it finishes, for the answer's lifetime): during the
         # drain, a command accepted here is answered only by its own run, whether still queued, running or done
-        self.accepted_command_ids: dict[str, float] = {}
+        self.accepted_command_ids: dict[str, tuple[int, float]] = {}  # command id -> (runs still going, last end)
         # a reply popped from the queue whose send has not ended
         self.is_reply_being_sent = False
         # set by a rollout's SIGTERM: storage operations arriving now are left to the new leader (DAH-7696)
@@ -1054,6 +1054,9 @@ class ComputeClient:
                 else:
                     driver = self._accept_then_drive(job_request, accepted_ns, driver)
             task = asyncio.create_task(driver)
+            if job_request.command_id:
+                # every end of the run passes here: miner_driver's own end, a create given up or cancelled before it ran
+                task.add_done_callback(lambda _t, cid=job_request.command_id: self._end_accepted_command(cid))
             self.track_in_flight_driver(task)
             await self.miner_drivers.put(task)
             return
@@ -1153,13 +1156,20 @@ class ComputeClient:
         return miner.axon_info
 
     def _note_accepted_command(self, command_id: str) -> None:
-        """Recorded at acceptance, before any await, and kept as long as Redis keeps its answer: then a resend
-        whose state read fails during the drain is known to be this process's own, from queued through done."""
-        now = time.monotonic()
-        horizon = now - settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
-        for old in [cid for cid, at in self.accepted_command_ids.items() if at < horizon]:
+        """Recorded at acceptance, before any await, and kept while any run of it lasts and then as long as Redis
+        keeps its answer: then a resend whose state read fails during the drain is known to be this process's own,
+        from queued through done, however long the run takes."""
+        horizon = time.monotonic() - settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+        for old in [cid for cid, (live, ended) in self.accepted_command_ids.items() if not live and ended < horizon]:
             del self.accepted_command_ids[old]
-        self.accepted_command_ids[command_id] = now
+        live, _ = self.accepted_command_ids.get(command_id, (0, 0.0))
+        self.accepted_command_ids[command_id] = (live + 1, 0.0)
+
+    def _end_accepted_command(self, command_id: str) -> None:
+        """Stamped when a run ends, however it ends: its answer lives from then on."""
+        if command_id in self.accepted_command_ids:
+            live, _ = self.accepted_command_ids[command_id]
+            self.accepted_command_ids[command_id] = (live - 1, time.monotonic())
 
     async def miner_driver(self, job_request: BaseServerRequest):
         if not job_request.command_id:
