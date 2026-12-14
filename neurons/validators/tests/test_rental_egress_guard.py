@@ -1879,6 +1879,31 @@ def test_a_forward_its_iptables_cannot_list_still_gets_the_drops(tmp_path, docke
         assert [_verdict(state, bridge, "DOCKER-USER") for bridge in bridges] == ["DROP", "DROP"]
 
 
+@pytest.mark.parametrize("both_jumped", [False, True], ids=["repeat-apply", "both-chains-jumped"])
+def test_a_repeat_apply_on_an_unlistable_forward_never_rebuilds_the_chain_in_force(tmp_path, both_jumped):
+    """With FORWARD unlistable, the chain to rebuild is the one FORWARD does not jump to: the one in force keeps its
+    drops until the other is hooked; when both are jumped to, neither is touched and the apply fails."""
+    env, state = _stub_host(tmp_path, _FORWARD_UNLISTABLE)
+    (state / "FORWARD").write_text("DOCKER-USER\nACCEPT\n")
+    script = link_local_drop_script("br-0123456789ab", [])
+    subprocess.run(["sh", "-c", script], env=env, check=True, capture_output=True)
+    first, second = rental_egress.FORWARD_CHAINS
+    assert (state / "FORWARD").read_text().splitlines()[0] == first
+    if both_jumped:
+        (state / "FORWARD").write_text(f"{first}\n{second}\nDOCKER-USER\nACCEPT\n")
+    in_force = (state / first).read_text()
+
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+
+    if both_jumped:
+        assert done.returncode != 0 and "chain in force unknown" in done.stderr
+        assert (state / first).read_text() == in_force
+        return
+    assert done.returncode == 0, done.stderr
+    assert (state / "FORWARD").read_text().splitlines() == [second, "DOCKER-USER", "ACCEPT"]
+    assert _verdict(state, "br-0123456789ab") == "DROP"
+
+
 # iptables-nft 1.8.7 lists a chain that does not exist as an incompatible one
 _LISTS_MISSING_AS_INCOMPATIBLE = (
     'case "$op" in -L|-S) [ -n "$chain" ] && [ "$chain" != FORWARD ] && [ ! -f "$STATE/$chain" ] && '

@@ -395,8 +395,13 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
     one still jumps to."""
     a, b = CHAINS
     fa, fb = FORWARD_CHAINS
+    # a FORWARD that cannot be listed still answers whether each chain is jumped to: the rebuilt one is the chain
+    # nothing jumps to, never a guess that could be the one in force; an unanswered check rebuilds neither
     pick_forward = (
-        f"{_READ_FORWARD}; FACTIVE=$({_FORWARD_OURS}); "
+        f'{_READ_FORWARD}; if [ -n "$FWD" ]; then FACTIVE=$({_FORWARD_OURS}); else '
+        f"$IPT -C FORWARD -j {fa} 2>/dev/null; RA=$?; $IPT -C FORWARD -j {fb} 2>/dev/null; RB=$?; "
+        f'case "$RA$RB" in 01) FACTIVE={fa} ;; 10) FACTIVE={fb} ;; 11) FACTIVE= ;; '
+        f'*) fail "FORWARD not readable: chain in force unknown" ;; esac; fi; '
         f'if [ "$FACTIVE" = {fa} ]; then FNEW={fb}; FOLD={fa}; else FNEW={fa}; FOLD={fb}; fi'
     )
     if forward_only:
