@@ -77,7 +77,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, Field
 
 from core.log_message import _m, _StructuredMessage, get_extra_info
-from services.executor_image_policy import outdated_image_remediation
+from services.executor_image_policy import image_remediation
 from services.const import MIN_PORT_COUNT
 
 if TYPE_CHECKING:
@@ -349,7 +349,7 @@ class MinerLogLine(BaseModel):
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.OUTDATED_EXECUTOR_IMAGE,
-            message=outdated_image_remediation(str(expected_ref), report.get("status")),
+            message=image_remediation(str(expected_ref), report.get("status"), report.get("observed_digest")),
             extra_fields={
                 "executor_image_status": report.get("status"),
                 "observed_digest": report.get("observed_digest"),

@@ -86,6 +86,21 @@ def build_expected_image_snapshot(digest: str | None) -> ExpectedImageSnapshot:
     return ExpectedImageSnapshot(executor=executor, executor_ref=ref)
 
 
+# an UNOFFICIAL verdict with no digest read: nothing showed a mismatch, so the image is only unverified
+UNVERIFIED_IMAGE_REMEDIATION = (
+    "The machine scrape could not identify the executor's own container, so its image was not read. "
+    "Check that the executor container is running and that `docker ps` works on the host; the image "
+    "is read again on the next cycle."
+)
+
+
+def image_remediation(expected_ref: str, status: str | None, observed_digest: str | None) -> str:
+    """What the provider is told for a non-current image, in the event and the incentive line alike."""
+    if status == ImageVerdict.UNOFFICIAL and observed_digest is None:
+        return f"This node's executor image could not be verified. {UNVERIFIED_IMAGE_REMEDIATION}"
+    return outdated_image_remediation(expected_ref, status)
+
+
 def outdated_image_remediation(expected_ref: str, status: str | None) -> str:
     # a rented node keeps its incentive only on an OUTDATED image; an UNOFFICIAL one earns nothing, rented or not
     consequence = (
