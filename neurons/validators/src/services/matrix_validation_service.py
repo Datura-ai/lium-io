@@ -297,16 +297,11 @@ def allcards_wall_clock_seconds(gpu_model: str, sized_vram_mb: int) -> float:
 
 
 def allcards_wall_clock_thresholds(plan: "AllCardsPlan") -> tuple[float, float]:
-    """(deciding bound, per-model bound) for the whole run. The per-model bound decides only under enforcement;
-    until then the fixed bound does and the per-model one is logged."""
+    """(deciding bound, per-model bound) for the whole run. The fixed bound decides; the per-model one is only logged
+    (statistics, Mikhail on DAH-7388 14 Dec)."""
     waves = -(-len(plan.card_uuids) // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
     model_wall_clock_threshold = allcards_wall_clock_seconds(plan.gpu_model, plan.sized_vram_mb) * waves
-    wall_clock_threshold = (
-        model_wall_clock_threshold
-        if settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
-        else MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
-    )
-    return wall_clock_threshold, model_wall_clock_threshold
+    return MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves, model_wall_clock_threshold
 
 
 class ValidationService:
