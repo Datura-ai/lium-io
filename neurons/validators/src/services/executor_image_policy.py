@@ -4,8 +4,6 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-from core.config import settings
-
 _SHA256_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -80,6 +78,8 @@ def normalize_sha256_digest(value: object) -> str | None:
 
 
 def build_expected_image_snapshot(digest: str | None) -> ExpectedImageSnapshot:
+    from core.config import settings
+
     ref = settings.EXECUTOR_IMAGE_REF
     normalized = normalize_sha256_digest(digest)
     executor = ExpectedImage(ref=ref, digest=normalized) if normalized else None

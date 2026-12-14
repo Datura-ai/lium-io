@@ -6,14 +6,15 @@ Always enforced (the flag was removed).
 """
 
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 
 from incentive.config import IncentiveConfig
 from incentive.miner_incentive_log import MinerLogLine
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from tests.helpers import scoring_rates
 from neurons.validators.tests.helpers import build_scrape_namespace
 from services.task_service import JobResult
 
@@ -30,7 +31,7 @@ def _no_full_8x_gate(monkeypatch):
 
 
 def _build_incentive() -> RentalPriceIncentive:
-    return RentalPriceIncentive(IncentiveConfig(), AsyncMock(), {}, {})
+    return RentalPriceIncentive(IncentiveConfig(), scoring_rates(), {}, {}, policy=ScoringPolicy.current())
 
 
 def _make_job(
@@ -98,24 +99,22 @@ MALFORMED_SPECS: list[dict] = [
 ]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("spec", MALFORMED_SPECS)
-async def test_malformed_scrape_never_breaks_scoring(monkeypatch, spec):
+def test_malformed_scrape_never_breaks_scoring(monkeypatch, spec):
     # Raising out of calculate_executor_score would cost EVERY miner this cycle's weights.
     incentive = _build_incentive()
 
-    result = await incentive.calculate_executor_score(_make_job(spec=spec))
+    result = incentive.calculate_executor_score(_make_job(spec=spec))
 
     assert result.eligible_for_rental_share is True
 
 
-@pytest.mark.asyncio
-async def test_enforced_drops_rental_eligibility(monkeypatch):
+def test_enforced_drops_rental_eligibility(monkeypatch):
     # Arrange — VRAM over disk and flag on
     incentive = _build_incentive()
 
     # Act
-    result = await incentive.calculate_executor_score(_make_job())
+    result = incentive.calculate_executor_score(_make_job())
 
     # Assert — excluded from the rental pool, no mining either (active but no incentive)
     assert result.eligible_for_rental_share is False
