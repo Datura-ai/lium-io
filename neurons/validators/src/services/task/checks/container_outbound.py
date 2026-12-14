@@ -28,6 +28,7 @@ from core.config import settings
 from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
 from services.rental_docker_sdk import (
+    RENTAL_NETWORK_LABELS,
     RENTAL_NETWORK_MTU_OPTION,
     RENTAL_NETWORK_NAME,
     RENTAL_NETWORK_OPTIONS,
@@ -73,14 +74,18 @@ _IDLE_IMPACT = "Verification failed; the node is hidden and takes no new rental 
 def _prospective_bridge(i: int) -> str:
     """Shell that makes a throwaway bridge the way a new rental's own one is made (rental_docker_sdk's
     _ensure_rental_network_sync: ICC off, the lium-rentals template's MTU), so an idle node is read on what its next
-    rental gets, never on the template, which carries no rental. Leftovers of a dropped session are removed first (a
-    bridge still in use refuses removal). Sets $net to it and names the reading lium-rentals; a bridge that cannot be
-    made leaves the default bridge, a reading that judges nothing."""
+    rental gets, never on the template, which carries no rental. As on the rental path, a missing template is created
+    first, so the probe bridge takes the subnet a rental's own bridge would, not the template's. Leftovers of a dropped
+    session are removed first (a bridge still in use refuses removal). Sets $net to it and names the reading
+    lium-rentals; a bridge that cannot be made leaves the default bridge, a reading that judges nothing."""
     options = " ".join(f"-o {shlex.quote(f'{k}={v}')}" for k, v in RENTAL_NETWORK_OPTIONS.items())
+    template_labels = " ".join(f"--label {shlex.quote(f'{k}={v}')}" for k, v in RENTAL_NETWORK_LABELS.items())
     mtu_format = shlex.quote('{{index .Options "' + RENTAL_NETWORK_MTU_OPTION + '"}}')
     return (
         f"/usr/bin/docker network ls -q --filter label={_PROBE_BRIDGE_LABEL} | xargs -r /usr/bin/docker network rm "
         f">/dev/null 2>&1; pnet=lium-outbound-net-$$-{i}; "
+        f"/usr/bin/docker network inspect {RENTAL_NETWORK_NAME} >/dev/null 2>&1 || /usr/bin/docker network create "
+        f"--driver bridge {options} {template_labels} {RENTAL_NETWORK_NAME} >/dev/null 2>&1; "
         f"mtu=$(/usr/bin/docker network inspect -f {mtu_format} {RENTAL_NETWORK_NAME} 2>/dev/null); "
         "case \"$mtu\" in ''|*[!0-9]*) mtu=;; esac; net=bridge; shown=bridge; "
         f"/usr/bin/docker network create --driver bridge {options} "

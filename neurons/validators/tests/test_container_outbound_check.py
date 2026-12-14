@@ -239,26 +239,38 @@ def test_the_probe_runs_on_a_network_docker_has(tmp_path, existing, probed):
     assert f"lium_net i=0 name={probed}\n" in out and f"ran on {probed}\n" in out
 
 
-@pytest.mark.parametrize("create_ok", [True, False])
-def test_an_idle_node_is_read_on_a_fresh_bridge_made_like_a_new_rentals(tmp_path, create_ok):
+@pytest.mark.parametrize(("create_ok", "template"), [(True, True), (False, True), (True, False)])
+def test_an_idle_node_is_read_on_a_fresh_bridge_made_like_a_new_rentals(tmp_path, create_ok, template):
     # a broken lium-rentals template carries no rental, so an idle node is read on what its next rental gets: a new
-    # bridge with the rental options and the template's MTU, removed after; one that cannot be made judges nothing
+    # bridge with the rental options and the template's MTU, removed after; one that cannot be made judges nothing.
+    # With no template yet it is made first, as the rental path does, so the probe bridge takes a rental's subnet
     log = tmp_path / "log"
     docker = tmp_path / "docker"
     docker.write_text(
         f'#!/bin/sh\necho "$*" >> {log}\ncase "$1 $2" in\n'
         '"network ls") echo stale-probe-net;;\n'
-        '"network inspect") echo 1450;;\n'
-        f'"network create") exit {0 if create_ok else 1};;\n'
+        f'"network inspect") {"echo 1450" if template else "exit 1"};;\n'
+        f'"network create") case "$*" in *outbound-probe*) exit {0 if create_ok else 1};; esac;;\n'
         'run*) while [ "$1" != --network ]; do shift; done; echo "ran on $2";;\nesac\n'
     )
     docker.chmod(0o755)
     cmd = outbound_command(False, ["lium-rentals"]).replace("/usr/bin/docker", str(docker))
     out = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30).stdout
-    calls = log.read_text()
+    calls = log.read_text().splitlines()
     assert "network rm stale-probe-net" in calls  # a dropped session's leftover is removed first
-    create = next(line for line in calls.splitlines() if line.startswith("network create"))
-    assert "-o com.docker.network.bridge.enable_icc=false" in create and "-o com.docker.network.driver.mtu=1450" in create
+    creates = [line for line in calls if line.startswith("network create")]
+    made_template = [line for line in creates if line.endswith(" lium-rentals")]
+    if template:
+        assert not made_template
+    else:  # the template first, exactly as the rental path makes it, then the probe bridge
+        assert made_template == [
+            "network create --driver bridge -o com.docker.network.bridge.enable_icc=false "
+            "--label io.lium.purpose=rental-isolation lium-rentals"
+        ]
+        assert creates.index(made_template[0]) == 0
+    create = creates[-1]
+    assert "-o com.docker.network.bridge.enable_icc=false" in create
+    assert ("-o com.docker.network.driver.mtu=1450" in create) is template
     assert "--label io.lium.purpose=outbound-probe" in create
     pnet = create.split()[-1]
     assert pnet.startswith("lium-outbound-net-") and "ran on lium-rentals\n" not in out
