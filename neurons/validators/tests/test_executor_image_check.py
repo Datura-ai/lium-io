@@ -366,13 +366,13 @@ def test_an_unbound_executors_incentive_line_says_its_image_could_not_be_verifie
         executor_info=SimpleNamespace(uuid="node"), gpu_model="NVIDIA H200", gpu_count=1, executor_image_report=report
     )
 
-    line = MinerLogLine.no_payout_because_outdated_executor_image(result)
+    line = MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"])
 
     assert "not running the current" not in line.message
     assert Msg.UNVERIFIED.remediation in line.message
     # a digest that was read and is not ours keeps the unofficial text
     report["observed_digest"] = STALE_DIGEST
-    assert "not running the current" in MinerLogLine.no_payout_because_outdated_executor_image(result).message
+    assert "not running the current" in MinerLogLine.no_payout_because_outdated_executor_image(result, report["expected_ref"]).message
 
 
 @pytest.mark.asyncio

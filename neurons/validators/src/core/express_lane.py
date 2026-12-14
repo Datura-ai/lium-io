@@ -680,14 +680,14 @@ class ExpressLane:
         result = results[0]
         if not (result.score > 0 or result.job_score > 0) or result.session_lost_in_port_check:
             # An earlier pass in this batch must not keep the fallback off (review 4558893416).
-            self.miner_service.express_published.pop(executor_id.lower(), None)
-            self.miner_service.express_published_miner.pop(executor_id.lower(), None)
-            self.miner_service.express_passed_at.pop(executor_id.lower(), None)
+            self.miner_service.spec_publisher.express_published.pop(executor_id.lower(), None)
+            self.miner_service.spec_publisher.express_published_miner.pop(executor_id.lower(), None)
+            self.miner_service.spec_publisher.express_passed_at.pop(executor_id.lower(), None)
         if result.session_lost_in_port_check:
             # The run has no verdict: its findings still go out, and it is retried without spending one of
             # MAX_ATTEMPTS (bounded by SESSION_LOST_MAX_RUNS), neither a failed first pass nor validated.
             if result.availability_errors or result.pod_states:
-                await self.miner_service.publish_machine_specs(
+                await self.miner_service.spec_publisher.publish_machine_specs(
                     results, miner.hotkey, miner.coldkey, is_whole_miner_batch=False
                 )
             pending.attempts -= 1  # _verify counted this run
@@ -706,7 +706,7 @@ class ExpressLane:
             # pass goes out; asked again within MAX_ATTEMPTS, then the cycle carries or withholds it
             rented = result.failure_reason_code in RENTED_AFTER_START_REASONS
             # DAH-7816: no verdict, but what it observed of the node's pods still goes out
-            await self.miner_service.publish_pod_states(result, miner.hotkey)
+            await self.miner_service.spec_publisher.publish_pod_states(result, miner.hotkey)
             self._defer(pending, RENTED_DURING_THE_CHECK if rented else NO_TASK_TIME_FOR_THE_RENTAL_PROBE)
             return
         if result.failure_reason_code == VALIDATOR_REDIS_UNAVAILABLE:
@@ -743,15 +743,15 @@ class ExpressLane:
         )
         # One node under the cycle's id: never the miner's batch for that id, the wave's is. Its list is whole, so
         # the outage restore starts from it (review 4510532986: a recheck that cleared a hold).
-        await self.miner_service.publish_machine_specs(
+        await self.miner_service.spec_publisher.publish_machine_specs(
             results, miner.hotkey, miner.coldkey, is_whole_miner_batch=False, remember_availability=True
         )
         if passed:
             # Only a pass has the pod check billing needs; a failed or lost run leaves the cycle's
             # result-missing fallback in place (review 4558671509).
-            self.miner_service.express_published[executor_id.lower()] = job_batch_id
-            self.miner_service.express_published_miner[executor_id.lower()] = miner.hotkey
-            self.miner_service.express_passed_at[executor_id.lower()] = time.monotonic()
+            self.miner_service.spec_publisher.express_published[executor_id.lower()] = job_batch_id
+            self.miner_service.spec_publisher.express_published_miner[executor_id.lower()] = miner.hotkey
+            self.miner_service.spec_publisher.express_passed_at[executor_id.lower()] = time.monotonic()
         pending.recheck_deadline = None
         if not should_run_first_pass_again:
             # A failed first pass that runs again keeps the request: the next tick selects it.

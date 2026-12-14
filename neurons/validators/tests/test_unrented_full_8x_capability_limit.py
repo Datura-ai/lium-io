@@ -6,12 +6,12 @@ enabled (min_gpu_count below the full node size), or a verified TDX quote
 forfeits the unrented rental incentive while staying active. Always enforced (the flag was removed).
 """
 
-from unittest.mock import AsyncMock
 
-import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.config import IncentiveConfig
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from tests.helpers import scoring_rates
 
 from services.task_service import JobResult
 
@@ -27,7 +27,7 @@ SCRAPE_WITHOUT_NCU: dict[str, str] = {}
 
 
 def _build_incentive() -> RentalPriceIncentive:
-    return RentalPriceIncentive(IncentiveConfig(), AsyncMock(), {}, {})
+    return RentalPriceIncentive(IncentiveConfig(), scoring_rates(), {}, {}, policy=ScoringPolicy.current())
 
 
 def _make_job(
@@ -73,25 +73,23 @@ def _make_job(
     )
 
 
-@pytest.mark.asyncio
-async def test_enforced_drops_rental_eligibility(monkeypatch):
+def test_enforced_drops_rental_eligibility(monkeypatch):
     # Arrange — neither capability and flag on
     incentive = _build_incentive()
 
     # Act
-    result = await incentive.calculate_executor_score(_make_job())
+    result = incentive.calculate_executor_score(_make_job())
 
     # Assert — excluded from the rental pool, no mining either (active but no incentive)
     assert result.eligible_for_rental_share is False
     assert result.mining_score == 0
 
 
-@pytest.mark.asyncio
-async def test_rented_full_8x_without_capabilities_untouched(monkeypatch):
+def test_rented_full_8x_without_capabilities_untouched(monkeypatch):
     # The gate governs only the unrented pool: a rented machine keeps normal scoring
     # and is never told about the missing capabilities.
     incentive = _build_incentive()
 
-    result = await incentive.calculate_executor_score(_make_job(is_rented=True))
+    result = incentive.calculate_executor_score(_make_job(is_rented=True))
 
     assert "flagship_without_ncu_or_split" not in "\n".join(result.incentive_logs)
