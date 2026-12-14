@@ -1,14 +1,21 @@
+import logging
+from copy import deepcopy
 from unittest.mock import AsyncMock
 
 import pytest
 
 from core.config import settings
-from incentive import rental_price as rental_price_module
+from core.validator import SettledWave
 from incentive.config import DEFAULT_PRICE, IncentiveConfig
-from incentive.factory import IncentiveFactory
+from incentive.policy import ScoringPolicy
+from incentive.rental_price import RentalPriceIncentive
+from incentive.scoring import ScoringInputs, calculate_incentive
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from protocol.vc_protocol.validator_requests import PodSshObservation
+from services.pod_ssh_probe import attach_pod_ssh
 from constants import TOTAL_BURN_EMISSION
 from tests.helpers import (
+    scoring_rates,
     extract_incentive_section,
 )
 from tests.test_incentive_flow import _run_set_weights_and_capture, _run_sync_with_jobs
@@ -99,29 +106,16 @@ def mock_price_provider():
 
 
 @pytest.fixture
-def price_provider_holder(mock_price_provider):
-    return {"provider": mock_price_provider}
-
-
-@pytest.fixture
 def validator_with_rental_price(
     validator_with_mocks,
     incentive_redis_service,
     rental_price_config,
-    price_provider_holder,
+    mock_price_provider,
     monkeypatch,
 ):
-    original_create = IncentiveFactory.create
-
-    def create_with_price_provider(*args, **kwargs):
-        incentive = original_create(*args, **kwargs)
-        if hasattr(incentive, "price_provider"):
-            incentive.price_provider = price_provider_holder["provider"]
-        return incentive
-
-    monkeypatch.setattr(IncentiveFactory, "create", create_with_price_provider)
+    monkeypatch.setattr("core.validator.cycle_prices", mock_price_provider)
     monkeypatch.setattr(settings, "incentive", rental_price_config)
-    monkeypatch.setattr(rental_price_module, "BASE_GPU_MAP", BASE_GPU_MAP)
+    monkeypatch.setattr("incentive.config.BASE_GPU_MAP", BASE_GPU_MAP)
     validator_with_mocks.incentive = rental_price_config
     return validator_with_mocks
 
@@ -206,10 +200,10 @@ async def test_rental_price_scenario_basic_mixed(
 
     validator.backend_client.get_all_rented_executors = AsyncMock(return_value=_make_rented_data(["exec-a"]))
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
-    rented_result = all_job_results["miner_a"][0]
-    idle_result = all_job_results["miner_b"][0]
+    rented_result = published["miner_a"][0]
+    idle_result = published["miner_b"][0]
     assert rented_result.incentive_formula_version == "mining_v1"
     assert rented_result.incentive_formula_inputs["mining_share"] == pytest.approx(1 - TOTAL_BURN_EMISSION)
     assert rented_result.incentive_formula_inputs["total_mining_score"] == pytest.approx(
@@ -228,9 +222,9 @@ async def test_rental_price_scenario_basic_mixed(
         assert_rental_price_incentive_log_full_content,
     )
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
 
@@ -344,16 +338,13 @@ async def test_rental_price_scenario_rental_share_cap(
     mock_settings,
     create_job_result,
     create_neuron_info,
-    price_provider_holder,
+    mock_price_provider,
 ):
     validator = validator_with_rental_price
     validator.miner_scores = {}
 
-    price_provider = AsyncMock()
-    price_provider.get_tao_price.return_value = 0.01
-    price_provider.get_alpha_rate.return_value = 0.01
-    price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
-    price_provider_holder["provider"] = price_provider
+    mock_price_provider.get_tao_price.return_value = 0.01
+    mock_price_provider.get_alpha_rate.return_value = 0.01
 
     miners = [
         create_neuron_info(uid=100, hotkey="burner1"),
@@ -503,11 +494,11 @@ async def test_rental_price_failed_executors_rented_do_not_score(
     )
 
     # --- Act ---
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # --- Assert ---
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
             if result.mining_score is None:
                 section = extract_incentive_section(result.full_log_text)
@@ -577,11 +568,11 @@ async def test_rental_price_gpu_variants_exceeds_cap(
     validator.backend_client.get_all_rented_executors = AsyncMock(return_value=_make_rented_data())
 
     # Act
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Assert
-    miner_a_result = all_job_results["miner_a"][0]
-    miner_b_result = all_job_results["miner_b"][0]
+    miner_a_result = published["miner_a"][0]
+    miner_b_result = published["miner_b"][0]
 
     # Total H200 variants (10) exceeds cap (8) → dilution factor = 8/10 = 0.8
     assert miner_a_result.cap_dilution_applied is True, "H200 should have dilution applied"
@@ -647,7 +638,6 @@ async def test_rental_price_gpu_variants_exceeds_cap(
 # spinning up the full validator sync — the validator-level scoring path is
 # already covered by the scenarios above.
 
-from incentive.rental_price import RentalPriceIncentive  # noqa: E402
 
 # Custom BASE_GPU_MAP/prices for these tests so the per-count cap behavior is
 # exercised against a single base model ("B200") with realistic 1× and 8× tiers.
@@ -717,37 +707,29 @@ def _make_pcc_job(
     )
 
 
-async def _run_pcc_incentive(
+def _run_pcc_incentive(
     config: IncentiveConfig,
     job_results: dict,
     monkeypatch,
 ):
     """Run the rental-price algorithm directly and return the populated instance."""
-    redis = AsyncMock()
-    redis.get_portion_per_gpu_type = AsyncMock(return_value=0.3)
-    redis.get_executor_uptime = AsyncMock(return_value=9999)
-
-    monkeypatch.setattr(rental_price_module, "BASE_GPU_MAP", PCC_BASE_GPU_MAP)
+    monkeypatch.setattr("incentive.config.BASE_GPU_MAP", PCC_BASE_GPU_MAP)
 
     incentive = RentalPriceIncentive(
-        config, redis, job_results,
+        config,
+        scoring_rates({row.gpu_model: 0.3 for rows in job_results.values() for row in rows}),
+        job_results,
+        policy=ScoringPolicy.current(),
         total_gpu_model_count_map={k: v for k, v in
             ((r.gpu_model, sum(j.gpu_count for j in jobs if j.gpu_model == r.gpu_model))
              for jobs in job_results.values() for r in jobs)},
     )
 
-    price_provider = AsyncMock()
-    price_provider.get_tao_price.return_value = TAO_PRICE
-    price_provider.get_alpha_rate.return_value = ALPHA_RATE
-    price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
-    incentive.price_provider = price_provider
-
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
     return incentive
 
 
-@pytest.mark.asyncio
-async def test_pcc_overflow_isolated_within_bucket(monkeypatch):
+def test_pcc_overflow_isolated_within_bucket(monkeypatch):
     """Two 8×B200 executors dilute the 8× bucket; the 1× bucket is unaffected."""
     config = _make_pcc_config()
     jobs = {
@@ -756,7 +738,7 @@ async def test_pcc_overflow_isolated_within_bucket(monkeypatch):
         "miner_c": [_make_pcc_job("exec-c", "NVIDIA B200", 1)],
     }
 
-    incentive = await _run_pcc_incentive(config, jobs, monkeypatch)
+    incentive = _run_pcc_incentive(config, jobs, monkeypatch)
 
     # 8× bucket: 16 unrented vs cap 8 → 0.5 multiplier.
     assert incentive.unrented_count_by_bucket[("B200", 8)] == 16
@@ -823,7 +805,10 @@ async def test_rental_price_miner_default_job_unrented_earns_nothing(
         )
     )
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
+    [own_job] = published["miner_own_job"]
+    [lium_job] = published["miner_lium_job"]
+    [plain] = published["miner_plain"]
 
     # Miner's own default job -> excluded from both pools, earns nothing
     assert own_job.default_job_owner == "miner"
@@ -852,8 +837,7 @@ async def test_rental_price_miner_default_job_unrented_earns_nothing(
 PCC_2528_CAPS = {**PCC_PER_COUNT_CAPS, "B200": {1: 10, 8: 8}}
 
 
-@pytest.mark.asyncio
-async def test_pcc_2528_split_node_falls_back_when_8_bucket_over_cap(monkeypatch):
+def test_pcc_2528_split_node_falls_back_when_8_bucket_over_cap(monkeypatch):
     """The 8× bucket is over cap and the 1× tier is empty: the split-capable node
     moves whole into the 1× tier at full multiplier; non-splitting siblings stay
     diluted, and the source bucket's multiplier improves by the freed GPUs.
@@ -868,7 +852,7 @@ async def test_pcc_2528_split_node_falls_back_when_8_bucket_over_cap(monkeypatch
         "miner_c": [_make_pcc_job("exec-c", "NVIDIA B200", 8)],
     }
 
-    incentive = await _run_pcc_incentive(config, jobs, monkeypatch)
+    incentive = _run_pcc_incentive(config, jobs, monkeypatch)
 
     # Mover: whole node (8 GPUs) rated against the 1× tier at full weight.
     mover = jobs["miner_a"][0]
@@ -904,22 +888,20 @@ async def test_pcc_2528_split_node_falls_back_when_8_bucket_over_cap(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_a_cycle_with_no_tao_price_keeps_the_previous_weights(
+@pytest.mark.parametrize("missing_rate", ["get_tao_price", "get_miner_pool_ratio"])
+async def test_a_cycle_with_a_missing_rate_keeps_the_previous_weights(
+    missing_rate,
     validator_with_rental_price,
     mock_subtensor_client,
     mock_settings,
     create_job_result,
     create_neuron_info,
-    price_provider_holder,
+    mock_price_provider,
 ):
     validator = validator_with_rental_price
     validator.miner_scores = {"miner_a": 7.0}
     validator.live_cycle_ids = ["earlier-cycle"]
-    price_provider = AsyncMock()
-    price_provider.get_tao_price.return_value = None
-    price_provider.get_alpha_rate.return_value = ALPHA_RATE
-    price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
-    price_provider_holder["provider"] = price_provider
+    getattr(mock_price_provider, missing_rate).return_value = None
     miners = [
         create_neuron_info(uid=100, hotkey="burner1"),
         create_neuron_info(uid=101, hotkey="burner2"),
@@ -932,21 +914,23 @@ async def test_a_cycle_with_no_tao_price_keeps_the_previous_weights(
     }
     validator.backend_client.get_all_rented_executors = AsyncMock(return_value=_make_rented_data(["exec-a"]))
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     assert validator.miner_scores == {"miner_a": 7.0}
     assert validator.live_cycle_ids == ["earlier-cycle"]
     assert validator.last_completed_job_block is None
     # review lio#2625: a scored_at makes the backend book an emission row and a zero-incentive notice
-    assert [r.scored_at for rs in all_job_results.values() for r in rs] == [None, None]
+    assert [r.scored_at for rs in published.values() for r in rs] == [None, None]
 
 
 @pytest.mark.asyncio
-async def test_a_cycle_with_no_tao_price_still_sends_the_reports_kept_from_earlier_cycles(
+@pytest.mark.parametrize("missing_rate", ["get_tao_price", "get_miner_pool_ratio"])
+async def test_a_cycle_with_a_missing_rate_still_sends_the_reports_kept_from_earlier_cycles(
+    missing_rate,
     validator_with_rental_price,
     create_job_result,
     create_neuron_info,
-    price_provider_holder,
+    mock_price_provider,
     monkeypatch,
 ):
     # review lio#2625: a kept report held back past its window's freeze counts in no window
@@ -954,11 +938,7 @@ async def test_a_cycle_with_no_tao_price_still_sends_the_reports_kept_from_earli
     monkeypatch.setattr(settings, "SETTLEMENT_MODE", "enforce")
     validator.report_cycle_scores = AsyncMock()
     validator._deliver_kept_settlement_reports = AsyncMock()
-    price_provider = AsyncMock()
-    price_provider.get_tao_price.return_value = None
-    price_provider.get_alpha_rate.return_value = ALPHA_RATE
-    price_provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
-    price_provider_holder["provider"] = price_provider
+    getattr(mock_price_provider, missing_rate).return_value = None
     miners = [
         create_neuron_info(uid=100, hotkey="burner1"),
         create_neuron_info(uid=101, hotkey="burner2"),
@@ -975,3 +955,138 @@ async def test_a_cycle_with_no_tao_price_still_sends_the_reports_kept_from_earli
     validator._deliver_kept_settlement_reports.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_scoring_a_split_node_twice_preserves_settled_inputs_and_does_not_book_weights(
+    validator_with_rental_price, create_job_result, create_neuron_info
+):
+    validator = validator_with_rental_price
+    validator.publish_gpu_estimates = AsyncMock()
+    node = _job(create_job_result, executor_id="split", gpu_model="H100", gpu_count=8, is_rented=True)
+    node.supports_gpu_splitting = True
+    node.gpu_splitting_min_count = 1
+    node.rented_gpu_count = 4
+    node.incentive_logs.append("before scoring")
+    node.spec = {"gpu": {"count": 8, "details": [{"name": "H100"}]}}
+    node.availability_errors = [{"reason_code": "EXECUTOR_UNREACHABLE_BY_MINER"}]
+    settled = SettledWave({"miner": [node]}, [], {"H100": 8}, [])
+    before = deepcopy(settled)
+    miners = [create_neuron_info(100, "burner1"), create_neuron_info(2, "miner")]
+
+    inputs, _ = await validator.prepare_scoring(miners, settled)
+    saved = inputs.model_dump_json()
+
+    first = calculate_incentive(inputs)
+    second = calculate_incentive(ScoringInputs.model_validate_json(saved))
+
+    assert inputs.model_dump_json() == saved
+
+    assert settled == before
+    assert validator.miner_scores == {}
+    assert validator.live_cycle_ids == []
+    assert first.cycle_scores == second.cycle_scores
+    publication = first.publication_results(None)
+    [scored] = publication["miner"]
+    [replayed] = second.publication_results(None)["miner"]
+    assert scored is not replayed
+    assert scored.spec is node.spec
+    assert scored.incentive_rented > 0
+    assert scored.incentive_idle > 0
+    assert scored.incentive == replayed.incentive
+    assert scored.incentive_formula_inputs == replayed.incentive_formula_inputs
+    assert scored.incentive_logs == replayed.incentive_logs
+    assert scored.incentive_logs[0] == "before scoring"
+    assert scored.zero_incentive_reasons is not node.zero_incentive_reasons
+
+    observations = [PodSshObservation(pod_id="pod", result="timeout")]
+    attach_pod_ssh(publication, {"split": observations})
+    scored.availability_errors = None
+    assert scored.pod_ssh == observations
+    assert settled == before
+    assert first.publication_results(None)["miner"] == [replayed]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_scoring_leaves_one_whole_split_node(
+    validator_with_rental_price, create_job_result, monkeypatch
+):
+    node = _job(create_job_result, executor_id="split", gpu_model="H100", gpu_count=8, is_rented=True)
+    node.supports_gpu_splitting = True
+    node.gpu_splitting_min_count = 1
+    node.rented_gpu_count = 4
+    node.spec = {"gpu": {"details": [{"name": "H100"}]}}
+    node.incentive_logs.append("before scoring")
+    settled = SettledWave({"miner": [node]}, [], {"H100": 8}, [])
+    before = deepcopy(settled)
+
+    original = RentalPriceIncentive._post_process_job_result
+
+    def fail_after_split(self, hotkey, portion):
+        original(self, hotkey, portion)
+        if portion.is_split_remainder:
+            assert [row.gpu_count for row in self.job_results[hotkey]] == [4, 4]
+            assert portion.spec is node.spec
+            assert portion.incentive_logs
+            raise RuntimeError("interrupted scoring")
+
+    monkeypatch.setattr(RentalPriceIncentive, "_post_process_job_result", fail_after_split)
+
+    inputs, _ = await validator_with_rental_price.prepare_scoring([], settled)
+    with pytest.raises(RuntimeError, match="interrupted scoring"):
+        calculate_incentive(inputs)
+
+    assert settled == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+async def test_cycle_books_both_portions_before_a_failed_publish(
+    validator_with_rental_price, create_job_result, create_neuron_info, monkeypatch, mode, caplog
+):
+    validator = validator_with_rental_price
+    monkeypatch.setattr(settings, "SETTLEMENT_MODE", mode)
+    validator.report_cycle_scores = AsyncMock()
+    validator.publish_gpu_estimates = AsyncMock()
+    validator.miner_scores = {"miner": 0.25}
+    miners = [create_neuron_info(100, "burner1"), create_neuron_info(2, "miner")]
+    split = _job(create_job_result, executor_id="split", gpu_model="H100", gpu_count=8, is_rented=True)
+    split.supports_gpu_splitting = True
+    split.gpu_splitting_min_count = 1
+    split.rented_gpu_count = 4
+    idle = create_job_result(executor_id="idle")
+    validator.backend_client.get_all_rented_executors = AsyncMock(return_value=_make_rented_data(["split"]))
+
+    async def fail_for_paid_rows(rows, hotkey, coldkey):
+        if rows:
+            raise RuntimeError("publication failed")
+
+    validator.miner_service.publish_machine_specs.side_effect = fail_for_paid_rows
+
+    with caplog.at_level(logging.INFO, logger="incentive.utils"):
+        published = await _run_sync_with_jobs(validator, miners, {"miner": [split, idle]})
+
+    [summary] = [r.msg.extra for r in caplog.records if str(r.msg).startswith("Incentive_results")]
+    assert summary["unrented_by_bucket"]["H100_1"]["count"] == 5
+
+    paid, free = published["miner"]
+    assert paid.scored_at is not None and paid.scored_at == free.scored_at
+    assert paid.gpu_count == 8
+    assert paid.incentive_rented > 0 and paid.incentive_idle > 0
+    assert paid.incentive == paid.incentive_rented + paid.incentive_idle
+    assert free.incentive_idle > 0
+    assert split.incentive is None and idle.incentive is None
+    assert validator.live_cycle_ids == [split.job_batch_id]
+    # Free portions are appended after the whole rows in the mining pass.
+    weight = paid.incentive_rented + free.incentive_idle + paid.incentive_idle
+    assert validator.miner_scores["miner"] == 0.25 + weight
+    if mode == "off":
+        validator.report_cycle_scores.assert_not_awaited()
+        return
+    validator.report_cycle_scores.assert_awaited_once()
+    scores, shares, _, batch, _, scored_at = validator.report_cycle_scores.await_args.args
+    assert scores["miner"] == weight
+    assert (batch, scored_at) == (split.job_batch_id, paid.scored_at)
+    assert shares == [
+        {"executor_id": "split", "hotkey": "miner", "rented": paid.incentive_rented,
+         "idle": paid.incentive_idle, "spot": False},
+        {"executor_id": "idle", "hotkey": "miner", "rented": 0.0, "idle": free.incentive_idle, "spot": False},
+    ]

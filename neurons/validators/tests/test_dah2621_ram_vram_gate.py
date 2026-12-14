@@ -16,15 +16,13 @@ def _node(gpus: int, vram_gb_per_gpu: float, ram_gb: float):
     return _idle_full_8x(gpu_model="NVIDIA H200", gpu_count=gpus, spec=spec)
 
 
-@pytest.mark.asyncio
-async def test_a_node_with_11_gb_ram_and_a_64_gb_card_earns_no_idle_pay():
-    result = await _incentive().calculate_executor_score(_node(1, 64, 11.2))
+def test_a_node_with_11_gb_ram_and_a_64_gb_card_earns_no_idle_pay():
+    result = _incentive().calculate_executor_score(_node(1, 64, 11.2))
 
     assert "insufficient_ram_for_vram" in _codes(result)
     assert result.eligible_for_rental_share is False
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("gpus", "vram", "ram"),
     [
@@ -39,30 +37,28 @@ async def test_a_node_with_11_gb_ram_and_a_64_gb_card_earns_no_idle_pay():
         (8, 180, 1339.2),
     ],
 )
-async def test_a_node_with_enough_ram_keeps_idle_pay(gpus, vram, ram):
-    result = await _incentive().calculate_executor_score(_node(gpus, vram, ram))
+def test_a_node_with_enough_ram_keeps_idle_pay(gpus, vram, ram):
+    result = _incentive().calculate_executor_score(_node(gpus, vram, ram))
 
     assert "insufficient_ram_for_vram" not in _codes(result)
 
 
-@pytest.mark.asyncio
-async def test_a_scrape_without_ram_fails_open_and_says_so(caplog):
+def test_a_scrape_without_ram_fails_open_and_says_so(caplog):
     node = _node(1, 64, 0)
     node.spec.pop("ram")
 
     with caplog.at_level("WARNING"):
-        result = await _incentive().calculate_executor_score(node)
+        result = _incentive().calculate_executor_score(node)
 
     assert "insufficient_ram_for_vram" not in _codes(result)
     assert "Cannot measure system RAM against GPU VRAM" in caplog.text
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("vram", [32, 48, 80, 141, 21])
-async def test_the_ram_the_rejection_names_earns_idle_pay(vram):
+def test_the_ram_the_rejection_names_earns_idle_pay(vram):
     # 32 GB VRAM: 16/1.05 = 15.238 rounded to nearest named 15.2 GB, which the gate still rejected
     measured = _incentive()._insufficient_ram(_node(1, vram, 8))
 
-    result = await _incentive().calculate_executor_score(_node(1, vram, measured.required_ram_gb))
+    result = _incentive().calculate_executor_score(_node(1, vram, measured.required_ram_gb))
 
     assert "insufficient_ram_for_vram" not in _codes(result)

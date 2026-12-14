@@ -641,9 +641,10 @@ def test_a_cancelled_operation_never_runs(node: Path, monkeypatch: pytest.Monkey
     for staged in (node / "service").iterdir():
         _wait_for(staged, gone=True)  # a launched wrapper removes its staged runner as it ends
 
+    # The wrapper removes the staged directory before unlinking the two files.
+    _wait_for(Path(files.spec), gone=True)
+    _wait_for(Path(files.volume), gone=True)
     assert not ran.exists()
-    assert not Path(str(files.spec)).exists()
-    assert not Path(str(files.volume)).exists()
     assert Path(str(files.cancel)).exists()  # the marker stays for any later dispatch of the operation
 
 
@@ -675,9 +676,9 @@ def test_an_earlier_releases_in_flight_cancel_stops_the_launch(
     for staged in (node / "service").iterdir():
         _wait_for(staged, gone=True)
 
+    _wait_for(Path(files.spec), gone=True)
+    _wait_for(Path(files.volume), gone=True)
     assert not ran.exists()
-    assert not Path(str(files.spec)).exists()
-    assert not Path(str(files.volume)).exists()
 
 
 def test_a_cancel_survives_an_executor_restart_before_a_late_dispatch(node: Path, monkeypatch: pytest.MonkeyPatch) -> None:
