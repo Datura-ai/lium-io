@@ -5,7 +5,7 @@ from datetime import datetime
 from incentive.scoring import ScoredWave
 
 from core.miner_wave import SettledWave, WaveResults, WaveStart
-from core.utils import _m, get_extra_info
+from core.log_message import StructuredLogger, _m
 from services.executor_rollout import (
     WithheldVerdict,
 )
@@ -38,7 +38,7 @@ def specs_to_publish(results: list[JobResult]) -> list[JobResult]:
 class WavePublisher:
     def __init__(self, spec_publisher: MachineSpecPublisher, default_extra: dict):
         self.spec_publisher = spec_publisher
-        self.default_extra = default_extra
+        self.log = StructuredLogger(logger, default_extra)
 
     async def publish_cycle(
         self,
@@ -147,18 +147,11 @@ class WavePublisher:
             await self.spec_publisher.publish_machine_specs(
                 results, miner_hotkey, miner_coldkey, is_whole_miner_batch=False
             )
-        logger.info(
-            _m(
-                "[sync] rented nodes without a result reported with their pod SSH observations",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "job_batch_id": job_batch_id,
-                        "executors": sum(len(results) for results in result_missing.values()),
-                        "skipped_unregistered": skipped,
-                    }
-                ),
-            )
+        self.log.info(
+            "[sync] rented nodes without a result reported with their pod SSH observations",
+            job_batch_id=job_batch_id,
+            executors=sum(len(results) for results in result_missing.values()),
+            skipped_unregistered=skipped,
         )
 
     async def publish_withheld_pod_states(self, withheld_results: list[WithheldVerdict]) -> None:

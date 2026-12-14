@@ -7,7 +7,7 @@ from payload_models.payloads import MinerJobRequestPayload
 
 from core.config import settings
 from core.express_lane import CycleInputs
-from core.utils import _m, get_extra_info
+from core.log_message import StructuredLogger
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.executor_rollout import WithheldVerdict
 from services.miner_service import MinerService
@@ -49,7 +49,7 @@ class SettledWave:
 class MinerWave:
     def __init__(self, miner_service: MinerService, default_extra: dict) -> None:
         self.miner_service = miner_service
-        self.default_extra = default_extra
+        self.log = StructuredLogger(logger, default_extra)
         # DAH-6951: the wave's early unreachable publishes, run off the miner jobs' path
         self.early_publishes: set[asyncio.Task] = set()
 
@@ -88,8 +88,7 @@ class MinerWave:
             self._record_job_result(task, jobs[task], job_batch_id, wave)
 
         for task in pending:
-            extra = {**self.default_extra, "miner_hotkey": jobs[task], "job_batch_id": job_batch_id}
-            logger.error(_m("[sync] Job_Timeout", extra=get_extra_info(extra)))
+            self.log.error("[sync] Job_Timeout", miner_hotkey=jobs[task], job_batch_id=job_batch_id)
             task.cancel()
         wave.timed_out_miners = len(pending)
 
@@ -104,19 +103,18 @@ class MinerWave:
         try:
             reply = task.result()
             if not reply:
-                extra = {**self.default_extra, "miner_hotkey": miner_hotkey, "job_batch_id": job_batch_id}
-                logger.error(_m("[sync] No_Job_Result", extra=get_extra_info(extra)))
+                self.log.error(
+                    "[sync] No_Job_Result", miner_hotkey=miner_hotkey, job_batch_id=job_batch_id
+                )
                 return
 
             miner_hotkey = reply.get("miner_hotkey")
             job_results: list[JobResult] = reply.get("results", [])
-            extra = {**self.default_extra, "miner_hotkey": miner_hotkey, "results": len(job_results)}
-            logger.info(_m("[sync] Job_Result", extra=get_extra_info(extra)))
+            self.log.info("[sync] Job_Result", miner_hotkey=miner_hotkey, results=len(job_results))
             wave.results_by_hotkey[miner_hotkey] = job_results
             wave.coldkeys[miner_hotkey] = reply.get("miner_coldkey")
         except Exception as exc:
-            extra = {**self.default_extra, "job_batch_id": job_batch_id, "error": str(exc)}
-            logger.error(_m("[sync] Error processing job result", extra=get_extra_info(extra)))
+            self.log.error("[sync] Error processing job result", job_batch_id=job_batch_id, error=str(exc))
 
     async def request_wave_job(self, **kwargs) -> dict | None:
         """One miner's wave request; its new executors that passed are listed now, and its unrented nodes that

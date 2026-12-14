@@ -3,7 +3,7 @@ import logging
 
 import redis.exceptions
 
-from core.utils import _m, get_extra_info
+from core.log_message import StructuredLogger
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.default_docker_image_digest_service import (
     fetch_executor_image_digest,
@@ -54,7 +54,7 @@ class WaveRollout:
     def __init__(self, tracker: ExecutorRolloutTracker, task_service: TaskService, default_extra: dict):
         self.tracker = tracker
         self.task_service = task_service
-        self.default_extra = default_extra
+        self.log = StructuredLogger(logger, default_extra)
 
     async def fetch_executor_digest_or_none(self) -> str | None:
         """The registry digest of EXECUTOR_IMAGE_REF, or None when it cannot be read.
@@ -66,12 +66,10 @@ class WaveRollout:
         try:
             return await fetch_executor_image_digest()
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[sync] executor image digest fetch failed; image check skips this cycle and "
-                    "the rollout window is left as it was",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc)}),
-                ),
+            self.log.error(
+                "[sync] executor image digest fetch failed; image check skips this cycle and "
+                "the rollout window is left as it was",
+                error=str(exc),
             )
             return None
 
@@ -91,12 +89,14 @@ class WaveRollout:
         try:
             return await self.tracker.observe(executor_digest, job_block)
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[rollout-grace] rollout state unreadable; "
-                    + ("the window seen at cycle start stands" if fallback else "every verdict stands this cycle"),
-                    extra=get_extra_info({**self.default_extra, "error": str(exc)}),
+            self.log.error(
+                "[rollout-grace] rollout state unreadable; "
+                + (
+                    "the window seen at cycle start stands"
+                    if fallback
+                    else "every verdict stands this cycle"
                 ),
+                error=str(exc),
             )
             if fallback is not None:
                 return fallback
@@ -159,13 +159,10 @@ class WaveRollout:
                         held.result.failure_reason_code = None
                         held.result.availability_errors = []
                         held.result.log_status = "error"
-                logger.error(
-                    _m(
-                        "[rollout-grace] could not send a held verified-job reset",
-                        extra=get_extra_info(
-                            {**self.default_extra, "executor_uuid": held.executor_id, "error": str(exc)}
-                        ),
-                    ),
+                self.log.error(
+                    "[rollout-grace] could not send a held verified-job reset",
+                    executor_uuid=held.executor_id,
+                    error=str(exc),
                 )
 
     async def record_withheld_verdicts(
@@ -179,27 +176,15 @@ class WaveRollout:
         if not window.covers(job_block):
             return
         withheld_count = len(withheld_results)
-        logger.warning(
-            _m(
-                "[rollout-grace] cycle inside the executor image rollout window",
-                extra=get_extra_info(
-                    {
-                        **self.default_extra,
-                        "outcome": ROLLOUT_GRACE,
-                        "job_batch_id": job_batch_id,
-                        "job_block": job_block,
-                        "withheld_executors": withheld_count,
-                        **window.as_extra(),
-                    }
-                ),
-            ),
+        self.log.warning(
+            "[rollout-grace] cycle inside the executor image rollout window",
+            outcome=ROLLOUT_GRACE,
+            job_batch_id=job_batch_id,
+            job_block=job_block,
+            withheld_executors=withheld_count,
+            **window.as_extra(),
         )
         try:
             await self.tracker.record_withheld(withheld_count)
         except Exception as exc:
-            logger.error(
-                _m(
-                    "[rollout-grace] could not record the withheld count",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc)}),
-                ),
-            )
+            self.log.error("[rollout-grace] could not record the withheld count", error=str(exc))

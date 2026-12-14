@@ -244,6 +244,9 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     # DAH-5651: this cycle's DinD test container on the host never answered. None from an older validator;
     # the backend reads it with a silent rented pod as a down host.
     host_runtime_fault: bool | None = None
+    # A rented node whose scrape saw sysbox-fs or sysbox-mgr down; `sysbox_runtime` keeps the last verified value.
+    # None from an older validator; an older backend ignores the key.
+    sysbox_daemon_down: bool | None = None
     # lium_protocol 2.17.0: the rented pods this cycle's pod checks judged, each with its host-side fault codes
     # ([] = clean).
     rented_pod_faults: dict[str, list[str]] | None = None

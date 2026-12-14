@@ -2,7 +2,7 @@ import logging
 import time
 
 from core.config import settings
-from core.utils import _m, get_extra_info
+from core.log_message import StructuredLogger
 from protocol.vc_protocol.validator_requests import bound_pod_states, chunk_pod_states
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.task.availability import (
@@ -11,7 +11,7 @@ from services.task.availability import (
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.task.models import JobResult
 
-logger = logging.getLogger("services.miner_service")
+log = StructuredLogger(logging.getLogger("services.miner_service"))
 
 # rows the wave builds from the miner's answer alone, without checking the node (DAH-6596)
 MINER_ANSWER_REASON_CODES = frozenset(
@@ -84,6 +84,7 @@ def build_machine_spec(
             else None
         ),
         "host_runtime_fault": result.host_runtime_fault,
+        "sysbox_daemon_down": result.sysbox_daemon_down,
         "rented_pod_faults": result.rented_pod_faults,
         "rental_held_failures": [
             event.model_dump(mode="json") for event in result.rental_held_failures
@@ -149,29 +150,18 @@ class MachineSpecPublisher:
         job_batch_id, miner), so a spec that is not the miner's whole batch for that id must not
         set it.
         """
-        default_extra = {
-            "miner_hotkey": miner_hotkey,
-        }
         # checked again here: an express pass can land after the wave built the row (review 4582945951)
         results = [result for result in results if not self._express_passed_after_miner_answer(result, miner_hotkey)]
         if not results:
             return
 
+        miner_log = log.bind(miner_hotkey=miner_hotkey)
+        batch_log = miner_log.bind(job_batch_id=results[0].job_batch_id, results=len(results))
         if settings.DRY_RUN:
-            logger.info(
-                _m(
-                    "DRY_RUN: Skipping publish_machine_specs to compute app",
-                    extra=get_extra_info({**default_extra, "job_batch_id": results[0].job_batch_id, "results": len(results)}),
-                ),
-            )
+            batch_log.info("DRY_RUN: Skipping publish_machine_specs to compute app")
             return
 
-        logger.info(
-            _m(
-                "Publishing machine specs to compute app connector process",
-                extra=get_extra_info({**default_extra, "job_batch_id": results[0].job_batch_id, "results": len(results)}),
-            ),
-        )
+        batch_log.info("Publishing machine specs to compute app connector process")
         batch_total = len(results) if is_whole_miner_batch else None
         for result in results:
             try:
@@ -182,15 +172,13 @@ class MachineSpecPublisher:
                     netuid=settings.BITTENSOR_NETUID,
                     batch_total=batch_total,
                     sent_at=time.time(),
-                    pod_states=self._pod_states_capped_for_spec(result, default_extra),
+                    pod_states=self._pod_states_capped_for_spec(result, miner_log),
                 )
                 receivers = await self.redis_service.publish(MACHINE_SPEC_CHANNEL, spec)
             except Exception as e:
-                logger.error(
-                    _m(
-                        f"Error publishing machine specs of {miner_hotkey} to compute app connector process",
-                        extra=get_extra_info({**default_extra, "error": str(e)}),
-                    ),
+                miner_log.error(
+                    f"Error publishing machine specs of {miner_hotkey} to compute app connector process",
+                    error=str(e),
                     exc_info=True,
                 )
                 continue
@@ -208,26 +196,21 @@ class MachineSpecPublisher:
             # only a passed spec moves the backend to these UUIDs; a failed one must not hide the recovery
             if result.is_successful and (gpu_uuids := _gpu_uuids(result)):
                 self.published_gpu_uuids[str(result.executor_info.uuid).lower()] = set(gpu_uuids)
-            await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, default_extra=default_extra)
+            await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, miner_log=miner_log)
 
     @staticmethod
-    def _pod_states_capped_for_spec(result: JobResult, default_extra: dict) -> list[dict] | None:
+    def _pod_states_capped_for_spec(
+        result: JobResult, miner_log: StructuredLogger
+    ) -> list[dict] | None:
         if result.pod_states is None:
             return None
         bounded = bound_pod_states(result.pod_states)
         if len(bounded) < len(result.pod_states):
-            logger.warning(
-                _m(
-                    "pod_states over the spec's bound; every state goes in the PodStatesReport chunks",
-                    extra=get_extra_info(
-                        {
-                            **default_extra,
-                            "executor_uuid": result.executor_info.uuid,
-                            "pod_states": len(result.pod_states),
-                            "in_spec": len(bounded),
-                        }
-                    ),
-                )
+            miner_log.warning(
+                "pod_states over the spec's bound; every state goes in the PodStatesReport chunks",
+                executor_uuid=result.executor_info.uuid,
+                pod_states=len(result.pod_states),
+                in_spec=len(bounded),
             )
         return [state.model_dump(mode="json") for state in bounded]
 
@@ -236,10 +219,12 @@ class MachineSpecPublisher:
         out, in the PodStatesReport alone: no spec, so no verdict is published, and the backend still learns a
         container it is deleting is gone."""
         await self._publish_pod_states_report(
-            result, miner_hotkey=miner_hotkey, default_extra={"miner_hotkey": miner_hotkey}
+            result, miner_hotkey=miner_hotkey, miner_log=log.bind(miner_hotkey=miner_hotkey)
         )
 
-    async def _publish_pod_states_report(self, result: JobResult, *, miner_hotkey: str, default_extra: dict) -> None:
+    async def _publish_pod_states_report(
+        self, result: JobResult, *, miner_hotkey: str, miner_log: StructuredLogger
+    ) -> None:
         """DAH-3338: every state of the cycle, in chunks of POD_STATES_MAX_ITEMS, right after the spec.
 
         The chunks carry what the spec carries and what did not fit it; the backend's write is
@@ -264,18 +249,11 @@ class MachineSpecPublisher:
                     },
                 )
             except Exception as e:
-                logger.error(
-                    _m(
-                        "Error publishing pod states report chunk to compute app connector process",
-                        extra=get_extra_info(
-                            {
-                                **default_extra,
-                                "executor_uuid": result.executor_info.uuid,
-                                "chunk_index": index,
-                                "chunk_total": len(chunks),
-                                "error": str(e),
-                            }
-                        ),
-                    ),
+                miner_log.error(
+                    "Error publishing pod states report chunk to compute app connector process",
+                    executor_uuid=result.executor_info.uuid,
+                    chunk_index=index,
+                    chunk_total=len(chunks),
+                    error=str(e),
                     exc_info=True,
                 )
