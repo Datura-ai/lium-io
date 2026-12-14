@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import subprocess
 import aiohttp
 import click
@@ -61,6 +62,16 @@ def _pull_template_image(docker_image: str, docker_image_tag: str, expected_dige
         return False
     logger.info(f"Successfully pulled {template}")
     return True
+
+
+def _free_bytes_for_an_image() -> int:
+    # Docker's data root can be another filesystem than "/": a pull needs the room there too.
+    # That root is a host path; in the executor container (pid: host) the host is under /proc/1/root.
+    free = psutil.disk_usage('/').free
+    info = subprocess.run(['docker', 'info', '--format', '{{.DockerRootDir}}'], capture_output=True, text=True)
+    root = info.stdout.strip() if info.returncode == 0 else ''
+    seen = next((p for p in ('/proc/1/root' + root, root) if root.startswith('/') and os.path.isdir(p)), None)
+    return min(free, psutil.disk_usage(seen).free) if seen else free
 
 
 def _remove_other_tags(docker_image: str, docker_image_tag: str) -> None:
@@ -129,8 +140,7 @@ async def manage_docker_images(
         while True:
             try:
                 # Get disk space info
-                disk = psutil.disk_usage('/')
-                available_space = disk.free
+                available_space = _free_bytes_for_an_image()
 
                 async with session.get(backend_url) as response:
                     if response.status != 200:
@@ -182,7 +192,7 @@ async def manage_docker_images(
                             # The previous default normally goes only after the new one is pulled (below),
                             # so a switch back finds it still here; it goes first only when the new one cannot fit.
                             _remove_other_tags(docker_image, docker_image_tag)
-                            available_space = psutil.disk_usage('/').free
+                            available_space = _free_bytes_for_an_image()
                         if available_space < required_space:
                             logger.warning(
                                 f"Skipping pull of {template} - insufficient disk space. "

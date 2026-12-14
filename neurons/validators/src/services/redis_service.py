@@ -989,7 +989,8 @@ class RedisService:
         async with self.lock:
             previous = {r.decode() if isinstance(r, bytes) else r for r in await self.redis.smembers(CACHED_TEMPLATE_DEFAULT_REFS_KEY)}
             async with self.redis.pipeline(transaction=True) as pipe:
-                for ref in previous - current:
+                # a ref that joins a recorded list was away too: its key can be from before the list was kept
+                for ref in (previous ^ current) if previous else ():
                     pipe.delete(f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{ref}")
                 pipe.delete(CACHED_TEMPLATE_DEFAULT_REFS_KEY)
                 pipe.sadd(CACHED_TEMPLATE_DEFAULT_REFS_KEY, *current)

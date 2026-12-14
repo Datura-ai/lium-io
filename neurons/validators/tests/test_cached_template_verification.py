@@ -1197,6 +1197,31 @@ async def test_a_default_tag_moved_away_and_back_opens_a_new_window(context_fact
 
 
 @pytest.mark.asyncio
+async def test_a_default_that_left_before_the_list_was_first_recorded_opens_a_new_window_on_its_return(context_factory):
+    # lium1's window key is from before this validator kept the list; lium5 was already the default at the first record
+    redis = _fake_redis_service()
+    lium1, lium5 = "daturaai/pytorch:lium1", "daturaai/pytorch:lium5"
+
+    await redis.target_current_since(lium1, f"{lium1}@sha256:aaa", 1_000.0, 3600)
+    await redis.note_default_image_refs([lium5])
+    await redis.target_current_since(lium5, f"{lium5}@sha256:bbb", 2_000.0, 3600)
+    await redis.note_default_image_refs([lium5])
+    await redis.note_default_image_refs([lium1])
+
+    assert await redis.target_current_since(lium1, f"{lium1}@sha256:aaa", 3_000.0, 3600) == 3_000.0
+
+
+@pytest.mark.asyncio
+async def test_the_first_record_of_the_list_forgets_no_window(context_factory):
+    redis = _fake_redis_service()
+    ref = "daturaai/pytorch:lium1"
+    await redis.target_current_since(ref, f"{ref}@sha256:aaa", 1_000.0, 3600)
+    await redis.note_default_image_refs([ref])
+
+    assert await redis.target_current_since(ref, f"{ref}@sha256:aaa", 3_000.0, 3600) == 1_000.0
+
+
+@pytest.mark.asyncio
 async def test_an_empty_default_list_forgets_no_window(context_factory):
     redis = _fake_redis_service()
     ref = "daturaai/pytorch:lium1"

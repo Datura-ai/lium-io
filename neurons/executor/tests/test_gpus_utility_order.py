@@ -36,12 +36,15 @@ class _Session(_Response):
         return _Response()
 
 
-def _sweep(monkeypatch, frees):
-    """One sweep with :lium5 cached and :lium1 the default; returns the docker steps in order."""
+def _sweep(monkeypatch, frees, docker_root=None):
+    """One sweep with :lium5 cached and :lium1 the default; returns the docker steps in order.
+    ``frees``: what each free-space read answers, in order ("/" first, then ``docker_root`` when given)."""
     steps = []
     free = iter(frees)
 
     def run(argv, **kwargs):
+        if argv[1] == "info":
+            return SimpleNamespace(returncode=0 if docker_root else 1, stdout=f"{docker_root}\n", stderr="")
         if argv[1] == "images":
             cached = "" if "rmi daturaai/pytorch:lium5" in steps else "daturaai/pytorch:lium5\n"
             return SimpleNamespace(returncode=0, stdout=cached, stderr="")
@@ -80,6 +83,15 @@ def test_the_previous_default_goes_after_the_pull_when_both_fit(monkeypatch):
 
 def test_the_previous_default_goes_first_only_when_the_new_one_cannot_fit_beside_it(monkeypatch):
     assert _sweep(monkeypatch, [5 * 1024**3, 500 * 1024**3]) == [
+        "rmi daturaai/pytorch:lium5",
+        "pull daturaai/pytorch@sha256:aaa",
+        "tag daturaai/pytorch@sha256:aaa",
+    ]
+
+
+def test_a_full_docker_disk_beside_a_roomy_root_sends_the_previous_default_first(monkeypatch, tmp_path):
+    # "/" has room both times; Docker's own disk has none until the previous default goes
+    assert _sweep(monkeypatch, [500 * 1024**3, 5 * 1024**3, 500 * 1024**3, 500 * 1024**3], str(tmp_path)) == [
         "rmi daturaai/pytorch:lium5",
         "pull daturaai/pytorch@sha256:aaa",
         "tag daturaai/pytorch@sha256:aaa",
