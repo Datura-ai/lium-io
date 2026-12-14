@@ -16,6 +16,8 @@ import pytest
 from core.config import settings
 from datura.requests.miner_requests import ExecutorSSHInfo
 
+from incentive import rental_limits
+from incentive.split_portions import expand_split_portions
 from neurons.validators.src.services.task.checks.finalize import FinalizeCheck
 from neurons.validators.src.services.task.checks.port_connectivity import PortConnectivityCheck
 from neurons.validators.src.services.task.checks.port_count import (
@@ -1079,7 +1081,6 @@ async def test_a_stale_split_nodes_reprobe_is_the_measurement_published_and_paid
 ):
     """Reviewer's case: the first probe verifies 21, then the re-probe finds `answering` free ports, with or
     without a one-GPU rental started since the snapshot. Published ports and idle pay use the re-probe."""
-    from incentive.rental_price import RentalPriceIncentive
 
     from tests.test_split_remainder_port_floor import MINER_HOTKEY, _build_incentive, _make_job
 
@@ -1116,9 +1117,9 @@ async def test_a_stale_split_nodes_reprobe_is_the_measurement_published_and_paid
         incentive = _build_incentive(
             _make_job(spec=final.state.specs, gpu_count=8, rented_gpu_count=1, is_rented=True)
         )
-        incentive._expand_partially_rented_split_results()
+        expand_split_portions(incentive.job_results)
         _, remainder = incentive.job_results[MINER_HOTKEY]
-        limited = RentalPriceIncentive._port_limited_remainder(remainder)
+        limited = rental_limits.port_limited_remainder(remainder)
         # 7 free one-GPU splits: paid only for as many as the re-probe found ports
         assert (limited.unpaid_gpu_count if limited else 0) == {0: 7, 3: 4, 21: 0}[answering]
 
