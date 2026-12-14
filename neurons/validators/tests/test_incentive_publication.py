@@ -46,7 +46,7 @@ async def _queued_specs(service, messages):
 
     service.redis_service.subscribe.return_value = SimpleNamespace(listen=listen, aclose=AsyncMock())
     client = ComputeClient.__new__(ComputeClient)
-    client.miner_service = service
+    client.container_service = service
     client.my_hotkey = lambda: "synthetic-validator"
     client.logging_extra = {}
     client.lock = asyncio.Lock()

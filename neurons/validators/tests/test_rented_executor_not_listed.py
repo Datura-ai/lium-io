@@ -5,7 +5,7 @@ the wave writes nothing about it (the measurement is in the PR body). The wave w
 result (score 0, RENTED_EXECUTOR_NOT_LISTED, availability error) per rented executor of the miner
 that the backend lists and the miner did not return.
 
-The helper tests drive `_build_not_listed_rented_results` directly (pure, like the manual-rental
+The helper tests drive `build_not_listed_rented_results` directly (pure, like the manual-rental
 synthesis next to it); the last tests drive the REST path end to end, so the empty-answer guard
 and the result list are checked where the cycle reads them.
 """
@@ -69,12 +69,12 @@ def make_service() -> MinerService:
 
 def missed_last_cycle(service: MinerService, *executor_ids: str) -> MinerService:
     """The one-cycle grace reports a node from its second consecutive miss: record the first."""
-    service.rented_missed_last_cycle[MINER_HOTKEY] = set(executor_ids)
+    service.results.rented_missed_last_cycle[MINER_HOTKEY] = set(executor_ids)
     return service
 
 
 def build(service: MinerService, rented_data: RentedExecutorsResponse, *, listed_ids=(LISTED,), executor_id=None):
-    return service._build_not_listed_rented_results(make_payload(), rented_data, miner_returned(*listed_ids), executor_id)
+    return service.results.build_not_listed_rented_results(make_payload(), rented_data, miner_returned(*listed_ids), executor_id)
 
 
 # --- the helper -----------------------------------------------------------------------------
@@ -136,16 +136,16 @@ def test_single_executor_request_reports_nothing():
     rented_data = RentedExecutorsResponse(executors={MISSING: rented()})
 
     assert build(make_service(), rented_data, listed_ids=(), executor_id=MISSING) == []
-    assert make_service()._has_not_listed_rented_executors(make_payload(), rented_data, [], MISSING) is False
+    assert make_service().results.has_not_listed_rented_executors(make_payload(), rented_data, [], MISSING) is False
 
 
 def test_probe_agrees_with_the_builder():
     service = make_service()
     rented_data = RentedExecutorsResponse(executors={MISSING: rented(), LISTED: rented()})
 
-    assert service._has_not_listed_rented_executors(make_payload(), rented_data, miner_returned(LISTED), None) is True
-    assert service._has_not_listed_rented_executors(make_payload(), rented_data, miner_returned(LISTED, MISSING), None) is False
-    assert service._has_not_listed_rented_executors(make_payload(), None, [], None) is False
+    assert service.results.has_not_listed_rented_executors(make_payload(), rented_data, miner_returned(LISTED), None) is True
+    assert service.results.has_not_listed_rented_executors(make_payload(), rented_data, miner_returned(LISTED, MISSING), None) is False
+    assert service.results.has_not_listed_rented_executors(make_payload(), None, [], None) is False
 
 
 def test_one_cycle_grace_reports_a_rented_node_from_its_second_consecutive_miss():
@@ -251,7 +251,7 @@ def rest_service(mocker, monkeypatch, tmp_path):
                 return 200, AcceptSSHKeyRequest(executors=miner_returned(*executor_ids)).model_dump(mode="json")
             return 200, {"message_type": "SSHKeyRemoved"}
 
-        service._make_rest_request = _make_rest_request
+        service.rest.request = _make_rest_request
 
     service.miner_returns = miner_returns
     return service

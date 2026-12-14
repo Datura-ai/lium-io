@@ -1293,7 +1293,7 @@ async def test_no_verified_job_reset_is_sent_just_after_a_renter_reset():
     client.lock = asyncio.Lock()
     client.message_queue = []
     client.logging_extra = {}
-    client.miner_service = MagicMock(redis_service=service)
+    client.container_service = MagicMock(redis_service=service)
     client.my_hotkey = MagicMock(return_value="validator-hotkey")
 
     with pytest.raises(asyncio.CancelledError):

@@ -37,6 +37,7 @@ from fixtures.rest_miner_fixtures import executor_info as _executor_info
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.machine_spec_publisher import MachineSpecPublisher
+from clients.miner_rest import MinerRestClient
 from services.miner_service import CYCLE_DONE, MinerService
 from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock
 from services.task.models import JobResult
@@ -525,8 +526,9 @@ async def test_a_miners_executor_list_is_its_executors_route(wallet):
     plus the legacy signature over our own hotkey (DAH-6430). No answer is None, never an exception."""
     executor_id = str(uuid4())
     service = MinerService.__new__(MinerService)
+    service.rest = MinerRestClient()
     service.spec_publisher = MachineSpecPublisher(AsyncMock())
-    service._make_rest_request = AsyncMock(
+    service.rest.request = AsyncMock(
         return_value=(
             200,
             {
@@ -537,7 +539,7 @@ async def test_a_miners_executor_list_is_its_executors_route(wallet):
     )
 
     assert await service.list_executor_ids(_Neuron("miner-self")) == [executor_id]
-    call = service._make_rest_request.await_args.kwargs
+    call = service.rest.request.await_args.kwargs
     assert (call["method"], call["url"]) == ("POST", "http://192.0.2.10:8091/executors")
     assert call["json_data"] == {"signature": "0x010203", "validator_hotkey": VALIDATOR_HOTKEY}
     assert call["timeout"] <= 10
@@ -545,9 +547,9 @@ async def test_a_miners_executor_list_is_its_executors_route(wallet):
     assert call["headers"]["X-Miner-Hotkey"] == "miner-self"
     assert call["headers"]["X-Validator-Hotkey"] == VALIDATOR_HOTKEY
 
-    service._make_rest_request = AsyncMock(return_value=(404, {"detail": "Not Found"}))
+    service.rest.request = AsyncMock(return_value=(404, {"detail": "Not Found"}))
     assert await service.list_executor_ids(_Neuron("miner-self")) is None
-    service._make_rest_request = AsyncMock(side_effect=asyncio.TimeoutError)
+    service.rest.request = AsyncMock(side_effect=asyncio.TimeoutError)
     assert await service.list_executor_ids(_Neuron("miner-self")) is None
 
 
@@ -967,7 +969,7 @@ async def test_a_recheck_request_is_queued_and_a_bad_id_is_ignored():
 
     redis_service = _redis_service()
     client = SimpleNamespace(
-        logging_extra={}, miner_service=SimpleNamespace(redis_service=redis_service)
+        logging_extra={}, container_service=SimpleNamespace(redis_service=redis_service)
     )
     node = str(uuid4())
     for executor_id in (node, "not-a-uuid"):
