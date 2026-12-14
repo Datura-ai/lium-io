@@ -23,6 +23,7 @@ FILES = [
     "lium_protocol/http.py",
 ]
 VALIDATOR_PROTOCOL = "neurons/validators/validator_protocol"
+UNRELEASED = "neurons/validators/unreleased_protocol_changes"
 
 
 def run(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -41,6 +42,7 @@ def repo(tmp_path: Path) -> Path:
         shutil.copy(PACKAGE / name, tmp_path / "lium_protocol" / name)
     (tmp_path / VALIDATOR_PROTOCOL).parent.mkdir(parents=True)
     shutil.copy(PACKAGE.parent / VALIDATOR_PROTOCOL, tmp_path / VALIDATOR_PROTOCOL)
+    shutil.copy(PACKAGE.parent / UNRELEASED, tmp_path / UNRELEASED)
     run(tmp_path, "git", "init", "-q")
     commit(tmp_path, "base")
     return tmp_path
@@ -75,6 +77,7 @@ def next_minor() -> str:
 def test_release_takes_the_highest_bump_writes_every_file_and_removes_fragments(repo: Path) -> None:
     fragment(repo, "a", "minor", "`X.a` (optional).")
     fragment(repo, "b", "major", "`Y` removed.")
+    (repo / UNRELEASED).write_text("a.md\nb.md\n")
     result = release(repo)
     assert result.returncode == 0, result.stderr
     new = f"{MAJOR + 1}.0.0"
@@ -91,6 +94,8 @@ def test_release_takes_the_highest_bump_writes_every_file_and_removes_fragments(
     assert not (repo / SNAPSHOT.format(MAJOR)).exists()
     assert f'"protocol_version": "{new}"' in (repo / SNAPSHOT.format(MAJOR + 1)).read_text()
     assert list((root / "changes").iterdir()) == []
+    # and the validator image's list of unreleased changes empties, so its prod build waits only on the version
+    assert (repo / UNRELEASED).read_text() == ""
     assert f"lium-protocol-v{new}" in result.stdout
 
 

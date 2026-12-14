@@ -12,7 +12,7 @@ from neurons.validators.src.protocol.vc_protocol.validator_requests import (
     PodContainerState,
     PodStatesReport,
 )
-from neurons.validators.src.services.miner_service import MinerService
+from neurons.validators.src.services.machine_spec_publisher import MachineSpecPublisher
 
 # test_protocol_compat puts lium_protocol on sys.path
 from tests.test_protocol_compat import lium_protocol
@@ -32,7 +32,7 @@ async def test_each_pod_states_chunk_carries_the_checks_own_start():
         ],
     )
 
-    await MinerService._publish_pod_states_report(publisher, result, miner_hotkey="miner-a", default_extra={})
+    await MachineSpecPublisher._publish_pod_states_report(publisher, result, miner_hotkey="miner-a", default_extra={})
 
     chunk = publisher.redis_service.publish.await_args.args[1]
     # the spec publishes result.check_started_at.isoformat(); the chunk must say the same

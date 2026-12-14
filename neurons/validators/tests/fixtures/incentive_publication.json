@@ -881,7 +881,7 @@
         "estimated_epoch_emission_usd": 0,
         "tempo_blocks": 360,
         "seconds_per_block": 12,
-        "fixed_ratio": 0.5
+        "fixed_ratio": null
       },
       "log_status": "success",
       "log_text": "ok\n\n Incentive Scores Calculation Logs: Rental price incentive for executor is calculated successfully. Formula: rental_share * gpu_count * effective_rate / total_rental_cost >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-00000000000c\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"hourly_rate\": 10.0, \"sysbox_runtime\": true, \"sysbox_multiplier\": 1.0, \"provider_discord_connected\": true, \"nvidia_driver_version\": \"\", \"driver_multiplier\": 1.0, \"unrented_cap_multiplier\": 1.0, \"effective_rate\": 10.0, \"total_unrented_by_gpu_type\": 8, \"count_bucket\": 8, \"max_cap\": 256, \"cap_dilution_applied\": false, \"rental_share\": 0.0, \"burn_share\": 0.87, \"incentive\": 0.0, \"total_rental_cost\": 80.0}",
