@@ -223,9 +223,16 @@ async def test_a_dockerd_that_hangs_during_filler_removal_fails_the_create_at_on
     assert _docker_client(svc).pulled_images == []
 
 
+class _ProcessWhoseConnectionDrops:
+    async def wait(self):
+        raise asyncssh.ConnectionLost("connection lost")
+
+
 @pytest.mark.asyncio
-async def test_a_refused_channel_for_the_daemon_check_leaves_the_removal_to_the_re_list(svc, monkeypatch):
-    # MaxSessions=1: the unfinished rm holds the session, so the check gets no channel; that says nothing about dockerd
+@pytest.mark.parametrize("dropped", [False, True], ids=["channel_refused", "connection_lost_during_read"])
+async def test_an_ssh_failure_of_the_daemon_check_leaves_the_removal_to_the_re_list(svc, monkeypatch, dropped):
+    # MaxSessions=1: the unfinished rm holds the session, so the check gets no channel; that says nothing about
+    # dockerd, nor does an SSH connection lost while its answer is read
     monkeypatch.setattr(ds_module, "_FILLER_ONLY_RM_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(ds_module, "_STUCK_FILLER_PROBE_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(ds_module, "_STUCK_FILLER_RELIST_SECONDS", 0.01)
@@ -244,6 +251,8 @@ async def test_a_refused_channel_for_the_daemon_check_leaves_the_removal_to_the_
         return _ssh_result(stdout="")  # the kill-and-read probe: nothing proves it is exiting
 
     async def create_process(command, **kwargs):
+        if dropped:
+            return _ProcessWhoseConnectionDrops()
         raise asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "open failed")
 
     ssh_client = AsyncMock()
