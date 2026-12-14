@@ -1889,6 +1889,25 @@ async def test_a_key_add_whose_state_cannot_be_read_during_the_drain_is_not_call
 
 
 @pytest.mark.asyncio
+async def test_a_stop_whose_state_cannot_be_read_during_the_drain_is_not_called_unstarted() -> None:
+    from payload_models.payloads import ContainerStopRequest, FailedContainerErrorCodes
+
+    redis_service = _redis_service()
+    redis_service.get_backend_command = AsyncMock(side_effect=redis.exceptions.TimeoutError("read timed out"))
+    client = _draining_client(redis_service)
+    stop = ContainerStopRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1", command_id="cmd-stop"
+    )
+
+    await _drain_message(client, stop.model_dump_json())
+
+    client.miner_driver.assert_not_called()
+    [reply] = client.message_queue
+    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
+    assert "nothing was changed" not in reply.msg and "could not confirm" in reply.msg
+
+
+@pytest.mark.asyncio
 async def test_the_drain_waits_for_a_delayed_hand_back_write() -> None:
     """The drain ends when no tracked work is left; a hand-back write still in progress then must be part of it."""
     redis_service = _redis_service()

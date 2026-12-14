@@ -1782,10 +1782,10 @@ class ComputeClient:
         the new leader's restart sweep asks the backend to send again. A reboot or edit (its request names the pod's
         kept volume, or the pod's container is listed) is answered as not started: the backend resends only a
         PENDING create from the sweep's report, so a recorded reboot would never be answered. A delete is left
-        unanswered: the backend re-sends an unanswered delete without counting it as a retry. A key add known not to
-        have started is refused with NoSshKeys, the code that settles only that add, so a later removal is not held;
-        one whose state could not be read gets the generic failure, which keeps removals held. Anything else is
-        answered as not started."""
+        unanswered: the backend re-sends an unanswered delete without counting it as a retry. A key add is refused with
+        NoSshKeys, the code that settles only that unstarted add, so a later removal is not held. Anything else is
+        answered as not started. Any command whose state could not be read (it may be running) gets ExceptionError
+        without the not-started text, and a key add then keeps its removals held."""
         logger.info(
             _m(
                 "SIGTERM drain: command left for the new leader",
@@ -1793,6 +1793,14 @@ class ComputeClient:
             )
         )
         if isinstance(job_request, ContainerDeleteRequest):
+            return
+        if not known_unstarted:
+            # it may be running: never recorded for a resume, never called unstarted
+            await self._reply_not_started(
+                job_request,
+                "The validator is restarting and could not confirm this command's state. Please check and try again.",
+                FailedContainerErrorCodes.ExceptionError,
+            )
             return
         if isinstance(job_request, ContainerCreateRequest):
             pod_id = job_request.pod_id
@@ -1815,7 +1823,7 @@ class ComputeClient:
                 self._log_backend_create_tracking_error(pod_id, exc)  # unrecorded: answered as not started below
         error_code = (
             FailedContainerErrorCodes.NoSshKeys
-            if isinstance(job_request, AddSshPublicKeyRequest) and known_unstarted
+            if isinstance(job_request, AddSshPublicKeyRequest)
             else FailedContainerErrorCodes.ExceptionError
         )
         await self._reply_not_started(
