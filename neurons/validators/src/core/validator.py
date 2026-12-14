@@ -198,6 +198,8 @@ class Validator:
 
         self.should_exit = False
         self.last_job_run_blocks = 0
+        self.last_completed_job_block: int | None = None
+        self._score_restore_pending = False
         self.default_extra = {}
         # DAH-2958: the current cycle's job files / digests / image snapshot, reused by the
         # express lane so its verifications are the cycle's pipeline. None before the first cycle.
@@ -290,24 +292,29 @@ class Validator:
         self._settled_tempo_done: int | None = None
         # inclusions not acknowledged yet, also held here: a Redis down at both keeps must not lose one
         self._unacknowledged_inclusions: dict[str, int] = {}
-        # init miner_scores: always load from Redis if present so accumulated
-        # scores survive an unclean restart (SIGKILL / OOM / liveness preempt).
+        await self.restore_miner_scores()
         try:
-            miner_scores_json = await self.redis_service.get(MINER_SCORES_KEY)
-            if miner_scores_json is None:
-                logger.info(
-                    _m(
-                        "[initiate_services] No data found in Redis for MINER_SCORES_KEY, initializing empty miner_scores.",
-                        extra=get_extra_info(self.default_extra),
-                    ),
-                )
-                self.miner_scores = {}
-            else:
-                self.miner_scores = json.loads(miner_scores_json)
-            self.live_cycle_ids = json.loads(await self.redis_service.get(LIVE_CYCLE_IDS_KEY) or "[]")
-
-            # remove pod renting-in-progress status
             await self.redis_service.delete(PENDING_PODS_PREFIX)
+        except Exception as e:
+            logger.error(
+                _m(
+                    "[initiate_services] Failed to clear pending pods",
+                    extra=get_extra_info({**self.default_extra, "error": str(e)}),
+                ),
+            )
+
+    async def restore_miner_scores(self) -> None:
+        # Restore the checkpoint and its scores from the same Redis snapshot.
+        self._score_restore_pending = True
+        try:
+            scores, cycle_ids, completed = await self.redis_service.mget(
+                [MINER_SCORES_KEY, LIVE_CYCLE_IDS_KEY, self.completed_job_block_key]
+            )
+            self.miner_scores = json.loads(scores) if scores is not None else {}
+            self.live_cycle_ids = json.loads(cycle_ids or "[]")
+            if completed is not None and not settings.DRY_RUN:
+                self.last_completed_job_block = int(completed)
+            self._score_restore_pending = False
         except Exception as e:
             logger.error(
                 _m(
@@ -315,7 +322,7 @@ class Validator:
                     extra=get_extra_info({**self.default_extra, "error": str(e)}),
                 ),
             )
-            self.miner_scores = {}
+            return
 
         logger.info(
             _m(
@@ -371,6 +378,11 @@ class Validator:
                     extra=get_extra_info(self.default_extra),
                 ),
             )
+
+            if self._score_restore_pending:
+                await self.restore_miner_scores()
+                if self._score_restore_pending:
+                    return
 
             miners = await self.get_miners_or_none()
             if miners is None:
@@ -529,15 +541,25 @@ class Validator:
             ),
         )
 
+    @property
+    def completed_job_block_key(self) -> str:
+        return f"completed_job_block:{self.subtensor_client.netuid}:{self.subtensor_client.wallet.hotkey.ss58_address}"
+
     async def persist_miner_scores(self) -> None:
         # Persist the current accumulator on every cycle so an unclean
         # restart (SIGKILL / OOM / liveness preempt) does not lose the
         # in-memory state — graceful stop() alone is not enough.
+        if self._score_restore_pending:
+            return
         try:
-            await self.redis_service.set(
-                MINER_SCORES_KEY, json.dumps(self.miner_scores)
-            )
-            await self.redis_service.set(LIVE_CYCLE_IDS_KEY, json.dumps(self.live_cycle_ids))
+            state = {
+                MINER_SCORES_KEY: json.dumps(self.miner_scores),
+                LIVE_CYCLE_IDS_KEY: json.dumps(self.live_cycle_ids),
+            }
+            # A restart must never skip a cycle whose scores were not saved.
+            if self.last_completed_job_block is not None:
+                state[self.completed_job_block_key] = str(self.last_completed_job_block)
+            await self.redis_service.mset(state)
         except Exception as e:
             logger.warning(
                 _m(
@@ -585,6 +607,8 @@ class Validator:
             # warm-up closed: set_weights and the express lane wait for a scored cycle.
             if jobs:
                 self.completed_cycles_since_start += 1
+                if not settings.DRY_RUN and not incentive.price_missing:
+                    self.last_completed_job_block = job_block
 
             self.log_cycle_finished(start, wave, settled, incentive, cycle_scores, open_fd_count)
 
@@ -613,6 +637,10 @@ class Validator:
     ) -> WaveStart | None:
         # A missing rented list skips this cycle and leaves a forced request pending.
         job_block = (current_block // settings.BLOCKS_FOR_JOB) * settings.BLOCKS_FOR_JOB
+        if not cycle_asked_for_now and job_block == self.last_completed_job_block:
+            # Wait for the next bucket, without counting a restored cycle as warm-up.
+            self.last_job_run_blocks = job_block
+            return None
         job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
         default_image_digests = await self.fetch_default_image_digests_or_empty()
@@ -1983,13 +2011,4 @@ class Validator:
         if hasattr(self, 'subtensor_client'):
             await SubtensorClient.shutdown()
 
-        try:
-            await self.redis_service.set(MINER_SCORES_KEY, json.dumps(self.miner_scores))
-            await self.redis_service.set(LIVE_CYCLE_IDS_KEY, json.dumps(self.live_cycle_ids))
-        except Exception as e:
-            logger.info(
-                _m(
-                    "[stop] Failed to save miner_scores",
-                    extra=get_extra_info({**self.default_extra, "error": str(e)}),
-                ),
-            )
+        await self.persist_miner_scores()

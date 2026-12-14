@@ -1016,6 +1016,9 @@ class RedisService:
         """Milliseconds `key` has left; -1 with no expiry, -2 when it does not exist."""
         return await self.redis.pttl(key)
 
+    async def mset(self, values: dict[str, str]) -> None:
+        await self.redis.mset(values)
+
     async def mget(self, keys: list[str]) -> list:
         """Several GETs in one round trip; None for a missing key."""
         if not keys:
