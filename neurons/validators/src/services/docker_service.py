@@ -3858,6 +3858,7 @@ pod_gpu_operation_locks = _PodGpuOperationLocks()
 
 # One capped build per executor, held from its free-disk read until its teardown has removed its volumes; the host's own
 # build container and labelled volumes keep the next one out too, also across a validator restart
+_active_builders: set[tuple[ExecutorKey, str]] = set()
 _capped_build_admission: defaultdict[ExecutorKey, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # In-process like inflight_creates: the backend re-asks the validator that owns the executor. A
@@ -11486,7 +11487,21 @@ class DockerService:
 
         dind_ip: str | None = None
         dns_servers: list[str] = []
+        # Claim the builder before even inspecting a predecessor. Only its owner
+        # may remove it, including when a retry uses exactly the same pod name.
+        key = executor_key(payload)
+        builder = (key, dind_name)
+        capped = payload.storage_limit_gb is not None
+        if builder in _active_builders or _capped_build_admission[key].locked() or (
+            capped and customer_creates.others_inside_create_container(payload)
+        ):
+            await self.stream_log("Another create is in progress on this node", "error", log_tag)
+            return CustomBuildOutcome(False, "build_node_busy", "another create is in progress on this node")
         admission = contextlib.AsyncExitStack()
+        if capped:
+            await admission.enter_async_context(_capped_build_admission[key])
+        _active_builders.add(builder)
+        admission.callback(_active_builders.discard, builder)
         try:
             # 2. Launch the throwaway DinD build container under sysbox-runc.
             await self.stream_log(
@@ -11542,11 +11557,6 @@ class DockerService:
                 )
                 # each build is sized to all of the spare it measures, so a second one beside it would be given the
                 # same disk: admitted only while no other build container and no other build volume is on the host
-                admission_lock = _capped_build_admission[executor_key(payload)]
-                if admission_lock.locked():  # held until that build's volumes are gone: refused, not queued behind it
-                    await self.stream_log("Another build is in progress on this node", "error", log_tag)
-                    return CustomBuildOutcome(False, "build_node_busy", "another build is in progress on this node")
-                await admission.enter_async_context(admission_lock)
                 others = await ssh_client.run(
                     f"/usr/bin/docker ps -aq --filter {shlex.quote('name=^/' + self._dind_container_name(''))} && "
                     f"/usr/bin/docker volume ls -q --filter label={CUSTOM_BUILD_VOLUME_LABEL}",
@@ -12016,15 +12026,17 @@ class DockerService:
             # `dind_ip` goes in whenever it is known: an apply that timed out may
             # have inserted some rules before the deadline, and the remove script
             # is idempotent.
-            await self._teardown_dind_build(
-                ssh_client=ssh_client,
-                dind_name=dind_name,
-                dind_image=dind_image,
-                dind_ip=dind_ip,
-                cidrs=cidrs,
-                default_extra=default_extra,
-            )
-            await admission.aclose()
+            try:
+                await self._teardown_dind_build(
+                    ssh_client=ssh_client,
+                    dind_name=dind_name,
+                    dind_image=dind_image,
+                    dind_ip=dind_ip,
+                    cidrs=cidrs,
+                    default_extra=default_extra,
+                )
+            finally:
+                await admission.aclose()
 
     async def _stop_dind_until_confirmed(
         self,
@@ -12613,6 +12625,23 @@ class DockerService:
         edit_swap: _EditSwap | None = None
         login_error: str | None = None
         volume_encryption_status = VolumeEncryptionStatus.DISABLED
+
+        # The outer Redis create lock can time out. This create is already
+        # registered, so a capped build arriving after this check sees it too.
+        if (active_build := _capped_build_admission.get(executor_key(payload))) and active_build.locked():
+            await self.redis_service.remove_pending_pod(
+                payload.miner_hotkey, payload.executor_id, payload.pod_id, command_id=payload.command_id
+            )
+            return FailedContainerRequest(
+                miner_hotkey=payload.miner_hotkey,
+                executor_id=payload.executor_id,
+                pod_id=payload.pod_id,
+                workload_kind=payload.workload_kind,
+                msg="Another build is in progress on this node",
+                error_type=FailedContainerErrorTypes.ContainerCreationFailed,
+                error_code=FailedContainerErrorCodes.RentingInProgress,
+                failure_step="build_node_busy",
+            )
 
         # DAH-2211: a custom-build payload carries `dockerfile_content` (may be
         # `""`/whitespace if a broken caller bypassed the route XOR). Reject

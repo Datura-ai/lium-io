@@ -1152,7 +1152,7 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["visible-builder", "leftover-volume", "empty-host-listing"])
+@pytest.mark.parametrize("case", ["visible-builder", "leftover-volume", "empty-host-listing", "same-pod", "same-pod-uncapped"])
 async def test_a_capped_build_is_admitted_only_once_the_last_build_and_its_volumes_are_gone(svc, monkeypatch, case):
     """Each capped build is sized to all of the spare it measures, so a second build on the same executor is refused
     (never given a build container or volume) while the first one counts, and the next is admitted once it is gone:
@@ -1209,15 +1209,21 @@ async def test_a_capped_build_is_admitted_only_once_the_last_build_and_its_volum
             ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
         )
 
+    if case == "same-pod-uncapped":
+        first.storage_limit_gb = second.storage_limit_gb = None
     running = asyncio.create_task(build(first))
     if case == "leftover-volume":
         assert (await asyncio.wait_for(running, 5))[0] is True
         assert not containers and volumes  # container gone, its volume left
     else:
         await asyncio.wait_for(building.wait(), 5)
+    if case.startswith("same-pod"):
+        second.pod_id = first.pod_id
     ok, step, _reason = await asyncio.wait_for(build(second), 5)
     assert (ok, step) == (False, "build_node_busy")
-    assert svc._dind_container_name(second.pod_id) not in started  # never given a build container or volume
+    assert started == [svc._dind_container_name(first.pod_id)]
+    if case.startswith("same-pod"):
+        assert containers == set(started)  # the refused retry must leave the first builder alone
 
     release.set()
     volumes.clear()  # the leftover volume removed
@@ -1348,10 +1354,8 @@ async def test_a_build_loads_unless_another_create_is_inside_create_container_on
     assert outcome.ok is expected_to_load
     assert any("docker save" in command for command in esl.seen) is expected_to_load
     if not expected_to_load:
-        assert (outcome.failure_step, outcome.log_tail) == (
-            "build_export",
-            docker_service.CUSTOM_BUILD_EXPORT_NODE_BUSY_REASON,
-        )
+        assert outcome.failure_step == "build_node_busy"
+        assert not any("docker build" in command for command in esl.seen)
 
 
 @pytest.mark.asyncio
@@ -1784,3 +1788,16 @@ async def test_the_build_context_is_written_inside_the_capped_build_volume(svc, 
     commands = esl.seen + ssh_client.calls
     assert any("cat > /var/lib/docker/lium-build-context/Dockerfile" in c for c in commands)
     assert not any(" /build" in c for c in commands)
+
+
+@pytest.mark.asyncio
+async def test_rental_refused_while_capped_build_holds_disk(svc, monkeypatch):
+    from services.docker_service import _capped_build_admission, executor_key
+
+    payload = _base_payload()
+    ssh = _make_dind_ssh()
+    _patch_create_container_happy(svc, monkeypatch, ssh)
+    async with _capped_build_admission[executor_key(payload)]:
+        result = await svc.create_container(payload, _executor_info_for(payload), Mock(), "key")
+    assert result.failure_step == "build_node_busy"
+    assert not ssh.calls
