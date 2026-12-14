@@ -270,7 +270,7 @@ class DockerCommand:
         return f"/usr/bin/docker ps -q -f {shlex.quote(f'name=^/?{pattern}$')}"
 
     @staticmethod
-    def exec_command(container_name: str, command: str) -> str:
+    def exec_command(container_name: str, command: str, host_env: dict[str, str] | None = None) -> str:
         """Build docker exec command.
 
         `-u 0` because the exec would otherwise inherit the image's USER and lose
@@ -281,9 +281,13 @@ class DockerCommand:
         values are quoted: the container name stays one argv token and the command
         reaches the container's `sh -c` verbatim (a single quote inside it cannot
         end the quoting and continue on the host).
+
+        `host_env` values are host shell words, expanded by the host before the exec (our own constants only,
+        never renter or provider text).
         """
+        env = "".join(f"-e {name}={value} " for name, value in (host_env or {}).items())
         return (
-            f"/usr/bin/docker exec -u 0 -i {shlex.quote(container_name)} "
+            f"/usr/bin/docker exec -u 0 -i {env}{shlex.quote(container_name)} "
             f"sh -c {shlex.quote(command)}"
         )
 
