@@ -47,6 +47,7 @@ RENTAL_PRICES_PER_HOUR = {
 
 TAO_PRICE = 500.0
 ALPHA_RATE = 0.5
+MINER_POOL_RATIO = 0.5
 
 
 @pytest.fixture
@@ -75,6 +76,7 @@ def mock_price_provider():
     provider = AsyncMock()
     provider.get_tao_price.return_value = TAO_PRICE
     provider.get_alpha_rate.return_value = ALPHA_RATE
+    provider.get_miner_pool_ratio.return_value = MINER_POOL_RATIO
     return provider
 
 

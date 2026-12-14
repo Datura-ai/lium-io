@@ -4,6 +4,7 @@ import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
 from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import asyncssh
@@ -324,6 +325,8 @@ class Context(BaseModel):
     started_at_monotonic: float = Field(default_factory=time.monotonic)
     # an express recheck's own deadline (time.monotonic()), when it cancels the task before its timeout does
     deadline_monotonic: float | None = None
+    # when the miner's answer this check connects from arrived (wall clock); None outside a miner job
+    check_started_at: datetime | None = None
     executor: ExecutorSSHInfo
     miner_hotkey: str
     miner_coldkey: str | None = None
@@ -386,6 +389,9 @@ class Context(BaseModel):
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | None] = Field(default_factory=dict)
+    # DAH-7595: with gpu_reanchor, when no card of the anchored set stayed: the anchor it replaced and this cycle's scrape
+    # list the check accepted in its place ({"previous": [...], "current": [...]})
+    gpu_set_moved: dict[str, list[str]] | None = None
     # Set by SpecChangeCheck: the reset records this cycle's model:count, so the next cycle audits the node as it is now
     gpu_respec: bool = False
     collateral_deposited: bool = False
