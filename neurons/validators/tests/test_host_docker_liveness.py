@@ -14,6 +14,7 @@ import asyncio
 import threading
 from unittest.mock import AsyncMock, Mock
 
+import asyncssh
 import docker
 import paramiko
 import pytest
@@ -85,8 +86,12 @@ class _SilentDaemonHost(_FakeDockerHost):
 
 
 class _ChannelRefusingHost(_FakeDockerHost):
+    def __init__(self, refusal: Exception):
+        super().__init__("no-channel")
+        self._refusal = refusal
+
     def open_session(self, timeout=None):
-        raise paramiko.SSHException("Timeout opening channel.")
+        raise self._refusal
 
 
 def _build(monkeypatch, tmp_path, host):
@@ -112,8 +117,13 @@ def test_a_daemon_that_does_not_answer_the_connects_version_request_is_a_host_fa
         host.close()
 
 
-def test_a_channel_the_ssh_session_does_not_open_is_not_the_daemons_fault(monkeypatch, tmp_path):
-    host = _ChannelRefusingHost("no-channel")
+@pytest.mark.parametrize(
+    "refusal",
+    [paramiko.SSHException("Timeout opening channel."), paramiko.ChannelException(1, "Administratively prohibited")],
+    ids=["open_timed_out", "open_refused"],
+)
+def test_a_channel_the_ssh_session_does_not_open_is_not_the_daemons_fault(monkeypatch, tmp_path, refusal):
+    host = _ChannelRefusingHost(refusal)
     with pytest.raises(Exception) as raised:
         _build(monkeypatch, tmp_path, host)
     assert not isinstance(raised.value, HostDockerUnresponsive)
@@ -211,6 +221,42 @@ async def test_a_dockerd_that_hangs_during_filler_removal_fails_the_create_at_on
     _assert_held_as_host_fault(svc, result)
     assert versions_asked == 1
     assert _docker_client(svc).pulled_images == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_channel_for_the_daemon_check_leaves_the_removal_to_the_re_list(svc, monkeypatch):
+    # MaxSessions=1: the unfinished rm holds the session, so the check gets no channel; that says nothing about dockerd
+    monkeypatch.setattr(ds_module, "_FILLER_ONLY_RM_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_RELIST_SECONDS", 0.01)
+    monkeypatch.setattr(ds_module, "fillers_exiting_after_kill", set())
+    rms = 0
+
+    async def run(cmd, *args, **kwargs):
+        nonlocal rms
+        if cmd == ds_module.DOCKER_PS_ALL_NAMES_IDS_CMD:
+            return _ssh_result(stdout=f"filler_stuck {_FILLER_ID}\n")
+        if "docker rm -fv" in cmd:
+            rms += 1
+            if rms == 1:
+                await asyncio.Event().wait()  # the first rm never finishes
+            return _ssh_result(stdout="RM\t0\nPS\t0\n")  # the re-list's rm: the filler is gone
+        return _ssh_result(stdout="")  # the kill-and-read probe: nothing proves it is exiting
+
+    async def create_process(command, **kwargs):
+        raise asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "open failed")
+
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=run)
+    ssh_client.create_process = create_process
+
+    removed = await asyncio.wait_for(
+        svc.remove_fillers_at_ssh_connect(ssh_client, {"executor_uuid": "exec-1"}, "pod_target", ["volume_stuck"]),
+        timeout=5,
+    )
+
+    assert removed.listed_id_by_filler_name == {"filler_stuck": _FILLER_ID}
+    assert rms >= 2  # the re-list ran
 
 
 @pytest.mark.asyncio

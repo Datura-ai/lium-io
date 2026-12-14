@@ -5823,6 +5823,8 @@ class DockerService:
             res = await _run_closing_channel_on_timeout(
                 ssh_client, HOST_DOCKER_LIVENESS_COMMAND, _STUCK_FILLER_PROBE_TIMEOUT_SECONDS
             )
+        except asyncssh.ChannelOpenError:
+            raise  # no channel says nothing about dockerd (MaxSessions=1: the unfinished rm may hold the session)
         except (asyncssh.Error, asyncio.TimeoutError, OSError) as e:
             raise HostDockerUnresponsive(
                 f"the host's Docker daemon did not answer within {_STUCK_FILLER_PROBE_TIMEOUT_SECONDS} s "
@@ -7434,8 +7436,8 @@ class DockerService:
         # a daemon that no longer answers will not finish the rm: fail now as the host's fault, not at the deadline
         try:
             await self._require_host_docker_answers(ssh_client)
-        except SshSessionMayStillBeTakenError as exc:
-            raise HostDockerUnresponsive(f"{error}; the host gave no channel to ask its Docker daemon") from exc
+        except (asyncssh.ChannelOpenError, SshSessionMayStillBeTakenError):
+            pass  # no channel says nothing about dockerd: the probe and re-list below decide
         try:
             # asyncssh's timeout= bounds only the command, not its channel open
             async with asyncio.timeout(_STUCK_FILLER_PROBE_TIMEOUT_SECONDS):
