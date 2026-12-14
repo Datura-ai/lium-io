@@ -510,15 +510,13 @@ async def test_the_published_spec_carries_sysbox_daemon_down_apart_from_host_run
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lium_protocol"))
     from lium_protocol.validator_to_backend import ExecutorSpecRequest as WireExecutorSpecRequest
-    from services.miner_service import MinerService
 
     result = _result("e4").model_copy(update={"sysbox_daemon_down": down})
-    service = MinerService.__new__(MinerService)
-    service.redis_service = AsyncMock()
+    service = MachineSpecPublisher(AsyncMock())
 
-    with patch("services.miner_service.settings") as settings:
+    with patch("services.machine_spec_publisher.settings") as settings:
         settings.DRY_RUN = False
-        await MinerService.publish_machine_specs(service, [result], "hk-E4", "ck-E4", is_whole_miner_batch=False)
+        await MachineSpecPublisher.publish_machine_specs(service, [result], "hk-E4", "ck-E4", is_whole_miner_batch=False)
 
     (_channel, payload), _ = service.redis_service.publish.call_args
     assert payload["sysbox_daemon_down"] is down
