@@ -1,16 +1,13 @@
 import asyncio
 import json
 import logging
-import shlex
 import time
 from collections.abc import Awaitable, Container, Iterator
 from datetime import UTC, datetime
 from typing import Annotated
-from uuid import UUID
 
 import aiohttp
 import yarl
-from asyncssh import SSHKey
 import asyncssh
 import bittensor
 from clients.validator_portal_api import first_owner_hotkeys_read, portal_owner_hotkeys
@@ -34,7 +31,6 @@ from datura.requests.validator_requests import (
 )
 from fastapi import Depends
 from payload_models.payloads import (
-    storage_repository_spec,
     BackupContainerRequest,
     CancelStorageOperationRequest,
     RestoreContainerRequest,
@@ -68,11 +64,9 @@ from payload_models.payloads import (
     now_ms,
 )
 
-from services import executor_payload
 from core.config import settings
 from core.utils import _m, _StructuredMessage, get_extra_info
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
-from protocol.vc_protocol.validator_requests import bound_pod_states, chunk_pod_states
 from services.attestation_service import AttestationService
 from services.docker_service import (
     DockerService,
@@ -91,18 +85,16 @@ from services.node_host import (
     for_payload_miner,
     is_ip_literal,
     node_session,
-    node_ssh_connect,
     resolve_node_host,
     trusted_session,
 )
-from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
+from services.redis_service import RedisService
 from services.efa_link_probe import measure_and_attach as measure_and_attach_efa
 from services.roce_link_probe import CYCLE_JOB_WAIT_SECONDS, PROBE_TAIL_MARGIN_SECONDS, measure_and_attach
 from services.ssh_service import SSHService
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.task.checks.rental_probe import wait_for_teardowns_after_verdict
 from services.task.availability import (
-    AvailabilityErrorCode,
     availability_errors,
     build_executor_unreachable_by_miner_event,
     build_rented_executor_not_listed_event,
@@ -112,17 +104,10 @@ from services.task.messages import TenantEnforcementMessages
 from services.task.result_handler import rental_pay_flags
 from incentive.config import BASE_GPU_MAP
 from services.task_service import TaskService, JobResult
-from services.storage_operations import (
-    cancel_storage_operation,
-    report_launch_failure,
-    forget_storage_helper,
-    note_started_storage_helper,
-    start_storage_operation,
-    storage_dispatch_holds_volume,
-    supports_workspace_field,
-)
-from services.storage_operations import run_job_with_secrets
 from services.upload_nonce import upload_nonce_for_miner
+
+from services.machine_spec_publisher import MachineSpecPublisher
+from services.storage_dispatch import StorageDispatch
 
 logger = logging.getLogger(__name__)
 
@@ -139,21 +124,6 @@ async def _remove_ssh_key_after_stop_retry(stop_retry: asyncio.Task, remove_ssh_
         await _cleanup_to_completion(remove_ssh_key)
         raise
     return await remove_ssh_key
-
-
-# rows the wave builds from the miner's answer alone, without checking the node (DAH-6596)
-MINER_ANSWER_REASON_CODES = frozenset(
-    {AvailabilityErrorCode.EXECUTOR_UNREACHABLE_BY_MINER, AvailabilityErrorCode.RENTED_EXECUTOR_NOT_LISTED}
-)
-
-
-async def _storage_known_hosts(docker_service: DockerService, executor_info: ExecutorSSHInfo, payload):
-    """The same pinned host-key policy the rental paths use, for backup/restore/cancel SSH."""
-    return await docker_service._prepare_known_hosts_policy(
-        executor_info,
-        payload.miner_hotkey,
-        {"miner_hotkey": payload.miner_hotkey, "executor_id": payload.executor_id, "pod_id": payload.pod_id},
-    )
 
 
 def _get_error_details(error: Exception) -> str:
@@ -173,9 +143,6 @@ def _is_miner_unreachable_error(error: Exception) -> bool:
     if last_attempt is not None and last_attempt.exception() is not None:
         error = last_attempt.exception()
     return isinstance(error, (asyncio.TimeoutError, aiohttp.ClientConnectionError, NodeHostError))
-
-
-_storage_repository_spec = storage_repository_spec
 
 
 def _missing_executor_failure(
@@ -371,131 +338,12 @@ def _pod_left_on_old_gpus(result) -> bool:
     )
 
 
-async def _gocryptfs_mount_is_live(ssh_client, container_name: str, plaintext_path: str) -> bool:
-    # same test as the executor's workspace.py: the rental PID's mountinfo has a fuse.gocryptfs at the path
-    container_q = shlex.quote(container_name)
-    result = await ssh_client.run(
-        f"cat /proc/$(docker inspect -f '{{{{.State.Pid}}}}' {container_q})/mountinfo", check=True
-    )
-    for line in (result.stdout or "").splitlines():
-        fields = line.split()
-        if "-" not in fields or len(fields) < 10:
-            continue
-        separator = fields.index("-")
-        if fields[4] == plaintext_path and fields[separator + 1] == "fuse.gocryptfs":
-            # a dead gocryptfs daemon keeps its mountinfo entry; the path's own ENOTCONN tells it
-            stat = await ssh_client.run(
-                f"docker exec {container_q} stat -c %i {shlex.quote(plaintext_path)}", timeout=30
-            )
-            return "Transport endpoint is not connected" not in f"{stat.stdout or ''}{stat.stderr or ''}"
-    return False
-
-
-async def _remount_dropped_gocryptfs(ssh_client, payload: BackupContainerRequest, docker_service: DockerService) -> None:
-    # DAH-5047: a RUNNING pod's plaintext mount can drop; remount it (never init) so the backup reads real data.
-    # Best effort: any failure is logged and the backup launches anyway, the executor reports its usual error.
-    extra = {"pod_id": payload.pod_id, "container_name": payload.container_name}
-    try:
-        if await _gocryptfs_mount_is_live(ssh_client, payload.container_name, payload.source_volume_path):
-            return
-        logger.warning(_m("DAH-5047: gocryptfs mount down before backup, remounting", extra=get_extra_info(extra)))
-        # source_volume is the encrypted volume the executor checks at /lium-cipher
-        await docker_service.setup_encrypted_local_volume(
-            ssh_client=ssh_client,
-            container_name=payload.container_name,
-            plaintext_path=payload.source_volume_path,
-            volume_name=payload.source_volume,
-            pod_id=payload.pod_id,
-            log_tag=f"backup_container_{payload.pod_id}",
-            log_extra=extra,
-            allow_init=False,
-        )
-    except Exception as error:
-        logger.error(
-            _m("DAH-5047: pre-backup gocryptfs check/remount failed", extra=get_extra_info({**extra, "error": str(error)}))
-        )
 
 
 def _miner_base_url(address: str | None, port: int | str | None) -> str:
     """http://host:port of a miner's axon, with an IPv6 address bracketed (a bare one makes an unparsable URL)."""
     host = f"[{address.strip('[]')}]" if address and ":" in address else address
     return f"http://{host}:{port}"
-
-
-def build_machine_spec(
-    result: JobResult,
-    *,
-    miner_hotkey: str,
-    miner_coldkey: str,
-    netuid: int,
-    batch_total: int | None,
-    sent_at: float,
-    pod_states: list[dict] | None,
-) -> dict[str, object]:
-    # One executor's Redis message, including unscored reports and explicit null fields.
-    return {
-        "specs": result.spec,
-        "miner_hotkey": miner_hotkey,
-        "miner_coldkey": miner_coldkey,
-        "executor_uuid": result.executor_info.uuid,
-        "executor_ip": result.executor_info.address,
-        "executor_port": result.executor_info.port,
-        "executor_ssh_port": result.executor_info.ssh_port,
-        "price_per_gpu": result.executor_info.price_per_gpu,
-        "ssh_host_key": (
-            result.executor_info.ssh_host_key if result.ssh_host_key_verified else None
-        ),
-        "score": result.score,
-        "synthetic_job_score": result.job_score,
-        "job_batch_id": result.job_batch_id,
-        "netuid": netuid,
-        "scored_at": result.scored_at.isoformat() if result.scored_at else None,
-        "incentive": result.incentive if result.incentive is not None else 0.0,
-        "incentive_rented": result.incentive_rented,
-        "incentive_idle": result.incentive_idle,
-        "incentive_source": result.incentive_source,
-        "node_state_at_cycle": result.node_state_at_cycle,
-        "incentive_formula_version": result.incentive_formula_version,
-        "incentive_formula_inputs": result.incentive_formula_inputs,
-        "log_status": result.log_status,
-        "log_text": result.full_log_text,
-        "validation_event": (
-            result.validation_event.model_dump(mode="json") if result.validation_event else None
-        ),
-        # [] means this cycle reported no catalogued zero-incentive reason.
-        "incentive_reasons": [
-            reason.model_dump(mode="json") for reason in result.zero_incentive_reasons
-        ],
-        "collateral_deposited": result.collateral_deposited,
-        "ssh_pub_keys": result.ssh_pub_keys,
-        "attestation_digest": result.attestation_digest,
-        "tee_type": result.tee_type,
-        "tdx_attestation_passed": result.tdx_attestation_passed,
-        "gpu_attestation_passed": result.gpu_attestation_passed,
-        "executor_image": result.executor_image_report,
-        "sent_at": sent_at,
-        "batch_total": batch_total,
-        "availability_errors": result.availability_errors,
-        # DAH-3338: None when the cycle observed no rented pod and reaped nothing.
-        # The spec carries at most the backend's bound; the rest of the list goes
-        # in PodStatesReport chunks, or waits for the next cycle.
-        "pod_states": pod_states,
-        # None when the cycle's probe saw no rented pod with an ssh_port on this node
-        "pod_ssh": (
-            [observation.model_dump(mode="json") for observation in result.pod_ssh]
-            if result.pod_ssh is not None
-            else None
-        ),
-        "host_runtime_fault": result.host_runtime_fault,
-        "rented_pod_faults": result.rented_pod_faults,
-        "rental_held_failures": [
-            event.model_dump(mode="json") for event in result.rental_held_failures
-        ],
-        "idle_checks_passed": result.idle_checks_passed,
-        "check_started_at": (
-            result.check_started_at.isoformat() if result.check_started_at else None
-        ),
-    }
 
 
 class MinerService:
@@ -509,6 +357,8 @@ class MinerService:
         self.ssh_service = ssh_service
         self.task_service = task_service
         self.redis_service = redis_service
+        self.storage = StorageDispatch(redis_service)
+        self.spec_publisher = MachineSpecPublisher(redis_service)
         self.attestation_service = attestation_service
         # DAH-2958: executor uuid -> CYCLE_LANE | EXPRESS_LANE while its pipeline is running, then
         # CYCLE_DONE until the cycle's publish is recorded. The wave and the express lane run in
@@ -528,20 +378,8 @@ class MinerService:
         # single miss is mostly a key upload that missed the miner's 10 s window, so the row starts at the second).
         # shortcut: in memory, so a restart costs one extra cycle before a real outage is reported.
         self.rented_missed_last_cycle: dict[str, set[str]] = {}
-        # executor uuid -> GPU UUIDs of the spec this process last published for it (empty after a restart)
-        self.published_gpu_uuids: dict[str, set[str]] = {}
-        # executor uuid (lower case) -> the job_batch_id the express lane last published it under. That cycle has no
-        # result of its own for the node, and its observations-only EXECUTOR_RESULT_MISSING would replace the lane's.
-        self.express_published: dict[str, str] = {}
-        # the same uuid -> the miner hotkey that pass was for: two miners can report one uuid (review 4565706519)
-        self.express_published_miner: dict[str, str] = {}
-        # the same uuid -> time.monotonic() of that pass: a miner-answer row of the wave built before it is stale
-        self.express_passed_at: dict[str, float] = {}
         # DAH-5635: the running cycle's outage share for publish_unreachable_early; None = publish nothing early
         self.outage_tally: RunningOutageTally | None = None
-        # DAH-5635: (miner hotkey, executor uuid) -> the availability errors this process's last cycle publish sent for
-        # it; two miners can report one uuid, and the backend tells their nodes apart by hotkey (review 4491025362)
-        self.cycle_published_availability: dict[tuple[str, str], list[dict]] = {}
 
     def start_awaiting_wave_lists(self, job_batch_id: str, miner_hotkeys: list[str]) -> None:
         """Validator.sync(), in the same step that publishes the cycle's inputs to the lane."""
@@ -695,7 +533,7 @@ class MinerService:
         if not passed or not publish_early:
             return
         try:
-            await self.publish_machine_specs(
+            await self.spec_publisher.publish_machine_specs(
                 passed, payload.miner_hotkey, payload.miner_coldkey, is_whole_miner_batch=False
             )
         except Exception as exc:
@@ -740,7 +578,7 @@ class MinerService:
             ]
             if not new:
                 return
-            await self.publish_machine_specs(
+            await self.spec_publisher.publish_machine_specs(
                 new, job["miner_hotkey"], job["miner_coldkey"], is_whole_miner_batch=False
             )
             logger.info(
@@ -1258,22 +1096,6 @@ class MinerService:
             failure_reason_code=event.reason_code,
         )
 
-    def _express_passed(self, executor_uuid: str, job_batch_id: str, miner_hotkey: str) -> bool:
-        uuid = str(executor_uuid).lower()
-        return (
-            self.express_published.get(uuid) == job_batch_id and self.express_published_miner.get(uuid) == miner_hotkey
-        )
-
-    def _express_passed_after_miner_answer(self, result: JobResult, miner_hotkey: str) -> bool:
-        """A row from the miner's answer (it could not reach the node, or left the rented node out) that the miner gave
-        before an express pass of that node under the same cycle id and miner: the pass is newer and stands (DAH-6596)."""
-        uuid = str(result.executor_info.uuid).lower()
-        return (
-            result.failure_reason_code in MINER_ANSWER_REASON_CODES
-            and self._express_passed(uuid, result.job_batch_id, miner_hotkey)
-            and self.express_passed_at.get(uuid, float("-inf")) > result.observed_at
-        )
-
     def _build_unreachable_known_results(
         self,
         payload: MinerJobRequestPayload,
@@ -1322,7 +1144,7 @@ class MinerService:
         # The express lane verified it under this cycle's id after the miner's list came in (a node back from a
         # reboot): that pass stands, or this stale row would hide the node until the next cycle.
         skip = reached | manual | {
-            uuid for uuid in known if self._express_passed(uuid, payload.job_batch_id, payload.miner_hotkey)
+            uuid for uuid in known if self.spec_publisher.express_passed(uuid, payload.job_batch_id, payload.miner_hotkey)
         }
         if rented_data:
             skip |= {str(uuid).lower() for uuid in rented_data.executors}
@@ -1432,7 +1254,7 @@ class MinerService:
             results: list[JobResult] = job.get("results") or []
             changed = []
             for result in results:
-                published = self.published_gpu_uuids.get(str(result.executor_info.uuid).lower())
+                published = self.spec_publisher.published_gpu_uuids.get(str(result.executor_info.uuid).lower())
                 current = set(_gpu_uuids(result))
                 if not (published and current and result.is_successful) or published <= current:
                     continue
@@ -1457,7 +1279,7 @@ class MinerService:
                     ),
                 ),
             )
-            await self.publish_machine_specs(
+            await self.spec_publisher.publish_machine_specs(
                 changed, job["miner_hotkey"], job["miner_coldkey"], is_whole_miner_batch=False
             )
         except Exception as exc:
@@ -1489,7 +1311,7 @@ class MinerService:
                 return
             # recorded before the publish: a node hidden by a partial publish must be re-listable too
             tally.published_early.update(str(result.executor_info.uuid) for result in early)
-            await self.publish_machine_specs(
+            await self.spec_publisher.publish_machine_specs(
                 early, job["miner_hotkey"], job["miner_coldkey"], is_whole_miner_batch=False, published_early=True
             )
             logger.info(
@@ -1528,159 +1350,6 @@ class MinerService:
         # monotonic: an older read finishing after a newer one never clears a push the newer one saw
         tally.rollout_began |= digest is not None and digest != tally.rollout_digest
         return tally.rollout_began
-
-    async def publish_machine_specs(
-        self,
-        results: list[JobResult],
-        miner_hotkey: str,
-        miner_coldkey: str,
-        *,
-        is_whole_miner_batch: bool = True,
-        remember_availability: bool = False,
-        published_early: bool = False,
-    ):
-        """Publish machine specs to compute app connector process.
-
-        `remember_availability` records a partial publish's full availability list (an express run) for the outage
-        restore, as the whole batch's is. Any other partial publish with a finding forgets the recorded list: the
-        backend merges it, so the copy is stale, and the restore then leaves the stored list alone (review
-        4523252162). `published_early` is the early unreachable publish, the one the restore undoes: it keeps it.
-
-        `is_whole_miner_batch` False leaves `batch_total` unset: the backend's delivery metrics
-        (DAH-2792) take a miner's expected spec count from the first spec per (validator,
-        job_batch_id, miner), so a spec that is not the miner's whole batch for that id must not
-        set it.
-        """
-        default_extra = {
-            "miner_hotkey": miner_hotkey,
-        }
-        # checked again here: an express pass can land after the wave built the row (review 4582945951)
-        results = [result for result in results if not self._express_passed_after_miner_answer(result, miner_hotkey)]
-        if not results:
-            return
-
-        if settings.DRY_RUN:
-            logger.info(
-                _m(
-                    "DRY_RUN: Skipping publish_machine_specs to compute app",
-                    extra=get_extra_info({**default_extra, "job_batch_id": results[0].job_batch_id, "results": len(results)}),
-                ),
-            )
-            return
-
-        logger.info(
-            _m(
-                "Publishing machine specs to compute app connector process",
-                extra=get_extra_info({**default_extra, "job_batch_id": results[0].job_batch_id, "results": len(results)}),
-            ),
-        )
-        batch_total = len(results) if is_whole_miner_batch else None
-        for result in results:
-            try:
-                spec = build_machine_spec(
-                    result,
-                    miner_hotkey=miner_hotkey,
-                    miner_coldkey=miner_coldkey,
-                    netuid=settings.BITTENSOR_NETUID,
-                    batch_total=batch_total,
-                    sent_at=time.time(),
-                    pod_states=self._pod_states_capped_for_spec(result, default_extra),
-                )
-                receivers = await self.redis_service.publish(MACHINE_SPEC_CHANNEL, spec)
-            except Exception as e:
-                logger.error(
-                    _m(
-                        f"Error publishing machine specs of {miner_hotkey} to compute app connector process",
-                        extra=get_extra_info({**default_extra, "error": str(e)}),
-                    ),
-                    exc_info=True,
-                )
-                continue
-            # review 4510532986: recorded only once published, so a failed publish leaves the backend's list in place
-            published_key = (miner_hotkey, str(result.executor_info.uuid).lower())
-            if (is_whole_miner_batch or remember_availability) and result.availability_errors is not None:
-                if receivers:
-                    self.cycle_published_availability[published_key] = list(result.availability_errors)
-                else:
-                    # review 4523252153: no connector listening, so the backend's list is unknown
-                    # shortcut: a receiver is not a backend ack; restore from backend state if one is ever exposed
-                    self.cycle_published_availability.pop(published_key, None)
-            elif result.availability_errors and not published_early:
-                self.cycle_published_availability.pop(published_key, None)
-            # only a passed spec moves the backend to these UUIDs; a failed one must not hide the recovery
-            if result.is_successful and (gpu_uuids := _gpu_uuids(result)):
-                self.published_gpu_uuids[str(result.executor_info.uuid).lower()] = set(gpu_uuids)
-            await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, default_extra=default_extra)
-
-    @staticmethod
-    def _pod_states_capped_for_spec(result: JobResult, default_extra: dict) -> list[dict] | None:
-        if result.pod_states is None:
-            return None
-        bounded = bound_pod_states(result.pod_states)
-        if len(bounded) < len(result.pod_states):
-            logger.warning(
-                _m(
-                    "pod_states over the spec's bound; every state goes in the PodStatesReport chunks",
-                    extra=get_extra_info(
-                        {
-                            **default_extra,
-                            "executor_uuid": result.executor_info.uuid,
-                            "pod_states": len(result.pod_states),
-                            "in_spec": len(bounded),
-                        }
-                    ),
-                )
-            )
-        return [state.model_dump(mode="json") for state in bounded]
-
-    async def publish_pod_states(self, result: JobResult, miner_hotkey: str) -> None:
-        """DAH-7816: what a run with no verdict (withheld, or held for the cycle end) observed of its pods still goes
-        out, in the PodStatesReport alone: no spec, so no verdict is published, and the backend still learns a
-        container it is deleting is gone."""
-        await self._publish_pod_states_report(
-            result, miner_hotkey=miner_hotkey, default_extra={"miner_hotkey": miner_hotkey}
-        )
-
-    async def _publish_pod_states_report(self, result: JobResult, *, miner_hotkey: str, default_extra: dict) -> None:
-        """DAH-3338: every state of the cycle, in chunks of POD_STATES_MAX_ITEMS, right after the spec.
-
-        The chunks carry what the spec carries and what did not fit it; the backend's write is
-        idempotent, so the overlap changes nothing. A publish that fails loses that chunk for this
-        cycle only: a reaped id is re-sent from its queue, an observed state is observed again.
-        """
-        if not result.pod_states:
-            return
-        chunks = chunk_pod_states(result.pod_states)
-        for index, chunk in enumerate(chunks):
-            try:
-                await self.redis_service.publish(
-                    POD_STATES_CHANNEL,
-                    {
-                        "miner_hotkey": miner_hotkey,
-                        "executor_uuid": result.executor_info.uuid,
-                        "job_batch_id": result.job_batch_id,
-                        "chunk_index": index,
-                        "chunk_total": len(chunks),
-                        "pod_states": [state.model_dump(mode="json") for state in chunk],
-                        "sent_at": time.time(),
-                    },
-                )
-            except Exception as e:
-                logger.error(
-                    _m(
-                        "Error publishing pod states report chunk to compute app connector process",
-                        extra=get_extra_info(
-                            {
-                                **default_extra,
-                                "executor_uuid": result.executor_info.uuid,
-                                "chunk_index": index,
-                                "chunk_total": len(chunks),
-                                "error": str(e),
-                            }
-                        ),
-                    ),
-                    exc_info=True,
-                )
 
     def _handle_container_error(
         self,
@@ -1809,26 +1478,10 @@ class MinerService:
         # quicker would otherwise reach the executor first and see a pod that does not exist yet.
         if not isinstance(payload, ContainerCreateRequest):
             result = await self._route_container(payload)
-            await self._report_storage_dispatch_failure(payload, result)
+            await self.storage.report_dispatch_failure(payload, result)
             return result
         with inflight_creates.track(payload.pod_id, executor_key(payload)), customer_creates.track(payload):
             return await self._route_container(payload)
-
-    async def _report_storage_dispatch_failure(self, payload: ContainerBaseRequest, result: object) -> None:
-        """A Restic backup/restore that fails before its runner starts (executor unreachable, old image)
-        reports nothing itself, so the backend waited 20 min and logged "stopped reporting progress".
-        Report the failure now. The backend ignores a second report on a log that is already terminal.
-        Never for another engine: its job keeps no record on the executor, so a lost launch answer or a resend beside a
-        running job cannot be told from a job that never started; the backend's progress timeout decides those."""
-        if not isinstance(result, FailedContainerRequest) or getattr(payload, "backup_engine", None) != "restic":
-            return
-        if isinstance(payload, BackupContainerRequest):
-            operation_id, spec = payload.backup_log_id, self._restic_backup_operation_spec(payload)
-        elif isinstance(payload, RestoreContainerRequest) and not payload.recovery:
-            operation_id, spec = payload.restore_log_id, self._restic_restore_operation_spec(payload)
-        else:
-            return
-        await report_launch_failure(UUID(operation_id), spec, RuntimeError(result.msg))
 
     async def _route_container(self, payload: ContainerBaseRequest):
         """Route a container request over the miner's REST API."""
@@ -1871,199 +1524,6 @@ class MinerService:
             ),
         )
         return await self._add_debug_ssh_key(payload)
-
-    async def handle_backup_container_req(self, executor_info: ExecutorSSHInfo, payload: BackupContainerRequest, pkey: SSHKey, docker_service: DockerService):
-        """Handle backup container request."""
-        # DAH-7077: the delete's wipe never runs between this dispatch and the operation's spec on the executor
-        async with storage_dispatch_holds_volume(self.redis_service, payload.source_volume, payload.backup_log_id):
-            return await self._handle_backup_container_req(executor_info, payload, pkey, docker_service)
-
-    async def _handle_backup_container_req(self, executor_info: ExecutorSSHInfo, payload: BackupContainerRequest, pkey: SSHKey, docker_service: DockerService):
-        async with node_ssh_connect(
-            host=executor_info.address,
-            port=executor_info.ssh_port,
-            username=executor_info.ssh_username,
-            client_keys=[pkey],
-            known_hosts=await _storage_known_hosts(docker_service, executor_info, payload),
-        ) as ssh_client:
-
-            if payload.backup_engine == "restic":
-                operation_id = UUID(payload.backup_log_id)
-                if payload.exclude_patterns and not await supports_workspace_field(
-                    ssh_client, executor_payload.EXECUTOR_PYTHON, "exclude_patterns"
-                ):
-                    error = RuntimeError(
-                        "executor image cannot skip caches and keys (no workspace.exclude_patterns); "
-                        "the provider must update the executor image"
-                    )
-                    # report the real reason first; the generic dispatch-failure report then finds the log terminal
-                    await report_launch_failure(operation_id, self._restic_backup_operation_spec(payload), error)
-                    raise error
-                if payload.volume_encrypted and payload.container_name:
-                    await _remount_dropped_gocryptfs(ssh_client, payload, docker_service)
-                spec = self._restic_backup_operation_spec(payload)
-                await note_started_storage_helper(
-                    self.redis_service, executor_info.uuid, operation_id, spec
-                )
-                try:
-                    await start_storage_operation(
-                        ssh_client,
-                        executor_payload.EXECUTOR_PYTHON,
-                        operation_id,
-                        spec,
-                        retain_terminal_artifacts=False,
-                    )
-                except Exception:
-                    await forget_storage_helper(
-                        self.redis_service, executor_info.uuid, operation_id
-                    )
-                    raise
-                return
-
-            # the validator's backup job and its helper, staged and run in a fresh private directory (run_job), never
-            # beside node-local code it could import
-            logger.info(_m("Starting the backup job on the executor", extra=get_extra_info({"backup_log_id": payload.backup_log_id})))
-            await run_job_with_secrets(
-                ssh_client, "backup", executor_payload.BACKUP_JOB, payload.auth_token, payload.backup_volume_info,
-                [
-                    "--api-url", settings.COMPUTE_REST_API_URL_EXTERNAL,
-                    "--source-volume", payload.source_volume,
-                    "--backup-path", payload.backup_path,
-                    "--backup-log-id", payload.backup_log_id,
-                    "--backup-volume-name", payload.backup_volume_info.name,
-                    "--source-volume-path", payload.source_volume_path,
-                    "--backup-target-path", payload.backup_target_path,
-                ],
-                log="/root/app/backup_storage.log",
-                timeout=50,
-            )
-
-    async def handle_restore_container_req(self, executor_info: ExecutorSSHInfo, payload: RestoreContainerRequest, pkey: SSHKey, docker_service: DockerService):
-        """Handle restore container request."""
-        async with storage_dispatch_holds_volume(self.redis_service, payload.target_volume, payload.restore_log_id):
-            return await self._handle_restore_container_req(executor_info, payload, pkey, docker_service)
-
-    async def _handle_restore_container_req(self, executor_info: ExecutorSSHInfo, payload: RestoreContainerRequest, pkey: SSHKey, docker_service: DockerService):
-        async with node_ssh_connect(
-            host=executor_info.address,
-            port=executor_info.ssh_port,
-            username=executor_info.ssh_username,
-            client_keys=[pkey],
-            known_hosts=await _storage_known_hosts(docker_service, executor_info, payload),
-        ) as ssh_client:
-
-            if payload.backup_engine == "restic":
-                operation_id = UUID(payload.restore_log_id)
-                spec = self._restic_restore_operation_spec(payload)
-                await note_started_storage_helper(
-                    self.redis_service, executor_info.uuid, operation_id, spec
-                )
-                try:
-                    await start_storage_operation(
-                        ssh_client,
-                        executor_payload.EXECUTOR_PYTHON,
-                        operation_id,
-                        spec,
-                        retain_terminal_artifacts=False,
-                    )
-                except Exception:
-                    await forget_storage_helper(
-                        self.redis_service, executor_info.uuid, operation_id
-                    )
-                    raise
-                return
-
-            # the validator's restore job and its helper, staged and run in a fresh private directory (run_job)
-            logger.info(_m("Starting the restore job on the executor", extra=get_extra_info({"restore_log_id": payload.restore_log_id})))
-            await run_job_with_secrets(
-                ssh_client, "restore", executor_payload.RESTORE_JOB, payload.auth_token, payload.backup_volume_info,
-                [
-                    "--api-url", settings.COMPUTE_REST_API_URL_EXTERNAL,
-                    "--target-volume", payload.target_volume,
-                    "--restore-path", payload.restore_path,
-                    "--backup-source-path", payload.backup_source_path,
-                    "--restore-log-id", payload.restore_log_id,
-                    "--backup-volume-name", payload.backup_volume_info.name,
-                    "--target-volume-path", payload.target_volume_path,
-                ],
-                log="/root/app/restore_storage.log",
-                timeout=50,
-            )
-
-    async def handle_cancel_storage_operation_req(
-        self,
-        executor_info: ExecutorSSHInfo,
-        payload: CancelStorageOperationRequest,
-        pkey: SSHKey,
-        docker_service: DockerService,
-    ) -> None:
-        async with node_ssh_connect(
-            host=executor_info.address,
-            port=executor_info.ssh_port,
-            username=executor_info.ssh_username,
-            client_keys=[pkey],
-            known_hosts=await _storage_known_hosts(docker_service, executor_info, payload),
-        ) as ssh_client:
-            await cancel_storage_operation(ssh_client, self.redis_service, UUID(payload.operation_id))
-            await forget_storage_helper(
-                self.redis_service, executor_info.uuid, payload.operation_id
-            )
-
-    @staticmethod
-    def _restic_backup_operation_spec(payload: BackupContainerRequest) -> dict[str, object]:
-        return {
-            "operation_id": payload.backup_log_id,
-            "pod_id": payload.pod_id,
-            "repository_pod_id": payload.repository_pod_id or payload.pod_id,
-            "action": "backup",
-            "engine": "restic",
-            "repository": _storage_repository_spec(
-                payload.backup_volume_info,
-                payload.repository_password,
-            ),
-            "workspace": {
-                "mode": "encrypted_running" if payload.volume_encrypted else "plain_volume",
-                "volume_name": payload.source_volume,
-                "volume_path": payload.source_volume_path,
-                "requested_path": payload.backup_path or payload.source_volume_path,
-                "container_name": payload.container_name,
-                "exclude_patterns": payload.exclude_patterns,
-            },
-            "reporter": {
-                "api_url": settings.COMPUTE_REST_API_URL_EXTERNAL,
-                "auth_token": payload.auth_token,
-                "resource": "backup",
-                "failure_timeout_seconds": payload.failure_timeout_seconds,
-            },
-        }
-
-    @staticmethod
-    def _restic_restore_operation_spec(payload: RestoreContainerRequest) -> dict[str, object]:
-        return {
-            "operation_id": payload.restore_log_id,
-            "pod_id": payload.pod_id,
-            "repository_pod_id": payload.repository_pod_id or payload.pod_id,
-            "action": "restore",
-            "engine": "restic",
-            "snapshot_id": payload.snapshot_id,
-            "repository": _storage_repository_spec(
-                payload.backup_volume_info,
-                payload.repository_password,
-            ),
-            "workspace": {
-                "mode": "encrypted_running" if payload.volume_encrypted else "plain_volume",
-                "volume_name": payload.target_volume,
-                "volume_path": payload.target_volume_path,
-                "requested_path": payload.restore_path or payload.target_volume_path,
-                "container_name": payload.container_name,
-            },
-            "reporter": {
-                "api_url": settings.COMPUTE_REST_API_URL_EXTERNAL,
-                "auth_token": payload.auth_token,
-                "resource": "restore",
-                "failure_timeout_seconds": payload.failure_timeout_seconds,
-            },
-        }
 
     def _generate_auth_headers(self, my_key: bittensor.Keypair, miner_hotkey: str) -> dict:
         """Generate authentication headers for REST API requests.
@@ -2862,11 +2322,11 @@ class MinerService:
                 elif isinstance(payload, LockPodGpuClocksRequest):
                     result = await docker_service.lock_pod_gpu_clocks(payload, executor, my_key, private_key.decode("utf-8"))
                 elif isinstance(payload, BackupContainerRequest):
-                    result = await self.handle_backup_container_req(executor, payload, ssh_pkey, docker_service)
+                    result = await self.storage.handle_backup_container_req(executor, payload, ssh_pkey, docker_service)
                 elif isinstance(payload, RestoreContainerRequest):
-                    result = await self.handle_restore_container_req(executor, payload, ssh_pkey, docker_service)
+                    result = await self.storage.handle_restore_container_req(executor, payload, ssh_pkey, docker_service)
                 elif isinstance(payload, CancelStorageOperationRequest):
-                    result = await self.handle_cancel_storage_operation_req(executor, payload, ssh_pkey, docker_service)
+                    result = await self.storage.handle_cancel_storage_operation_req(executor, payload, ssh_pkey, docker_service)
                 else:
                     log_text = _m(
                         "Unexpected request",

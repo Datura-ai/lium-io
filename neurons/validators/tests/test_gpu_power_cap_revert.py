@@ -21,7 +21,8 @@ import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from helpers import build_services, build_state
 from core.config import settings
-from core.validator import SettledWave, Validator
+from core.miner_wave import SettledWave
+from core.validator import Validator
 from incentive.config import IncentiveConfig
 from incentive.scoring import calculate_incentive
 from incentive.rental_price import NCU_PROFILING_UNRESTRICTED

@@ -20,6 +20,7 @@ import pytest
 
 from datura.requests.miner_requests import AcceptSSHKeyRequest, ExecutorSSHInfo
 from payload_models.payloads import (
+    storage_repository_spec,
     ContainerCreateRequest,
     CustomOptions,
     PayloadPortMapping,
@@ -159,7 +160,7 @@ async def test_storage_op_that_fails_before_its_runner_starts_is_reported_at_onc
         error_code=FailedContainerErrorCodes.ExecutorUnreachable,
     )
     mocker.patch.object(miner_service, "_route_container", AsyncMock(return_value=failed))
-    report = mocker.patch("services.miner_service.report_launch_failure", AsyncMock())
+    report = mocker.patch("services.storage_dispatch.report_launch_failure", AsyncMock())
 
     assert await miner_service.handle_container(payload) is failed
 
@@ -178,15 +179,15 @@ async def test_an_old_executor_image_reports_its_specific_reason(mocker, miner_s
     ssh = MagicMock()
     ssh.__aenter__ = AsyncMock(return_value=Mock())
     ssh.__aexit__ = AsyncMock(return_value=False)
-    mocker.patch("services.miner_service.asyncssh.connect", return_value=ssh)
+    mocker.patch("services.node_host.asyncssh.connect", return_value=ssh)
     mocker.patch("services.node_host.public_host_sock", AsyncMock(return_value={}))
-    mocker.patch("services.miner_service.supports_workspace_field", AsyncMock(return_value=False))
-    start = mocker.patch("services.miner_service.start_storage_operation", AsyncMock())
-    report = mocker.patch("services.miner_service.report_launch_failure", AsyncMock())
+    mocker.patch("services.storage_dispatch.supports_workspace_field", AsyncMock(return_value=False))
+    start = mocker.patch("services.storage_dispatch.start_storage_operation", AsyncMock())
+    report = mocker.patch("services.storage_dispatch.report_launch_failure", AsyncMock())
     executor = Mock(address="h", ssh_port=22, ssh_username="root", python_path="python3")
 
     with pytest.raises(RuntimeError, match="exclude_patterns"):
-        await miner_service.handle_backup_container_req(
+        await miner_service.storage.handle_backup_container_req(
             executor, payload, Mock(), Mock(_prepare_known_hosts_policy=AsyncMock(return_value=None))
         )
 
@@ -379,7 +380,7 @@ async def test_a_backup_re_signs_when_the_busy_miner_says_the_signature_is_too_o
     mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
     stamps = iter(range(100))
     mocker.patch.object(miner_service, "_generate_auth_headers", side_effect=lambda *_: {"X-Timestamp": next(stamps)})
-    backup = mocker.patch.object(miner_service, "handle_backup_container_req", AsyncMock(return_value=Mock()))
+    backup = mocker.patch.object(miner_service.storage, "handle_backup_container_req", AsyncMock(return_value=Mock()))
     payload = _storage_payload("backup").model_copy(update={"executor_id": executor_id})
 
     await miner_service._handle_container(payload)
@@ -397,7 +398,7 @@ async def test_a_backup_waits_out_a_connect_nobody_answers_while_the_miner_redep
     accepted = (200, {"message_type": "AcceptSSHKeyRequest"})
     miner_service._make_rest_request.side_effect = [aiohttp.ConnectionTimeoutError(), _refused(), accepted, (200, {})]
     mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
-    backup = mocker.patch.object(miner_service, "handle_backup_container_req", AsyncMock(return_value=Mock()))
+    backup = mocker.patch.object(miner_service.storage, "handle_backup_container_req", AsyncMock(return_value=Mock()))
     payload = _storage_payload("backup").model_copy(update={"executor_id": executor_id})
 
     await miner_service._handle_container(payload)
@@ -440,7 +441,7 @@ async def test_a_node_back_under_a_new_gpu_uuid_is_published_before_the_cycle_en
     """27 Oct: the backend rented a GPU UUID the node no longer had until the cycle's publish."""
     mocker.patch("services.miner_service.settings.DRY_RUN", False)
     changed, unchanged, new = str(uuid4()), str(uuid4()), str(uuid4())
-    await miner_service.publish_machine_specs(
+    await miner_service.spec_publisher.publish_machine_specs(
         [_passed_result(changed, "GPU-old"), _passed_result(unchanged, "GPU-same")], "hk", "ck"
     )
     miner_service.redis_service.publish.reset_mock()
@@ -460,7 +461,7 @@ async def test_a_node_back_under_a_new_gpu_uuid_is_published_before_the_cycle_en
     published = [call.args[1] for call in miner_service.redis_service.publish.await_args_list]
     assert [(spec["executor_uuid"], spec["batch_total"]) for spec in published] == [(changed, None)]
     assert published[0]["specs"]["gpu"]["details"] == [{"uuid": "GPU-new"}]
-    assert miner_service.published_gpu_uuids[changed] == {"GPU-new"}
+    assert miner_service.spec_publisher.published_gpu_uuids[changed] == {"GPU-new"}
 
 
 @pytest.mark.asyncio
@@ -468,10 +469,10 @@ async def test_a_failed_report_under_the_new_gpu_uuid_does_not_hide_the_recovery
     """A failed report of the new UUID does not move the cache, so the pass after it still publishes at once."""
     mocker.patch("services.miner_service.settings.DRY_RUN", False)
     node = str(uuid4())
-    await miner_service.publish_machine_specs([_passed_result(node, "GPU-old")], "hk", "ck")
+    await miner_service.spec_publisher.publish_machine_specs([_passed_result(node, "GPU-old")], "hk", "ck")
     failed = _passed_result(node, "GPU-new").model_copy(update={"score": 0.0, "job_score": 0.0})
-    await miner_service.publish_machine_specs([failed], "hk", "ck")
-    assert miner_service.published_gpu_uuids[node] == {"GPU-old"}
+    await miner_service.spec_publisher.publish_machine_specs([failed], "hk", "ck")
+    assert miner_service.spec_publisher.published_gpu_uuids[node] == {"GPU-old"}
 
     miner_service.redis_service.publish.reset_mock()
     await miner_service.publish_gpu_set_changes(
@@ -488,7 +489,7 @@ async def test_the_published_spec_names_the_idle_only_checks_that_passed(mocker,
     """DAH-6784: compute_client reads the key off this payload into ExecutorSpecRequest.idle_checks_passed."""
     mocker.patch("services.miner_service.settings.DRY_RUN", False)
     result = _passed_result(str(uuid4()), "GPU-1").model_copy(update={"idle_checks_passed": passed})
-    await miner_service.publish_machine_specs([result], "hk", "ck")
+    await miner_service.spec_publisher.publish_machine_specs([result], "hk", "ck")
     [spec] = [call.args[1] for call in miner_service.redis_service.publish.await_args_list]
     assert spec["idle_checks_passed"] == passed
 
@@ -700,7 +701,7 @@ def test_storage_repository_spec_passes_a_non_aws_endpoint_only_when_sent():
     from payload_models.payloads import ExternalVolumeInfo
 
     aws = ExternalVolumeInfo(name="b", plugin="s3", iam_user_access_key="a", iam_user_secret_key="s")
-    assert "endpoint" not in miner_service_module._storage_repository_spec(aws, None)
+    assert "endpoint" not in storage_repository_spec(aws, None)
     other = aws.model_copy(update={"endpoint": "s3.example.com", "region": "decentralized"})
-    spec = miner_service_module._storage_repository_spec(other, None)
+    spec = storage_repository_spec(other, None)
     assert (spec["endpoint"], spec["region"]) == ("s3.example.com", "decentralized")

@@ -229,12 +229,12 @@ async def test_storage_requests_reach_the_miner_at_its_looked_up_address(client,
 async def test_storage_lookup_failure_goes_to_the_storage_report(lookup_fails, request_cls, handler):
     """As a miner-side storage failure does: reported through the storage report, not the reply queue."""
     lookup_fails.backup_handler = AsyncMock()
-    lookup_fails.miner_service._report_storage_dispatch_failure = AsyncMock()
+    lookup_fails.miner_service.storage.report_dispatch_failure = AsyncMock()
     request = request_cls.model_construct(**POD)
 
     await lookup_fails._drive_miner_job(request)
 
-    report = lookup_fails.miner_service._report_storage_dispatch_failure
+    report = lookup_fails.miner_service.storage.report_dispatch_failure
     report.assert_awaited_once()
     assert report.await_args.args[0] is request
     assert isinstance(report.await_args.args[1], FailedContainerRequest)
