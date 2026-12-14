@@ -12633,6 +12633,10 @@ class DockerService:
                                 image=payload.docker_image, auth_config=auth_config
                             )
                         except Exception as exc:
+                            if is_rental_docker_transport_drop(exc):
+                                # the node's Docker session dropped and its re-open did not recover: the host's
+                                # failure at this step, judged like any other, never the registry's verdict
+                                raise
                             # a pull cannot stand in for this answer: with the image on the host the daemon can
                             # complete it from its own store without asking the registry, so the create stops here
                             logger.warning(
