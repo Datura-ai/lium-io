@@ -7,7 +7,7 @@ Tests cover:
 - Multi-provider failover for TAO price
 - Subtensor integration for alpha rate
 - Fallback strategies (expired cache → defaults)
-- Helper methods (refresh_cache, clear_cache, set_mock_prices, get_cache_status)
+- Helper methods (refresh_cache, clear_cache, get_cache_status)
 """
 
 import asyncio

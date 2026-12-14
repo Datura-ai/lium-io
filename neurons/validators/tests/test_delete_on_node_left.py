@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from services.container_service import _bypasses_renting_in_progress
 from payload_models.payloads import (
     BaseServerRequest,
     ContainerDeleted,
@@ -260,7 +261,6 @@ async def test_the_removal_never_touches_the_rented_machine_record_the_replaceme
 
 def test_a_node_left_delete_is_never_declined_as_renting_in_progress():
     # the source create's pending flag outlives its run while its receipt is processed
-    from services.miner_service import _bypasses_renting_in_progress
 
     assert _bypasses_renting_in_progress(_payload())
     assert not _bypasses_renting_in_progress(ContainerDeleteRequest(**_delete_payload().model_dump(exclude={"message_type"})))
@@ -315,3 +315,32 @@ async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_ke
     assert len(ran) == registers_after + 2  # no create: both go
     # a stalled host command never holds the failed create's or edit's rollback past the build's setup bound
     assert bounds == [int(settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS)] * len(ran)
+
+
+@pytest.mark.asyncio
+async def test_a_create_the_delete_cancelled_never_keeps_the_build_artifacts(docker_service):
+    # its abort may outlast the delete's wait and exit without its own removal: nothing else removes them
+    executor = ("miner-a", "executor-a")
+    ran: list[str] = []
+
+    async def run(command: str, check: bool = False, timeout=None):
+        ran.append(command)
+
+    with inflight_creates.track("pod-1", executor):
+        assert inflight_creates.cancel("pod-1", executor)
+        await docker_service._cleanup_custom_build_artifacts(
+            ssh_client=MagicMock(run=run), pod_id="pod-1", default_extra={}, unless_create_runs=True
+        )
+
+    assert len(ran) == 2
+
+
+def test_overlapping_node_left_deletes_each_see_the_creates_started_in_their_block():
+    # the lists start equal: the inner block leaving must not take the outer block's list with it
+    executor = ("miner-a", "executor-a")
+    with inflight_creates.watch_starts("pod-1", executor) as outer:
+        with inflight_creates.watch_starts("pod-1", executor):
+            pass
+        with inflight_creates.track("pod-1", executor):
+            pass
+        assert outer

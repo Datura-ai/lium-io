@@ -757,7 +757,9 @@ class RentalDockerSdkClient:
 
         Asked with the rent's credentials, then anonymously (a public image whose attached credential expired), inside
         one deadline. Never with credentials this client holds from elsewhere: docker-py reads `auth_config=None` as
-        "use the client's own config", so the anonymous ask sends an explicit `{}`.
+        "use the client's own config", so the anonymous ask sends an explicit `{}`. A dropped SSH session is no
+        registry answer: it gets the one re-open and retry every call gets, never the anonymous ask, and a second
+        drop reaches the caller as a transport failure.
         """
 
         async def digest(auth: dict[str, str]) -> str:
@@ -766,12 +768,19 @@ class RentalDockerSdkClient:
 
         async def ask() -> str:
             if auth_config:
-                with suppress(Exception):
+                try:
                     return await digest(auth_config)
+                except Exception as exc:
+                    if is_rental_docker_transport_error(exc):
+                        raise
             return await digest({})
 
         try:
-            return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            # the deadline bounds each attempt, never the re-open between them: a cut re-open would read as the registry's
+            return await self._retry_once_on_transport_drop(
+                operation="registry digest",
+                attempt=lambda: asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS),
+            )
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)

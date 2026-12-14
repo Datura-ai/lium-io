@@ -36,11 +36,13 @@ from services.docker_service import (
     _is_vloopback_driver,
     _s3fs_plugin_alias,
     image_volume_subpath,
+    is_host_fault_create_failure,
 )
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerStateSnapshot,
     RentalDockerOperationError,
+    RentalDockerTransportError,
     build_gpu_docker_config,
 )
 from services.static_sshd import ENVIRONMENT_SCRIPT
@@ -557,6 +559,41 @@ async def test_a_registry_rate_limit_is_the_registry_step_with_a_sanitized_detai
     assert "registry: rate_limited" in result.detail
     assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
     assert docker_client.run_specs == []
+
+
+@pytest.mark.asyncio
+async def test_a_docker_session_drop_at_the_registry_check_is_the_hosts_failure_not_the_registrys(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # the node's Docker-over-SSH session dropped (after the SDK's own re-open and retry): no registry answered, so
+    # the create fails at its own step through the host-failure path, never as an unconfirmed image
+    image = "ghcr.io/team/private-app:prod"
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    try:
+        raise EOFError()
+    except EOFError as drop:
+        docker_client.registry_check_error = RentalDockerTransportError("registry digest dropped twice")
+        docker_client.registry_check_error.__cause__ = drop
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "docker_image_inspect"
+    assert result.msg != IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    assert is_host_fault_create_failure(result.failure_step, docker_client.registry_check_error)
+    assert docker_client.pulled_images == [] and docker_client.run_specs == []
 
 
 @pytest.mark.asyncio

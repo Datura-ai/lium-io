@@ -88,11 +88,13 @@ def image_volume_paths(config: dict) -> list[str]:
 
 
 def flatten_no_disk_sentence(short_bytes: int) -> str:
-    """The refusal with the measured shortfall; a bigger node grows the pod disk too, so only the image can shrink it."""
+    """The refusal with the measured shortfall. Only nodes whose storage needs the one-layer copy say it, and a node
+    that needs no copy can run the image, so that is the route named; disk size is not (the pod disk grows with it)."""
     gb = -(-short_bytes // 1024**3)
     return (
-        f"not enough free disk on this node to prepare this image beside this pod's disk ({gb} GB short); "
-        "use a smaller image or one with fewer layers"
+        f"not enough free disk on this node to prepare this image beside this pod's disk ({gb} GB short): "
+        "this node must first copy an image with this many layers into a single layer; "
+        "rent another node, which may run the image without that copy, or use an image with fewer layers"
     )
 
 
@@ -327,6 +329,41 @@ async def wait_for_node_flatten(ssh_client: asyncssh.SSHClientConnection) -> int
 FLATTEN_BUDGET_MIN_LAYERS = 30
 
 
+# Sysbox from this version starts a many-layer image as is on Docker's containerd image store (module docstring)
+_SYSBOX_CONTAINERD_STARTS_MANY_LAYERS = (0, 7, 0)
+_SYSBOX_RUNC_PATHS = ("/usr/bin/sysbox-runc", "/usr/local/bin/sysbox-runc")
+_SYSBOX_VERSION = re.compile(r"^\s*version:\s*(\d+)\.(\d+)\.(\d+)", re.MULTILINE)
+
+
+def node_image_store_command() -> str:
+    """Prints Docker's DriverStatus as JSON on one line, then the host's `sysbox-runc --version`; fails on either."""
+    # shortcut: the first sysbox-runc on the usual paths, not the one Docker's runtime entry points at; a node where
+    # they differ and the image still fails gets the flatten after the failed start, as before
+    version = f'for c in {" ".join(_SYSBOX_RUNC_PATHS)}; do [ -x "$c" ] && exec "$c" --version; done; exit 127'
+    return (
+        "/usr/bin/docker info --format '{{json .DriverStatus}}' && "
+        f"{HOST_NSENTER}sh -c {shlex.quote(version)}"
+    )
+
+
+async def node_starts_many_layers(ssh_client: asyncssh.SSHClientConnection) -> bool:
+    """True only when the node reads as Docker's containerd image store (its driver-type) with Sysbox at least
+    _SYSBOX_CONTAINERD_STARTS_MANY_LAYERS, so it needs no one-layer copy; any read it cannot make or parse is
+    False (the copy is kept)."""
+    try:
+        result = await ssh_client.run(node_image_store_command(), check=True, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
+        status_line, _, version_text = str(result.stdout).partition("\n")
+        status = dict(json.loads(status_line))
+        match = _SYSBOX_VERSION.search(version_text)
+    except Exception:
+        return False
+    return (
+        status.get("driver-type") == "io.containerd.snapshotter.v1"
+        and match is not None
+        and tuple(map(int, match.groups())) >= _SYSBOX_CONTAINERD_STARTS_MANY_LAYERS
+    )
+
+
 def image_copy_bytes(size: int, driver: str) -> int:
     """The disk a new one-layer copy of an image of `size` writes on the storage `driver`, before the margin. On the
     containerd store (any driver but overlay2) the import stores a compressed blob and unpacks a snapshot, so twice
@@ -336,7 +373,8 @@ def image_copy_bytes(size: int, driver: str) -> int:
 
 async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: str) -> int | None:
     """The disk a one-layer copy of the local `image` would take (`image_copy_bytes` plus FLATTEN_DISK_MARGIN_BYTES), for
-    the sizing to keep free; None when the image has too few layers to need one, its copy is already on the
+    the sizing to keep free; None when the image has too few layers to need one, the node starts it as is
+    (`node_starts_many_layers`), its copy is already on the
     node (a flatten reuses it, writing nothing), or it cannot be inspected. Raises FlattenSizeUnreadable when a
     many-layer image's size on disk cannot be read: the copy may be needed, so the sizing must not grant its room."""
     try:
@@ -350,9 +388,9 @@ async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: st
         size, layers = int(size_word), int(layers_word)
     except Exception:
         return None
-    if layers < FLATTEN_BUDGET_MIN_LAYERS:
+    if layers < FLATTEN_BUDGET_MIN_LAYERS or await node_starts_many_layers(ssh_client):
         return None
-    tag = f"{FLATTENED_IMAGE_REPO}:{image_id.removeprefix('sha256:')}"
+    tag =f"{FLATTENED_IMAGE_REPO}:{image_id.removeprefix('sha256:')}"
     try:
         copy = await ssh_client.run(
             f"/usr/bin/docker image inspect {shlex.quote(tag)} >/dev/null 2>&1",
