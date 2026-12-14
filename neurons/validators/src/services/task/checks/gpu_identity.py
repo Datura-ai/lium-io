@@ -42,13 +42,32 @@ def _as_text(value: Any) -> str | None:
     return None
 
 
+# Values a source uses when it cannot name the model; they are no evidence either way.
+_MODEL_PLACEHOLDERS = frozenset({"unknown", "n/a", "not supported", "not available"})
+
+
+def _model_text(value: Any) -> str | None:
+    """A model name as the check compares it: whitespace collapsed, a leading NVIDIA dropped, and
+    None for a source or claim that only says it cannot name the model."""
+    text = _as_text(value)
+    if text is None:
+        return None
+    text = " ".join(text.split())
+    if text.lower().startswith("nvidia "):
+        text = text[len("nvidia ") :].strip()
+    return None if text.lower() in _MODEL_PLACEHOLDERS else text
+
+
 def _field_agrees(field: str, declared: Any, reported: Any) -> bool:
     """A source agrees with the card's declared field; a value either side did not report is not
     a mismatch."""
     if field == "vram_mb":
         left, right = _as_int(declared), _as_int(reported)
         return left is None or right is None or left == right
-    left, right = _as_text(declared), _as_text(reported)
+    if field == "model":
+        left, right = _model_text(declared), _model_text(reported)
+    else:
+        left, right = _as_text(declared), _as_text(reported)
     return left is None or right is None or left.lower() == right.lower()
 
 
@@ -123,7 +142,7 @@ def evaluate_gpu_identity(
         uuid = _as_text(card.get("uuid"))
         return bool(kernel) and uuid is not None and uuid.lower() in kernel
 
-    claimed_model = _as_text(claimed_model)
+    claimed_model = _model_text(claimed_model)
     nvml_error = _as_text(block.get("nvml_error"))
     judged: dict[str, Any] = {
         "present": isinstance(cards_value, list),
@@ -210,7 +229,7 @@ def evaluate_gpu_identity(
         minor = dev_node_missing(card)
         if minor is not None:
             add("dev_node_missing", f"{label}: /dev/nvidia{minor} missing")
-        model = _as_text(card.get("model"))
+        model = _model_text(card.get("model"))
         if (
             claimed_model
             and model

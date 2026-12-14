@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 import asyncssh
 from payload_models.payloads import GpuPowerLimit
 from pydantic import BaseModel, Field, ValidationError
+from services.gpu_spec_table import UNIFIED_MEMORY_GPU_MODELS, normalize_gpu_model
 from services.redis_service import RedisService, RedisWrites
 
 from core.utils import _m, get_extra_info
@@ -84,6 +85,7 @@ POWER_STATE_CMD = (
     "nvidia-smi --query-gpu=uuid,power.limit,power.default_limit,power.min_limit,power.max_limit "
     "--format=csv,noheader,nounits"
 )
+GPU_NAME_CMD = "nvidia-smi --query-gpu=uuid,name --format=csv,noheader"
 # Bound each nvidia-smi call so a hung driver can't stall filler deploy/undeploy (PoC #1120).
 NVIDIA_SMI_TIMEOUT_SECONDS = 30
 _RESTORE_KEY_PREFIX = "gpu_power_restore:"
@@ -1091,9 +1093,26 @@ async def raise_low_power_limits_to_default(
     raised = await _raise_below_floor(ssh, executor_id, gpu_uuids, state_by_uuid, log_extra, concurrency)
     if redis is not None and pod_id:
         await _record_rental_start_ratios(
-            redis, executor_id, pod_id, gpu_uuids, state_by_uuid, log_extra, pod_on_host
+            ssh, redis, executor_id, pod_id, gpu_uuids, state_by_uuid, log_extra, pod_on_host
         )
     return raised
+
+
+async def _gpus_without_a_settable_power_cap(ssh: asyncssh.SSHClientConnection) -> set[str]:
+    """The UUIDs of the host's unified-memory cards (GB10, DAH-5863): nvidia-smi prints [N/A] for every power limit
+    of one, so its row never parses into a GpuPowerState and it has no rental-start limit to record."""
+    uncapped: set[str] = set()
+    try:
+        result = await ssh.run(GPU_NAME_CMD, timeout=NVIDIA_SMI_TIMEOUT_SECONDS)
+        for line in (result.stdout or "").splitlines():
+            gpu_uuid, _, name = (field.strip() for field in line.partition(","))
+            if normalize_gpu_model(name) in UNIFIED_MEMORY_GPU_MODELS:
+                uncapped.add(gpu_uuid)
+    except Exception as exc:  # noqa: BLE001
+        # no names: every GPU without a reading stays unreadable and the create is retried, as before
+        _log(logging.WARNING, f"gpu power: GPU name query failed: {exc}", {}, None)
+        return set()
+    return uncapped
 
 
 def rental_record_pod_id(raw: str | bytes | None) -> str | None:
@@ -1107,6 +1126,7 @@ def rental_record_pod_id(raw: str | bytes | None) -> str | None:
 
 
 async def _record_rental_start_ratios(
+    ssh: asyncssh.SSHClientConnection,
     redis: RedisService,
     executor_id: str,
     pod_id: str,
@@ -1126,9 +1146,15 @@ async def _record_rental_start_ratios(
     existing, scored = existing[: len(keys)], existing[len(keys) :]
     writes = RedisWrites()
     unreadable: list[str] = []
+    uncapped: set[str] | None = None  # read only when a GPU has no power reading
     for gpu_uuid, key, old, scored_raw in zip(uuids, keys, existing, scored):
         state = state_by_uuid.get(gpu_uuid)
         readable = state is not None and state.default_watts is not None and state.default_watts > 0
+        if not readable:
+            if uncapped is None:
+                uncapped = await _gpus_without_a_settable_power_cap(ssh)
+            if gpu_uuid in uncapped:
+                continue  # before the guess below: a retry after a failed name query must pass too
         same_rental = rental_record_pod_id(old) == pod_id
         guessed = _guessed_start_ratio(old) if same_rental else None
         if same_rental and (guessed is None or not readable):
@@ -1427,3 +1453,55 @@ async def apply_filler_gpu_power_limits(
             boot_id,
         )
     return GpuPowerCapResult.APPLIED
+
+
+async def cap_cards_a_node_move_brought(
+    ssh: asyncssh.SSHClientConnection,
+    redis: RedisService,
+    pod_id: str,
+    executor_id: str,
+    live_limits_by_uuid: dict[str, tuple[float | None, float | None]],
+    log_extra: dict[str, object] | None = None,
+) -> list[GpuPowerRestoreRecord]:
+    """The restore records of the cards a node move brought, once they carry this filler's cap.
+
+    A move swaps every card under a running filler, and only the cards we capped at its start have records, so the
+    new ones ran at their default and the backend's guard stopped the run. A move is this pod's capped cards all gone
+    from the host and as many new ones in their place (a whole-node run; a split node's other cards are a renter's).
+    Each new card takes the old cap's share of its own default, as the backend asked at the start. Empty when the
+    node did not move or the cap could not be set (apply_filler_gpu_power_limits undoes it): the guard then judges
+    the uncapped cards as before. ``live_limits_by_uuid``: each card on the host now -> (limit, default) watts."""
+    try:
+        raw_index: str | bytes | None = await redis.get(_pod_index_key(pod_id))
+        capped_before: list[str] = [str(uuid) for uuid in json.loads(raw_index)] if raw_index else []
+    except Exception as exc:
+        _log(logging.ERROR, f"gpu power cap after a move: cannot read pod index for {pod_id}: {exc}", {}, log_extra)
+        return []
+    if len(capped_before) != len(live_limits_by_uuid) or any(uuid in live_limits_by_uuid for uuid in capped_before):
+        return []
+    before = await read_gpu_power_restore_records(redis, capped_before, log_extra)
+    shares = [
+        record.capped_to_watts / record.watts
+        for record in before.records
+        if record.executor_id == executor_id and record.capped_to_watts and record.watts > 0
+    ]
+    if not shares:
+        return []
+    targets = [
+        GpuPowerLimit(gpu_uuid=uuid, watts=round((default or limit) * min(shares)))
+        for uuid, (limit, default) in live_limits_by_uuid.items()
+        if limit
+    ]
+    if not targets:
+        return []
+    result = await apply_filler_gpu_power_limits(ssh, targets, redis, pod_id, executor_id, log_extra)
+    _log(
+        logging.INFO if result is GpuPowerCapResult.APPLIED else logging.WARNING,
+        f"gpu power cap after a node move: {result.value}: executor={executor_id} pod={pod_id} "
+        f"cards {capped_before} -> {[target.gpu_uuid for target in targets]}",
+        {"executor_uuid": executor_id, "pod_id": pod_id},
+        log_extra,
+    )
+    if result is not GpuPowerCapResult.APPLIED:
+        return []
+    return (await read_gpu_power_restore_records(redis, [target.gpu_uuid for target in targets], log_extra)).records

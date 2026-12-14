@@ -204,6 +204,27 @@
       "title": "AuthenticationPayload",
       "type": "object"
     },
+    "AwaitedGpuResets": {
+      "description": "Sent once on every connect, before any resend: the `command_id`s of the resets sent with `answer_until_receipt`\nthat the backend still awaits from this validator. The validator drops every other answer it keeps until a receipt\n(a reset still running is left to finish), so an answer for a pod now served elsewhere does not stay forever. An\nanswer the backend no longer awaits is never resent, so dropping it never runs a reset twice. A backend that\nsends no list changes nothing; an older validator ignores the message.",
+      "properties": {
+        "message_type": {
+          "$ref": "#/$defs/BackendMessageType",
+          "default": "AwaitedGpuResets"
+        },
+        "reset_command_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reset Command Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "reset_command_ids"
+      ],
+      "title": "AwaitedGpuResets",
+      "type": "object"
+    },
     "BackendMessageType": {
       "enum": [
         "ContainerCreateRequest",
@@ -224,7 +245,10 @@
         "GetEstimateRequest",
         "ResetPodGpuRequest",
         "LockPodGpuClocksRequest",
-        "RecheckExecutorRequest"
+        "RecheckExecutorRequest",
+        "ContainerDeleteOnNodeLeftRequest",
+        "GpuResetResultReceipt",
+        "AwaitedGpuResets"
       ],
       "title": "BackendMessageType",
       "type": "string"
@@ -1083,6 +1107,18 @@
           "title": "Command Id",
           "type": "string"
         },
+        "container_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Id"
+        },
         "container_name": {
           "title": "Container Name",
           "type": "string"
@@ -1283,6 +1319,101 @@
       "title": "ContainerCreated",
       "type": "object"
     },
+    "ContainerDeleteOnNodeLeftRequest": {
+      "description": "A ContainerDeleteRequest for the node a moved pod left. The validator removes, by the inspected ID, only the\npod's container labelled with this pod and `create_command_id`; anything else under the name is kept and answered\n`NotTheNodeLeft`. The delete is sent before the replacement create, which gets another create id, so the label\nalone tells the container the pod left from any later one.\nIts own type, not a field: a validator that does not know it refuses the message instead of deleting unchecked.",
+      "properties": {
+        "command_id": {
+          "default": "",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "container_name": {
+          "title": "Container Name",
+          "type": "string"
+        },
+        "create_command_id": {
+          "title": "Create Command Id",
+          "type": "string"
+        },
+        "executor_id": {
+          "title": "Executor Id",
+          "type": "string"
+        },
+        "external_volume": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "External Volume"
+        },
+        "local_volume": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Local Volume"
+        },
+        "message_type": {
+          "$ref": "#/$defs/BackendMessageType",
+          "default": "ContainerDeleteOnNodeLeftRequest"
+        },
+        "miner_address": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Miner Address"
+        },
+        "miner_hotkey": {
+          "title": "Miner Hotkey",
+          "type": "string"
+        },
+        "miner_port": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Miner Port"
+        },
+        "pod_id": {
+          "title": "Pod Id",
+          "type": "string"
+        },
+        "workload_kind": {
+          "$ref": "#/$defs/WorkloadKind",
+          "default": "CUSTOMER_RENTAL"
+        }
+      },
+      "required": [
+        "miner_hotkey",
+        "executor_id",
+        "pod_id",
+        "container_name",
+        "create_command_id"
+      ],
+      "title": "ContainerDeleteOnNodeLeftRequest",
+      "type": "object"
+    },
     "ContainerDeleteRequest": {
       "properties": {
         "command_id": {
@@ -1374,6 +1505,11 @@
     },
     "ContainerDeleted": {
       "properties": {
+        "command_id": {
+          "default": "",
+          "title": "Command Id",
+          "type": "string"
+        },
         "executor_id": {
           "title": "Executor Id",
           "type": "string"
@@ -2152,6 +2288,25 @@
       "title": "EstimateResponse",
       "type": "object"
     },
+    "ExecutorConfig": {
+      "description": "How the backend says one node is to be paid.",
+      "properties": {
+        "tier": {
+          "enum": [
+            "secure",
+            "flex",
+            "spot"
+          ],
+          "title": "Tier",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tier"
+      ],
+      "title": "ExecutorConfig",
+      "type": "object"
+    },
     "ExecutorHealthCheckResponse": {
       "properties": {
         "details": {
@@ -2811,6 +2966,18 @@
     },
     "ExternalVolumeInfo": {
       "properties": {
+        "endpoint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint"
+        },
         "iam_user_access_key": {
           "title": "Iam User Access Key",
           "type": "string"
@@ -2826,6 +2993,18 @@
         "plugin": {
           "title": "Plugin",
           "type": "string"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Region"
         },
         "session_token": {
           "anyOf": [
@@ -2927,6 +3106,7 @@
         "AttestationError",
         "ContainerVanished",
         "ExecutorUnreachable",
+        "NotTheNodeLeft",
         "PodDownNotHostFault"
       ],
       "title": "FailedContainerErrorCodes",
@@ -3625,6 +3805,72 @@
         "result"
       ],
       "title": "GpuResetOutcome",
+      "type": "object"
+    },
+    "GpuResetResultReceipt": {
+      "description": "The backend handled the `PodGpuResetResult` of the reset sent with `command_id` = `reset_command_id`. Sent for\nevery result it reads, a replay or a late one included; the validator drops that reset's kept answer.",
+      "properties": {
+        "command_id": {
+          "default": "",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "executor_id": {
+          "title": "Executor Id",
+          "type": "string"
+        },
+        "message_type": {
+          "$ref": "#/$defs/BackendMessageType",
+          "default": "GpuResetResultReceipt"
+        },
+        "miner_address": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Miner Address"
+        },
+        "miner_hotkey": {
+          "title": "Miner Hotkey",
+          "type": "string"
+        },
+        "miner_port": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Miner Port"
+        },
+        "pod_id": {
+          "title": "Pod Id",
+          "type": "string"
+        },
+        "reset_command_id": {
+          "title": "Reset Command Id",
+          "type": "string"
+        },
+        "workload_kind": {
+          "$ref": "#/$defs/WorkloadKind",
+          "default": "CUSTOMER_RENTAL"
+        }
+      },
+      "required": [
+        "miner_hotkey",
+        "executor_id",
+        "pod_id",
+        "reset_command_id"
+      ],
+      "title": "GpuResetResultReceipt",
       "type": "object"
     },
     "IncentiveReason": {
@@ -4735,6 +4981,11 @@
           "default": null,
           "title": "Sent At"
         },
+        "stopped_by_reset": {
+          "default": false,
+          "title": "Stopped By Reset",
+          "type": "boolean"
+        },
         "workload_kind": {
           "$ref": "#/$defs/WorkloadKind",
           "default": "CUSTOMER_RENTAL"
@@ -5385,6 +5636,14 @@
           "title": "Default Job Owner By Executor",
           "type": "object"
         },
+        "executor_configs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExecutorConfig"
+          },
+          "default": {},
+          "title": "Executor Configs",
+          "type": "object"
+        },
         "executor_owner_hotkeys": {
           "additionalProperties": {
             "type": "string"
@@ -5415,6 +5674,17 @@
           },
           "title": "Filler Create Kill Executor Ids",
           "type": "array"
+        },
+        "filler_gpu_uuids_by_executor": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "title": "Filler Gpu Uuids By Executor",
+          "type": "object"
         },
         "filler_ports_by_executor": {
           "additionalProperties": {
@@ -5691,6 +5961,18 @@
     },
     "RentedPod": {
       "properties": {
+        "container_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Id"
+        },
         "container_name": {
           "title": "Container Name",
           "type": "string"
@@ -5719,6 +6001,21 @@
           ],
           "default": null,
           "title": "Gpu Count"
+        },
+        "gpu_uuids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Uuids"
         },
         "pod_id": {
           "title": "Pod Id",
@@ -5767,6 +6064,11 @@
     "ResetPodGpuRequest": {
       "description": "1.16.0: the renter asked to reset the GPUs of their running pod. `gpu_uuids` is every GPU\nthe backend holds for the pod; `gpu_indices` picks some of them by pod index (the pod's GPUs sorted by\nhost PCI bus id, the 0..n-1 order `nvidia-smi` shows inside the pod), None for all of them. Answered by\n`validator_to_backend.PodGpuResetResult` with the same `request_id`.",
       "properties": {
+        "answer_until_receipt": {
+          "default": false,
+          "title": "Answer Until Receipt",
+          "type": "boolean"
+        },
         "command_id": {
           "default": "",
           "title": "Command Id",
@@ -6666,6 +6968,9 @@
     "AddSshPublicKey": {
       "$ref": "#/$defs/AddSshPublicKeyRequest"
     },
+    "AwaitedGpuResets": {
+      "$ref": "#/$defs/AwaitedGpuResets"
+    },
     "BackupContainerRequest": {
       "$ref": "#/$defs/BackupContainerRequest"
     },
@@ -6674,6 +6979,9 @@
     },
     "ContainerCreateRequest": {
       "$ref": "#/$defs/ContainerCreateRequest"
+    },
+    "ContainerDeleteOnNodeLeftRequest": {
+      "$ref": "#/$defs/ContainerDeleteOnNodeLeftRequest"
     },
     "ContainerDeleteRequest": {
       "$ref": "#/$defs/ContainerDeleteRequest"
@@ -6698,6 +7006,9 @@
     },
     "GetPodLogsRequestFromServer": {
       "$ref": "#/$defs/GetPodLogsRequestFromServer"
+    },
+    "GpuResetResultReceipt": {
+      "$ref": "#/$defs/GpuResetResultReceipt"
     },
     "InstallJupyterServer": {
       "$ref": "#/$defs/InstallJupyterServerRequest"
@@ -6750,7 +7061,7 @@
       "$ref": "#/$defs/RentedExecutorsResponse"
     }
   },
-  "protocol_version": "2.17.0",
+  "protocol_version": "2.21.0",
   "socket_replies": {
     "RentedMachineResponse": {
       "$ref": "#/$defs/RentedMachineResponse"

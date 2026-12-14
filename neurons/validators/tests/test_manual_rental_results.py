@@ -28,6 +28,7 @@ from payload_models.payloads import MinerJobRequestPayload
 from pydantic import BaseModel
 
 from protocol.vc_protocol.compute_requests import (
+    ExecutorConfig,
     ManualRentalInfo,
     NetworkEMA,
     RentedExecutor,
@@ -323,6 +324,20 @@ def test_manual_rental_forced_pass_marks_provider_chosen_spot_from_the_provider_
     assert len(results) == 1
     assert results[0].is_spot is True
     assert results[0].is_on_spot_pay_list is True
+
+
+def test_manual_rental_forced_pass_takes_the_flex_flags_from_the_executor_config():
+    rented_data = RentedExecutorsResponse(
+        executors={EXECUTOR_UUID: make_rented_executor()},
+        manual_rental_executors={EXECUTOR_UUID: ManualRentalInfo(gpu_model="NVIDIA H200", gpu_count=8)},
+        spot_executor_ids=[EXECUTOR_UUID],
+        provider_spot_executor_ids=[EXECUTOR_UUID],
+        executor_configs={EXECUTOR_UUID: ExecutorConfig(tier="flex")},
+    )
+
+    [forced_pass] = make_miner_service()._build_manual_rental_results(make_payload(), rented_data, existing=[])
+
+    assert (forced_pass.is_flex, forced_pass.is_spot, forced_pass.is_on_spot_pay_list) == (True, False, False)
 
 
 def test_manual_rental_forced_pass_discord_disconnected_when_excluded_from_list():

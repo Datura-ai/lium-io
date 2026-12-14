@@ -434,12 +434,12 @@ async def test_an_answered_failed_or_not_found_application_or_memory_reset_keeps
 @pytest.mark.parametrize("app_mem_exit", [None, 137, 124], ids=["no-line", "killed-gnu", "killed-uutils"])
 @pytest.mark.parametrize("rgc_exit", [0, 3, 4])
 @pytest.mark.parametrize("recorded", [False, True])
-async def test_an_application_or_memory_reset_that_gave_no_answer_refuses_the_create_only_on_a_recorded_gpu(
+async def test_an_application_or_memory_reset_that_gave_no_answer_refuses_the_create_on_every_gpu(
     app_mem_exit, rgc_exit, recorded, caplog
 ):
-    """Any clock reset that gave no answer (graphics, application or memory) leaves the GPU's clocks unknown: a GPU with
-    a lock record refuses the create and keeps its record; one without is logged per GPU and the create goes on (review
-    6076421144, staged until a week of 8-GPU creates is read)."""
+    """Any clock reset that gave no answer (graphics, application or memory) leaves the GPU's clocks unknown: the create
+    is refused on that GPU with or without a lock record (a recorded one keeps its record), and an unrecorded one is
+    also logged per GPU."""
     host, redis = FakeHost(rgc_exit=rgc_exit, app_mem_exit=app_mem_exit), FakeRedis()
     if recorded:
         redis.store[f"gpu_clock_lock:{U[0]}"] = json.dumps({"pod_id": "old"})
@@ -447,7 +447,7 @@ async def test_an_application_or_memory_reset_that_gave_no_answer_refuses_the_cr
         refused = await reset_leftover_clock_locks(
             host, redis, [U[0], U[1]], keep_pod_id="pod9", purpose="create", node_id="node7"
         )
-    assert refused == ([U[0]] if recorded else [])
+    assert refused == [U[0], U[1]]
     assert (f"gpu_clock_lock:{U[0]}" in redis.store) == recorded
     logged = [r.getMessage() for r in caplog.records if "reset_no_answer_unrecorded" in r.getMessage()]
     assert len(logged) == (1 if recorded else 2)
@@ -469,6 +469,36 @@ async def test_the_validation_check_keeps_mains_rule_an_unanswered_application_o
     host.rgc_exit = 1  # an answered -rgc failure still fails it
     redis.store[f"gpu_clock_lock:{U[0]}"] = json.dumps({"pod_id": "old"})
     assert await reset_leftover_clock_locks(host, redis, [U[0], U[1]]) == [U[0], U[1]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("purpose", "refused"), [("check", []), ("create", [U[0], U[1]])])
+async def test_an_unrecorded_gpu_whose_rgc_gave_no_answer_fails_a_create_but_not_the_validation_check(purpose, refused):
+    assert await reset_leftover_clock_locks(FakeHost(rgc_exit=None), FakeRedis(), [U[0], U[1]], purpose=purpose) == refused
+
+
+@pytest.mark.asyncio
+async def test_a_reset_call_no_gpu_answered_runs_once_more_before_the_create_is_refused():
+    """Review (lio#2657): one dropped connection does not refuse the create on a healthy node."""
+    host = FakeHost(rgc_exit=None)
+    run = host.run
+
+    async def drop_once(cmd, **kwargs):
+        result = await run(cmd, **kwargs)
+        if " -rgc " in cmd:
+            host.rgc_exit = 0
+        return result
+
+    host.run = drop_once
+    assert await reset_leftover_clock_locks(host, FakeRedis(), [U[0], U[1]], purpose="create") == []
+    assert sum(" -rgc " in cmd for cmd in host.commands) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_reset_call_some_gpu_answered_is_not_run_again():
+    host = FakeHost(rgc_exit=None, answered=[U[0]])
+    assert await reset_leftover_clock_locks(host, FakeRedis(), [U[0], U[1]], purpose="create") == [U[1]]
+    assert sum(" -rgc " in cmd for cmd in host.commands) == 1
 
 
 @pytest.mark.asyncio
@@ -508,9 +538,11 @@ async def test_every_create_reset_logs_one_outcome_line(rgc_exit, app_mem_exit, 
     host, redis = FakeHost(rgc_exit=rgc_exit, app_mem_exit=app_mem_exit), FakeRedis()
     with caplog.at_level("INFO", logger="services.gpu_clocks"):
         await reset_leftover_clock_locks(host, redis, [U[0], U[1]], keep_pod_id="pod9", purpose="create")
-    (line,) = [r.getMessage() for r in caplog.records if "reset_outcome" in r.getMessage()]
-    assert line.startswith(f"gpu_clock_action=reset_outcome purpose=create pod=pod9 gpus=2 {counts} ")
-    assert caplog.text.count("gpu_clock_action=rac_rmc_failed") == warned
+    lines = [r.getMessage() for r in caplog.records if "reset_outcome" in r.getMessage()]
+    calls = 2 if rgc_exit in (None, 137, 124) else 1  # a call no GPU answered runs once more (review lio#2657)
+    assert len(lines) == calls
+    assert all(line.startswith(f"gpu_clock_action=reset_outcome purpose=create pod=pod9 gpus=2 {counts} ") for line in lines)
+    assert caplog.text.count("gpu_clock_action=rac_rmc_failed") == warned * calls
 
 
 @pytest.mark.asyncio

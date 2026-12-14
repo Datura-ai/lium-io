@@ -9,24 +9,54 @@ external services.
 
 import time
 import logging
+import statistics
 from typing import Optional
-import asyncio
 import aiohttp
 
 from bittensor import AsyncSubtensor  # noqa: F401  # unused here; tests/test_price_provider.py patches it
 from core.config import settings
 from core.utils import get_logger, _m
 from clients.subtensor_client import SubtensorClient
+from services.const import TEMPO
 from services.node_host import trusted_session
 from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-# Default fallback values when fetch/query fails and no cache exists
-# These values are based on the worked example in SPEC.md and provide
-# reasonable defaults to ensure the system can continue operating
-DEFAULT_TAO_PRICE = 200.0  # USD
+# Default fallback value when the alpha rate query fails and no cache exists
 DEFAULT_ALPHA_RATE = 0.001  # TAO emission rate per block
+# The last TAO price a feed answered, so a restarted validator with every feed down still prices with a real figure
+LAST_GOOD_TAO_PRICE_KEY = "validator:last_good_tao_price_usd"
+# A failed miner pool read reuses the last good value this long, then the cycle is not scored
+MINER_POOL_KEEP_SECONDS = 2 * 3600
+# Incentive is a u16 fraction on chain (1/65535 steps): below this its rounding alone could move emission/incentive 0.3%
+MINER_POOL_MIN_INCENTIVE = 0.005
+MINER_POOL_MAX_SPREAD = 0.02
+MINER_POOL_BOUNDS = (0.2, 0.8)
 
 logger = get_logger(__name__)
+
+
+def miner_pool_ratio(emission, incentive, dividends) -> float:
+    """Alpha per block the chain pays the whole miner pool, read from one metagraph.
+
+    A paid pure miner (emission, no dividends) earns its incentive share of the miner pool each epoch, so its emission over its
+    incentive is the pool per epoch, the same for every miner; over TEMPO blocks it is the pool per block. Raises when
+    no miner qualifies, the miners disagree by more than 2%, or the value is outside 0.2-0.8: never a guess.
+    """
+    pools = [
+        float(e) / float(i)
+        for e, i, d in zip(emission, incentive, dividends)
+        # a uid with incentive that drew no emission this epoch says nothing about the per-unit rate paid miners get
+        if float(i) >= MINER_POOL_MIN_INCENTIVE and float(d) == 0 and float(e) > 0
+    ]
+    if not pools:
+        raise ValueError("no miner in the metagraph has enough incentive to read the miner pool")
+    pool = statistics.median(pools)
+    if max(pools) - min(pools) > MINER_POOL_MAX_SPREAD * pool:
+        raise ValueError(f"miner emission/incentive disagrees across uids: {min(pools)} to {max(pools)} per epoch")
+    ratio = pool / TEMPO
+    if not MINER_POOL_BOUNDS[0] <= ratio <= MINER_POOL_BOUNDS[1]:
+        raise ValueError(f"miner pool {ratio} alpha per block is outside {MINER_POOL_BOUNDS}")
+    return ratio
 
 
 class CoinbaseProvider:
@@ -94,6 +124,10 @@ class PriceProvider:
         self._cached_alpha_rate: Optional[float] = None
         self._alpha_rate_timestamp: Optional[float] = None
 
+        # Miner pool cache
+        self._cached_miner_pool_ratio: Optional[float] = None
+        self._miner_pool_timestamp: Optional[float] = None
+
         # Cache TTL: 15 minutes in seconds
         self._cache_ttl: int = 900
 
@@ -145,17 +179,17 @@ class PriceProvider:
         reraise=True,
     )
     async def _get_alpha_rate(self) -> float:
-        return await asyncio.to_thread(self.subtensor_client.get_alpha_rate)
+        return await self.subtensor_client.run_chain_read(self.subtensor_client.get_alpha_rate)
 
-    async def get_tao_price(self) -> Optional[float]:
+    async def get_tao_price(self, redis_service=None) -> Optional[float]:
         """
         Get the current TAO price in USD.
 
-        Fetches from CoinGecko API with 15-minute caching. On fetch failures,
-        falls back to cached value (even if expired) or returns default value if no cache exists.
+        Fetches from the price feeds with 15-minute caching and saves each fetched price in Redis. On fetch failures,
+        falls back to the cached value (even if expired), then to the last good price saved in Redis.
 
         Returns:
-            TAO price in USD (float, always returns a value)
+            TAO price in USD, or None when no feed answers and no earlier price is known
         """
         # Check cache validity
         if self._is_cache_valid(self._tao_price_timestamp):
@@ -178,6 +212,11 @@ class PriceProvider:
                     extra={"tao_price": tao_price}
                 )
             )
+            if redis_service is not None:
+                try:
+                    await redis_service.set(LAST_GOOD_TAO_PRICE_KEY, repr(tao_price))
+                except Exception as e:
+                    logger.warning(_m("Could not save the last good TAO price", extra={"error": str(e)}))
             return tao_price
         except Exception as e:
             logger.error(
@@ -201,14 +240,22 @@ class PriceProvider:
                 )
                 return self._cached_tao_price
 
-            # No cache available, return default value
-            logger.warning(
-                _m(
-                    "No TAO price cache available, falling back to default value",
-                    extra={"default_tao_price": DEFAULT_TAO_PRICE}
-                )
-            )
-            return DEFAULT_TAO_PRICE
+            # A restart empties the in-memory cache: the last good price saved in Redis survives it
+            if redis_service is not None:
+                try:
+                    saved = await redis_service.get(LAST_GOOD_TAO_PRICE_KEY)
+                except Exception as redis_error:
+                    saved = None
+                    logger.warning(_m("Could not read the last good TAO price", extra={"error": str(redis_error)}))
+                if saved is not None:
+                    self._cached_tao_price = float(saved)
+                    logger.warning(
+                        _m("Falling back to the last good TAO price saved in Redis", extra={"tao_price": float(saved)})
+                    )
+                    return self._cached_tao_price
+
+            logger.error(_m("No TAO price from any feed and none saved: no price this cycle"))
+            return None
 
     async def get_alpha_rate(self) -> Optional[float]:
         """
@@ -277,6 +324,30 @@ class PriceProvider:
             )
             return DEFAULT_ALPHA_RATE
 
+    async def get_miner_pool_ratio(self) -> Optional[float]:
+        """The alpha per block the chain pays miners (USD pay converts to weight through it), from the metagraph.
+
+        Read every 15 minutes. A failed or refused read reuses the last good value for at most 2 hours, then returns
+        None and the cycle is not scored (price_missing): a made-up constant never moves pay.
+        """
+        if self._is_cache_valid(self._miner_pool_timestamp):
+            return self._cached_miner_pool_ratio
+        try:
+            metagraph = await self.subtensor_client.run_chain_read(self.subtensor_client.get_metagraph)
+            ratio = miner_pool_ratio(metagraph.E, metagraph.I, metagraph.D)
+        except Exception as e:
+            age = time.time() - self._miner_pool_timestamp if self._miner_pool_timestamp else None
+            extra = {"error": str(e), "error_type": type(e).__name__, "cache_age_seconds": age}
+            if age is not None and age < MINER_POOL_KEEP_SECONDS:
+                logger.warning(_m("Miner pool read failed: keeping the last good value", extra=extra))
+                return self._cached_miner_pool_ratio
+            logger.error(_m("Miner pool read failed and no good value from the last 2 h: no pay this cycle", extra=extra))
+            return None
+        self._cached_miner_pool_ratio = ratio
+        self._miner_pool_timestamp = time.time()
+        logger.info(_m("Read the miner pool from the metagraph", extra={"miner_pool_ratio": ratio}))
+        return ratio
+
     async def refresh_cache(self) -> None:
         """
         Force refresh both TAO price and alpha rate caches.
@@ -306,18 +377,21 @@ class PriceProvider:
 
         logger.debug(_m("PriceProvider cache cleared"))
 
-    def set_mock_prices(self, tao_price: float, alpha_rate: float) -> None:
+    def set_mock_prices(self, tao_price: float, alpha_rate: float, miner_pool_ratio: float) -> None:
         """
         Set cached values directly for testing purposes.
 
         Args:
             tao_price: Mock TAO price in USD
             alpha_rate: Mock alpha rate (TAO per block)
+            miner_pool_ratio: Mock alpha per block paid to miners
         """
         self._cached_tao_price = tao_price
         self._tao_price_timestamp = time.time()
         self._cached_alpha_rate = alpha_rate
         self._alpha_rate_timestamp = time.time()
+        self._cached_miner_pool_ratio = miner_pool_ratio
+        self._miner_pool_timestamp = time.time()
 
         logger.debug(
             _m(

@@ -404,6 +404,22 @@ async def test_a_deferred_cycle_names_the_deferral_not_too_few_ports():
     # idle pay counted from the filler's 2 ports (DAH-5851). The node's ports are not short.
     job, _ = await _score_split(300, gpu_count=8, rented=5, spec_extra={"deferred_idle_pay_port_count": 2})
     assert _reason_codes(job) == [ZeroIncentiveReason.PORT_CHECK_DEFERRED_REMAINDER.value]
+    assert "still being flushed to the Docker filesystem" in job.zero_incentive_reasons[0].message_for_miner
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_deferred_for_no_test_container_tells_the_provider_that_cause():
+    # DAH-7833 QA scenario 3: a hung container start with a normal disk reading must not be told as disk pressure
+    job, _ = await _score_split(
+        300,
+        gpu_count=8,
+        rented=5,
+        spec_extra={"deferred_idle_pay_port_count": 2, "port_check_deferred_cause": "no_test_container"},
+    )
+    assert _reason_codes(job) == [ZeroIncentiveReason.PORT_CHECK_DEFERRED_REMAINDER.value]
+    message = job.zero_incentive_reasons[0].message_for_miner
+    assert "Docker started no port test container" in message
+    assert "flushed" not in message
 
 
 @pytest.mark.asyncio

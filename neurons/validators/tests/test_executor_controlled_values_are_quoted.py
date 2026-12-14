@@ -95,3 +95,17 @@ def test_port_mappings_from_the_node_must_be_integers():
     with pytest.raises(ValueError):
         get_all_ports(None, '[["2000; reboot", 2000]]', 22)
     assert get_all_ports(None, '[["2000", 3000]]', 22) == [(2000, 3000)]
+
+
+@pytest.mark.parametrize(
+    ("machine", "image"),
+    [("x86_64", "<daturaai/dind:0.0.3>"), ("aarch64", "<daturaai/dind:0.0.4>")],
+)
+def test_run_dind_picks_the_probe_image_for_the_host_cpu(machine, image, tmp_path):
+    # DAH-5863: only an arm64 host takes 0.0.4, so x86 nodes keep the image they have cached
+    stub = f'uname(){{ echo {machine}; }}; '
+    done = subprocess.run(
+        ["sh", "-c", _STUBS + stub + DockerCommand.run_dind("n", 2222, "k", sysbox=True).replace("/usr/bin/docker", "docker")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert image in done.stdout.splitlines()

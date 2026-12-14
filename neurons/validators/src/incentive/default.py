@@ -233,14 +233,14 @@ class DefaultIncentive(BaseIncentive):
             )
 
         # Apply multiplier
-        spot_rental_factor: float = self._spot_rental_factor(job_result)
+        rental_tier_factor: float = self._rental_tier_factor(job_result)
         job_result.mining_score *= (
             job_result.sysbox_multiplier
             * job_result.uptime_multiplier
             * job_result.driver_multiplier
-            * spot_rental_factor
+            * rental_tier_factor
         )
-        line: MinerLogLine = MinerLogLine.mining_score_calculated(job_result, spot_rental_factor)
+        line: MinerLogLine = MinerLogLine.mining_score_calculated(job_result, rental_tier_factor)
         job_result.record_incentive_log(line)
         logger.info(line.as_internal_log())
         # a rented node zeroed for no Sysbox must say why (the idle path has its own reason)
@@ -248,8 +248,8 @@ class DefaultIncentive(BaseIncentive):
             job_result.record_incentive_log(MinerLogLine.no_payout_because_rented_sysbox_not_confirmed(job_result))
         return job_result
 
-    def _spot_rental_factor(self, job_result: JobResult) -> float:
-        """Share of the mining score a rented spot node keeps; 1.0 for every other node."""
+    def _rental_tier_factor(self, job_result: JobResult) -> float:
+        """Share of the mining score a rented FLEX or spot node keeps; 1.0 for every other node."""
         return 1.0
 
     async def calculate_final_weights(

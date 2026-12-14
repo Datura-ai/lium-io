@@ -58,6 +58,11 @@ class RentedPod(BaseModel):
     # pod with an ssh_port whatever its status, and counts only RUNNING (or None = backend predates
     # the field) pods towards the our-own-outage share.
     status: str | None = None
+    # The GPU UUIDs the backend assigned to this pod. None = backend predates the field: no card of the pod is known to be held by it.
+    gpu_uuids: list[str] | None = None
+    # the id of the container this validator reported creating for the pod. None = not reported yet or an
+    # older backend; the pod is then known by its name alone.
+    container_id: str | None = None
 
     @field_validator("container_name", mode="before")
     @classmethod
@@ -173,6 +178,14 @@ class FillerInfo(BaseModel):
     error_type: str | None = None
 
 
+class ExecutorConfig(BaseModel):
+    """How the backend says one node is to be paid."""
+
+    # the tier the validator must pay the node by right now, with pins, restrictions and a running
+    # rental's starting tier already applied by the backend
+    tier: Literal["secure", "flex", "spot"]
+
+
 class RentedExecutorsResponse(BaseModel):
     """Response with executors dict and banned GUIDs."""
     # epoch s when the backend client sent this read (set by the client, never by the backend): a create stamped
@@ -191,6 +204,8 @@ class RentedExecutorsResponse(BaseModel):
     # these ports never show up in executors[].pods and port verification used to probe them and
     # collide. Empty for a backend that predates the field — the collision simply stays.
     filler_ports_by_executor: dict[str, list[int]] = {}
+    # executor_id -> the GPU UUIDs its active fillers hold (a whole-node filler lists every card). Empty for a backend that predates the field: then no card is known to be held by a filler.
+    filler_gpu_uuids_by_executor: dict[str, list[str]] = {}
     banned_guids: list[str] = []
     banned_hotkeys: list[str] = []
     banned_coldkeys: list[str] = []
@@ -202,6 +217,9 @@ class RentedExecutorsResponse(BaseModel):
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental. Defaults
     # to empty so a backend that does not send it pays no spot node.
     provider_spot_executor_ids: list[str] = []
+    # executor_id → its pay record. Only a FLEX tier is read from it so far; Spot and secure still come from
+    # the lists above. Defaults to empty so a backend that does not send it names no FLEX node.
+    executor_configs: dict[str, ExecutorConfig] = {}
     new_rentals_paused_executor_ids: list[str] = []  # executor_ids paused from unrented incentives
     # DAH-2703: executor_ids whose Lium filler container is destroyed during create (see
     # FillerRunDao.CREATE_KILL_*). Such a run never reaches RUNNING, so the ISSUE-050 liveness
@@ -245,6 +263,9 @@ class RentedExecutorsResponse(BaseModel):
     # DAH-3333: pod ids whose volume_<pod_id> the reapers keep while still removing the container (a balance stop
     # keeps the renter's disk, never the running container). An older backend names none.
     retained_volume_pod_ids: list[str] = []
+    # executor_id -> [{pod_id, container_name}] of its pods being deleted. The executors map leaves them out, so the
+    # rented halt reads their containers from here. An older backend names none.
+    deleting_pods_by_executor: dict[str, list[dict[str, str]]] = {}
 
     def get_filler_revenue_per_gpu_hour(
         self, base_model: str | None, gpu_count: int, min_gpu_hours: float
@@ -316,6 +337,27 @@ class RentedExecutorsResponse(BaseModel):
                     e.errors(include_url=False, include_input=False),
                 )
         return entries
+
+    @field_validator("executor_configs", mode="before")
+    @classmethod
+    def drop_unreadable_executor_configs(cls, value: Any) -> dict[str, ExecutorConfig]:
+        # A tier a later backend adds must not fail the reply: drop that entry, and read a malformed map as empty.
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            logger.warning("executor_configs is not a map (%s); read as empty", type(value).__name__)
+            return {}
+        configs: dict[str, ExecutorConfig] = {}
+        for executor_id, config in value.items():
+            try:
+                configs[str(executor_id)] = ExecutorConfig.model_validate(config)
+            except ValidationError as e:
+                logger.warning(
+                    "dropped an unreadable executor_configs entry for %s: %s",
+                    executor_id,
+                    e.errors(include_url=False, include_input=False),
+                )
+        return configs
 
     @field_validator("provider_spot_executor_ids", mode="before")
     @classmethod
@@ -391,6 +433,9 @@ class PodRentalActiveResponse(BaseModel):
     # it revives a pod. Absent — an older backend, or a pod it does not know — means recovery of an
     # encrypted volume must stand down rather than guess a path.
     local_volume_path: str | None = None
+    # DAH-7635: the backend lets the container go before the rental closes: its delete can no longer be cancelled,
+    # and the reap is what closes that delete as done. Absent (an older backend) means wait for the close.
+    cleanup_allowed: bool = False
 
 
 class PodHostRebootRecoveredResponse(BaseModel):
@@ -416,6 +461,23 @@ class RentedGpuDropResponse(BaseModel):
     # "notified" (every due notice went out), "recorded" (the incident was already known and told),
     # "notify_failed" (a notice was refused; report again next cycle), "disabled" (the platform side
     # has the alert switched off; nothing written), "not_rented" (no open rental).
+    delivery: str | None = None
+
+
+class FabricPort(BaseModel):
+    """One down fabric port of a `POST /internal/pods/{pod_id}/fabric-port` report; the backend's `FabricPort`."""
+    device: str
+    port: str
+    state: str  # "1: DOWN", or "gone" when the scrape lost the port
+    link_layer: str | None = None
+    phys_state: str | None = None
+    driver: str | None = None
+
+
+class RentedFabricPortResponse(BaseModel):
+    # False when nothing was written: the pod is no cluster member, not in an open rental, or nothing changed.
+    recorded: bool
+    # "notify_failed": a notice was refused; report again next cycle.
     delivery: str | None = None
 
 

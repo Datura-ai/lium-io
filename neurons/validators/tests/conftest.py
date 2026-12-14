@@ -150,10 +150,16 @@ def _loopback_fakes_stand_in_for_public_nodes(request):
 
 
 @pytest.fixture(autouse=True)
-def no_docker_hub_digest_on_rent_path():
-    """create_container asks Docker Hub for a present image's digest; no answer keeps tests offline."""
-    with patch("services.docker_service.fetch_docker_hub_digest", AsyncMock(return_value=None)) as lookup:
-        yield lookup
+def no_docker_hub_digest():
+    """Keep both the rent path and the cached-image check offline."""
+    async def no_digest(image: str) -> None:
+        return None
+
+    with (
+        patch("services.docker_service.fetch_docker_hub_digest", no_digest),
+        patch("services.task.checks.cached_template_verification.fetch_docker_hub_digest", no_digest),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -170,8 +176,11 @@ def no_rental_start_record_on_fake_hosts():
     """A customer create records each GPU's power at rental start and fails when the host cannot report
     it; the create tests' fake hosts answer no nvidia-smi. test_gpu_power_limit.py tests the record
     through `neurons.validators.src.services.gpu_power_limit`, a module this patch does not touch."""
-    with patch("services.gpu_power_limit._record_rental_start_ratios", AsyncMock()) as record:
-        yield record
+    async def skip_rental_start_record(*args, **kwargs) -> None:
+        return None
+
+    with patch("services.gpu_power_limit._record_rental_start_ratios", skip_rental_start_record):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -217,8 +226,11 @@ def first_owner_hotkeys_read_already_done():
 @pytest.fixture(autouse=True)
 def no_leftover_clock_locks_on_create_path():
     """create_container resets leftover GPU clock locks (Redis + -rgc); test_gpu_clocks.py covers that step."""
-    with patch("services.docker_service.reset_leftover_clock_locks", AsyncMock(return_value=[])) as reset:
-        yield reset
+    async def no_leftover_locks(*args, **kwargs) -> list[str]:
+        return []
+
+    with patch("services.docker_service.reset_leftover_clock_locks", no_leftover_locks):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -472,5 +484,5 @@ def _a_rental_probe_pass_on_record(request):
                 module = importlib.import_module(name)
             except ImportError:
                 continue
-            patch.setattr(module, "_never_passed", proven)
+            patch.setattr(module, "_unproven_standing", proven)
         yield

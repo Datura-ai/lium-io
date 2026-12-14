@@ -20,6 +20,11 @@ class HardwareUtilizationPayload(BoundSignaturePayload):
     pass
 
 
+class RentalEgressApplyPayload(BoundSignaturePayload):
+    """DAH-6855: a create asks for the rental egress rules now; the bound form only (see auth)."""
+    signature: str = ""
+
+
 class PingPayload(BoundSignaturePayload):
     """Payload for ping endpoint with signature verification"""
     pass
@@ -29,3 +34,5 @@ class ContainerUtilizationPayload(SignaturePayload):
     """Payload for container hardware utilization endpoint with signature verification"""
     gpu_uuids: list[str]
     timestamp: int
+    # signed over container_name, gpu_uuids and timestamp; `signature` is only for executors before DAH-7442
+    container_signature: str | None = None
