@@ -1532,9 +1532,9 @@ async def test_an_edit_whose_parked_record_cannot_be_written_leaves_the_pod_as_i
     assert swap.parked_name is None
 
 
-def _mounted_pod(volume_files):
+def _mounted_pod(volume_files, **host):
     """A host whose pod runs with its plaintext path mounted; ``volume_files`` answers the pre-stop volume check."""
-    ssh = _ssh_recording()
+    ssh = _ssh_recording(**host)
     ssh.volume_files = volume_files
     answer = ssh.run.side_effect
 
@@ -1616,13 +1616,102 @@ async def test_the_refused_edit_tells_the_renter_which_file_is_missing(svc, monk
     assert _docker(ssh.commands, "stop") == []
 
 
+@pytest.mark.asyncio
+async def test_a_running_kept_copy_recovered_from_a_crashed_edit_is_checked_before_its_stop():
+    # a crashed edit left only its kept copy, now running with the volume mounted: the stop drops that mount as well
+    from services.docker_service import EncryptedVolumeNotRemountable, _EditSwap
+
+    old = "kept_unmounted_abc_1700000000"
+    ssh = _mounted_pod(_ssh_result(stdout="missing: gocryptfs.conf\n"), container_present=False)
+    ssh.kept = [old]
+    swap = _EditSwap(ssh, "pod_abc", {})
+    swap.plaintext_path = "/root"
+
+    with pytest.raises(EncryptedVolumeNotRemountable):
+        await swap.park()
+
+    assert any("gocryptfs.diriv" in c and old in c for c in ssh.commands)
+    assert _docker(ssh.commands, "stop") == []
+
+
+def _fake_docker(tmp_path, *, cp_missing=(), cp_error="", exec_works=False):
+    """A docker stand-in for running the volume check's shell: the pod has the cipher mount, `docker cp` answers per
+    file like dockerd, and `docker exec` fails the way it does on a paused or pids-exhausted pod."""
+    script = tmp_path / "docker"
+    missing = " ".join(cp_missing)
+    script.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  inspect) echo /lium-cipher ;;\n"
+        f'  cp) for m in {missing}; do case "$2" in *"/$m") echo "Error response from daemon: Could not find the file '
+        '/lium-cipher/$m in container pod" >&2; exit 1;; esac; done\n'
+        + (f'      echo "{cp_error}" >&2; exit 1 ;;\n' if cp_error else "      exit 0 ;;\n")
+        + ("  exec) exit 0 ;;\n" if exec_works else '  exec) echo "cannot exec in a paused container" >&2; exit 1 ;;\n')
+        + "esac\n"
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+@pytest.mark.parametrize(
+    ("cp_missing", "expected"),
+    [((), "missing:"), (("gocryptfs.conf",), "missing: gocryptfs.conf"), (("gocryptfs.diriv",), "missing: gocryptfs.diriv")],
+    ids=["both_present", "conf_missing", "diriv_missing"],
+)
+def test_the_volume_check_reads_the_files_without_starting_anything_in_a_paused_pod(tmp_path, cp_missing, expected):
+    import subprocess
+
+    from services.docker_service import _encrypted_volume_files_check
+
+    cmd = _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", _fake_docker(tmp_path, cp_missing=cp_missing))
+    done = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+
+    assert done.returncode == 0
+    assert done.stdout.strip() == expected
+
+
+def test_the_older_docker_cli_wording_for_a_missing_file_is_read_as_missing(tmp_path):
+    # Docker CLIs before 20.10 print "No such container:path" instead of the daemon's "Could not find the file"
+    import subprocess
+
+    from services.docker_service import _encrypted_volume_files_check
+
+    fake = _fake_docker(tmp_path, cp_error="Error: No such container:path: pod_abc:/lium-cipher/gocryptfs.conf")
+    done = subprocess.run(
+        ["sh", "-c", _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", fake)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert done.stdout.strip() == "missing: gocryptfs.conf gocryptfs.diriv"
+
+
+def test_a_docker_error_other_than_a_missing_file_is_not_read_as_missing(tmp_path):
+    import subprocess
+
+    from services.docker_service import _encrypted_volume_files_check
+
+    fake = _fake_docker(tmp_path, cp_error="Error response from daemon: dial unix docker.sock: connect: timed out")
+    done = subprocess.run(
+        ["sh", "-c", _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", fake)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert done.returncode != 0
+    assert "missing" not in done.stdout
+
+
 def test_the_volume_check_reads_both_files_only_on_a_pod_with_the_cipher_mount():
     from services.docker_service import _encrypted_volume_files_check
 
     cmd = _encrypted_volume_files_check("pod_abc")
 
     assert "grep -qxF /lium-cipher || { echo plain; exit 0; }" in cmd
-    assert "/usr/bin/docker exec -u 0 pod_abc sh -c" in cmd
+    assert "docker exec" not in cmd
+    assert "/usr/bin/docker cp pod_abc:/lium-cipher/$f -" in cmd
     assert "gocryptfs.conf gocryptfs.diriv" in cmd
 
 

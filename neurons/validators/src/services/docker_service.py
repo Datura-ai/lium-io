@@ -2377,16 +2377,16 @@ class EncryptedVolumeNotRemountable(Exception):
 
 def _encrypted_volume_files_check(container: str) -> str:
     """Prints `plain` for a pod without an encrypted volume, else `missing:` followed by the files a remount needs that
-    are gone from the running pod's ciphertext dir (none: nothing after the colon)."""
+    are gone from the running pod's ciphertext dir (none: nothing after the colon). Read through dockerd (`docker cp`),
+    so nothing starts inside the pod: a paused pod, one at its pids or memory limit, or one with a broken shell is still
+    checked."""
     name = shlex.quote(container)
-    in_pod = (
-        f"r=missing:; for f in gocryptfs.conf gocryptfs.diriv; do [ -f {_LIUM_CIPHER_MOUNT}/$f ] || r=\"$r $f\"; done; "
-        'echo "$r"'
-    )
     return (
         f"m=$(/usr/bin/docker inspect --format '{{{{range .Mounts}}}}{{{{println .Destination}}}}{{{{end}}}}' {name}) "
         f"|| exit 3; printf '%s\\n' \"$m\" | grep -qxF {_LIUM_CIPHER_MOUNT} || {{ echo plain; exit 0; }}; "
-        f"/usr/bin/docker exec -u 0 {name} sh -c {shlex.quote(in_pod)}"
+        "r=missing:; for f in gocryptfs.conf gocryptfs.diriv; do "
+        f"e=$(/usr/bin/docker cp {name}:{_LIUM_CIPHER_MOUNT}/$f - 2>&1 >/dev/null) || case \"$e\" in "
+        "*'Could not find the file'*|*'No such container:path'*) r=\"$r $f\";; *) exit 4;; esac; done; echo \"$r\""
     )
 
 
@@ -2577,12 +2577,16 @@ class _EditSwap:
         parked = recover_kept or f"{kept_prefix}{int(time.time())}"
         if not recover_kept:
             self.was_mounted = await self._plaintext_mounted(self.container_name)
-            if self.was_mounted is None and self.plaintext_path:
-                # unknown, an undo could not tell whether to remount the workspace: the running pod stays as it is
-                raise Exception("[park_current_container] the pod's volume mount could not be read; the pod was left as it was")
-            if self.was_mounted:
-                # the stop below drops the live mount: only a volume that can be mounted again may be stopped
-                await self._refuse_unless_volume_remountable()
+            mounted = self.was_mounted
+        else:
+            # a crashed edit's kept copy may run again with its volume mounted: the stop below drops that mount too
+            mounted = await self._plaintext_mounted(recover_kept)
+        if mounted is None and self.plaintext_path:
+            # unknown, an undo could not tell whether to remount the workspace: the running pod stays as it is
+            raise Exception("[park_current_container] the pod's volume mount could not be read; the pod was left as it was")
+        if mounted:
+            # the stop below drops the live mount: only a volume that can be mounted again may be stopped
+            await self._refuse_unless_volume_remountable(recover_kept or self.container_name)
         # a recovered kept container is recorded again too: its earlier edit's record may have expired
         if self.redis is not None and self.executor_id:
             self.parked_record_key = f"{EDIT_PARKED_CONTAINER_PREFIX}{self.executor_id}:{parked}"
@@ -2674,9 +2678,9 @@ class _EditSwap:
         out = (read.stdout or "").strip() if read.exit_status == 0 else ""
         return {"mounted": True, "unmounted": False}.get(out)
 
-    async def _refuse_unless_volume_remountable(self) -> None:
+    async def _refuse_unless_volume_remountable(self, container: str) -> None:
         """Raise before the stop when the running pod's encrypted volume could not be mounted again, or is unreadable."""
-        read = await self._run(_encrypted_volume_files_check(self.container_name))
+        read = await self._run(_encrypted_volume_files_check(container))
         out = (read.stdout or "").strip() if read.exit_status == 0 else ""
         if out == "plain":
             return
