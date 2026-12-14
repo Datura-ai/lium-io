@@ -124,12 +124,12 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
         ),
     ),
     (
-        # the GPUs work; the hook cannot read the container spec under sysbox (setup or permissions,
+        # the GPUs work; the hook cannot read the container spec (runtime or toolkit setup or permissions,
         # for example after a Docker root change), so "make nvidia-smi work" would be the wrong advice
         _OCI_SPEC_HOOK_ERROR,
         DindLogCause(
             "NVIDIA_HOOK_SPEC_UNREADABLE",
-            "the NVIDIA container hook cannot read the container's spec under sysbox",
+            "the NVIDIA container hook cannot read the container's spec",
         ),
     ),
     (
