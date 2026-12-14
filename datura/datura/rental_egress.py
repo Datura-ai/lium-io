@@ -251,6 +251,8 @@ _DETACH_OLD_JUMPS = (
 
 # Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
 _NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
+# match options whose value is free text, printed ahead of the target: their value is never a word of the rule
+_TEXT_OPTIONS = ("--comment", "--string", "--hex-string")
 # FORWARD's own jump to the new chain goes just ahead of the first rule that can let traffic through: the host's rules
 # that only drop, reject, log or mark stay ahead of it, and none of the host's rules moves. Our chains only drop and
 # otherwise return, so nothing the host's rules block can get through by being reached later.
@@ -260,7 +262,10 @@ _READ_FORWARD = f'FWD=$($IPT -S FORWARD) || {{ FWD=; [ -n "$FU" ] || echo "{FORW
 _FORWARD_AT = (
     f"{_READ_FORWARD}; "
     "AT=$(printf '%s\\n' \"$FWD\" | awk '$1 != \"-A\" { next } "
-    '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { t = $(i + 1); break } } '
+    # as _rule_tokens and _target read it: a quoted value is one word, and a free-text option's value is skipped
+    '{ s = $0; gsub(/"([^"\\\\]|\\\\.)*"/, "Q", s); nw = split(s, w, " "); t = ""; '
+    f'for (i = 3; i < nw; i++) {{ if (w[i] ~ /^({"|".join(_TEXT_OPTIONS)})$/) {{ i++; continue }} '
+    'if (w[i] == "-j" || w[i] == "-g") { t = w[i + 1]; break } } } '
     f't == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/ {{ n++; next }} {{ exit }} END {{ print n + 1 }}\')'
 )
 
@@ -769,11 +774,26 @@ def _chunks(tokens: list[str]) -> frozenset[str] | None:
     return frozenset(chunks)
 
 
+def _rule_tokens(line: str) -> list[str]:
+    """An ``iptables -S`` line's words as iptables quotes them: a quoted value (a comment) is one word, never words of
+    the rule. A line that cannot be read so is taken as a rule that may let anything through."""
+    try:
+        return shlex.split(line)
+    except ValueError:
+        return [*line.split()[:2], "-j", "UNREADABLE"]
+
+
 def _target(tokens: list[str]) -> str | None:
-    """What a rule jumps or goes to (``-j``/``-g``), None for a rule with neither."""
-    for i, token in enumerate(tokens[:-1]):
-        if token in ("-j", "-g"):
+    """What a rule jumps or goes to (``-j``/``-g``), None for a rule with neither. A free-text match value (a comment)
+    is skipped: one that reads ``-j`` is never the target."""
+    i = 0
+    while i < len(tokens) - 1:
+        if tokens[i] in _TEXT_OPTIONS:
+            i += 2
+            continue
+        if tokens[i] in ("-j", "-g"):
             return tokens[i + 1]
+        i += 1
     return None
 
 
@@ -880,7 +900,7 @@ def _host_view(host: str) -> tuple[frozenset[str] | None, list[list[str]] | None
     routes, _, marks = host.partition(_MARKS_MARK)
     routes = routes.partition(_ROUTES_MARK)[2]
     out_devs = None if not host or _UNREAD in routes else _route_devs(routes)
-    rules = None if not host or _UNREAD in marks else [line.split()[2:] for line in marks.splitlines() if line.startswith("-A ")]
+    rules = None if not host or _UNREAD in marks else [_rule_tokens(line)[2:] for line in marks.splitlines() if line.startswith("-A ")]
     return out_devs, rules
 
 
@@ -888,7 +908,7 @@ def _ahead_of(listing: str, chain: str, targets, ahead: list[list[str]]) -> bool
     """Add to ``ahead`` the rules of ``chain`` (``iptables -S`` lines) before its first unconditional jump to one of
     ``targets``; whether there is such a jump."""
     for line in listing.splitlines():
-        tokens = line.split()
+        tokens = _rule_tokens(line)
         if tokens[:2] != ["-A", chain]:
             continue
         if len(tokens) == 4 and tokens[2] == "-j" and tokens[3] in targets:
@@ -917,7 +937,7 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
         forward, rest = "", forward
     chains: dict[str, list[list[str]]] = {}  # every chain of the listing, an empty one too
     for line in forward.splitlines():
-        tokens = line.split()
+        tokens = _rule_tokens(line)
         if len(tokens) > 1 and tokens[0] in ("-N", "-A"):
             chains.setdefault(tokens[1], []).extend([tokens[2:]] if tokens[0] == "-A" else [])
     listing, mark, chain = rest.partition(_CHAIN_MARK)
@@ -972,7 +992,7 @@ def _present_drops(chain: str) -> set:
     """The drops of a chain's ``-S`` listing that are in force: none after a rule that can let traffic through."""
     present = set()
     for line in chain.splitlines():
-        tokens = line.split()
+        tokens = _rule_tokens(line)
         if len(tokens) > 2 and tokens[0] == "-A":
             if _target(tokens) != "DROP":
                 if _target(tokens) in (None, *_NOT_LETTING_THROUGH):

@@ -1879,6 +1879,42 @@ def test_a_forward_its_iptables_cannot_list_still_gets_the_drops(tmp_path, docke
         assert [_verdict(state, bridge, "DOCKER-USER") for bridge in bridges] == ["DROP", "DROP"]
 
 
+_COMMENTED_ACCEPT = '-A FORWARD -i br-0123456789ab -m comment --comment "keep -j DROP here" -j ACCEPT'
+
+
+@pytest.mark.parametrize(
+    ("ahead", "at"),
+    [
+        ([_COMMENTED_ACCEPT], 1),  # a comment that reads "-j DROP" never makes an accept drop-only
+        (['-A FORWARD -m comment --comment "a \\"-j ACCEPT\\" note" -j DROP', _COMMENTED_ACCEPT], 2),
+        (["-A FORWARD -m comment --comment -j -j DROP", "-A FORWARD -j ACCEPT"], 2),  # one-word comment "-j"
+    ],
+)
+def test_the_forward_jump_goes_ahead_of_an_accept_whatever_its_comment_says(tmp_path, ahead, at):
+    """FORWARD's own jump goes just ahead of the first rule that can let traffic through, read as iptables quotes it."""
+    ipt = tmp_path / "ipt"
+    ipt.write_text("#!/bin/sh\ncat <<'EOF'\n-P FORWARD DROP\n" + "\n".join(ahead) + "\n-A FORWARD -j DOCKER-USER\nEOF\n")
+    ipt.chmod(0o755)
+    script = f'IPT={ipt}; FU=; {rental_egress._FORWARD_AT}; echo "AT=$AT"'
+
+    done = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+
+    assert done.stdout.splitlines()[-1] == f"AT={at}", done.stderr
+
+
+def test_the_read_never_takes_a_commented_accept_ahead_of_our_jump_for_a_drop():
+    """The read judges a FORWARD rule by its own target, never by words inside a quoted comment."""
+    ahead: list[list[str]] = []
+    listing = f"-P FORWARD DROP\n{_COMMENTED_ACCEPT}\n-A FORWARD -j {rental_egress.FORWARD_CHAINS[0]}\n"
+
+    assert rental_egress._ahead_of(listing, "FORWARD", rental_egress.FORWARD_CHAINS, ahead)
+    assert ahead == [["-i", "br-0123456789ab", "-m", "comment", "--comment", "keep -j DROP here", "-j", "ACCEPT"]]
+    assert rental_egress._lets_through_from(ahead[0], "br-0123456789ab")
+    assert rental_egress._rule_tokens('-A FORWARD -m comment --comment "open -j ACCEPT') == [
+        "-A", "FORWARD", "-j", "UNREADABLE"
+    ]
+
+
 @pytest.mark.parametrize("both_jumped", [False, True], ids=["repeat-apply", "both-chains-jumped"])
 def test_a_repeat_apply_on_an_unlistable_forward_never_rebuilds_the_chain_in_force(tmp_path, both_jumped):
     """With FORWARD unlistable, the chain to rebuild is the one FORWARD does not jump to: the one in force keeps its
