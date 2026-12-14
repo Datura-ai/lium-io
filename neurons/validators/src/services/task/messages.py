@@ -1417,6 +1417,38 @@ class RentalNetworkMessages:
     )
 
 
+class HostIpForwardMessages:
+    # with forwarding off Docker gives every pod a network that reaches nothing ("IPv4 forwarding is disabled")
+    DISABLED = MessageTemplate(
+        event="Host IPv4 forwarding is disabled; rental pods get no network",
+        reason="HOST_IP_FORWARD_DISABLED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; node hidden and not rentable while the host answers forwarding off, listed "
+        "again on the first cycle that reads it on (a running rental is kept)",
+        remediation=(
+            "Every rental on this node fails: net.ipv4.ip_forward is 0, so containers cannot reach the network "
+            "(Docker warns \"IPv4 forwarding is disabled. Networking will not work.\"). Enable it with "
+            "`sysctl -w net.ipv4.ip_forward=1` and keep it across reboots with `net.ipv4.ip_forward = 1` in "
+            "/etc/sysctl.d/99-ip-forward.conf, and check that no other sysctl file or firewall tool sets it back to 0."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host IPv4 forwarding not read this cycle",
+        reason="HOST_IP_FORWARD_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the host's setting",
+    )
+    OK = MessageTemplate(
+        event="Host IPv4 forwarding is enabled",
+        reason="HOST_IP_FORWARD_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
 class DuplicateExecutorMessages:
     DUPLICATE = MessageTemplate(
         event="Duplicate executor registration",
@@ -3773,6 +3805,37 @@ class RentedPodNetworkMessages:
     NOT_RENTED = MessageTemplate(
         event="Rented pod network summary skipped: no running rental",
         reason="RENTED_POD_NETWORK_NOT_RENTED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
+class RentedFabricPortMessages:
+    OK = MessageTemplate(
+        event="Rented node fabric ports up",
+        reason="RENTED_FABRIC_PORT_OK",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    DOWN = MessageTemplate(
+        event="Rented node lost a fabric port it had active",
+        reason="RENTED_FABRIC_PORT_DOWN",
+        severity="warning",
+        category="runtime",
+        impact="Proceed; the backend decides whom to tell",
+    )
+    UNREAD = MessageTemplate(
+        event="Rented node fabric ports not read",
+        reason="RENTED_FABRIC_PORT_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed; no verdict this cycle",
+    )
+    NOT_RENTED = MessageTemplate(
+        event="Fabric port check skipped: no running rental",
+        reason="RENTED_FABRIC_PORT_NOT_RENTED",
         severity="info",
         category="runtime",
         impact="Proceed",

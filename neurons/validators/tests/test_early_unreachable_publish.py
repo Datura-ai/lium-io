@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
+from core.miner_wave import MinerWave
 from services.miner_service import MinerService
 from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
 from services.task.models import JobResult
@@ -338,26 +339,22 @@ def test_the_early_publish_holds_only_when_a_push_can_open_a_window(opened_job_b
 async def test_the_early_publish_runs_off_the_miner_jobs_path():
     """DAH-6951: a wave job returns its results without waiting for its early publish (and its registry read); the
     cycle end stops one still running, since it publishes every node itself. The wave asks for held resets."""
-    from types import SimpleNamespace
-
-    from core.validator import Validator
-
     blocked = asyncio.Event()
 
     async def publish(job):
         await blocked.wait()
 
-    validator = Validator.__new__(Validator)
-    validator.early_publishes = set()
     job = _job([_result([SSH])])
-    validator.miner_service = SimpleNamespace(
+    miner_service = SimpleNamespace(
         request_job_to_miner=AsyncMock(return_value=job),
         publish_new_executors_at_pass=AsyncMock(),
         publish_unreachable_early=publish,
     )
 
-    assert await asyncio.wait_for(validator.request_wave_job(payload="p"), timeout=1) is job
-    validator.miner_service.request_job_to_miner.assert_awaited_once_with(payload="p", hold_rollout_resets=True)
-    [running] = validator.early_publishes
-    await validator.stop_early_publishes()
-    assert running.cancelled() and not validator.early_publishes
+    wave = MinerWave(miner_service, {})
+
+    assert await asyncio.wait_for(wave.request_wave_job(payload="p"), timeout=1) is job
+    miner_service.request_job_to_miner.assert_awaited_once_with(payload="p", hold_rollout_resets=True)
+    [running] = wave.early_publishes
+    await wave.collect_results({}, BATCH)
+    assert running.cancelled() and not wave.early_publishes
