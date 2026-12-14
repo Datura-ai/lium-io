@@ -36,7 +36,7 @@ from clients.compute_client import ComputeClient
 from clients.subtensor_client import OptedInMinerSnapshot, SubtensorClient
 from clients.validator_portal_api import OptedInMiner, ValidatorPortalAPI
 from core.config import settings
-from services.miner_service import MinerService
+from services.container_service import ContainerService
 
 from tests.test_compute_client_command_dedup import client  # noqa: F401  (pytest fixture)
 
@@ -61,7 +61,7 @@ REQUESTS = [
 @pytest.fixture
 def lookup_fails(client):  # noqa: F811
     client.get_miner_axon_info = AsyncMock(side_effect=RuntimeError("hotkey not registered"))
-    client.miner_service._handle_container_error = functools.partial(MinerService._handle_container_error, None)
+    client.container_service.container_error_reply = ContainerService.container_error_reply
     return client
 
 
@@ -84,7 +84,7 @@ async def test_failed_lookup_answers_once_with_its_own_failure(lookup_fails, job
             job_request, (ContainerCreateRequest, ContainerDeleteRequest, AddSshPublicKeyRequest, RemoveSshPublicKeysRequest)
         )
         assert reply.command_id == ("cmd" if expects_id else "")
-    lookup_fails.miner_service.handle_container.assert_not_called()
+    lookup_fails.container_service.handle_container.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -122,7 +122,7 @@ def stuck_chain(client, monkeypatch):  # noqa: F811
     subtensor.get_metagraph = functools.partial(time.sleep, 3)
     client.subtensor_client = subtensor
     client.get_miner_axon_info = functools.partial(ComputeClient.get_miner_axon_info, client)
-    client.miner_service._handle_container_error = functools.partial(MinerService._handle_container_error, None)
+    client.container_service.container_error_reply = ContainerService.container_error_reply
     return client
 
 
@@ -191,7 +191,7 @@ async def test_a_portal_slower_than_the_bound_still_falls_back_to_the_cached_sna
 
 @pytest.mark.asyncio
 async def test_rent_finished_never_calls_the_miner_so_skips_its_lookup(lookup_fails):
-    redis_service = lookup_fails.miner_service.redis_service
+    redis_service = lookup_fails.container_service.redis_service
     redis_service.remove_pending_pod = AsyncMock()
 
     await lookup_fails._drive_miner_job(ExecutorRentFinishedRequest(**POD, create_command_id="create"))
@@ -229,12 +229,12 @@ async def test_storage_requests_reach_the_miner_at_its_looked_up_address(client,
 async def test_storage_lookup_failure_goes_to_the_storage_report(lookup_fails, request_cls, handler):
     """As a miner-side storage failure does: reported through the storage report, not the reply queue."""
     lookup_fails.backup_handler = AsyncMock()
-    lookup_fails.miner_service.storage.report_dispatch_failure = AsyncMock()
+    lookup_fails.container_service.storage.report_dispatch_failure = AsyncMock()
     request = request_cls.model_construct(**POD)
 
     await lookup_fails._drive_miner_job(request)
 
-    report = lookup_fails.miner_service.storage.report_dispatch_failure
+    report = lookup_fails.container_service.storage.report_dispatch_failure
     report.assert_awaited_once()
     assert report.await_args.args[0] is request
     assert isinstance(report.await_args.args[1], FailedContainerRequest)

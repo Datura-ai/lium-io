@@ -17,10 +17,10 @@ import uuid
 
 import pytest
 import redis
+from clients.miner_rest import REST_SSH_SUBMIT_TIMEOUT
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.ioc import ioc  # constructs the validator's services from the tester's env (tests/conftest.py stubs the chain first)
-from services.miner_service import REST_SSH_SUBMIT_TIMEOUT
 from services.redis_service import MACHINE_SPEC_CHANNEL
 from services.task.checks import SysboxRequiredCheck
 from services.task.pipeline_factory import PipelineFactory

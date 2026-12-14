@@ -108,7 +108,7 @@ async def test_connector_reads_previous_snapshot_and_live_rates_and_policy(
     client.logging_extra = {}
     client.lock = asyncio.Lock()
     client.message_queue = OutgoingMessages()
-    client.miner_service = SimpleNamespace(redis_service=service)
+    client.container_service = SimpleNamespace(redis_service=service)
 
     for portion, skip_penalty, multiplier in ((0.3, True, 1), (0.6, True, 1), (0.6, False, 0.8)):
         monkeypatch.setattr(settings, "SKIP_COLLATERAL_PENALTY", skip_penalty)
