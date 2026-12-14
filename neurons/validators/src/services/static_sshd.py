@@ -118,19 +118,27 @@ class StaticSshdBuild:
     def host_dir(self) -> str:
         return f"{HOST_CACHE_DIR}/{self.arch}-{hashlib.sha256(self.sums.encode()).hexdigest()[:16]}"
 
+    @property
+    def _pinned_sums(self) -> str:
+        """A host command that prints this build's pinned SHA256SUMS, sent from the validator on one line. The
+        host's own SHA256SUMS file is provider-writable, so it never vouches for the copy or becomes the pod's stamp."""
+        assert "\\" not in self.sums  # printf %b would read a backslash as an escape
+        return f"printf %b {shlex.quote(self.sums.replace(chr(10), chr(92) + 'n'))}"
+
     def host_install_command(self, container_name: str) -> str:
         """One host command that runs copy_steps() into the container from the host's copy of this build: the same
-        in-container staging, hash checks and install, with stdin read on the host. Exits HOST_CACHE_MISSING when
-        the host's copy is absent or does not match its SHA256SUMS (upload it with host_upload_steps), 1 when a
-        copy step fails."""
+        in-container staging, hash checks and install, with the files read on the host. Exits HOST_CACHE_MISSING when
+        the host's copy is absent or does not match the pinned SHA256SUMS (upload it with host_upload_steps), 1 when
+        a copy step fails."""
         lines = [f"d={shlex.quote(self.host_dir)}",
-                 f'(cd "$d" && sha256sum -c SHA256SUMS) >/dev/null 2>&1 || exit {HOST_CACHE_MISSING}']
+                 f'(cd "$d" && {self._pinned_sums} | sha256sum -c -) >/dev/null 2>&1 || exit {HOST_CACHE_MISSING}']
         for argv, _ in self.copy_steps():
-            source = argv[5] if argv[2] == COPY_SCRIPT else "SHA256SUMS"
             # as root like the streamed copy's execs (DAH-2534): an image USER cannot create IN_CONTAINER_DIR
-            lines.append(
-                f'/usr/bin/docker exec -u 0 -i {shlex.quote(container_name)} {shlex.join(argv)} < "$d/{source}" || exit 1'
-            )
+            exec_ = f"/usr/bin/docker exec -u 0 -i {shlex.quote(container_name)} {shlex.join(argv)}"
+            if argv[2] == COPY_SCRIPT:
+                lines.append(f'{exec_} < "$d/{argv[5]}" || exit 1')
+            else:
+                lines.append(f"{self._pinned_sums} | {exec_} || exit 1")
         return "\n".join(lines)
 
     def host_staging_dir(self, token: str) -> str:
@@ -147,7 +155,7 @@ class StaticSshdBuild:
         d = shlex.quote(self.host_dir)
         t = shlex.quote(self.host_staging_dir(token))
         old = shlex.quote(f"{self.host_dir}.old-{token}")
-        good = f"(cd {d} && sha256sum -c SHA256SUMS) >/dev/null 2>&1"
+        good = f"(cd {d} && {self._pinned_sums} | sha256sum -c -) >/dev/null 2>&1"
         steps: list[tuple[str, bytes | None]] = [(f"rm -rf {t} && mkdir -p {t}", None)]
         steps += [(f"cat > {t}/{name}", data) for name, data in self.files.items()]
         steps.append((f"cat > {t}/SHA256SUMS", self.sums.encode()))

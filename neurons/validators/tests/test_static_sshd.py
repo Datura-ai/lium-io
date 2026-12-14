@@ -258,6 +258,7 @@ class _Host:
             if "docker" in line:
                 # every exec into the pod runs as root, as the streamed copy's do: an image USER cannot write /opt
                 argv = shlex.split(line)
+                argv = argv[argv.index("/usr/bin/docker"):]
                 assert argv[:5] == ["/usr/bin/docker", "exec", "-u", "0", "-i"], line
                 pod = argv[5]
                 command = command.replace(f"/usr/bin/docker exec -u 0 -i {pod} ", "").replace(
@@ -300,6 +301,32 @@ async def test_a_host_copy_that_no_longer_matches_its_sums_is_replaced_not_used(
 
     assert (tmp_path / "pods" / "pod_1" / "sshd").read_bytes() == build.files["sshd"]
     assert _live_build_is_whole(tmp_path / "pods" / "pod_1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("swap_binary", [False, True], ids=["manifest_only", "manifest_and_binary"])
+async def test_a_host_copy_whose_sums_were_substituted_is_replaced_and_never_reaches_the_pod(tmp_path, swap_binary):
+    # the host copy's SHA256SUMS is provider-writable: only the validator's pinned manifest may vouch for the copy
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _Host(tmp_path / "pods")
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_0"))[0]
+        copy = tmp_path / "host" / os.path.basename(build.host_dir)
+        if swap_binary:
+            (copy / "sshd").write_bytes(b"substituted")
+        # a manifest that still verifies the copy it sits in: sshd's line rewritten, or dropped
+        lines = [line for line in build.sums.splitlines() if not line.endswith("  sshd")]
+        if swap_binary:
+            lines.append(f"{hashlib.sha256(b'substituted').hexdigest()}  sshd")
+        (copy / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_1"))[0]
+
+    assert (tmp_path / "pods" / "pod_1" / "SHA256SUMS").read_text() == build.sums
+    assert (tmp_path / "pods" / "pod_1" / "sshd").read_bytes() == build.files["sshd"]
+    # a swapped binary got the copy replaced; with only the manifest swapped the files still match the pin, and that
+    # stray manifest is no longer read by anything
+    assert (copy / "sshd").read_bytes() == build.files["sshd"]
 
 
 @pytest.mark.asyncio
