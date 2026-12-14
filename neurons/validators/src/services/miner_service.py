@@ -156,6 +156,11 @@ async def _storage_known_hosts(docker_service: DockerService, executor_info: Exe
     )
 
 
+def _check_started_at(result: JobResult) -> str | None:
+    """The one value every report of a node check carries (its spec and each pod-states chunk), so they never differ."""
+    return result.check_started_at.isoformat() if result.check_started_at else None
+
+
 def _get_error_details(error: Exception) -> str:
     """Extract exception details. For RetryError unwraps the underlying exception."""
     last_attempt = getattr(error, 'last_attempt', None)
@@ -1563,9 +1568,7 @@ class MinerService:
                             event.model_dump(mode="json") for event in result.rental_held_failures
                         ],
                         "idle_checks_passed": result.idle_checks_passed,
-                        "check_started_at": (
-                            result.check_started_at.isoformat() if result.check_started_at else None
-                        ),
+                        "check_started_at": _check_started_at(result),
                     },
                 )
             except Exception as e:
@@ -1643,9 +1646,7 @@ class MinerService:
                         "chunk_index": index,
                         "chunk_total": len(chunks),
                         "pod_states": [state.model_dump(mode="json") for state in chunk],
-                        "check_started_at": (
-                            result.check_started_at.isoformat() if result.check_started_at else None
-                        ),
+                        "check_started_at": _check_started_at(result),
                         "sent_at": time.time(),
                     },
                 )

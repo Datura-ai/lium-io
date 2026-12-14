@@ -17,6 +17,7 @@
     "sent_at": 1790553900,
     "pod_states": null,
     "host_runtime_fault": false,
+    "kernel_gpu_uuids_read": null,
     "rented_pod_faults": null,
     "rental_held_failures": [],
     "idle_checks_passed": null,
