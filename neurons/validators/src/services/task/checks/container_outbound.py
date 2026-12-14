@@ -44,6 +44,7 @@ from .container_download_speed import FLEET_WINDOW_SECONDS, _fleet_reads_slow, v
 from .outbound_internet import EGRESS_NETWORK_MARKER, egress_probe_script, parse_egress_networks
 from .rental_owner import rental_of_this_node
 from .rented_gpu_drop import POD_STATUS_RUNNING
+from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -189,6 +190,12 @@ class ContainerOutboundCheck:
             what["not_on_asked_network"] = fell_back
         if result.error_type:
             what["error"] = f"{result.error_type}: {(result.error_message or '')[-200:]}"
+        if networks == [RENTAL_NETWORK_NAME] and verdict == "no_egress":
+            # an idle node's reading, read after the probe: a renter's create since cycle start (its own bridge, maybe
+            # running already) makes it a reading of a node that is no longer idle, so it is no verdict and no streak
+            if pod := await renter_pod_created_since_cycle_start(ctx):
+                what["no_verdict"] = f"a renter's create started during the probe: {pod}"
+                return self._result(ctx, Msg.UNMEASURED, what)
 
         if verdict != "unmeasured":
             await self._record_fleet(ctx, bad=verdict == "no_egress", now=now)

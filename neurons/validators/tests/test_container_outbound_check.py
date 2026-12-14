@@ -91,6 +91,8 @@ class FleetRedis:
 
     def __init__(self, bad: int = 0, total: int = 30):
         self.store: dict[str, str] = {}
+        # a renter's create running now (RentedMidCycleCheck's mark)
+        self.pending: list[dict] = []
         # the other nodes keep reading every cycle: always inside the window, however far a test moves the clock
         self.fleet = [
             (float("inf"), json.dumps([f"5Other{i}", f"node-{i}", Clock.now, int(i < bad)])) for i in range(total)
@@ -101,6 +103,9 @@ class FleetRedis:
 
     async def set(self, key, value, ex=None):
         self.store[key] = value
+
+    async def get_pending_pods(self, miner_hotkey, executor_uuid):
+        return self.pending
 
     async def record_endpoint_speed(self, endpoint, member, now, window_seconds):
         assert endpoint == module.FLEET_KEY
@@ -311,6 +316,26 @@ async def test_idle_outage_fails_the_cycle_only_when_the_next_reading_confirms_i
     assert not second.passed and second.event.reason_code == NO_OUTBOUND_INTERNET
     assert second.fatal is True  # idle: the cycle fails, so no score and no new rental
     assert [e.reason_code for e in availability_errors([first.event, second.event])] == [NO_OUTBOUND_INTERNET]
+
+
+async def test_a_renters_create_during_an_idle_probe_is_no_verdict_and_keeps_the_streak():
+    # the node was idle at cycle start; a renter's create that started since then gets its own bridge, so the idle
+    # reading says nothing about it: no fatal verdict, and the stored streak stays as it was
+    from services.redis_service import PENDING_RENTER_CREATE
+
+    redis = FleetRedis()
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN, DOWN), redis)
+        (first,) = await cycles(clock, ctx, 1)
+        redis.pending = [{"pod_id": "p-new", PENDING_RENTER_CREATE: True}]
+        (during,) = await cycles(clock, ctx, 1)
+        redis.pending = []
+        (after,) = await cycles(clock, ctx, 1)
+    assert first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+    assert during.passed and during.fatal is not True
+    assert during.event.reason_code == Msg.UNMEASURED.reason
+    assert "p-new" in during.event.what_we_saw["no_verdict"]
+    assert not after.passed and after.fatal is True  # the streak of one was kept, so the next reading confirms it
 
 
 async def test_recovery_passes_and_clears_the_streak():
