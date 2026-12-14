@@ -18,6 +18,7 @@ from payload_models.payloads import (
     FailedContainerErrorCodes,
     FailedContainerRequest,
 )
+from core.config import settings
 from services.docker_service import _node_left_delete_command, inflight_creates
 
 from tests.test_delete_drops_dirty_volume import _delete, _delete_payload, _wire_delete
@@ -284,16 +285,19 @@ async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_ke
     # checked right before each removal: a create registering while the delete awaits keeps what it builds
     tracked = inflight_creates.track("pod-1", ("miner-b", "replacement-executor"))
     ran: list[str] = []
+    bounds: list[float | None] = []
 
-    async def run(command: str, check: bool = False):
+    async def run(command: str, check: bool = False, timeout: float | None = None):
         ran.append(command)
+        bounds.append(timeout)
 
     ssh_client = MagicMock(run=run)
     if registers_after == 0:
         tracked.__enter__()
     else:
-        async def registers_after_first(command: str, check: bool = False):
+        async def registers_after_first(command: str, check: bool = False, timeout: float | None = None):
             ran.append(command)
+            bounds.append(timeout)
             tracked.__enter__()
 
         ssh_client.run = registers_after_first
@@ -309,3 +313,5 @@ async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_ke
         ssh_client=MagicMock(run=run), pod_id="pod-1", default_extra={}, unless_create_runs=True
     )
     assert len(ran) == registers_after + 2  # no create: both go
+    # a stalled host command never holds the failed create's or edit's rollback past the build's setup bound
+    assert bounds == [int(settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS)] * len(ran)
