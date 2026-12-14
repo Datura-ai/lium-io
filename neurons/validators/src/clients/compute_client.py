@@ -1045,15 +1045,20 @@ class ComputeClient:
                 self.create_accepted_while_report_pending = True
             if job_request.command_id:
                 self._note_accepted_command(job_request.command_id)
-            driver = self.miner_driver(job_request)
-            if isinstance(job_request, ContainerCreateRequest) and job_request.command_id:
-                key = (job_request.pod_id, job_request.command_id)
-                accepted_ns = self.unrecorded_create_acceptances.setdefault(key, time.time_ns())
-                if await self._accept_create_dispatch(job_request, accepted_ns):
-                    self.unrecorded_create_acceptances.pop(key, None)
-                else:
-                    driver = self._accept_then_drive(job_request, accepted_ns, driver)
-            task = asyncio.create_task(driver)
+            task = None
+            try:
+                driver = self.miner_driver(job_request)
+                if isinstance(job_request, ContainerCreateRequest) and job_request.command_id:
+                    key = (job_request.pod_id, job_request.command_id)
+                    accepted_ns = self.unrecorded_create_acceptances.setdefault(key, time.time_ns())
+                    if await self._accept_create_dispatch(job_request, accepted_ns):
+                        self.unrecorded_create_acceptances.pop(key, None)
+                    else:
+                        driver = self._accept_then_drive(job_request, accepted_ns, driver)
+                task = asyncio.create_task(driver)
+            finally:
+                if task is None and job_request.command_id:  # cancelled before any run started: this is its end
+                    self._end_accepted_command(job_request.command_id)
             if job_request.command_id:
                 # every end of the run passes here: miner_driver's own end, a create given up or cancelled before it ran
                 task.add_done_callback(lambda _t, cid=job_request.command_id: self._end_accepted_command(cid))

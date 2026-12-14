@@ -2052,6 +2052,35 @@ async def test_a_command_run_is_stamped_ended_when_its_driver_ends(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_a_message_cancelled_before_its_run_starts_leaves_a_record_that_prunes(monkeypatch) -> None:
+    """A teardown during the acceptance write ends the command before any driver task exists."""
+    from clients import compute_client
+
+    now = [1000.0]
+    monkeypatch.setattr(compute_client.time, "monotonic", lambda: now[0])
+    client = _client(_redis_service())
+    client.lock = asyncio.Lock()
+    client.draining = False
+    client.miner_driver = AsyncMock()
+    entered = asyncio.Event()
+
+    async def accept_never_answers(job_request, accepted_ns) -> bool:
+        entered.set()
+        await asyncio.Event().wait()
+
+    client._accept_create_dispatch = accept_never_answers
+    handling = asyncio.create_task(client.handle_message(_create_request().model_dump_json()))
+    await entered.wait()
+    handling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await handling
+
+    now[0] += compute_client.settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS + 1
+    client._note_accepted_command("other")
+    assert "cmd-1" not in client.accepted_command_ids
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["create", "reboot", "key add", "stop"])
 async def test_a_first_delivery_whose_state_read_times_out_during_the_drain_is_carried_out_once_across_the_handoff(
     kind: str,
