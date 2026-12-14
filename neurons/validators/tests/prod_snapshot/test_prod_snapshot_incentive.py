@@ -545,7 +545,7 @@ async def test_saved_cycle_replays_the_same_node_rewards_without_live_clients(
     validator.redis_service = mock_redis_from_snapshot
     settled = SettledWave(_build_job_results(prod_snapshot), [], prod_snapshot["total_gpu_model_count_map"], [])
     before = copy.deepcopy(settled)
-    inputs = await validator.read_scoring_inputs(prod_snapshot["miners"], settled)
+    inputs, _ = await validator.prepare_scoring(prod_snapshot["miners"], settled)
     saved = inputs.model_dump_json()
 
     first = calculate_incentive(inputs)

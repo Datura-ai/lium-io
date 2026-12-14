@@ -116,7 +116,7 @@ async def test_replay_uses_captured_referrals_and_burner_ownership(
         create_neuron_info(3, "referrer"),
     ]
     settled = SettledWave({"miner": [create_job_result()]}, [], {"H100": 1}, [])
-    inputs = await validator.read_scoring_inputs(miners, settled)
+    inputs, _ = await validator.prepare_scoring(miners, settled)
     inputs = await validator.read_referral_weights(inputs, epoch=100)
     saved = inputs.model_dump_json()
 

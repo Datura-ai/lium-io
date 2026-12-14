@@ -187,7 +187,7 @@ async def test_rollout_withheld_gpus_count_for_mining_but_not_for_estimates(
     rental_validator.record_withheld_verdicts = AsyncMock()
 
     settled, _ = await rental_validator.settle_wave(start, wave, None, _open_window())
-    inputs = await rental_validator.read_scoring_inputs([create_neuron_info(2, "miner")], settled)
+    inputs, _ = await rental_validator.prepare_scoring([create_neuron_info(2, "miner")], settled)
     scored = calculate_incentive(inputs)
 
     assert len(settled.withheld_results) == 1
@@ -210,7 +210,7 @@ async def test_spot_refresh_between_settlement_and_scoring_preserves_both_counts
     settled = SettledWave(rows, [], settle_cycle_results(rows, {}), [])
 
     monkeypatch.setattr(settings, "ENABLE_SPOT_RENTAL_INCENTIVE", True)
-    inputs = await rental_validator.read_scoring_inputs([create_neuron_info(2, "miner")], settled)
+    inputs, _ = await rental_validator.prepare_scoring([create_neuron_info(2, "miner")], settled)
     monkeypatch.setattr(settings, "ENABLE_SPOT_RENTAL_INCENTIVE", False)
     scored = calculate_incentive(inputs)
 
@@ -237,7 +237,7 @@ async def test_split_without_collateral_replays_one_uptime_read_and_private_fiel
     service = rental_validator.redis_service
     service.get_executor_uptime = AsyncMock(return_value=60)
 
-    inputs = await rental_validator.read_scoring_inputs([create_neuron_info(2, "miner")], settled)
+    inputs, _ = await rental_validator.prepare_scoring([create_neuron_info(2, "miner")], settled)
     saved = inputs.model_dump_json()
     saved_node = json.loads(saved)["results_by_hotkey"]["miner"][0]
     assert saved_node["carried_for_rental_change"] is True
@@ -271,7 +271,7 @@ async def test_default_algorithm_captures_rates_for_unlisted_model(
     node = create_job_result(gpu_model=model, gpu_count=2)
     settled = SettledWave({"miner": [node]}, [], {model: 2}, [])
 
-    inputs = await validator_with_mocks.read_scoring_inputs(
+    inputs, _ = await validator_with_mocks.prepare_scoring(
         [create_neuron_info(2, "miner")], settled
     )
     scored = calculate_incentive(inputs)
@@ -294,7 +294,7 @@ async def test_debug_miner_without_uid_or_coldkey_replays_as_a_regular_miner(
     node.is_rented = True
     settled = SettledWave({"miner": [node]}, [], {GPU: 2}, [])
 
-    inputs = await rental_validator.read_scoring_inputs([settings.get_debug_miner()], settled)
+    inputs, _ = await rental_validator.prepare_scoring([settings.get_debug_miner()], settled)
     replay = ScoringInputs.model_validate_json(inputs.model_dump_json())
     scored = calculate_incentive(replay)
 
@@ -302,3 +302,30 @@ async def test_debug_miner_without_uid_or_coldkey_replays_as_a_regular_miner(
     assert replay.miners[0].coldkey is None
     assert scored.cycle_scores["miner"] > 0
     assert scored == calculate_incentive(inputs)
+
+
+async def test_gpu_portion_is_shared_by_model_and_refreshed_next_cycle(
+    rental_validator, create_neuron_info, create_job_result
+):
+    miners = [create_neuron_info(1, "first"), create_neuron_info(2, "second")]
+    rows = {}
+    for miner in miners:
+        node = create_job_result(gpu_model=GPU, gpu_count=2, executor_id=miner.hotkey)
+        node.is_rented = True
+        rows[miner.hotkey] = [node]
+    settled = SettledWave(rows, [], {GPU: 4}, [])
+    lookup = rental_validator.redis_service.get_portion_per_gpu_type
+    lookup.side_effect = [0.2, 0.202]
+
+    first, _ = await rental_validator.prepare_scoring(miners, settled)
+    lookup.assert_awaited_once_with(GPU)
+    second, _ = await rental_validator.prepare_scoring(miners, settled)
+    assert lookup.await_count == 2
+
+    for inputs, portion in ((first, 0.2), (second, 0.202)):
+        assert inputs.rates.gpu_portions == {GPU: portion}
+        scored = calculate_incentive(inputs)
+        assert scored.cycle_scores["first"] == scored.cycle_scores["second"] > 0
+        for batch in scored.publication_results(None).values():
+            assert batch[0].gpu_portion == portion
+        assert calculate_incentive(ScoringInputs.model_validate_json(inputs.model_dump_json())) == scored

@@ -972,7 +972,7 @@ async def test_scoring_a_split_node_twice_preserves_settled_inputs_and_does_not_
     before = deepcopy(settled)
     miners = [create_neuron_info(100, "burner1"), create_neuron_info(2, "miner")]
 
-    inputs = await validator.read_scoring_inputs(miners, settled)
+    inputs, _ = await validator.prepare_scoring(miners, settled)
     saved = inputs.model_dump_json()
 
     first = calculate_incentive(inputs)
@@ -1030,7 +1030,7 @@ async def test_interrupted_scoring_leaves_one_whole_split_node(
 
     monkeypatch.setattr(RentalPriceIncentive, "_post_process_job_result", fail_after_split)
 
-    inputs = await validator_with_rental_price.read_scoring_inputs([], settled)
+    inputs, _ = await validator_with_rental_price.prepare_scoring([], settled)
     with pytest.raises(RuntimeError, match="interrupted scoring"):
         calculate_incentive(inputs)
 

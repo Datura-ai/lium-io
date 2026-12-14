@@ -13,7 +13,7 @@ from core.config import settings
 from core.validator import FAILED_MINER_EXECUTOR_UUID, Validator
 from incentive.policy import ScoringPolicy
 from incentive.rates import ScoringRates
-from incentive.scoring import ScoringInputs, calculate_incentive
+from incentive.scoring import ScoringInputs, calculate_incentive, prepare_mining_scores
 from protocol.vc_protocol.validator_requests import ExecutorSpecRequest, PodContainerState, PodSshObservation
 from services.miner_service import MinerService
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL
@@ -186,7 +186,7 @@ async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_pub
     rows = [first, reset, changed, duplicate, stale, last, placeholder]
     inputs = _scoring_inputs({MINER: rows})
     before = inputs.model_dump_json()
-    validator.read_scoring_inputs = AsyncMock(return_value=inputs)
+    validator.prepare_scoring = AsyncMock(return_value=(inputs, prepare_mining_scores(inputs)))
     validator.publish_gpu_estimates = AsyncMock()
     miner = create_neuron_info(2, MINER, COLDKEY)
 

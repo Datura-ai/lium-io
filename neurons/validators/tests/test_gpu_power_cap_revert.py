@@ -720,7 +720,7 @@ async def test_recorded_reverts_do_not_withhold_idle_pay(monkeypatch) -> None:
     validator.redis_service.get_portion_per_gpu_type = AsyncMock(return_value=0.3)
     settled = SettledWave({"miner": [_make_job()]}, [], {H200: 8}, [])
 
-    inputs = await validator.read_scoring_inputs([], settled)
+    inputs, _ = await validator.prepare_scoring([], settled)
     [result] = calculate_incentive(inputs).results_by_hotkey["miner"]
 
     assert result.eligible_for_rental_share is True

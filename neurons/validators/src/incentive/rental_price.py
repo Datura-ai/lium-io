@@ -829,18 +829,17 @@ class RentalPriceIncentive(DefaultIncentive):
     def _bucket_key_str(base_model: str, bucket: int) -> str:
         return f"{base_model}·{bucket}"
 
-    def calculate_mining_scores(self, observe_portions: PortionObserver | None = None) -> None:
-        """Score all job results, first expanding partially rented split nodes (DAH-2467).
+    def prepare_mining_scores(self) -> None:
+        # Partial rentals earn in both pools. Cost includes both portions before prices are read.
+        self._split_portions = self._expand_partially_rented_split_results()
+        super().prepare_mining_scores()
+        self._calculate_rental_cost()
 
-        A split-opted-in executor with only part of its GPUs rented earns in BOTH pools: the
-        rented GPUs in the mining pool, the free GPUs in the unrented (rental-share) pool. It is
-        modeled as two virtual JobResults so every existing eligibility and formula rule applies
-        to each portion unchanged, then merged back into the single executor result — downstream
-        consumers (machine-spec publish, backend accounting) expect one message per executor.
-        """
-        split_portions: list[_PartiallyRentedSplitPortions] = self._expand_partially_rented_split_results()
-        super().calculate_mining_scores(observe_portions)
-        self._merge_partially_rented_split_results(split_portions)
+    def finish_mining_scores(self, rates: ScoringRates, observe_portions: PortionObserver | None = None) -> None:
+        # Observe the portions before restoring whole nodes for publication.
+        super().finish_mining_scores(rates, observe_portions)
+        self._merge_partially_rented_split_results(self._split_portions)
+        self._split_portions.clear()
 
     def _expand_partially_rented_split_results(self) -> list[_PartiallyRentedSplitPortions]:
         split_portions: list[_PartiallyRentedSplitPortions] = []
@@ -1064,11 +1063,7 @@ class RentalPriceIncentive(DefaultIncentive):
             result.count_bucket = tgt_bucket
             result.max_cap = tgt_cap
 
-    def _on_finish_pre_process(self) -> None:
-        """Callback after pre-processing all job results.
-
-        - Calculate rental share
-        """
+    def _calculate_rental_cost(self) -> None:
         # DAH-2528: rebalance split-capable nodes before multipliers are computed.
         self._reassign_split_candidates()
 
@@ -1088,6 +1083,8 @@ class RentalPriceIncentive(DefaultIncentive):
         self._unbucketed_rental_cost += self._spot_pay_within_filler_earnings()
         self._unbucketed_rental_cost += self._secure_floor_top_up()
 
+    def _on_finish_pre_process(self) -> None:
+        # Convert the prepared cost using this cycle's prices.
         rental_share_raw = self._calculate_rental_share(self.total_rental_cost)
         self.rental_share_raw = rental_share_raw
 
@@ -1859,6 +1856,7 @@ class RentalPriceIncentive(DefaultIncentive):
         portions = list(self.job_results[hotkey])
         for portion in portions:
             self._pre_process_job_result(hotkey, portion)
+        self._calculate_rental_cost()
         self._on_finish_pre_process()
         for portion in portions:
             self._post_process_job_result(hotkey, portion)

@@ -13,13 +13,14 @@ from clients.subtensor_client import ProviderPortalDataUnavailable, SubtensorCli
 from core.miner_wave import MinerWave, WaveResults, WaveStart
 from core.loop_sampler import start_loop_sampler
 from core.settlement import cycle_node_shares, share_moved, tempo_index
+from incentive.base import BaseIncentive
 from incentive.burn_service import verified_burner_hotkey
 from incentive.eligibility import earns_spot_rental_incentive, is_missing_discord_after_cutoff
 from incentive.policy import ScoringPolicy
 from incentive.price_provider import cycle_prices
 from incentive.rental_price import precompute_all_estimates
 from incentive.rates import ScoringRates
-from incentive.scoring import ScoredWave, ScoringInputs, build_scored_wave, calculate_mining_scores
+from incentive.scoring import ScoredWave, ScoringInputs, build_scored_wave, prepare_mining_scores
 from incentive.utils import cycle_monitor
 import redis.exceptions
 from services.attestation_service import AttestationService
@@ -604,8 +605,7 @@ class Validator:
                 await self.fetch_executor_digest_or_none(), job_block, fallback=rollout_window
             )
             settled, open_fd_count = await self.settle_wave(start, wave, rented_at_end, rollout_window)
-            inputs = await self.read_scoring_inputs(start.miners, settled)
-            scored = await self.score_cycle(inputs, settled)
+            scored = await self.score_cycle(start.miners, settled)
             # One accounting boundary for the cycle report and every published executor.
             scored_at = None if scored.price_missing else datetime.now(UTC)
             await self.book_cycle_scores(start, scored, scored_at)
@@ -867,9 +867,9 @@ class Validator:
         )
         return settled, open_fd_count
 
-    async def read_scoring_inputs(
+    async def prepare_scoring(
         self, miners: list[bittensor.NeuronInfo], settled: SettledWave
-    ) -> ScoringInputs:
+    ) -> tuple[ScoringInputs, BaseIncentive]:
         # Freeze rates and eligibility for the miners this cycle asked, even across a refresh.
         policy = ScoringPolicy.current()
         config = self.incentive.model_copy(deep=True)
@@ -888,21 +888,15 @@ class Validator:
                     if key not in uptime_minutes:
                         uptime_minutes[key] = await self.redis_service.get_executor_uptime(executor)
 
-        tao_price = alpha_rate = miner_pool_ratio = None
-        if config.algorithm == "rental_price":
-            tao_price = await cycle_prices.get_tao_price(self.redis_service)
-            alpha_rate = await cycle_prices.get_alpha_rate()
-            miner_pool_ratio = await cycle_prices.get_miner_pool_ratio()
-
-        return ScoringInputs(
+        inputs = ScoringInputs(
             config=config,
             policy=policy,
             rates=ScoringRates(
                 gpu_portions=portions,
                 uptime_minutes=uptime_minutes,
-                tao_price=tao_price,
-                alpha_rate=alpha_rate,
-                miner_pool_ratio=miner_pool_ratio,
+                tao_price=None,
+                alpha_rate=None,
+                miner_pool_ratio=None,
                 referral_weights={},
             ),
             miners=miners,
@@ -910,9 +904,24 @@ class Validator:
             total_gpu_model_count_map=settled.total_gpu_model_count_map,
         )
 
-    async def score_cycle(self, inputs: ScoringInputs, settled: SettledWave) -> ScoredWave:
+        incentive = prepare_mining_scores(inputs)
+        if config.algorithm == "rental_price":
+            # A cached price can expire while the rental cost is being calculated.
+            rates = inputs.rates.model_copy(
+                update={
+                    "tao_price": await cycle_prices.get_tao_price(self.redis_service),
+                    "alpha_rate": await cycle_prices.get_alpha_rate(),
+                    "miner_pool_ratio": await cycle_prices.get_miner_pool_ratio(),
+                }
+            )
+            inputs = inputs.model_copy(update={"rates": rates})
+        return inputs, incentive
+
+    async def score_cycle(self, miners: list[bittensor.NeuronInfo], settled: SettledWave) -> ScoredWave:
         # Publishing estimates can cross an epoch boundary, so read the epoch afterwards.
-        incentive, snapshot = calculate_mining_scores(inputs, observe_portions=cycle_monitor())
+        inputs, incentive = await self.prepare_scoring(miners, settled)
+        incentive.finish_mining_scores(inputs.rates, observe_portions=cycle_monitor())
+        snapshot = incentive.get_snapshot()
         await log_would_credit(settled.would_credit, self.incentive, self.redis_service, snapshot)
         if snapshot is not None and not incentive.price_missing:
             await self.publish_gpu_estimates(snapshot)

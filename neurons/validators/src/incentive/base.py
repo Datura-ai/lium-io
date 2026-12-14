@@ -54,6 +54,10 @@ class BaseIncentive(ABC):
         self.price_missing = False
 
     def calculate_mining_scores(self, observe_portions: PortionObserver | None = None) -> None:
+        self.prepare_mining_scores()
+        self.finish_mining_scores(self.rates, observe_portions)
+
+    def prepare_mining_scores(self) -> None:
         # Each rented and free portion earns its share before a split node is merged.
         for hotkey, results in self.job_results.items():
             for result in results:
@@ -62,6 +66,9 @@ class BaseIncentive(ABC):
                 )
                 self._pre_process_job_result(hotkey, result)
 
+    def finish_mining_scores(self, rates: ScoringRates, observe_portions: PortionObserver | None = None) -> None:
+        # The live cycle reads prices only after preparation has computed rental costs.
+        self.rates = rates
         self._on_finish_pre_process()
 
         for hotkey, results in self.job_results.items():

@@ -88,15 +88,15 @@ def calculate_incentive(
     inputs: ScoringInputs, *, observe_portions: PortionObserver | None = None
 ) -> ScoredWave:
     # Replay both phases without the live publication and referral reads between them.
-    incentive, snapshot = calculate_mining_scores(inputs, observe_portions=observe_portions)
+    incentive = prepare_mining_scores(inputs)
+    incentive.finish_mining_scores(inputs.rates, observe_portions)
+    snapshot = incentive.get_snapshot()
     cycle_scores = incentive.calculate_final_weights(inputs.miners)
     return build_scored_wave(inputs, incentive, snapshot, cycle_scores)
 
 
-def calculate_mining_scores(
-    inputs: ScoringInputs, *, observe_portions: PortionObserver | None = None
-) -> tuple[BaseIncentive, RentalPriceSnapshot | None]:
-    # The live cycle publishes the snapshot before reading the referral epoch.
+def prepare_mining_scores(inputs: ScoringInputs) -> BaseIncentive:
+    # A fresh working copy for one pass, including any partially rented nodes.
     incentive = IncentiveFactory.create(
         config=inputs.config,
         policy=inputs.policy,
@@ -104,8 +104,8 @@ def calculate_mining_scores(
         jobs_results=inputs.results_for_scoring(),
         total_gpu_model_count_map=inputs.total_gpu_model_count_map,
     )
-    incentive.calculate_mining_scores(observe_portions)
-    return incentive, incentive.get_snapshot()
+    incentive.prepare_mining_scores()
+    return incentive
 
 
 def build_scored_wave(
