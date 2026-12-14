@@ -2921,9 +2921,15 @@ class _EditSwap:
         q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
         # replaced by the outcome below; stays if the undo raises before it
         self.undo_error = "the undo did not finish"
-        if self.replacement_id or not self.name_held_by_other:
-            q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
-            await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
+        if self.replacement_id:
+            # A restarting replacement may still own the name after a failed removal. Retry
+            # once by the same Docker ID. A sibling that took the name must survive the undo.
+            remove = f"/usr/bin/docker rm -fv {shlex.quote(self.replacement_id)}"
+            removed = await self._run(remove)
+            if removed.exit_status != 0 and "no such container" not in (removed.stderr or "").lower():
+                await self._run(remove)
+        elif not self.name_held_by_other:
+            await self._run(f"/usr/bin/docker rm -fv {q_name} 2>/dev/null || true")
         error: str | None = None
         if self.keep_parked and start:
             # a kept one comes back mounted or not as it was parked, and keeps its kept name until it runs:
