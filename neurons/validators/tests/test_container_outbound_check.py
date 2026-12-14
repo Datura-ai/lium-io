@@ -239,6 +239,36 @@ def test_the_probe_runs_on_a_network_docker_has(tmp_path, existing, probed):
     assert f"lium_net i=0 name={probed}\n" in out and f"ran on {probed}\n" in out
 
 
+@pytest.mark.parametrize("create_ok", [True, False])
+def test_an_idle_node_is_read_on_a_fresh_bridge_made_like_a_new_rentals(tmp_path, create_ok):
+    # a broken lium-rentals template carries no rental, so an idle node is read on what its next rental gets: a new
+    # bridge with the rental options and the template's MTU, removed after; one that cannot be made judges nothing
+    log = tmp_path / "log"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$*" >> {log}\ncase "$1 $2" in\n'
+        '"network ls") echo stale-probe-net;;\n'
+        '"network inspect") echo 1450;;\n'
+        f'"network create") exit {0 if create_ok else 1};;\n'
+        'run*) while [ "$1" != --network ]; do shift; done; echo "ran on $2";;\nesac\n'
+    )
+    docker.chmod(0o755)
+    cmd = outbound_command(False, ["lium-rentals"]).replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30).stdout
+    calls = log.read_text()
+    assert "network rm stale-probe-net" in calls  # a dropped session's leftover is removed first
+    create = next(line for line in calls.splitlines() if line.startswith("network create"))
+    assert "-o com.docker.network.bridge.enable_icc=false" in create and "-o com.docker.network.driver.mtu=1450" in create
+    assert "--label io.lium.purpose=outbound-probe" in create
+    pnet = create.split()[-1]
+    assert pnet.startswith("lium-outbound-net-") and "ran on lium-rentals\n" not in out
+    if create_ok:
+        assert f"ran on {pnet}\n" in out and "lium_net i=0 name=lium-rentals\n" in out
+        assert f"network rm {pnet}" in calls
+    else:
+        assert "ran on bridge\n" in out and "lium_net i=0 name=bridge\n" in out
+
+
 def test_the_rental_probe_keeps_its_one_target_reading():
     # the shared script still probes only pypi for the rental probe, and its one-target readings are unchanged
     assert [name for name, _, _ in EGRESS_PROBE_TARGETS] == ["pypi"]
