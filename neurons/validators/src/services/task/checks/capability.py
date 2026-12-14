@@ -230,15 +230,16 @@ class CapabilityCheck:
 
         result = None
         failure_reason = None
-        # liumd phase 1: LocalVerifyCheck already ran this challenge through `POST /verify` and
-        # judged it with evaluate_matmul_output — the same function the SSH path ends in. Only a
-        # PASSING local result is consumed; anything else runs over SSH exactly as before.
+        # The liumd transport already ran this challenge through `liumd run` and judged it with
+        # the SSH path's own functions. In enforce a failed judgement has already ended the run,
+        # and a pass is consumed here; in shadow only a pass is consumed and anything else runs
+        # over SSH as before.
         allcards_deferred = False
-        local = getattr(ctx.state, "local_verify", None)
+        local = ctx.state.liumd_matmul
         transport = "ssh"
-        if local is not None and local.matmul is not None:
-            result = local.matmul
-            transport = "local_verify"
+        if local is not None:
+            result = local
+            transport = "liumd"
         else:
             # A standing rental-probe failure: the all-cards run (up to minutes on a large node) would leave the
             # probe, the only check that clears it, too little cycle time to ever run (review). The single-card

@@ -134,6 +134,8 @@ ORIGINAL_KEYS = {
     'hard_disk_engy_cache_used_gb': "engy_cache_used_gb",
     # the part of that cache counted as free disk (a non-filler container's mount stays used)
     'hard_disk_engy_cache_released_gb': "engy_cache_released_gb",
+    # the part of the dphn_cache_* volumes counted as free disk, in GB
+    'hard_disk_dphn_cache_released_gb': "dphn_cache_released_gb",
     # data-root's own used kB: the docker breakdown is measured there, whatever disk the reading above folds in
     'hard_disk_data_root_used': "data_root_used",
     # the part of the docker breakdown on data-root's filesystem: all of it, or volumes only when the store is apart
@@ -176,6 +178,9 @@ ORIGINAL_KEYS = {
     'each_cpu_percent': "cpu_percent",
     'each_net_rx_bytes': "net_rx_bytes",
     'each_net_tx_bytes': "net_tx_bytes",
+    # liumd only: the pod bridge's SSH bytes, from the executor's LIUM-SSH-COUNT chain
+    'each_ssh_rx_bytes': "ssh_rx_bytes",
+    'each_ssh_tx_bytes': "ssh_tx_bytes",
     'data_sysbox_runtime': "sysbox_runtime",
     'data_sysbox_runtime_scrape_error': "sysbox_runtime_scrape_error",
     'data_sysbox_version': "sysbox_version",
@@ -263,6 +268,18 @@ ORIGINAL_KEYS = {
     'hm_oom_kills_since_boot': "oom_kills_since_boot",
     'hm_last_oom_kind': "last_oom_kind",
     'hm_last_oom_at': "last_oom_at",
+    # reported by liumd only; machine_scrape.py does not emit them
+    'hm_kreclaimable_kb': "kreclaimable_kb",
+    'hm_sunreclaim_kb': "sunreclaim_kb",
+    'hm_anon_pages_kb': "anon_pages_kb",
+    'hm_page_tables_kb': "page_tables_kb",
+    'hm_kernel_stack_kb': "kernel_stack_kb",
+    'hm_zfs_arc_evictable_kb': "zfs_arc_evictable_kb",
+    'hm_zfs_arc_kb': "zfs_arc_kb",
+    'hm_outside_workloads_unreclaimable_kb': "outside_workloads_unreclaimable_kb",
+    'hm_last_oom_constraint': "last_oom_constraint",
+    'hm_last_oom_victim_cgroup': "last_oom_victim_cgroup",
+    'hm_last_oom_victim_in_workload': "last_oom_victim_in_workload",
 }
 
 
@@ -384,6 +401,7 @@ class FileEncryptService:
             'hard_disk_disk_type': "",
             'hard_disk_engy_cache_used_gb': "",
             'hard_disk_engy_cache_released_gb': "",
+            'hard_disk_dphn_cache_released_gb': "",
             'hard_disk_data_root_used': "",
             'hard_disk_data_root_docker_used': "",
             'hard_disk_data_root_free': "",
@@ -426,6 +444,8 @@ class FileEncryptService:
             'each_cpu_percent': "",
             'each_net_rx_bytes': "",
             'each_net_tx_bytes': "",
+            'each_ssh_rx_bytes': "",
+            'each_ssh_tx_bytes': "",
             'machine_specs': "",
             'data_sysbox_runtime_scrape_error': "",
             'data_sysbox_runtime': "",
@@ -509,6 +529,17 @@ class FileEncryptService:
             'hm_oom_kills_since_boot': "",
             'hm_last_oom_kind': "",
             'hm_last_oom_at': "",
+            'hm_kreclaimable_kb': "",
+            'hm_sunreclaim_kb': "",
+            'hm_anon_pages_kb': "",
+            'hm_page_tables_kb': "",
+            'hm_kernel_stack_kb': "",
+            'hm_zfs_arc_evictable_kb': "",
+            'hm_zfs_arc_kb': "",
+            'hm_outside_workloads_unreclaimable_kb': "",
+            'hm_last_oom_constraint': "",
+            'hm_last_oom_victim_cgroup': "",
+            'hm_last_oom_victim_in_workload': "",
         }
 
         # Names must be unique: the validator reverses this map, so a shared name loses a key.

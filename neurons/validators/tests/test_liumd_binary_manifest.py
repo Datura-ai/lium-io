@@ -27,6 +27,12 @@ def test_manifest_build_sha_matches_the_x86_binary():
     assert manifest["build_sha"] == version["build_sha"]
 
 
+def test_the_vendored_binaries_check_the_storage_cap_is_enforced():
+    # an older build certified any Docker that accepted --storage-opt size=, even one that ignores it
+    for binary in ("liumd-amd64", "liumd-arm64"):
+        assert b"Storage limit is not enforced" in (LIUMD / binary).read_bytes()
+
+
 def test_the_vendored_directory_holds_only_the_binaries_and_manifest():
     assert sorted(path.name for path in LIUMD.iterdir()) == [
         "liumd-amd64",

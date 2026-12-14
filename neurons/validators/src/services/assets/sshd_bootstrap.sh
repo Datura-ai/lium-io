@@ -28,6 +28,11 @@ set -eu
 RUN_DIR="${LIUM_RUN_DIR:-/run}"
 SSH_DIR="${LIUM_SSH_DIR:-/root/.ssh}"
 SSHD_CONFIG="${LIUM_SSHD_CONFIG:-/etc/ssh/sshd_config}"
+PASSWD_FILE="${LIUM_PASSWD_FILE:-/etc/passwd}"
+PRIVSEP_DIR="${LIUM_PRIVSEP_DIR:-/var/empty}"
+# --static-dir DIR names the pinned static OpenSSH the validator copied into the container. With it, an
+# image without sshd gets that build and no package manager runs; without it, the image's package manager installs sshd.
+STATIC_DIR=""
 
 WATCHDOG_PIDFILE="$RUN_DIR/sshd-watchdog.pid"
 WATCHDOG_LOG="/tmp/sshd-watchdog.log"
@@ -85,8 +90,16 @@ is_sshd_running() {
         if ps 2>/dev/null | grep '[s]shd' >/dev/null 2>&1; then
             return 0
         fi
+        return 1
     fi
 
+    # no pgrep and no ps (a slim image on the static sshd, which brings no procps): read /proc
+    command -v pgrep >/dev/null 2>&1 && return 1
+    for comm in "${LIUM_PROC_DIR:-/proc}"/[0-9]*/comm; do
+        if [ "$(cat "$comm" 2>/dev/null)" = sshd ]; then
+            return 0
+        fi
+    done
     return 1
 }
 
@@ -139,6 +152,13 @@ get_sshd_binary() {
 
 APT_ETC="${LIUM_APT_ETC:-/etc/apt}"
 APT_PACKAGES="openssh-server ncurses-term xauth python3 wget ca-certificates"
+# the tools the package-installed sshd used to bring along, which the pinned build does not
+EXTRA_APT_PACKAGES="python3 wget ca-certificates openssh-client"
+EXTRAS_LOG="${LIUM_EXTRAS_LOG:-/tmp/lium-extras.log}"
+EXTRAS_DONE="$RUN_DIR/lium-extras.done"
+EXTRAS_PIDFILE="$RUN_DIR/lium-extras.pid"
+# the watchdog re-runs an unfinished install every 10th pass (5 min), until a mirror serves it
+EXTRAS_EVERY_PASSES=10
 
 # The image's apt sources narrowed to the distro's `main` component, which holds every package
 # installed here; flat third-party repos (the CUDA one) drop out. A full `apt-get update` reads
@@ -224,21 +244,43 @@ apt_lists_usable() {
     log "Some package lists failed to download; installing from the rest"
 }
 
+# One apt user at a time in the pod: run_jupyter.sh takes this lock too, so neither fails on the
+# other's dpkg lock nor installs from package lists the other's `update` just narrowed to main.
+# shortcut: an image without flock (util-linux) runs unlocked as before; add a mkdir lock if one turns up
+apt_install() {
+    if ! command -v flock >/dev/null 2>&1; then
+        apt_install_unlocked "$@"
+        return
+    fi
+    (
+        if ! flock -w $((APT_LOCK_WAIT_TRIES * 5)) 9; then
+            log "Another apt install in the pod still holds $RUN_DIR/lium-apt.lock; not installing"
+            exit 1
+        fi
+        apt_install_unlocked "$@"
+    ) 9>> "$RUN_DIR/lium-apt.lock"
+}
+
+# apt-get install of the given packages from the main package lists, else from all of the image's sources
+apt_install_unlocked() {
+    export DEBIAN_FRONTEND=noninteractive
+    if main_dir="$(apt_main_only_dir)"; then
+        apt_main="-o Dir::Etc::SourceList=$main_dir/sources.list -o Dir::Etc::SourceParts=$main_dir/parts"
+        # shellcheck disable=SC2086 # $apt_main is a word list
+        if { apt_get update $apt_main || apt_lists_usable; } && apt_get install -y --no-install-recommends "$@" $apt_main; then
+            rm -rf "$main_dir"
+            return 0
+        fi
+        rm -rf "$main_dir"
+        log "Install from the main package lists failed; retrying with all of the image's apt sources"
+    fi
+    apt_get update && apt_get install -y --no-install-recommends "$@"
+}
+
 install_sshd() {
     if command -v apt-get >/dev/null 2>&1; then
-        export DEBIAN_FRONTEND=noninteractive
         # shellcheck disable=SC2086 # APT_PACKAGES is a word list
-        if main_dir="$(apt_main_only_dir)"; then
-            apt_main="-o Dir::Etc::SourceList=$main_dir/sources.list -o Dir::Etc::SourceParts=$main_dir/parts"
-            if { apt_get update $apt_main || apt_lists_usable; } && apt_get install -y --no-install-recommends $APT_PACKAGES $apt_main; then
-                rm -rf "$main_dir"
-                return 0
-            fi
-            rm -rf "$main_dir"
-            log "Install from the main package lists failed; retrying with all of the image's apt sources"
-        fi
-        apt_get update
-        apt_get install -y --no-install-recommends $APT_PACKAGES
+        apt_install $APT_PACKAGES
         return 0
     fi
 
@@ -261,9 +303,35 @@ install_sshd() {
     return 1
 }
 
+# every file of static_sshd.FILES: sshd execs sshd-session and sshd-auth per login, the config names sftp-server.
+# Each must match the stamp the validator writes last, so an older build or a mix of two left by a failed copy
+# never starts.
+static_sshd_ready() {
+    [ -n "$STATIC_DIR" ] || return 1
+    for f in sshd sshd-session sshd-auth sftp-server ssh-keygen; do
+        [ -x "$STATIC_DIR/$f" ] || return 1
+    done
+    [ -f "$STATIC_DIR/SHA256SUMS" ] || return 1
+    (cd "$STATIC_DIR" && sha256sum -c SHA256SUMS) >/dev/null 2>&1
+}
+
+# The image has no sshd and the validator gave the pinned build: no package manager runs, whatever the image's
+# mirrors are doing
+uses_static_sshd() {
+    ! get_sshd_binary >/dev/null 2>&1 && static_sshd_ready
+}
+
 ensure_sshd_installed() {
     if get_sshd_binary >/dev/null 2>&1; then
         return 0
+    fi
+
+    if [ -n "$STATIC_DIR" ]; then
+        if static_sshd_ready; then
+            return 0
+        fi
+        log "The pinned sshd is missing from $STATIC_DIR or does not match its SHA256SUMS"
+        return 1
     fi
 
     install_sshd
@@ -351,10 +419,64 @@ prepare_ssh_dir() {
     chmod 700 "$SSH_DIR"
 }
 
+# The static build's own config, key-only. Host keys stay in /etc/ssh, where pod_ssh_host_key.sh writes the pod's key.
+write_static_sshd_config() {
+    cat > "$STATIC_DIR/sshd_config" << EOF
+# written by the Lium SSH bootstrap for the pinned static OpenSSH
+Port 22
+HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ed25519_key
+HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ecdsa_key
+HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_rsa_key
+PidFile $RUN_DIR/sshd.pid
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PermitRootLogin prohibit-password
+AuthorizedKeysFile .ssh/authorized_keys
+# no PAM in this build: the renter's environment reaches sessions through ~/.ssh/environment (static_sshd.ENVIRONMENT_SCRIPT)
+PermitUserEnvironment yes
+X11Forwarding no
+AllowTcpForwarding yes
+Subsystem sftp $STATIC_DIR/sftp-server
+LogLevel INFO
+EOF
+}
+
+# sshd refuses to start without its privilege separation user and an empty root-owned directory
+prepare_static_runtime() {
+    mkdir -p "$PRIVSEP_DIR" "${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}"
+    chmod 755 "$PRIVSEP_DIR"
+    if ! grep -q '^sshd:' "$PASSWD_FILE" 2>/dev/null; then
+        uid=74
+        while cut -d: -f3 "$PASSWD_FILE" 2>/dev/null | grep -qx "$uid"; do
+            uid=$((uid + 1))
+        done
+        printf 'sshd:x:%s:65534:sshd privilege separation:%s:/bin/false\n' "$uid" "$PRIVSEP_DIR" >> "$PASSWD_FILE"
+    fi
+    "$STATIC_DIR/ssh-keygen" -A
+    write_static_sshd_config
+}
+
 prepare_sshd_runtime() {
     prepare_ssh_dir
+    if uses_static_sshd; then
+        prepare_static_runtime
+        return 0
+    fi
     ssh-keygen -A
     harden_sshd_config
+}
+
+# The image's sshd when it has one, else the pinned build with its own config. Absolute path: sshd re-executes
+# itself from argv[0] on SIGHUP.
+start_sshd() {
+    if sshd_bin="$(get_sshd_binary)"; then
+        "$sshd_bin"
+    else
+        "$STATIC_DIR/sshd" -f "$STATIC_DIR/sshd_config"
+    fi
 }
 
 start_sshd_if_needed() {
@@ -362,8 +484,7 @@ start_sshd_if_needed() {
         return 0
     fi
 
-    sshd_bin="$(get_sshd_binary)"
-    if ! "$sshd_bin"; then
+    if ! start_sshd; then
         # Lost a benign start race (the image's sshd bound :22 between our
         # check and our start) — only a real failure if sshd is still down.
         if is_sshd_running; then
@@ -440,7 +561,7 @@ watchdog_loop() {
                 prepare_sshd_runtime
                 if is_sshd_listening && is_sshd_running; then
                     :
-                elif ! "$(get_sshd_binary)"; then
+                elif ! start_sshd; then
                     log "Failed to restart sshd from watchdog"
                 else
                     log "Watchdog restarted sshd"
@@ -449,6 +570,11 @@ watchdog_loop() {
                 log "Watchdog could not install sshd"
             fi
             release_lock
+        fi
+        # the optional tools are part of the pod's invariant too: a mirror that was down at the bootstrap
+        # leaves them missing only until it serves again
+        if [ $((passes % EXTRAS_EVERY_PASSES)) -eq 0 ] && uses_static_sshd; then
+            spawn_extras_install
         fi
 
         passes=$((passes + 1))
@@ -468,10 +594,11 @@ spawn_watchdog() {
 
     rm -f "$WATCHDOG_PIDFILE"
 
+    # the watchdog restarts the same sshd the bootstrap chose, the pinned build included
     if command -v nohup >/dev/null 2>&1; then
-        nohup sh "$SCRIPT_PATH" --watchdog-loop >> "$WATCHDOG_LOG" 2>&1 &
+        nohup sh "$SCRIPT_PATH" --watchdog-loop ${STATIC_DIR:+--static-dir "$STATIC_DIR"} >> "$WATCHDOG_LOG" 2>&1 &
     else
-        sh "$SCRIPT_PATH" --watchdog-loop >> "$WATCHDOG_LOG" 2>&1 &
+        sh "$SCRIPT_PATH" --watchdog-loop ${STATIC_DIR:+--static-dir "$STATIC_DIR"} >> "$WATCHDOG_LOG" 2>&1 &
     fi
 
     watchdog_pid=$!
@@ -479,7 +606,43 @@ spawn_watchdog() {
     log "Started sshd watchdog with pid $watchdog_pid"
 }
 
+# Detached, so the exec (and the rent) never waits on the image's mirrors. Once installed, or while one
+# install is still running, nothing is spawned.
+spawn_extras_install() {
+    [ -f "$EXTRAS_DONE" ] && return 0
+    extras_pid="$(cat "$EXTRAS_PIDFILE" 2>/dev/null || true)"
+    if [ -n "${extras_pid:-}" ] && kill -0 "$extras_pid" 2>/dev/null; then
+        return 0
+    fi
+    if command -v nohup >/dev/null 2>&1; then
+        nohup sh "$SCRIPT_PATH" --install-extras < /dev/null >> "$EXTRAS_LOG" 2>&1 &
+    else
+        sh "$SCRIPT_PATH" --install-extras < /dev/null >> "$EXTRAS_LOG" 2>&1 &
+    fi
+    printf '%s\n' "$!" > "$EXTRAS_PIDFILE"
+    log "Installing optional tools in the background (log: $EXTRAS_LOG)"
+}
+
+# Never fails the rent: a dead mirror leaves the tools missing until the watchdog's next run of this
+if [ "${1:-}" = "--install-extras" ]; then
+    set +e
+    if ! command -v apt-get >/dev/null 2>&1; then
+        log "No apt-get in this image; optional tools not installed"
+        : > "$EXTRAS_DONE"
+    # shellcheck disable=SC2086 # EXTRA_APT_PACKAGES is a word list
+    elif apt_install $EXTRA_APT_PACKAGES; then
+        log "Optional tools installed"
+        : > "$EXTRAS_DONE"
+    else
+        log "Optional tools not installed; SSH is unaffected"
+    fi
+    exit 0
+fi
+
 if [ "${1:-}" = "--watchdog-loop" ]; then
+    if [ "${2:-}" = "--static-dir" ]; then
+        STATIC_DIR="${3:-}"
+    fi
     printf '%s\n' "$$" > "$WATCHDOG_PIDFILE"
     watchdog_loop
     exit 0
@@ -496,6 +659,10 @@ while [ "$#" -gt 0 ]; do
         --vulkan-icd-only)
             VULKAN_ICD_ONLY=1
             ;;
+        --static-dir)
+            shift
+            STATIC_DIR="${1:-}"
+            ;;
         *)
             log "Ignoring unknown argument: $1"
             ;;
@@ -503,6 +670,15 @@ while [ "$#" -gt 0 ]; do
     shift || break
 done
 GRACE_SECS="$(int_or "${GRACE_SECS:-}" "" 300)"
+
+# The chosen sshd is kept beside this script, so a re-run with no arguments (the executor's recovery after a pod
+# restart) starts the same pinned build, never the image's package manager.
+MODE_FILE="${LIUM_SSHD_MODE_FILE:-$SCRIPT_PATH.static-dir}"
+if [ -n "$STATIC_DIR" ]; then
+    printf '%s\n' "$STATIC_DIR" > "$MODE_FILE" || log "Could not record the pinned sshd dir in $MODE_FILE"
+elif [ -f "$MODE_FILE" ]; then
+    STATIC_DIR="$(cat "$MODE_FILE" 2>/dev/null || true)"
+fi
 
 # Headless Vulkan: the NVIDIA toolkit injects the driver libraries but, on many hosts, no ICD
 # file, or only the GLX one, which needs an X server. Register the EGL library, which works
@@ -577,3 +753,10 @@ spawn_watchdog
 
 # 4. The exit code reflects the invariant, not who did what.
 verify_sshd
+
+# 5. The pinned sshd is up: python3, wget, CA certs and the ssh client come from the image's mirrors in the
+#    background; they never delay or fail the bootstrap. Readiness means SSH, not these tools: waiting
+#    for them would put the mirrors back on the rent path (static_sshd/README.md, "Readiness means SSH").
+if uses_static_sshd; then
+    spawn_extras_install
+fi

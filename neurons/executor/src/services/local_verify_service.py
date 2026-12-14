@@ -211,18 +211,24 @@ async def _kill(proc) -> None:
 
 
 def matmul_argv(
-    step: MatmulStep, python: str, *, seed: int | None = None, cipher_text: str | None = None
+    step: MatmulStep,
+    python: str,
+    *,
+    seed: int | None = None,
+    cipher_text: str | None = None,
+    dim_n: int | None = None,
+    dim_k: int | None = None,
 ) -> list[str]:
     # Byte-for-byte the SSH path's `python decrypt_challenge.py --dim_n … --dim_k … --seed …
     # --cipher_text …` (VerifierParams.__str__ on the validator); a pinned card run passes its own
-    # seed and cipher text.
+    # dimensions, seed and cipher text.
     return [
         python,
         str(MATMUL_SCRIPT),
         "--dim_n",
-        str(step.dim_n),
+        str(step.dim_n if dim_n is None else dim_n),
         "--dim_k",
-        str(step.dim_k),
+        str(step.dim_k if dim_k is None else dim_k),
         "--seed",
         str(step.seed if seed is None else seed),
         "--cipher_text",
@@ -251,9 +257,16 @@ async def run_matmul(step: MatmulStep, *, python: str = sys.executable) -> StepR
         per_card = await asyncio.gather(
             *(
                 run_script(
-                    matmul_argv(step, python, seed=device.seed, cipher_text=device.cipher_text),
+                    matmul_argv(
+                        step,
+                        python,
+                        seed=device.seed,
+                        cipher_text=device.cipher_text,
+                        dim_n=device.dim_n or None,
+                        dim_k=device.dim_k or None,
+                    ),
                     timeout=MATMUL_TIMEOUT_SECONDS,
-                    env={"CUDA_VISIBLE_DEVICES": str(device.index)},
+                    env={"CUDA_VISIBLE_DEVICES": device.uuid or str(device.index)},
                 )
                 for device in step.devices
             )

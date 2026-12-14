@@ -270,7 +270,7 @@ class DockerCommand:
         return f"/usr/bin/docker ps -q -f {shlex.quote(f'name=^/?{pattern}$')}"
 
     @staticmethod
-    def exec_command(container_name: str, command: str) -> str:
+    def exec_command(container_name: str, command: str, host_env: dict[str, str] | None = None) -> str:
         """Build docker exec command.
 
         `-u 0` because the exec would otherwise inherit the image's USER and lose
@@ -281,9 +281,13 @@ class DockerCommand:
         values are quoted: the container name stays one argv token and the command
         reaches the container's `sh -c` verbatim (a single quote inside it cannot
         end the quoting and continue on the host).
+
+        `host_env` values are host shell words, expanded by the host before the exec (our own constants only,
+        never renter or provider text).
         """
+        env = "".join(f"-e {name}={value} " for name, value in (host_env or {}).items())
         return (
-            f"/usr/bin/docker exec -u 0 -i {shlex.quote(container_name)} "
+            f"/usr/bin/docker exec -u 0 -i {env}{shlex.quote(container_name)} "
             f"sh -c {shlex.quote(command)}"
         )
 
@@ -331,6 +335,27 @@ class ContainerDeathDiagnostics:
             "diagnostics_capture_error": self.capture_error,
             "container_missing": self.container_missing,
         }
+
+
+# Docker reports 128 + signal number when something outside the container terminated its PID 1:
+# `docker stop` sends SIGTERM (143), `docker kill` sends SIGKILL (137). A job that died on its own
+# exits with the code its own process chose, never with these.
+_EXIT_CODES_FROM_AN_EXTERNAL_SIGNAL = frozenset({137, 143})
+
+
+def stopped_on_the_host(diagnostics: ContainerDeathDiagnostics) -> bool:
+    """Whether someone on the host terminated the filler rather than the job dying by itself.
+
+    Fillers run with `restart: unless-stopped`, so anything that merely killed the process would be
+    back up by the next probe; a container still sitting in `exited` after an external signal was
+    stopped on purpose. An out-of-memory kill carries the same exit code but is the kernel
+    reclaiming memory, not a choice the host made, so it is excluded. So is a container docker tried to
+    restart and could not (State.Error set, e.g. a GPU device gone after a VM reboot): docker never
+    restarts one stopped on purpose.
+    """
+    if diagnostics.exit_code not in _EXIT_CODES_FROM_AN_EXTERNAL_SIGNAL or diagnostics.error:
+        return False
+    return not diagnostics.oom_killed
 
 
 ALPINE_HELPER_IMAGE = "docker.io/library/alpine:3.19"

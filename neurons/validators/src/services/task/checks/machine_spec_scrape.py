@@ -380,7 +380,7 @@ class MachineSpecScrapeCheck:
 
     async def _scrape_with_liumd(self, ctx: Context, timeout: int) -> CheckResult:
         """The liumd machine-scrape document; any failure is the check's failure."""
-        from services.local_verify_client import LocalVerifyAnswer
+        from services.executor_api_client import LiumdAnswer
 
         from ..liumd_facts import start_liumd_facts
 
@@ -396,7 +396,7 @@ class MachineSpecScrapeCheck:
             return self._fail_liumd(
                 ctx, None, f"{type(exc).__name__}: {exc}"[:300], reason="error"
             )
-        if not isinstance(answer, LocalVerifyAnswer):
+        if not isinstance(answer, LiumdAnswer):
             return self._fail_liumd(ctx, answer)
         if not answer.specs:
             return self._fail_liumd(ctx, answer, "empty liumd specs")
@@ -580,10 +580,10 @@ class MachineSpecScrapeCheck:
         reason: str | None = None,
     ) -> CheckResult:
         from services.liumd_exec_client import LiumdRefusal
-        from services.local_verify_client import LocalVerifyUnavailable
+        from services.executor_api_client import LiumdUnavailable
 
         if reason is None:
-            if isinstance(answer, LocalVerifyUnavailable):
+            if isinstance(answer, LiumdUnavailable):
                 reason = answer.reason or "unavailable"
                 detail = detail or answer.detail
             elif isinstance(answer, LiumdRefusal):

@@ -40,6 +40,7 @@ from services.rental_docker_sdk import (
     RentalDockerOperationError,
     build_gpu_docker_config,
 )
+from services.static_sshd import ENVIRONMENT_SCRIPT
 
 
 HOSTILE_USERNAME = "user'; rm -rf / #"
@@ -470,7 +471,7 @@ async def test_create_container_keeps_hostile_fields_out_of_host_shell_commands(
     assert HOSTILE_PUBLIC_KEY not in " ".join(key_specs[0].argv)
     assert key_specs[0].stdin == f"{HOSTILE_PUBLIC_KEY}\n"
     assert len(env_specs) == 1
-    assert env_specs[0].argv == ("sh", "-c", "cat >> /etc/environment")
+    assert env_specs[0].argv == ("sh", "-c", ENVIRONMENT_SCRIPT)
     assert "ENV_NEWLINE_MARKER" in env_specs[0].stdin
 
 
