@@ -42,6 +42,7 @@ from ..messages import render_message
 from ..pipeline import CheckResult, Context, updates_with_clear_verified_job_evidence
 from .outbound_internet import EGRESS_PROBE_SCRIPT, parse_egress_probe
 from .rental_owner import rental_of_this_node
+from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .ssh_identification import SSH_ID_LINE_MAX, is_ssh2_identification, read_ssh_identification
 from .task_time import task_seconds_left
 
@@ -543,7 +544,12 @@ class RentalProbeCheck:
         if skip_reason == "rented":
             return self._skipped(ctx, skip_reason, skip_what)
         driver = _node_driver(ctx)
-        if minimum := await _driver_hold(ctx):
+        minimum = await _driver_hold(ctx)
+        if minimum == _IDLENESS_UNREAD:
+            # a node hidden for its driver must not be listed again because one read failed: no score, the stored
+            # listing stays (REASONS_THAT_KEEP_STORED)
+            return self._not_run_on_validator(ctx, "could not confirm the node is idle for the driver hold")
+        if minimum:
             # the node's own driver, the provider's to upgrade: a free node is held before any other skip, whatever
             # pass it has on record (a rented one was skipped above); the first cycle that finds it upgraded lists it
             return self._driver_below_minimum(ctx, driver, minimum)
@@ -708,13 +714,7 @@ class RentalProbeCheck:
             # GPU and driver, no input, no create lock, the node's image list unreadable, too little cycle time):
             # that says nothing about the node, so it is not hidden as
             # unproven; like an unreadable record, no score and the stored listing stays (review of lio#2442)
-            event = render_message(
-                Msg.NOT_RUN_ON_VALIDATOR,
-                ctx=ctx,
-                check_id=self.check_id,
-                what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
-            )
-            return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
+            return self._not_run_on_validator(ctx, no_verdict)
         unproven = standing is _NEVER_PASSED or standing is _PASS_REVOKED
         if unproven or standing is _PROOF_UNREADABLE:
             # nothing failed, so nothing is recorded or cleared. Never passed: the reason hides the node
@@ -745,6 +745,15 @@ class RentalProbeCheck:
         if standing.create_step:
             what["create_step"] = standing.create_step
         return self._failed(ctx, standing, what=what, ssh_port=None)
+
+    def _not_run_on_validator(self, ctx: Context, no_verdict: str) -> CheckResult:
+        event = render_message(
+            Msg.NOT_RUN_ON_VALIDATOR,
+            ctx=ctx,
+            check_id=self.check_id,
+            what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
+        )
+        return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
 
     def _driver_below_minimum(self, ctx: Context, driver: str, minimum: str) -> CheckResult:
         event = _driver_below_minimum_event(ctx, driver, minimum)
@@ -803,13 +812,25 @@ class RentalProbeCheck:
         return CheckResult(passed=True, event=event)
 
 
+# _driver_hold's answer for a node below the minimum whose idleness could not be read: neither held nor listed
+_IDLENESS_UNREAD = "idleness unread"
+
+
 async def _driver_hold(ctx: Context) -> str | None:
     """The version a node below the minimum NVIDIA driver must reach, when the floors are enforced and the node is
-    idle right now; else None. The cycle's rental snapshot is minutes old, so idleness is re-read fresh: a node rented
-    since (or being rented, or whose state cannot be read) is never held, which would score its rental zero."""
+    idle right now; _IDLENESS_UNREAD when that cannot be read; else None. The cycle's rental snapshot is minutes old,
+    so idleness is re-read fresh: a node rented since, or being rented, is never held, which would score its rental
+    zero."""
     if not branch_floor_enforced() or not (minimum := driver_below_minimum(_node_driver(ctx))):
         return None
-    return minimum if (await _busy_now(ctx)).busy == "" else None
+    busy = (await _busy_now(ctx)).busy
+    if busy is None:
+        return _IDLENESS_UNREAD
+    # a renter's create that started and finished between the backend read and the pending-pod read leaves only its
+    # durable create stamp (review of lio#2745)
+    if busy or await renter_pod_created_since_cycle_start(ctx):
+        return None
+    return minimum
 
 
 def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
@@ -1331,7 +1352,11 @@ async def with_the_unproven_hold(
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return errors
-    if minimum := await _driver_hold(ctx):
+    minimum = await _driver_hold(ctx)
+    if minimum == _IDLENESS_UNREAD:
+        # neither held nor listed again on a failed read: the backend keeps the stored listing
+        return None
+    if minimum:
         # a free node below the minimum driver stays held however early the run ended
         hold = failed_check_event(False, [_driver_below_minimum_event(ctx, _node_driver(ctx), minimum)])
         return [*errors, hold.model_dump(mode="json")]
