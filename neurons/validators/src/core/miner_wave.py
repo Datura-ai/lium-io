@@ -9,6 +9,7 @@ from core.config import settings
 from core.express_lane import CycleInputs
 from core.utils import _m, get_extra_info
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from services.executor_rollout import WithheldVerdict
 from services.miner_service import MinerService
 from services.task.models import JobResult
 
@@ -33,6 +34,16 @@ class WaveResults:
     results_by_hotkey: dict[str, list[JobResult]]
     coldkeys: dict[str, str | None]
     timed_out_miners: int
+
+
+@dataclasses.dataclass(frozen=True)
+class SettledWave:
+    """The wave's results after the cycle-end carries, the duplicate pass and the rollout withhold."""
+
+    results_by_hotkey: dict[str, list[JobResult]]
+    withheld_results: list[WithheldVerdict]
+    total_gpu_model_count_map: dict
+    would_credit: list[tuple[str, JobResult, dict]]
 
 
 class MinerWave:

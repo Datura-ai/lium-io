@@ -15,6 +15,7 @@ import time
 from unittest.mock import AsyncMock
 
 import pytest
+from services.container_service import ContainerService
 from payload_models.payloads import GpuResetErrorCode
 from services.gpu_clocks import (
     PER_RESET_TIMEOUT_SECONDS,
@@ -947,14 +948,12 @@ async def test_the_clock_lock_mark_declines_a_second_operation_but_skips_no_chec
 
 def test_a_lock_that_never_reached_the_executor_answers_with_a_clocks_result():
     from payload_models.payloads import FailedContainerErrorCodes, LockPodGpuClocksRequest, PodGpuClocksResult
-    from services.miner_service import MinerService
 
     payload = LockPodGpuClocksRequest(
         miner_hotkey="hk", executor_id="ex", pod_id="pod1", container_name=NAME, gpu_uuids=U[:2],
         min_mhz=1200, max_mhz=1500, request_id="r1",
     )
-    service = MinerService.__new__(MinerService)
-    busy = service._handle_container_error(payload, "busy", FailedContainerErrorCodes.RentingInProgress)
+    busy = ContainerService.container_error_reply(payload, "busy", FailedContainerErrorCodes.RentingInProgress)
     assert isinstance(busy, PodGpuClocksResult) and busy.request_id == "r1" and not busy.ok
     assert busy.error_code == GpuResetErrorCode.OperationInProgress
 
