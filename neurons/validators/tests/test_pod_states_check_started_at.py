@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from neurons.validators.src.protocol.vc_protocol.validator_requests import (
@@ -32,7 +32,7 @@ async def test_each_pod_states_chunk_carries_the_checks_own_start():
         ],
     )
 
-    await MachineSpecPublisher._publish_pod_states_report(publisher, result, miner_hotkey="miner-a", default_extra={})
+    await MachineSpecPublisher._publish_pod_states_report(publisher, result, miner_hotkey="miner-a", miner_log=Mock())
 
     chunk = publisher.redis_service.publish.await_args.args[1]
     # the spec publishes result.check_started_at.isoformat(); the chunk must say the same
