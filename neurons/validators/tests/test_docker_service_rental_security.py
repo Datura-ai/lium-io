@@ -562,6 +562,8 @@ async def test_a_registry_answer_picks_the_renter_sentence(
         assert result.msg == IMAGE_REGISTRY_NO_ANSWER_SENTENCE
         assert "credentials" not in result.msg
         assert f"registry: {diagnosis}" in result.detail
+        # the backend reads the registry's answer from its own key, never by parsing `error`
+        assert f'"registry_diagnosis": "{diagnosis}"' in result.detail
         assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
     assert docker_client.pulled_images == []
     assert docker_client.run_specs == []
