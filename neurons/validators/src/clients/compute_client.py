@@ -1758,25 +1758,25 @@ class ComputeClient:
 
     async def _handle_during_drain(self, job_request: BaseServerRequest) -> None:
         """A resend of a command that already ran or is running gets its cached answer (never a run); anything else is
-        handed back. A failed read is not a missing record: the command may be running, so it is not called
-        unstarted."""
+        handed back. A failed read is not a missing record: the command may be running, and only it may answer, so
+        this copy is neither answered nor recorded (the backend's resend reaches the new leader, which reads the claim
+        again)."""
         existing = None
-        known_unstarted = True
         if job_request.command_id:
             try:
                 existing = await self.miner_service.redis_service.get_backend_command(job_request.command_id)
             except Exception:
-                known_unstarted = False
                 logger.exception(_m(
-                    "Backend command read failed during the drain, handed back",
+                    "Backend command read failed during the drain; this copy is left unanswered",
                     extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
                 ))
+                return
         if existing is not None:
             await self._handle_backend_command_duplicate(job_request, existing, replay_only=True)
             return
-        await self._hand_back_during_drain(job_request, known_unstarted)
+        await self._hand_back_during_drain(job_request)
 
-    async def _hand_back_during_drain(self, job_request: BaseServerRequest, known_unstarted: bool = True) -> None:
+    async def _hand_back_during_drain(self, job_request: BaseServerRequest) -> None:
         """A command received after the rollout SIGTERM is never started here. No backend command claim is taken, so
         the backend's resend runs on the new leader. A create of a new pod goes to the in-flight create record, which
         the new leader's restart sweep asks the backend to send again. A reboot or edit (its request names the pod's
@@ -1784,8 +1784,7 @@ class ComputeClient:
         PENDING create from the sweep's report, so a recorded reboot would never be answered. A delete is left
         unanswered: the backend re-sends an unanswered delete without counting it as a retry. A key add is refused with
         NoSshKeys, the code that settles only that unstarted add, so a later removal is not held. Anything else is
-        answered as not started. Any command whose state could not be read (it may be running) gets ExceptionError
-        without the not-started text, and a key add then keeps its removals held."""
+        answered as not started."""
         logger.info(
             _m(
                 "SIGTERM drain: command left for the new leader",
@@ -1793,14 +1792,6 @@ class ComputeClient:
             )
         )
         if isinstance(job_request, ContainerDeleteRequest):
-            return
-        if not known_unstarted:
-            # it may be running: never recorded for a resume, never called unstarted
-            await self._reply_not_started(
-                job_request,
-                "The validator is restarting and could not confirm this command's state. Please check and try again.",
-                FailedContainerErrorCodes.ExceptionError,
-            )
             return
         if isinstance(job_request, ContainerCreateRequest):
             pod_id = job_request.pod_id

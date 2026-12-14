@@ -1866,45 +1866,45 @@ async def test_an_unreadable_cached_answer_during_the_drain_is_not_run_again() -
     assert client.message_queue == []
 
 
-@pytest.mark.asyncio
-async def test_a_key_add_whose_state_cannot_be_read_during_the_drain_is_not_called_unstarted() -> None:
-    """A read error is not a missing record: the add may be running, so it gets the generic failure, which keeps the
-    pod's key removals held, never NoSshKeys."""
-    from payload_models.payloads import AddSshPublicKeyRequest, FailedContainerErrorCodes
+def _same_id_retry(kind: str):
+    from payload_models.payloads import AddSshPublicKeyRequest, ContainerStopRequest
 
-    redis_service = _redis_service()
-    redis_service.get_backend_command = AsyncMock(side_effect=redis.exceptions.TimeoutError("read timed out"))
-    client = _draining_client(redis_service)
-    add = AddSshPublicKeyRequest(
-        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1",
-        user_public_keys=["k"], command_id="cmd-add",
+    if kind == "create":
+        return _create_request()
+    if kind == "reboot":
+        return _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    if kind == "key add":
+        return AddSshPublicKeyRequest(
+            miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1",
+            user_public_keys=["k"], command_id="cmd-1",
+        )
+    return ContainerStopRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1", command_id="cmd-1"
     )
-
-    await _drain_message(client, add.model_dump_json())
-
-    client.miner_driver.assert_not_called()
-    [reply] = client.message_queue
-    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
-    assert reply.command_id == "cmd-add"
 
 
 @pytest.mark.asyncio
-async def test_a_stop_whose_state_cannot_be_read_during_the_drain_is_not_called_unstarted() -> None:
-    from payload_models.payloads import ContainerStopRequest, FailedContainerErrorCodes
+@pytest.mark.parametrize("kind", ["create", "reboot", "key add", "stop"])
+async def test_a_same_id_retry_whose_state_read_times_out_during_the_drain_leaves_the_answer_to_the_running_command(
+    kind: str,
+) -> None:
+    """The original, same command id, is running: its claim is there but the read of it times out. Only the running
+    command may answer; this copy gets no reply (a failure queued now would reach the backend before its success) and
+    is never recorded for a resume."""
+    from services.redis_service import BACKEND_COMMAND_PREFIX, BackendCommand
 
     redis_service = _redis_service()
+    await redis_service.redis.set(
+        f"{BACKEND_COMMAND_PREFIX}cmd-1", BackendCommand(state="running", owner="run-1").model_dump_json()
+    )
     redis_service.get_backend_command = AsyncMock(side_effect=redis.exceptions.TimeoutError("read timed out"))
     client = _draining_client(redis_service)
-    stop = ContainerStopRequest(
-        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1", command_id="cmd-stop"
-    )
 
-    await _drain_message(client, stop.model_dump_json())
+    await _drain_message(client, _same_id_retry(kind).model_dump_json())
 
     client.miner_driver.assert_not_called()
-    [reply] = client.message_queue
-    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
-    assert "nothing was changed" not in reply.msg and "could not confirm" in reply.msg
+    assert client.message_queue == []
+    assert await redis_service.inflight_backend_creates() == {}
 
 
 @pytest.mark.asyncio
