@@ -146,15 +146,23 @@ class StaticSshdBuild:
         copy (another create got there first) keeps it."""
         d = shlex.quote(self.host_dir)
         t = shlex.quote(self.host_staging_dir(token))
+        old = shlex.quote(f"{self.host_dir}.old-{token}")
+        good = f"(cd {d} && sha256sum -c SHA256SUMS) >/dev/null 2>&1"
         steps: list[tuple[str, bytes | None]] = [(f"rm -rf {t} && mkdir -p {t}", None)]
         steps += [(f"cat > {t}/{name}", data) for name, data in self.files.items()]
         steps.append((f"cat > {t}/SHA256SUMS", self.sums.encode()))
+        # A dir that verifies is never removed or moved: another create may be installing from it. The rename only
+        # lands where no copy is (mv -T refuses a non-empty dir); a copy that does not verify is moved aside under the
+        # cache dir's lock, re-checked there, so two uploads never swap out each other's published copy.
+        replace = (
+            f"if {good}; then rm -rf {t}; "
+            f"else mv -T {d} {old}; mv -T {t} {d} 2>/dev/null || rm -rf {t}; rm -rf {old}; fi"
+        )
         steps.append((
             f"set -e; cd {t}; sha256sum -c SHA256SUMS >/dev/null; chmod 755 {' '.join(FILES)}; cd /; "
-            f'if (cd {d} && sha256sum -c SHA256SUMS) >/dev/null 2>&1; then rm -rf {t}; exit 0; fi; '
-            # a concurrent create may publish between the check and the rename: its copy wins, drop ours
-            f"rm -rf {d}; mv -T {t} {d} 2>/dev/null || {{ (cd {d} && sha256sum -c SHA256SUMS) >/dev/null 2>&1 "
-            f"&& rm -rf {t}; }}",
+            f"if {good}; then rm -rf {t}; exit 0; fi; "
+            f"mv -T {t} {d} 2>/dev/null && exit 0; "
+            f"flock {shlex.quote(HOST_CACHE_DIR)} sh -c {shlex.quote(replace)}",
             None,
         ))
         return steps

@@ -9434,6 +9434,9 @@ class DockerService:
                             break
                     else:
                         renamed = True
+                except (asyncssh.Error, OSError, TimeoutError) as exc:
+                    # nothing went into the pod yet: a broken upload streams the build, as a failed one does
+                    unavailable = f"upload raised: {exc!r}"
                 finally:
                     if not renamed:
                         # a step failed (disk full, a corrupt file) or raised: drop this upload's own staging dir,

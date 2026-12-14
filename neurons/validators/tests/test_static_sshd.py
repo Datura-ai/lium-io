@@ -319,7 +319,8 @@ async def test_an_executor_where_no_copy_can_be_kept_still_gets_the_build_stream
 
 class _FailingUploadHost(_Host):
     """A host whose upload breaks part way: "disk_full" writes the file then fails the step (as cat does on ENOSPC);
-    "corrupt" alters one file in transit, so the staged set fails its SHA256SUMS check."""
+    "corrupt" alters one file in transit, so the staged set fails its SHA256SUMS check; "timeout" raises from the
+    SSH link mid-upload."""
 
     def __init__(self, pods, mode):
         super().__init__(pods)
@@ -329,6 +330,8 @@ class _FailingUploadHost(_Host):
         is_sshd_upload = command.startswith("cat > ") and command.endswith("/sshd")
         if is_sshd_upload and self.mode == "corrupt":
             input = b"x" + input[1:]
+        if is_sshd_upload and self.mode == "timeout":
+            raise TimeoutError
         result = await super().run(command, input=input, encoding=encoding, check=check, timeout=timeout)
         if is_sshd_upload and self.mode == "disk_full":
             return SimpleNamespace(exit_status=1, stdout="", stderr="cat: write error: No space left on device")
@@ -336,7 +339,7 @@ class _FailingUploadHost(_Host):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["disk_full", "corrupt"])
+@pytest.mark.parametrize("mode", ["disk_full", "corrupt", "timeout"])
 async def test_failed_uploads_leave_nothing_on_the_host(tmp_path, mode):
     # each failed upload left its staging dir behind: the host's disk grew by one build per create
     build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
@@ -353,14 +356,16 @@ async def test_failed_uploads_leave_nothing_on_the_host(tmp_path, mode):
 
 
 class _PublishedMeanwhileHost(_Host):
-    """Another create publishes the build between this upload's check and its rename."""
+    """Another create publishes the build between this upload's check of the copy dir and what follows it."""
 
     def __init__(self, pods, publish):
         super().__init__(pods)
         self.publish = publish
 
     async def run(self, command, **kwargs):
-        return await super().run(command.replace("; mv -T ", f"; {self.publish}; mv -T ", 1), **kwargs)
+        if "mv -T " in command:  # the upload's publishing step, not the in-pod install script
+            command = command.replace("; fi; ", f"; fi; {self.publish}; ", 1)
+        return await super().run(command, **kwargs)
 
 
 @pytest.mark.asyncio
@@ -372,8 +377,14 @@ async def test_a_copy_published_during_an_upload_is_used_and_the_upload_leaves_n
         assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=_Host(tmp_path / "pods"),
                                container_name="pod_0"))[0]
         shutil.move(build.host_dir, tmp_path / "published")
-        host = _PublishedMeanwhileHost(tmp_path / "pods", f"cp -a {tmp_path / 'published'} {build.host_dir}")
+        published_inode = tmp_path / "published_inode"
+        host = _PublishedMeanwhileHost(
+            tmp_path / "pods",
+            f"cp -a {tmp_path / 'published'} {build.host_dir} && stat -c %i {build.host_dir} > {published_inode}",
+        )
         ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_1")
+        # the losing upload replaced the published dir another create may be installing from
+        assert os.stat(build.host_dir).st_ino == int(published_inode.read_text())
 
     assert ok is True
     assert "exec_copy_static_sshd" not in [op for op, _ in calls]
