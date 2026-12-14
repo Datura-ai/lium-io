@@ -14115,9 +14115,14 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
     docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20008)]
 
+    first_id = uuid4()
     first, _ = await docker_service.generate_portMappings(
-        test_miner_hotkey, test_executor_id, uuid4(), None, 2, available_ports_raw=list(offer), pod_mapping_raw=[]
+        test_miner_hotkey, test_executor_id, first_id, None, 2, available_ports_raw=list(offer), pod_mapping_raw=[]
     )
+    # Rent finished reaches the validator while the sibling still holds its original offer.
+    store._update_pending_pods = AsyncMock()
+    store._remove_unacked_container_created_unless = AsyncMock()
+    await store.remove_pending_pod(test_miner_hotkey, test_executor_id, str(first_id), command_id="first", created=True)
     second, _ = await docker_service.generate_portMappings(
         test_miner_hotkey, test_executor_id, uuid4(), None, 2, available_ports_raw=list(offer), pod_mapping_raw=[]
     )

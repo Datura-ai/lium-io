@@ -900,7 +900,7 @@ class RedisService:
     ) -> None:
         """A pod was just given these external ports; the backend's rental list may not show them yet.
         Each port expires on its own (sorted-set score = expiry time), so a later pod never extends an earlier one's.
-        A member is `port:pod_id`, so the pod's own create skips none of them and its pending mark's removal frees them."""
+        A member is `port:pod_id`, so the pod's own create skips none of them and failure releases them early."""
         if not external_ports:
             return
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
@@ -916,7 +916,7 @@ class RedisService:
         return {port for port, pod in members if not (exclude_pod and pod == exclude_pod)}
 
     async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
-        """The pod's create ended: failed, or acknowledged once the backend's rental list holds its ports."""
+        """Release ports from a failed create."""
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         mine = [m for m in await self.redis.zrange(key, 0, -1) if _parse_pending_port_member(m)[1] == pod_id]
         if mine:
@@ -1341,7 +1341,14 @@ class RedisService:
             await self.remove_unacked_container_created(pod_id, superseded)
 
     async def remove_pending_pod(
-        self, miner_hotkey: str, executor_id: str, pod_id: str, command_id: str = "", kind: str | None = None
+        self,
+        miner_hotkey: str,
+        executor_id: str,
+        pod_id: str,
+        command_id: str = "",
+        kind: str | None = None,
+        *,
+        created: bool = False,
     ):
         """Every pending mark of the pod, or only its marks of `kind` when given. command_id given (a rent-finished
         bound to one dispatch): only that dispatch's flag and saved report go, and ones that carry no id (written
@@ -1365,8 +1372,10 @@ class RedisService:
         if kind is None:  # clearing one kind of mark (a GPU reset's) is no create's receipt
             # rent-finished is the ContainerCreated's receipt; nothing is resent for a pod no longer pending
             await self._remove_unacked_container_created_unless(pod_id, other_dispatch)
-            # the create ended (failed, or the backend now lists its ports), so another create may take them
-            await self.release_pending_pod_ports(executor_id, pod_id)
+            # A queued create still has the offer from before the acknowledgement. Keep successful
+            # allocations until their existing expiry so that offer cannot reuse the ports.
+            if not created:
+                await self.release_pending_pod_ports(executor_id, pod_id)
 
     async def accept_create_dispatch(self, pod_id: str, command_id: str, accepted_ns: int) -> None:
         """Records a create the backend sent, placed by `accepted_ns`, the time the receive loop took its message: the

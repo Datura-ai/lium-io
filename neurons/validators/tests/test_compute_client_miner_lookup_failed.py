@@ -196,7 +196,7 @@ async def test_rent_finished_never_calls_the_miner_so_skips_its_lookup(lookup_fa
 
     await lookup_fails._drive_miner_job(ExecutorRentFinishedRequest(**POD, create_command_id="create"))
 
-    redis_service.remove_pending_pod.assert_awaited_once_with("miner", "executor", "pod", command_id="create")
+    redis_service.remove_pending_pod.assert_awaited_once_with("miner", "executor", "pod", command_id="create", created=True)
     lookup_fails.get_miner_axon_info.assert_not_called()
     assert list(lookup_fails.message_queue) == []
 

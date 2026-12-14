@@ -14313,6 +14313,7 @@ class DockerService:
                         payload.executor_id,
                         payload.pod_id,
                         command_id=payload.command_id,
+                        created=True,
                     )
 
                 # DAH-1524: one structured, Loki-queryable summary of the deploy
