@@ -1915,6 +1915,22 @@ def test_the_read_never_takes_a_commented_accept_ahead_of_our_jump_for_a_drop():
     ]
 
 
+@pytest.mark.parametrize(
+    "comment",
+    ["-i", "-p", "-d", "--dport", "--ctstate", "--mark", "!", "--comment", '"-i eth9"', '"-d 10.0.0.0/8"'],
+)
+def test_a_comment_is_never_read_as_a_condition_that_keeps_an_accept_off_our_traffic(comment):
+    """Whatever a comment says (an option word, one-word or quoted), the accept after it still lets our traffic past."""
+    assert rental_egress._lets_through_from(
+        rental_egress._rule_tokens(f"-A FORWARD -m comment --comment {comment} -j ACCEPT")[2:], "br-0123456789ab"
+    )
+    # a real condition after the comment still counts
+    assert not rental_egress._lets_through_from(
+        rental_egress._rule_tokens(f"-A FORWARD -m comment --comment {comment} -i eth9 -j ACCEPT")[2:],
+        "br-0123456789ab",
+    )
+
+
 @pytest.mark.parametrize("both_jumped", [False, True], ids=["repeat-apply", "both-chains-jumped"])
 def test_a_repeat_apply_on_an_unlistable_forward_never_rebuilds_the_chain_in_force(tmp_path, both_jumped):
     """With FORWARD unlistable, the chain to rebuild is the one FORWARD does not jump to: the one in force keeps its

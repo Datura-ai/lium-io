@@ -820,9 +820,16 @@ def _matches(tokens: list[str], bridge: str, out_devs: frozenset[str] | None = N
     link-local, other than DNS). Each of these keeps it off that traffic: another in-interface; an out-interface no
     route to link-local leaves by (``out_devs``; None: any); a protocol other than tcp or udp; DNS only; a destination
     outside link-local; only RELATED/ESTABLISHED states; or a mark when no rule that can match this traffic sets one
-    (``marked``): a packet from a rental's namespace arrives unmarked, as the veth crossing clears it."""
+    (``marked``): a packet from a rental's namespace arrives unmarked, as the veth crossing clears it. A free-text
+    match value (a comment) is never read as a condition, whatever it says."""
+    text, j = set(), 0
+    while j < len(tokens):  # walked as _target walks: a comment whose value is "--comment" skips one word only
+        if tokens[j] in _TEXT_OPTIONS:
+            text.add(j + 1)
+            j += 1
+        j += 1
     for i, token in enumerate(tokens[:-1]):
-        if i > 0 and tokens[i - 1] == "!":
+        if i in text or (i > 0 and tokens[i - 1] == "!" and i - 1 not in text):
             continue
         value = tokens[i + 1]
         if token == "-i" and not _iface_is(value, bridge):
