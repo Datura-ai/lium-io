@@ -2137,9 +2137,15 @@ def _archive_api(chunks, stat, sock=None):
     response = Mock()
     response.headers = {"X-Docker-Container-Path-Stat": base64.b64encode(json.dumps(stat).encode()).decode()}
     response.iter_content = Mock(return_value=chunks if not isinstance(chunks, list) else iter(chunks))
+    response.raw._fp.fp.channel = sock or Mock()  # where an SSH-transport response's channel sits
     api = Mock()
     api._get = Mock(return_value=response)
-    api._get_raw_response_socket = Mock(return_value=sock or Mock())
+
+    def raw_response_socket(resp):  # as the SDK does: the status check (an error body's read) comes first
+        api._raise_for_status(resp)
+        return resp.raw._fp.fp.channel
+
+    api._get_raw_response_socket = Mock(side_effect=raw_response_socket)
     return api
 
 
@@ -2215,7 +2221,7 @@ def test_read_container_file_ends_a_stalled_read_at_its_deadline(monkeypatch, ph
         api._raise_for_status.side_effect = stalled
 
     assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
-    channel = api._get_raw_response_socket.return_value
+    channel = api._get.return_value.raw._fp.fp.channel
     assert (session.close.called, channel.close.called) == (closed == "ssh_session", closed == "channel")
 
 

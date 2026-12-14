@@ -814,13 +814,15 @@ class RentalDockerSdkClient:
 
         def end_the_read() -> None:
             # a paramiko channel's close() wakes a read blocked on it. Before the response exists (a trickled header)
-            # its channel is unknown, so the SSH session is closed; the next call re-opens it
+            # its channel is unknown, so the SSH session is closed; the next call re-opens it. The channel is taken
+            # straight off the response: the SDK's _get_raw_response_socket() first reads an error body, the very
+            # read that may be stalled
             timed_out.set()
             with suppress(Exception):
                 if response is None:
                     api._custom_adapter.ssh_client.close()
                 else:
-                    api._get_raw_response_socket(response).close()
+                    response.raw._fp.fp.channel.close()
 
         # the wall-clock bound over the whole read, request and error body included, whatever the provider trickles
         watchdog = threading.Timer(CONTAINER_FILE_READ_DEADLINE_SECONDS, end_the_read)
