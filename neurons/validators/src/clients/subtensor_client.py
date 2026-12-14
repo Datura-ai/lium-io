@@ -474,10 +474,11 @@ class SubtensorClient:
     def get_evm_address_for_hotkey(self, hotkey):
         return self.hotkey_to_evm_address.get(hotkey, None)
 
-    async def _run_chain_read(
+    async def run_chain_read(
         self, chain_read: Callable[..., ChainReadResult], *args: object, timeout: float | None = None
     ) -> ChainReadResult:
-        # a blocking chain read: in the connector off the event loop, one at a time
+        # a blocking chain read: in the connector off the event loop, one at a time; in the validator on the loop
+        # itself, so it never shares the sync websocket with the warm-up's reads. Every chain read goes through here.
         if not self._chain_reads_in_thread:
             return chain_read(*args)
         # the timeout covers the wait behind an earlier read too, since that read can hang
@@ -503,7 +504,7 @@ class SubtensorClient:
 
     async def sync_evm_address_maps(self) -> None:
         # the maps are read by the loop, so they are updated here, never from the thread
-        self.uid_to_evm_address.update(await self._run_chain_read(self._read_uid_to_evm_address))
+        self.uid_to_evm_address.update(await self.run_chain_read(self._read_uid_to_evm_address))
 
         for miner in self.miners:
             self.hotkey_to_evm_address[miner.hotkey] = self.uid_to_evm_address.get(miner.uid, None)
@@ -695,7 +696,7 @@ class SubtensorClient:
                     )
                 )
                 return
-            miners = await self._run_chain_read(
+            miners = await self.run_chain_read(
                 self._build_serving_miners_with_opted_in_routing, opted_in_miners, timeout=chain_read_timeout
             )
 
