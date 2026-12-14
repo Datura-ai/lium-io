@@ -321,7 +321,8 @@ async def test_a_lead_it_cannot_renew_takes_no_new_command_and_lets_the_running_
     finish.set()
     await asyncio.wait_for(exited.wait(), 3)
     assert len(reported) == 1 and not client.message_queue  # it finished and reported
-    assert codes == [0]
+    # a fault, not a clean stop: an on-failure restart brings the connector back once Redis is back
+    assert codes == [compute_client.LEAD_LOST_EXIT_CODE] and codes[0] != 0
 
 
 @pytest.mark.asyncio
@@ -342,7 +343,7 @@ async def test_sigterm_after_a_lost_lead_starts_no_second_drain(tmp_path, monkey
         await asyncio.sleep(0.1)
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
-    assert codes == [0]  # one drain, one exit
+    assert codes == [compute_client.LEAD_LOST_EXIT_CODE] and codes[0] != 0  # one drain, one exit, still a fault
 
 
 @pytest.mark.asyncio

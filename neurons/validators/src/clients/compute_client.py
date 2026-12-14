@@ -149,6 +149,8 @@ LEAD_RENEWAL_INTERVAL_SECONDS = CONNECTOR_LEAD_LOCK_TTL_SECONDS / 3
 # after a rollout's SIGTERM, in-flight creates, deletes and GPU resets and their replies finish up to this: above a
 # delete's 30 s container stop grace plus the volume wipe (~33 s), and inside the deployment's 60 s termination grace
 SIGTERM_DRAIN_SECONDS = 50
+# exit status after a lost lead's drain: a fault, so an on-failure restart brings the connector back; a SIGTERM exits 0
+LEAD_LOST_EXIT_CODE = 3
 # the SIGTERM handler's task, held so it is not collected before it exits
 _sigterm_exits: set[asyncio.Task] = set()
 
@@ -1605,11 +1607,13 @@ class ComputeClient:
                 extra={**get_extra_info(self.logging_extra), "reason": reason, "error": str(exc) if exc else None},
             )
         )
-        task = asyncio.get_running_loop().create_task(self._release_lead_and_exit("Lead not renewed"))
+        task = asyncio.get_running_loop().create_task(
+            self._release_lead_and_exit("Lead not renewed", LEAD_LOST_EXIT_CODE)
+        )
         _sigterm_exits.add(task)
         task.add_done_callback(_sigterm_exits.discard)
 
-    async def _release_lead_and_exit(self, cause: str = "SIGTERM") -> None:
+    async def _release_lead_and_exit(self, cause: str = "SIGTERM", exit_code: int = 0) -> None:
         extra = get_extra_info(self.logging_extra)
         logger.info(_m(f"{cause}: finishing in-flight work, then releasing the connector lead", extra=extra))
         mark_connector_unready()
@@ -1626,7 +1630,7 @@ class ComputeClient:
                 logger.warning(
                     _m("Could not release the connector lead; it expires", extra={**extra, "error": str(exc)})
                 )
-        os._exit(0)
+        os._exit(exit_code)
 
     async def _finish_in_flight_work(self, deadline: float) -> None:
         """The drivers, their steps after the reply, the SSH key removals after a stop retry and the replies still
