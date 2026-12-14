@@ -502,6 +502,32 @@ async def test_the_published_spec_carries_host_runtime_fault(fault):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("down", [True, False])
+async def test_the_published_spec_carries_sysbox_daemon_down_apart_from_host_runtime_fault(down):
+    # JobResult -> the published payload -> both ExecutorSpecRequest models; it never turns into host_runtime_fault
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lium_protocol"))
+    from lium_protocol.validator_to_backend import ExecutorSpecRequest as WireExecutorSpecRequest
+
+    result = _result("e4").model_copy(update={"sysbox_daemon_down": down})
+    service = MachineSpecPublisher(AsyncMock())
+
+    with patch("services.machine_spec_publisher.settings") as settings:
+        settings.DRY_RUN = False
+        await MachineSpecPublisher.publish_machine_specs(service, [result], "hk-E4", "ck-E4", is_whole_miner_batch=False)
+
+    (_channel, payload), _ = service.redis_service.publish.call_args
+    assert payload["sysbox_daemon_down"] is down
+    assert payload["host_runtime_fault"] is False
+    for model in (ExecutorSpecRequest, WireExecutorSpecRequest):
+        spec = model(**{k: v for k, v in payload.items() if k in model.model_fields}, validator_hotkey="v")
+        assert spec.sysbox_daemon_down is down
+        assert spec.host_runtime_fault is False
+
+
+@pytest.mark.asyncio
 async def test_an_unverified_ssh_host_key_is_not_forwarded():
 
     results = pod_ssh_only_results(
