@@ -16,7 +16,7 @@ from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason
 from pydantic import BaseModel, ValidationError
 from redis.asyncio.retry import Retry  # NOT redis.retry.Retry: the sync one silently never retries
 from redis.backoff import ExponentialBackoff
-from services.const import GPU_MODEL_RATES, POD_PORTS_PENDING_TTL_SECONDS
+from services.const import GPU_MODEL_RATES
 
 from core.config import settings
 from core.utils import _m
@@ -905,31 +905,15 @@ class RedisService:
             return
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         expires_at = time.time() + ttl_seconds
-        async with self.redis.pipeline(transaction=True) as pipe:
-            if pod_id:
-                pipe.delete(f"{key}:ack:{pod_id}")
-            pipe.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
-            pipe.expire(key, ttl_seconds)
-            await pipe.execute()
+        await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
+        await self.redis.expire(key, ttl_seconds)
 
-    async def pending_pod_ports(self, executor_id: str, exclude_pod: str = "", command_id: str = "") -> set[int]:
+    async def pending_pod_ports(self, executor_id: str, exclude_pod: str = "") -> set[int]:
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         now = time.time()
         await self.redis.zremrangebyscore(key, "-inf", now)
-        members = [_parse_pending_port_member(m) for m in await self.redis.zrangebyscore(key, now, "+inf")]
-        siblings = [(port, pod) for port, pod in members if not exclude_pod or pod != exclude_pod]
-        if not siblings or not command_id:
-            return {port for port, _ in siblings}
-
-        # A queued offer predates the receipt even if allocation runs later. A new offer already
-        # accounts for the acknowledged pod, and can reuse its ports immediately after deletion.
-        pods = sorted({pod for _, pod in siblings if pod})
-        order, *receipts = await self.redis.mget(
-            [f"{CREATE_DISPATCH_ORDER_PREFIX}{exclude_pod}", *(f"{key}:ack:{pod}" for pod in pods)]
-        )
-        accepted = dict(_dispatch_order(order)).get(command_id, 0)
-        fresh = {pod for pod, receipt in zip(pods, receipts) if receipt and accepted > int(receipt)}
-        return {port for port, pod in siblings if pod not in fresh}
+        members = map(_parse_pending_port_member, await self.redis.zrangebyscore(key, now, "+inf"))
+        return {port for port, pod in members if not (exclude_pod and pod == exclude_pod)}
 
     async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
         """Release ports from a failed create."""
@@ -1390,15 +1374,7 @@ class RedisService:
             await self._remove_unacked_container_created_unless(pod_id, other_dispatch)
             # A queued create still has the offer from before the acknowledgement. Keep successful
             # allocations until their existing expiry so that offer cannot reuse the ports.
-            if created:
-                # Keep the first receipt time on redelivery. A later dispatch of this pod owns its own claims.
-                current = await self.current_create_dispatch(pod_id)
-                if not current or command_id == current:
-                    await self.redis.set(
-                        f"{POD_PORTS_PENDING_PREFIX}:{executor_id}:ack:{pod_id}",
-                        time.time_ns(), nx=True, ex=POD_PORTS_PENDING_TTL_SECONDS,
-                    )
-            else:
+            if not created:
                 await self.release_pending_pod_ports(executor_id, pod_id)
 
     async def accept_create_dispatch(self, pod_id: str, command_id: str, accepted_ns: int) -> None:

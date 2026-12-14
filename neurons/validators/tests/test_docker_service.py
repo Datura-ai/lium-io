@@ -1393,6 +1393,7 @@ async def test_delete_container_stops_gracefully_before_forced_removal(
         ssh_host_key=FAKE_SSH_HOST_KEY,
     )
 
+    docker_service.redis_service.release_pending_pod_ports = AsyncMock()
     # Act
     result = await docker_service.delete_container(
         payload=payload,
@@ -1403,6 +1404,7 @@ async def test_delete_container_stops_gracefully_before_forced_removal(
 
     # Assert: graceful stop with the grace window happened, then the forced removal
     assert isinstance(result, ContainerDeleted)
+    docker_service.redis_service.release_pending_pod_ports.assert_awaited_once_with(str(payload.executor_id), str(payload.pod_id))
     client = docker_service.rental_docker_client_factory.client
     assert client.container_call_order == [
         ("stop", payload.container_name),
@@ -14122,13 +14124,14 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
     import time
 
     queued = uuid4()
-    await store.accept_create_dispatch(str(queued), "queued", time.time_ns())
     # Rent finished reaches the validator while the sibling still holds its original offer.
     store._update_pending_pods = AsyncMock()
     store._remove_unacked_container_created_unless = AsyncMock()
     await store.remove_pending_pod(test_miner_hotkey, test_executor_id, str(first_id), command_id="first", created=True)
+    # The stale offer arrives after the receipt.
+    await store.accept_create_dispatch(str(queued), "queued", time.time_ns())
     second, _ = await docker_service.generate_portMappings(
-        test_miner_hotkey, test_executor_id, queued, None, 2, available_ports_raw=list(offer), pod_mapping_raw=[], command_id="queued"
+        test_miner_hotkey, test_executor_id, queued, None, 2, available_ports_raw=list(offer), pod_mapping_raw=[]
     )
 
     assert first and second
@@ -14136,11 +14139,12 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
     assert not {m[1] for m in first} & {m[1] for m in second}
 
     # On deletion the backend can offer the first three ports again, with no others left.
+    await store.release_pending_pod_ports(test_executor_id, str(first_id))
     fresh = uuid4()
     await store.accept_create_dispatch(str(fresh), "fresh", time.time_ns())
     offered = [p for p in offer if p.external_port in {m[2] for m in first}]
     reused, _ = await docker_service.generate_portMappings(
-        test_miner_hotkey, test_executor_id, fresh, None, 2, available_ports_raw=offered, pod_mapping_raw=[], command_id="fresh"
+        test_miner_hotkey, test_executor_id, fresh, None, 2, available_ports_raw=offered, pod_mapping_raw=[]
     )
     assert {m[2] for m in reused} == {m[2] for m in first}
 
