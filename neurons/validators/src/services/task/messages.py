@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Any
 
+from services.executor_image_policy import UNVERIFIED_IMAGE_REMEDIATION
+
 from .models import AVAILABILITY_CATEGORY, build_msg
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -988,6 +990,16 @@ class ExecutorImageMessages:
         severity="error",
         category="policy",
         impact="Score set to 0 until the node runs the official executor image",
+    )
+    # the UNOFFICIAL verdict when no image digest was read (the scrape could not bind the executor's own container):
+    # nothing showed a mismatch, so the provider is told the image could not be verified
+    UNVERIFIED = MessageTemplate(
+        event="Executor image could not be verified",
+        reason="EXECUTOR_IMAGE_UNOFFICIAL",
+        severity="error",
+        category="policy",
+        impact="Score set to 0 until the executor's image can be verified",
+        remediation=UNVERIFIED_IMAGE_REMEDIATION,
     )
 
 

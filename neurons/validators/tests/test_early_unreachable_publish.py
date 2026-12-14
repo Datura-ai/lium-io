@@ -244,6 +244,27 @@ async def test_a_partial_report_records_the_backends_merged_list(monkeypatch, re
     assert service.cycle_published_availability.get(("hk", str(node.executor_info.uuid).lower())) == recorded
 
 
+@pytest.mark.asyncio
+async def test_a_run_that_could_not_read_the_released_image_publishes_its_empty_list_after_a_restart(monkeypatch):
+    # the backend keeps the image hold itself, so the run's own list goes out and a recovered SSH failure clears
+    from services.task.checks.executor_image import ExecutorImageCheck
+    from tests.helpers import build_context_config, build_state, make_context
+    from tests.test_failed_check_availability import _create_task, _service as _task_service
+
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=None),
+        state=build_state(specs={}, rented_data=SimpleNamespace(executors={})),
+    )
+    skipped = (await ExecutorImageCheck().run(context)).event
+    node = await _create_task(_task_service(pipeline_run=(True, [skipped], MagicMock(success=True))))
+    service, _ = _publisher(monkeypatch, receivers=1, remembered=[SSH])
+    service.cycle_published_availability = {}  # a validator just restarted
+
+    await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
+
+    assert service.redis_service.publish.await_args[0][1]["availability_errors"] == []
+
+
 OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
 

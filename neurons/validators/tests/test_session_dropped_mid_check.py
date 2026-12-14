@@ -255,10 +255,13 @@ async def test_a_check_that_already_reports_the_dead_session_keeps_its_own_event
     assert not ok and events[-1].reason_code == "EXECUTOR_TRANSPORT_UNREACHABLE" and not calls
 
 
+@pytest.mark.parametrize("observed_digest", [None, "sha256:" + "b" * 64])
 @pytest.mark.parametrize("dropped", [True, False])
 @pytest.mark.parametrize("reason", sorted(REASONS_THAT_HIDE_AT_ONCE))
-async def test_a_fault_that_hides_the_node_stays_the_verdict_when_the_session_drops(reason, dropped):
-    # review r4483525738: the hide is read off the run's last event, so the transport failure must not follow it
+async def test_a_fault_that_hides_the_node_stays_the_verdict_when_the_session_drops(reason, dropped, observed_digest):
+    # review r4483525738: the hide is read off the run's last event, so the transport failure must not follow it.
+    # A completed image verdict stays the verdict with or without a digest: the session's closing is the host's to
+    # cause, so it never turns a finding into a transport failure.
     class _ReadsAFault:
         check_id = "gpu.validate.nvlink_fault"
         fatal = True
@@ -266,7 +269,8 @@ async def test_a_fault_that_hides_the_node_stays_the_verdict_when_the_session_dr
 
         async def run(self, ctx: Context) -> CheckResult:
             ctx.ssh.is_closed.return_value = dropped
-            return CheckResult(passed=False, event=_event(reason), fatal=True)
+            event = _event(reason).model_copy(update={"what_we_saw": {"observed_digest": observed_digest}})
+            return CheckResult(passed=False, event=event, fatal=True)
 
     ok, events, _ = await Pipeline([_ReadsAFault()], _NullSink(), reconnect=AsyncMock()).run(_ctx(_session()))
 

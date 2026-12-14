@@ -26,11 +26,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from core.config import settings
+from core.settlement import cycle_node_shares
+from core.validator import SettledWave, Validator
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.base import BaseIncentive
 from incentive.config import IncentiveConfig
-from incentive.default import DefaultIncentive
-from incentive.rental_price import RentalPriceIncentive
+from incentive.factory import IncentiveFactory
+from incentive.policy import ScoringPolicy
+from incentive.rates import ScoringRates
+from incentive.scoring import ScoringInputs, calculate_incentive
 from services.task_service import JobResult
 
 # the miner pool a snapshot taken before the validator read it from the metagraph was priced with
@@ -180,41 +184,29 @@ def _build_job_results(prod_snapshot: dict) -> dict[str, list[JobResult]]:
     return job_results
 
 
-def _create_incentive(
+async def _create_incentive(
     prod_snapshot: dict,
     mock_redis: AsyncMock,
     algorithm: str = "default",
 ) -> BaseIncentive:
     """Create incentive instance from snapshot data."""
     config = IncentiveConfig(algorithm=algorithm)
-    burn_service = AsyncMock()
     job_results = _build_job_results(prod_snapshot)
     gpu_count_map = prod_snapshot["total_gpu_model_count_map"]
 
-    if algorithm == "default":
-        return DefaultIncentive(
-            config=config,
-            redis_service=mock_redis,
-            burn_service=burn_service,
-            jobs_results=job_results,
-            total_gpu_model_count_map=gpu_count_map,
-        )
-    if algorithm == "rental_price":
-        inc = RentalPriceIncentive(
-            config=config,
-            redis_service=mock_redis,
-            burn_service=burn_service,
-            jobs_results=job_results,
-            total_gpu_model_count_map=gpu_count_map,
-        )
-        s = prod_snapshot["settings"]
-        inc.price_provider.set_mock_prices(
-            tao_price=s.get("tao_price_usd", 400.0),
-            alpha_rate=s.get("alpha_rate", 0.001),
-            miner_pool_ratio=s.get("miner_pool_ratio", MINER_POOL_RATIO),
-        )
-        return inc
-    raise ValueError(f"Unknown algorithm: {algorithm}")
+    prices = prod_snapshot["settings"]
+    rates = ScoringRates(
+        gpu_portions={model: await mock_redis.get_portion_per_gpu_type(model) for model in gpu_count_map},
+        uptime_minutes={
+            ScoringRates.uptime_key(row.executor_info): await mock_redis.get_executor_uptime(row.executor_info)
+            for rows in job_results.values() for row in rows if not row.collateral_deposited
+        },
+        tao_price=prices.get("tao_price_usd", 400.0),
+        alpha_rate=prices.get("alpha_rate", 0.001),
+        miner_pool_ratio=prices.get("miner_pool_ratio", MINER_POOL_RATIO) if algorithm == "rental_price" else None,
+        referral_weights={},
+    )
+    return IncentiveFactory.create(config, rates, job_results, gpu_count_map, policy=ScoringPolicy.current())
 
 
 def _calc_hourly_emission_usd(prod_snapshot: dict) -> float:
@@ -393,8 +385,8 @@ async def _run_snapshot_test(
 ) -> None:
     """Run incentive pipeline, dump CSV, assert or update snapshot."""
     snapshot_path = snapshot_dir / "snapshot.json"
-    incentive = _create_incentive(prod_snapshot, mock_redis, algorithm)
-    await incentive.calculate_mining_scores()
+    incentive = await _create_incentive(prod_snapshot, mock_redis, algorithm)
+    incentive.calculate_mining_scores()
 
     # Dump CSV
     hourly_emission_usd = _calc_hourly_emission_usd(prod_snapshot)
@@ -458,12 +450,12 @@ async def _score_with_and_without_rented_gpu_counts(
     for results in prod_snapshot["job_results"].values():
         for r in results:
             r["sysbox_runtime"] = True
-    mixed = _create_incentive(prod_snapshot, mock_redis, "rental_price")
-    await mixed.calculate_mining_scores()
-    whole_box = _create_incentive(
+    mixed = await _create_incentive(prod_snapshot, mock_redis, "rental_price")
+    mixed.calculate_mining_scores()
+    whole_box = await _create_incentive(
         _snapshot_without_rented_gpu_counts(prod_snapshot), mock_redis, "rental_price"
     )
-    await whole_box.calculate_mining_scores()
+    whole_box.calculate_mining_scores()
     return mixed, whole_box
 
 
@@ -535,3 +527,44 @@ async def test_prod_snapshot_split_node_earns_more_when_its_free_gpus_can_earn(
             f"Executor {executor_id} ({row['rented_gpu_count']} of {row['gpu_count']} GPUs "
             f"rented) earns less than it does scored whole-box"
         )
+
+
+@pytest.mark.parametrize("algorithm", ["default", "rental_price"])
+@pytest.mark.asyncio
+async def test_saved_cycle_replays_the_same_node_rewards_without_live_clients(
+    prod_settings, prod_snapshot, mock_redis_from_snapshot, algorithm, monkeypatch
+):
+    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.0)
+    prices = AsyncMock()
+    prices.get_tao_price.return_value = prod_snapshot["settings"]["tao_price_usd"]
+    prices.get_alpha_rate.return_value = prod_snapshot["settings"]["alpha_rate"]
+    prices.get_miner_pool_ratio.return_value = prod_snapshot["settings"].get("miner_pool_ratio", MINER_POOL_RATIO)
+    monkeypatch.setattr("core.validator.cycle_prices", prices)
+    validator = Validator()
+    validator.incentive = IncentiveConfig(algorithm=algorithm)
+    validator.redis_service = mock_redis_from_snapshot
+    settled = SettledWave(_build_job_results(prod_snapshot), [], prod_snapshot["total_gpu_model_count_map"], [])
+    before = copy.deepcopy(settled)
+    inputs, _ = await validator.prepare_scoring(prod_snapshot["miners"], settled)
+    saved = inputs.model_dump_json()
+
+    first = calculate_incentive(inputs)
+    monkeypatch.setattr(settings, "NEW_BURNERS", [inputs.miners[0].uid])
+    monkeypatch.setattr(settings, "MIN_NVIDIA_DRIVER_VERSION", "9999")
+    prices.get_tao_price.side_effect = AssertionError("replay requested a price")
+    prices.get_miner_pool_ratio.side_effect = AssertionError("replay requested the miner pool")
+    mock_redis_from_snapshot.get_portion_per_gpu_type.side_effect = AssertionError("replay queried Redis")
+    replay = calculate_incentive(ScoringInputs.model_validate_json(saved))
+
+    if algorithm == "rental_price":
+        prices.get_miner_pool_ratio.assert_awaited_once_with()
+    else:
+        prices.get_miner_pool_ratio.assert_not_awaited()
+    assert first == replay
+    assert settled == before
+    assert inputs.model_dump_json() == saved
+    assert cycle_node_shares(first.results_by_hotkey) == cycle_node_shares(replay.results_by_hotkey)
+    expected = prod_snapshot[f"expected_output_{algorithm}"]
+    for rows in replay.results_by_hotkey.values():
+        for row in rows:
+            assert row.incentive == pytest.approx(expected["executor_incentives"][row.executor_info.uuid], rel=1e-12)

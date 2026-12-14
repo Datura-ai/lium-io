@@ -11,16 +11,18 @@ own port, so a remainder with fewer ports than splits is paid for as many splits
 """
 
 import logging
-from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.config import IncentiveConfig
 from incentive.miner_incentive_log import ZeroIncentiveReason
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT
 from services.task_service import JobResult
-
+from tests.helpers import scoring_rates
 
 H200 = "NVIDIA H200"  # base model H200 is rental-eligible by default
 MINER_HOTKEY = "miner-hotkey-1"
@@ -67,13 +69,12 @@ def _make_job(
 
 
 def _build_incentive(job: JobResult) -> RentalPriceIncentive:
-    redis_service = AsyncMock()
-    redis_service.get_portion_per_gpu_type = AsyncMock(return_value=0.3)
     return RentalPriceIncentive(
         IncentiveConfig(),
-        redis_service,
+        scoring_rates({H200: 0.3}),
         {MINER_HOTKEY: [job]},
         {H200: job.gpu_count},
+        policy=ScoringPolicy.current(),
     )
 
 
@@ -171,22 +172,21 @@ def test_unreadable_port_count_fails_open(spec):
 # ── the scoring decision ──────────────────────────────────────────────────────
 
 
-async def _score(job: JobResult, rental_share: float = 0.1) -> RentalPriceIncentive:
+def _score(job: JobResult, rental_share: float = 0.1) -> RentalPriceIncentive:
     incentive = _build_incentive(job)
-    incentive._calculate_rental_share = AsyncMock(return_value=rental_share)
-    await incentive.calculate_mining_scores()
+    incentive._calculate_rental_share = Mock(return_value=rental_share)
+    incentive.calculate_mining_scores()
     return incentive
 
 
-@pytest.mark.asyncio
-async def test_port_limited_remainder_earns_no_idle_pay_and_the_rented_portion_is_unchanged(monkeypatch):
+def test_port_limited_remainder_earns_no_idle_pay_and_the_rented_portion_is_unchanged(monkeypatch):
     # Arrange — 8-GPU split node, 4 rented, 2 free ports; rental share pinned for determinism.
     job = _make_job(available_port_count=2, gpu_count=8, rented_gpu_count=4)
     incentive = _build_incentive(job)
-    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
 
     # Act
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
 
     # Assert — merged back into ONE result; the rented 4 GPUs earned in the mining pool exactly
     # as before (mining_score on 4 of 8 GPUs), the free 4 earned nothing.
@@ -210,15 +210,14 @@ async def test_port_limited_remainder_earns_no_idle_pay_and_the_rented_portion_i
     assert "port_limited_remainder" in job.full_log_text
 
 
-@pytest.mark.asyncio
-async def test_remainder_with_enough_ports_is_paid_as_before(monkeypatch):
+def test_remainder_with_enough_ports_is_paid_as_before(monkeypatch):
     # Arrange — the same node with a free port for each of its 4 free 1-GPU splits: DAH-2467 unchanged.
     job = _make_job(available_port_count=4, gpu_count=8, rented_gpu_count=4)
     incentive = _build_incentive(job)
-    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
 
     # Act
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
 
     # Assert — both pools paid, the 4 free GPUs counted in the min-count bucket.
     assert job.mining_score == pytest.approx(1.0 * 0.3 * 4 / 8)
@@ -228,17 +227,16 @@ async def test_remainder_with_enough_ports_is_paid_as_before(monkeypatch):
     assert ZeroIncentiveReason.PORT_LIMITED_REMAINDER.value not in _reason_codes(job)
 
 
-@pytest.mark.asyncio
-async def test_enforced_log_line_names_the_reason_and_the_pool(monkeypatch, caplog):
+def test_enforced_log_line_names_the_reason_and_the_pool(monkeypatch, caplog):
     # Arrange — the mitigation for the pay change: the scorer's structured line carries the reason
     # code so Loki / the provider dashboard (DAH-3699) can explain the zero.
     job = _make_job(available_port_count=2, gpu_count=8, rented_gpu_count=4)
     incentive = _build_incentive(job)
-    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
+    monkeypatch.setattr(incentive, "_calculate_rental_share", Mock(return_value=0.1))
 
     # Act
     with caplog.at_level(logging.INFO):
-        await incentive.calculate_mining_scores()
+        incentive.calculate_mining_scores()
 
     # Assert
     breach = _port_floor_breach_lines(caplog)
@@ -263,21 +261,20 @@ def _port_floor_breach_lines(caplog) -> list:
 # ── one port per minimum-size split (owner rule, 26 Oct 2026) ─────────────────
 
 
-async def _score_split(ports, *, gpu_count, rented, min_count=1, spec_extra=None):
+def _score_split(ports, *, gpu_count, rented, min_count=1, spec_extra=None):
     job = _make_job(available_port_count=ports, gpu_count=gpu_count, rented_gpu_count=rented, min_count=min_count)
     job.spec.update(spec_extra or {})
-    incentive = await _score(job)
+    incentive = _score(job)
     return job, incentive
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ports", "paid_gpus"),
     [(8, 8), (7, 7), (MIN_PORT_COUNT, MIN_PORT_COUNT), (MIN_PORT_COUNT - 1, 0)],
 )
-async def test_8x1_remainder_is_paid_one_split_per_free_port(ports, paid_gpus):
+def test_8x1_remainder_is_paid_one_split_per_free_port(ports, paid_gpus):
     # 9 GPUs offered as 1-GPU splits, 1 rented: 8 free splits need 8 free ports for 8 renters.
-    job, incentive = await _score_split(ports, gpu_count=9, rented=1)
+    job, incentive = _score_split(ports, gpu_count=9, rented=1)
 
     assert incentive.unrented_count_by_bucket.get(("H200", 1)) == (paid_gpus or None)
     assert job.gpu_count == 9  # the merged row still reports the whole node
@@ -290,10 +287,9 @@ async def test_8x1_remainder_is_paid_one_split_per_free_port(ports, paid_gpus):
     assert (job.incentive_idle > 0) is (paid_gpus > 0)
 
 
-@pytest.mark.asyncio
-async def test_partial_remainder_is_paid_pro_rata_against_a_fully_ported_twin():
-    full, full_incentive = await _score_split(8, gpu_count=9, rented=1)
-    partial, partial_incentive = await _score_split(7, gpu_count=9, rented=1)
+def test_partial_remainder_is_paid_pro_rata_against_a_fully_ported_twin():
+    full, full_incentive = _score_split(8, gpu_count=9, rented=1)
+    partial, partial_incentive = _score_split(7, gpu_count=9, rented=1)
     key = ("H200", 1)
     assert partial_incentive._weighted_rate_sum_by_bucket[key] == pytest.approx(
         full_incentive._weighted_rate_sum_by_bucket[key] * 7 / 8
@@ -371,25 +367,22 @@ def test_colliding_ports_count_once():
     assert (limited.available_port_count, limited.paid_split_count) == (6, 6)
 
 
-@pytest.mark.asyncio
-async def test_a_first_failed_port_verification_does_not_cost_the_remainder():
+def test_a_first_failed_port_verification_does_not_cost_the_remainder():
     # PortConnectivityCheck marks the first failed verification inside its window; the gate skips it
-    job, incentive = await _score_split(0, gpu_count=9, rented=1, spec_extra={"port_verify_first_miss": True})
+    job, incentive = _score_split(0, gpu_count=9, rented=1, spec_extra={"port_verify_first_miss": True})
     assert incentive.unrented_count_by_bucket.get(("H200", 1)) == 8
     assert ZeroIncentiveReason.PORT_LIMITED_REMAINDER.value not in _reason_codes(job)
 
 
-@pytest.mark.asyncio
-async def test_a_repeated_failed_verification_counts():
-    job, incentive = await _score_split(0, gpu_count=9, rented=1)
+def test_a_repeated_failed_verification_counts():
+    job, incentive = _score_split(0, gpu_count=9, rented=1)
     assert incentive.unrented_count_by_bucket.get(("H200", 1)) is None
     assert _reason_codes(job) == [ZeroIncentiveReason.PORT_LIMITED_REMAINDER.value]
 
 
-@pytest.mark.asyncio
-async def test_partial_log_line_carries_the_split_counts(caplog):
+def test_partial_log_line_carries_the_split_counts(caplog):
     with caplog.at_level(logging.INFO):
-        await _score_split(5, gpu_count=9, rented=1)
+        _score_split(5, gpu_count=9, rented=1)
     breach = _port_floor_breach_lines(caplog)
     assert len(breach) == 1
     extra = breach[0].extra
@@ -398,19 +391,17 @@ async def test_partial_log_line_carries_the_split_counts(caplog):
     assert extra["pool"] == "rental_partial"
 
 
-@pytest.mark.asyncio
-async def test_a_deferred_cycle_names_the_deferral_not_too_few_ports():
+def test_a_deferred_cycle_names_the_deferral_not_too_few_ports():
     # the prod case: 3 free one-GPU splits listed on 300 ports, a port check deferred for disk pressure,
     # idle pay counted from the filler's 2 ports (DAH-5851). The node's ports are not short.
-    job, _ = await _score_split(300, gpu_count=8, rented=5, spec_extra={"deferred_idle_pay_port_count": 2})
+    job, _ = _score_split(300, gpu_count=8, rented=5, spec_extra={"deferred_idle_pay_port_count": 2})
     assert _reason_codes(job) == [ZeroIncentiveReason.PORT_CHECK_DEFERRED_REMAINDER.value]
     assert "still being flushed to the Docker filesystem" in job.zero_incentive_reasons[0].message_for_miner
 
 
-@pytest.mark.asyncio
-async def test_a_cycle_deferred_for_no_test_container_tells_the_provider_that_cause():
+def test_a_cycle_deferred_for_no_test_container_tells_the_provider_that_cause():
     # DAH-7833 QA scenario 3: a hung container start with a normal disk reading must not be told as disk pressure
-    job, _ = await _score_split(
+    job, _ = _score_split(
         300,
         gpu_count=8,
         rented=5,
@@ -422,8 +413,7 @@ async def test_a_cycle_deferred_for_no_test_container_tells_the_provider_that_ca
     assert "flushed" not in message
 
 
-@pytest.mark.asyncio
-async def test_a_deferred_cycle_on_a_node_short_of_ports_stays_port_limited():
+def test_a_deferred_cycle_on_a_node_short_of_ports_stays_port_limited():
     # the last completed check itself found too few ports: that is the node's ports, deferral or not
-    job, _ = await _score_split(2, gpu_count=8, rented=5, spec_extra={"deferred_idle_pay_port_count": 1})
+    job, _ = _score_split(2, gpu_count=8, rented=5, spec_extra={"deferred_idle_pay_port_count": 1})
     assert _reason_codes(job) == [ZeroIncentiveReason.PORT_LIMITED_REMAINDER.value]

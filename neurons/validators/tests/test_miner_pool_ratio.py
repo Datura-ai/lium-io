@@ -11,9 +11,11 @@ import pytest
 import incentive.price_provider as price_provider_module
 from clients.subtensor_client import SubtensorClient
 from incentive.config import IncentiveConfig
+from incentive.policy import ScoringPolicy
 from incentive.price_provider import PriceProvider
 from incentive.rental_price import RentalPriceIncentive
 from services.const import SECONDS_PER_BLOCK, TEMPO
+from tests.helpers import scoring_rates
 
 TAO_PRICE = 400.0
 ALPHA_RATE = 0.01
@@ -48,10 +50,13 @@ def provider():
     return provider
 
 
-def _incentive(provider):
-    incentive = RentalPriceIncentive(IncentiveConfig(), AsyncMock(), {}, {})
-    incentive.price_provider = provider
-    return incentive
+async def _incentive(provider):
+    rates = scoring_rates(
+        tao_price=await provider.get_tao_price(),
+        alpha_rate=await provider.get_alpha_rate(),
+        miner_pool_ratio=await provider.get_miner_pool_ratio(),
+    )
+    return RentalPriceIncentive(IncentiveConfig(), rates, {}, {}, policy=ScoringPolicy.current())
 
 
 def test_the_miner_pool_is_the_emission_per_incentive_of_pure_miners_over_tempo():
@@ -61,9 +66,9 @@ def test_the_miner_pool_is_the_emission_per_incentive_of_pure_miners_over_tempo(
 
 @pytest.mark.asyncio
 async def test_the_rental_share_uses_the_chain_miner_pool_not_one_half(provider):
-    incentive = _incentive(provider)
+    incentive = await _incentive(provider)
 
-    share = await incentive._calculate_rental_share(10.0)
+    share = incentive._calculate_rental_share(10.0)
 
     epoch_emission = TEMPO * TAO_PRICE * ALPHA_RATE
     assert share == pytest.approx(10.0 * TEMPO * SECONDS_PER_BLOCK / 3600 / 0.455 / epoch_emission)
@@ -94,8 +99,8 @@ async def test_a_failed_read_keeps_the_last_good_pool_two_hours_then_scores_noth
 
     now[0] += 3601
     assert await provider.get_miner_pool_ratio() is None
-    incentive = _incentive(provider)
-    assert await incentive._calculate_rental_share(10.0) == 0.0
+    incentive = await _incentive(provider)
+    assert incentive._calculate_rental_share(10.0) == 0.0
     # price_missing: the validator loop adds nothing this cycle and keeps the weights it has
     assert incentive.price_missing
 
@@ -103,9 +108,9 @@ async def test_a_failed_read_keeps_the_last_good_pool_two_hours_then_scores_noth
 @pytest.mark.asyncio
 async def test_a_refused_read_with_no_earlier_value_scores_nothing(provider):
     provider.subtensor_client.get_metagraph.return_value = _metagraph(second_miner_pool=POOL_PER_EPOCH * 1.1)
-    incentive = _incentive(provider)
+    incentive = await _incentive(provider)
 
-    assert await incentive._calculate_rental_share(10.0) == 0.0
+    assert incentive._calculate_rental_share(10.0) == 0.0
     assert incentive.price_missing
     assert incentive.miner_pool_ratio is None
 
@@ -135,10 +140,9 @@ class _SyncWebsocket:
                 self._busy = False
 
 
-def _validator_side_provider(socket):
-    # the main validator's client: chain reads run on the event loop (not the connector's thread mode)
+def _validator_side_provider(socket, chain_reads_in_thread: bool):
     client = SubtensorClient.__new__(SubtensorClient)
-    client._chain_reads_in_thread = False
+    client._chain_reads_in_thread = chain_reads_in_thread
     client._chain_read_lock = asyncio.Lock()
     client.get_metagraph = lambda: socket.read(_metagraph(), seconds=0.2)
     with patch("incentive.price_provider.SubtensorClient") as client_cls:
@@ -149,29 +153,27 @@ def _validator_side_provider(socket):
     return provider
 
 
-async def _scored_cycle(overlap: bool):
+async def _scored_cycle(chain_reads_in_thread: bool, overlap: bool):
     socket = _SyncWebsocket()
-    incentive = _incentive(_validator_side_provider(socket))
+    provider = _validator_side_provider(socket, chain_reads_in_thread)
 
     async def background_refresh():
-        # the warm-up's miner refresh, a sync read on the loop, starting while the pool read is in flight
         await asyncio.sleep(0.05)
-        return socket.read("miners")
+        return await provider.subtensor_client.run_chain_read(socket.read, "miners")
 
     if overlap:
-        share, _ = await asyncio.gather(
-            incentive._calculate_rental_share(10.0), background_refresh(), return_exceptions=True
-        )
+        incentive, _ = await asyncio.gather(_incentive(provider), background_refresh())
     else:
-        share = await incentive._calculate_rental_share(10.0)
+        incentive = await _incentive(provider)
         await background_refresh()
-    return share, incentive
+    return incentive._calculate_rental_share(10.0), incentive
 
 
 @pytest.mark.asyncio
-async def test_a_pool_read_overlapping_the_background_refresh_still_scores_the_cycle():
-    sequential_share, sequential = await _scored_cycle(overlap=False)
-    overlap_share, overlapped = await _scored_cycle(overlap=True)
+@pytest.mark.parametrize("chain_reads_in_thread", [False, True])
+async def test_a_pool_read_overlapping_the_background_refresh_still_scores_the_cycle(chain_reads_in_thread):
+    sequential_share, sequential = await _scored_cycle(chain_reads_in_thread, overlap=False)
+    overlap_share, overlapped = await _scored_cycle(chain_reads_in_thread, overlap=True)
 
     assert not sequential.price_missing
     # the overlap scores the same cycle with the same weights: no ConcurrencyError, no price_missing

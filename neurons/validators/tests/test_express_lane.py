@@ -1373,6 +1373,25 @@ async def test_a_first_pass_the_rollout_explains_is_left_to_the_cycle_not_publis
         harness.miner_service.publish_machine_specs.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_a_run_the_validators_redis_ended_is_left_to_the_cycle_not_published_as_a_zero(monkeypatch, wallet):
+    """DAH-5805: the cycle withholds a run its own Redis ended; the lane publishes no zero for it either."""
+    from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
+
+    node = str(uuid4())
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(node)]}, [_Neuron("miner-a")])
+
+    def redis_ended(payload, executor_id):
+        result = _job_result(executor_id, score=0.0)
+        result.failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
+        return {"miner_hotkey": "miner-a", "miner_coldkey": "c", "results": [result]}
+
+    harness.job_for = redis_ended
+    assert await harness.tick_and_settle() == 1
+
+    harness.miner_service.publish_machine_specs.assert_not_awaited()
+    assert node in harness.lane._left_to_cycle and node not in harness.lane._pending
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pushed_mid_cycle", [True, False])

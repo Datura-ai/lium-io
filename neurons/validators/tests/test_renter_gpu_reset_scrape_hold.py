@@ -15,7 +15,9 @@ import pytest
 import redis.asyncio as aioredis
 from payload_models.payloads import GpuResetErrorCode, ResetPodGpuRequest
 from incentive.config import IncentiveConfig
+from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
+from tests.helpers import scoring_rates
 from services.docker_service import DockerService
 from core.config import settings
 from core.validator import specs_to_publish
@@ -296,7 +298,7 @@ async def test_a_carried_split_node_keeps_only_its_rented_gpus_in_the_mining_poo
     [carried] = job_results[RENTAL_OWNER]
     assert carried.carried_for_renter_gpu_reset is True
     assert (carried.is_rented, carried.gpu_count, carried.rented_gpu_count) == (True, 8, 4)
-    incentive = RentalPriceIncentive(IncentiveConfig(), AsyncMock(), job_results, {"NVIDIA H200": 8})
+    incentive = RentalPriceIncentive(IncentiveConfig(), scoring_rates(), job_results, {"NVIDIA H200": 8}, policy=ScoringPolicy.current())
     incentive._expand_partially_rented_split_results()
     assert [(result.is_rented, result.gpu_count) for result in job_results[RENTAL_OWNER]] == [(True, 4), (False, 4)]
 
@@ -559,18 +561,21 @@ async def test_an_idle_node_the_task_had_no_time_to_probe_keeps_its_last_score_o
 
 @pytest.mark.asyncio
 async def test_an_idle_pass_is_kept_as_it_was_before_scoring_set_its_flags():
-    """F-69: scoring sets flags on the cycle's own result after it is kept, so the kept pass is a copy taken then,
-    as the rented pass's Redis copy is: a later no-time cycle never carries the earlier cycle's Spot eligibility."""
+    """A later cycle must never carry the previous cycle's Spot eligibility or incentive logs."""
     service = _redis_service()
     idle = _idle_scored("node-idle")
+    idle.spec = {"gpu": {"details": [{"name": "H100"}]}}
     await remember_rented_scored_results({"5Miner": [idle]}, service, job_block=PREV_BLOCK)
-    idle.spot_pay_candidate = True  # what the incentive engine does to the cycle's result after it is kept
+    idle.spot_pay_candidate = True
+    idle.incentive_logs.append("previous cycle")
 
     kept, _ = await _carry_then_withhold(service, [_no_task_time("node-idle")], rented_executor_ids=frozenset())
 
     [carried] = kept["5Miner"]
     assert carried.carried_for_renter_gpu_reset is True
     assert carried.spot_pay_candidate is False
+    assert "previous cycle" not in carried.incentive_logs
+    assert carried.spec is idle.spec
 
 
 @pytest.mark.asyncio
