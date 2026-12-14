@@ -8,7 +8,7 @@ GPUs have higher caps to accommodate larger deployments.
 
 from dataclasses import dataclass
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from lium_core.shared_config.defaults import DEFAULT_SHARED_CONFIG
 
 
@@ -474,6 +474,7 @@ class IncentiveConfig(BaseModel):
     def validate_max_unrented_gpus(
         cls,
         v: dict[str, dict[int, int]],
+        info: ValidationInfo,
     ) -> dict[str, dict[int, int]]:
         """Every value must be a `dict[int, int]` with positive bucket keys and
         non-negative integer caps. An empty dict is allowed (opts out of subsidy).
@@ -484,6 +485,9 @@ class IncentiveConfig(BaseModel):
                     f"max_unrented_gpus[{gpu_type!r}] must be dict[int, int], got: {cap!r}"
                 )
             for bucket, bucket_cap in cap.items():
+                # JSON object keys are strings. Only accept the canonical spelling of an integer.
+                if info.mode == "json" and isinstance(bucket, str) and bucket == str(int(bucket)):
+                    bucket = int(bucket)
                 if not isinstance(bucket, int) or isinstance(bucket, bool) or bucket <= 0:
                     raise ValueError(
                         f"max_unrented_gpus[{gpu_type!r}] bucket key must be positive int, "

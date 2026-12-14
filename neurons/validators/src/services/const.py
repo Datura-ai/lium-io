@@ -185,7 +185,6 @@ BATCH_HEALTH_CHECK_TIMEOUT = 10  # seconds to wait for batch verifier to become 
 # Rental Price Incentive Constants
 TEMPO = 360  # blocks per epoch (from subtensor)
 SECONDS_PER_BLOCK = 12  # seconds per block
-FIXED_RATIO = 0.50  # miners' share of subnet emission; converts USD pay to emission share
 
 DOCKER_DIND_IMAGE = "daturaai/dind:0.0.3"
 # DAH-5863: 0.0.3 is amd64 only. 0.0.4 holds the same amd64 image plus an arm64 one; only an aarch64 host takes it,

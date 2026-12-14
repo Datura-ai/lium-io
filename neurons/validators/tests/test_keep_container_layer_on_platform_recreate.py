@@ -252,7 +252,7 @@ async def test_no_commit_without_room_for_it_beside_the_neighbours_grants(svc, m
     # review: no free-space check before the commit; a neighbour may still write 10 GiB of its 30 GiB cap
     payload = _edit_payload(keep_container_layer=True)
     ssh = _ssh_recording()
-    _keep_layer_host(ssh, payload, written=4 * GIB, free=13 * GIB, layers=f"/pod_neighbour 30G {20 * GIB} \n")
+    _keep_layer_host(ssh, payload, written=4 * GIB, free=13 * GIB, layers=f"/pod_neighbour n1 true no 30G {20 * GIB} \n")
 
     result = await _refused(svc, monkeypatch, payload, ssh)
 
@@ -263,11 +263,11 @@ def test_the_pods_parked_container_and_kept_copies_are_not_counted_as_neighbours
     # review (2708, 11 Dec): the parked kept_unmounted_<pod>_<ts> and an older kept copy added their unused cap again
     pod = "pod_abc"
     listing = (
-        f"/{pod} 200G {10 * GIB} \n"
-        f"/kept_unmounted_abc_1700000123 200G {10 * GIB} \n"
-        f"/kept_unmounted_abc_1690000000 200G {GIB} \n"
-        f"/kept_unmounted_abcd_1690000000 50G {GIB} \n"
-        f"/pod_b 100G {60 * GIB} \n"
+        f"/{pod} c1 true no 200G {10 * GIB} \n"
+        f"/kept_unmounted_abc_1700000123 c2 false no 200G {10 * GIB} \n"
+        f"/kept_unmounted_abc_1690000000 c3 false no 200G {GIB} \n"
+        f"/kept_unmounted_abcd_1690000000 c4 false no 50G {GIB} \n"
+        f"/pod_b c5 true no 100G {60 * GIB} \n"
     )
 
     # another pod whose id starts the same is a neighbour; only pod_b and that one's unwritten caps count

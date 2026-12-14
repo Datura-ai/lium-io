@@ -13,7 +13,7 @@ WORKDIR /app
 # DAH-7307: every prod build of this file passes PROTOCOL_RELEASE_GATE=1 (docker_build.sh for latest, the deployment's
 # prod stack), so a validator on a newer protocol than the prod backend fails to build; staging and dev pass nothing
 ARG PROTOCOL_RELEASE_GATE=0
-COPY protocol_release_gate.py validator_protocol backend_protocol_in_prod ./
+COPY protocol_release_gate.py validator_protocol backend_protocol_in_prod unreleased_protocol_changes ./
 RUN if [ "$PROTOCOL_RELEASE_GATE" = "1" ]; then python3 protocol_release_gate.py; fi
 
 # pdm[locked]: pdm's own dependency pins; plain pdm took hishel 2.0.0, which crashes `pdm install` (DAH-5825)

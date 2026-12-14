@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import redis.exceptions
 from datura.requests.miner_requests import ExecutorSSHInfo
+from incentive.rates import ScoringRates
 from neurons.validators.src.protocol.vc_protocol.compute_requests import (
     FillerRunActiveResponse,
     PodRentalActiveResponse,
@@ -20,6 +21,25 @@ from neurons.validators.src.services.task.pipeline import (
     ContextServices,
     ContextState,
 )
+
+
+def scoring_rates(
+    gpu_portions: dict[str, float] | None = None,
+    *,
+    tao_price: float | None = 500.0,
+    alpha_rate: float | None = 0.5,
+    miner_pool_ratio: float | None = 0.5,
+    referral_weights: dict[str, float] | None = None,
+    uptime_minutes: dict[str, int] | None = None,
+) -> ScoringRates:
+    return ScoringRates(
+        gpu_portions=gpu_portions or {},
+        uptime_minutes=uptime_minutes or {},
+        tao_price=tao_price,
+        alpha_rate=alpha_rate,
+        miner_pool_ratio=miner_pool_ratio,
+        referral_weights=referral_weights or {},
+    )
 
 
 def _definition_name(node: ast.stmt) -> str:
@@ -169,13 +189,16 @@ class FakeRedis:
         self.recheck_requests.append(executor_id)
         return True
 
-    async def set(self, key: str, value: str, ex: int | None = None):
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
         self._touch()
         if isinstance(ex, float):
             raise redis.exceptions.DataError("ex must be datetime.timedelta or int")  # as redis-py does
         self._set_hook(key)
+        if nx and key in self.store:
+            return False
         self.store[key] = value
         self.ttl[key] = ex
+        return True
 
     async def pttl(self, key: str) -> int:
         self._touch()
