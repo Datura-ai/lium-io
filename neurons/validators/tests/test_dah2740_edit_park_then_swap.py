@@ -1597,15 +1597,17 @@ async def test_a_mounted_pod_whose_volume_can_be_mounted_again_is_parked(answer)
 
 @pytest.mark.asyncio
 async def test_a_volume_check_that_cannot_be_read_leaves_the_pod_as_it_was():
-    from services.docker_service import _EditSwap
+    from services.docker_service import EncryptedVolumeNotRemountable, _EditSwap
 
     ssh = _mounted_pod(_ssh_result(exit_status=124))
     swap = _EditSwap(ssh, "pod_abc", {})
     swap.plaintext_path = "/root"
 
-    with pytest.raises(Exception, match="encrypted volume could not be checked; the pod was left as it was"):
+    with pytest.raises(EncryptedVolumeNotRemountable) as refused:
         await swap.park()
 
+    assert "gocryptfs.conf and gocryptfs.diriv could not be checked" in refused.value.renter_sentence
+    assert "your running pod was left untouched" in refused.value.renter_sentence
     assert _docker(ssh.commands, "stop") == []
 
 
@@ -1623,54 +1625,45 @@ async def test_the_refused_edit_tells_the_renter_which_file_is_missing(svc, monk
     assert _docker(ssh.commands, "stop") == []
 
 
-_NOT_FOUND = "Error response from daemon: Could not find the file /lium-cipher/$f in container pod"
 _BOTH = {"gocryptfs.conf": "file", "gocryptfs.diriv": "file"}
 
 
 @pytest.mark.parametrize(
-    ("cipher_dir", "cp_error", "tar_format", "expected"),
+    ("cipher_dir", "pid", "expected"),
     [
-        (_BOTH, "", "", (0, "missing:")),
-        ({"gocryptfs.diriv": "file"}, "", "", (0, "missing: gocryptfs.conf")),
-        ({"gocryptfs.conf": "file"}, "", "", (0, "missing: gocryptfs.diriv")),
-        # a link to nothing copies fine as a link; gocryptfs follows it at mount and finds no file
-        ({**_BOTH, "gocryptfs.conf": "dangling"}, "", "", (0, "missing: gocryptfs.conf")),
-        # a directory (or a link to one) copies fine too; gocryptfs cannot read it as its file
-        ({**_BOTH, "gocryptfs.conf": "dir"}, "", "", (0, "missing: gocryptfs.conf")),
-        ({**_BOTH, "gocryptfs.diriv": "dir_link"}, "", "", (0, "missing: gocryptfs.diriv")),
-        # Go's tar writer may lead with PAX headers: the entry is read from the listing, not a fixed header byte
-        (_BOTH, "", "--format=pax", (0, "missing:")),
-        ({**_BOTH, "gocryptfs.conf": "dir"}, "", "--format=pax", (0, "missing: gocryptfs.conf")),
-        # Docker CLIs before 20.10 print "No such container:path" instead of the daemon's "Could not find the file"
-        (_BOTH, "Error: No such container:path: pod_abc:/lium-cipher/gocryptfs.conf", "", (0, "missing: gocryptfs.conf gocryptfs.diriv")),
-        # any other error is no answer: the park refuses as unchecked, never as missing
-        (_BOTH, "Error response from daemon: dial unix docker.sock: connect: timed out", "", (4, "")),
+        # a sysbox pod with a volume at /var/lib/docker, as on a real host: every `docker cp` from it fails
+        (_BOTH, "4242", (0, "missing:")),
+        ({"gocryptfs.diriv": "file"}, "4242", (0, "missing: gocryptfs.conf")),
+        ({"gocryptfs.conf": "file"}, "4242", (0, "missing: gocryptfs.diriv")),
+        # gocryptfs cannot read a directory as its file
+        ({**_BOTH, "gocryptfs.conf": "dir"}, "4242", (0, "missing: gocryptfs.conf")),
+        # a link would resolve against the host's root, not the pod's: no answer, the park refuses as unchecked
+        ({**_BOTH, "gocryptfs.conf": "dangling"}, "4242", (4, "")),
+        ({**_BOTH, "gocryptfs.diriv": "dir_link"}, "4242", (4, "")),
+        # a stopped pod has no root to read
+        (_BOTH, "0", (4, "")),
     ],
     ids=[
         "both_present",
         "conf_missing",
         "diriv_missing",
-        "dangling_conf_link",
         "conf_is_directory",
+        "dangling_conf_link",
         "diriv_is_link_to_directory",
-        "pax_both_present",
-        "pax_conf_is_directory",
-        "old_cli_wording",
-        "other_error",
+        "stopped",
     ],
 )
 def test_the_volume_check_reads_the_files_from_the_host_without_starting_anything_in_the_pod(
-    tmp_path, cipher_dir, cp_error, tar_format, expected
+    tmp_path, cipher_dir, pid, expected
 ):
-    # run against a docker stand-in over a real ciphertext dir: `docker cp` streams it with tar like dockerd (-L follows
-    # links, a path that is not there answers "Could not find the file"), and `docker exec` fails the way it does on a
-    # paused or pids-exhausted pod
+    # run against a docker stand-in that answers like dockerd 29 for a sysbox pod with a /var/lib/docker volume, over a
+    # real ciphertext dir at the pod's /proc/<pid>/root; `docker exec` fails the way it does on a paused pod
     import subprocess
 
     from services.docker_service import _encrypted_volume_files_check
 
-    root = tmp_path / "lium-cipher"
-    root.mkdir()
+    root = tmp_path / "proc" / pid / "root" / "lium-cipher"
+    root.mkdir(parents=True)
     for name, kind in cipher_dir.items():
         if kind == "file":
             (root / name).write_bytes(b"x")
@@ -1685,84 +1678,22 @@ def test_the_volume_check_reads_the_files_from_the_host_without_starting_anythin
     fake.write_text(
         "#!/bin/sh\n"
         'case "$1" in\n'
-        "  inspect) echo /lium-cipher ;;\n"
-        '  cp) if [ "$2" = -L ]; then h=-h; src=$3; else h=; src=$2; fi; f=${src##*/}\n'
-        + (f'      echo "{cp_error}" >&2; exit 1\n' if cp_error else "")
-        + f'      [ -e "{root}/$f" ] || {{ [ -z "$h" ] && [ -L "{root}/$f" ]; }} || {{ echo "{_NOT_FOUND}" >&2; exit 1; }}\n'
-        f'      tar $h {tar_format} -cf - -C "{root}" "$f" ;;\n'
+        f'  inspect) case "$3" in *Pid*) echo {pid} ;; *) echo /lium-cipher ;; esac ;;\n'
+        '  cp) echo "Error response from daemon: mkdirat var/lib/docker: file exists" >&2; exit 1 ;;\n'
         '  exec) echo "cannot exec in a paused container" >&2; exit 1 ;;\n'
         "esac\n"
     )
     fake.chmod(0o755)
+    cmd = _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", str(fake))
 
     done = subprocess.run(
-        ["sh", "-c", _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", str(fake))],
+        ["sh", "-c", cmd.replace("/proc/$p/root", f"{tmp_path}/proc/$p/root")],
         capture_output=True,
         text=True,
         timeout=10,
     )
 
     assert (done.returncode, done.stdout.strip()) == expected
-
-
-@pytest.mark.parametrize("cp_exit", [1, 0], ids=["copy_fails_silently", "archive_cut_short"])
-def test_a_volume_copy_cut_after_its_first_header_is_no_answer(tmp_path, cp_exit):
-    # the first entry lists fine from a cut archive, so only the copy's or the listing's status can tell it apart
-    import subprocess
-
-    from services.docker_service import _encrypted_volume_files_check
-
-    root = tmp_path / "lium-cipher"
-    root.mkdir()
-    for name in _BOTH:
-        (root / name).write_bytes(b"x")
-    fake = tmp_path / "docker"
-    fake.write_text(
-        "#!/bin/sh\n"
-        'case "$1" in\n'
-        "  inspect) echo /lium-cipher ;;\n"
-        f'  cp) f=${{3##*/}}; tar -cf - -C "{root}" "$f" | head -c 512; exit {cp_exit} ;;\n'
-        "esac\n"
-    )
-    fake.chmod(0o755)
-    cmd = _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", str(fake))
-
-    done = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
-
-    assert (done.returncode, done.stdout.strip()) == (4, "")
-
-
-def test_the_volume_check_keeps_only_the_first_listing_line_of_a_large_directory(tmp_path):
-    # the host shell must not hold a directory's whole listing: one line decides, the rest is read and dropped
-    import subprocess
-
-    from services.docker_service import _encrypted_volume_files_check
-
-    root = tmp_path / "lium-cipher"
-    root.mkdir()
-    (root / "gocryptfs.conf").write_bytes(b"x")
-    (root / "gocryptfs.diriv").mkdir()
-    for i in range(3000):
-        (root / "gocryptfs.diriv" / f"e{i}").write_bytes(b"")
-    fake = tmp_path / "docker"
-    fake.write_text(
-        "#!/bin/sh\n"
-        'case "$1" in\n'
-        "  inspect) echo /lium-cipher ;;\n"
-        f'  cp) f=${{3##*/}}; tar -h -cf - -C "{root}" "$f" ;;\n'
-        "esac\n"
-    )
-    fake.chmod(0o755)
-    cmd = _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", str(fake))
-
-    done = subprocess.run(
-        ["sh", "-c", cmd.replace('echo "$r"', "echo \"$r\"; printf '%s\\n' \"$l\" | wc -l")],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
-    assert (done.returncode, done.stdout.split()) == (0, ["missing:", "gocryptfs.diriv", "1"])
 
 
 def test_the_volume_check_reads_both_files_only_on_a_pod_with_the_cipher_mount():
@@ -1772,7 +1703,8 @@ def test_the_volume_check_reads_both_files_only_on_a_pod_with_the_cipher_mount()
 
     assert "grep -qxF /lium-cipher || { echo plain; exit 0; }" in cmd
     assert "docker exec" not in cmd
-    assert "/usr/bin/docker cp -L pod_abc:/lium-cipher/$f -" in cmd
+    assert "docker cp" not in cmd
+    assert "d=/proc/$p/root/lium-cipher" in cmd
     assert "gocryptfs.conf gocryptfs.diriv" in cmd
 
 

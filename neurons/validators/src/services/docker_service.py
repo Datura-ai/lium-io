@@ -2364,37 +2364,35 @@ class _ParkedLayerUnreadable(Exception):
 
 class EncryptedVolumeNotRemountable(Exception):
     """The running pod's encrypted volume lacks a file gocryptfs reads only at mount: once an edit or reboot stopped the
-    pod, neither the replacement nor the undo could mount it again, so the park refuses first. ``renter_sentence`` is
-    the wire `msg`, like ContainerKilledDuringBootstrap's."""
+    pod, neither the replacement nor the undo could mount it again, so the park refuses first. ``missing`` None: those
+    files could not be checked. ``renter_sentence`` is the wire `msg`, like ContainerKilledDuringBootstrap's."""
 
-    def __init__(self, missing: list[str]):
+    def __init__(self, missing: list[str] | None):
         self.renter_sentence = (
             f"This pod's encrypted volume is missing {' and '.join(missing)}, so it could not be mounted again after a "
             "restart. The edit or reboot was refused and your running pod was left untouched"
+            if missing
+            else "This pod's encrypted volume files gocryptfs.conf and gocryptfs.diriv could not be checked, so it was "
+            "not restarted. The edit or reboot was refused and your running pod was left untouched"
         )
         super().__init__(f"[park_current_container] {self.renter_sentence}")
 
 
 def _encrypted_volume_files_check(container: str) -> str:
     """Prints `plain` for a pod without an encrypted volume, else `missing:` followed by the files a remount needs that
-    are gone from the running pod's ciphertext dir (none: nothing after the colon). Read through dockerd (`docker cp`),
-    so nothing starts inside the pod: a paused pod, one at its pids or memory limit, or one with a broken shell is still
-    checked."""
+    are gone from the running pod's ciphertext dir (none: nothing after the colon). Read from the host through the
+    pod's /proc/<pid>/root, so nothing starts inside the pod: a paused pod, one at its pids or memory limit, or one with
+    a broken shell is still checked. Not `docker cp`: dockerd refuses every copy from a sysbox pod with a volume at
+    /var/lib/docker ("mkdirat var/lib/docker: file exists"), so a healthy pod read as unknown."""
     name = shlex.quote(container)
     return (
         f"m=$(/usr/bin/docker inspect --format '{{{{range .Mounts}}}}{{{{println .Destination}}}}{{{{end}}}}' {name}) "
         f"|| exit 3; printf '%s\\n' \"$m\" | grep -qxF {_LIUM_CIPHER_MOUNT} || {{ echo plain; exit 0; }}; "
-        "e=$(mktemp) || exit 4; trap 'rm -f \"$e\"' EXIT; r=missing:; for f in gocryptfs.conf gocryptfs.diriv; do "
-        # -L: gocryptfs follows a link at mount, so a link to nothing is a missing file. The stream is a tar (with PAX
-        # headers when Go needs them): tar lists it, and gocryptfs reads only a regular file ('-' starting the listing's
-        # first entry). awk reads the whole listing but keeps only that entry: a directory's copy is drained, never cut
-        # short (a broken pipe), and the host shell holds one line however many entries the pod put there. A failed copy
-        # or listing marks the error file: an archive cut short still lists its first entry
-        f"l=$({{ /usr/bin/docker cp -L {name}:{_LIUM_CIPHER_MOUNT}/$f - 2>\"$e\" || echo cp >> \"$e\"; }} "
-        "| { tar -tvf - 2>/dev/null || echo tar >> \"$e\"; } | awk 'NR == 1'); "
-        "if grep -qe 'Could not find the file' -e 'No such container:path' \"$e\"; then r=\"$r $f\"; "
-        "elif [ -s \"$e\" ] || [ -z \"$l\" ]; then exit 4; "
-        "else case \"$l\" in -*) ;; *) r=\"$r $f\";; esac; fi; done; echo \"$r\""
+        f"p=$(/usr/bin/docker inspect --format '{{{{.State.Pid}}}}' {name}) || exit 3; d=/proc/$p/root{_LIUM_CIPHER_MOUNT}; "
+        # a link would resolve against the host's root here, not the pod's: one the check cannot follow is unknown
+        "{ [ \"$p\" != 0 ] && [ -d \"$d\" ] && [ ! -L \"$d\" ]; } || exit 4; r=missing:; "
+        "for f in gocryptfs.conf gocryptfs.diriv; do [ -L \"$d/$f\" ] && exit 4; [ -f \"$d/$f\" ] || r=\"$r $f\"; done; "
+        "echo \"$r\""
     )
 
 
@@ -2693,9 +2691,7 @@ class _EditSwap:
         if out == "plain":
             return
         if not out.startswith("missing:"):
-            raise Exception(
-                "[park_current_container] the pod's encrypted volume could not be checked; the pod was left as it was"
-            )
+            raise EncryptedVolumeNotRemountable(None)
         missing = out.removeprefix("missing:").split()
         if missing:
             raise EncryptedVolumeNotRemountable(missing)
