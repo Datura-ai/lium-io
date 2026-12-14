@@ -215,16 +215,18 @@ async def test_cgroup_written_directly_is_seen(context_factory, cgroup_cpuset, c
     assert result.passed is (not findings)
 
 
-# A rental created with no swap (Memory == MemorySwap) gets memory.swap.max 0 at create; a host that raises it on the
-# pod's cgroup or any parent lets the pod swap (swap is charged up the tree), so every level is read.
+# A rental created with no swap (Memory == MemorySwap) gets memory.swap.max 0 at create. The pod can swap only when
+# every level of its cgroup path allows it (the kernel stops swap at the first 0), so every level is read.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "swap_max, container, findings, reason",
     [
         (";0;0;0", _container(), [], Msg.RESOURCES_OK.reason),
-        (";4294967296;0", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # the pod's own scope
-        (";0;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # a parent slice
-        (";0;0;1", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # any byte above 0
+        (";0;max", _container(), [], Msg.RESOURCES_OK.reason),  # a parent slice reads max on every host; the pod's 0 holds
+        (";4294967296;0", _container(), [], Msg.RESOURCES_OK.reason),  # a parent at 0 stops the pod's raised limit
+        (";4294967296;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # the pod's own scope raised
+        (";max;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),
+        (";1;max;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # any byte above 0 at every level
         (";max", _container(memswap=32 * GIB), [], Msg.RESOURCES_OK.reason),  # created with swap: not judged
         (";max", _container(mem=0, memswap=0), [], Msg.RESOURCES_OK.reason),  # no memory limit recorded
         ("", _container(), [], Msg.RESOURCES_OK.reason),  # cgroup v1 or unreadable: nothing seen, nothing judged

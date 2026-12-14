@@ -38,7 +38,7 @@ MIN_RENTAL_CPU_SHARE = 0.95
 _DEFAULT_CPU_PERIOD_US = 100_000
 # Per init PID: oom_score_adj, then (cgroup v2) the effective cpuset and every cpu.max from the pod's
 # cgroup up to the root, so a host that writes the cgroup directly (not via docker update) is seen too,
-# and every memory.swap.max on that same path (swap is charged up the tree: any level above 0 lets the pod swap).
+# and every memory.swap.max on that same path (the pod can swap only when every level allows it: one 0 on the path stops swap).
 # Then 1 when the host's newest sysbox-fs is gone or younger than the pod's init (it died or restarted under the pod;
 # the newest, as an old one left running beside a restarted one would read as older than the pod),
 # and last the error of one read of the pod's own /proc/sys, which a dead sysbox-fs FUSE mount answers with
@@ -306,8 +306,10 @@ def _with_init(pod: InspectedPod, read: InitReading | None) -> InspectedPod:
 
 
 def _swap_allowed(chain: str) -> bool:
-    """Any memory.swap.max on the pod's cgroup path above 0 ("max" or a byte count); unreadable levels are skipped."""
-    return any(e == "max" or (e.isdigit() and int(e) > 0) for e in (x.strip() for x in chain.split(";")))
+    """Every readable memory.swap.max on the pod's cgroup path above 0 ("max" or a byte count): the kernel stops swap at
+    the first level that is 0, so one 0 anywhere on the path keeps the pod off swap. Unreadable levels are skipped."""
+    levels = [e for e in (x.strip() for x in chain.split(";")) if e == "max" or e.isdigit()]
+    return bool(levels) and all(e == "max" or int(e) > 0 for e in levels)
 
 
 def _cpu_max_cpus(chain: str) -> float | None:
