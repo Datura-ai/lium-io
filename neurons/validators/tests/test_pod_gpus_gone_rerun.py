@@ -112,6 +112,21 @@ async def test_each_wave_check_and_its_rerun_carry_their_own_start(rest_service)
 
 
 @pytest.mark.asyncio
+async def test_each_check_hands_its_own_start_to_the_moved_node_filler_recheck(rest_service):  # noqa: F811
+    # create_task's check_started_at is what the moved-node filler re-check sends the backend; it must be this check's
+    # own start, the same value its report carries, never the batch's answer time
+    rest_service.miner_returns(LISTED)
+    first, rerun = _pod_gpus_gone(LISTED), _job_result(LISTED)
+    _runs(rest_service, first, rerun)
+
+    await request(rest_service, RentedExecutorsResponse(executors={LISTED: rented()}))
+
+    sent = [call.kwargs["check_started_at"] for call in rest_service.task_service.create_task.await_args_list]
+    assert sent == [first.check_started_at, rerun.check_started_at]
+    assert sent[0] < sent[1]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_rerun_is_the_result_not_the_stale_first_one(rest_service):  # noqa: F811
     # DAH-6546: the rerun read every GPU and failed on another check; the stale pod_gpus_gone was published instead
     rest_service.miner_returns(LISTED)
