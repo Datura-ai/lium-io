@@ -574,11 +574,9 @@ class Validator:
         try:
             await self.redis_service.note_default_image_refs(shared_config_image_refs())
         except Exception as exc:
-            logger.warning(
-                _m(
-                    "[sync] default image refs not recorded; a returning default keeps its old window",
-                    extra=get_extra_info({**self.default_extra, "error": str(exc)}),
-                ),
+            self.log.warning(
+                "[sync] default image refs not recorded; a returning default keeps its old window",
+                error=str(exc),
             )
 
     async def open_wave(self, start: WaveStart, first_cycle: bool) -> None:
