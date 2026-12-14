@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import shlex
 import time
@@ -24,6 +25,7 @@ from ..messages import InspectorMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from ..models import ValidationEvent
+from .task_time import task_seconds_left
 from protocol.vc_protocol.compute_requests import RentedPod
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,11 @@ BLIND_STREAK_KEY_PREFIX = "inspector:blind_streak"
 BLIND_STREAK_TTL_SECONDS = 24 * 60 * 60
 # backend questions per round about pod-named containers that are not rented pods
 _MAX_POD_LOOKUPS = 20
+# the whole ownership decision (presence reads and backend lookups) ends within this, and never eats the time the
+# rented-pod checks and scoring after this check need
+_OWNERSHIP_DECISION_SECONDS = 30
+_LATER_CHECKS_RESERVE_SECONDS = 180
+_MIN_OWNERSHIP_DECISION_SECONDS = 1
 
 
 class InspectorRentedCheck:
@@ -312,8 +319,24 @@ async def _off_platform_names(ctx: Context, names: set[str], rented_pods: list[R
     """The pod-named containers shown never to have been a Lium pod on this executor. Both must hold: every rented
     pod here is present under its own name, and the name holds no pod id, or the id is neither a probe this
     validator recorded on the executor nor a pod the backend ever had here. Any missing, failed or unclear answer
-    keeps the finding a provider finding, as without this check; past the first few names nothing more is asked."""
-    if not names or not await _rented_pods_present(ctx, rented_pods):
+    keeps the finding a provider finding, as without this check; past the first few names nothing more is asked.
+    Bounded by the task's remaining time: a decision cut short is no answer, so the findings stay provider findings
+    and the pipeline goes on."""
+    if not names:
+        return set()
+    seconds = min(_OWNERSHIP_DECISION_SECONDS, task_seconds_left(ctx) - _LATER_CHECKS_RESERVE_SECONDS)
+    if seconds < _MIN_OWNERSHIP_DECISION_SECONDS:
+        return set()
+    try:
+        async with asyncio.timeout(seconds):
+            return await _never_lium_pods(ctx, names, rented_pods)
+    except TimeoutError:
+        logger.warning(_m("INSPECTOR_OWNERSHIP_DECISION_TIMED_OUT", extra=get_extra_info(ctx.default_extra)))
+        return set()
+
+
+async def _never_lium_pods(ctx: Context, names: set[str], rented_pods: list[RentedPod]) -> set[str]:
+    if not await _rented_pods_present(ctx, rented_pods):
         return set()
     try:
         recorded = await ctx.services.redis.hgetall(f"{RENTAL_PROBE_PODS_PREFIX}{ctx.executor.uuid}") or {}
@@ -339,18 +362,30 @@ async def _off_platform_names(ctx: Context, names: set[str], rented_pods: list[R
 
 
 async def _rented_pods_present(ctx: Context, rented_pods: list[RentedPod]) -> bool:
-    """True only when `docker inspect` shows every rented pod's container under its own name (and under the id the
-    validator created it with, when the backend recorded one). An unclear answer is not presence."""
+    """True only when `docker inspect` shows every rented pod's container under its own name and under the id the
+    validator created it with. A pod with no recorded id, or an unclear answer, is not presence: a name alone can
+    belong to a replacement container."""
     for pod in rented_pods:
         name = pod.docker_container_name
+        if not pod.container_id:
+            return False
         try:
-            result = await ctx.ssh.run(f"/usr/bin/docker inspect -f '{{{{.Id}}}} {{{{.Name}}}}' {shlex.quote(name)}")
+            process = await ctx.ssh.create_process(
+                f"/usr/bin/docker inspect -f '{{{{.Id}}}} {{{{.Name}}}}' {shlex.quote(name)}"
+            )
         except Exception:
             return False
+        try:
+            result = await process.wait()
+        except Exception:
+            return False
+        finally:
+            # a read cut short by the decision's bound must not leave its channel open on the shared connection
+            process.close()
         fields = str(result.stdout or "").split()
         if result.exit_status != 0 or len(fields) != 2 or fields[1] != f"/{name}":
             return False
-        if pod.container_id and not fields[0].startswith(pod.container_id):
+        if not fields[0].startswith(pod.container_id):
             return False
     return True
 

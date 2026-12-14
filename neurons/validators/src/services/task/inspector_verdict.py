@@ -112,7 +112,7 @@ class VerdictPayload(BaseModel):
     # provider findings that named no container and no rental volume: each one marks every rented
     # pod on the host
     unnamed_findings: int
-    # pod- or volume-named containers that were never a Lium pod (another platform on the host):
+    # pod-named containers that were never a Lium pod (another platform on the host):
     # recorded, never provider findings
     off_platform_containers: list[str] = []
     off_platform_findings: int = 0
@@ -320,12 +320,15 @@ def lium_pod_uuid(name: str) -> str | None:
 
 
 def unmatched_pod_names(findings: list[dict[str, Any]], rented_pod_ids: list[str]) -> set[str]:
-    """The `pod_`/`volume_` names provider findings touch that are not a rented pod of this host."""
+    """The `pod_` container names provider findings touch that are not a rented pod of this host: the only off-platform
+    candidates. A `volume_` name is never one, since Lium's own fillers and pods own volumes under that prefix."""
     rented = set(rented_pod_ids)
     names: set[str] = set()
     for finding in findings:
         name = None if is_platform_origin(finding) else _named_resource(finding)
-        pod_id = pod_id_of(name) if name else None
+        if not name or not unparked_name(name).startswith(POD_CONTAINER_PREFIX):
+            continue
+        pod_id = pod_id_of(name)
         if pod_id is not None and pod_id not in rented:
             names.add(name)
     return names
