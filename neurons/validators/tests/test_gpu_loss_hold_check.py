@@ -971,11 +971,11 @@ def _swapped(context_factory, redis, listed, serials=None):
 
 
 def _withheld(result, fault="cards_withheld") -> bool:
-    # the run's reason is the GPU_LOST every backend prorates on; the withheld event rides along to explain it
+    # the run ends on the withheld reason (a partial report); the pod's lost cards ride along as GPU_LOST
     return (
-        result.event.reason_code == AvailabilityErrorCode.GPU_LOST
+        result.event.reason_code == Msg.CARDS_WITHHELD.reason
         and result.event.what_we_saw["faults"] == [fault]
-        and [event.reason_code for event in result.extra_events] == [Msg.CARDS_WITHHELD.reason]
+        and [event.reason_code for event in result.extra_events] == [AvailabilityErrorCode.GPU_LOST]
         and _fatal(result)
         and not result.passed
         and "clear_verified_job_info" not in result.updates
@@ -986,7 +986,7 @@ def _withheld(result, fault="cards_withheld") -> bool:
 async def test_a_placeholder_set_under_a_pod_is_withheld_not_pod_gpus_gone(context_factory):
     result = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
     assert _withheld(result)
-    assert result.event.event != Msg.POD_GPUS_GONE.event
+    assert result.event.event != Msg.POD_GPUS_GONE.event and not _hidden(result)
     # the pod's lost cards still carry GPU_LOST, so the backend never recreates the pod on them; no pod move rides on it
     (loss,) = availability_errors([*result.extra_events, result.event])
     assert loss.reason_code == AvailabilityErrorCode.GPU_LOST
@@ -1086,15 +1086,23 @@ async def test_an_unread_record_and_a_refusal_report_different_faults(context_fa
 
 
 @pytest.mark.asyncio
-async def test_a_withheld_cycle_reports_only_the_gpu_lost_reason_the_backend_already_prorates_on(context_factory):
-    from neurons.validators.src.services.task.availability import is_partial_report, run_availability_errors
+async def test_a_withheld_cycle_keeps_the_stored_restrictions_it_never_rechecked(context_factory):
+    from neurons.validators.src.services.task.availability import (
+        is_partial_report,
+        list_after_report,
+        run_availability_errors,
+    )
 
     result = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
     assert _withheld(result)
-    # a full report under GPU_LOST, as a pod-gone run's: no reason code a backend without it would drop
-    (entry,) = run_availability_errors(False, [result.event])
-    assert entry["reason_code"] == AvailabilityErrorCode.GPU_LOST
-    assert not is_partial_report(SimpleNamespace(validation_event=result.event, scored_at=None))
+    # the pipeline emits the extra events first, so the run's last event is the withheld one: a partial report
+    sent = run_availability_errors(False, [*result.extra_events, result.event])
+    assert [entry["reason_code"] for entry in sent] == [AvailabilityErrorCode.GPU_LOST]
+    partial = is_partial_report(SimpleNamespace(validation_event=result.event, scored_at=None))
+    assert partial
+    # a restriction stored by an earlier cycle (a GPU details mismatch) stays: this run stopped before rechecking it
+    stored = {"reason_code": "GPU_DETAILS_MISMATCH"}
+    assert stored in list_after_report(sent, [stored], partial)
 
 
 @pytest.mark.asyncio
