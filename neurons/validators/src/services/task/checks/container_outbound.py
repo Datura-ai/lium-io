@@ -77,7 +77,8 @@ def _prospective_bridge(i: int) -> str:
     rental gets, never on the template, which carries no rental. As on the rental path, a missing template is created
     first, so the probe bridge takes the subnet a rental's own bridge would, not the template's. Leftovers of a dropped
     session are removed first (a bridge still in use refuses removal). Sets $net to it and names the reading
-    lium-rentals; a bridge that cannot be made leaves the default bridge, a reading that judges nothing."""
+    lium-rentals; a template still missing after its create, or a bridge that cannot be made, leaves the default
+    bridge, a reading that judges nothing."""
     options = " ".join(f"-o {shlex.quote(f'{k}={v}')}" for k, v in RENTAL_NETWORK_OPTIONS.items())
     template_labels = " ".join(f"--label {shlex.quote(f'{k}={v}')}" for k, v in RENTAL_NETWORK_LABELS.items())
     mtu_format = shlex.quote('{{index .Options "' + RENTAL_NETWORK_MTU_OPTION + '"}}')
@@ -86,11 +87,13 @@ def _prospective_bridge(i: int) -> str:
         f">/dev/null 2>&1; pnet=lium-outbound-net-$$-{i}; "
         f"/usr/bin/docker network inspect {RENTAL_NETWORK_NAME} >/dev/null 2>&1 || /usr/bin/docker network create "
         f"--driver bridge {options} {template_labels} {RENTAL_NETWORK_NAME} >/dev/null 2>&1; "
-        f"mtu=$(/usr/bin/docker network inspect -f {mtu_format} {RENTAL_NETWORK_NAME} 2>/dev/null); "
-        "case \"$mtu\" in ''|*[!0-9]*) mtu=;; esac; net=bridge; shown=bridge; "
+        "net=bridge; shown=bridge; "
+        # only once the template exists: a probe bridge beside a missing one could take the template's subnet
+        f"if mtu=$(/usr/bin/docker network inspect -f {mtu_format} {RENTAL_NETWORK_NAME} 2>/dev/null); then "
+        "case \"$mtu\" in ''|*[!0-9]*) mtu=;; esac; "
         f"/usr/bin/docker network create --driver bridge {options} "
         f"${{mtu:+-o {RENTAL_NETWORK_MTU_OPTION}=$mtu}} --label {_PROBE_BRIDGE_LABEL} \"$pnet\" >/dev/null 2>&1 "
-        f"&& {{ net=$pnet; shown={RENTAL_NETWORK_NAME}; }}; "
+        f"&& {{ net=$pnet; shown={RENTAL_NETWORK_NAME}; }}; fi; "
     )
 
 
