@@ -59,13 +59,12 @@ def test_on_mode_counts_the_branch_floor_as_the_minimum(monkeypatch):
     assert get_min_driver_multiplier("580.95.05", is_rented=True) == 1.0
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("enforced", [True, False])
 @pytest.mark.parametrize(("driver", "paid"), [
     ("580.95.05", True),    # below the 580 floor only: the host cannot upgrade under the rental, the floor waits
     ("575.57.08", False),   # below the network minimum too, which the remainder was already held to
 ])
-async def test_a_partly_rented_split_nodes_free_remainder_is_held_to_the_network_minimum_only(
+def test_a_partly_rented_split_nodes_free_remainder_is_held_to_the_network_minimum_only(
     monkeypatch, enforced, driver, paid
 ):
     from tests.test_split_remainder_port_floor import _make_job, _score
@@ -75,10 +74,26 @@ async def test_a_partly_rented_split_nodes_free_remainder_is_held_to_the_network
     job = _make_job(available_port_count=8, gpu_count=9, rented_gpu_count=1)
     job.nvidia_driver_version = driver
 
-    await _score(job)
+    _score(job)
 
     assert (job.incentive_idle > 0) is paid
     assert get_min_driver_multiplier(driver, is_split_remainder=True) == (1.0 if paid else 0.0)
+
+
+def test_a_saved_cycle_replays_the_driver_verdict_it_was_scored_with(monkeypatch):
+    from incentive.policy import ScoringPolicy
+
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", int(time.time()) + 3600)
+    saved = ScoringPolicy.current().model_dump_json()
+
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 0)  # replayed after the start time
+    replayed = ScoringPolicy.model_validate_json(saved).driver
+
+    assert replayed.enforce_branch_floor is False
+    assert replayed.branch_floors == settings.NVIDIA_DRIVER_BRANCH_FLOORS
+    assert get_min_driver_multiplier("580.95.05", policy=replayed) == 1.0
+    assert get_min_driver_multiplier("580.95.05") == 0.0  # the live rule after the start time
 
 
 def test_on_mode_before_its_start_time_behaves_as_log(monkeypatch):

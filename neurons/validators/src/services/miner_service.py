@@ -422,6 +422,82 @@ def _miner_base_url(address: str | None, port: int | str | None) -> str:
     return f"http://{host}:{port}"
 
 
+def build_machine_spec(
+    result: JobResult,
+    *,
+    miner_hotkey: str,
+    miner_coldkey: str,
+    netuid: int,
+    batch_total: int | None,
+    sent_at: float,
+    pod_states: list[dict] | None,
+) -> dict[str, object]:
+    # One executor's Redis message, including unscored reports and explicit null fields.
+    return {
+        "specs": result.spec,
+        "miner_hotkey": miner_hotkey,
+        "miner_coldkey": miner_coldkey,
+        "executor_uuid": result.executor_info.uuid,
+        "executor_ip": result.executor_info.address,
+        "executor_port": result.executor_info.port,
+        "executor_ssh_port": result.executor_info.ssh_port,
+        "price_per_gpu": result.executor_info.price_per_gpu,
+        "ssh_host_key": (
+            result.executor_info.ssh_host_key if result.ssh_host_key_verified else None
+        ),
+        "score": result.score,
+        "synthetic_job_score": result.job_score,
+        "job_batch_id": result.job_batch_id,
+        "netuid": netuid,
+        "scored_at": result.scored_at.isoformat() if result.scored_at else None,
+        "incentive": result.incentive if result.incentive is not None else 0.0,
+        "incentive_rented": result.incentive_rented,
+        "incentive_idle": result.incentive_idle,
+        "incentive_source": result.incentive_source,
+        "node_state_at_cycle": result.node_state_at_cycle,
+        "incentive_formula_version": result.incentive_formula_version,
+        "incentive_formula_inputs": result.incentive_formula_inputs,
+        "log_status": result.log_status,
+        "log_text": result.full_log_text,
+        "validation_event": (
+            result.validation_event.model_dump(mode="json") if result.validation_event else None
+        ),
+        # [] means this cycle reported no catalogued zero-incentive reason.
+        "incentive_reasons": [
+            reason.model_dump(mode="json") for reason in result.zero_incentive_reasons
+        ],
+        "collateral_deposited": result.collateral_deposited,
+        "ssh_pub_keys": result.ssh_pub_keys,
+        "attestation_digest": result.attestation_digest,
+        "tee_type": result.tee_type,
+        "tdx_attestation_passed": result.tdx_attestation_passed,
+        "gpu_attestation_passed": result.gpu_attestation_passed,
+        "executor_image": result.executor_image_report,
+        "sent_at": sent_at,
+        "batch_total": batch_total,
+        "availability_errors": result.availability_errors,
+        # DAH-3338: None when the cycle observed no rented pod and reaped nothing.
+        # The spec carries at most the backend's bound; the rest of the list goes
+        # in PodStatesReport chunks, or waits for the next cycle.
+        "pod_states": pod_states,
+        # None when the cycle's probe saw no rented pod with an ssh_port on this node
+        "pod_ssh": (
+            [observation.model_dump(mode="json") for observation in result.pod_ssh]
+            if result.pod_ssh is not None
+            else None
+        ),
+        "host_runtime_fault": result.host_runtime_fault,
+        "rented_pod_faults": result.rented_pod_faults,
+        "rental_held_failures": [
+            event.model_dump(mode="json") for event in result.rental_held_failures
+        ],
+        "idle_checks_passed": result.idle_checks_passed,
+        "check_started_at": (
+            result.check_started_at.isoformat() if result.check_started_at else None
+        ),
+    }
+
+
 class MinerService:
     def __init__(
         self,
@@ -1501,72 +1577,16 @@ class MinerService:
         batch_total = len(results) if is_whole_miner_batch else None
         for result in results:
             try:
-                receivers = await self.redis_service.publish(
-                    MACHINE_SPEC_CHANNEL,
-                    {
-                        "specs": result.spec,
-                        "miner_hotkey": miner_hotkey,
-                        "miner_coldkey": miner_coldkey,
-                        "executor_uuid": result.executor_info.uuid,
-                        "executor_ip": result.executor_info.address,
-                        "executor_port": result.executor_info.port,
-                        "executor_ssh_port": result.executor_info.ssh_port,
-                        "price_per_gpu": result.executor_info.price_per_gpu,
-                        "ssh_host_key": (
-                            result.executor_info.ssh_host_key if result.ssh_host_key_verified else None
-                        ),
-                        "score": result.score,
-                        "synthetic_job_score": result.job_score,
-                        "job_batch_id": result.job_batch_id,
-                        "netuid": settings.BITTENSOR_NETUID,
-                        "scored_at": result.scored_at.isoformat() if result.scored_at else None,
-                        "incentive": result.incentive if result.incentive is not None else 0.0,
-                        "incentive_rented": result.incentive_rented,
-                        "incentive_idle": result.incentive_idle,
-                        "incentive_source": result.incentive_source,
-                        "node_state_at_cycle": result.node_state_at_cycle,
-                        "incentive_formula_version": result.incentive_formula_version,
-                        "incentive_formula_inputs": result.incentive_formula_inputs,
-                        "log_status": result.log_status,
-                        "log_text": result.full_log_text,
-                        "validation_event": (
-                            result.validation_event.model_dump(mode="json") if result.validation_event else None
-                        ),
-                        # [] means this cycle reported no catalogued zero-incentive reason.
-                        "incentive_reasons": [
-                            reason.model_dump(mode="json") for reason in result.zero_incentive_reasons
-                        ],
-                        "collateral_deposited": result.collateral_deposited,
-                        "ssh_pub_keys": result.ssh_pub_keys,
-                        "attestation_digest": result.attestation_digest,
-                        "tee_type": result.tee_type,
-                        "tdx_attestation_passed": result.tdx_attestation_passed,
-                        "gpu_attestation_passed": result.gpu_attestation_passed,
-                        "executor_image": result.executor_image_report,
-                        "sent_at": time.time(),
-                        "batch_total": batch_total,
-                        "availability_errors": result.availability_errors,
-                        # DAH-3338: None when the cycle observed no rented pod and reaped nothing.
-                        # The spec carries at most the backend's bound; the rest of the list goes
-                        # in PodStatesReport chunks below, or waits for the next cycle.
-                        "pod_states": self._pod_states_capped_for_spec(result, default_extra),
-                        # None when the cycle's probe saw no rented pod with an ssh_port on this node
-                        "pod_ssh": (
-                            [observation.model_dump(mode="json") for observation in result.pod_ssh]
-                            if result.pod_ssh is not None
-                            else None
-                        ),
-                        "host_runtime_fault": result.host_runtime_fault,
-                        "rented_pod_faults": result.rented_pod_faults,
-                        "rental_held_failures": [
-                            event.model_dump(mode="json") for event in result.rental_held_failures
-                        ],
-                        "idle_checks_passed": result.idle_checks_passed,
-                        "check_started_at": (
-                            result.check_started_at.isoformat() if result.check_started_at else None
-                        ),
-                    },
+                spec = build_machine_spec(
+                    result,
+                    miner_hotkey=miner_hotkey,
+                    miner_coldkey=miner_coldkey,
+                    netuid=settings.BITTENSOR_NETUID,
+                    batch_total=batch_total,
+                    sent_at=time.time(),
+                    pod_states=self._pod_states_capped_for_spec(result, default_extra),
                 )
+                receivers = await self.redis_service.publish(MACHINE_SPEC_CHANNEL, spec)
             except Exception as e:
                 logger.error(
                     _m(

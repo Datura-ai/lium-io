@@ -5,8 +5,6 @@ import time
 
 from pydantic import BaseModel
 
-from core.config import settings
-
 
 class DriverPolicy(BaseModel, frozen=True):
     """The driver rule as one scoring cycle reads it. enforce_branch_floor is resolved when the policy is captured,
@@ -19,6 +17,9 @@ class DriverPolicy(BaseModel, frozen=True):
 
     @classmethod
     def current(cls) -> "DriverPolicy":
+        # settings only here and in branch_floor_enforced: a replay of captured inputs never imports core.config
+        from core.config import settings
+
         return cls(
             minimum=settings.MIN_NVIDIA_DRIVER_VERSION,
             enforce_branch_floor=branch_floor_enforced(),
@@ -59,6 +60,8 @@ def driver_below_network_minimum(driver_version: str, policy: DriverPolicy | Non
 
 def branch_floor_enforced() -> bool:
     """NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE=on and its start time reached (before it, on behaves as log)."""
+    from core.config import settings
+
     return (
         settings.NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE == "on"
         and time.time() >= settings.NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM
