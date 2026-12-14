@@ -37,7 +37,7 @@ from pydantic import BaseModel
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services.const import PROBE_CONTAINER_NAME
-from services.node_host import public_host_sock
+from services.node_host import node_ssh_connect
 from services.task.models import JobResult
 
 logger = logging.getLogger(__name__)
@@ -103,7 +103,7 @@ class RoceFabricHost:
     segment: str
 
 
-def _is_active(port: dict) -> bool:
+def is_active(port: dict) -> bool:
     return str(port.get("state") or "").split(":")[-1].strip().upper() == "ACTIVE"
 
 
@@ -139,7 +139,7 @@ def roce_fabric_host_of(result: JobResult) -> RoceFabricHost | None:
     which one a job would run on is ambiguous, so the backend refuses to sell it either way.
     """
     live_ports: list[dict] = [
-        port for port in (result.spec or {}).get("infiniband_ports") or [] if _is_active(port)
+        port for port in (result.spec or {}).get("infiniband_ports") or [] if is_active(port)
     ]
     if any(not _is_roce(port) for port in live_ports):
         return None
@@ -296,10 +296,9 @@ async def _measure_pair(
 async def _connected(
     executor_info: ExecutorSSHInfo, pkey: asyncssh.SSHKey
 ) -> AsyncIterator[asyncssh.SSHClientConnection]:
-    async with asyncssh.connect(
+    async with node_ssh_connect(
         host=executor_info.address,
         port=executor_info.ssh_port,
-        **await public_host_sock(executor_info.address, executor_info.ssh_port),
         username=executor_info.ssh_username,
         client_keys=[pkey],
         known_hosts=None,

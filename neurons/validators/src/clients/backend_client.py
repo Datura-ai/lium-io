@@ -23,7 +23,9 @@ from protocol.vc_protocol.compute_requests import (
     PodSshReachabilityResponse,
     RentedExecutor,
     StorageOperationActiveResponse,
+    FabricPort,
     RentedExecutorsResponse,
+    RentedFabricPortResponse,
     RentedGpuDropResponse,
     RentedPod,
     RentedPodTargets,
@@ -34,6 +36,7 @@ from tenacity import retry, retry_if_result, stop_after_attempt, wait_fixed
 
 from clients.validator_portal_api import portal_owner_hotkeys
 from core.utils import _m, get_extra_info
+from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +109,7 @@ class HealthCheckTimedOut(Exception):
 class BackendClient:
     """HTTP client with session pooling and validator signature headers."""
 
-    _session: ClassVar[aiohttp.ClientSession | None] = None
+    _session: ClassVar[aiohttp.ClientSession | None] = None  # type only  # noqa: TID251
     _session_lock: ClassVar[asyncio.Lock] = asyncio.Lock()
 
     # DAH-2360: writing to a stale pooled keep-alive connection fails with
@@ -130,18 +133,17 @@ class BackendClient:
         self.keypair = keypair
 
     @classmethod
-    async def get_session(cls) -> aiohttp.ClientSession:
+    async def get_session(cls) -> aiohttp.ClientSession:  # type only  # noqa: TID251
         if cls._session is None or cls._session.closed:
             async with cls._session_lock:
                 if cls._session is None or cls._session.closed:
-                    connector = aiohttp.TCPConnector(
-                        limit=100,
-                        limit_per_host=10,
-                        keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
-                    )
-                    cls._session = aiohttp.ClientSession(
+                    cls._session = trusted_session(
+                        connector_kwargs=dict(
+                            limit=100,
+                            limit_per_host=10,
+                            keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
+                        ),
                         timeout=aiohttp.ClientTimeout(total=None),
-                        connector=connector,
                     )
         return cls._session
 
@@ -489,6 +491,36 @@ class BackendClient:
             non_200_log_level=logging.WARNING,
         )
 
+    async def report_rented_fabric_port(
+        self,
+        pod_id: str,
+        *,
+        state: str,
+        executor_id: str,
+        down_ports: list[FabricPort],
+        active_port_count: int,
+        since: str,
+        observed_at: str,
+    ) -> RentedFabricPortResponse | None:
+        """Tell the backend a rented pod's node lost a fabric port it had ACTIVE (``state="down"``) or has every one
+        back (``state="recovered"``); the backend tells a cluster member's renter and Lium. Older backends 404,
+        which is no answer: the caller reports again next cycle."""
+        return await self._signed_request(
+            "POST",
+            f"/internal/pods/{quote(str(pod_id), safe='')}/fabric-port",
+            RentedFabricPortResponse,
+            json_data={
+                "state": state,
+                "executor_id": executor_id,
+                "down_ports": [port.model_dump(exclude_none=True) for port in down_ports],
+                "active_port_count": active_port_count,
+                "since": since,
+                "observed_at": observed_at,
+            },
+            timeout=10,
+            non_200_log_level=logging.WARNING,
+        )
+
     async def get_rented_pod_targets(self) -> RentedExecutorsResponse | None:
         """The watch's per-minute read: only pod_id, ip, miner_hotkey, port and status
         (`?light=true`), shaped as the rented list the probe takes. A 4xx (a backend without the
@@ -551,7 +583,12 @@ class BackendClient:
         )
 
     async def get_filler_run_active(
-        self, filler_run_id: str, *, container_missing: bool = False
+        self,
+        filler_run_id: str,
+        *,
+        container_missing: bool = False,
+        gpu_set_moved: bool = False,
+        check_started_at: datetime | None = None,
     ) -> FillerRunActiveResponse | None:
         """Fetch whether the backend still considers a Lium filler run active.
 
@@ -559,10 +596,21 @@ class BackendClient:
         container being ABSENT on the host: the backend accumulates those reports and closes a
         run the validator keeps seeing containerless (DAH-2471 zombie reconciliation). Older
         backends simply ignore the query param.
+        gpu_set_moved=True: this cycle's GPU check found no card of the node's anchored GPU set.
+        check_started_at: when this node's check started; sent only together with gpu_set_moved,
+        so a re-check without the flag is the same call as before.
         """
-        path = f"/internal/filler-runs/{filler_run_id}/active"
+        params: dict[str, str] = {}
         if container_missing:
-            path += "?container_missing=true"
+            params["container_missing"] = "true"
+        if gpu_set_moved:
+            params["gpu_set_moved"] = "true"
+            if check_started_at is not None:
+                params["check_started_at"] = check_started_at.isoformat()
+        path = f"/internal/filler-runs/{filler_run_id}/active"
+        if params:
+            # ":" stays literal: aiohttp sends %3A as ":", and the signature must cover the target as sent
+            path += f"?{urlencode(params, safe=':')}"
         return await self._signed_request("GET", path, FillerRunActiveResponse, timeout=10)
 
     async def get_storage_operation_active(
@@ -740,8 +788,8 @@ class BackendClient:
                     )
                 )
 
-    async def report_unknown_driver(self, driver_version: str) -> None:
-        """Ask the backend to verify an unknown NVIDIA driver (DAH-2451).
+    async def report_unknown_driver(self, driver_version: str, arch: str = "x86_64") -> None:
+        """Ask the backend to verify an unknown NVIDIA driver (DAH-2451) for the node's machine_arch (DAH-7574).
 
         Fire-and-forget: the backend enqueues + resolves the driver against NVIDIA's
         official installer, and the verdict reaches this validator later via shared
@@ -752,7 +800,7 @@ class BackendClient:
                 "POST",
                 "/v1/nvml-driver/report-unknown",
                 NvmlReportAckResponse,
-                json_data={"driver_version": driver_version},
+                json_data={"driver_version": driver_version, "arch": arch},
                 timeout=10,
             )
         except Exception as exc:

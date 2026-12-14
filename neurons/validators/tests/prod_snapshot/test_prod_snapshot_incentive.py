@@ -31,9 +31,10 @@ from incentive.base import BaseIncentive
 from incentive.config import IncentiveConfig
 from incentive.default import DefaultIncentive
 from incentive.rental_price import RentalPriceIncentive
-from services.const import FIXED_RATIO
 from services.task_service import JobResult
 
+# the miner pool a snapshot taken before the validator read it from the metagraph was priced with
+MINER_POOL_RATIO = 0.5
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
 CSV_COLUMNS = [
@@ -172,6 +173,7 @@ def _build_job_results(prod_snapshot: dict) -> dict[str, list[JobResult]]:
                 supports_gpu_splitting=r.get("supports_gpu_splitting", False),
                 gpu_splitting_min_count=r.get("gpu_splitting_min_count"),
                 is_spot=r.get("is_spot", False),
+                is_flex=r.get("is_flex", False),
                 default_job_owner=r.get("default_job_owner"),
             )
             job_results[hotkey].append(job_result)
@@ -209,6 +211,7 @@ def _create_incentive(
         inc.price_provider.set_mock_prices(
             tao_price=s.get("tao_price_usd", 400.0),
             alpha_rate=s.get("alpha_rate", 0.001),
+            miner_pool_ratio=s.get("miner_pool_ratio", MINER_POOL_RATIO),
         )
         return inc
     raise ValueError(f"Unknown algorithm: {algorithm}")
@@ -219,13 +222,13 @@ def _calc_hourly_emission_usd(prod_snapshot: dict) -> float:
 
     Mirrors compute-app SubtensorService.get_total_miner_rewards_in_usd:
       BLOCKS_PER_DAY * subnet.price * tao_price * MINER_EMISSION_PERCENTAGE / 24
-    with the miner share taken from the validator's FIXED_RATIO.
+    with the miner share the validator was given (its metagraph read).
     """
     BLOCKS_PER_DAY = 7200  # 24 * 3600 / 12
     s = prod_snapshot["settings"]
     tao_price = s.get("tao_price_usd", 400.0)
     alpha_rate = s.get("alpha_rate", 0.001)
-    return BLOCKS_PER_DAY * alpha_rate * tao_price * FIXED_RATIO / 24
+    return BLOCKS_PER_DAY * alpha_rate * tao_price * s.get("miner_pool_ratio", MINER_POOL_RATIO) / 24
 
 
 def _extract_actual_output(incentive: BaseIncentive) -> dict:

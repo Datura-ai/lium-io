@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 
 from core.config import settings
+from services.default_docker_image_digest_service import fetch_docker_hub_digest
 
 from ..messages import CachedTemplateMessages as Msg
 from ..messages import render_message
@@ -82,22 +83,24 @@ _PULL_ERROR_NEXT_STEPS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
-def _repo_digest(stdout: str | None, repo: str) -> str | None:
-    """Bare sha256 of the RepoDigests entry matching ``repo`` ("repo@sha256:…"), or None.
+def _repo_digests(stdout: str | None, repo: str) -> tuple[str, ...]:
+    """Bare sha256 of every RepoDigests entry matching ``repo`` ("repo@sha256:…").
 
-    Strict fail-open: empty/invalid JSON, or no entry whose repo equals ``repo``, returns
-    None. Matching by repo (not ``[0]``) avoids a false match when the image carries several
-    RepoDigests from different repos.
+    Strict fail-open: empty/invalid JSON, or no entry whose repo equals ``repo``, returns ().
+    Matching by repo avoids a false match against RepoDigests from other repos. One image can
+    carry several entries for the same repo (two tags whose manifests differ but share this
+    platform's image), listed sorted, so the expected digest is not always the first.
     """
     try:
         entries = json.loads((stdout or "").strip() or "null") or []
     except Exception:
-        return None
-    for entry in entries:
-        name, _, sha = str(entry).partition("@")
-        if name == repo and sha:
-            return sha
-    return None
+        return ()
+    return tuple(sha for name, _, sha in (str(entry).partition("@") for entry in entries) if name == repo and sha)
+
+
+def _local_digest(digests: tuple[str, ...], expected: str | None) -> str | None:
+    """The local digest to judge against ``expected``: it when any entry equals it, else the first."""
+    return expected if expected and expected in digests else (digests[0] if digests else None)
 
 
 @dataclass(frozen=True)
@@ -113,6 +116,77 @@ class FreshNodeGrace:
     grace_seconds: int | None = None
     first_sweep_completed: bool | None = None
     redis_error: str | None = None
+
+
+@dataclass(frozen=True)
+class UpdateGrace:
+    """Whether a node is still inside its executor's pre-pull opportunity for the recommended image.
+
+    Attached to the event with `asdict`, like `FreshNodeGrace`.
+    """
+
+    pending: bool
+    target: str
+    first_seen_at: str | None = None
+    seconds_since_first_seen: int | None = None
+    grace_seconds: int | None = None
+    executor_attempted: bool | None = None
+    redis_error: str | None = None
+
+
+def _executor_attempted(state: dict | None, image_ref: str, digest: str | None) -> bool | None:
+    """Whether the executor's own record shows it was told this image (and digest) and finished a pull
+    attempt at it; None when its document can't say.
+
+    A held pull lock is no attempt: the executor retries on its next refresh.
+    """
+    if not isinstance(state, dict) or "unavailable" in state:
+        return None
+    images = state.get("images")
+    if not isinstance(images, dict):
+        return None
+    record = images.get(image_ref)
+    if not isinstance(record, dict):
+        return False
+    outcome = record.get("last_outcome")
+    if not outcome or outcome == "lock_held":
+        return False
+    return digest is None or record.get("expected_digest") == digest
+
+
+_PULL_DONE = ("pull_ok", "up_to_date")
+
+
+def _image_record(state: dict | None, image_ref: str) -> dict:
+    """The executor's record of this image, {} when its document has none."""
+    images = state.get("images") if isinstance(state, dict) else None
+    record = images.get(image_ref) if isinstance(images, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def _pull_completed(state: dict | None, image_ref: str, digest: str | None) -> bool:
+    """Whether the executor's record shows a finished, successful pull of this image (and digest)."""
+    record = _image_record(state, image_ref)
+    return record.get("last_outcome") in _PULL_DONE and (digest is None or record.get("expected_digest") == digest)
+
+
+def _pull_failed(state: dict | None, image_ref: str, digest: str | None) -> bool:
+    """Whether the executor's record shows a finished attempt at this digest that did not pull it."""
+    record = _image_record(state, image_ref)
+    outcome = record.get("last_outcome")
+    return bool(digest) and record.get("expected_digest") == digest and outcome not in (*_PULL_DONE, "lock_held", None)
+
+
+def _verdict(cached: bool, digest_match: bool | None, backend_digest: str | None) -> Msg:
+    """The one event template for what the inspect showed; the digest refines the cached axis."""
+    if not cached:
+        return Msg.NOT_CACHED
+    if digest_match is True:
+        return Msg.DIGEST_MATCH
+    if digest_match is False:
+        return Msg.DIGEST_MISMATCH
+    # Cached with a backend digest but an unreadable local RepoDigest, or no digest to compare to.
+    return Msg.DIGEST_SKIPPED if backend_digest else Msg.CACHED
 
 
 def _first_sweep_completed(state: dict | None) -> bool | None:
@@ -338,6 +412,45 @@ class CachedTemplateVerificationCheck:
         what["fresh_node_grace"] = asdict(grace)
         return grace.pending
 
+    async def _apply_update_grace(
+        self, ctx: Context, image_ref: str, digest: str | None, prefetch_state: dict, what: dict
+    ) -> bool:
+        """True while the executor has not had its pre-pull opportunity for this recommended image.
+
+        A new recommended image (a new tag, or new content pushed under the same tag) reaches every
+        executor on its own pre-pull refresh, so no node is judged against it from the first check
+        after it is published. The window opens when this validator first judges against the image since it
+        last became current (kept in Redis, so the executor cannot move it; a tag moved back opens a new one) and lasts CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS;
+        the executor's record can only close it early, once it shows the executor was told this image
+        and finished a pull attempt at it. A Redis error means no window, the verdict before it existed.
+        """
+        grace_seconds = settings.CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS
+        if grace_seconds <= 0:
+            return False
+        target = f"{image_ref}@{digest}" if digest else image_ref
+        now = time.time()
+        try:
+            first_seen = await ctx.services.redis.target_current_since(
+                image_ref, target, now, _FIRST_UNCACHED_TTL_SECONDS
+            )
+        except Exception as exc:
+            grace = UpdateGrace(
+                pending=False, target=target, redis_error=str(exc)[:_PREFETCH_ERROR_CHARS]
+            )
+        else:
+            attempted = _executor_attempted(prefetch_state, image_ref, digest)
+            elapsed = max(0.0, now - first_seen)
+            grace = UpdateGrace(
+                pending=elapsed < grace_seconds and attempted is not True,
+                target=target,
+                first_seen_at=datetime.fromtimestamp(first_seen, UTC).isoformat(),
+                seconds_since_first_seen=round(elapsed),
+                grace_seconds=grace_seconds,
+                executor_attempted=attempted,
+            )
+        what["update_grace"] = asdict(grace)
+        return grace.pending
+
     async def run(self, ctx: Context) -> CheckResult:
         gpu_model = ctx.state.gpu_model
         driver_version = str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
@@ -416,27 +529,34 @@ class CachedTemplateVerificationCheck:
             except Exception:
                 pass  # the first miss stands
             cached = inspect.exit_status == 0
-        # Local RepoDigest for THIS repo (strict fail-open: any parse/lookup miss → None).
-        local_digest = _repo_digest(getattr(inspect, "stdout", None), docker_image) if cached else None
+        # Local RepoDigests for THIS repo (strict fail-open: any parse/lookup miss → none).
+        local_digests = _repo_digests(getattr(inspect, "stdout", None), docker_image) if cached else ()
+        local_digest = _local_digest(local_digests, backend_digest)
 
         digest_match: bool | None = None
         if cached and backend_digest and local_digest:
             digest_match = local_digest == backend_digest
+        snapshot_digest = None
+        unconfirmed_digest = None
+        prefetch_state: dict | None = None
+        if digest_match is False:
+            # The snapshot is read once at cycle start; a node that pulled a newer push since then holds
+            # the current content. A mismatch is judged only against what the tag serves now: with no
+            # answer it is unconfirmed (fails open like every other uncertainty in this check), unless
+            # the executor's own record shows it tried the snapshot digest and failed.
+            live_digest = await fetch_docker_hub_digest(image_ref)
+            if not live_digest:
+                prefetch_state = await self._read_prefetch_state(ctx)
+                if not _pull_failed(prefetch_state, image_ref, backend_digest):
+                    unconfirmed_digest, digest_match = backend_digest, None
+            elif live_digest != backend_digest:
+                snapshot_digest, backend_digest = backend_digest, live_digest
+                local_digest = _local_digest(local_digests, backend_digest)
+                digest_match = local_digest == backend_digest
 
-        # One CheckResult event: surface the most specific signal. The digest message refines
-        # the cached axis; recommended_image_cached is still published independently below.
-        if not cached:
-            template = Msg.NOT_CACHED
-        elif digest_match is True:
-            template = Msg.DIGEST_MATCH
-        elif digest_match is False:
-            template = Msg.DIGEST_MISMATCH
-        elif backend_digest:
-            # Cached, a backend digest exists, but the local RepoDigest was unreadable/unmatched.
-            template = Msg.DIGEST_SKIPPED
-        else:
-            # Cached, but the backend published no digest to compare against.
-            template = Msg.CACHED
+        # One CheckResult event: surface the most specific signal; recommended_image_cached is still
+        # published independently below.
+        template = _verdict(cached, digest_match, backend_digest)
 
         # DAH-2265: the two "bad" signals — image not pre-pulled (NOT_CACHED) or stale content
         # under an unchanged tag (DIGEST_MISMATCH) — fail verification early, so the executor
@@ -457,6 +577,10 @@ class CachedTemplateVerificationCheck:
         }
         if first_inspect_miss:
             what["first_inspect_miss"] = first_inspect_miss
+        if snapshot_digest:
+            what["snapshot_digest"] = snapshot_digest
+        if unconfirmed_digest:
+            what["digest_unconfirmed"] = unconfirmed_digest
         # DAH-2470: when we are about to zero this node, also carry what the executor's
         # own prefetch loop was doing at the time, so a reader can tell a provider-side
         # cause (registry rate-limits, disk, network) from ours (loop gave up, never
@@ -464,12 +588,51 @@ class CachedTemplateVerificationCheck:
         # nodes add neither an SSH round trip nor log volume.
         remediation: str | None = None
         if should_fail:
-            prefetch_state = await self._read_prefetch_state(ctx)
+            if prefetch_state is None:
+                prefetch_state = await self._read_prefetch_state(ctx)
             what["prefetch_state"] = prefetch_state
+            pulled = _image_record(prefetch_state, image_ref).get("expected_digest")
+            if backend_digest and pulled and pulled != backend_digest and _pull_completed(prefetch_state, image_ref, pulled):
+                # The record names a digest other than the one resolved above: resolve the tag again.
+                live_digest = await fetch_docker_hub_digest(image_ref)
+                if live_digest and live_digest != backend_digest:
+                    snapshot_digest, backend_digest = snapshot_digest or backend_digest, live_digest
+                    local_digest = _local_digest(local_digests, backend_digest)
+                    digest_match = local_digest == backend_digest if local_digest else None
+                    template = _verdict(cached, digest_match, backend_digest)
+                    should_fail = template in (Msg.NOT_CACHED, Msg.DIGEST_MISMATCH)
+                    what.update(
+                        backend_digest=backend_digest,
+                        digest_match=digest_match,
+                        snapshot_digest=snapshot_digest,
+                        local_digest=local_digest,
+                    )
+            if should_fail and _pull_completed(prefetch_state, image_ref, backend_digest):
+                # The pull can finish between the inspect above and this read: judge what the node holds now.
+                try:
+                    fresh = await ctx.ssh.run(inspect_cmd, check=False)
+                except Exception:
+                    fresh = None  # the first inspect stands
+                if fresh is not None and fresh.exit_status == 0:
+                    what["inspect_before_pull"] = {"cached": cached, "local_digest": local_digest}
+                    cached = True
+                    local_digests = _repo_digests(getattr(fresh, "stdout", None), docker_image)
+                    local_digest = _local_digest(local_digests, backend_digest)
+                    digest_match = (
+                        local_digest == backend_digest if backend_digest and local_digest else None
+                    )
+                    template = _verdict(cached, digest_match, backend_digest)
+                    should_fail = template in (Msg.NOT_CACHED, Msg.DIGEST_MISMATCH)
+                    what.update(cached=cached, local_digest=local_digest, digest_match=digest_match)
             if template == Msg.NOT_CACHED and await self._apply_fresh_node_grace(
                 ctx, prefetch_state, what
             ):
                 template = Msg.PENDING
+                should_fail = False
+            elif should_fail and await self._apply_update_grace(
+                ctx, image_ref, backend_digest, prefetch_state, what
+            ):
+                template = Msg.UPDATE_PENDING
                 should_fail = False
             if should_fail:
                 pull_ref = f"{docker_image}@{backend_digest}" if backend_digest else image_ref
@@ -500,6 +663,7 @@ class CachedTemplateVerificationCheck:
                     ctx.state,
                     recommended_image_cached=cached,
                     recommended_image_digest_match=digest_match,
+                    recommended_image_update_pending=template == Msg.UPDATE_PENDING,
                 )
             },
         )

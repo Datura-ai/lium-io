@@ -57,11 +57,34 @@ FLATTEN_NO_DISK_RENTER_SENTENCE = (
 )
 
 
-class ImageFlattenNoDisk(RuntimeError):
-    def __init__(self, renter_sentence: str = FLATTEN_NO_DISK_RENTER_SENTENCE, short_bytes: int | None = None):
+IMAGE_VOLUME_PATH_RENTER_SENTENCE = (
+    "this image declares a VOLUME path that is not a plain absolute path "
+    "(letters, digits and . _ @ + - / only, no '..'); fix the image's VOLUME and try again"
+)
+_IMAGE_VOLUME_PATH_RE = re.compile(r"/[A-Za-z0-9._@+/-]*")
+
+
+class ImageFlattenRefused(RuntimeError):
+    """The single-layer copy is refused; the create fails with `renter_sentence`."""
+
+    def __init__(self, renter_sentence: str):
         super().__init__(renter_sentence)
         self.renter_sentence = renter_sentence
+
+
+class ImageFlattenNoDisk(ImageFlattenRefused):
+    def __init__(self, renter_sentence: str = FLATTEN_NO_DISK_RENTER_SENTENCE, short_bytes: int | None = None):
+        super().__init__(renter_sentence)
         self.short_bytes = short_bytes
+
+
+def image_volume_paths(config: dict) -> list[str]:
+    """The image's VOLUME paths, sorted; refused unless each is a plain absolute path."""
+    paths = sorted(config.get("Volumes") or ())
+    for path in paths:
+        if not _IMAGE_VOLUME_PATH_RE.fullmatch(path) or ".." in path:
+            raise ImageFlattenRefused(IMAGE_VOLUME_PATH_RENTER_SENTENCE)
+    return paths
 
 
 def flatten_no_disk_sentence(short_bytes: int) -> str:
@@ -135,8 +158,8 @@ def image_flatten_changes(config: dict) -> list[str]:
         changes.append(f"USER {_dockerfile_word(config['User'])}")
     for port in sorted(config.get("ExposedPorts") or ()):
         changes.append(f"EXPOSE {port}")
-    if config.get("Volumes"):
-        changes.append(f"VOLUME {json.dumps(sorted(config['Volumes']))}")
+    if volumes := image_volume_paths(config):
+        changes.append(f"VOLUME {json.dumps(volumes)}")
     if config.get("StopSignal"):
         changes.append(f"STOPSIGNAL {config['StopSignal']}")
     if config.get("Healthcheck"):
@@ -622,7 +645,7 @@ async def flatten_image_on_host(
         info["Id"],
         tag,
         image_flatten_changes(config),
-        sorted(config.get("Volumes") or ()),
+        image_volume_paths(config),
         need_bytes,
         lease,
         sized_mark,

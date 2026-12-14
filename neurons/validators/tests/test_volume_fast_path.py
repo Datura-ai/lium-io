@@ -13,6 +13,7 @@ import pytest
 from core.config import settings
 from payload_models.payloads import ContainerCreateRequest
 from services import docker_service as docker_service_module
+from services import loopback_plugin_setup as loopback_plugin_setup_module
 from services.image_flatten import FLATTEN_LOCK_PATH, FlattenLockTimedOut, FlattenMeasureFailed, flatten_wait_command
 from services.loopback_plugin_setup import (
     LOOPBACK_PLUGIN_BUILDS,
@@ -125,7 +126,7 @@ async def test_probe_volume_host_lets_a_session_that_may_stay_taken_stop_the_cre
 # ---------------------------------------------------------------------------
 
 
-async def _create_volume(docker_service, ssh_client, probe):
+async def _create_volume(docker_service, ssh_client, probe, *, limit=40):
     docker_service.stream_log = AsyncMock()
     docker_client = docker_service.rental_docker_client_factory.client
     await docker_service.create_local_volume(
@@ -135,11 +136,44 @@ async def _create_volume(docker_service, ssh_client, probe):
         log_tag="tag",
         log_text="Creating docker volume volume_test",
         log_extra={},
-        limit=40,
+        limit=limit,
         timeout=10,
         host_probe=probe,
     )
     return docker_client.created_volumes
+
+
+_OVERSIZED_VOLUME_GB = docker_service_module._FRESH_SIZING_MAX_VOLUME_GB + 1
+
+
+@pytest.mark.asyncio
+async def test_create_local_volume_rejects_a_size_above_the_ext4_file_limit_before_any_host_command(docker_service):
+    # Arrange: legacy and fallback sizing pass the requested size through unchanged
+    ssh_client = Mock(run=AsyncMock())
+
+    # Act
+    with pytest.raises(ValueError, match=f"{_OVERSIZED_VOLUME_GB} GB exceeds the 16383 GB limit"):
+        await _create_volume(docker_service, ssh_client, None, limit=_OVERSIZED_VOLUME_GB)
+
+    # Assert: no root probe, plugin install or enable, volume call or success log
+    ssh_client.run.assert_not_called()
+    docker_service.stream_log.assert_not_called()
+    assert docker_service.rental_docker_client_factory.client.created_volumes == []
+
+
+@pytest.mark.asyncio
+async def test_create_local_volume_at_the_ext4_file_limit_creates_the_volume(docker_service, monkeypatch):
+    # Arrange
+    monkeypatch.setattr(settings, "LOOPBACK_PLUGIN_V2_ENABLED", False)
+    probe = VolumeHostProbe("/var/lib/docker", None, [], loopback_plugin_enabled=True)
+
+    # Act
+    created = await _create_volume(
+        docker_service, _plugin_host(old_state="true"), probe, limit=_OVERSIZED_VOLUME_GB - 1
+    )
+
+    # Assert
+    assert created[0]["driver_opts"]["size"] == f"{_OVERSIZED_VOLUME_GB - 1}g"
 
 
 @pytest.mark.asyncio
@@ -293,6 +327,8 @@ def _plugin_host(
             if install == "hangs":
                 await asyncio.Event().wait()
             return Mock(stdout="", stderr="installation did not produce a plugin", exit_status=1)
+        if command == "uname -m":
+            return Mock(stdout="x86_64\n", stderr="", exit_status=0)
         if "docker info" in command:
             return Mock(stdout=f"{docker_root}\n", stderr="", exit_status=0)
         if "plugin inspect" in command:
@@ -818,6 +854,77 @@ async def test_plugin_setup_runs_under_the_probed_budget_only_for_the_generation
     assert setup_commands[0].startswith(f"timeout -k 5 {budget} ")
     # the script measures its probe against the same deadline
     assert shlex.split(shlex.split(setup_commands[0])[-1])[9] == budget
+
+
+@pytest.mark.asyncio
+async def test_create_container_with_an_oversized_new_volume_fails_without_launching(svc, monkeypatch):
+    # Arrange: the real create_local_volume behind the stubbed deploy flow
+    ssh_client = _deploy_ssh_client()
+    _patch_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.setattr(
+        svc, "resolve_volume_sizing", AsyncMock(return_value=Mock(volume_limit_gb=_OVERSIZED_VOLUME_GB, storage_limit_gb=1))
+    )
+    monkeypatch.setattr(svc, "create_local_volume", DockerService.create_local_volume.__get__(svc))
+
+    # Act
+    result = await _run_create_container(svc, _deploy_payload(volume_limit_gb=_OVERSIZED_VOLUME_GB))
+
+    # Assert: the failure reaches the backend and no container starts
+    assert result.__class__.__name__ == "FailedContainerRequest"
+    assert f"{_OVERSIZED_VOLUME_GB} GB exceeds the 16383 GB limit" in result.detail
+    svc._run_rental_docker_create_with_port_retry.assert_not_called()
+
+
+def test_the_v3_plugin_has_a_pinned_arm64_build():
+    build = loopback_plugin_setup_module.loopback_plugin_build("vloopback:v3", "aarch64")
+
+    assert build is not None and build.tag.endswith("-arm64") and build.digest.startswith("sha256:")
+
+
+def _on_aarch64(ssh_client: Mock) -> Mock:
+    # the same host, answering `uname -m` as a GB10 / Grace executor does
+    inner = ssh_client.run
+
+    async def run(command: str):
+        if command.endswith(" uname -m") or command.endswith("'uname -m'"):
+            return Mock(stdout="aarch64\n", stderr="", exit_status=0)
+        return await inner(command)
+
+    return ssh_client_answering_through_run(AsyncMock(side_effect=run))
+
+
+@pytest.mark.asyncio
+async def test_aarch64_host_never_installs_the_x86_plugin_while_no_arm64_build_is_pinned(docker_service, monkeypatch):
+    monkeypatch.setattr(loopback_plugin_setup_module, "LOOPBACK_PLUGIN_ARM64_BUILDS", {
+        "vloopback:v3": loopback_plugin_setup_module.LoopbackPluginBuild("daturaai/docker-volume-loopback:1.0.0-lium11-arm64", "", "v3"),
+    })
+    ssh_client = _on_aarch64(_plugin_host(old_state="true"))
+
+    created = await _create_volume(docker_service, ssh_client, None)
+
+    assert [volume["driver"] for volume in created] == ["vloopback"]
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert not any("python3 " in command for command in commands)
+
+
+@pytest.mark.asyncio
+async def test_aarch64_host_installs_the_pinned_arm64_build(docker_service, monkeypatch):
+    arm64_digest = "sha256:" + "a" * 64
+    monkeypatch.setattr(loopback_plugin_setup_module, "LOOPBACK_PLUGIN_ARM64_BUILDS", {
+        "vloopback:v3": loopback_plugin_setup_module.LoopbackPluginBuild(
+            "daturaai/docker-volume-loopback:1.0.0-lium11-arm64", arm64_digest, "v3"
+        ),
+    })
+    ssh_client = _on_aarch64(_plugin_host(v2_state="true"))
+
+    created = await _create_volume(docker_service, ssh_client, None)
+
+    assert [volume["driver"] for volume in created] == ["vloopback:v3"]
+    (setup,) = [call.args[0] for call in ssh_client.run.await_args_list if "python3 " in call.args[0]]
+    args = shlex.split(shlex.split(setup)[-1])
+    assert args[5:7] == ["daturaai/docker-volume-loopback:1.0.0-lium11-arm64", arm64_digest]
+    # a marker the arm64 build's probe wrote reads as verified, not as another build's
+    assert arm64_digest in docker_service_module._loopback_plugin_state_command("vloopback:v3")
 
 
 # a host whose `docker info` prints no DockerRootDir while the volume API answers (seen on live

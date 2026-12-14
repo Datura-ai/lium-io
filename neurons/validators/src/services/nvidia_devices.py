@@ -45,6 +45,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import asyncssh
+from services.node_host import node_ssh_connect
 from services.rental_docker_sdk import GpuDockerConfig, build_gpu_docker_config
 
 from core.utils import _m
@@ -157,7 +158,7 @@ def _emit_kernel_xml_disagreement(
 KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS = 15
 
 
-def _proc_gpu_info_cmd(root: str = "", *, own_cards: bool = False) -> str:
+def _proc_gpu_info_cmd(root: str = "", *, own_cards: bool = False, with_pci: bool = False) -> str:
     # own_cards (DAH-7076): read `root`'s entry for each card under the container's own
     # /proc/driver/nvidia/gpus (its runtime binds, by PCI bus id), so a host shared by several
     # executors lists only this executor's cards. The bind's name stays when its target is stale.
@@ -166,15 +167,17 @@ def _proc_gpu_info_cmd(root: str = "", *, own_cards: bool = False) -> str:
         if own_cards
         else f"for f in {root}/proc/driver/nvidia/gpus/*/information; do "
     )
+    fmt, args = ("%s, %s, %s\\n", "uuid, minor, pci") if with_pci else ("%s, %s\\n", "uuid, minor")
     return (
         loop + '[ -r "$f" ] || continue; '
-        "awk -F: '"
+        "awk -F: -v info=\"$f\" '"
+        'BEGIN { n = split(info, parts, "/"); pci = parts[n-1] } '
         '$1 == "GPU UUID" { uuid = $2 } '
         '$1 == "Device Minor" { minor = $2 } '
         "END { "
         'gsub(/^[[:space:]]+|[[:space:]]+$/, "", uuid); '
         'gsub(/^[[:space:]]+|[[:space:]]+$/, "", minor); '
-        'if (uuid != "" && minor != "") printf "%s, %s\\n", uuid, minor; '
+        f'if (uuid != "" && minor != "") printf "{fmt}", {args}; '
         "}' \"$f\"; "
         "done 2>/dev/null"
     )
@@ -245,10 +248,8 @@ async def build_gpu_docker_config_for_executor(
         is_partial_rental = is_partial_rental or whole_host is False
 
         # On partial rentals (some-but-not-all GPUs on the host), withhold every host-wide node:
-        # /dev/nvidia-caps/* are per-GPU/per-MIG control nodes that would let a tenant peek at or
-        # manipulate another tenant's GPU, and the RDMA verbs devices belong to cards the other
-        # tenant may be renting (DAH-2571). We don't sell MIG slices today, but stripping both
-        # under partial rental closes the leak before either ever ships.
+        # /dev/nvidia-caps/* are never forwarded (shared_device_nodes_command); the IMEX channel nodes and the RDMA
+        # verbs devices belong to the host as a whole, to cards the other tenant may be renting (DAH-2571).
         shared = await _query_shared_nodes(
             ssh_client, is_whole_host_rental=not is_partial_rental, host_probe=host_probe
         )
@@ -412,6 +413,11 @@ HOST_PID1_MOUNTINFO = "/proc/1/mountinfo"
 HOST_PROC_GPU_INFO_CMD = (
     f"{{ {_proc_gpu_info_cmd(HOST_PID1_ROOT, own_cards=True)}; }} | grep . || {{ {PROC_GPU_INFO_CMD}; }}"
 )
+# the number of the executor's GPU entries, then the host's row for each. Host view only: the container's own binds
+# can be stale after a GPU reset (DAH-7076)
+COUNTED_HOST_GPU_LIST_CMD = (
+    f"ls -1 /proc/driver/nvidia/gpus 2>/dev/null | wc -l; {_proc_gpu_info_cmd(HOST_PID1_ROOT, own_cards=True)}"
+)
 # the host's whole list follows this executor's own cards in the host view's output
 HOST_ALL_CARDS_SEPARATOR = "--host-all-gpu-uuids--"
 # then the container's own evidence for its gpus path, whose names pick this executor's cards (r510)
@@ -429,13 +435,13 @@ def kernel_gpu_view_cmd(*, host_view: bool = False) -> str:
         f"stat -c '%n|%F' {glob} 2>/dev/null; "
         f"echo {KERNEL_GPU_VIEW_SEPARATOR}; "
         + (
-            f"{_proc_gpu_info_cmd(root, own_cards=True)}; echo {HOST_ALL_CARDS_SEPARATOR}; {_proc_gpu_info_cmd(root)}; "
+            f"{_proc_gpu_info_cmd(root, own_cards=True, with_pci=True)}; echo {HOST_ALL_CARDS_SEPARATOR}; {_proc_gpu_info_cmd(root, with_pci=True)}; "
             f"echo {HOST_CONTAINER_MOUNTS_SEPARATOR}; grep -F ' /proc/driver/nvidia' /proc/self/mountinfo 2>/dev/null; "
             f"echo {HOST_CONTAINER_FILES_SEPARATOR}; stat -f -c '%n %T' {PROC_GPU_INFO_GLOB} 2>/dev/null; "
             f"stat -c '%n|%F' {PROC_GPU_INFO_GLOB} 2>/dev/null; "
             f'for d in {PROC_NVIDIA_GPUS_PATH}/*; do [ -e "$d" ] && echo "$d/information"; done'
             if host_view
-            else _proc_gpu_info_cmd(root)
+            else _proc_gpu_info_cmd(root, with_pci=True)
         )
     )
 
@@ -456,6 +462,11 @@ class KernelGpuView(NamedTuple):
 
     uuids: list[str] | None  # None = unreadable, empty, or read through a foreign mount
     foreign_mounts: list[str]  # "<path> <fstype>" per mount or file on the gpus path that is not procfs
+    # Lower-cased UUID -> kernel device minor and PCI bus id, when the same read carried them.
+    minors: dict[str, int] | None = None
+    pcis: dict[str, str] | None = None
+    # the validator's own read failed (SSH error, timeout), so None says nothing about the node's list
+    read_failed: bool = False
 
 
 def foreign_mounts_over_proc_nvidia_gpus(
@@ -570,6 +581,9 @@ async def _read_kernel_gpu_views(
             ssh.run(HOST_KERNEL_GPU_VIEW_CMD if host_view else KERNEL_GPU_VIEW_CMD),
             timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS,
         )
+        if res.exit_status is None:
+            # the channel closed before the command reported: our read never finished
+            raise ConnectionError("kernel GPU view read ended with no exit status")
         if res.exit_status != 0:
             raise RuntimeError(
                 "NVIDIA /proc GPU view query failed on executor: "
@@ -598,7 +612,8 @@ async def _read_kernel_gpu_views(
             ),
             repr(exc)[:500],
         )
-        return _both(KernelGpuView(uuids=None, foreign_mounts=[]))
+        # RuntimeError is the node's own command failing; anything else is our SSH read
+        return _both(KernelGpuView(uuids=None, foreign_mounts=[], read_failed=not isinstance(exc, RuntimeError)))
     foreign_mounts = foreign_mounts_over_proc_nvidia_gpus(mountinfo, file_fs, host_view=host_view)
     if foreign_mounts and host_view:
         # the usual case: PID 1 is the container's own init, so this is its mount table again
@@ -633,20 +648,27 @@ async def _read_kernel_gpu_views(
     procfs_rows = [line for line in file_fs.splitlines() if line.strip().endswith(" proc")]
     views = []
     for lines in (own_lines, all_lines):
-        uuids = list(_parse_uuid_minor_csv(lines))
+        minors, pcis = _parse_uuid_minor_pci_csv(lines)
+        uuids = list(minors)
         if len(procfs_rows) < len(uuids):
             logger.warning(
                 _m("%s had no procfs evidence for every card; withheld", {"executor_peer": _ssh_peer(ssh)}),
                 what,
             )
             return _both(KernelGpuView(uuids=None, foreign_mounts=[]))
-        views.append(KernelGpuView(uuids=uuids or None, foreign_mounts=[]))
+        views.append(
+            KernelGpuView(
+                uuids=uuids or None,
+                foreign_mounts=[],
+                minors=minors or None,
+                pcis=pcis or None,
+            )
+        )
     return views[0], views[1]
 
 
 def _both(view: KernelGpuView) -> tuple[KernelGpuView, KernelGpuView]:
     return view, view
-
 
 async def query_gpu_minor_map_from_proc(
     ssh: asyncssh.SSHClientConnection,
@@ -680,17 +702,20 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
     """The `sh` command listing the shared device nodes a rental of this shape gets.
 
     ``whole_host_only`` prints just the nodes a whole-host rental gets ON TOP of a partial one (the
-    RDMA verbs devices and the caps/IMEX directories), in the order the full command prints them
-    after the common nodes — the pre-run probe (DAH-3257) lists both parts once and picks later.
+    NVSwitch and NVLink nodes, the RDMA verbs devices and the IMEX channel nodes), in the order the
+    full command prints them after the common nodes — the pre-run probe (DAH-3257) lists both parts
+    once and picks later.
     """
+    # A partial rental gets the set NVIDIA's container runtime injects (control, modeset, uvm); CUDA,
+    # NVLS included, needs nothing more. The NVSwitch and NVLink nodes drive the fabric every GPU of the
+    # host shares, so only a rental of the whole host gets them.
+    common_globs = "/dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools"
     # DAH-6184: $nvswitch_globs is set by the prefix below. This SSH runs inside the executor
     # container, where nvidia-modprobe creates /dev/nvidia-nvswitchctl on every host with the
     # driver loaded; the host dockerd has no such node without a switch and fails the create.
-    common_globs = (
-        "/dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm "
-        "/dev/nvidia-uvm-tools $nvswitch_globs /dev/nvidia-nvlink[0-9]*"
+    whole_host_globs = (
+        "$nvswitch_globs /dev/nvidia-nvlink[0-9]* /dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
     )
-    whole_host_globs = "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
     if whole_host_only:
         globs = whole_host_globs
     elif is_whole_host_rental:
@@ -704,15 +729,14 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
         'nvswitch_globs="/dev/nvidia-nvswitchctl /dev/nvidia-nvswitch[0-9]*"; '
     )
     cmd = (
-        f"{'' if whole_host_only else nvswitch_prefix}for p in {globs}; do "
+        f"{nvswitch_prefix if is_whole_host_rental else ''}for p in {globs}; do "
         '[ -e "$p" ] && printf "%s\\n" "$p"; '
         "done"
     )
     if is_whole_host_rental:
-        cmd += (
-            "; find /dev/nvidia-caps /dev/nvidia-caps-imex-channels "
-            "-mindepth 1 -maxdepth 1 -print 2>/dev/null || true"
-        )
+        # Never /dev/nvidia-caps/*: nvidia-modprobe makes those nodes on demand, so after a host reboot they
+        # can be absent, and a --device naming one makes dockerd refuse to restart the container at all.
+        cmd += "; find /dev/nvidia-caps-imex-channels -mindepth 1 -maxdepth 1 -print 2>/dev/null || true"
     return cmd
 
 
@@ -724,8 +748,9 @@ async def _query_shared_nodes(
 ) -> tuple[str, ...]:
     """Enumerate shared NVIDIA control nodes, and the RDMA verbs nodes, that exist on the host.
 
-    On a partial-host rental this skips /dev/nvidia-caps/*, the IMEX channel nodes and every RDMA
-    device — all three belong to the host as a whole, and forwarding them would hand a tenant
+    No rental gets /dev/nvidia-caps/* (see shared_device_nodes_command). On a partial-host rental
+    this also skips the IMEX channel nodes, the NVSwitch and NVLink nodes and every RDMA device —
+    all of them belong to the host as a whole, and forwarding them would hand a tenant
     control nodes of a GPU or a card another tenant is renting on the same box.
 
     A whole-host rental gets the verbs devices unconditionally. It rode a separate
@@ -758,6 +783,33 @@ def _parse_uuid_minor_csv(stdout: str) -> dict[str, int]:
         except ValueError:
             continue
     return uuid_to_minor
+
+
+def parse_complete_counted_gpu_list(stdout: str) -> dict[str, int] | None:
+    # COUNTED_HOST_GPU_LIST_CMD output: None unless every counted entry parsed into a row
+    # the procfs loop skips an unreadable entry and the parser a bad row: only a full count proves a card gone
+    entries, _, rows = stdout.partition("\n")
+    uuid_to_minor = _parse_uuid_minor_csv(rows)
+    if not uuid_to_minor or entries.strip() != str(len(uuid_to_minor)):
+        return None
+    return uuid_to_minor
+
+
+def _parse_uuid_minor_pci_csv(stdout: str) -> tuple[dict[str, int], dict[str, str]]:
+    """`uuid, minor, pci` rows from the kernel view command; a row without a valid minor is dropped."""
+    minors: dict[str, int] = {}
+    pcis: dict[str, str] = {}
+    for line in _stdout_lines(stdout):
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2 or not parts[0]:
+            continue
+        try:
+            minors[parts[0]] = int(parts[1])
+        except ValueError:
+            continue
+        if len(parts) >= 3 and parts[2]:
+            pcis[parts[0]] = parts[2].lower()
+    return minors, pcis
 
 
 def _parse_nvidia_smi_xml_minor_map(stdout: str) -> dict[str, int]:
@@ -802,7 +854,7 @@ if __name__ == "__main__":
     USER = "shadeform"
 
     async def _main() -> None:
-        async with asyncssh.connect(HOST, username=USER, known_hosts=None) as ssh:
+        async with node_ssh_connect(HOST, username=USER, known_hosts=None) as ssh:
             print("=" * 60)
             print(f"host: {USER}@{HOST}")
             uuids_raw = await ssh.run(

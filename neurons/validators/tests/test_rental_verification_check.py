@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -19,6 +19,7 @@ from neurons.validators.src.protocol.vc_protocol.compute_requests import (
 )
 from neurons.validators.src.services.container_cleanup import ContainerCleanup
 from neurons.validators.src.services.task.checks.rental_verification import RentalVerificationCheck
+from neurons.validators.src.services.task.checks.sshd_bootstrap import remove_lium_fillers
 from neurons.validators.src.services.task.messages import CYCLE_END_READ_REASONS
 from neurons.validators.src.services.task.messages import RentalVerificationMessages as Msg
 from neurons.validators.src.services.task.pipeline import CheckResult, Context
@@ -39,6 +40,7 @@ class DummyBackendClient:
         self.filler_run_active = filler_run_active
         self.filler_run_active_calls: list[str] = []
         self.filler_run_container_missing_flags: list[bool] = []
+        self.filler_run_move_params: list[tuple[bool, datetime | None]] = []
         # the backend's rented list read now (get_rented_executors_now); None: it did not answer
         self.rented_now: RentedExecutorsResponse | None = None
 
@@ -46,10 +48,16 @@ class DummyBackendClient:
         return self.rented_now
 
     async def get_filler_run_active(
-        self, filler_run_id: str, *, container_missing: bool = False
+        self,
+        filler_run_id: str,
+        *,
+        container_missing: bool = False,
+        gpu_set_moved: bool = False,
+        check_started_at: datetime | None = None,
     ) -> FillerRunActiveResponse | None:
         self.filler_run_active_calls.append(filler_run_id)
         self.filler_run_container_missing_flags.append(container_missing)
+        self.filler_run_move_params.append((gpu_set_moved, check_started_at))
         return self.filler_run_active
 
     async def check_executor_health(
@@ -835,13 +843,246 @@ async def test_a_filler_the_validator_removed_itself_is_not_a_kill_and_is_still_
     ssh_client = FillerSSHClient(running=False, removed_from_host=True)
     ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)
     removed_filler = "filler_11111111-2222-3333-4444-555555555555"
-    ctx.services.redis.store[f"filler_removed_by_validator:{removed_filler}"] = "1"
+    ctx.services.redis.store[f"filler_removed_by_validator:{ctx.executor.uuid}:{removed_filler}"] = "1"
 
     result = await _run_filler_check(ctx)
 
     assert result.passed is True
     assert result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
     assert backend_client.filler_run_container_missing_flags == [True]
+
+
+async def _removed_by_us(ctx: Context, backend_client: DummyBackendClient, filler: str) -> None:
+    """Our own removal of a filler that had already stopped: `rm -fv` removes the exited container and names it."""
+    removal_ssh = Mock()
+
+    async def removal_run(command, **_):
+        return SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr="")
+
+    removal_ssh.run = removal_run
+    removal_ctx = SimpleNamespace(
+        ssh=removal_ssh,
+        executor=ctx.executor,
+        services=SimpleNamespace(redis=ctx.services.redis, backend=backend_client),
+        default_extra={},
+    )
+    assert await remove_lium_fillers(removal_ctx, [filler]) == [filler]
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_filler_the_validator_removed_itself_is_not_booked_as_a_kill():
+    """DAH-7661 review: our own `rm -fv` of a filler that had already stopped left no mark, so the filler check read
+    the missing container as the host removing it (FILLER_KILLED). Our removal is ours, running or stopped."""
+    removed_filler = "filler_11111111-2222-3333-4444-555555555555"
+    backend_client = _killed_filler_backend()
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+
+    await _removed_by_us(ctx, backend_client, removed_filler)
+    result = await _run_filler_check(ctx)
+
+    assert result.event.reason_code != Msg.FILLER_KILLED.reason
+    assert result.passed is True and result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+
+
+@pytest.mark.asyncio
+async def test_our_removal_does_not_cover_a_later_kill_of_a_new_filler_on_the_node():
+    """(a) The mark names the one container we removed: the node's next filler, killed by the host, still books."""
+    backend_client = _killed_filler_backend()
+    new_filler = "filler_99999999-8888-7777-6666-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client,
+        ssh_client=FillerSSHClient(running=False, removed_from_host=True),
+        filler_container=new_filler,
+    )
+    await _removed_by_us(ctx, backend_client, "filler_11111111-2222-3333-4444-555555555555")
+
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_KILLED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_host_stop_seen_before_our_removal_still_books():
+    """(b) The mark only spares a missing container: a host stop the check sees (the container still there, exited by
+    `docker stop`) books FILLER_STOPPED_BY_HOST even with a mark for that container."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client,
+        ssh_client=FillerSSHClient(running=False, removed_from_host=False, exit_code=143, error=""),
+    )
+    ctx.services.redis.store[f"filler_removed_by_validator:{ctx.executor.uuid}:{filler}"] = "1"
+
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_STOPPED_BY_HOST.reason
+
+
+@pytest.mark.asyncio
+async def test_a_mark_for_another_node_books_as_today():
+    """(c) No mark for this node's container: the missing container books FILLER_KILLED as before."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    ctx.services.redis.store[f"filler_removed_by_validator:other-node:{filler}"] = "1"
+
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_KILLED.reason
+
+
+@pytest.mark.asyncio
+async def test_the_previous_releases_unscoped_mark_is_still_not_a_kill():
+    """review 4829060503: a removal by the release before this one left only `filler_removed_by_validator:<container>`;
+    within its TTL that container's absence is ours, as it was on that release."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    ctx.services.redis.store[f"filler_removed_by_validator:{filler}"] = "1"
+
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is True and result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+    assert backend_client.filler_run_container_missing_flags == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_removal_that_took_nothing_away_leaves_no_mark():
+    """`rm -f` exits 0 for a container already gone: the host removed it, so no mark is left and it books."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    removal_ssh = Mock()
+
+    async def already_gone(command, **_):
+        return SimpleNamespace(exit_status=0, stdout="", stderr="")
+
+    removal_ssh.run = already_gone
+    removal_ctx = SimpleNamespace(
+        ssh=removal_ssh,
+        executor=ctx.executor,
+        services=SimpleNamespace(redis=ctx.services.redis, backend=backend_client),
+        default_extra={},
+    )
+    await remove_lium_fillers(removal_ctx, [filler])
+
+    result = await _run_filler_check(ctx)
+
+    assert not any(key.startswith("filler_removed_by_validator:") for key in ctx.services.redis.store)
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_KILLED.reason
+
+
+async def _removal_pass(ctx: Context, backend_client: DummyBackendClient, filler: str, *, state: str, rm_out: str) -> None:
+    """One `remove_lium_fillers` pass: `docker inspect` answers `state`, `docker rm -fv` names `rm_out`."""
+    removal_ssh = Mock()
+
+    async def run(command, **_):
+        stdout = state if "docker inspect" in command else rm_out
+        return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
+
+    removal_ssh.run = run
+    removal_ctx = SimpleNamespace(
+        ssh=removal_ssh,
+        executor=ctx.executor,
+        services=SimpleNamespace(redis=ctx.services.redis, backend=backend_client),
+        default_extra={},
+    )
+    await remove_lium_fillers(removal_ctx, [filler])
+
+
+_RUNNING_STATE = '{"Status": "running", "ExitCode": 0, "OOMKilled": false, "Error": ""}'
+_HOST_STOPPED_STATE = '{"Status": "exited", "ExitCode": 143, "OOMKilled": false, "Error": ""}'
+
+
+@pytest.mark.asyncio
+async def test_a_host_stop_then_our_removal_in_the_same_cycle_still_books():
+    """c1989: the host stops the filler, then our removal takes the stopped container away before the filler check
+    looks. The check sees only a missing container, yet the stop was the host's and books FILLER_STOPPED_BY_HOST."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+
+    await _removal_pass(ctx, backend_client, filler, state=_HOST_STOPPED_STATE, rm_out=f"{filler}\n")
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_STOPPED_BY_HOST.reason
+    assert result.event.what_we_saw["stopped_before_validator_removal"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_second_removal_pass_keeps_the_mark_of_the_first():
+    """arhangel66 on lio#2613: the backend still lists the filler we removed, so a later pass runs `rm -fv` again and it
+    names nothing. That pass must not drop the first pass's mark, or the filler check books our removal as a kill."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+
+    await _removal_pass(ctx, backend_client, filler, state=_RUNNING_STATE, rm_out=f"{filler}\n")
+    await _removal_pass(ctx, backend_client, filler, state="", rm_out="")
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is True and result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+
+
+@pytest.mark.asyncio
+async def test_a_removal_whose_ssh_reply_was_lost_is_not_booked_as_a_kill():
+    """arhangel66 QA scenario 2 on lio#2613: `rm -fv` removed the filler but its SSH reply was lost (`ssh.run` raised
+    after the removal). The mark written before the removal must stand, so the filler check books no kill."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    removal_ssh = Mock()
+
+    async def reply_lost(command, **_):
+        if "docker inspect" in command:
+            return SimpleNamespace(exit_status=0, stdout=_RUNNING_STATE, stderr="")
+        raise ConnectionResetError("ssh reply lost after the container was removed")
+
+    removal_ssh.run = reply_lost
+    removal_ctx = SimpleNamespace(
+        ssh=removal_ssh,
+        executor=ctx.executor,
+        services=SimpleNamespace(redis=ctx.services.redis, backend=backend_client),
+        default_extra={},
+    )
+
+    assert await remove_lium_fillers(removal_ctx, [filler]) == []
+    result = await _run_filler_check(ctx)
+
+    assert result.event.reason_code != Msg.FILLER_KILLED.reason
+    assert result.passed is True and result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+
+
+@pytest.mark.parametrize("moved", [None, {"previous": ["gpu-old"], "current": ["gpu-new"]}])
+@pytest.mark.asyncio
+async def test_the_missing_filler_recheck_carries_the_move_flag_only_in_a_cycle_the_gpu_check_set_it(moved):
+    """A filler missing in a cycle whose GPU set moved is judged as in any other cycle, and the missing report is still
+    sent."""
+    backend_client = _killed_filler_backend()
+    ssh_client = FillerSSHClient(running=False, removed_from_host=True)
+    started = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)
+    ctx = ctx.model_copy(update={"gpu_set_moved": moved, "check_started_at": started})
+
+    result = await _run_filler_check(ctx)
+
+    assert (result.passed, result.event.reason_code) == (False, Msg.FILLER_KILLED.reason)
+    assert backend_client.filler_run_container_missing_flags == [True]
+    assert backend_client.filler_run_move_params == [(moved is not None, started)]
 
 
 @pytest.mark.asyncio
@@ -1617,7 +1858,7 @@ async def test_states_that_do_not_prove_a_death_are_never_punished(docker_status
 @pytest.mark.parametrize("reason_code", ["skipped_rented", "rented_during_check"])
 async def test_a_rental_the_snapshot_missed_stops_the_pipeline_as_rented(reason_code):
     """The backend answers success=True for a node it found rented after this cycle's snapshot: the pipeline stops, so
-    no later check (LocalVerify, VerifyX) loads the renter's pod, and nothing is scored from the snapshot, which still
+    no later check (the liumd check, VerifyX) loads the renter's pod, and nothing is scored from the snapshot, which still
     has the node idle (its GPU count of a split rental would be None). The cycle-end rented read decides."""
     backend_client = DummyBackendClient(
         response=ExecutorHealthCheckResponse(success=True, error=None, reason_code=reason_code)
@@ -1680,6 +1921,129 @@ async def test_a_pod_the_backend_is_still_removing_is_no_rental_and_the_check_fa
     assert result.passed is False
     assert result.event.reason_code == Msg.PROBE_SKIPPED_FOR_AN_UNLISTED_POD.reason
     assert result.event.reason_code not in CYCLE_END_READ_REASONS
+
+
+class _InspectSSH:
+    """The host's `docker inspect` of the held pods: one running, one removed (docker's "No such object")."""
+
+    def __init__(self, stderr="Error: No such object: pod_gone\n"):
+        self.commands: list[str] = []
+        self.stderr = stderr
+
+    async def run(self, command, **kwargs):
+        self.commands.append(command)
+        if command.startswith("/usr/bin/docker inspect"):
+            return SimpleNamespace(stdout='"/pod_still" "running"\n', stderr=self.stderr, exit_status=1)
+        return SimpleNamespace(stdout="", stderr="", exit_status=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stderr", ["Error: No such object: pod_gone\n", "error: no such object: pod_gone\n"]  # Docker 29 is lowercase
+)
+async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and_reported(stderr):
+    """DAH-7816: a delete whose docker rm outlived its reply finishes on the host later, and no check read the
+    container of a DELETING pod (the rented list leaves it out), so the backend never learned it was gone and penalised
+    a live node. The backend's skipped answer names those pods; their containers are read here and reported."""
+    deleting = [
+        {"pod_id": "pod-gone", "container_name": "pod_gone"},
+        {"pod_id": "pod-still", "container_name": "pod_still"},
+    ]
+    backend_client = DummyBackendClient(
+        response=ExecutorHealthCheckResponse(
+            success=True, error=None, reason_code="skipped_rented", details={"deleting_pods": deleting}
+        )
+    )
+    backend_client.rented_now = RentedExecutorsResponse(executors={})
+    services = build_services(backend=backend_client, container_cleanup=ContainerCleanup())
+    state = build_state(specs={"verified_ports": [8080]})
+
+    from tests.helpers import make_context
+
+    ctx = make_context(services=services, state=state, ssh=_InspectSSH(stderr))
+
+    with patch("neurons.validators.src.services.task.checks.rental_verification.settings"):
+        result = await RentalVerificationCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.PROBE_SKIPPED_FOR_AN_UNLISTED_POD.reason
+    states = {s.pod_id: s.container_state.value for s in result.updates["state"].pod_states}
+    assert states == {"pod-gone": "absent", "pod-still": "running"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stderr", ["Error: No such object: pod_gone0\n", "error: no such object: pod_gone0\n"])
+async def test_a_missing_object_line_about_another_container_leaves_the_deleting_pod_unread(stderr):
+    """lio#2704 review: "pod_gone0" is missing, not "pod_gone"; a prefix match told the backend a pod it was still
+    deleting is gone."""
+    deleting = [
+        {"pod_id": "pod-gone", "container_name": "pod_gone"},
+        {"pod_id": "pod-still", "container_name": "pod_still"},
+    ]
+    backend_client = DummyBackendClient(
+        response=ExecutorHealthCheckResponse(
+            success=True, error=None, reason_code="skipped_rented", details={"deleting_pods": deleting}
+        )
+    )
+    backend_client.rented_now = RentedExecutorsResponse(executors={})
+    services = build_services(backend=backend_client, container_cleanup=ContainerCleanup())
+    state = build_state(specs={"verified_ports": [8080]})
+
+    from tests.helpers import make_context
+
+    ctx = make_context(services=services, state=state, ssh=_InspectSSH(stderr))
+
+    with patch("neurons.validators.src.services.task.checks.rental_verification.settings"):
+        result = await RentalVerificationCheck().run(ctx)
+
+    states = {s.pod_id: s.container_state.value for s in result.updates["state"].pod_states}
+    assert states == {"pod-still": "running"}
+
+
+class _SlowInspectSSH(_InspectSSH):
+    """A host whose `docker inspect` takes longer than the task has left."""
+
+    async def run(self, command, **kwargs):
+        if command.startswith("/usr/bin/docker inspect"):
+            self.commands.append(command)
+            await asyncio.sleep(5)
+        return await super().run(command, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_late_backend_answer_leaves_the_deleting_pods_read_only_the_task_time_left():
+    """DAH-7816 review: the backend's answer came at +120 s of the task and a 29.6 s inspect ran into the task cancel,
+    so the cycle published nothing. The read gets only the time left past the cleanup and result reserve, so the
+    result still comes back."""
+    deleting = [{"pod_id": "pod-gone", "container_name": "pod_gone"}]
+    backend_client = DummyBackendClient(
+        response=ExecutorHealthCheckResponse(
+            success=True, error=None, reason_code="skipped_rented", details={"deleting_pods": deleting}
+        )
+    )
+    backend_client.rented_now = RentedExecutorsResponse(executors={})
+    services = build_services(backend=backend_client, container_cleanup=ContainerCleanup())
+    state = build_state(specs={"verified_ports": [8080]})
+
+    from tests.helpers import make_context
+
+    ssh = _SlowInspectSSH()
+    ctx = make_context(services=services, state=state, ssh=ssh)
+
+    # 200 s before the backend answers, 31 s after: one second for the read once the 30 s reserve is kept
+    started = asyncio.get_running_loop().time()
+    with (
+        patch("neurons.validators.src.services.task.checks.rental_verification.settings"),
+        patch(
+            "neurons.validators.src.services.task.checks.rental_verification.task_seconds_left",
+            lambda ctx: 31 if backend_client.called_with is not None else 200,
+        ),
+    ):
+        result = await RentalVerificationCheck().run(ctx)
+
+    assert asyncio.get_running_loop().time() - started < 3
+    assert result.event.reason_code == Msg.PROBE_SKIPPED_FOR_AN_UNLISTED_POD.reason
+    assert any(c.startswith("/usr/bin/docker inspect") for c in ssh.commands)
+    assert not result.updates.get("state") or not result.updates["state"].pod_states
 
 
 # DAH-6784: only a container check the backend really ran on an idle node lists the check as passed in full

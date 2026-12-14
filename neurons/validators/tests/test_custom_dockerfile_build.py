@@ -490,6 +490,25 @@ async def test_A12_sysbox_unavailable_aborts_before_build(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pod_cpus, expected", [(1, "--cpus=1 "), (2, "--cpus=2 "), (16, "--cpus=4 "), (None, "--cpus=4 ")])
+async def test_the_build_container_never_asks_for_more_cpus_than_the_pod_has(svc, monkeypatch, pod_cpus, expected):
+    """29 Nov 2026, node a168469a (2 CPUs): a fixed --cpus=4 was refused at start ("range of CPUs is from
+    0.01 to 2.00"), so every custom-Dockerfile rent there failed at build_dind_start. The build runs inside the
+    pod's own cores, with CUSTOM_DOCKERFILE_DIND_CPUS (4) as the upper bound."""
+    ssh_client = _make_dind_ssh()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", _make_esl())
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    monkeypatch.setattr("core.config.settings.CUSTOM_DOCKERFILE_DIND_CPUS", "4")
+
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n").model_copy(update={"cpu_count": pod_cpus})
+    await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+    run_dind = next(c for c in ssh_client.calls if "run -d --runtime=sysbox-runc" in c)
+    assert expected in run_dind
+
+
+@pytest.mark.asyncio
 async def test_A6_build_timeout_carries_the_step_that_was_running(svc, monkeypatch):
     """A timed-out build ships no tail itself; the renter still gets the last lines from the build
     log in the DinD container, then the timeout line."""

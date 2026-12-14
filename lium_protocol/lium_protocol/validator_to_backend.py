@@ -95,6 +95,11 @@ class FailedContainerErrorCodes(enum.Enum):
     ContainerVanished = "ContainerVanished"
     # DAH-3338: the miner knows the executor but could not reach it; distinct from InvalidExecutorId
     ExecutorUnreachable = "ExecutorUnreachable"
+    # a ContainerDeleteOnNodeLeftRequest found a container under the pod's name that the left placement did not
+    # make, or reached another boot; nothing was deleted
+    NotTheNodeLeft = "NotTheNodeLeft"
+    # DAH-6737: the validator's own step left no container of the pod running: not billed, not a host fault
+    PodDownNotHostFault = "PodDownNotHostFault"
 
 
 class FailedContainerErrorTypes(enum.Enum):
@@ -181,6 +186,8 @@ class PodContainerState(pydantic.BaseModel):
 
 # The backend bounds `ExecutorSpecRequest.pod_states` and one `PodStatesReport` chunk at this many entries.
 POD_STATES_MAX_ITEMS = 256
+# `ExecutorSpecRequest.rental_held_failures`: at most one entry per check in a cycle, and a cycle runs fewer checks.
+RENTAL_HELD_FAILURES_MAX_ITEMS = 128
 
 
 class PodSshResult(enum.StrEnum):
@@ -331,6 +338,11 @@ class ExecutorSpecRequest(ValidatorMessage):
     # it (`RENTED_POD_PROC_FUSE_DISCONNECTED`); [] = judged and clean. A pod not listed was not judged. None = no check
     # judged a pod, or a publisher that predates the field.
     rented_pod_faults: dict[str, list[str]] | None = pydantic.Field(default=None, max_length=POD_STATES_MAX_ITEMS)
+    # A rented node's check failures this cycle, in check order. [] = none; None from a validator that does not
+    # send it.
+    rental_held_failures: list[ValidationEvent] | None = pydantic.Field(
+        default=None, max_length=RENTAL_HELD_FAILURES_MAX_ITEMS
+    )
     # The check_ids of the checks that can reset a node idle-only (`ResetVerifiedJobRequest.unrented_only`) that this
     # cycle ran in full on the node and passed; a skipped run, or a pass reached without that check's own probe, is not
     # listed. [] when none did; None from a validator that does not send it.
@@ -459,6 +471,8 @@ class ContainerCreated(PodContainerResponse):
     volume_encryption_status: VolumeEncryptionStatus | None = None
     # the ContainerCreateRequest's command_id, echoed so the backend can tell which dispatch this completes
     command_id: str = ""
+    # the id Docker gave the container this create made; None from an older validator
+    container_id: str | None = None
 
 
 @VALIDATOR_MESSAGES.register
@@ -476,6 +490,9 @@ class ContainerStopped(PodContainerResponse):
 @VALIDATOR_MESSAGES.register
 class ContainerDeleted(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, echoed so the backend can tell which delete send this confirms (a
+    # delayed answer to an earlier send must not confirm a later one); empty from an older validator
+    command_id: str = ""
 
 
 @VALIDATOR_MESSAGES.register
@@ -498,7 +515,8 @@ class SshPubKeyRemoved(PodContainerResponse):
 class FailedContainerRequest(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.FailedRequest
     # the failed request's command_id, echoed for an AddSshPublicKeyRequest, (since lium-io#2028) a
-    # ContainerCreateRequest and (DAH-7216) a ContainerDeleteRequest; empty otherwise and from older validators
+    # ContainerCreateRequest and (DAH-7216) a ContainerDeleteRequest, incl. a ContainerDeleteOnNodeLeftRequest; empty
+    # otherwise and from older validators
     command_id: str = ""
     error_type: FailedContainerErrorTypes = FailedContainerErrorTypes.ContainerCreationFailed
     error_code: FailedContainerErrorCodes | None = None
@@ -583,6 +601,8 @@ class GpuResetErrorCode(enum.Enum):
     ClockLockNotSupported = "ClockLockNotSupported"
     # 2.16.0: the host GPU listing failed, timed out or came back empty: the GPUs are gone from the host driver
     GpusLostOnHost = "GpusLostOnHost"
+    # a clock reset (-rac/-rmc after a successful -rgc) gave no answer, so it could not be confirmed
+    ResetUnconfirmed = "ResetUnconfirmed"
 
 
 class GpuResetOutcome(pydantic.BaseModel):
@@ -605,6 +625,14 @@ class PodGpuResetResult(PodContainerResponse):
     container_restarted: bool = False
     gpus: list[GpuResetOutcome] = []
     detail: str | None = None
+    # the pod's container was down during this reset (its `docker stop` was sent, or it was found stopped by an
+    # earlier reset). False: it was seen running and never touched, so it runs as before (container_restarted is
+    # then false too). None: not known (refused before its state was read, a lost session, an older validator)
+    pod_stopped: bool | None = None
+    # this reset's own `docker stop` succeeded, so the pod is down because of this reset (also when it was refused
+    # before any GPU was reset). False: never stopped by it (found stopped, a stop that failed, or refused before the
+    # stop), and from validators older than this field
+    stopped_by_reset: bool = False
 
 
 class GpuClockOutcome(pydantic.BaseModel):

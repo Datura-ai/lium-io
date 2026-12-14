@@ -119,7 +119,10 @@ STUBS = {
                     *" --storage-opt "*)
                         [ -z "${STUB_STORAGE_OPT_UNSUPPORTED:-}" ] || { echo "docker: Error response from daemon: --storage-opt is supported only for overlay over xfs with 'pquota' mount option." >&2; exit 125; }
                         [ "${STUB_STORAGE_OPT_PROBE:-}" != hangs ] || exit 124
-                        [ "${STUB_STORAGE_OPT_PROBE:-}" != errors ] || { echo "docker: Error response from daemon: failed to create task for container: context deadline exceeded" >&2; exit 125; } ;;
+                        [ "${STUB_STORAGE_OPT_PROBE:-}" != errors ] || { echo "docker: Error response from daemon: failed to create task for container: context deadline exceeded" >&2; exit 125; }
+                        # the root the size=1g container sees (STUB_STORAGE_ROOT_KIB: the host disk where the cap is ignored)
+                        echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+                        echo "overlay ${STUB_STORAGE_ROOT_KIB:-1048576} 8 1048568 1% /" ;;
                     *) [ -z "${STUB_SYSBOX_RUN_FAILS:-}" ] && echo ok || { echo "OCI runtime create failed" >&2; exit 125; } ;;
                 esac ;;
         esac
@@ -132,6 +135,7 @@ STUBS = {
             --query-gpu=driver_version) echo "${STUB_NV_DRIVER:-580.65.06}" ;;
             --query-gpu=name) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_NAME:-NVIDIA H100 80GB HBM3}"; done ;;
             --query-gpu=memory.total) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_MEM_MIB:-81559}"; done ;;
+            --query-gpu=name,memory.total) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_NAME:-NVIDIA H100 80GB HBM3}, ${STUB_NV_MEM_MIB:-81559}"; done ;;
             --list-gpus) for i in $(seq "${STUB_NV_GPUS:-8}"); do echo "GPU $((i - 1)): NVIDIA H100 80GB HBM3"; done ;;
         esac
         """
@@ -152,7 +156,7 @@ STUBS = {
     "apparmor_parser": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/apparmor"\n',
     "nvidia-container-cli": '#!/bin/bash\nprintf "cli-version: 1.17.8\\nlib-version: 1.17.8\\n"\n',
     # the real `sysbox-runc --version`: the name alone on line 1, the version on line 2
-    "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.1}\\n\\tcommit:\\tabc123\\n"\n',
+    "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.2}\\n\\tcommit:\\tabc123\\n"\n',
     "fusermount3": "#!/bin/bash\nexit 0\n",
     "lspci": '#!/bin/bash\necho "${STUB_LSPCI:-17:00.0 3D controller: NVIDIA Corporation GH100 [H100 SXM5 80GB] (rev a1)}"\n',
     # loads the legacy iptables modules into the fixture /proc/modules, or fails with STUB_MODPROBE_FAILS
@@ -343,6 +347,29 @@ def test_blackwell_without_a_driver_gets_the_open_module_from_pci(tmp_path):
 # ── disk >= 1.5x VRAM (validators' MIN_DISK_TO_VRAM_RATE) ────────────────────
 
 
+def test_disk_rule_uses_nvidia_smi_memory(tmp_path):
+    # 8 x 81559 MiB = 637.2 GB VRAM needs 955.8 GB; the stub disk is 1000.0 GB
+    rc, out, _ = run_check(tmp_path, "check_total_disk_for_vram")
+    assert rc == 0, out
+    assert "(1.5x of 637.2 GB VRAM)" in out
+
+
+def test_gb10_unified_memory_counts_host_ram_like_the_validator(tmp_path):
+    # DGX Spark: nvidia-smi prints [N/A] for memory.total; the validator's scrape takes the host RAM
+    env = {"STUB_NV_GPUS": "1", "STUB_NV_NAME": "NVIDIA GB10", "STUB_NV_MEM_MIB": "[N/A]", "STUB_DF_TOTAL_KB": str(100 * 1024 * 1024)}
+    files = {"proc/meminfo": "MemTotal:       127535272 kB\nMemFree:        1000 kB\n"}
+    rc, out, _ = run_check(tmp_path, "check_total_disk_for_vram", env=env, files=files)
+    assert rc == 1, out
+    assert "(1.5x of 121.6 GB VRAM)" in out and "SKIP Disk" not in out
+
+
+def test_unknown_card_without_memory_is_still_skipped(tmp_path):
+    env = {"STUB_NV_GPUS": "1", "STUB_NV_NAME": "NVIDIA Other", "STUB_NV_MEM_MIB": "[N/A]"}
+    rc, out, _ = run_check(tmp_path, "check_total_disk_for_vram", env=env, files={"proc/meminfo": "MemTotal: 1000 kB\n"})
+    assert rc == 0
+    assert "nvidia-smi reports no GPU memory" in out
+
+
 # ── free disk for the node's images and VerifyX's storage test ───────────────
 
 
@@ -428,6 +455,20 @@ def test_check_asks_for_the_disk_limit_where_rentals_get_none(tmp_path, seed):
     assert "FIX  Docker here cannot limit a container's disk" in out
     assert "sudo lium gpu-splitting setup --device" in out
     assert not [call for call in _docker_calls(tmp_path) if call.startswith(("volume ", "plugin "))]
+
+
+def test_check_asks_for_the_disk_limit_where_docker_accepts_the_size_and_ignores_it(tmp_path):
+    # DAH-7639: the containerd snapshotter takes --storage-opt size=1g, and the container sees the whole host disk
+    rc, out, fix = run_check(tmp_path, "check_vloopback", env={"STUB_STORAGE_ROOT_KIB": "258932720"})
+    assert rc == 1 and fix == 1
+    assert "FIX  Docker here cannot limit a container's disk" in out
+    assert any("--storage-opt size=1g" in call and call.endswith("df -kP /") for call in _docker_calls(tmp_path))
+
+
+def test_check_passes_the_disk_limit_when_the_container_sees_a_1g_root(tmp_path):
+    rc, out, _ = run_check(tmp_path, "check_vloopback")
+    assert "cannot limit a container's disk" not in out
+    assert rc == 0
 
 
 def test_install_mode_does_not_change_the_plugin_under_a_rental(tmp_path):
@@ -655,6 +696,20 @@ def test_aarch64_host_passes_the_arch_check(tmp_path):
     # GB300 / Grace: nestybox ships an arm64 .deb, so aarch64 is no longer a blocking FIX
     proc = run_script(tmp_path, "--check", env={"STUB_ARCH": "aarch64"})
     assert "PASS Architecture aarch64." in proc.stdout
+
+
+def test_aarch64_install_never_installs_the_x86_only_plugin(tmp_path):
+    # the pinned legacy plugin is an x86 binary (exec format error on GB10) and no arm64 build is published yet
+    proc = run_script(tmp_path, env={"STUB_ARCH": "aarch64", "STUB_VLOOPBACK": "absent"})
+    assert "vloopback: skipped on aarch64" in proc.stdout
+    assert "The validator installs the arm64 build of vloopback:v3" in proc.stdout
+    assert not [call for call in _docker_calls(tmp_path) if call.startswith("plugin install")]
+
+
+def test_aarch64_check_skips_the_x86_only_plugin(tmp_path):
+    rc, out, fixes = run_check(tmp_path, "check_vloopback", env={"STUB_ARCH": "aarch64", "STUB_VLOOPBACK": "absent"})
+    assert (rc, fixes) == (0, 0)
+    assert "SKIP vloopback volumes — the pinned plugin is x86-only" in out
 
 
 # ── ports ────────────────────────────────────────────────────────────────────

@@ -113,11 +113,10 @@ def test_a_node_that_stalls_mid_answer_is_no_answer(status):
 @pytest.mark.parametrize("size, passes", [(256, True), (257, False)])
 async def test_both_probe_paths_judge_an_answer_of_the_same_size_alike(size, passes):
     """The outside prober and the validator's own probe accept and reject exactly the same answers."""
-    import aiohttp
     from neurons.validators.src.services.executor_connectivity.models import PortPair
     from neurons.validators.src.services.executor_connectivity.port_tester import (
         PROBE_BODY_LIMIT,
-        PortTester,
+        ProbeEngine,
     )
 
     assert handler.MAX_BODY == PROBE_BODY_LIMIT
@@ -137,11 +136,21 @@ async def test_both_probe_paths_judge_an_answer_of_the_same_size_alike(size, pas
     try:
         # the validator's verdict on the outside prober's answer, as in ExternalPortProbe.reached
         outside = (handler._fetch("127.0.0.1", server.server_port, 3) or "").strip() == "token:7"
-        async with aiohttp.ClientSession() as session:
-            inside = await PortTester().test_one(
-                session, "127.0.0.1", PortPair(internal=7, external=server.server_port), "token"
-            )
+        inside = await ProbeEngine().probe("127.0.0.1", PortPair(internal=7, external=server.server_port), "token")
     finally:
         server.shutdown()
     assert outside is passes
     assert inside is passes
+
+
+def test_the_probers_copy_of_the_public_address_rule_agrees_with_datura():
+    # the Lambda ships without datura, so it carries a copy of the rule; this keeps the two in step
+    from datura.public_address import is_public_address
+
+    spec = importlib.util.spec_from_file_location(
+        "datura_public_address_test", Path(__file__).parents[3] / "datura" / "tests" / "test_public_address.py"
+    )
+    table = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(table)
+    for address, public in table.TABLE:
+        assert handler._public(address) is public is is_public_address(address), address

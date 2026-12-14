@@ -230,6 +230,56 @@ async def test_rental_start_record_survives_a_reboot_of_the_same_rental(
     assert _ratio(redis, "GPU-0") == expected
 
 
+@pytest.mark.parametrize(
+    ("name", "fails"),
+    [("NVIDIA GB10", False), ("NVIDIA H100 80GB HBM3", True)],
+    ids=["a gb10 has no settable cap", "another card with no reading is still unreadable"],
+)
+@pytest.mark.asyncio
+async def test_rental_start_skips_a_gpu_with_no_settable_power_cap(monkeypatch, name, fails) -> None:
+    # DAH-5863: nvidia-smi prints [N/A] for every power limit of a GB10, so its row never parses
+    monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))
+    monkeypatch.setattr(gpl, "_query_power_state", AsyncMock(return_value=_power(350)))
+    ssh = AsyncMock(run=AsyncMock(return_value=FakeRun(stdout=f"GPU-0, NVIDIA H100 80GB HBM3\nGPU-1, {name}\n")))
+    redis = SharedFakeRedis()
+
+    start = gpl.raise_low_power_limits_to_default(ssh, "ex-1", ["GPU-0", "GPU-1"], redis=redis, pod_id="pod-1")
+
+    if fails:
+        with pytest.raises(RuntimeError):
+            await start
+    else:
+        await start
+        assert _ratio(redis, "GPU-0") == {"pod_id": "pod-1", "ratio": 1.0}
+        assert gpl.rental_start_ratio_key("ex-1", "GPU-1") not in redis.store
+
+
+@pytest.mark.asyncio
+async def test_a_gb10_rental_start_passes_on_the_retry_after_a_failed_name_query(monkeypatch) -> None:
+    monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))
+    monkeypatch.setattr(gpl, "_query_power_state", AsyncMock(return_value=_power(350)))
+    names = FakeRun(stdout="GPU-0, NVIDIA H100 80GB HBM3\nGPU-1, NVIDIA GB10\n")
+    ssh = AsyncMock(run=AsyncMock(side_effect=[TimeoutError("nvidia-smi hung"), names]))
+    redis = SharedFakeRedis()
+    with pytest.raises(RuntimeError, match="GPU-1"):
+        await gpl.raise_low_power_limits_to_default(ssh, "ex-1", ["GPU-0", "GPU-1"], redis=redis, pod_id="pod-1")
+
+    await gpl.raise_low_power_limits_to_default(ssh, "ex-1", ["GPU-0", "GPU-1"], redis=redis, pod_id="pod-1")
+
+    assert _ratio(redis, "GPU-0") == {"pod_id": "pod-1", "ratio": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_a_rental_start_with_every_power_reading_asks_no_gpu_names(monkeypatch) -> None:
+    monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))
+    monkeypatch.setattr(gpl, "_query_power_state", AsyncMock(return_value=_power(350, 350)))
+    ssh = AsyncMock()
+
+    await gpl.raise_low_power_limits_to_default(ssh, "ex-1", ["GPU-0", "GPU-1"], redis=SharedFakeRedis(), pod_id="pod-1")
+
+    ssh.run.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_rental_start_of_a_rental_from_before_the_records_records_stock(monkeypatch) -> None:
     monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))

@@ -80,6 +80,20 @@ def ssh_pubkey_signing_blob(
     return f"{blob}\nminer:{miner_hotkey}" if miner_hotkey else blob
 
 
+SSH_KEY_REMOVAL_TAG = "lium:remove_ssh_key"
+
+
+def ssh_pubkey_removal_blob(public_key: str) -> str:
+    """The message the validator signs to have an executor remove an SSH key (/remove_ssh_key).
+
+    It used to be the bare public key, which is also what /upload_ssh_key accepts from a miner that
+    relays no nonce, so a captured removal re-added the key it removed and restarted its expiry.
+    The tag line keeps this blob apart from every ssh_pubkey_signing_blob: a public key is one line,
+    so no upload blob can start with it.
+    """
+    return f"{SSH_KEY_REMOVAL_TAG}\n{public_key}"
+
+
 # I-78: a validator signature over an SSH key used to be good forever, so one captured upload could be
 # replayed to any executor at any time. Every upload now carries a nonce whose first bytes say when it
 # was minted; the signature covers it, and executors refuse it once stale. Still 32 hex-encoded bytes,
@@ -125,13 +139,16 @@ class LocalVerifyWireModel(pydantic.BaseModel):
 
 
 class DeviceChallenge(LocalVerifyWireModel):
-    """One card's own challenge for the all-cards work-proof: a run pinned to `index`
-    (`CUDA_VISIBLE_DEVICES`) with a cipher text sealed for that card alone (seeds may repeat, as
+    """One card's own challenge for the all-cards work-proof: a run pinned to `uuid` (or `index`
+    when the host names none) with a cipher text sealed for that card alone (seeds may repeat, as
     on the SSH path). The validator derives the cipher text per device (domain-separated from the
     intent's nonce), so the output of one real run unseals for one card only — a host with fewer
     cards than it claims cannot answer for all of them with a single computation."""
 
     index: int = pydantic.Field(ge=0)
+    uuid: str | None = None
+    dim_n: int = pydantic.Field(default=0, ge=0)
+    dim_k: int = pydantic.Field(default=0, ge=0)
     seed: int
     cipher_text: str = pydantic.Field(min_length=1, max_length=4096)
 
@@ -146,6 +163,8 @@ class MatmulStep(LocalVerifyWireModel):
     # The all-cards work-proof: one pinned run per card, each with its own challenge; None = one
     # unpinned run with the challenge above.
     devices: list[DeviceChallenge] | None = pydantic.Field(default=None, max_length=LOCAL_VERIFY_MAX_DEVICES)
+    # With devices, also run the unpinned challenge above; false asks for the cards only.
+    primary: bool = True
 
     @pydantic.model_validator(mode="after")
     def _one_challenge_per_card(self) -> "MatmulStep":

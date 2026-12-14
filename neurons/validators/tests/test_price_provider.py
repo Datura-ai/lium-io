@@ -10,6 +10,8 @@ Tests cover:
 - Helper methods (refresh_cache, clear_cache, set_mock_prices, get_cache_status)
 """
 
+import asyncio
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,8 +20,8 @@ import aiohttp
 from core.config import settings
 from core.config import Settings as SettingsCls
 from incentive.price_provider import (
+    LAST_GOOD_TAO_PRICE_KEY,
     PriceProvider,
-    DEFAULT_TAO_PRICE,
 )
 
 
@@ -33,6 +35,12 @@ def price_provider():
     """Fresh PriceProvider instance for each test."""
     with patch("incentive.price_provider.SubtensorClient") as mock_sc_cls:
         mock_client = MagicMock()
+
+        async def run_chain_read(chain_read, *args):
+            # the real client runs the read in a thread; mock_subtensor's to_thread shim stands in for the chain
+            return await asyncio.to_thread(chain_read, *args)
+
+        mock_client.run_chain_read = run_chain_read
         mock_sc_cls.get_instance.return_value = mock_client
         yield PriceProvider()
 
@@ -146,20 +154,41 @@ async def test_all_providers_fail_fallback_to_expired_cache(price_provider, mock
     assert "Falling back to expired TAO price cache" in caplog.text
 
 
+class _FakeRedis:
+    def __init__(self, saved: str | None = None):
+        self.values = {} if saved is None else {LAST_GOOD_TAO_PRICE_KEY: saved}
+
+    async def get(self, key):
+        return self.values.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.values[key] = value
+
+
 @pytest.mark.asyncio
-async def test_all_providers_fail_no_cache_returns_default(price_provider, mock_aiohttp_session, caplog):
-    """All providers fail, no cache exists, returns default."""
-    # Arrange: No cache
-    _, response = mock_aiohttp_session
-    response.json = AsyncMock(side_effect=aiohttp.ClientError("All down"))
+async def test_with_no_feed_and_no_saved_price_there_is_no_price(price_provider):
+    with patch.object(price_provider, "_get_current_rate", AsyncMock(side_effect=aiohttp.ClientError("All down"))):
+        result = await price_provider.get_tao_price(_FakeRedis())
 
-    # Act
-    with patch("asyncio.sleep", new_callable=AsyncMock):
-        result = await price_provider.get_tao_price()
+    assert result is None
 
-    # Assert
-    assert result == DEFAULT_TAO_PRICE
-    assert "falling back to default value" in caplog.text
+
+@pytest.mark.asyncio
+async def test_a_restarted_validator_with_no_feed_prices_with_the_last_good_price_saved_in_redis(price_provider):
+    with patch.object(price_provider, "_get_current_rate", AsyncMock(side_effect=aiohttp.ClientError("All down"))):
+        result = await price_provider.get_tao_price(_FakeRedis(saved="231.5"))
+
+    assert result == 231.5
+
+
+@pytest.mark.asyncio
+async def test_a_fetched_price_is_saved_in_redis_as_the_last_good_price(price_provider):
+    redis = _FakeRedis()
+
+    with patch.object(price_provider, "_get_current_rate", AsyncMock(return_value=244.0)):
+        await price_provider.get_tao_price(redis)
+
+    assert float(redis.values[LAST_GOOD_TAO_PRICE_KEY]) == 244.0
 
 
 # ============================================================================

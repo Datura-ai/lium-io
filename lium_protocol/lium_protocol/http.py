@@ -12,7 +12,8 @@ either copy parses the other's output.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
+from uuid import UUID
 
 import pydantic
 
@@ -29,6 +30,11 @@ class RentedPod(pydantic.BaseModel):
     ssh_port: int | None = None
     # DAH-2870: the pod's status (`RUNNING`, `REBOOT_PENDING`, ...); None = an older backend
     status: str | None = None
+    # DAH-6978: the GPU UUIDs the backend assigned to the pod; None = an older backend
+    gpu_uuids: list[str] | None = None
+    # the id of the container the validator created for the pod (`ContainerCreated.container_id`);
+    # None = not reported yet or an older backend
+    container_id: str | None = None
 
 
 class RentedExecutor(pydantic.BaseModel):
@@ -77,6 +83,25 @@ class FillerRevenueByGpuConfig(pydantic.BaseModel):
     gpu_hours: float
 
 
+class FillerInfo(pydantic.BaseModel):
+    """One active filler run on a node, as the backend reports it."""
+
+    filler_id: UUID
+    container_name: str
+    # the run's own GPU count (the node's for a whole-node run); null when unknown
+    gpu_count: int | None = None
+    # a problem the backend reports on this filler; a plain string so a new value never fails the response
+    error_type: str | None = None
+
+
+class ExecutorConfig(pydantic.BaseModel):
+    """How the backend says one node is to be paid."""
+
+    # the tier the validator must pay the node by right now, with pins, restrictions and a running
+    # rental's starting tier already applied
+    tier: Literal["secure", "flex", "spot"]
+
+
 class RentedExecutorsResponse(pydantic.BaseModel):
     """`GET /internal/executors/rented`: every rented executor, the fillers to protect, the bans."""
 
@@ -91,12 +116,16 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     all_filler_containers_by_executor: dict[str, list[str]] = {}
     # executor_id → external ports its active fillers hold (DAH-2527)
     filler_ports_by_executor: dict[str, list[int]] = {}
+    # DAH-6978: executor_id → the GPU UUIDs its active fillers hold (a whole-node filler lists every card)
+    filler_gpu_uuids_by_executor: dict[str, list[str]] = {}
     gpu_splitting_config: dict[str, int] = {}  # executor_id → min_gpu_count_for_rental
     network_ema: dict[str, NetworkEMA] = {}
     spot_executor_ids: list[str] = []
     # the subset of spot_executor_ids that may take spot-node pay: set to Spot by the provider, or
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental
     provider_spot_executor_ids: list[str] = []
+    # executor_id → its pay record; a FLEX node is still listed in the spot lists above for an older validator
+    executor_configs: dict[str, ExecutorConfig] = {}
     new_rentals_paused_executor_ids: list[str] = []
     # DAH-2703: executor_ids whose filler container was destroyed during create
     filler_create_kill_executor_ids: list[str] = []
@@ -105,6 +134,8 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     provider_email_held_executor_ids: list[str] = []
     # executor_ids inside a running provider maintenance window: no incentive from either pool, rented or not
     maintenance_executor_ids: list[str] = []
+    # executor_id → its active filler runs; an entry may carry a problem the backend reports on that filler
+    fillers_by_executor: dict[str, list[FillerInfo]] = {}
     # executor_id → its maintenance window; the validator fails a node whose cycle started inside it
     maintenance_windows_by_executor: dict[str, MaintenanceWindow] = {}
     default_job_owner_by_executor: dict[str, str] = {}  # executor_id → "miner" | "lium"

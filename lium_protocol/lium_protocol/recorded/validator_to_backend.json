@@ -421,7 +421,8 @@
         "storage_limit_gb": 100,
         "volume_limit_gb": 400,
         "local_volume_path": "/root",
-        "volume_encryption_status": "DISABLED"
+        "volume_encryption_status": "DISABLED",
+        "container_id": "4f2a9c1e7b3d5a6c8e0f1b2d3c4a5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d"
       }
     },
     {

@@ -10,7 +10,7 @@ import logging
 from services import matrix_validation_service as mvs
 from services.task.checks import capability
 from services.task.checks.capability import Msg
-from tests.test_local_verify import SPECS, matmul_service
+from tests.test_liumd_wire import SPECS, matmul_service
 
 
 def _unsealed_stdout(uuid: str) -> str:

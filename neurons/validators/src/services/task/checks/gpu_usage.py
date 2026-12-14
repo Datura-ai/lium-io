@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import shlex
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -37,6 +38,7 @@ from services.redis_service import (
     FILLER_IMAGE_REPOSITORY_PREFIX,
     STOPPED_BY_RECOVERY_PREFIX,
     STOPPED_BY_RECOVERY_STOPPED,
+    verifyx_stale_runs_key,
 )
 from services.gpu_wedge import (
     COMPUTE_APPS_QUERY_COMMAND,
@@ -115,11 +117,17 @@ class BackendVerdict(Enum):
 
     OURS = "ours"
     NOT_OURS = "not ours"
+    # a filler run the backend places on a different node: not ours here, and a copy of that node's job
+    ANOTHER_NODES_RUN = "another node's run"
     NO_ANSWER = "no answer"
 
     @classmethod
     def of(cls, is_ours: bool) -> "BackendVerdict":
         return cls.OURS if is_ours else cls.NOT_OURS
+
+    @property
+    def disowns(self) -> bool:
+        return self in (BackendVerdict.NOT_OURS, BackendVerdict.ANOTHER_NODES_RUN)
 
 
 class GpuUsageCheck:
@@ -179,15 +187,20 @@ class GpuUsageCheck:
 
         # the fillers the caller already settled with the backend, so no container is asked about twice
         workload_containers: set[str] = lium_workload_containers(ctx) | filler_containers
+        outside_workloads = [
+            process for process in gpu_processes if process.get("container_name") not in workload_containers
+        ]
+        not_judged = await _executor_pids_not_judged(
+            ctx, [process for process in outside_workloads if _runs_in_the_executors_own_cgroup(process)]
+        )
         foreign_processes: list[ForeignGpuProcess] = [
             ForeignGpuProcess(
                 pid=process.get("pid"),
                 container_name=process.get("container_name"),
                 cgroup=process.get("info"),
             )
-            for process in gpu_processes
-            if process.get("container_name") not in workload_containers
-            and not _runs_in_the_executors_own_cgroup(process)
+            for process in outside_workloads
+            if process.get("pid") not in not_judged
         ]
         foreign_processes = await _drop_containers_the_backend_still_owns(ctx, foreign_processes, backend_verdicts)
 
@@ -330,7 +343,11 @@ class GpuUsageCheck:
             **(
                 _foreign_process_remediation(foreign_in_fillers)
                 if foreign_in_fillers
-                else _measured_usage_remediation(violation, filler_containers)
+                else _measured_usage_remediation(
+                    violation,
+                    filler_containers,
+                    _copies_of_another_nodes_fillers(ctx, backend_verdicts),
+                )
             ),
         )
         return CheckResult(passed=False, event=event)
@@ -695,7 +712,7 @@ async def _drop_containers_the_backend_still_owns(
     return [
         process
         for process in foreign_processes
-        if verdicts.get(process.container_name, BackendVerdict.NOT_OURS) is BackendVerdict.NOT_OURS
+        if verdicts.get(process.container_name, BackendVerdict.NOT_OURS).disowns
     ]
 
 
@@ -749,7 +766,7 @@ async def the_backend_still_owns(ctx: Context, container_name: str) -> bool:
     Mirrors the filler re-check in rental_verification. Fail-open on an unreachable backend
     (no answer): an inability to measure never withholds money here.
     """
-    return await _backend_ownership(ctx, container_name) is not BackendVerdict.NOT_OURS
+    return not (await _backend_ownership(ctx, container_name)).disowns
 
 
 async def _backend_ownership(ctx: Context, container_name: str) -> BackendVerdict:
@@ -773,6 +790,8 @@ async def _backend_ownership(ctx: Context, container_name: str) -> BackendVerdic
         )
         if filler_run is None:
             return BackendVerdict.NO_ANSWER
+        if filler_run.executor_id is not None and str(filler_run.executor_id) != str(ctx.executor.uuid):
+            return BackendVerdict.ANOTHER_NODES_RUN
         if not _the_answer_is_about_this_node(ctx, filler_run.executor_id):
             return BackendVerdict.NOT_OURS
         # `active` alone means RUNNING. The status carries the two transitional states, which is
@@ -855,7 +874,22 @@ def _time_since_the_rental_closed(rental_closed_at: datetime) -> timedelta:
     return datetime.now(timezone.utc) - closed_at
 
 
-def _measured_usage_remediation(violation: dict, filler_containers: set[str]) -> dict:
+def _copies_of_another_nodes_fillers(ctx: Context, backend_verdicts: dict[str, BackendVerdict]) -> set[str]:
+    """Filler-named containers that are Lium's idle job of ANOTHER node, copied onto this one.
+
+    Such a copy is not a workload of the provider's own, so the advice must not read as "stop your
+    processes". The fleet snapshot names the other node, or, for a run started after the snapshot,
+    the backend's answer already given this cycle does (no second question).
+    """
+    claimed: set[str] = _containers_claimed_by_another_executor(ctx) if ctx.state.rented_data else set()
+    return {name for name in claimed if name.startswith(FILLER_CONTAINER_PREFIX)} | {
+        name for name, verdict in backend_verdicts.items() if verdict is BackendVerdict.ANOTHER_NODES_RUN
+    }
+
+
+def _measured_usage_remediation(
+    violation: dict, filler_containers: set[str], copied_fillers: set[str] = frozenset()
+) -> dict:
     """DAH-5957: the GPU, its measured load against the limit and what runs on it.
 
     A filler-off-image violation has no load reading and keeps the template's text."""
@@ -869,7 +903,9 @@ def _measured_usage_remediation(violation: dict, filler_containers: set[str]) ->
     # Lium's filler is on the node: never name it to stop, and the idle limit does not apply to it
     beside_a_filler = len(outside) < len(violation["gpu_processes"])
     template = (
-        Msg.USAGE_HIGH_BESIDE_A_FILLER_REMEDIATION
+        Msg.USAGE_HIGH_FILLER_COPY_REMEDIATION
+        if all(p.get("container_name") in copied_fillers for p in outside)
+        else Msg.USAGE_HIGH_BESIDE_A_FILLER_REMEDIATION
         if beside_a_filler
         else Msg.USAGE_HIGH_MEASURED_REMEDIATION
     )
@@ -1066,6 +1102,63 @@ def _runs_in_the_executors_own_cgroup(process: dict) -> bool:
     """
     cgroup: str = process.get("info") or ""
     return bool(cgroup) and ".." not in cgroup
+
+
+# One line per pid: "gone <pid>" once it has exited, or "ours <pid>" while its process group is the pid one of the
+# given run dirs recorded and that group's leader works in that dir (the binding kill_remote_verifyx uses). The
+# executor runs with the host PID namespace, so the pids are the scrape's own.
+_VALIDATOR_RUN_PIDS = (
+    "for p in {pids}; do g=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null | cut -d' ' -f3); "
+    "[ -n \"$g\" ] || {{ echo gone $p; continue; }}; "
+    "for d in {dirs}; do [ \"$(cat \"$d\"/pid 2>/dev/null)\" = \"$g\" ] && [ /proc/$g/cwd -ef \"$d\" ] "
+    "&& echo ours $p && break; done; done; true"  # a pid that binds to no dir must not fail the whole read
+)
+VALIDATOR_RUN_READ_TIMEOUT_SECONDS = 15
+
+
+async def _runs_this_validator_left_running(ctx: Context) -> list[str]:
+    """The run dirs of VerifyX runs this validator launched here, cut off and could not clean up (its own record,
+    never the executor's listing). An unreadable record names none."""
+    try:
+        async with asyncio.timeout(VALIDATOR_RUN_READ_TIMEOUT_SECONDS):
+            runs = await ctx.services.redis.hgetall(verifyx_stale_runs_key(ctx.miner_hotkey, ctx.executor.uuid))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Validator run record unreadable, no process bound: %s", exc)
+        return []
+    return [d.decode() if isinstance(d, bytes) else d for d in (runs or {})]
+
+
+async def _executor_pids_not_judged(ctx: Context, processes: list[dict]) -> set[int]:
+    """The pids among `processes` (the executor's own cgroup) that are not judged as holders of the card: one bound to
+    a run this validator launched and recorded, or one that exited before the judgment.
+
+    Their cgroup shape alone is open to any `docker exec` into the executor, and a run dir on the executor is open to
+    its owner, so only a run in this validator's own record binds. A read that fails binds nothing, so such a process
+    is judged like any other holder of the card.
+    """
+    pids = [pid for process in processes if isinstance(pid := process.get("pid"), int) and pid > 0]
+    if not pids:
+        return set()
+    run_dirs = await _runs_this_validator_left_running(ctx)
+    try:
+        result = await ctx.runner.run(
+            _VALIDATOR_RUN_PIDS.format(
+                pids=" ".join(map(str, pids)), dirs=" ".join(shlex.quote(d) for d in run_dirs)
+            ),
+            timeout=VALIDATOR_RUN_READ_TIMEOUT_SECONDS,
+            retryable=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Validator run read failed, no process bound: %s", exc)
+        return set()
+    if not result.success:
+        return set()
+    spared = set()
+    for line in result.stdout.splitlines():
+        word, _, pid = line.strip().partition(" ")
+        if pid.isdigit() and (word == "gone" or (word == "ours" and run_dirs)):
+            spared.add(int(pid))
+    return spared & set(pids)
 
 
 def _held_vram_without_owner(

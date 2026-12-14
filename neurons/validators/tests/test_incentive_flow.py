@@ -91,6 +91,7 @@ async def _run_sync_with_jobs(
         rented_data,
         default_docker_image_digests,
         executor_image_snapshot,
+        hold_rollout_resets=False,
     ):
         hotkey = payload.miner_hotkey
         results = job_results_by_hotkey.get(hotkey, [])
@@ -1649,7 +1650,7 @@ async def test_sync_passes_active_hotkeys_to_set_weights(
         return_value=[create_neuron_info(uid=2, hotkey="live_miner")]
     )
     validator.subtensor_client.should_set_weights = AsyncMock(return_value=True)
-    validator.subtensor_client.set_weights = AsyncMock()
+    validator.subtensor_client.set_weights = AsyncMock(return_value=(False, None))
 
     await validator.sync()
 

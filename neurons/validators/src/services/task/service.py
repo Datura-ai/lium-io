@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -12,7 +14,7 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from fastapi import Depends
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.attestation_service import AttestationError, AttestationNonce, AttestationService
+from services.attestation_service import AttestationError, AttestationNonce, AttestationService, HostPolicyResult
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExpectedImageSnapshot
 from services.interactive_shell_service import InteractiveShellService
@@ -21,20 +23,22 @@ from services.redis_service import RedisService
 from services.verifyx_validation_service import VerifyXValidationService
 
 from core.config import settings
-from core.utils import _m, get_extra_info
+from core.utils import _m, _StructuredMessage, get_extra_info
 from services.ssh_service import SSHService
 
+from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
+from .checks.rental_probe import with_the_unproven_hold
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
+    AvailabilityErrorCode,
     ReachSource,
     ReachTarget,
     availability_errors,
     build_ssh_unreachable_event,
     run_availability_errors,
 )
-from .liumd_shadow import run_liumd_shadow, shadow_deadline
 from .messages import (
     CYCLE_END_READ_REASONS,
     REASON_CODE_DOCS_URL,
@@ -45,7 +49,7 @@ from .messages import (
     render_message,
 )
 from .models import VALIDATOR_REDIS_UNAVAILABLE, JobResult, ValidationEvent, build_msg
-from .pipeline import PodRecoverer
+from .pipeline import TRANSPORT_REASONS, Check, Context, PodRecoverer
 from .pipeline_factory import PipelineFactory
 from .result_handler import ResultHandler
 from .score_calculator import calculate_scores, zero_score_gate_failed
@@ -110,6 +114,230 @@ def _transport_unreachable_event(*, executor_uuid: str, error: BaseException) ->
     )
 
 
+@dataclass(eq=False)
+class HeldReset:
+    """DAH-3405: one verified-job reset held for its cycle's end, with its run's result: handle_result's, or the error
+    result when the run raised after the reset was held (DAH-6951). None only while the run is still going."""
+
+    executor_id: str
+    reset: dict
+    result: JobResult | None = None
+
+
+@dataclass
+class TaskRunProgress:
+    """How far one create_task run got; its error path reads it to tell what the failure says about the node."""
+
+    host_policy: HostPolicyResult = field(default_factory=HostPolicyResult)
+    # DAH-2748: true only while the SSH connection is being opened, so a network error from
+    # the attestation verifier or from a pipeline check is never blamed on the node's sshd.
+    is_opening_ssh_connection: bool = False
+    # Once the shell is open the node is proven reachable, whatever fails afterwards.
+    has_reached_the_node: bool = False
+    # the run's held resets; the error path below attaches its result to them too
+    held: list[HeldReset] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class RunFailure:
+    """What a run that raised says about the node: its log line, event, reason code and availability errors."""
+
+    log_text: _StructuredMessage
+    event: ValidationEvent | None
+    failure_reason_code: str | None
+    availability_errors: list[dict] | None
+
+
+def ssh_unreachable_failure(error: BaseException, executor_info: ExecutorSSHInfo) -> RunFailure:
+    # DAH-2748: SSH we could not open is an availability error, not a verdict on the
+    # machine. One is enough to hide the node until a cycle succeeds.
+    event = build_ssh_unreachable_event(
+        executor_uuid=executor_info.uuid,
+        host=executor_info.address,
+        port=executor_info.ssh_port,
+        error=str(error),
+        host_key_mismatch=isinstance(error, asyncssh.HostKeyNotVerifiable),
+    )
+    return RunFailure(
+        log_text=_m(event.event, extra=event.model_dump()),
+        event=event,
+        failure_reason_code=event.reason_code,
+        availability_errors=[entry.model_dump(mode="json") for entry in availability_errors([event])],
+    )
+
+
+def run_error_failure(
+    error: BaseException,
+    has_reached_the_node: bool,
+    miner_info: MinerJobRequestPayload,
+    executor_info: ExecutorSSHInfo,
+) -> RunFailure:
+    # a run that raised anywhere but while opening the node's SSH
+    failure_reason_code = None
+    event = None
+    # DAH-3405: a shell that died under a check that lets asyncssh raise (a watchtower
+    # recreate mid-run) ends here; name it the way the rented-machine check names the
+    # same death so the rollout classifier sees it. Not an availability error: the
+    # connect succeeded, and the code says nothing about the machine's own sshd. Any
+    # OSError after the connect takes the name too (an aiohttp connection error from a
+    # backend call included): inside a rollout window that withholds a verdict for two
+    # cycles at most, outside it the name changes nothing.
+    if has_reached_the_node and _is_ssh_transport_failure(error):
+        event = _transport_unreachable_event(executor_uuid=executor_info.uuid, error=error)
+        failure_reason_code = event.reason_code
+    elif isinstance(error, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
+        # DAH-5805: the validator's own Redis ended the run; the cycle withholds it instead of scoring 0
+        failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
+    log_text = _m(
+        "Pipeline validation error",
+        extra=get_extra_info({
+            "job_batch_id": miner_info.job_batch_id,
+            "miner_hotkey": miner_info.miner_hotkey,
+            "executor_uuid": executor_info.uuid,
+            "executor_ip_address": executor_info.address,
+            "executor_port": executor_info.port,
+            "ssh_user": executor_info.ssh_username,
+            "ssh_port": executor_info.ssh_port,
+            "error": str(error),
+        })
+    )
+    # A cycle that opened the shell proves the node is reachable, so it reports an
+    # empty list and re-lists a node an earlier cycle hid. A cycle that never got
+    # there says nothing, and must not clear what the cycle before it found.
+    return RunFailure(
+        log_text=log_text,
+        event=event,
+        failure_reason_code=failure_reason_code,
+        availability_errors=(
+            [] if has_reached_the_node and failure_reason_code != VALIDATOR_REDIS_UNAVAILABLE else None
+        ),
+    )
+
+
+def reconnect_through(shell: InteractiveShellService) -> Callable[[], Awaitable[asyncssh.SSHClientConnection]]:
+    async def reconnect() -> asyncssh.SSHClientConnection:
+        # the dead connection is replaced on the shell, so leaving the block closes the new one
+        await shell.connect_asyncssh()
+        return shell.ssh_client
+
+    return reconnect
+
+
+async def finish_pipeline_result(
+    result: JobResult,
+    ok: bool,
+    events: list[ValidationEvent],
+    last_context: Context,
+    checks: list[Check],
+    host_policy: HostPolicyResult,
+    executor_info: ExecutorSSHInfo,
+) -> None:
+    # the result's attestation fields, availability errors and failure reason, read from the whole run
+    result.attestation_digest = host_policy.attestation_digest
+    result.tee_type = host_policy.tee_type
+    result.gpu_attestation_passed = host_policy.gpu_attestation_passed
+    result.ssh_host_key_verified = host_policy.known_hosts is not None
+    await settle_availability_errors(result, ok, events, last_context, checks, executor_info.uuid)
+    last_event = events[-1]
+    success = False if not ok else last_context.success
+    # DAH-3405: the last event is the one that ended the run — the failed fatal check,
+    # the finalize event of a run that completed without a score, or the rented halt
+    # (success=True, score 0 when the image is OUTDATED).
+    if not success or result.score <= 0:
+        result.failure_reason_code = last_event.reason_code
+    result.failure_reason_code = budget_stop_reason(result.failure_reason_code, events, last_context)
+    if result.failure_reason_code == ZEROED_BEFORE_THE_BUDGET_STOP:
+        # the rollout reads the reason; the provider reads the event, which names the zeroing check
+        result.validation_event = budget_stop_event(events, last_context)
+
+
+async def settle_availability_errors(
+    result: JobResult,
+    ok: bool,
+    events: list[ValidationEvent],
+    last_context: Context,
+    checks: list[Check],
+    executor_uuid: str,
+) -> None:
+    # the node's availability errors after its run, and whether the run counts as having reached it
+    # DAH-2748: any check that could not reach something hides the node. The whole
+    # event list is read, so a new reachability check needs no change here.
+    # DAH-5395: a run ended by a failure in REASONS_THAT_HIDE_AT_ONCE hides the node too
+    result.availability_errors = run_availability_errors(ok, events)
+    last_event = events[-1]
+    # the executor's session or the filler's, under any check: the pipeline's one list of transport losses
+    session_lost = not ok and last_event.reason_code in TRANSPORT_REASONS
+    if session_lost:
+        result.session_lost_in_port_check = last_event.check_id == PortConnectivityCheck.check_id
+    else:
+        # a run that ended before the rental probe still holds a node no probe has passed on. Decided
+        # before an early stop keeps the stored list below, which would drop it
+        result.availability_errors = await with_the_unproven_hold(
+            last_context, checks, events, result.availability_errors
+        )
+    # every pipeline ends its hold re-reads (model mismatch, GPU-loss load test, NVLink) with this check
+    stopped_before_the_rereads = not ok and not any(
+        event.check_id == NvlinkFaultCheck.check_id for event in events
+    )
+    if session_lost or stopped_before_the_rereads:
+        # the checks after the one that ended the run never ran, so [] would clear holds only they
+        # re-read (a GPU-loss hold the scrape cleared waits for its recheck); None leaves the stored ones
+        # alone. A session lost at any check, or any fatal failure before the re-reads (VerifyX, the disk
+        # floor): only a run that re-read a hold may clear it
+        result.availability_errors = (
+            with_gpu_loss_wait(result.availability_errors, events, last_context, executor_uuid, session_lost)
+            or None
+        )
+    if session_lost and result.availability_errors:
+        # a lost session with nothing to send keeps the stored list as is. One that sends entries, its own
+        # or the GPU-loss wait above, replaces it, so the hold goes with them
+        result.availability_errors = await with_the_unproven_hold(
+            last_context, checks, events, result.availability_errors
+        )
+    # the validator reached the node and its run ended on a check of its own: a None here still counts as
+    # a reading in the cycle's outage share. A lost session is left out, as it may be the outage itself
+    result.reached_the_node = not session_lost
+
+
+def with_gpu_loss_wait(
+    errors: list[dict] | None,
+    events: list[ValidationEvent],
+    last_context: Context,
+    executor_uuid: str,
+    session_lost: bool,
+) -> list[dict] | None:
+    # the errors plus a GPU-loss wait when this run ended a GPU-loss hold but stopped before its load test
+    reasons = {event.reason_code for event in events}
+    # a recheck that already passed cleared the marker: nothing is waiting for a load test. One that
+    # failed already reported the GPU loss with its result
+    if not (
+        GpuLossHoldMessages.CLEAN_AGAIN.reason in reasons
+        and PostRentalGpuRecheckMessages.PASSED.reason not in reasons
+        and not any(error.get("reason_code") == AvailabilityErrorCode.GPU_LOST for error in errors or [])
+    ):
+        return errors
+    # review 4469609761: this scrape ended a GPU-loss hold but its load test never ran, so the
+    # hold is published from here, not from the last published list a restart has emptied
+    waiting = render_message(
+        PostRentalGpuRecheckMessages.WAITING_AFTER_GPU_LOSS,
+        ctx=last_context,
+        check_id=PostRentalGpuRecheckCheck.check_id,
+        what={
+            "reach_source": str(ReachSource.VALIDATOR),
+            "reach_target": str(ReachTarget.GPU),
+            "executor_uuid": executor_uuid,
+            "load_test": "not run: the SSH session closed first"
+            if session_lost
+            else "not run: validation stopped before the GPU load test",
+        },
+    )
+    # a run ended on a REASONS_THAT_KEEP_STORED reason arrives here with None
+    return [
+        *(errors or []),
+        *(error.model_dump(mode="json") for error in availability_errors([waiting])),
+    ]
+
+
 class TaskService:
     def __init__(
         self,
@@ -129,6 +357,11 @@ class TaskService:
         self.wallet = settings.get_bittensor_wallet()
         # DAH-3019: the start reports run in the background; the set keeps them referenced until done.
         self._start_reports: set[asyncio.Task] = set()
+        # DAH-3405: the verified-job resets the wave held, by job_batch_id, for that cycle's end to decide; kept here,
+        # not on the miner's job, so a job that times out before the cycle end still has its resets decided
+        self.held_resets: dict[str, list[HeldReset]] = {}
+        # DAH-6951: the one cycle whose resets may still be held; a reset of any other (decided) cycle is sent at once
+        self.open_hold_batch: str | None = None
 
         # Initialize pipeline factory with all required services
         self.pipeline_factory = PipelineFactory(
@@ -164,6 +397,12 @@ class TaskService:
         self._start_reports.add(task)
         task.add_done_callback(self._start_reports.discard)
 
+    def take_held_resets(self, job_batch_id: str) -> list[HeldReset]:
+        """The cycle's held resets, for its end to decide; from here on that cycle holds none (sent at once)."""
+        if self.open_hold_batch == job_batch_id:
+            self.open_hold_batch = None
+        return self.held_resets.pop(job_batch_id, [])
+
     async def create_task(
         self,
         miner_info: MinerJobRequestPayload,
@@ -177,23 +416,19 @@ class TaskService:
         executor_image_snapshot: ExpectedImageSnapshot | None = None,
         attestation_nonce: AttestationNonce | None = None,
         first_pass: bool = False,
+        hold_rollout_resets: bool = False,
         deadline_monotonic: float | None = None,
-    ):
+        check_started_at: datetime | None = None,
+    ) -> JobResult:
         """New pipeline-based validation task implementation.
 
         `first_pass` (DAH-3011): the caller knows this is the executor's first, unscored verification
         (the express lane, DAH-2958). The wave never sets it.
+        `hold_rollout_resets` (DAH-6951): the cycle's wave asks for it (MinerWave.request_wave_job); a verified-job
+        reset the rollout window may explain is kept in `held_resets` for the cycle end, not sent now.
         """
         task_started_at = time.monotonic()
-        attestation_digest = None
-        tee_type = None
-        attestation_passed = False
-        gpu_attestation_passed = None
-        # DAH-2748: true only while the SSH connection is being opened, so a network error from
-        # the attestation verifier or from a pipeline check is never blamed on the node's sshd.
-        is_opening_ssh_connection = False
-        # Once the shell is open the node is proven reachable, whatever fails afterwards.
-        has_reached_the_node = False
+        progress = TaskRunProgress()
 
         try:
             # Decrypt private key. The encrypted form is kept for the rental probe (DAH-3436), whose
@@ -201,45 +436,19 @@ class TaskService:
             encrypted_private_key = private_key
             private_key = self.ssh_service.decrypt_payload(keypair.ss58_address, private_key)
 
-            # Prepare attestation host policy before SSH connection
-            try:
-                host_policy = await self.attestation_service.prepare_host_policy(
-                    executor_info,
-                    nonce=attestation_nonce,
-                    # NodeAccountCheck compares the key the node presents and reports NODE_ACCOUNT_MISMATCH
-                    check_registered_key=False,
-                )
-                known_hosts_policy = host_policy.known_hosts
-                attestation_digest = host_policy.attestation_digest
-                tee_type = host_policy.tee_type
-                gpu_attestation_passed = host_policy.gpu_attestation_passed
-                # G1 invariant: a verified-bad GPU can never surface as passed
-                # (HostPolicyResult.attestation_passed requires tdx ∧ gpu-not-False).
-                attestation_passed = host_policy.attestation_passed
-            except AttestationError as exc:
-                log_text = _m(
-                    "Attestation failed",
-                    extra=get_extra_info({
-                        "job_batch_id": miner_info.job_batch_id,
-                        "miner_hotkey": miner_info.miner_hotkey,
-                        "executor_uuid": executor_info.uuid,
-                        "error": str(exc),
-                    }),
-                )
-                logger.error(log_text)
-                raise
+            progress.host_policy = await self.attestate(miner_info, executor_info, attestation_nonce)
 
-            is_opening_ssh_connection = True
+            progress.is_opening_ssh_connection = True
             async with InteractiveShellService(
                 host=executor_info.address,
                 username=executor_info.ssh_username,
                 private_key=private_key,
                 port=executor_info.ssh_port,
-                known_hosts=known_hosts_policy,
+                known_hosts=progress.host_policy.known_hosts,
             ) as shell:
-                is_opening_ssh_connection = False
-                has_reached_the_node = True
-                # Build validation context
+                progress.is_opening_ssh_connection = False
+                progress.has_reached_the_node = True
+
                 base_ctx = await self.pipeline_factory.build_context(
                     shell=shell,
                     miner_info=miner_info,
@@ -251,173 +460,156 @@ class TaskService:
                     rented_data=rented_data,
                     default_docker_image_digests=default_docker_image_digests,
                     executor_image_snapshot=executor_image_snapshot,
-                    tdx_attestation_passed=attestation_passed,
-                    gpu_attestation_passed=gpu_attestation_passed,
+                    tdx_attestation_passed=progress.host_policy.attestation_passed,
+                    gpu_attestation_passed=progress.host_policy.gpu_attestation_passed,
                     first_pass=first_pass,
                     encrypted_private_key=encrypted_private_key,
                     task_started_at=task_started_at,
                     deadline_monotonic=deadline_monotonic,
+                    check_started_at=check_started_at,
                 )
-
-                # Build and run validation pipeline
-                # Use dry run pipeline if DRY_RUN mode is enabled to avoid state changes
-                if settings.DRY_RUN:
-                    checks = self.pipeline_factory.build_dry_run_checks()
-                else:
-                    # Validation fast path: a never-validated idle node's first pass runs the
-                    # same checks arranged to wait less (flag-gated); the wave never does.
-                    if PipelineFactory.takes_fast_path(first_pass, executor_info.uuid, rented_data):
-                        checks = self.pipeline_factory.build_checks(fast_path=True)
-                    else:
-                        checks = self.pipeline_factory.build_checks()
-                async def reconnect() -> asyncssh.SSHClientConnection:
-                    # the dead connection is replaced on the shell, so leaving the block closes the new one
-                    await shell.connect_asyncssh()
-                    return shell.ssh_client
-
-                pipeline = self.pipeline_factory.build_pipeline(checks, reconnect=reconnect)
+                checks = self.build_checks_for_run(first_pass, executor_info.uuid, rented_data)
+                pipeline = self.pipeline_factory.build_pipeline(checks, reconnect=reconnect_through(shell))
                 ok, events, last_context = await pipeline.run(base_ctx)
 
-                # Determine log_text and success based on ok status
-                # Always use the last event for structured logging (Grafana consumption)
-                last_event = events[-1]
-                log_text = _m(last_event.event, extra=last_event.model_dump())
-                success = False if not ok else last_context.success
-
-                # Handle result using ResultHandler
-                result_handler = ResultHandler(self.redis_service, dry_run=settings.DRY_RUN)
-                result = await result_handler.handle_result(
-                    context=last_context,
-                    miner_info=miner_info,
-                    executor_info=executor_info,
-                    verified_job_info=base_ctx.verified,  # From original context
-                    log_text=log_text.to_full_string(),
-                    success=success,
-                    validation_event=last_event,
+                result = await self.handle_pipeline_result(
+                    ok, events, last_context, base_ctx, miner_info, executor_info, hold_rollout_resets, progress
                 )
-                result.attestation_digest = attestation_digest
-                result.tee_type = tee_type
-                result.gpu_attestation_passed = gpu_attestation_passed
-                result.ssh_host_key_verified = known_hosts_policy is not None
-                # DAH-2748: any check that could not reach something hides the node. The whole
-                # event list is read, so a new reachability check needs no change here.
-                # DAH-5395: a run ended by a failure in REASONS_THAT_HIDE_AT_ONCE hides the node too
-                result.availability_errors = run_availability_errors(ok, events)
-                if not ok and last_event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason:
-                    # DAH-5718: the checks after the one whose session died never ran, so [] would clear holds only
-                    # they re-read (a GPU-loss hold the scrape cleared waits for its recheck); None leaves the stored ones
-                    # alone. DAH-5792: any check, not only the port check (the pipeline ends a dead session the same way)
-                    result.session_lost_in_port_check = last_event.check_id == PortConnectivityCheck.check_id
-                    reasons = {event.reason_code for event in events}
-                    # a recheck that already passed cleared the marker: nothing is waiting for a load test
-                    if (
-                        GpuLossHoldMessages.CLEAN_AGAIN.reason in reasons
-                        and PostRentalGpuRecheckMessages.PASSED.reason not in reasons
-                    ):
-                        # review 4469609761: this scrape ended a GPU-loss hold but its load test never ran, so the
-                        # hold is published from here, not from the last published list a restart has emptied
-                        waiting = render_message(
-                            PostRentalGpuRecheckMessages.WAITING_AFTER_GPU_LOSS,
-                            ctx=last_context,
-                            check_id=PostRentalGpuRecheckCheck.check_id,
-                            what={
-                                "reach_source": str(ReachSource.VALIDATOR),
-                                "reach_target": str(ReachTarget.GPU),
-                                "executor_uuid": executor_info.uuid,
-                                "load_test": "not run: the SSH session closed first",
-                            },
-                        )
-                        result.availability_errors += [
-                            error.model_dump(mode="json") for error in availability_errors([waiting])
-                        ]
-                    result.availability_errors = result.availability_errors or None
-                # DAH-3405: the last event is the one that ended the run — the failed fatal check,
-                # the finalize event of a run that completed without a score, or the rented halt
-                # (success=True, score 0 when the image is OUTDATED).
-                if not success or result.score <= 0:
-                    result.failure_reason_code = last_event.reason_code
-                result.failure_reason_code = budget_stop_reason(result.failure_reason_code, events, last_context)
-                if result.failure_reason_code == ZEROED_BEFORE_THE_BUDGET_STOP:
-                    # the rollout reads the reason; the provider reads the event, which names the zeroing check
-                    result.validation_event = budget_stop_event(events, last_context)
-                # The liumd shadow is logged only; the result above is final before it starts.
-                # Never on a first pass: the express lane publishes only after this returns.
-                if settings.VALIDATOR_LIUMD_SHADOW and not settings.DRY_RUN and not first_pass:
-                    await run_liumd_shadow(
-                        last_context,
-                        ok=ok,
-                        events=events,
-                        deadline_monotonic=shadow_deadline(task_started_at),
-                    )
+                await finish_pipeline_result(result, ok, events, last_context, checks, progress.host_policy, executor_info)
                 return result
 
         except Exception as e:
-            failure_reason_code = None
-            event = None
-            # DAH-2748: SSH we could not open is an availability error, not a verdict on the
-            # machine. One is enough to hide the node until a cycle succeeds.
-            if is_opening_ssh_connection and _is_ssh_transport_failure(e):
-                event = build_ssh_unreachable_event(
-                    executor_uuid=executor_info.uuid,
-                    host=executor_info.address,
-                    port=executor_info.ssh_port,
-                    error=str(e),
-                    host_key_mismatch=isinstance(e, asyncssh.HostKeyNotVerifiable),
-                )
-                log_text = _m(event.event, extra=event.model_dump())
-                availability_problems = [error.model_dump(mode="json") for error in availability_errors([event])]
-                failure_reason_code = event.reason_code
-            else:
-                # DAH-3405: a shell that died under a check that lets asyncssh raise (a watchtower
-                # recreate mid-run) ends here; name it the way the rented-machine check names the
-                # same death so the rollout classifier sees it. Not an availability error: the
-                # connect succeeded, and the code says nothing about the machine's own sshd. Any
-                # OSError after the connect takes the name too (an aiohttp connection error from a
-                # backend call included): inside a rollout window that withholds a verdict for two
-                # cycles at most, outside it the name changes nothing.
-                if has_reached_the_node and _is_ssh_transport_failure(e):
-                    event = _transport_unreachable_event(executor_uuid=executor_info.uuid, error=e)
-                    failure_reason_code = event.reason_code
-                elif isinstance(e, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
-                    # DAH-5805: the validator's own Redis ended the run; the cycle withholds it instead of scoring 0
-                    failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
-                log_text = _m(
-                    "Pipeline validation error",
-                    extra=get_extra_info({
-                        "job_batch_id": miner_info.job_batch_id,
-                        "miner_hotkey": miner_info.miner_hotkey,
-                        "executor_uuid": executor_info.uuid,
-                        "executor_ip_address": executor_info.address,
-                        "executor_port": executor_info.port,
-                        "ssh_user": executor_info.ssh_username,
-                        "ssh_port": executor_info.ssh_port,
-                        "error": str(e),
-                    })
-                )
-                # A cycle that opened the shell proves the node is reachable, so it reports an
-                # empty list and re-lists a node an earlier cycle hid. A cycle that never got
-                # there says nothing, and must not clear what the cycle before it found.
-                availability_problems = [] if has_reached_the_node and failure_reason_code != VALIDATOR_REDIS_UNAVAILABLE else None
-            logger.error(log_text, exc_info=True)
-            return JobResult(
-                spec=None,
-                executor_info=executor_info,
-                score=0,
-                job_score=0,
-                collateral_deposited=False,
-                job_batch_id=miner_info.job_batch_id,
-                log_status="error",
-                log_text=log_text.to_full_string(),
-                gpu_model=None,
-                gpu_count=0,
-                sysbox_runtime=False,
-                attestation_digest=attestation_digest,
-                tee_type=tee_type,
-                gpu_attestation_passed=gpu_attestation_passed,
-                availability_errors=availability_problems,
-                failure_reason_code=failure_reason_code,
-                validation_event=event,
-            )
+            return self.build_error_result(e, progress, miner_info, executor_info)
 
+    async def attestate(
+        self,
+        miner_info: MinerJobRequestPayload,
+        executor_info: ExecutorSSHInfo,
+        attestation_nonce: AttestationNonce | None,
+    ) -> HostPolicyResult:
+        # the SSH known-hosts policy and TDX/GPU attestation of the node, prepared before the SSH connection
+        try:
+            return await self.attestation_service.prepare_host_policy(
+                executor_info,
+                nonce=attestation_nonce,
+                # NodeAccountCheck compares the key the node presents and reports NODE_ACCOUNT_MISMATCH
+                check_registered_key=False,
+            )
+        except AttestationError as exc:
+            log_text = _m(
+                "Attestation failed",
+                extra=get_extra_info({
+                    "job_batch_id": miner_info.job_batch_id,
+                    "miner_hotkey": miner_info.miner_hotkey,
+                    "executor_uuid": executor_info.uuid,
+                    "error": str(exc),
+                }),
+            )
+            logger.error(log_text)
+            raise
+
+    def build_checks_for_run(
+        self, first_pass: bool, executor_uuid: str, rented_data: RentedExecutorsResponse
+    ) -> list[Check]:
+        # Use dry run pipeline if DRY_RUN mode is enabled to avoid state changes
+        if settings.DRY_RUN:
+            return self.pipeline_factory.build_dry_run_checks()
+        # Validation fast path: a never-validated idle node's first pass runs the
+        # same checks arranged to wait less (flag-gated); the wave never does.
+        if PipelineFactory.takes_fast_path(first_pass, executor_uuid, rented_data):
+            return self.pipeline_factory.build_checks(fast_path=True)
+        return self.pipeline_factory.build_checks()
+
+    async def handle_pipeline_result(
+        self,
+        ok: bool,
+        events: list[ValidationEvent],
+        last_context: Context,
+        base_ctx: Context,
+        miner_info: MinerJobRequestPayload,
+        executor_info: ExecutorSSHInfo,
+        hold_rollout_resets: bool,
+        progress: TaskRunProgress,
+    ) -> JobResult:
+        # the finished run persisted and turned into its JobResult; a reset the rollout may explain is held
+        # Always use the last event for structured logging (Grafana consumption)
+        last_event = events[-1]
+        log_text = _m(last_event.event, extra=last_event.model_dump())
+        success = False if not ok else last_context.success
+
+        # executor_rollout imports services.task, so it is imported here and not at the top
+        from services.executor_rollout import a_rollout_may_withhold_the_reset
+
+        def hold_reset(reset: dict) -> bool:
+            """DAH-3405: filed before any further await, so neither a cancel nor an error can lose it."""
+            if not (
+                hold_rollout_resets
+                and miner_info.job_batch_id == self.open_hold_batch
+                and a_rollout_may_withhold_the_reset(
+                    reset.get("evidence") or {},
+                    last_context.score,
+                    last_event.reason_code,
+                )
+            ):
+                return False
+            progress.held.append(HeldReset(executor_info.uuid, reset))
+            self.held_resets.setdefault(miner_info.job_batch_id, []).append(progress.held[-1])
+            return True
+
+        result_handler = ResultHandler(self.redis_service, dry_run=settings.DRY_RUN)
+        result = await result_handler.handle_result(
+            context=last_context,
+            miner_info=miner_info,
+            executor_info=executor_info,
+            verified_job_info=base_ctx.verified,  # From original context
+            log_text=log_text.to_full_string(),
+            success=success,
+            validation_event=last_event,
+            # DAH-3405: a wave reset the rollout window could withhold waits for the cycle end; every other
+            # reset, and every reset of the express lane and the CLI, is sent now
+            hold_reset=hold_reset,
+        )
+        for entry in progress.held:
+            entry.result = result
+        return result
+
+    def build_error_result(
+        self,
+        error: Exception,
+        progress: TaskRunProgress,
+        miner_info: MinerJobRequestPayload,
+        executor_info: ExecutorSSHInfo,
+    ) -> JobResult:
+        # the zero-score result of a run that raised, with what the error says about the node's reachability
+        if progress.is_opening_ssh_connection and _is_ssh_transport_failure(error):
+            failure = ssh_unreachable_failure(error, executor_info)
+        else:
+            failure = run_error_failure(error, progress.has_reached_the_node, miner_info, executor_info)
+        logger.error(failure.log_text, exc_info=True)
+        error_result = JobResult(
+            spec=None,
+            executor_info=executor_info,
+            score=0,
+            job_score=0,
+            collateral_deposited=False,
+            job_batch_id=miner_info.job_batch_id,
+            log_status="error",
+            log_text=failure.log_text.to_full_string(),
+            gpu_model=None,
+            gpu_count=0,
+            sysbox_runtime=False,
+            attestation_digest=progress.host_policy.attestation_digest,
+            tee_type=progress.host_policy.tee_type,
+            gpu_attestation_passed=progress.host_policy.gpu_attestation_passed,
+            availability_errors=failure.availability_errors,
+            failure_reason_code=failure.failure_reason_code,
+            validation_event=failure.event,
+        )
+        # DAH-6951: a run that raised after holding its reset (a Redis write in handle_result) is decided on this
+        # result at the cycle end, so a reset Redis cannot take withholds it instead of scoring it unreset
+        # every held entry, also one handle_result already attached its (now discarded) result to
+        for entry in progress.held:
+            entry.result = error_result
+        return error_result
 
 TaskServiceDep = Annotated[TaskService, Depends(TaskService)]

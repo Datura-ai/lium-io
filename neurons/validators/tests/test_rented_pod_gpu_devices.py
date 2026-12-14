@@ -1,0 +1,116 @@
+"""A rented pod whose own container holds fewer GPU device nodes than it rents is a GPU drop, while the host's scrape
+lists every card (dogfood 2 Dec 2026: nvidia-smi in the pod listed 0 GPUs through 8 rented cycles that passed)."""
+
+from types import SimpleNamespace
+
+import pytest
+from neurons.validators.src.services.task.checks import RentedGpuDropCheck, rented_gpu_drop
+from neurons.validators.src.services.task.checks.rented_gpu_drop import FAULT_BELOW_RENTED
+from neurons.validators.src.services.task.messages import RentedGpuDropMessages as Msg
+
+from tests.test_gpu_fault_probe_check import FakeRunner
+from tests.test_gpu_memory_health_check import _report
+from tests.test_rented_gpu_drop_check import UUIDS, _ctx, _services, _states
+
+
+@pytest.fixture(autouse=True)
+def _clear_local_marks():
+    rented_gpu_drop._LOCAL_MARKS.clear()
+    yield
+    rented_gpu_drop._LOCAL_MARKS.clear()
+
+
+class FakeSSH:
+    """Answers the pod device read with a canned stdout, or raises."""
+
+    def __init__(self, stdout: str = "", error: Exception | None = None):
+        self.stdout, self.error, self.commands = stdout, error, []
+
+    async def run(self, cmd, timeout=None):
+        self.commands.append(cmd)
+        if self.error is not None:
+            raise self.error
+        return SimpleNamespace(stdout=self.stdout, stderr="", exit_status=0)
+
+
+async def _cycle(context_factory, services, ssh: FakeSSH):
+    ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+        update={"ssh": ssh, "runner": FakeRunner(_report("ok", flags=[]))}
+    )
+    return await RentedGpuDropCheck().run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_pod_whose_container_holds_no_gpu_is_reported_from_its_second_cycle(context_factory):
+    services = _services()
+    ssh = FakeSSH("container_pod1|0\n")
+
+    first = await _cycle(context_factory, services, ssh)
+    second = await _cycle(context_factory, services, ssh)
+
+    assert first.event.reason_code == second.event.reason_code == Msg.DROP.reason
+    assert _states(services) == ["fault"]
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["faults"] == [FAULT_BELOW_RENTED]
+    assert (call.kwargs["visible_gpu_count"], call.kwargs["expected_gpu_count"]) == (0, 8)
+    # one host-side read per cycle, of the pod's device nodes through its init PID's root
+    assert len(ssh.commands) == 2
+    assert "/proc/$p/root/dev/nvidia" in ssh.commands[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_device_read_does_not_recover_the_incident_and_a_full_read_does(context_factory):
+    services = _services()
+    for _ in range(2):
+        await _cycle(context_factory, services, FakeSSH("container_pod1|0\n"))
+
+    unread = await _cycle(context_factory, services, FakeSSH(error=OSError("ssh gone")))
+    assert unread.event.reason_code == Msg.OK.reason
+    assert _states(services) == ["fault"]
+
+    healed = await _cycle(context_factory, services, FakeSSH("container_pod1|8\n"))
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_holding_every_rented_gpu_reports_nothing(context_factory):
+    services = _services()
+
+    result = await _cycle(context_factory, services, FakeSSH("container_pod1|8\n"))
+
+    assert result.event.reason_code == Msg.OK.reason
+    services.backend.report_rented_gpu_drop.assert_not_awaited()
+
+
+def test_a_pod_short_of_part_of_its_share_names_and_counts_only_its_missing_cards():
+    pod = rented_gpu_drop.RentedPod(pod_id="p", container_name="c", gpu_count=2, status="RUNNING")
+    given = '[{"Driver":"","Count":0,"DeviceIDs":["GPU-a","GPU-b"],"Capabilities":[["gpu"]]}]'
+    devices = rented_gpu_drop._pod_devices(["1", " GPU-a", given])
+
+    drop = rented_gpu_drop.pod_devices_short(pod, devices, rented_total=2, nvml_count=8)
+
+    # on a split node the backend ties a named card to this renter's share
+    assert (drop.expected, drop.visible, drop.pod_devices, drop.missing_uuids) == (8, 7, 1, ["GPU-b"])
+    assert rented_gpu_drop.pod_devices_short(pod, None, rented_total=2, nvml_count=8) is None
+    full = rented_gpu_drop._pod_devices(["2", "GPU-a GPU-b", given])
+    assert rented_gpu_drop.pod_devices_short(pod, full, rented_total=2, nvml_count=8) is None
+
+
+def test_a_card_is_named_only_when_every_device_node_was_named():
+    given = '[{"DeviceIDs":["GPU-a","GPU-b"]}]'
+
+    # one device node the driver table did not name: which given card is absent is unknown
+    assert rented_gpu_drop._pod_devices(["1", "", given]).missing_uuids == []
+    # `--gpus all` names no card
+    assert rented_gpu_drop._pod_devices(["0", "", '[{"Count":-1,"DeviceIDs":null}]']).missing_uuids == []
+    assert rented_gpu_drop._pod_devices(["0", "", "null"]).missing_uuids == []
+    assert rented_gpu_drop._pod_devices(["x"]) is None
+
+
+def test_the_host_read_is_valid_shell():
+    import subprocess
+
+    cmd = rented_gpu_drop._POD_DEVICES_READ.format(names="a b")
+    assert subprocess.run(["bash", "-n", "-c", cmd]).returncode == 0
+    assert subprocess.run(["sh", "-n", "-c", cmd]).returncode == 0

@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 
 from services.executor_connectivity_service import ExecutorConnectivityService, PortPair
@@ -147,3 +149,39 @@ async def test_verify_ports_passes_the_range_tallies_through(
     )
 
     assert result.port_ranges == ranges
+
+
+@pytest.mark.asyncio
+async def test_verify_ports_hands_back_every_field_the_orchestrator_measured(
+    mock_ssh_client, sample_executor_info, mocker
+):
+    # DAH-7833 review: the service rebuilt the result field by field and dropped batch_start_hung, so a hung batch
+    # start never reached PortConnectivityCheck; only sysbox_runtime (its fallback) and elapsed_sec are its own
+    measured = PortVerificationResult(
+        selected_ports=(PortPair(9000, 9000),),
+        successful_ports=tuple(),
+        failed_ports=(PortPair(9000, 9000),),
+        dind_port=PortPair(9001, 9001),
+        dind_ok=True,
+        sysbox_runtime=True,
+        status="ok",
+        error="e",
+        probe_tier="t",
+        declared_port_count=5,
+        sysbox_measured=True,
+        host_runtime_fault=True,
+        connection_lost=True,
+        dind_skipped=True,
+        batch_start_hung=True,
+    )
+    orchestrator = mocker.Mock()
+    orchestrator.verify = mocker.AsyncMock(return_value=measured)
+
+    result = await ExecutorConnectivityService(orchestrator=orchestrator).verify_ports(
+        mock_ssh_client, "test_miner", sample_executor_info
+    )
+
+    own = {"sysbox_runtime", "elapsed_sec"}
+    assert {f.name: getattr(result, f.name) for f in dataclasses.fields(result) if f.name not in own} == {
+        f.name: getattr(measured, f.name) for f in dataclasses.fields(measured) if f.name not in own
+    }

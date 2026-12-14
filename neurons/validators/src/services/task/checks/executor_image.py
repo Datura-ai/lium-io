@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -19,9 +18,6 @@ from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
 
 logger = logging.getLogger(__name__)
-
-_EXECUTOR_NAME = re.compile(r"(?:^|-)executor-\d+$")
-
 
 def _single_digest(
     containers: list[object],
@@ -43,20 +39,14 @@ def observed_executor_digest(specs: dict[str, object]) -> str | None:
     if not isinstance(containers, list):
         return None
 
+    # only the container the scrape found itself running in: a container name is the provider's to choose, so
+    # an executor the scrape could not bind reads no digest (UNOFFICIAL), never another container's
     executor_container_id = docker.get("container_id")
-    if isinstance(executor_container_id, str) and executor_container_id:
-        digest = _single_digest(
-            containers,
-            lambda container: container.get("container_id") == executor_container_id,
-        )
-        if digest is not None:
-            return digest
-
+    if not (isinstance(executor_container_id, str) and executor_container_id):
+        return None
     return _single_digest(
         containers,
-        lambda container: bool(
-            isinstance(container.get("name"), str) and _EXECUTOR_NAME.search(container["name"])
-        ),
+        lambda container: container.get("container_id") == executor_container_id,
     )
 
 

@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -132,6 +133,70 @@ def test_rented_executors_response_parses_new_rentals_paused_executor_ids():
     assert result.new_rentals_paused_executor_ids == ["paused-executor"]
 
 
+FILLER_ID = "6f1c2a3e-0b4d-4e5f-8a9b-1c2d3e4f5a6b"
+
+
+def test_a_reply_without_filler_entries_lists_none():
+    assert RentedExecutorsResponse.model_validate({"executors": {}}).fillers_by_executor == {}
+
+
+def test_a_filler_entry_parses_and_keeps_an_unknown_error_type_as_text():
+    result = RentedExecutorsResponse.model_validate(
+        {
+            "executors": {},
+            "fillers_by_executor": {
+                "node-1": [
+                    {"filler_id": FILLER_ID, "container_name": "filler_1", "gpu_count": 4, "error_type": "some_new_value"}
+                ],
+                "node-2": [{"filler_id": FILLER_ID, "container_name": "filler_2", "gpu_count": None}],
+            },
+        }
+    )
+
+    first = result.fillers_by_executor["node-1"][0]
+    assert (str(first.filler_id), first.container_name, first.gpu_count, first.error_type) == (
+        FILLER_ID,
+        "filler_1",
+        4,
+        "some_new_value",
+    )
+    assert result.fillers_by_executor["node-2"][0].error_type is None
+
+
+def _filler_flag(fillers_by_executor: dict | None) -> bool:
+    payload: dict = {"executors": {}}
+    if fillers_by_executor is not None:
+        payload["fillers_by_executor"] = fillers_by_executor
+    context = SimpleNamespace(
+        state=SimpleNamespace(rented_data=RentedExecutorsResponse.model_validate(payload)),
+    )
+    return ResultHandler._is_filler_low_output(context, _executor("node-1"))
+
+
+@pytest.mark.parametrize(
+    ("fillers_by_executor", "flagged"),
+    [
+        ({"node-1": [{"filler_id": FILLER_ID, "container_name": "f", "gpu_count": 8, "error_type": "low_output"}]}, True),
+        (
+            {
+                "node-1": [
+                    {"filler_id": FILLER_ID, "container_name": "a", "gpu_count": 4},
+                    {"filler_id": FILLER_ID, "container_name": "b", "gpu_count": 4, "error_type": "low_output"},
+                ]
+            },
+            True,
+        ),
+        (None, False),
+        ({"node-1": [{"filler_id": FILLER_ID, "container_name": "f", "gpu_count": 8, "error_type": None}]}, False),
+        ({"node-1": [{"filler_id": FILLER_ID, "container_name": "f", "gpu_count": 8, "error_type": "other"}]}, False),
+        ({"node-2": [{"filler_id": FILLER_ID, "container_name": "f", "gpu_count": 8, "error_type": "low_output"}]}, False),
+    ],
+    ids=["low_output", "one_of_two_entries", "field_missing", "null", "unknown_value", "another_node"],
+)
+def test_only_a_low_output_entry_on_the_node_flags_it(fillers_by_executor, flagged):
+    assert _filler_flag(fillers_by_executor) is flagged
+
+
 def test_rented_executors_response_defaults_provider_discord_connected_executor_ids_to_unknown():
     """Older backend responses without Discord executor IDs remain non-penalizing."""
     result = RentedExecutorsResponse.model_validate({"executors": {}})
@@ -263,6 +328,33 @@ async def test_rest_request_job_validates_paused_unrented_executors(monkeypatch)
         for call in service.task_service.create_task.call_args_list
     ]
     assert created_executor_ids == ["paused-executor", "available-executor"]
+
+
+@pytest.mark.asyncio
+async def test_each_check_gets_the_time_the_miner_answered_with_the_address_it_checks(monkeypatch):
+    """The value is the time of the miner's answer (the address every check connects to), never later than the check
+    itself."""
+    service = _miner_service()
+    task_started: list[tuple[datetime, datetime]] = []
+
+    async def create_task(**kwargs):
+        task_started.append((kwargs["check_started_at"], datetime.now(UTC)))
+        return await _create_task_result(**kwargs)
+
+    service.task_service.create_task = AsyncMock(side_effect=create_task)
+    service._generate_auth_headers = MagicMock(return_value={})
+    service._make_rest_request = AsyncMock(return_value=(200, _accepted_response("node").model_dump(mode="json")))
+    service._remove_ssh_key_via_rest = AsyncMock()
+    keypair = _keypair()
+    monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
+    monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet(keypair))
+    asked_at = datetime.now(UTC)
+
+    result = await service._request_job_to_miner(_payload(), MagicMock(), _rented_data(paused_ids=[]), {})
+
+    assert len(result["results"]) == 1
+    [(check_started_at, started)] = task_started
+    assert asked_at <= check_started_at <= started
 
 
 def test_rented_executors_response_defaults_provider_email_held_executor_ids():

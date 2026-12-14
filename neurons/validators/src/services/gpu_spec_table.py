@@ -181,6 +181,9 @@ GPU_VRAM_SIZES_MB["NVIDIA B300 SXM6 PC"] = list(GPU_VRAM_SIZES_MB["NVIDIA B300 S
 # `NVIDIA GB300`: 288 GB HBM3e per GPU like the B300 (NVL72 trays), plus the DGX Station GB300 desktop, which
 # ships with 252 GB HBM3e; no GB300 reading observed yet. Multi-variant.
 GPU_VRAM_SIZES_MB["NVIDIA GB300"] = [258048, *GPU_VRAM_SIZES_MB["NVIDIA B300 SXM6 AC"]]
+# DAH-5863: `NVIDIA GB10` (DGX Spark) has no memory of its own; its GPU uses the host's 128 GB, which the
+# scrape reports as its capacity (machine_scrape read_gpu_memory_mb).
+GPU_VRAM_SIZES_MB["NVIDIA GB10"] = [131072]
 # `NVIDIA GB200` (DAH-6008): 192 GB HBM3e nominal per GPU like the B200 (~186 GB usable), so the B200 size; no reading yet.
 GPU_VRAM_SIZES_MB["NVIDIA GB200"] = list(GPU_VRAM_SIZES_MB["NVIDIA B200"])
 
@@ -240,6 +243,12 @@ V100 = "NVIDIA Tesla V100 Tensor Core GPU"
 # "Tesla P100-PCIE-16GB", "Tesla M40 24GB"): its rate key is "NVIDIA Tesla <model>". A name whose key is not in
 # GPU_MODEL_RATES passes through; the VRAM range still judges the card (ticket-1398, P100 refused 25 Nov).
 TESLA_BOARD_NAME_RE = re.compile(r"Tesla ([A-Z]\d+)(?:-[A-Z0-9]+)?(?:[- ]\d+GB)?")
+# The driver can put a board's memory size inside the name ("NVIDIA RTX PRO 5000 72GB Blackwell"): a size variant
+# of a model with its own key is that model, and the VRAM range still judges the card.
+MID_NAME_MEMORY_SIZE_RE = re.compile(r" \d+ ?GB(?= )")
+# Or at its end ("NVIDIA GeForce GTX 1060 3GB", "NVIDIA RTX A2000 12GB"): that model too, but only for a size the model
+# comes in. A size it does not (a memory mod) is no factory variant and keeps its own name.
+END_NAME_MEMORY_SIZE_RE = re.compile(r"(.+) (\d+) ?GB")
 
 
 def normalize_gpu_model(name: str | None) -> str:
@@ -248,7 +257,8 @@ def normalize_gpu_model(name: str | None) -> str:
     Returns:
         - "" if `name` is empty/None.
         - The mapped canonical name if `name.strip()` is in NORMALIZATION_MAP, names a V100 board, or names
-          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key.
+          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key, or carries a memory size inside
+          a GPU_MODEL_RATES key's name, or ends in a size that key's model comes in.
         - Otherwise `name.strip()` unchanged (caller decides what to do).
     """
     if not name:
@@ -261,6 +271,17 @@ def normalize_gpu_model(name: str | None) -> str:
     tesla = TESLA_BOARD_NAME_RE.fullmatch(stripped)
     if tesla and f"NVIDIA Tesla {tesla.group(1)}" in GPU_MODEL_RATES:
         return f"NVIDIA Tesla {tesla.group(1)}"
+    family = MID_NAME_MEMORY_SIZE_RE.sub("", stripped, count=1)
+    if stripped not in GPU_MODEL_RATES and family in GPU_MODEL_RATES:
+        return family
+    sized = END_NAME_MEMORY_SIZE_RE.fullmatch(stripped)
+    if (
+        sized
+        and stripped not in GPU_MODEL_RATES
+        and sized.group(1) in GPU_MODEL_RATES
+        and int(sized.group(2)) * 1024 in GPU_VRAM_SIZES_MB.get(sized.group(1), ())
+    ):
+        return sized.group(1)
     return stripped
 
 
@@ -363,6 +384,20 @@ def matmul_probe_vram_mb(model: str | None, reported_vram_mb: int | None = None)
             return round(reported_vram_mb * VRAM_FLOOR_RATIO)
         return None
     return round(min(sizes) * VRAM_FLOOR_RATIO)
+
+
+# DAH-5863: GPUs with no memory of their own that use the host RAM (UNIFIED_MEMORY_GPU_NAMES in the scrape)
+UNIFIED_MEMORY_GPU_MODELS = frozenset({"NVIDIA GB10"})
+# shortcut: a fixed share of the host RAM leaves room for the OS, docker and page cache; measure on a real GB10
+UNIFIED_MEMORY_MATMUL_SHARE = 0.75
+
+
+def matmul_memory_mb(model: str | None, capacity_mb: int | float | None) -> int | float | None:
+    """The memory (MB) a matmul is sized from: the card's capacity, or on a unified-memory card the matmul share
+    of it, since the host fills the rest of that memory."""
+    if capacity_mb and normalize_gpu_model(model) in UNIFIED_MEMORY_GPU_MODELS:
+        return int(capacity_mb * UNIFIED_MEMORY_MATMUL_SHARE)
+    return capacity_mb
 
 
 def get_expected_vram_windows(canonical_model: str) -> list[tuple[int, int]] | None:
