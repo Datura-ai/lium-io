@@ -3,7 +3,7 @@ import os
 import signal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import redis.asyncio as aioredis
@@ -86,32 +86,6 @@ async def test_a_redis_error_while_taking_the_lead_unreadies_the_pod_and_retries
     assert attempts == [True, True]  # ready only while actually waiting on the lock
     assert ready_while_failed == [False]  # and not while the error is retried
     assert ready.exists()
-
-
-@pytest.mark.asyncio
-async def test_a_redis_error_while_taking_a_lost_lead_back_keeps_the_lead_task_running(monkeypatch) -> None:
-    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 0.01)
-    retaken = asyncio.Event()
-    acquires = []
-
-    class Lock:
-        async def reacquire(self):
-            if not retaken.is_set():
-                raise redis.exceptions.LockNotOwnedError("expired")
-
-        async def acquire(self, blocking=True):
-            acquires.append(blocking)
-            if len(acquires) == 1:
-                raise redis.exceptions.ConnectionError("failover")
-            retaken.set()
-            return True
-
-    task = asyncio.create_task(_client(FakeServer())._keep_connector_lead(Lock()))
-    await asyncio.wait_for(retaken.wait(), 2)
-    await asyncio.sleep(0.05)
-    assert not task.done()  # the error was retried, not the end of the renewal
-    assert acquires == [False, False]
-    task.cancel()
 
 
 def test_an_unready_connector_has_no_ready_file(tmp_path, monkeypatch) -> None:
@@ -259,28 +233,117 @@ async def test_the_new_pod_leads_only_once_the_old_pods_drain_ends(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_a_command_received_during_the_drain_is_run_and_waited_for() -> None:
-    """The backend's only socket is this pod's until the new leader connects after the drain, so a command dropped
-    here would stay unanswered (a create's rent PENDING for 30 min). It runs, and the drain waits for it."""
+async def test_a_running_driver_finishes_and_a_command_received_during_the_drain_is_not_started() -> None:
+    """Started mid-drain, a command may outlast the drain and be cut with no reply (a delete's pod left DELETING); it
+    is handed to the new leader instead (answered, never dropped), while the drivers already running finish."""
     client = _client(FakeServer())
     client.miner_drivers = asyncio.Queue()
     client.resumed_creates_report = None
-    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace())
+    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace(command_id=""))
+    client.miner_driver = MagicMock()
+    client._hand_back_during_drain = AsyncMock()
     ran = []
 
-    async def driver() -> None:
+    async def running() -> None:
         await asyncio.sleep(0.3)
         ran.append(1)
 
-    client.miner_driver = lambda job_request: driver()
-    first = asyncio.create_task(asyncio.sleep(0.1))
-    client.track_in_flight_driver(first)  # seen at SIGTERM
+    client.track_in_flight_driver(asyncio.create_task(running()))  # seen at SIGTERM
+    client.draining = True
     draining = asyncio.create_task(client._finish_in_flight_work(asyncio.get_running_loop().time() + 3))
     await asyncio.sleep(0.05)
     await client.handle_message('{"command": 1}')  # arrives mid-drain
     await draining
-    assert client.miner_drivers.qsize() == 1
-    assert ran == [1]  # the drain did not end before the later command finished
+    assert ran == [1]  # the drain waited for the driver running at SIGTERM
+    client.miner_driver.assert_not_called()
+    client._hand_back_during_drain.assert_awaited_once()
+    assert client.miner_drivers.empty()
+
+
+async def _renewal_fails(how: str):
+    if how == "hangs":
+        await asyncio.Event().wait()
+    if how == "lost":
+        raise redis.exceptions.LockNotOwnedError("expired")
+    raise redis.exceptions.ConnectionError("Redis down")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["down", "lost", "hangs"])
+async def test_a_lead_it_cannot_renew_takes_no_new_command_and_lets_the_running_one_finish_and_report(
+    tmp_path, monkeypatch, how
+) -> None:
+    """A Redis outage longer than the lock's TTL lets another connector lead; a command reaching this one then must
+    not run here too (it would run on two runners), while the one already running finishes and reports."""
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
+    outage = asyncio.Event()
+
+    async def reacquire(self):
+        if outage.is_set():
+            return await _renewal_fails(how)
+        # shortcut: fakeredis runs no Lua without lupa (not a dependency); renew with a plain PEXPIRE here
+        await self.redis.pexpire(self.name, int(self.timeout * 1000))
+
+    async def do_release(self, expected_token):
+        raise redis.exceptions.ConnectionError("Redis down")
+
+    monkeypatch.setattr(aioredis.lock.Lock, "reacquire", reacquire)
+    monkeypatch.setattr(aioredis.lock.Lock, "do_release", do_release)
+    exited, codes = _fake_exit(monkeypatch)
+    client = _client(FakeServer())
+    client.miner_service.redis_service.get_backend_command = AsyncMock(
+        side_effect=redis.exceptions.ConnectionError("Redis down")
+    )
+    client.miner_drivers = asyncio.Queue()
+    client.resumed_creates_report = None
+    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace(command_id="cmd-new"))
+    client.miner_driver = MagicMock(side_effect=lambda job_request: asyncio.sleep(0))  # a run here
+    await client.take_connector_lead()
+    finish = asyncio.Event()
+    reported = []
+
+    async def running() -> None:
+        await finish.wait()
+        client.message_queue.append(MagicMock())  # its reply
+        await asyncio.sleep(0.1)
+        reported.append(client.message_queue.pop())  # the send loop sent it
+
+    client.track_in_flight_driver(asyncio.create_task(running()))
+    outage.set()
+    await asyncio.sleep(1.5)  # longer than the lock's TTL: another connector may lead by now
+    await client.handle_message('{"command": 1}')  # a new command reaches the old process
+
+    client.miner_driver.assert_not_called()  # no run here
+    assert client.miner_drivers.empty()
+    assert not exited.is_set()  # the running command is not cut
+    finish.set()
+    await asyncio.wait_for(exited.wait(), 3)
+    assert len(reported) == 1 and not client.message_queue  # it finished and reported
+    # a fault, not a clean stop: an on-failure restart brings the connector back once Redis is back
+    assert codes == [compute_client.LEAD_LOST_EXIT_CODE] and codes[0] != 0
+
+
+@pytest.mark.asyncio
+async def test_sigterm_after_a_lost_lead_starts_no_second_drain(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    exited, codes = _fake_exit(monkeypatch)
+    client = _client(FakeServer())
+    hold = asyncio.Event()
+    client.track_in_flight_driver(asyncio.create_task(hold.wait()))
+    client._hand_back_lead("test")
+    loop = asyncio.get_running_loop()
+    client.exit_on_sigterm(loop)
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.sleep(0.1)
+        hold.set()
+        await asyncio.wait_for(exited.wait(), 3)
+        await asyncio.sleep(0.1)
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+    assert codes == [compute_client.LEAD_LOST_EXIT_CODE] and codes[0] != 0  # one drain, one exit, still a fault
 
 
 @pytest.mark.asyncio

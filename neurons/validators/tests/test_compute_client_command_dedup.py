@@ -106,6 +106,7 @@ def client():
     client.message_queue = OutgoingMessages()
     client.lock = asyncio.Lock()
     client.logging_extra = {}
+    client.accepted_command_ids = {}
     client.miner_service = MagicMock(redis_service=service)
     client._lead_lock = MagicMock(local=MagicMock(token=LEAD_TOKEN))
     client._write_backend_create_record = AsyncMock(return_value=True)
@@ -234,30 +235,6 @@ async def test_a_start_clear_that_lost_the_lead_leaves_the_new_leaders_running_c
 
 
 @pytest.mark.asyncio
-async def test_a_start_clear_refused_by_an_expired_lead_is_retried_under_the_lead_taken_again(client, monkeypatch):
-    service = client.miner_service.redis_service
-    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
-    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}), LEAD_KEY, LEAD_TOKEN)
-    await service.redis.delete(LEAD_KEY)  # the lead expired in a stall; nobody else took it
-    lead = {"token": LEAD_TOKEN, "refused": 0}
-
-    async def clear():
-        try:
-            await service.clear_running_backend_commands(LEAD_KEY, lead["token"])
-        except ConnectorLeadLost:
-            lead["refused"] += 1
-            lead["token"] = "re-taken"  # the lead keeper takes the free lead again under a new token
-            client._lead_lock.local.token = lead["token"]
-            await service.redis.set(LEAD_KEY, lead["token"])
-            raise
-
-    await client._until_stored("clear", clear)
-    await client.miner_driver(request("interrupted"))
-    assert lead["refused"] == 1
-    assert client.miner_service.handle_container.await_count == 1
-
-
-@pytest.mark.asyncio
 async def test_a_failed_write_ending_a_command_is_retried_so_its_resend_replays_and_never_hangs(client, monkeypatch):
     service = client.miner_service.redis_service
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
@@ -278,69 +255,75 @@ async def test_a_failed_write_ending_a_command_is_retried_so_its_resend_replays_
 
 
 @pytest.mark.asyncio
-async def test_a_connector_that_lost_the_lead_to_another_claims_and_runs_nothing(client, monkeypatch):
-    # the lead keeper exits this process once it sees the other leader; until then the command only waits
+async def test_a_claim_without_the_lead_ends_at_once_and_claims_and_runs_nothing(client, monkeypatch):
+    # never retried: the backend's resend goes to the new leader, and the lead keeper exits this process
     service = client.miner_service.redis_service
-    await service.redis.set(LEAD_KEY, "new-leader")  # the new leader's start sweep has run
-    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0.001)
-    monkeypatch.setattr("clients.compute_client.os._exit", MagicMock(side_effect=RuntimeError("exited")))
+    await service.redis.set(LEAD_KEY, "new-leader")  # another connector leads
+    retry_wait, sleep = 987.0, asyncio.sleep
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", retry_wait)
 
-    driver = asyncio.create_task(client.miner_driver(request()))
-    await asyncio.sleep(0.05)
+    async def no_retry_wait(delay, *args, **kwargs):
+        if delay == retry_wait:
+            raise AssertionError("a claim without the lead was retried")
+        return await sleep(delay, *args, **kwargs)
 
-    assert not driver.done()
-    driver.cancel()
+    monkeypatch.setattr("clients.compute_client.asyncio.sleep", no_retry_wait)
+    claim, calls = service.claim_backend_command, []
+
+    async def counted_claim(*args):
+        calls.append(args)
+        return await claim(*args)
+
+    service.claim_backend_command = counted_claim
+
+    assert await asyncio.wait_for(client.miner_driver(request()), 30) is None  # hang guard only
+
+    assert len(calls) == 1
     assert await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is None
     client.miner_service.handle_container.assert_not_awaited()
+    assert client.message_queue == []
 
 
 @pytest.mark.asyncio
-async def test_a_redis_error_after_the_lead_was_refused_never_runs_the_command(client, monkeypatch):
-    # a claim is retried, never skipped: a connector refused the lead may already be superseded
+async def test_a_claim_that_fails_with_a_code_error_is_tried_once_and_runs_nothing(client, monkeypatch):
+    # only a connection or timeout error is retried: a script or code error fails the same way every time
+    service = client.miner_service.redis_service
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0.001)
+    calls = []
+
+    async def broken_claim(*args):
+        calls.append(args)
+        raise TypeError("eval() takes 6 positional arguments but 7 were given")
+
+    service.claim_backend_command = broken_claim
+
+    assert await asyncio.wait_for(client.miner_driver(request()), 30) is None  # hang guard only
+
+    assert len(calls) == 1
+    client.miner_service.handle_container.assert_not_awaited()
+    assert client.message_queue == []
+
+
+@pytest.mark.asyncio
+async def test_a_redis_error_on_the_claim_is_retried_and_a_lead_refusal_then_ends_it_without_a_run(client, monkeypatch):
+    # a Redis error is retried (the claim may have landed with its reply lost); the lead refusal is never retried
     service = client.miner_service.redis_service
     await service.redis.set(LEAD_KEY, "new-leader")
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0.001)
-    monkeypatch.setattr("clients.compute_client.os._exit", MagicMock(side_effect=RuntimeError("exited")))
     claim, calls = service.claim_backend_command, []
 
-    async def redis_fails_after_the_refusal(*args):
+    async def redis_fails_once(*args):
         calls.append(args)
-        if len(calls) == 2:
+        if len(calls) == 1:
             raise ConnectionError("redis down")
         return await claim(*args)
 
-    service.claim_backend_command = redis_fails_after_the_refusal
-    driver = asyncio.create_task(client.miner_driver(request()))
-    await asyncio.sleep(0.05)
+    service.claim_backend_command = redis_fails_once
 
-    assert len(calls) > 2 and not driver.done()
-    driver.cancel()
+    assert await asyncio.wait_for(client.miner_driver(request()), 30) is None  # hang guard only
+
+    assert len(calls) == 2
     client.miner_service.handle_container.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_command_arriving_after_the_lead_expired_runs_under_the_lead_taken_again(client, monkeypatch):
-    # an expired lead nobody else took must not end the only connector: the keeper re-takes it under a new token
-    service = client.miner_service.redis_service
-    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
-    monkeypatch.setattr("clients.compute_client.os._exit", MagicMock(side_effect=RuntimeError("exited")))
-    await service.redis.delete(LEAD_KEY)  # expired in a stall
-    claim, refused = service.claim_backend_command, []
-
-    async def keeper_retakes_after_a_refusal(*args):
-        try:
-            return await claim(*args)
-        except ConnectorLeadLost:
-            refused.append(args[-1])
-            client._lead_lock.local.token = "re-taken"  # the keeper's acquire stores its new token on the lock
-            await service.redis.set(LEAD_KEY, "re-taken")
-            raise
-
-    service.claim_backend_command = keeper_retakes_after_a_refusal
-    await client.miner_driver(request())
-
-    assert refused == [LEAD_TOKEN]
-    client.miner_service.handle_container.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -363,24 +346,17 @@ async def test_a_failed_start_sweep_is_retried_before_any_command_is_taken(clien
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["invalid_reply", "retried_claim"])
-async def test_an_unreadable_stored_reply_or_a_repeated_claim_runs_the_command_once(client, monkeypatch, operation):
+async def test_a_repeated_claim_runs_the_command_once(client, monkeypatch):
+    # an unreadable stored reply is never run again: test_a_finished_command_whose_cached_answer_cannot_be_read_...
     service = client.miner_service.redis_service
-    if operation == "invalid_reply":
-        await service.redis.set(
-            BACKEND_COMMAND_PREFIX + "command",
-            json.dumps({"state": "finished", "responses": ["{}"]}),
-            ex=900,
-        )
-    else:
-        original_eval = service.redis.eval
+    original_eval = service.redis.eval
 
-        async def retried_claim(script, *args):
-            if script == CLAIM_BACKEND_COMMAND:
-                await original_eval(script, *args)  # stored, then its reply lost: the client sends it again
-            return await original_eval(script, *args)
+    async def retried_claim(script, *args):
+        if script == CLAIM_BACKEND_COMMAND:
+            await original_eval(script, *args)  # stored, then its reply lost: the client sends it again
+        return await original_eval(script, *args)
 
-        monkeypatch.setattr(service.redis, "eval", retried_claim)
+    monkeypatch.setattr(service.redis, "eval", retried_claim)
     await client.miner_driver(request())
     assert client.miner_service.handle_container.await_count == 1
     assert len(client.message_queue) == 1
@@ -479,6 +455,26 @@ async def test_a_stale_ownership_reply_is_asked_again_and_releases_the_claim_onc
     assert len(replies) == 2
     client.miner_service.handle_container.assert_not_awaited()
     assert await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is None
+
+
+@pytest.mark.asyncio
+async def test_a_finished_command_whose_cached_answer_cannot_be_read_is_answered_failed_not_run_again(client):
+    """The command ran: running it again on a resend repeats it on the host. It gets one definite failure with its
+    command_id, and the failure never says nothing was changed."""
+    from services.miner_service import MinerService
+
+    client.miner_service._handle_container_error = lambda *args: MinerService._handle_container_error(None, *args)
+    await client.miner_service.redis_service.redis.set(
+        BACKEND_COMMAND_PREFIX + "command", json.dumps({"state": "finished", "responses": ["{}"]}), ex=900
+    )
+
+    await client.miner_driver(request())
+
+    client.miner_service.handle_container.assert_not_awaited()
+    [reply] = client.message_queue
+    assert isinstance(reply, FailedContainerRequest) and reply.command_id == "command"
+    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
+    assert "not run again" in reply.msg and "nothing was changed" not in reply.msg
 
 
 @pytest.mark.asyncio

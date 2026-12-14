@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
+from core.miner_wave import MinerWave
 from services.miner_service import MinerService
 from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
 from services.task.models import JobResult
@@ -208,6 +209,27 @@ async def test_a_partial_finding_forgets_the_remembered_list_unless_it_is_the_ea
     assert bool(service.cycle_published_availability) is kept
 
 
+@pytest.mark.asyncio
+async def test_a_run_that_could_not_read_the_released_image_publishes_its_empty_list_after_a_restart(monkeypatch):
+    # the backend keeps the image hold itself, so the run's own list goes out and a recovered SSH failure clears
+    from services.task.checks.executor_image import ExecutorImageCheck
+    from tests.helpers import build_context_config, build_state, make_context
+    from tests.test_failed_check_availability import _create_task, _service as _task_service
+
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=None),
+        state=build_state(specs={}, rented_data=SimpleNamespace(executors={})),
+    )
+    skipped = (await ExecutorImageCheck().run(context)).event
+    node = await _create_task(_task_service(pipeline_run=(True, [skipped], MagicMock(success=True))))
+    service, _ = _publisher(monkeypatch, receivers=1, remembered=[SSH])
+    service.cycle_published_availability = {}  # a validator just restarted
+
+    await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
+
+    assert service.redis_service.publish.await_args[0][1]["availability_errors"] == []
+
+
 
 OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
@@ -338,26 +360,22 @@ def test_the_early_publish_holds_only_when_a_push_can_open_a_window(opened_job_b
 async def test_the_early_publish_runs_off_the_miner_jobs_path():
     """DAH-6951: a wave job returns its results without waiting for its early publish (and its registry read); the
     cycle end stops one still running, since it publishes every node itself. The wave asks for held resets."""
-    from types import SimpleNamespace
-
-    from core.validator import Validator
-
     blocked = asyncio.Event()
 
     async def publish(job):
         await blocked.wait()
 
-    validator = Validator.__new__(Validator)
-    validator.early_publishes = set()
     job = _job([_result([SSH])])
-    validator.miner_service = SimpleNamespace(
+    miner_service = SimpleNamespace(
         request_job_to_miner=AsyncMock(return_value=job),
         publish_new_executors_at_pass=AsyncMock(),
         publish_unreachable_early=publish,
     )
 
-    assert await asyncio.wait_for(validator.request_wave_job(payload="p"), timeout=1) is job
-    validator.miner_service.request_job_to_miner.assert_awaited_once_with(payload="p", hold_rollout_resets=True)
-    [running] = validator.early_publishes
-    await validator.stop_early_publishes()
-    assert running.cancelled() and not validator.early_publishes
+    wave = MinerWave(miner_service, {})
+
+    assert await asyncio.wait_for(wave.request_wave_job(payload="p"), timeout=1) is job
+    miner_service.request_job_to_miner.assert_awaited_once_with(payload="p", hold_rollout_resets=True)
+    [running] = wave.early_publishes
+    await wave.collect_results({}, BATCH)
+    assert running.cancelled() and not wave.early_publishes
