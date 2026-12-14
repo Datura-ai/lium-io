@@ -2385,12 +2385,13 @@ def _encrypted_volume_files_check(container: str) -> str:
         f"m=$(/usr/bin/docker inspect --format '{{{{range .Mounts}}}}{{{{println .Destination}}}}{{{{end}}}}' {name}) "
         f"|| exit 3; printf '%s\\n' \"$m\" | grep -qxF {_LIUM_CIPHER_MOUNT} || {{ echo plain; exit 0; }}; "
         "e=$(mktemp) || exit 4; trap 'rm -f \"$e\"' EXIT; r=missing:; for f in gocryptfs.conf gocryptfs.diriv; do "
-        # -L: gocryptfs follows a link at mount, so a link to nothing is a missing file. The stream is a tar: byte 156
-        # of its first header is the entry type, and gocryptfs reads only a regular file ('0', or NUL from old tars)
-        f"t=$(/usr/bin/docker cp -L {name}:{_LIUM_CIPHER_MOUNT}/$f - 2>\"$e\" | od -An -tx1 -j156 -N1 | tr -d ' \\n'); "
+        # -L: gocryptfs follows a link at mount, so a link to nothing is a missing file. The stream is a tar (with PAX
+        # headers when Go needs them): tar lists it, and gocryptfs reads only a regular file ('-' starting the listing's
+        # first entry). The whole listing is kept: cutting it short would break the pipe under a directory's copy
+        f"l=$(/usr/bin/docker cp -L {name}:{_LIUM_CIPHER_MOUNT}/$f - 2>\"$e\" | tar -tvf - 2>/dev/null); "
         "if grep -qe 'Could not find the file' -e 'No such container:path' \"$e\"; then r=\"$r $f\"; "
-        "elif [ -s \"$e\" ] || [ -z \"$t\" ]; then exit 4; "
-        "elif [ \"$t\" != 30 ] && [ \"$t\" != 00 ]; then r=\"$r $f\"; fi; done; echo \"$r\""
+        "elif [ -s \"$e\" ] || [ -z \"$l\" ]; then exit 4; "
+        "else case \"$l\" in -*) ;; *) r=\"$r $f\";; esac; fi; done; echo \"$r\""
     )
 
 

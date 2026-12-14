@@ -1628,20 +1628,23 @@ _BOTH = {"gocryptfs.conf": "file", "gocryptfs.diriv": "file"}
 
 
 @pytest.mark.parametrize(
-    ("cipher_dir", "cp_error", "expected"),
+    ("cipher_dir", "cp_error", "tar_format", "expected"),
     [
-        (_BOTH, "", (0, "missing:")),
-        ({"gocryptfs.diriv": "file"}, "", (0, "missing: gocryptfs.conf")),
-        ({"gocryptfs.conf": "file"}, "", (0, "missing: gocryptfs.diriv")),
+        (_BOTH, "", "", (0, "missing:")),
+        ({"gocryptfs.diriv": "file"}, "", "", (0, "missing: gocryptfs.conf")),
+        ({"gocryptfs.conf": "file"}, "", "", (0, "missing: gocryptfs.diriv")),
         # a link to nothing copies fine as a link; gocryptfs follows it at mount and finds no file
-        ({**_BOTH, "gocryptfs.conf": "dangling"}, "", (0, "missing: gocryptfs.conf")),
+        ({**_BOTH, "gocryptfs.conf": "dangling"}, "", "", (0, "missing: gocryptfs.conf")),
         # a directory (or a link to one) copies fine too; gocryptfs cannot read it as its file
-        ({**_BOTH, "gocryptfs.conf": "dir"}, "", (0, "missing: gocryptfs.conf")),
-        ({**_BOTH, "gocryptfs.diriv": "dir_link"}, "", (0, "missing: gocryptfs.diriv")),
+        ({**_BOTH, "gocryptfs.conf": "dir"}, "", "", (0, "missing: gocryptfs.conf")),
+        ({**_BOTH, "gocryptfs.diriv": "dir_link"}, "", "", (0, "missing: gocryptfs.diriv")),
+        # Go's tar writer may lead with PAX headers: the entry is read from the listing, not a fixed header byte
+        (_BOTH, "", "--format=pax", (0, "missing:")),
+        ({**_BOTH, "gocryptfs.conf": "dir"}, "", "--format=pax", (0, "missing: gocryptfs.conf")),
         # Docker CLIs before 20.10 print "No such container:path" instead of the daemon's "Could not find the file"
-        (_BOTH, "Error: No such container:path: pod_abc:/lium-cipher/gocryptfs.conf", (0, "missing: gocryptfs.conf gocryptfs.diriv")),
+        (_BOTH, "Error: No such container:path: pod_abc:/lium-cipher/gocryptfs.conf", "", (0, "missing: gocryptfs.conf gocryptfs.diriv")),
         # any other error is no answer: the park refuses as unchecked, never as missing
-        (_BOTH, "Error response from daemon: dial unix docker.sock: connect: timed out", (4, "")),
+        (_BOTH, "Error response from daemon: dial unix docker.sock: connect: timed out", "", (4, "")),
     ],
     ids=[
         "both_present",
@@ -1650,12 +1653,14 @@ _BOTH = {"gocryptfs.conf": "file", "gocryptfs.diriv": "file"}
         "dangling_conf_link",
         "conf_is_directory",
         "diriv_is_link_to_directory",
+        "pax_both_present",
+        "pax_conf_is_directory",
         "old_cli_wording",
         "other_error",
     ],
 )
 def test_the_volume_check_reads_the_files_from_the_host_without_starting_anything_in_the_pod(
-    tmp_path, cipher_dir, cp_error, expected
+    tmp_path, cipher_dir, cp_error, tar_format, expected
 ):
     # run against a docker stand-in over a real ciphertext dir: `docker cp` streams it with tar like dockerd (-L follows
     # links, a path that is not there answers "Could not find the file"), and `docker exec` fails the way it does on a
@@ -1684,7 +1689,7 @@ def test_the_volume_check_reads_the_files_from_the_host_without_starting_anythin
         '  cp) if [ "$2" = -L ]; then h=-h; src=$3; else h=; src=$2; fi; f=${src##*/}\n'
         + (f'      echo "{cp_error}" >&2; exit 1\n' if cp_error else "")
         + f'      [ -e "{root}/$f" ] || {{ [ -z "$h" ] && [ -L "{root}/$f" ]; }} || {{ echo "{_NOT_FOUND}" >&2; exit 1; }}\n'
-        f'      tar $h -cf - -C "{root}" "$f" ;;\n'
+        f'      tar $h {tar_format} -cf - -C "{root}" "$f" ;;\n'
         '  exec) echo "cannot exec in a paused container" >&2; exit 1 ;;\n'
         "esac\n"
     )
