@@ -117,7 +117,7 @@ class RentalPriceIncentive(DefaultIncentive):
         self.epoch_subnet_emission: float = 0.0
         self.validator_tao_price_usd: float | None = None
         self.validator_alpha_rate_tao_per_block: float | None = None
-        # alpha per block the chain pays miners, read from the metagraph; None means no pay can be converted
+        # alpha per block the chain pays miners; None means no pay can be converted
         self.miner_pool_ratio: float | None = None
         # Store the snapshot so estimation can derive per-model totals from it.
         self._seed_snapshot = snapshot
@@ -248,7 +248,9 @@ class RentalPriceIncentive(DefaultIncentive):
             result.sysbox_multiplier = 1.0 if result.sysbox_runtime else 0.0
 
             # Minimum NVIDIA driver penalty: applied later via effective_rate
-            result.driver_multiplier = get_min_driver_multiplier(result.nvidia_driver_version, policy=self.policy.driver)
+            result.driver_multiplier = get_min_driver_multiplier(
+                result.nvidia_driver_version, is_split_remainder=result.is_split_remainder, policy=self.policy.driver
+            )
 
             cap_spec = self.config.max_unrented_gpus.get(base_model, {})
             bucket = self._resolve_bucket(result, cap_spec)
@@ -650,7 +652,9 @@ class RentalPriceIncentive(DefaultIncentive):
         # own fields, not max_cap & co: those mark a Secure tier member for every reader (portal tier breakdown)
         result.spot_cap = cap_spec.get(bucket, 0)
         result.sysbox_multiplier = 1.0 if result.sysbox_runtime else 0.0
-        result.driver_multiplier = get_min_driver_multiplier(result.nvidia_driver_version, policy=self.policy.driver)
+        result.driver_multiplier = get_min_driver_multiplier(
+            result.nvidia_driver_version, is_split_remainder=result.is_split_remainder, policy=self.policy.driver
+        )
         if base_model not in self.config.rental_incentive_gpu_types:
             result.hourly_rate = 0.0
             result.record_incentive_log(MinerLogLine.no_payout_because_gpu_model_not_in_unrented_program(result))
@@ -985,7 +989,11 @@ class RentalPriceIncentive(DefaultIncentive):
         if idle_pool_candidate and not eligible_for_rental_share:
             self._record_zero_driver_and_sysbox_reasons(
                 job_result,
-                get_min_driver_multiplier(job_result.nvidia_driver_version, policy=self.policy.driver),
+                get_min_driver_multiplier(
+                    job_result.nvidia_driver_version,
+                    is_split_remainder=job_result.is_split_remainder,
+                    policy=self.policy.driver,
+                ),
                 1.0 if job_result.sysbox_runtime else 0.0,
             )
 
@@ -1148,7 +1156,7 @@ class RentalPriceIncentive(DefaultIncentive):
         epoch_subnet_emission = TEMPO * tao_price * alpha_rate
         rental_share = (total_rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600
                        / miner_pool_ratio / epoch_subnet_emission)
-        miner_pool_ratio = alpha per block the chain pays miners, read from the metagraph
+        miner_pool_ratio = alpha per block the chain pays miners
 
         Args:
             total_rental_cost: Total rental cost in USD per hour
