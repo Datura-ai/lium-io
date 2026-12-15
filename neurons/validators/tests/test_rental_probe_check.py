@@ -125,7 +125,7 @@ SMI_TWO_GPUS = gpu_list_output()
 def probe_settings(
     *,
     interval_hours: float = 6.0,
-    deadline: int = 1,
+    deadline: float = 1,
     egress_check: bool = False,
 ):
     with patch("neurons.validators.src.services.task.checks.rental_probe.settings") as s:
@@ -457,9 +457,9 @@ def renter_path(
 
     async def open_connection(host, port, **_kwargs):
         seen["tcp"] = (host, port)
+        seen["tcp_connects"] += 1
         if not sshd_listens:
             raise ConnectionRefusedError(111, "Connection refused")
-        seen["tcp_connects"] += 1
         return FakeReader(SSH_BANNER if sshd_up() else b""), MagicMock()
 
     async def connect(**kwargs):
@@ -483,6 +483,8 @@ def renter_path(
         patch.object(module, "_SSH_LOGIN_BACKOFF_SECONDS", (0.01,)),
     ):
         yield seen
+        if not sshd_listens and seen["tcp_connects"]:
+            assert seen["tcp_connects"] >= 2
 
 
 @pytest.mark.asyncio
@@ -605,7 +607,7 @@ async def test_a_failed_probe_clears_an_earlier_pass_stamp_and_records_the_faile
     relists it (review)."""
     redis = FakeRedis(last_ok=time.time() - 7 * 3600)
     ctx, docker, _ = make_probe_context(redis=redis)
-    with probe_settings(interval_hours=6, deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(interval_hours=6, deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and result.event.reason_code == Msg.PROBE_FAILED.reason
     assert not redis.stamped()
@@ -615,7 +617,7 @@ async def test_a_failed_probe_clears_an_earlier_pass_stamp_and_records_the_faile
 
     # next cycle: the node is probed again, not skipped
     ctx, docker, _ = make_probe_context(redis=redis)
-    with probe_settings(interval_hours=6, deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(interval_hours=6, deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.event.reason_code == Msg.PROBE_FAILED.reason
     assert len(docker.create_calls) == 1
@@ -680,7 +682,7 @@ async def test_a_failure_that_cannot_be_recorded_still_holds_a_proven_node_until
     redis = _FailureWriteRefused()
     redis.store[f"rental_probe_proven:{EXECUTOR.uuid}"] = "1"
     ctx, _, _ = make_probe_context(redis=redis)
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and redis.standing_failure() is None
 
@@ -1164,7 +1166,7 @@ async def test_a_standing_failure_holds_through_cycles_without_a_verdict_until_a
     node relisted without a clean probe fails a renter's pod first."""
     redis = FakeRedis()
     ctx, docker, _ = make_probe_context(redis=redis)
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         assert (await RentalProbeCheck().run(ctx)).passed is False
     assert redis.standing_failure() == STEP_SSHD_LISTEN
 
@@ -1724,7 +1726,7 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
     works) and the probe zeroes the node for its own missing container; or the backend cannot be read
     afterwards and the race is assumed away."""
     ctx, docker, _ = make_probe_context(rented_now=[rented_data(), rented_data(pods=1)])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True
     assert result.event.reason_code == Msg.INCONCLUSIVE.reason
@@ -1736,7 +1738,7 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
     # its pending mark is gone by the time the probe looks, and a false failure would then stand for the
     # filler's whole run
     ctx, docker, redis = make_probe_context(rented_now=[rented_data(), rented_data(fillers=1)])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.event.reason_code == Msg.INCONCLUSIVE.reason and result.updates == {}
     assert result.event.what_we_saw["reason"] == "node was given a filler during the probe"
@@ -1746,12 +1748,12 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
         redis=FakeRedis(failed_step=STEP_GPU_COUNT),
         rented_now=[rented_data(), rented_data(fillers=1)],
     )
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and result.event.what_we_saw["standing_failure"] is True
 
     ctx, docker, _ = make_probe_context(rented_now=[rented_data(), None])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
     assert result.event.what_we_saw["reason"] == "could not rule out a rental during the probe"
@@ -1764,7 +1766,7 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
             return False
 
     ctx, docker, _ = make_probe_context(redis=RedisFailingAfterTheProbe())
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
     assert result.event.what_we_saw["reason"] == "could not rule out a rental during the probe"
@@ -1776,7 +1778,7 @@ async def test_a_renters_create_running_beside_the_probe_is_not_penalised():
     dispatched during the probe runs beside it and sweeps `pod_<probe>` away; the backend may not list
     that pod yet, and only this validator's pending-pod mark shows a rent is being created."""
     ctx, docker, _ = make_probe_context(redis=FakeRedis(renting=[False, True]))
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
     assert result.event.what_we_saw["reason"] == "node was rented during the probe"
@@ -2199,7 +2201,7 @@ async def test_pipeline_carries_the_failed_step_to_the_reset_evidence():
         async def emit(self, event):  # pragma: no cover
             pass
 
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         ok, events, last_ctx = await Pipeline([RentalProbeCheck()], sink=Sink()).run(ctx)
     assert ok is False
     assert last_ctx.clear_verified_job_info is True
@@ -2446,7 +2448,7 @@ async def test_a_failure_beside_the_filler_it_started_with_fails_the_node():
     given during the probe, so a broken filler node is never failed."""
     fillers = rented_data(fillers=1)
     ctx, docker, redis = make_probe_context(rented=fillers, rented_now=[fillers, fillers])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
 
     assert result.passed is False and result.event.reason_code == Msg.PROBE_FAILED.reason
@@ -2461,7 +2463,7 @@ async def test_a_filler_given_during_a_probe_beside_another_is_no_verdict():
         rented=rented_data(fillers=1),
         rented_now=[rented_data(fillers=1), rented_data(fillers=2)],
     )
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
 
     assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
@@ -2479,7 +2481,7 @@ async def test_another_miners_rental_neither_skips_the_probe_nor_excuses_its_fai
         update={"miner_hotkey": "other-miner-hotkey", "executor_ip_port": "2222"}
     )
     ctx, docker, _ = make_probe_context(rented_now=[theirs, theirs])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with probe_settings(deadline=0.05), renter_path(sshd_listens=False):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False
     assert len(docker.create_calls) == 1

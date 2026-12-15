@@ -405,7 +405,9 @@ async def test_the_drain_waits_for_a_key_removal_after_a_stop_retry(monkeypatch)
         await asyncio.sleep(0.2)
         removed.append(1)
 
-    removals.add(asyncio.create_task(remove_key()))
+    removal = asyncio.create_task(remove_key())
+    removals.add(removal)
+    removal.add_done_callback(removals.discard)
 
     await client._finish_in_flight_work(asyncio.get_running_loop().time() + 3)
 

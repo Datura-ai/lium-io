@@ -818,6 +818,8 @@ def _run_fabric_script(
     assert cmd.startswith("nsenter -t 1 -m -- systemd-run ")
     script = _unit_script(cmd, tmp_path).replace("/proc/", f"{proc}/")
     script = script.replace("-lname '/dev/nvidia*'", f"-lname '{dev}/nvidia*'")
+    # Check once early in each second, keeping the full wait if the background scan is still running.
+    script = script.replace('do sleep 1; i=$((i+1))', 'do sleep 0.1; [ -s "$f.rc" ] || sleep 0.9; i=$((i+1))')
     # what systemd does to the command line before the shell runs: unknown ${...} becomes "", $$ becomes $
     script = re.sub(r"\$\{[^}]*\}", "", script).replace("$$", "$")
     env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "STOP_FAILS": stop_fails, "START_FAILS": start_fails, "NEEDS": needs,
@@ -828,7 +830,7 @@ def _run_fabric_script(
 
 def test_a_service_stop_that_never_returns_skips_the_reset_and_still_starts_the_pod(tmp_path, monkeypatch):
     # a host service with no stop limit of its own: its stop is no longer waited on, so the unit reaches its starts
-    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 1)
+    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 0.25)
     began = time.monotonic()
     done, log = _run_fabric_script(tmp_path, containers=("e1",), hangs=f"stop {FM}")
     assert time.monotonic() - began < 15
@@ -838,7 +840,7 @@ def test_a_service_stop_that_never_returns_skips_the_reset_and_still_starts_the_
 
 
 def test_a_service_start_that_never_returns_still_starts_the_pod(tmp_path, monkeypatch):
-    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 1)
+    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 0.25)
     began = time.monotonic()
     done, log = _run_fabric_script(tmp_path, containers=("e1",), hangs=f"start {NVLSM}")
     assert time.monotonic() - began < 15
@@ -903,12 +905,15 @@ def test_a_late_look_stalled_on_an_open_file_skips_the_reset_and_still_starts_ev
 
 def test_a_scan_launch_that_does_not_return_skips_the_reset_and_starts_everything(tmp_path, monkeypatch):
     # DAH-6741 review: a busy systemd manager holding the launch call cannot keep the stopped services down
-    monkeypatch.setattr(gpu_reset, "LATE_SCAN_LAUNCH_SECONDS", 1)
+    monkeypatch.setattr(gpu_reset, "LATE_SCAN_LAUNCH_SECONDS", 0.25)
     began = time.monotonic()
     done, log = _run_fabric_script(tmp_path, procs={4242: ("agent", f"0::/system.slice/{AGENT}")}, scan_launch_hangs=True)
     assert time.monotonic() - began < 10  # the launch (20 s here) is cut at its deadline, the scan is not waited for
     assert done.returncode == gpu_reset._FABRIC_STOP_FAILED_EXIT
     assert log == [f"stop {FM}", f"stop {NVLSM}", f"start {NVLSM}", f"start {FM}"]
+    assert (tmp_path / "units").read_text().split("\n")[0] == (
+        f"systemd-run --quiet --collect --no-block --unit={gpu_reset.LATE_SCAN_UNIT}"
+    )
 
 
 def test_a_holder_scan_unit_still_there_skips_the_reset_at_once_and_starts_everything(tmp_path):
@@ -1213,7 +1218,7 @@ def test_two_stuck_exporters_each_get_their_own_restart_unit(tmp_path):
 def test_hanging_docker_calls_hit_their_deadline_and_still_hand_off(tmp_path, monkeypatch):
     # dockerd accepted the calls but never answers: the deadlines end them and the recovery path still runs
     monkeypatch.setattr(gpu_reset, "STOP_GRACE_SECONDS", 0)
-    monkeypatch.setattr(gpu_reset, "_DOCKER_CALL_SECONDS", 1)
+    monkeypatch.setattr(gpu_reset, "_DOCKER_CALL_SECONDS", 0.25)
     env, units = _stuck_exporter_bin(tmp_path, "stop|kill|inspect|start) exec sleep 60;; wait) exit 124;;")
     script = _unit_script(build_fabric_reset_command([], "true", ["e1"]), tmp_path)
     done = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=30, env=env)
@@ -1221,6 +1226,14 @@ def test_hanging_docker_calls_hit_their_deadline_and_still_hand_off(tmp_path, mo
     assert "e1 did not exit after a kill: restart pending" in done.stderr
     assert [p.name for p in units.iterdir()] == [f"{gpu_reset.EXPORTER_RESTART_UNIT}-e1"]
     assert (tmp_path / "log").read_text().splitlines()[-1] == "docker start e1"
+    assert (tmp_path / "log").read_text().splitlines() == [
+        "docker stop -t 0 e1",
+        "docker wait e1",
+        "docker inspect e1",
+        "docker kill e1",
+        "docker wait e1",
+        "docker start e1",
+    ]
 
 
 def test_the_host_unit_starts_the_listed_prerequisites_before_a_found_holder(tmp_path):

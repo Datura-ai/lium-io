@@ -788,7 +788,12 @@ def test_a_failed_read_of_docker_user_changes_nothing(tmp_path):
 _LOCK_PROBE_STUB = r"""#!/bin/sh
 flock -n "$LOCK" true && echo UNLOCKED >> "$STATE/log"
 echo "$*" >> "$STATE/log"
-[ "$1" = "${SLOW:-}" ] && { echo $$ > "$STATE/started"; sleep 3; touch "$STATE/done"; }
+if [ "$1" = "${SLOW:-}" ]; then
+  exec 8>>"$STATE/lifetime" && flock -s 8 || exit 1
+  echo $$ > "$STATE/started"
+  sleep 3
+  touch "$STATE/done"
+fi
 case "$1" in -C|-D) exit 1 ;; esac
 exit 0
 """
@@ -846,6 +851,8 @@ def test_the_helper_bound_cannot_free_the_lock_while_a_mutation_runs(tmp_path, m
     if kills == "shell-only":
         command = command.replace("timeout -s KILL", "timeout --foreground -s KILL", 1)
 
+    # The probe opens its own shared lock in case the helper closes inherited descriptors.
+    command = 'exec 8>>"$STATE/lifetime" && flock -s 8 || exit 1; ' + command
     # no pipes: an orphaned call holding them would make run() wait for it
     done = subprocess.run(["sh", "-c", command], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert done.returncode != 0 and (state / "started").exists()
@@ -855,7 +862,7 @@ def test_the_helper_bound_cannot_free_the_lock_while_a_mutation_runs(tmp_path, m
         time.sleep(0.05)
     finished_when_freed = (state / "done").exists()
     calls_when_freed = (state / "log").read_text()
-    time.sleep(3.5)  # past the slow call's own end
+    assert subprocess.run(["flock", "-w", "3.5", state / "lifetime", "true"]).returncode in (0, 1)
 
     # once the lock is free nothing touches iptables any more: the call had ended, or it was killed with the helper
     assert (state / "log").read_text() == calls_when_freed
