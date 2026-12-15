@@ -42,7 +42,6 @@ from core.docker_utils import (
 )
 from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
-    NO_BOOT_UNIT,
     RULES_MISSING_STEP_DETAIL,
     verify_rules,
 )
@@ -3387,7 +3386,7 @@ async def require_rental_egress_rules(
         return executor_apply
     # a boot copy not in place is refused here too, before anything changes, as the pre-start read-back would
     if error is None and found is not None and (
-        found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
+        found["missing"] or found.get("boot")
     ):
         # 7 Dec 2026: this read hid about 5% of the nodes on executor 1.212; until it says why, the validator's own
         # guard writes the rules as for an older executor
