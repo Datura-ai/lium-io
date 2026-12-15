@@ -385,7 +385,6 @@ MATMUL_PROOF_SECONDS_PER_GB: dict[str, float] = {
     "NVIDIA B300 SXM6 AC": 0.346,
     "NVIDIA GeForce GTX 1660 Ti": 6.268,
     "NVIDIA GeForce GTX 1080": 9.25,
-    "NVIDIA B300 SXM6 PC": 0.32,
     "NVIDIA GeForce RTX 4090": 2.19,
     "NVIDIA H100 80GB HBM3": 0.594,
     "NVIDIA L40S": 1.02,
@@ -410,6 +409,8 @@ MATMUL_PROOF_SECONDS_PER_GB: dict[str, float] = {
     "NVIDIA GeForce RTX 4080 SUPER": 1.49,
     "NVIDIA RTX PRO 2000 Blackwell": 1.226,
 }
+# the PC name is an alias of the AC card, as in GPU_VRAM_SIZES_MB
+MATMUL_PROOF_SECONDS_PER_GB["NVIDIA B300 SXM6 PC"] = MATMUL_PROOF_SECONDS_PER_GB["NVIDIA B300 SXM6 AC"]
 
 
 def matmul_proof_seconds_per_gb(model: str | None) -> float | None:
