@@ -489,6 +489,7 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
         "GPU_UUID_CHANGED",
         "LOGIN_USER_NOT_ROOT",
         "NVLINK_FAULT",
+        "NVIDIA_DRIVER_BELOW_MINIMUM",
         "RENTAL_PROBE_NOT_YET_PROVEN",
     }
 )
