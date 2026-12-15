@@ -290,7 +290,7 @@ async def test_a_full_cycle_publishes_the_failed_node_reason_once(monkeypatch):
     service = MinerService(
         ssh_service=MagicMock(), task_service=MagicMock(), redis_service=redis_service, attestation_service=MagicMock()
     )
-    await service.publish_machine_specs([failed], miner_hotkey="hk", miner_coldkey="ck")
+    await service.spec_publisher.publish_machine_specs([failed], miner_hotkey="hk", miner_coldkey="ck")
 
     _, payload = redis_service.publish.await_args.args
     assert [reason["reason"] for reason in payload["incentive_reasons"]] == ["validation_failed"]

@@ -10,12 +10,12 @@ import pytest
 
 from clients.compute_client import ComputeClient
 from core.config import settings
-from core.validator import FAILED_MINER_EXECUTOR_UUID, Validator
+from core.wave_publisher import FAILED_MINER_EXECUTOR_UUID, WavePublisher
 from incentive.policy import ScoringPolicy
 from incentive.rates import ScoringRates
 from incentive.scoring import ScoringInputs, calculate_incentive, prepare_mining_scores
 from protocol.vc_protocol.validator_requests import ExecutorSpecRequest, PodContainerState, PodSshObservation
-from services.miner_service import MinerService
+from services.machine_spec_publisher import MachineSpecPublisher
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL
 from tests.test_incentive_flow import _run_sync_with_jobs
 from tests.test_spot_node_pay import H100, _config, _node, _spot
@@ -32,15 +32,9 @@ def _publisher(monkeypatch):
     monkeypatch.setattr(settings, "BITTENSOR_NETUID", 51)
     monkeypatch.setattr(settings, "SCORING_EXCLUDED_HOTKEYS", "excluded")
     monkeypatch.setattr(settings, "IDLE_INCENTIVE_EXCLUDED_HOTKEYS", "")
-    monkeypatch.setattr("services.miner_service.time", SimpleNamespace(time=SCORED_AT.timestamp))
-    service = MinerService.__new__(MinerService)
-    service.redis_service = AsyncMock()
+    monkeypatch.setattr("services.machine_spec_publisher.time", SimpleNamespace(time=SCORED_AT.timestamp))
+    service = MachineSpecPublisher(AsyncMock())
     service.redis_service.publish.return_value = 1
-    service.express_published = {}
-    service.express_published_miner = {}
-    service.express_passed_at = {}
-    service.cycle_published_availability = {}
-    service.published_gpu_uuids = {}
     return service
 
 
@@ -52,7 +46,7 @@ async def _queued_specs(service, messages):
 
     service.redis_service.subscribe.return_value = SimpleNamespace(listen=listen, aclose=AsyncMock())
     client = ComputeClient.__new__(ComputeClient)
-    client.miner_service = service
+    client.container_service = service
     client.my_hotkey = lambda: "synthetic-validator"
     client.logging_extra = {}
     client.lock = asyncio.Lock()
@@ -181,7 +175,7 @@ async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_pub
     validator = validator_with_mocks
     validator.redis_service.hgetall.return_value = {}
     service = _publisher(monkeypatch)
-    validator.miner_service.publish_machine_specs = AsyncMock(wraps=service.publish_machine_specs)
+    validator.miner_service.spec_publisher.publish_machine_specs = AsyncMock(wraps=service.publish_machine_specs)
     first, reset, changed, duplicate, stale, last, placeholder = _cycle_rows(service)
     rows = [first, reset, changed, duplicate, stale, last, placeholder]
     inputs = _scoring_inputs({MINER: rows})
@@ -208,13 +202,13 @@ async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_pub
 
 @pytest.mark.asyncio
 async def test_only_visible_rows_count_towards_the_batch_but_carried_nodes_keep_their_credit(monkeypatch):
-    validator = Validator()
-    service = validator.miner_service = _publisher(monkeypatch)
+    service = _publisher(monkeypatch)
+    publisher = WavePublisher(service, {})
     first, reset, changed, duplicate, stale, last, placeholder = _cycle_rows(service)
     jobs = {MINER: [first, reset, changed, duplicate, stale, last, placeholder]}
     publication = _score(jobs)
 
-    handled = await validator.publish_cycle_specs(publication, {MINER: COLDKEY})
+    handled = await publisher.publish_cycle_specs(publication, {MINER: COLDKEY})
 
     assert reset.incentive is changed.incentive is None
     assert publication[MINER][1].incentive > 0 and publication[MINER][2].incentive > 0

@@ -9,7 +9,7 @@ import pytest
 
 from clients.referral_feed_client import ReferralFeedClient
 from core.config import settings, shared_client
-from core.validator import SettledWave
+from core.miner_wave import SettledWave
 from incentive import config
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy

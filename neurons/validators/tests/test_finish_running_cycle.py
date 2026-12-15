@@ -17,9 +17,7 @@ def _validator(monkeypatch: pytest.MonkeyPatch, cycle_seconds: float, cycles: li
     monkeypatch.setattr(validator_module.settings, "DRY_RUN", False)
     monkeypatch.setattr(validator_module, "SYNC_CYCLE", 0.001)
     monkeypatch.setattr(validator_module, "start_loop_sampler", lambda: asyncio.Event())
-    validator = Validator.__new__(Validator)
-    validator.default_extra = {}
-    validator.should_exit = False
+    validator = Validator()
     validator.initiate_services = AsyncMock()
     validator.express_lane = _Lane()
     validator.rented_pod_watch = _Lane()

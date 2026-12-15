@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from core.config import settings
 from core.utils import _m
 from incentive.config import BASE_GPU_MAP
+from incentive.estimates import score_added_result
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.executor_image_policy import normalize_sha256_digest
 from services.redis_service import (
@@ -1124,8 +1125,6 @@ async def log_would_credit(
     """DAH-7118, flag off: log each row the credit would add with the reward it would earn, scored as the enabled run
     scores it (same pipeline, this cycle's snapshot plus the row). No snapshot (not the rental-price incentive): the
     log carries no reward."""
-    from incentive.rental_price import score_added_result
-
     for miner_hotkey, credited, extra in would_credit:
         reward = None
         if snapshot is not None:

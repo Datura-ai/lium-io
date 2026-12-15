@@ -10,6 +10,7 @@ import logging
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 
+from incentive import rental_limits
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
@@ -24,7 +25,7 @@ CAPS_WITHOUT_SYS_ADMIN = "00000000a80425fb"  # prod 128.140.36.181: default dock
 @pytest.fixture(autouse=True)
 def _no_full_8x_gate(monkeypatch):
     # the 8x H200 jobs here are full 8x machines; the always-on full 8x gate has its own tests
-    monkeypatch.setattr(RentalPriceIncentive, "_missing_full_8x_capability", lambda *_args: None)
+    monkeypatch.setattr(rental_limits, "missing_full_8x_capability", lambda *_args: None)
 
 
 def _build_incentive() -> RentalPriceIncentive:
@@ -86,9 +87,8 @@ UNPROVEN_SPECS: list[dict] = [
 def test_unproven_probe_is_never_flagged(spec):
     # Fail open: only a proven false is penalized. The scrape is written on the miner's
     # machine, so a wrong type is a missing reading, not a breach.
-    incentive = _build_incentive()
 
-    assert incentive._power_cap_incapable(_make_job(spec=spec)) is None
+    assert rental_limits.power_cap_incapable(_make_job(spec=spec)) is None
 
 
 def test_breach_emits_the_measurement_log(caplog):

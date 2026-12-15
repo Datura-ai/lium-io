@@ -1,6 +1,6 @@
-"""DAH-2272: MinerService._handle_container create-request path.
+"""DAH-2272: ContainerService._handle_container create-request path.
 
-No existing test drove MinerService._handle_container before this; the harness
+No existing test drove ContainerService._handle_container before this; the harness
 below mocks every boundary it crosses (bittensor wallet, REST submit, redis
 renting_in_progress, ssh decrypt) so the create branch actually executes.
 
@@ -20,10 +20,13 @@ import pytest
 
 from datura.requests.miner_requests import AcceptSSHKeyRequest, ExecutorSSHInfo
 from payload_models.payloads import (
+    storage_repository_spec,
     ContainerCreateRequest,
     CustomOptions,
     PayloadPortMapping,
 )
+from services.container_service import ContainerService
+import services.container_service as container_service_module
 import services.miner_service as miner_service_module
 from services.miner_service import MinerService
 from services.node_host import NodeHostError
@@ -65,7 +68,7 @@ def _make_create_payload(executor_id: str) -> ContainerCreateRequest:
 
 
 @pytest.fixture
-def miner_service(mocker):
+def container_service(mocker):
     ssh_service = mocker.Mock()
     ssh_service.generate_ssh_key.return_value = (b"---PRIV---", b"ssh-ed25519 pub")
     ssh_service.decrypt_payload.return_value = "---DECRYPTED-PRIV---"
@@ -76,17 +79,17 @@ def miner_service(mocker):
     # the per-executor create lock held around create_container (DAH-3436): an async context manager
     redis_service.executor_create_exclusion = MagicMock()
 
-    svc = MinerService(
+    svc = ContainerService(
         ssh_service=ssh_service,
-        task_service=mocker.Mock(),
+        backend_client=mocker.Mock(),
         redis_service=redis_service,
         attestation_service=mocker.Mock(),
     )
     return svc
 
 
-def _wire_common_mocks(mocker, miner_service, executor_id: str):
-    """Patch every boundary between MinerService._handle_container's entry and
+def _wire_common_mocks(mocker, container_service, executor_id: str):
+    """Patch every boundary between ContainerService._handle_container's entry and
     the create_container call, so the create branch is reached deterministically."""
     my_key = Mock(ss58_address="validator-hotkey")
     my_key.sign.return_value = b"\x01\x02\x03"
@@ -101,12 +104,12 @@ def _wire_common_mocks(mocker, miner_service, executor_id: str):
 
     accept_msg = AcceptSSHKeyRequest(executors=[_make_executor_info(executor_id)])
     mocker.patch.object(
-        miner_service,
-        "_make_rest_request",
+        container_service.rest,
+        "request",
         AsyncMock(return_value=(200, {"message_type": "AcceptSSHKeyRequest"})),
     )
-    mocker.patch("services.miner_service._parse_miner_response", return_value=accept_msg)
-    mocker.patch("services.miner_service.asyncssh.import_private_key", return_value=Mock())
+    mocker.patch("services.container_service.parse_miner_response", return_value=accept_msg)
+    mocker.patch("services.container_service.asyncssh.import_private_key", return_value=Mock())
 
     return my_key
 
@@ -150,7 +153,7 @@ def _storage_payload(kind, engine="restic", **extra):
 )
 @pytest.mark.asyncio
 async def test_storage_op_that_fails_before_its_runner_starts_is_reported_at_once(
-    mocker, miner_service, kind, engine, extra, reported
+    mocker, container_service, kind, engine, extra, reported
 ):
     """An unreachable executor used to leave the operation IN_PROGRESS until the 20-min heartbeat sweep."""
     payload = _storage_payload(kind, engine, **extra)
@@ -158,10 +161,10 @@ async def test_storage_op_that_fails_before_its_runner_starts_is_reported_at_onc
         miner_hotkey="miner", executor_id="executor", pod_id="pod", msg="Error: Executor unreachable",
         error_code=FailedContainerErrorCodes.ExecutorUnreachable,
     )
-    mocker.patch.object(miner_service, "_route_container", AsyncMock(return_value=failed))
-    report = mocker.patch("services.miner_service.report_launch_failure", AsyncMock())
+    mocker.patch.object(container_service, "_route_container", AsyncMock(return_value=failed))
+    report = mocker.patch("services.storage_dispatch.report_launch_failure", AsyncMock())
 
-    assert await miner_service.handle_container(payload) is failed
+    assert await container_service.handle_container(payload) is failed
 
     if not reported:
         report.assert_not_awaited()
@@ -173,20 +176,20 @@ async def test_storage_op_that_fails_before_its_runner_starts_is_reported_at_onc
 
 
 @pytest.mark.asyncio
-async def test_an_old_executor_image_reports_its_specific_reason(mocker, miner_service):
+async def test_an_old_executor_image_reports_its_specific_reason(mocker, container_service):
     payload = _storage_payload("backup", exclude_patterns=["*.cache"])
     ssh = MagicMock()
     ssh.__aenter__ = AsyncMock(return_value=Mock())
     ssh.__aexit__ = AsyncMock(return_value=False)
-    mocker.patch("services.miner_service.asyncssh.connect", return_value=ssh)
+    mocker.patch("services.node_host.asyncssh.connect", return_value=ssh)
     mocker.patch("services.node_host.public_host_sock", AsyncMock(return_value={}))
-    mocker.patch("services.miner_service.supports_workspace_field", AsyncMock(return_value=False))
-    start = mocker.patch("services.miner_service.start_storage_operation", AsyncMock())
-    report = mocker.patch("services.miner_service.report_launch_failure", AsyncMock())
+    mocker.patch("services.storage_dispatch.supports_workspace_field", AsyncMock(return_value=False))
+    start = mocker.patch("services.storage_dispatch.start_storage_operation", AsyncMock())
+    report = mocker.patch("services.storage_dispatch.report_launch_failure", AsyncMock())
     executor = Mock(address="h", ssh_port=22, ssh_username="root", python_path="python3")
 
     with pytest.raises(RuntimeError, match="exclude_patterns"):
-        await miner_service.handle_backup_container_req(
+        await container_service.storage.handle_backup_container_req(
             executor, payload, Mock(), Mock(_prepare_known_hosts_policy=AsyncMock(return_value=None))
         )
 
@@ -201,109 +204,109 @@ def _refused():
 @pytest.mark.parametrize(
     "error, retried",
     [
-        (miner_service_module.NonPublicAddressError("miner.example.net resolves to a non-public address"), False),
+        (container_service_module.NonPublicAddressError("miner.example.net resolves to a non-public address"), False),
         (NodeHostError("miner.example.net does not resolve"), True),
     ],
     ids=["non-public-address", "lookup-failed"],
 )
 async def test_a_create_fails_at_once_on_a_non_public_miner_address_but_retries_a_failed_lookup(
-    mocker, miner_service, error, retried
+    mocker, container_service, error, retried
 ):
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     dns_error = aiohttp.ClientConnectorDNSError(Mock(host="miner.example.net", port=8000, ssl=None), error)
-    miner_service._make_rest_request.side_effect = [dns_error, (200, {"message_type": "AcceptSSHKeyRequest"})]
-    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
-    create_mock = mocker.patch("services.miner_service.DockerService.create_container", AsyncMock(return_value=Mock()))
+    container_service.rest.request.side_effect = [dns_error, (200, {"message_type": "AcceptSSHKeyRequest"})]
+    mocker.patch("services.container_service.asyncio.sleep", AsyncMock())
+    create_mock = mocker.patch("services.container_service.DockerService.create_container", AsyncMock(return_value=Mock()))
 
-    await miner_service._handle_container(_make_create_payload(executor_id))
+    await container_service._handle_container(_make_create_payload(executor_id))
 
-    assert miner_service._make_rest_request.await_count == (2 if retried else 1)
+    assert container_service.rest.request.await_count == (2 if retried else 1)
     assert create_mock.await_count == (1 if retried else 0)
 
 
 @pytest.mark.asyncio
-async def test_a_create_waits_out_a_miner_that_refuses_connections_while_it_restarts(mocker, miner_service):
+async def test_a_create_waits_out_a_miner_that_refuses_connections_while_it_restarts(mocker, container_service):
     # a miner redeploy refuses connections for about a minute; a create used to fail on the first refusal
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     accepted = (200, {"message_type": "AcceptSSHKeyRequest"})
-    miner_service._make_rest_request.side_effect = [_refused(), _refused(), accepted]
-    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
+    container_service.rest.request.side_effect = [_refused(), _refused(), accepted]
+    mocker.patch("services.container_service.asyncio.sleep", AsyncMock())
     stamps = iter(range(100))
-    mocker.patch.object(miner_service, "_generate_auth_headers", side_effect=lambda *_: {"X-Timestamp": next(stamps)})
-    create_mock = mocker.patch("services.miner_service.DockerService.create_container", AsyncMock(return_value=Mock()))
+    mocker.patch.object(container_service.rest, "auth_headers", side_effect=lambda *_: {"X-Timestamp": next(stamps)})
+    create_mock = mocker.patch("services.container_service.DockerService.create_container", AsyncMock(return_value=Mock()))
 
-    await miner_service._handle_container(_make_create_payload(executor_id))
+    await container_service._handle_container(_make_create_payload(executor_id))
 
     create_mock.assert_awaited_once()
     # the miner rejects a signed timestamp older than 10 s, so every attempt must be signed anew
-    sent = [c.kwargs["headers"]["X-Timestamp"] for c in miner_service._make_rest_request.await_args_list[:3]]
+    sent = [c.kwargs["headers"]["X-Timestamp"] for c in container_service.rest.request.await_args_list[:3]]
     assert sent == [0, 1, 2]
 
 
 @pytest.mark.asyncio
 async def test_a_timed_out_key_submit_fails_the_create_instead_of_skipping_the_miners_rental_hook(
-    mocker, miner_service
+    mocker, container_service
 ):
     # review: a timeout may or may not have run the miner's rental hook (it stops other workloads), so neither a
     # resubmit with the hook nor one without it is safe
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     accepted = (200, {"message_type": "AcceptSSHKeyRequest"})
-    miner_service._make_rest_request.side_effect = [asyncio.TimeoutError(), accepted]
-    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
-    create_mock = mocker.patch("services.miner_service.DockerService.create_container", AsyncMock(return_value=Mock()))
+    container_service.rest.request.side_effect = [asyncio.TimeoutError(), accepted]
+    mocker.patch("services.container_service.asyncio.sleep", AsyncMock())
+    create_mock = mocker.patch("services.container_service.DockerService.create_container", AsyncMock(return_value=Mock()))
 
-    await miner_service._handle_container(_make_create_payload(executor_id))
+    await container_service._handle_container(_make_create_payload(executor_id))
 
     create_mock.assert_not_awaited()
-    assert miner_service._make_rest_request.await_count == 1
+    assert container_service.rest.request.await_count == 1
 
 
 @pytest.mark.asyncio
-async def test_a_resubmit_after_a_refused_submit_still_runs_the_miners_rental_hook(mocker, miner_service):
+async def test_a_resubmit_after_a_refused_submit_still_runs_the_miners_rental_hook(mocker, container_service):
     # a refused submit never reached the miner, so the hook has not run yet
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     accepted = (200, {"message_type": "AcceptSSHKeyRequest"})
-    miner_service._make_rest_request.side_effect = [_refused(), accepted]
-    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
-    mocker.patch("services.miner_service.DockerService.create_container", AsyncMock(return_value=Mock()))
+    container_service.rest.request.side_effect = [_refused(), accepted]
+    mocker.patch("services.container_service.asyncio.sleep", AsyncMock())
+    mocker.patch("services.container_service.DockerService.create_container", AsyncMock(return_value=Mock()))
 
-    await miner_service._handle_container(_make_create_payload(executor_id))
+    await container_service._handle_container(_make_create_payload(executor_id))
 
-    calls = miner_service._make_rest_request.await_args_list
+    calls = container_service.rest.request.await_args_list
     assert [c.kwargs["json_data"]["is_rental_request"] for c in calls] == [True, True]
 
 
 @pytest.mark.asyncio
-async def test_a_create_waits_out_a_connect_nobody_answers_while_the_miner_redeploys(mocker, miner_service):
+async def test_a_create_waits_out_a_connect_nobody_answers_while_the_miner_redeploys(mocker, container_service):
     # 5 Nov 08:09Z: the stopped central miner's address answered no SYN for about 80 s; those creates timed out
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     accepted = (200, {"message_type": "AcceptSSHKeyRequest"})
-    miner_service._make_rest_request.side_effect = [aiohttp.ConnectionTimeoutError(), accepted]
-    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
-    create_mock = mocker.patch("services.miner_service.DockerService.create_container", AsyncMock(return_value=Mock()))
+    container_service.rest.request.side_effect = [aiohttp.ConnectionTimeoutError(), accepted]
+    mocker.patch("services.container_service.asyncio.sleep", AsyncMock())
+    create_mock = mocker.patch("services.container_service.DockerService.create_container", AsyncMock(return_value=Mock()))
 
-    await miner_service._handle_container(_make_create_payload(executor_id))
+    await container_service._handle_container(_make_create_payload(executor_id))
 
     create_mock.assert_awaited_once()
-    calls = miner_service._make_rest_request.await_args_list
+    calls = container_service.rest.request.await_args_list
     # it never reached the miner, so the resubmit still runs the rental hook
     assert [c.kwargs["json_data"]["is_rental_request"] for c in calls] == [True, True]
 
 
 @pytest.mark.asyncio
-async def test_a_create_that_keeps_timing_out_names_the_exception_type(mocker, miner_service):
+async def test_a_create_that_keeps_timing_out_names_the_exception_type(mocker, container_service):
     # str(asyncio.TimeoutError()) is empty, so the logged error used to be blank
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
-    miner_service._make_rest_request.side_effect = asyncio.TimeoutError()
-    mocker.patch("services.miner_service.MINER_RESTART_WAIT_S", 0)
+    _wire_common_mocks(mocker, container_service, executor_id)
+    container_service.rest.request.side_effect = asyncio.TimeoutError()
+    mocker.patch("services.container_service.MINER_RESTART_WAIT_S", 0)
 
-    result = await miner_service._handle_container(_make_create_payload(executor_id))
+    result = await container_service._handle_container(_make_create_payload(executor_id))
 
     assert result.msg == "Resulted in an exception"
     assert "TimeoutError" in result.detail
@@ -325,98 +328,106 @@ def _html_502():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [asyncio.TimeoutError(), _html_502()], ids=["miner-timeout", "miner-html-502"])
-async def test_a_delete_whose_miner_request_fails_answers_that_the_miner_did_not_take_it(mocker, miner_service, error):
+async def test_a_delete_whose_miner_request_fails_answers_that_the_miner_did_not_take_it(mocker, container_service, error):
     # DAH-7816: it never reached the node, so the backend must not read it as the node's answer
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
-    miner_service._make_rest_request.side_effect = error
-    mocker.patch("services.miner_service.MINER_RESTART_WAIT_S", 0)
+    _wire_common_mocks(mocker, container_service, executor_id)
+    container_service.rest.request.side_effect = error
+    mocker.patch("services.container_service.MINER_RESTART_WAIT_S", 0)
 
-    result = await miner_service._handle_container(_delete_payload(executor_id))
+    result = await container_service._handle_container(_delete_payload(executor_id))
 
     assert result.error_code == FailedContainerErrorCodes.FailedMsgFromMiner
     assert type(error).__name__ in result.detail
 
 
 @pytest.mark.asyncio
-async def test_a_delete_that_fails_on_the_node_after_the_miner_took_it_stays_an_exception(mocker, miner_service):
+async def test_a_delete_that_fails_on_the_node_after_the_miner_took_it_stays_an_exception(mocker, container_service):
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
-    mocker.patch("services.miner_service.DockerService.delete_container", AsyncMock(side_effect=asyncio.TimeoutError()))
+    _wire_common_mocks(mocker, container_service, executor_id)
+    mocker.patch("services.container_service.DockerService.delete_container", AsyncMock(side_effect=asyncio.TimeoutError()))
 
-    result = await miner_service._handle_container(_delete_payload(executor_id))
+    result = await container_service._handle_container(_delete_payload(executor_id))
 
     assert result.error_code == FailedContainerErrorCodes.ExceptionError
 
 
 @pytest.mark.asyncio
-async def test_a_create_re_signs_when_the_restarted_miner_says_the_signature_is_too_old(mocker, miner_service):
+async def test_a_create_re_signs_when_the_restarted_miner_says_the_signature_is_too_old(mocker, container_service):
     # 27 Oct pod 7a6ae1fc: the submit reached the redeployed miner 17 s after signing and got 401
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     too_old = (401, {"detail": "Authentication message too old. Timestamp is outside the allowed 10-second window"})
-    miner_service._make_rest_request.side_effect = [too_old, (200, {"message_type": "AcceptSSHKeyRequest"})]
-    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
+    container_service.rest.request.side_effect = [too_old, (200, {"message_type": "AcceptSSHKeyRequest"})]
+    mocker.patch("services.container_service.asyncio.sleep", AsyncMock())
     stamps = iter(range(100))
-    mocker.patch.object(miner_service, "_generate_auth_headers", side_effect=lambda *_: {"X-Timestamp": next(stamps)})
-    create_mock = mocker.patch("services.miner_service.DockerService.create_container", AsyncMock(return_value=Mock()))
+    mocker.patch.object(container_service.rest, "auth_headers", side_effect=lambda *_: {"X-Timestamp": next(stamps)})
+    create_mock = mocker.patch("services.container_service.DockerService.create_container", AsyncMock(return_value=Mock()))
 
-    await miner_service._handle_container(_make_create_payload(executor_id))
+    await container_service._handle_container(_make_create_payload(executor_id))
 
     create_mock.assert_awaited_once()
-    sent = [c.kwargs["headers"]["X-Timestamp"] for c in miner_service._make_rest_request.await_args_list[:2]]
+    sent = [c.kwargs["headers"]["X-Timestamp"] for c in container_service.rest.request.await_args_list[:2]]
     assert sent == [0, 1]
 
 
 @pytest.mark.asyncio
-async def test_a_backup_re_signs_when_the_busy_miner_says_the_signature_is_too_old(mocker, miner_service):
+async def test_a_backup_re_signs_when_the_busy_miner_says_the_signature_is_too_old(mocker, container_service):
     # 10-11 Nov: hourly backups failed "Failed to submit SSH key: ... Authentication message too old" at the top of
     # the hour on nodes whose other runs pass; only a create used to re-sign
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     too_old = (401, {"detail": "Authentication message too old. Timestamp is outside the allowed 10-second window"})
-    miner_service._make_rest_request.side_effect = [too_old, (200, {"message_type": "AcceptSSHKeyRequest"}), (200, {})]
-    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
+    container_service.rest.request.side_effect = [too_old, (200, {"message_type": "AcceptSSHKeyRequest"}), (200, {})]
+    mocker.patch("services.container_service.asyncio.sleep", AsyncMock())
     stamps = iter(range(100))
-    mocker.patch.object(miner_service, "_generate_auth_headers", side_effect=lambda *_: {"X-Timestamp": next(stamps)})
-    backup = mocker.patch.object(miner_service, "handle_backup_container_req", AsyncMock(return_value=Mock()))
+    mocker.patch.object(container_service.rest, "auth_headers", side_effect=lambda *_: {"X-Timestamp": next(stamps)})
+    backup = mocker.patch.object(container_service.storage, "handle_backup_container_req", AsyncMock(return_value=Mock()))
     payload = _storage_payload("backup").model_copy(update={"executor_id": executor_id})
 
-    await miner_service._handle_container(payload)
+    await container_service._handle_container(payload)
 
     backup.assert_awaited_once()
-    sent = [c.kwargs["headers"]["X-Timestamp"] for c in miner_service._make_rest_request.await_args_list]
+    sent = [c.kwargs["headers"]["X-Timestamp"] for c in container_service.rest.request.await_args_list]
     assert sent[:2] == [0, 1]  # the third call removes the key afterwards
 
 
 @pytest.mark.asyncio
-async def test_a_backup_waits_out_a_connect_nobody_answers_while_the_miner_redeploys(mocker, miner_service):
+async def test_a_backup_waits_out_a_connect_nobody_answers_while_the_miner_redeploys(mocker, container_service):
     # 11 Nov 13:04Z: the central miner's Recreate rollout left its address silent ~70 s; 56 hourly backups failed
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     accepted = (200, {"message_type": "AcceptSSHKeyRequest"})
-    miner_service._make_rest_request.side_effect = [aiohttp.ConnectionTimeoutError(), _refused(), accepted, (200, {})]
-    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
-    backup = mocker.patch.object(miner_service, "handle_backup_container_req", AsyncMock(return_value=Mock()))
+    container_service.rest.request.side_effect = [aiohttp.ConnectionTimeoutError(), _refused(), accepted, (200, {})]
+    mocker.patch("services.container_service.asyncio.sleep", AsyncMock())
+    backup = mocker.patch.object(container_service.storage, "handle_backup_container_req", AsyncMock(return_value=Mock()))
     payload = _storage_payload("backup").model_copy(update={"executor_id": executor_id})
 
-    await miner_service._handle_container(payload)
+    await container_service._handle_container(payload)
 
     backup.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_a_create_gives_up_once_the_miner_stays_unreachable_past_the_wait(mocker, miner_service):
+async def test_a_create_gives_up_once_the_miner_stays_unreachable_past_the_wait(mocker, container_service):
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
-    miner_service._make_rest_request.side_effect = _refused()
-    mocker.patch("services.miner_service.MINER_RESTART_WAIT_S", 0)
-    create_mock = mocker.patch("services.miner_service.DockerService.create_container", AsyncMock())
+    _wire_common_mocks(mocker, container_service, executor_id)
+    container_service.rest.request.side_effect = _refused()
+    mocker.patch("services.container_service.MINER_RESTART_WAIT_S", 0)
+    create_mock = mocker.patch("services.container_service.DockerService.create_container", AsyncMock())
 
-    result = await miner_service._handle_container(_make_create_payload(executor_id))
+    result = await container_service._handle_container(_make_create_payload(executor_id))
 
     create_mock.assert_not_awaited()
     assert result.msg == "Resulted in an exception"
+
+
+@pytest.fixture
+def miner_service(mocker):
+    return MinerService(
+        ssh_service=mocker.Mock(), task_service=mocker.Mock(),
+        redis_service=mocker.AsyncMock(), attestation_service=mocker.Mock(),
+    )
 
 
 def _passed_result(executor_id: str, gpu_uuid: str):
@@ -440,7 +451,7 @@ async def test_a_node_back_under_a_new_gpu_uuid_is_published_before_the_cycle_en
     """27 Oct: the backend rented a GPU UUID the node no longer had until the cycle's publish."""
     mocker.patch("services.miner_service.settings.DRY_RUN", False)
     changed, unchanged, new = str(uuid4()), str(uuid4()), str(uuid4())
-    await miner_service.publish_machine_specs(
+    await miner_service.spec_publisher.publish_machine_specs(
         [_passed_result(changed, "GPU-old"), _passed_result(unchanged, "GPU-same")], "hk", "ck"
     )
     miner_service.redis_service.publish.reset_mock()
@@ -460,7 +471,7 @@ async def test_a_node_back_under_a_new_gpu_uuid_is_published_before_the_cycle_en
     published = [call.args[1] for call in miner_service.redis_service.publish.await_args_list]
     assert [(spec["executor_uuid"], spec["batch_total"]) for spec in published] == [(changed, None)]
     assert published[0]["specs"]["gpu"]["details"] == [{"uuid": "GPU-new"}]
-    assert miner_service.published_gpu_uuids[changed] == {"GPU-new"}
+    assert miner_service.spec_publisher.published_gpu_uuids[changed] == {"GPU-new"}
 
 
 @pytest.mark.asyncio
@@ -468,10 +479,10 @@ async def test_a_failed_report_under_the_new_gpu_uuid_does_not_hide_the_recovery
     """A failed report of the new UUID does not move the cache, so the pass after it still publishes at once."""
     mocker.patch("services.miner_service.settings.DRY_RUN", False)
     node = str(uuid4())
-    await miner_service.publish_machine_specs([_passed_result(node, "GPU-old")], "hk", "ck")
+    await miner_service.spec_publisher.publish_machine_specs([_passed_result(node, "GPU-old")], "hk", "ck")
     failed = _passed_result(node, "GPU-new").model_copy(update={"score": 0.0, "job_score": 0.0})
-    await miner_service.publish_machine_specs([failed], "hk", "ck")
-    assert miner_service.published_gpu_uuids[node] == {"GPU-old"}
+    await miner_service.spec_publisher.publish_machine_specs([failed], "hk", "ck")
+    assert miner_service.spec_publisher.published_gpu_uuids[node] == {"GPU-old"}
 
     miner_service.redis_service.publish.reset_mock()
     await miner_service.publish_gpu_set_changes(
@@ -488,7 +499,7 @@ async def test_the_published_spec_names_the_idle_only_checks_that_passed(mocker,
     """DAH-6784: compute_client reads the key off this payload into ExecutorSpecRequest.idle_checks_passed."""
     mocker.patch("services.miner_service.settings.DRY_RUN", False)
     result = _passed_result(str(uuid4()), "GPU-1").model_copy(update={"idle_checks_passed": passed})
-    await miner_service.publish_machine_specs([result], "hk", "ck")
+    await miner_service.spec_publisher.publish_machine_specs([result], "hk", "ck")
     [spec] = [call.args[1] for call in miner_service.redis_service.publish.await_args_list]
     assert spec["idle_checks_passed"] == passed
 
@@ -496,57 +507,57 @@ async def test_the_published_spec_names_the_idle_only_checks_that_passed(mocker,
 
 
 @pytest.mark.asyncio
-async def test_a_stop_request_runs_the_docker_stop_and_returns_its_reply(mocker, miner_service):
+async def test_a_stop_request_runs_the_docker_stop_and_returns_its_reply(mocker, container_service):
     from payload_models.payloads import ContainerStopRequest
 
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     stopped = Mock()
-    stop_mock = mocker.patch("services.miner_service.DockerService.stop_container", AsyncMock(return_value=stopped))
+    stop_mock = mocker.patch("services.container_service.DockerService.stop_container", AsyncMock(return_value=stopped))
     payload = ContainerStopRequest(
         miner_hotkey="5TestMiner", executor_id=executor_id, miner_address="10.0.0.1", miner_port=8000,
         pod_id=str(uuid4()), container_name="pod_old",
     )
 
-    assert await miner_service._handle_container(payload) is stopped
+    assert await container_service._handle_container(payload) is stopped
     assert stop_mock.await_args.args[0] is payload
 
 
-def test_a_failed_stop_request_is_reported_as_a_stop_failure(miner_service):
+def test_a_failed_stop_request_is_reported_as_a_stop_failure(container_service):
     from payload_models.payloads import ContainerStopRequest, FailedContainerErrorTypes
 
     payload = ContainerStopRequest(miner_hotkey="m", executor_id="e", pod_id="p", container_name="pod_p")
 
-    result = miner_service._handle_container_error(payload, "Error", FailedContainerErrorCodes.UnknownError)
+    result = container_service.container_error_reply(payload, "Error", FailedContainerErrorCodes.UnknownError)
 
     assert isinstance(result, FailedContainerRequest)
     assert result.error_type == FailedContainerErrorTypes.ContainerStopFailed
 
 
 @pytest.mark.asyncio
-async def test_a_container_start_request_reaches_start_container(mocker, miner_service):
+async def test_a_container_start_request_reaches_start_container(mocker, container_service):
     from payload_models.payloads import ContainerStartRequest
 
     executor_id = str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
-    start_mock = mocker.patch("services.miner_service.DockerService.start_container", AsyncMock(return_value=Mock()))
+    _wire_common_mocks(mocker, container_service, executor_id)
+    start_mock = mocker.patch("services.container_service.DockerService.start_container", AsyncMock(return_value=Mock()))
     payload = ContainerStartRequest(
         miner_hotkey="5TestMiner", executor_id=executor_id, miner_address="192.0.2.1", miner_port=8000,
         pod_id=str(uuid4()), container_name="pod_x", local_volume_path="/root",
     )
 
-    await miner_service._handle_container(payload)
+    await container_service._handle_container(payload)
 
     start_mock.assert_awaited_once()
 
 
-def _start_leaving_a_stop_retry(mocker, miner_service, retry_done: asyncio.Event):
+def _start_leaving_a_stop_retry(mocker, container_service, retry_done: asyncio.Event):
     """A start request whose start failed and left a background stop retry, which reconnects with the request's key."""
     import services.docker_service as docker_service_module
     from payload_models.payloads import ContainerStartRequest
 
     executor_id, pod_id = str(uuid4()), str(uuid4())
-    _wire_common_mocks(mocker, miner_service, executor_id)
+    _wire_common_mocks(mocker, container_service, executor_id)
     mocker.patch.dict(docker_service_module._HALF_STARTED_STOP_LATER, clear=True)
 
     async def start_failing(*args, **kwargs):
@@ -554,8 +565,8 @@ def _start_leaving_a_stop_retry(mocker, miner_service, retry_done: asyncio.Event
         docker_service_module._HALF_STARTED_STOP_LATER[f"{executor_id}:{pod_id}:cid"] = retry
         return Mock()
 
-    mocker.patch("services.miner_service.DockerService.start_container", AsyncMock(side_effect=start_failing))
-    remove = mocker.patch.object(miner_service, "_remove_ssh_key_via_rest", AsyncMock(return_value=True))
+    mocker.patch("services.container_service.DockerService.start_container", AsyncMock(side_effect=start_failing))
+    remove = mocker.patch.object(container_service.rest, "remove_ssh_key", AsyncMock(return_value=True))
     payload = ContainerStartRequest(
         miner_hotkey="5TestMiner", executor_id=executor_id, miner_address="192.0.2.1", miner_port=8000,
         pod_id=pod_id, container_name="pod_x", local_volume_path="/root",
@@ -564,26 +575,26 @@ def _start_leaving_a_stop_retry(mocker, miner_service, retry_done: asyncio.Event
 
 
 @pytest.mark.asyncio
-async def test_the_request_key_stays_until_the_pods_background_stop_retry_is_done(mocker, miner_service):
+async def test_the_request_key_stays_until_the_pods_background_stop_retry_is_done(mocker, container_service):
     # gateway review: the retry reconnects with this key; removed with the reply, every retry would be refused
     retry_done = asyncio.Event()
-    payload, remove = _start_leaving_a_stop_retry(mocker, miner_service, retry_done)
+    payload, remove = _start_leaving_a_stop_retry(mocker, container_service, retry_done)
 
-    await miner_service._handle_container(payload)
+    await container_service._handle_container(payload)
     await asyncio.sleep(0.01)
     remove.assert_not_awaited()
 
     retry_done.set()
-    await asyncio.gather(*miner_service_module._KEY_REMOVALS_AFTER_STOP_RETRY)
+    await asyncio.gather(*container_service_module._KEY_REMOVALS_AFTER_STOP_RETRY)
     remove.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_wait_for_the_stop_retry_still_removes_the_request_key(mocker, miner_service):
-    payload, remove = _start_leaving_a_stop_retry(mocker, miner_service, asyncio.Event())
+async def test_a_cancelled_wait_for_the_stop_retry_still_removes_the_request_key(mocker, container_service):
+    payload, remove = _start_leaving_a_stop_retry(mocker, container_service, asyncio.Event())
 
-    await miner_service._handle_container(payload)
-    (removal,) = miner_service_module._KEY_REMOVALS_AFTER_STOP_RETRY
+    await container_service._handle_container(payload)
+    (removal,) = container_service_module._KEY_REMOVALS_AFTER_STOP_RETRY
     await asyncio.sleep(0.01)  # waiting on the retry
     removal.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -593,30 +604,30 @@ async def test_a_cancelled_wait_for_the_stop_retry_still_removes_the_request_key
 
 
 @pytest.mark.asyncio
-async def test_a_pod_logs_failure_message_carries_no_miner_address(mocker, miner_service):
+async def test_a_pod_logs_failure_message_carries_no_miner_address(mocker, container_service):
     from payload_models.payloads import FailedGetPodLogs, GetPodLogsRequestFromServer
 
-    _wire_common_mocks(mocker, miner_service, "executor")
-    miner_service._make_rest_request.return_value = (500, None)
+    _wire_common_mocks(mocker, container_service, "executor")
+    container_service.rest.request.return_value = (500, None)
     payload = GetPodLogsRequestFromServer(
         miner_hotkey="5TestMiner", executor_id="executor", miner_address="192.0.2.7", miner_port=8123,
         pod_id="pod", container_name="pod_x",
     )
 
-    result = await miner_service._get_pod_logs(payload)
+    result = await container_service._get_pod_logs(payload)
 
     assert isinstance(result, FailedGetPodLogs)
     assert "192.0.2.7" not in result.msg and "8123" not in result.msg
 
 
-def test_a_start_request_failing_before_docker_is_reported_as_a_start_failure(miner_service):
+def test_a_start_request_failing_before_docker_is_reported_as_a_start_failure(container_service):
     from payload_models.payloads import ContainerStartRequest, FailedContainerErrorTypes
 
     payload = ContainerStartRequest(
         miner_hotkey="m", executor_id="e", pod_id="p", container_name="pod_p", local_volume_path="/root"
     )
 
-    result = miner_service._handle_container_error(payload, "Error", FailedContainerErrorCodes.UnknownError)
+    result = container_service.container_error_reply(payload, "Error", FailedContainerErrorCodes.UnknownError)
 
     assert isinstance(result, FailedContainerRequest)
     assert result.error_type == FailedContainerErrorTypes.ContainerStartFailed
@@ -624,14 +635,14 @@ def test_a_start_request_failing_before_docker_is_reported_as_a_start_failure(mi
 
 @pytest.mark.asyncio
 async def test_a_node_left_delete_whose_miner_names_another_executor_keeps_that_executors_rental_entry(
-    mocker, miner_service
+    mocker, container_service
 ):
     # DAH-6531 (2394-11): the endpoint the left node had may be the replacement's now; the entry keyed by it is not
     # the left node's to erase
     from payload_models.payloads import ContainerDeleteOnNodeLeftRequest, FailedContainerRequest
 
-    _wire_common_mocks(mocker, miner_service, str(uuid4()))
-    delete = mocker.patch("services.miner_service.DockerService.delete_container", AsyncMock())
+    _wire_common_mocks(mocker, container_service, str(uuid4()))
+    delete = mocker.patch("services.container_service.DockerService.delete_container", AsyncMock())
     pod_id = str(uuid4())
     payload = ContainerDeleteOnNodeLeftRequest(
         miner_hotkey="5TestMiner", executor_id=str(uuid4()), miner_address="192.0.2.1", miner_port=8000,
@@ -639,28 +650,28 @@ async def test_a_node_left_delete_whose_miner_names_another_executor_keeps_that_
         create_command_id=str(uuid4()),
     )
 
-    assert isinstance(await miner_service._handle_container(payload), FailedContainerRequest)
-    miner_service.redis_service.remove_rented_machine.assert_not_awaited()
+    assert isinstance(await container_service._handle_container(payload), FailedContainerRequest)
+    container_service.redis_service.remove_rented_machine.assert_not_awaited()
     delete.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
     "error",
     [
-        miner_service_module.NonPublicAddressError("0.0.0.0 is not a public address"),
+        container_service_module.NonPublicAddressError("0.0.0.0 is not a public address"),
         aiohttp.ClientConnectorDNSError(
             Mock(host="miner.example.net", port=8000, ssl=None),
-            miner_service_module.NonPublicAddressError("miner.example.net resolves to a non-public address"),
+            container_service_module.NonPublicAddressError("miner.example.net resolves to a non-public address"),
         ),
     ],
     ids=["refused-literal", "refused-name"],
 )
 def test_a_refused_axon_address_is_an_unreachable_miner_whether_literal_or_name(error):
-    assert miner_service_module._is_miner_unreachable_error(error)
+    assert miner_service_module.is_miner_unreachable_error(error)
 
 
 def test_a_bug_in_the_validator_is_not_an_unreachable_miner():
-    assert not miner_service_module._is_miner_unreachable_error(KeyError("results"))
+    assert not miner_service_module.is_miner_unreachable_error(KeyError("results"))
 
 
 def test_each_executors_binding_answer_is_logged_and_an_older_or_odd_one_never_fails(monkeypatch):
@@ -700,7 +711,7 @@ def test_storage_repository_spec_passes_a_non_aws_endpoint_only_when_sent():
     from payload_models.payloads import ExternalVolumeInfo
 
     aws = ExternalVolumeInfo(name="b", plugin="s3", iam_user_access_key="a", iam_user_secret_key="s")
-    assert "endpoint" not in miner_service_module._storage_repository_spec(aws, None)
+    assert "endpoint" not in storage_repository_spec(aws, None)
     other = aws.model_copy(update={"endpoint": "s3.example.com", "region": "decentralized"})
-    spec = miner_service_module._storage_repository_spec(other, None)
+    spec = storage_repository_spec(other, None)
     assert (spec["endpoint"], spec["region"]) == ("s3.example.com", "decentralized")

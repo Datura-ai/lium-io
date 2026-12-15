@@ -119,14 +119,14 @@ async def _run_sync_with_jobs(
             new=AsyncMock(return_value={}),
         ),
         patch(
-            "core.validator.fetch_executor_image_digest",
+            "core.wave_rollout.fetch_executor_image_digest",
             new=AsyncMock(return_value=None),
         ),
     ):
         await validator.sync()
 
     published = {}
-    for call in validator.miner_service.publish_machine_specs.await_args_list:
+    for call in validator.miner_service.spec_publisher.publish_machine_specs.await_args_list:
         rows, hotkey, _ = call.args
         published[hotkey] = rows
     for hotkey, rows in job_results_by_hotkey.items():
@@ -1674,13 +1674,12 @@ async def test_an_express_pass_during_the_spec_publish_is_in_the_cycles_reported
     validator.miner_scores = {}
     job_batch_id = "2024-01-01 00:00:00"
     express_node = "express-node-1"
-    validator.miner_service.express_published = {}
+    validator.miner_service.spec_publisher.express_published = {}
 
     async def lane_pass_lands(*args, **kwargs):
-        validator.miner_service.express_published[express_node] = job_batch_id
+        validator.miner_service.spec_publisher.express_published[express_node] = job_batch_id
 
-    validator.miner_service.publish_machine_specs = AsyncMock(side_effect=lane_pass_lands)
-    validator.publish_result_missing = AsyncMock()
+    validator.miner_service.spec_publisher.publish_machine_specs = AsyncMock(side_effect=lane_pass_lands)
     seen_reported = []
 
     def spy(rented, observations, reported, batch_id):
@@ -1692,7 +1691,7 @@ async def test_an_express_pass_during_the_spec_publish_is_in_the_cycles_reported
         create_neuron_info(uid=101, hotkey="burner2"),
         create_neuron_info(uid=2, hotkey="miner1"),
     ]
-    with patch("core.validator.pod_ssh_only_results", side_effect=spy):
+    with patch("core.wave_publisher.pod_ssh_only_results", side_effect=spy):
         await _run_sync_with_jobs(validator, miners, {"miner1": [create_job_result()]}, job_batch_id=job_batch_id)
 
     assert seen_reported and express_node in seen_reported[-1]
@@ -1745,3 +1744,14 @@ async def test_wave_finish_line_carries_the_wave_duration_cpu_and_miner_counts(
     extra = record.msg.extra
     assert (extra["miners"], extra["timed_out_miners"]) == (2, 0)
     assert extra["wave_duration_seconds"] >= 0 and extra["wave_cpu_seconds"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_cycle_claims_survive_a_failed_validation_marker_write(validator_with_mocks):
+    validator = validator_with_mocks
+    validator.redis_service.mark_executors_validated = AsyncMock(side_effect=ConnectionError("redis down"))
+
+    await validator.mark_executors_validated(["node"])
+
+    validator.redis_service.mark_executors_validated.assert_awaited_once_with(["node"])
+    validator.miner_service.forget_cycle_done.assert_not_called()

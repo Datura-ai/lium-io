@@ -2894,6 +2894,18 @@
           "default": null,
           "title": "Synthetic Job Score"
         },
+        "sysbox_daemon_down": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sysbox Daemon Down"
+        },
         "tdx_attestation_passed": {
           "anyOf": [
             {
@@ -7074,7 +7086,7 @@
       "$ref": "#/$defs/RentedExecutorsResponse"
     }
   },
-  "protocol_version": "2.21.0",
+  "protocol_version": "2.22.0",
   "socket_replies": {
     "RentedMachineResponse": {
       "$ref": "#/$defs/RentedMachineResponse"
