@@ -843,7 +843,6 @@ def test_the_helper_bound_cannot_free_the_lock_while_a_mutation_runs(tmp_path, m
     """Killed at its bound mid-swap: GNU timeout kills the whole group, busybox's (modelled by --foreground) only the
     shell, leaving the running iptables call; that call still holds the lock until it ends, and in the container the
     host it ends on its own. Either way the lock is never free while a mutation runs."""
-    import time
 
     state, lock, env = _probe(tmp_path, monkeypatch, slow="-I")
     monkeypatch.setattr(rental_egress, "HELPER_RUN_SECONDS", 1)
@@ -857,12 +856,10 @@ def test_the_helper_bound_cannot_free_the_lock_while_a_mutation_runs(tmp_path, m
     done = subprocess.run(["sh", "-c", command], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert done.returncode != 0 and (state / "started").exists()
 
-    deadline = time.monotonic() + 6
-    while subprocess.run(["flock", "-n", lock, "true"]).returncode != 0 and time.monotonic() < deadline:
-        time.sleep(0.05)
+    subprocess.run(["flock", "-w", "6", lock, "true"], check=True)
     finished_when_freed = (state / "done").exists()
     calls_when_freed = (state / "log").read_text()
-    assert subprocess.run(["flock", "-w", "3.5", state / "lifetime", "true"]).returncode in (0, 1)
+    subprocess.run(["flock", "-w", "3.5", state / "lifetime", "true"], check=True)
 
     # once the lock is free nothing touches iptables any more: the call had ended, or it was killed with the helper
     assert (state / "log").read_text() == calls_when_freed

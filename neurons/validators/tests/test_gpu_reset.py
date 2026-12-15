@@ -1225,7 +1225,6 @@ def test_hanging_docker_calls_hit_their_deadline_and_still_hand_off(tmp_path, mo
     assert done.returncode == gpu_reset._FABRIC_STOP_FAILED_EXIT and "could not stop e1" in done.stderr
     assert "e1 did not exit after a kill: restart pending" in done.stderr
     assert [p.name for p in units.iterdir()] == [f"{gpu_reset.EXPORTER_RESTART_UNIT}-e1"]
-    assert (tmp_path / "log").read_text().splitlines()[-1] == "docker start e1"
     assert (tmp_path / "log").read_text().splitlines() == [
         "docker stop -t 0 e1",
         "docker wait e1",
