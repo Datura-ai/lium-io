@@ -44,6 +44,7 @@ class SettlementService:
         # the tempo index already submitted (or read, in shadow, or found empty): should_set_weights stays true for a
         # tick or two after a submission, and a second attempt for the same frozen window would be rejected as too fast
         self._settled_tempo_done: int | None = None
+        self._latest_inclusion_block = 0
         # inclusions not acknowledged yet, also held here: a Redis down at both keeps must not lose one
         self._unlanded_window: tuple[int, int | None] | None = None
         self._unacknowledged_inclusions: dict[str, int] = {}
@@ -317,7 +318,10 @@ class SettlementService:
         # Fetching freezes the window. Preserve its index before either the fetch or the
         # chain write can take effect, even if neither pending-report write later succeeds.
         if self._unlanded_window is None or self._unlanded_window[1] is None:
-            if not await self._keep_unlanded_window((window_index, block_before)):
+            # Recovery can observe a landing newer than the head sampled by current_tempo.
+            # Persist that floor too, so a restart cannot attribute it to this window.
+            baseline = max(block_before, self._latest_inclusion_block)
+            if not await self._keep_unlanded_window((window_index, baseline)):
                 return False
         window = await self._fetch_settled_window(window_index, tempo)
         if window is not None and window.inclusion_block is not None:
@@ -371,6 +375,7 @@ class SettlementService:
         """Tell the backend the block read right after the chain accepted the tempo's vector (the extrinsic landed
         at or just before it); kept before the report, so a restart while it is in flight does not lose it, and
         retried until the backend answers. Returns whether it answered."""
+        self._latest_inclusion_block = max(self._latest_inclusion_block, block)
         await self._keep_pending_inclusion(index, block)
         try:
             confirmed = await self.backend_client.report_settled_weights_result(index, block)

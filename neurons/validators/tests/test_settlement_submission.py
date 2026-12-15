@@ -934,3 +934,35 @@ async def test_switch_to_live_recovers_a_real_landing_before_the_live_write(monk
     await validator.set_weights_if_due()
     assert calls == [("report", 342, 123460), ("live",)]
     assert json.loads(store[UNLANDED_WINDOW_KEY]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("landing", [123810, 123817])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_next_window_cannot_inherit_previous_inclusion(monkeypatch, landing, restart):
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "enforce")
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    store, calls = {}, []
+
+    def tick_client(head, last_update, outcome):
+        validator = _restart_with_window(store, calls, block=head, landed=last_update)
+        validator.backend_client.get_settled_weights = AsyncMock(
+            side_effect=lambda index, tempo: WINDOW.model_copy(update={"tempo_index": index})
+        )
+        validator.subtensor_client.set_weights = AsyncMock(side_effect=[outcome])
+        return validator
+
+    first = tick_client(123456, 120000, RuntimeError("unknown submission result"))
+    await first.set_weights_if_due()
+    second = tick_client(123816, landing, (False, None))
+    await second.set_weights_if_due()
+    assert calls == [("report", 342, landing)]
+    if restart:
+        third = tick_client(123829, landing, (True, 123830))
+    else:
+        third = second
+        third.subtensor_client.get_current_block.return_value = 123829
+        third.subtensor_client.set_weights = AsyncMock(return_value=(True, 123830))
+    await third.set_weights_if_due()
+    assert calls == [("report", 342, landing), ("report", 343, 123830)]
+    assert json.loads(store[UNLANDED_WINDOW_KEY]) is None
