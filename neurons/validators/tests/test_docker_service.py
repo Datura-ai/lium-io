@@ -9616,6 +9616,155 @@ async def test_create_container_uses_plain_volume_when_encrypted_label_missing(
     assert result.volume_encryption_status == VolumeEncryptionStatus.UNSUPPORTED_IMAGE
 
 
+@pytest.mark.parametrize(
+    "is_sysbox, label, step",
+    [
+        (True, False, "encrypted_volume_image_unsupported"),
+        (False, True, "encrypted_volume_node_unsupported"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_recreate_that_cannot_open_its_encrypted_volume_is_refused_never_mounted_plain(
+    docker_service, monkeypatch, is_sysbox, label, step
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=label))
+    monkeypatch.setattr(docker_service, "_volume_holds_gocryptfs", AsyncMock(return_value=True))
+    payload = _create_payload(str(uuid4()), encrypted=True).model_copy(
+        update={"bootstrap_restore": None, "local_volume": "volume_reused", "is_sysbox": is_sysbox}
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == step
+    assert docker_service.rental_docker_client_factory.client.run_specs == []
+
+
+@pytest.mark.asyncio
+async def test_a_recreate_of_a_plain_kept_volume_still_falls_back_to_plain_on_an_unlabelled_image(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=False))
+    monkeypatch.setattr(docker_service, "_volume_holds_gocryptfs", AsyncMock(return_value=False))
+    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
+    payload = _create_payload(str(uuid4()), encrypted=True).model_copy(
+        update={"bootstrap_restore": None, "local_volume": "volume_reused"}
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
+    assert result.volume_encryption_status == VolumeEncryptionStatus.UNSUPPORTED_IMAGE
+
+
+@pytest.mark.asyncio
+async def test_volume_holds_gocryptfs_reads_the_helper_exit_and_never_guesses_plain(docker_service):
+    ssh_client = AsyncMock()
+
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=0))
+    assert await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=1))
+    assert not await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=125, stderr="plugin timed out"))
+    with pytest.raises(RuntimeError, match="could not read whether"):
+        await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+
+@pytest.mark.asyncio
+async def test_volume_holds_gocryptfs_reports_a_kept_volume_docker_no_longer_has_as_missing(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        return_value=_make_ssh_command_result(
+            exit_status=3, stderr="Error response from daemon: get volume_reused: no such volume"
+        )
+    )
+
+    with pytest.raises(docker_service_module.WorkspaceVolumeMissingError):
+        await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_volume_holds_gocryptfs_repairs_a_stale_vloopback_mountpoint_and_reads_again(
+    docker_service, monkeypatch, encrypted
+):
+    # a kept vloopback volume whose empty plugin mountpoint dir was left behind: the helper's mount
+    # fails with "file exists" exactly as the pod's own launch would, so the same repair runs first
+    stale = _make_ssh_command_result(
+        exit_status=125,
+        stderr="docker: Error response from daemon: VolumeDriver.Mount: cannot create mount point dir: file exists",
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=[stale, _make_ssh_command_result(exit_status=0 if encrypted else 1)])
+    repair = AsyncMock(return_value=True)
+    monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", repair)
+
+    assert await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused") is encrypted
+    repair.assert_awaited_once()
+    assert ssh_client.run.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_volume_holds_gocryptfs_still_refuses_when_the_stale_mountpoint_cannot_be_repaired(
+    docker_service, monkeypatch
+):
+    stale = _make_ssh_command_result(
+        exit_status=125,
+        stderr="docker: Error response from daemon: VolumeDriver.Mount: cannot create mount point dir: file exists",
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(return_value=stale)
+    monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", AsyncMock(return_value=False))
+
+    with pytest.raises(RuntimeError, match="could not read whether"):
+        await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+    assert ssh_client.run.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_recreate_whose_kept_encrypted_volume_is_gone_fails_as_workspace_volume_missing(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        docker_service,
+        "_volume_holds_gocryptfs",
+        AsyncMock(side_effect=docker_service_module.WorkspaceVolumeMissingError("volume_reused gone")),
+    )
+    payload = _create_payload(str(uuid4()), encrypted=True).model_copy(
+        update={"bootstrap_restore": None, "local_volume": "volume_reused"}
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "workspace_volume_missing"
+    assert docker_service.rental_docker_client_factory.client.run_specs == []
+
+
 @pytest.mark.asyncio
 async def test_create_container_volume_encryption_opt_out_skips_image_inspect(
     docker_service,
