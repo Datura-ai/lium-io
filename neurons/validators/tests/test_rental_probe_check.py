@@ -2771,6 +2771,173 @@ async def test_a_node_below_the_minimum_driver_keeps_its_pass_after_the_interval
     assert docker.create_calls == []
 
 
+def _floors_enforced(monkeypatch):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("driver", "required"), [
+    ("580.159.03", "580.178.04"),
+    ("590.48.01", "595.91.07"),   # another branch: the remediation names the target's branch, not the node's
+    ("575.57.08", "580.178.04"),  # below the network minimum too: the floor is named, never the lower minimum
+])
+async def test_once_enforced_a_free_node_below_its_branch_floor_is_held_despite_a_recent_pass(
+    monkeypatch, driver, required
+):
+    """A pass inside the probe interval used to keep a node below the floor rentable: it is held, names the version
+    to install, and its probe record is left as it was so the first cycle after the upgrade lists it again."""
+    _floors_enforced(monkeypatch)
+    redis = FakeRedis(last_ok=time.time() - 60)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx.state.specs["gpu"]["driver"] = driver
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.DRIVER_BELOW_MINIMUM.reason
+    assert result.event.what_we_saw["required"] == required
+    assert result.event.remediation == (
+        f"Upgrade the NVIDIA driver from {driver} to {required} or a newer release of the {required[:3]} branch."
+    )
+    assert [e.what_we_saw["failed_reason"] for e in result.extra_events] == [Msg.DRIVER_BELOW_MINIMUM.reason]
+    assert redis.standing_failure() is None and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_a_rented_node_below_its_branch_floor_is_not_touched(monkeypatch):
+    _floors_enforced(monkeypatch)
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented=rented_data(pods=1))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.extra_events == [] and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_before_the_start_time_a_node_below_its_branch_floor_stays_as_it_was(monkeypatch):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True and result.event.what_we_saw["reason"] == "within interval"
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_a_run_that_ends_before_the_probe_keeps_the_driver_hold(monkeypatch):
+    _floors_enforced(monkeypatch)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    errors = await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), [])
+    assert [e["what_we_saw"]["failed_reason"] for e in errors] == [Msg.DRIVER_BELOW_MINIMUM.reason]
+
+
+def _create_came_and_went() -> FakeRedis:
+    """A renter's create that started and finished between the fresh backend read and the pending-pod read: the
+    pending mark is gone and only the node's durable create stamp, written after the cycle started, shows it."""
+    from services.redis_service import create_started_at_key
+
+    redis = FakeRedis(last_ok=time.time() - 60)
+    redis.store[create_started_at_key(MINER, EXECUTOR.uuid)] = str(time.time() + 3600)
+    return redis
+
+
+_RENTED_MID_CYCLE = [
+    pytest.param([rented_data(pods=1)], lambda: FakeRedis(last_ok=time.time() - 60), id="rented since the cycle started"),
+    pytest.param(
+        [rented_data()], lambda: FakeRedis(last_ok=time.time() - 60, renting=True), id="a rent is being created"
+    ),
+    pytest.param([rented_data()], _create_came_and_went, id="a renter's create came and went"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("rented_now", "make_redis"), _RENTED_MID_CYCLE)
+async def test_once_enforced_a_node_rented_during_the_cycle_is_not_held_for_its_driver(
+    monkeypatch, rented_now, make_redis
+):
+    """The cycle's snapshot showed the node free; a rental placed since must not be scored zero by the driver hold."""
+    _floors_enforced(monkeypatch)
+    ctx, docker, _ = make_probe_context(redis=make_redis(), rented_now=rented_now)
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code != Msg.DRIVER_BELOW_MINIMUM.reason
+    assert (result.updates or {}).get("score") != 0.0 and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("rented_now", "make_redis"), _RENTED_MID_CYCLE)
+async def test_once_enforced_an_early_ended_run_on_a_node_rented_since_keeps_no_driver_hold(
+    monkeypatch, rented_now, make_redis
+):
+    _floors_enforced(monkeypatch)
+    ctx, _, _ = make_probe_context(redis=make_redis(), rented_now=rented_now)
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    errors = await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), [])
+    assert Msg.DRIVER_BELOW_MINIMUM.reason not in [e["what_we_saw"].get("failed_reason") for e in errors]
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_an_unreadable_idleness_keeps_a_driver_held_nodes_stored_listing(monkeypatch):
+    """Review of lio#2745: when the fresh rental state cannot be read, a node below the floor is neither held nor
+    passed as "within interval" with an empty list, which would list a node already hidden for its driver again."""
+    _floors_enforced(monkeypatch)
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented_now=[None])
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code == Msg.NOT_RUN_ON_VALIDATOR.reason
+    assert run_availability_errors(False, [result.event]) is None and docker.create_calls == []
+
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented_now=[None])
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    assert await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), []) is None
+
+
+class _StampUnreadable(FakeRedis):
+    async def get(self, key):
+        from services.redis_service import create_started_at_key
+
+        if key == create_started_at_key(MINER, EXECUTOR.uuid):
+            import redis.exceptions
+
+            raise redis.exceptions.ConnectionError("down")
+        return await super().get(key)
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_an_unreadable_create_stamp_is_not_read_as_no_rent(monkeypatch):
+    """Review of lio#2745: the backend says free, but the create-stamp read fails, and a renter's create that came and
+    went would show only there. The node is neither held for its driver nor listed again: the stored listing stays."""
+    _floors_enforced(monkeypatch)
+    ctx, docker, _ = make_probe_context(redis=_StampUnreadable(last_ok=time.time() - 60), rented_now=[rented_data()])
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code == Msg.NOT_RUN_ON_VALIDATOR.reason
+    assert run_availability_errors(False, [result.event]) is None and docker.create_calls == []
+
+    ctx, _, _ = make_probe_context(redis=_StampUnreadable(last_ok=time.time() - 60), rented_now=[rented_data()])
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    assert await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), []) is None
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_an_unreadable_idleness_still_sends_the_runs_own_errors(monkeypatch):
+    """Review of lio#2745: an unread idleness keeps the stored listing only when the run found nothing itself; an earlier
+    check's availability error still goes."""
+    _floors_enforced(monkeypatch)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented_now=[None])
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    own = [{"code": "EARLIER_CHECK", "what_we_saw": {}}]
+    assert await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), own) == own
+
+
 @pytest.mark.asyncio
 async def test_an_unread_image_list_keeps_an_unproven_nodes_stored_listing():
     """Follow-up of lio#2442: the validator's own image-list read can get no answer (an SSH outage of ours times it
