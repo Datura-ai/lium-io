@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Any
 
+from services.executor_image_policy import UNVERIFIED_IMAGE_REMEDIATION
+
 from .models import AVAILABILITY_CATEGORY, build_msg
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -978,6 +980,16 @@ class ExecutorImageMessages:
         category="policy",
         impact="Score set to 0 until the node runs the official executor image",
     )
+    # the UNOFFICIAL verdict when no image digest was read (the scrape could not bind the executor's own container):
+    # nothing showed a mismatch, so the provider is told the image could not be verified
+    UNVERIFIED = MessageTemplate(
+        event="Executor image could not be verified",
+        reason="EXECUTOR_IMAGE_UNOFFICIAL",
+        severity="error",
+        category="policy",
+        impact="Score set to 0 until the executor's image can be verified",
+        remediation=UNVERIFIED_IMAGE_REMEDIATION,
+    )
 
 
 class SysboxRequiredMessages:
@@ -1014,6 +1026,21 @@ class SysboxRequiredMessages:
         remediation=(
             "Make `nvidia-smi` work on the host (reset or reboot), then reinstall the NVIDIA container "
             "toolkit; the sysbox check runs again on the next cycle."
+        ),
+    )
+    # The hook refused before nvidia-container-cli ran: it could not read the container's config.json. The
+    # GPUs themselves work and the error is not sysbox-only, so this names the runtime and toolkit setup.
+    NVIDIA_HOOK_SPEC_UNREADABLE = MessageTemplate(
+        event="NVIDIA container hook cannot read the container spec",
+        reason="NVIDIA_HOOK_SPEC_UNREADABLE",
+        severity="warning",
+        category="runtime",
+        impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
+        remediation=(
+            "The GPUs work, but the NVIDIA hook cannot read the container's spec, usually a container runtime "
+            "or NVIDIA toolkit setup or permission problem after a Docker root change. With no rented pods on "
+            "the host, check AppArmor denials in `dmesg` and re-run the NVIDIA container toolkit setup for the "
+            "runtime Docker uses; the sysbox check runs again on the next cycle."
         ),
     )
     NVIDIA_TOOLKIT_CDI_MODE = MessageTemplate(
@@ -2023,10 +2050,13 @@ class GpuUsageMessages:
         "name and io.lium.pod_id label, or free the GPU; otherwise leave it running and contact Lium "
         "support with the container name."
     )
+    # the process runs on this node's own GPU, so a live rental of another node on it means one GPU listed as two nodes
     ORPHANED_CONTAINER_OF_A_LIVE_RENTAL_REMEDIATION = (
-        "{orphaned_container} is named like a Lium pod container{pod}, and no live rental on this "
-        "node uses it: {rental_status}. Do not stop or remove it: contact Lium support with the "
-        "container name."
+        "{orphaned_container}{pod} runs on this node's GPU, but its rental is live on another node: "
+        "the same physical GPU is listed as two nodes. Each GPU can be listed as one node only, so this "
+        "node scores 0 while that rental runs. Do not stop or remove the container: it is a renter's "
+        "live pod. Remove this node's listing and keep the rented one. If this GPU is listed only once, "
+        "contact Lium support with the container name."
     )
     FOREIGN_PROCESS = MessageTemplate(
         event="Foreign GPU process on idle executor",
@@ -3276,6 +3306,15 @@ class RentalProbeMessages:
         category="runtime",
         impact="Score set to 0 and the verified job cleared until a probe passes; the node is probed again next cycle while it stays idle",
     )
+    # the remediation names the version the node must reach (rendered per node); the provider portal shows it
+    DRIVER_BELOW_MINIMUM = MessageTemplate(
+        event="Not rentable: the NVIDIA driver is below the required version",
+        reason="NVIDIA_DRIVER_BELOW_MINIMUM",
+        severity="error",
+        category="policy",
+        impact="Hidden and takes no new rentals until the driver is upgraded; a rental already on it is not touched",
+        remediation="Upgrade the NVIDIA driver to the required version or newer in the same branch.",
+    )
     NOT_YET_PROVEN = MessageTemplate(
         event="Not listed yet: no rental probe has passed on this node",
         reason="RENTAL_PROBE_NOT_YET_PROVEN",
@@ -3693,6 +3732,18 @@ class RentedPodResourcesMessages:
             "(--cpuset-cpus, --cpus, --cpu-quota, --memory or --cpuset-mems) or in its cgroup. A rental must keep "
             "at least 95% of its advertised cores in both its cpuset and its CPU quota, and of the memory it was "
             "created with, counting the RAM of the NUMA nodes it may use; remove the script or loosen it to that."
+        ),
+    )
+    HOST_RAM_TAKEN = MessageTemplate(
+        event="Host memory outside Lium containers exceeds what the rented pods' limits leave",
+        reason="RENTED_POD_HOST_RAM_TAKEN",
+        severity="error",
+        category="policy",
+        impact="Score set to 0",
+        remediation=(
+            "Processes, VMs or containers outside Lium's pods hold more unreclaimable memory than the host's RAM "
+            "less the rented pods' memory limits (see host_ram, in kB), so a renter cannot get the memory it "
+            "rented. Stop them or move them off this machine."
         ),
     )
     PROC_FUSE_DISCONNECTED = MessageTemplate(

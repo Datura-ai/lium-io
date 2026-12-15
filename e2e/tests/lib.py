@@ -57,7 +57,7 @@ def sign(kp: Keypair, message: str) -> str:
 
 
 def validator_rest_headers(kp: Keypair, miner_hotkey: str = MINER_HOTKEY, timestamp: int | None = None) -> dict:
-    """The four headers the validator sends the miner (MinerService._generate_auth_headers)."""
+    """The four headers the validator sends the miner (MinerRestClient.auth_headers)."""
     payload = AuthenticationPayload(
         validator_hotkey=kp.ss58_address, miner_hotkey=miner_hotkey, timestamp=timestamp or int(time.time())
     )

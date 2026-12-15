@@ -1,82 +1,83 @@
 """Abstract base class for incentive algorithms."""
 
-import time
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-import bittensor
 from pydantic import BaseModel
-from services.redis_service import RedisService
-from services.task_service import JobResult
 
-from core.config import settings
 from incentive.burn_service import BurnService
 from incentive.config import IncentiveConfig
-from incentive.utils import log_for_monitoring
+from incentive.policy import ScoringPolicy
+from incentive.rates import ScoringRates
+from services.task.models import JobResult
+
+if TYPE_CHECKING:
+    import bittensor
+
+    from incentive.scoring import ScoringMiner
+
+
+PortionObserver = Callable[["BaseIncentive"], None]
 
 
 class BaseIncentive(ABC):
     """Abstract base class for incentive calculation algorithms.
 
-    All incentive algorithms must implement the calculate_executor_score
-    and calculate_final_weights methods.
+    The referral feed is read only after the residual burn is known.
     """
 
     def __init__(
         self,
         config: IncentiveConfig,
-        redis_service: RedisService,
+        rates: ScoringRates,
         jobs_results: dict[str, list[JobResult]],
         total_gpu_model_count_map: dict,
-        burn_service: BurnService | None = None,
+        *,
+        policy: ScoringPolicy,
     ):
         """Initialize the incentive algorithm.
 
         Args:
             config: Incentive configuration
-            redis_service: Redis service for accessing shared state
-            burn_service: Optional injected burn service, primarily for tests
+            rates: Captured prices, GPU portions, uptime and referral weights
         """
         self.config = config
-        self.redis_service = redis_service
-        self.burn_service = burn_service or BurnService()
+        self.rates = rates
+        self.policy = policy
+        self.burn_service = BurnService(self.policy)
         self.job_results = jobs_results
         self.total_gpu_model_count_map = total_gpu_model_count_map
         # set when the cycle has no TAO price to score with: the cycle then changes no weights
         self.price_missing = False
 
-    async def calculate_mining_scores(self):
-        """Normalize the score of a job result.
+    def calculate_mining_scores(self, observe_portions: PortionObserver | None = None) -> None:
+        self.prepare_mining_scores()
+        self.finish_mining_scores(self.rates, observe_portions)
 
-        Args:
-            all_job_results: All job results
-
-        Returns:
-            None
-        """
-        t1 = time.time()
-        excluded_hotkeys: set[str] = settings.get_scoring_excluded_hotkeys()
-        idle_excluded_hotkeys: set[str] = settings.get_idle_incentive_excluded_hotkeys()
+    def prepare_mining_scores(self) -> None:
+        # Each rented and free portion earns its share before a split node is merged.
         for hotkey, results in self.job_results.items():
             for result in results:
-                result.is_hotkey_excluded_from_scoring = hotkey in excluded_hotkeys or (
-                    hotkey in idle_excluded_hotkeys and not result.is_rented
+                result.is_hotkey_excluded_from_scoring = hotkey in self.policy.excluded_hotkeys or (
+                    hotkey in self.policy.idle_excluded_hotkeys and not result.is_rented
                 )
-                await self._pre_process_job_result(hotkey, result)
+                self._pre_process_job_result(hotkey, result)
 
-        await self._on_finish_pre_process()
+    def finish_mining_scores(self, rates: ScoringRates, observe_portions: PortionObserver | None = None) -> None:
+        # The live cycle reads prices only after preparation has computed rental costs.
+        self.rates = rates
+        self._on_finish_pre_process()
 
         for hotkey, results in self.job_results.items():
             for result in results:
-                await self._post_process_job_result(hotkey, result)
+                self._post_process_job_result(hotkey, result)
                 self._split_incentive_across_pools(result)
 
-        log_for_monitoring(
-            self.job_results,
-            t1,
-            getattr(self, "unrented_count_by_bucket", None),
-            unbucketed_share=getattr(self, "unbucketed_share", 0.0),
-            unbucketed_rental_cost=getattr(self, "_unbucketed_rental_cost", 0.0),
-        )
+        if observe_portions is not None:
+            observe_portions(self)
 
     @staticmethod
     def _split_incentive_across_pools(result: JobResult) -> None:
@@ -91,7 +92,7 @@ class BaseIncentive(ABC):
         rented: float = result.incentive if result.is_rented else 0.0
         result.set_incentive_split(rented, result.incentive - rented)
 
-    async def _pre_process_job_result(self, hotkey: str, result: JobResult) -> JobResult:
+    def _pre_process_job_result(self, hotkey: str, result: JobResult) -> JobResult:
         """Callback before post-processing a job result.
 
         Args:
@@ -100,7 +101,7 @@ class BaseIncentive(ABC):
         pass
 
 
-    async def _post_process_job_result(self, hotkey: str, result: JobResult) -> JobResult:
+    def _post_process_job_result(self, hotkey: str, result: JobResult) -> JobResult:
         """Callback after post-processing a job result.
 
         Args:
@@ -109,7 +110,7 @@ class BaseIncentive(ABC):
         pass
 
 
-    async def _on_finish_pre_process(self) -> None:
+    def _on_finish_pre_process(self) -> None:
         """Callback after pre-processing all job results.
 
         Args:
@@ -128,7 +129,7 @@ class BaseIncentive(ABC):
         return None
 
     @abstractmethod
-    async def calculate_executor_score(
+    def calculate_executor_score(
         self,
         job_result: JobResult,
     ) -> JobResult:
@@ -143,25 +144,27 @@ class BaseIncentive(ABC):
         """
         raise NotImplementedError
 
-    @abstractmethod
-    async def calculate_final_weights(
+    def calculate_final_weights(
         self,
-        miners: list[bittensor.NeuronInfo],
-        current_epoch: int | None = None,
+        miners: list[bittensor.NeuronInfo] | list[ScoringMiner],
     ) -> dict[str, float]:
-        """Calculate final weights with burning logic applied for this cycle.
+        # Offline scoring already has the weights the live cycle reads after burning.
+        cycle_scores, burn_scores = self.weights_before_referrals(miners)
+        self.apply_referral_pool(cycle_scores, burn_scores, miners, self.rates.referral_weights)
+        return cycle_scores
 
-        This method receives mining scores from Phase 1 (calculate_executor_score)
-        for the current cycle only. It applies burning logic and returns weights
-        that will be accumulated across cycles.
+    @abstractmethod
+    def weights_before_referrals(
+        self, miners: list[bittensor.NeuronInfo] | list[ScoringMiner]
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        raise NotImplementedError
 
-        Args:
-            miners: List of all miners (needed to identify burners by UID)
-
-        Returns:
-            dict[str, float]: Weights with burning applied for each miner.
-                - Burners receive high scores (proportional to the burn emission share)
-                - Regular miners receive low scores (proportional to 1 - burn emission share)
-                These weights are accumulated across cycles in validator.miner_scores
-        """
-        pass
+    @abstractmethod
+    def apply_referral_pool(
+        self,
+        cycle_scores: dict[str, float],
+        burn_scores: dict[str, float],
+        miners: list[bittensor.NeuronInfo] | list[ScoringMiner],
+        referral_weights: dict[str, float],
+    ) -> None:
+        raise NotImplementedError
