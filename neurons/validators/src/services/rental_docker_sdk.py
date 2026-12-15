@@ -834,7 +834,11 @@ class RentalDockerSdkClient:
                 response = api._get(
                     api._url("/containers/{0}/archive", container_name), params={"path": path}, stream=True
                 )
-                api._raise_for_status(response)
+                # The SDK status helper reads the entire error body. Close it unread instead.
+                if response.status_code == 404:
+                    return b""
+                if response.status_code != 200:
+                    return None
             except Exception as exc:
                 if timed_out.is_set():
                     return None

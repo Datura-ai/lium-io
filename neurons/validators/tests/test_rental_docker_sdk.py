@@ -2135,6 +2135,7 @@ def _archive_api(chunks, stat, sock=None):
     import json
 
     response = Mock()
+    response.status_code = 200
     response.headers = {"X-Docker-Container-Path-Stat": base64.b64encode(json.dumps(stat).encode()).decode()}
     response.iter_content = Mock(return_value=chunks if not isinstance(chunks, list) else iter(chunks))
     response.raw._fp.fp.channel = sock or Mock()  # where an SSH-transport response's channel sits
@@ -2195,8 +2196,6 @@ def test_read_container_file_returns_only_a_regular_files_bytes(chunks, stat, ex
     [
         # no response yet (a trickled header): only the SSH session is known, the next call re-opens it
         ("request", "ssh_session"),
-        # a failed response whose error body the SDK reads
-        ("error-body", "channel"),
         ("archive-body", "channel"),
     ],
 )
@@ -2217,12 +2216,21 @@ def test_read_container_file_ends_a_stalled_read_at_its_deadline(monkeypatch, ph
     session.close = Mock(side_effect=woken.set)
     if phase == "request":
         api._get.side_effect = stalled
-    if phase == "error-body":
-        api._raise_for_status.side_effect = stalled
 
     assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
     channel = api._get.return_value.raw._fp.fp.channel
     assert (session.close.called, channel.close.called) == (closed == "ssh_session", closed == "channel")
+
+
+@pytest.mark.parametrize(("status", "expected"), [(404, b""), (403, None), (500, None)])
+def test_archive_errors_close_without_reading_the_body(status, expected):
+    api = _archive_api([], {})
+    response = api._get.return_value
+    response.status_code = status
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) == expected
+    api._raise_for_status.assert_not_called()
+    response.iter_content.assert_not_called()
+    response.close.assert_called_once()
 
 
 def test_read_container_file_missing_holds_nothing():
