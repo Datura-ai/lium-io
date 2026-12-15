@@ -250,13 +250,24 @@ async def test_every_pod_container_is_labelled_with_the_requested_image(svc, mon
 @pytest.mark.asyncio
 async def test_no_commit_without_room_for_it_beside_the_neighbours_grants(svc, monkeypatch):
     # review: no free-space check before the commit; a neighbour may still write 10 GiB of its 30 GiB cap
-    payload = _edit_payload(keep_container_layer=True)
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
     _keep_layer_host(ssh, payload, written=4 * GIB, free=13 * GIB, layers=f"/pod_neighbour n1 true no 30G {20 * GIB} \n")
 
     result = await _refused(svc, monkeypatch, payload, ssh)
 
     assert "bytes free" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_commit_without_layer_quotas_counts_only_the_commit_beside_another_pod(svc, monkeypatch):
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=None)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, written=4 * GIB, free=13 * GIB, layers=f"/pod_neighbour n1 true no - {20 * GIB} \n")
+    _patch_happy(svc, monkeypatch, ssh)
+    await _run(svc, payload)
+    assert any("/usr/bin/docker commit" in cmd for cmd in ssh.commands)
+    svc._run_rental_docker_create_with_port_retry.assert_awaited_once()
 
 
 def test_the_pods_parked_container_and_kept_copies_are_not_counted_as_neighbours():

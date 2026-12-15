@@ -2716,7 +2716,8 @@ class _EditSwap:
         return parked
 
     async def commit_parked(
-        self, pod_id: str, request_image: str, docker_root_dir: str, pod_gpu_uuids: Iterable[str] = ()
+        self, pod_id: str, request_image: str, docker_root_dir: str, pod_gpu_uuids: Iterable[str] = (),
+        *, storage_limit_gb: int | None
     ) -> tuple[str, int]:
         """Commit the parked container to the pod's layer image and return that tag and the bytes all the pod's
         commits hold, so a platform recreate starts the replacement with everything the renter changed outside the
@@ -2748,7 +2749,10 @@ class _EditSwap:
             if not (earlier.isascii() and earlier.isdigit()):
                 raise Exception(f"label {KEEP_LAYER_BYTES_LABEL}={earlier!r} is not a byte count")
             layer_bytes = int(earlier) + int(written or 0)
-            neighbours = _neighbours_unwritten_bytes(await _read_writable_layers(self.ssh_client), self.container_name)
+            # Without layer quotas there are no unwritten grants to reserve for other containers.
+            neighbours = 0
+            if storage_limit_gb is not None:
+                neighbours = _neighbours_unwritten_bytes(await _read_writable_layers(self.ssh_client), self.container_name)
             driver = str((await self._run("/usr/bin/docker info --format '{{.Driver}}'")).stdout or "").strip()
             if driver != "overlay2":
                 # the containerd store writes the commit under containerd's root: measured only on Docker's own disk
@@ -13258,6 +13262,7 @@ class DockerService:
                             (host_probe.docker_root_dir if host_probe is not None else "")
                             or await self.get_docker_root_dir(ssh_client),
                             payload.gpu_uuids or (),
+                            storage_limit_gb=payload.storage_limit_gb,
                         )
                     # the park, and the earlier edit's removals waited for above, changed the container listing
                     docker_listing_probe = None
