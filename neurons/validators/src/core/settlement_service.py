@@ -393,7 +393,7 @@ class SettlementService:
         await self._keep_pending_inclusion(index, block if confirmed is None else None)
         return confirmed is not None
 
-    async def _keep_pending_inclusion(self, index: int, block: int | None) -> None:
+    async def _keep_pending_inclusion(self, index: int, block: int | None) -> bool:
         # None drops the tempo's entry. Each tempo's stays until its own acknowledgement: a later one never clears it
         if block is None:
             self._unacknowledged_inclusions.pop(str(index), None)
@@ -405,15 +405,23 @@ class SettlementService:
                 "[settlement] could not read the pending inclusions; left as they are",
                 tempo_index=index,
             )
-            return
+            return False
         if block is None:
             pending.pop(str(index), None)
         else:
             pending[str(index)] = block
         try:
-            await self.redis_service.set(PENDING_INCLUSION_KEY, json.dumps(pending))
+            return bool(await self.redis_service.set(PENDING_INCLUSION_KEY, json.dumps(pending)))
         except Exception as exc:
             self.log.warning("[settlement] could not keep the pending inclusions", error=str(exc))
+            return False
+
+    async def drain_pending_after_live(self) -> None:
+        """A backend outage must not prevent the live submission or discard its predecessor."""
+        try:
+            await asyncio.wait_for(self._retry_pending_inclusion(), timeout=SETTLEMENT_REPORTING_BUDGET_SECONDS)
+        except TimeoutError:
+            self.log.warning("[settlement] inclusion still pending after live submission")
 
     async def _retry_pending_inclusion(self) -> bool:
         """Whether every kept inclusion is acknowledged now; stops at the first one the backend does not take."""
@@ -443,13 +451,19 @@ class SettlementService:
             return False
         return True
 
-    async def _recover_window(self) -> bool:
+    async def _recover_window(self, *, before_live: bool = False) -> bool:
         """Only attribute LastUpdate while the saved attempt is the sole possible writer."""
         if not await self._load_unlanded_window():
             return False
         if self._unlanded_window is None or self._unlanded_window[1] is None:
             return True
         index, before = self._unlanded_window
+        if before_live:
+            pending = await self._pending_inclusions()
+            if pending is None:
+                return False
+            if str(index) in pending:
+                return await self._handoff_landing(index, int(pending[str(index)]))
         try:
             landed = await self.subtensor_client.run_chain_read(self.subtensor_client.get_last_update_block)
         except Exception as exc:
@@ -457,7 +471,16 @@ class SettlementService:
             return False
         if landed <= before:
             return True
+        if before_live:
+            return await self._handoff_landing(index, landed)
         return await self._confirm_inclusion(index, landed)
+
+    async def _handoff_landing(self, index: int, landed: int) -> bool:
+        # The in-memory copy alone cannot survive a restart after live weights replace LastUpdate.
+        # Save the exact block first. Only then can this window leave the retry queue.
+        if not await self._keep_pending_inclusion(index, landed):
+            return False
+        return await self._keep_unlanded_window(None)
 
     async def prepare_live_submission(self) -> bool:
         """Resolve any earlier landing before a live submission can replace LastUpdate.
@@ -467,7 +490,7 @@ class SettlementService:
             return False
         if self._unlanded_window is None or self._unlanded_window[1] is None:
             return True
-        if not await self._retry_pending_inclusion() or not await self._recover_window():
+        if not await self._recover_window(before_live=True):
             return False
         if self._unlanded_window is None:
             return True

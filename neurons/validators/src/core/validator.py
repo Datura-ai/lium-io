@@ -380,6 +380,7 @@ class Validator:
                     "[settlement] live weights landed but no block could be read; not reported"
                 )
         # after the live submission: a slow or failing backend must not delay or skip it
+        await self.settlement.drain_pending_after_live()
         if settings.SETTLEMENT_MODE == SETTLEMENT_SHADOW:
             await self.settlement.shadow_settled_window(live_scores)
 

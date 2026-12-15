@@ -932,7 +932,7 @@ async def test_switch_to_live_recovers_a_real_landing_before_the_live_write(monk
     validator = _restart_with_window(store, calls)
     validator.subtensor_client.set_weights.side_effect = lambda **kw: calls.append(("live",)) or (True, 123816)
     await validator.set_weights_if_due()
-    assert calls == [("report", 342, 123460), ("live",)]
+    assert calls == [("live",), ("report", 342, 123460)]
     assert json.loads(store[UNLANDED_WINDOW_KEY]) is None
 
 
@@ -966,3 +966,45 @@ async def test_next_window_cannot_inherit_previous_inclusion(monkeypatch, landin
     await third.set_weights_if_due()
     assert calls == [("report", 342, landing), ("report", 343, 123830)]
     assert json.loads(store[UNLANDED_WINDOW_KEY]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+@pytest.mark.parametrize("pending", [True, False])
+async def test_live_submission_does_not_wait_for_backend_ack(monkeypatch, mode, pending):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", mode)
+    store = {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    if pending:
+        store[PENDING_INCLUSION_KEY] = json.dumps({"342": 123460})
+    calls = []
+    validator = _restart_with_window(store, calls, acknowledge=False)
+
+    def live(**kw):
+        assert json.loads(store[PENDING_INCLUSION_KEY]) == {"342": 123460}
+        calls.append(("live",))
+        return True, 123816
+
+    validator.subtensor_client.set_weights.side_effect = live
+    await validator.set_weights_if_due()
+    assert calls[:2] == [("live",), ("report", 342, 123460)]
+    assert json.loads(store[PENDING_INCLUSION_KEY]) == {"342": 123460}
+    assert json.loads(store[UNLANDED_WINDOW_KEY]) is None
+
+    calls.clear()
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "enforce")
+    restarted = _restart_with_window(store, calls, landed=123816)
+    await restarted.set_weights_if_due()
+    assert calls == [("report", 342, 123460), ("fetch", 343)]
+    restarted.subtensor_client.set_weights.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_live_waits_if_newly_discovered_landing_cannot_be_saved(monkeypatch):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "off")
+    store = {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    validator = _restart_with_window(store, [], acknowledge=False, fail_pending=True)
+    await validator.set_weights_if_due()
+    validator.subtensor_client.set_weights.assert_not_awaited()
+    assert json.loads(store[UNLANDED_WINDOW_KEY]) == [342, 123456]
