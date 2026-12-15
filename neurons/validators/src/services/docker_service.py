@@ -17901,12 +17901,14 @@ class DockerService:
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
             # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
             try:
-                # Discovery can still miss cards after the interrupted run. Hand protection over
-                # before lifting the delete block, even when the container did not come back up.
-                await self.redis_service.mark_gpu_reset_recent(
-                    payload.miner_hotkey, payload.executor_id, payload.pod_id, payload.gpu_uuids,
-                    RECENT_RENTER_GPU_RESET_SECONDS,
-                )
+                # Carry forward only the GPUs recorded when this pod's operation began.
+                marks = await self.redis_service.gpu_reset_marks(payload.miner_hotkey, payload.executor_id)
+                pending = next((mark for mark in marks if mark.get("pod_id") == payload.pod_id), None)
+                if pending and pending.get("gpu_uuids"):
+                    await self.redis_service.mark_gpu_reset_recent(
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, pending["gpu_uuids"],
+                        RECENT_RENTER_GPU_RESET_SECONDS,
+                    )
                 await self.redis_service.remove_pending_pod(
                     payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND
                 )

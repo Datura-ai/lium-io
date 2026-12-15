@@ -1746,3 +1746,37 @@ async def test_interrupted_reset_keeps_pending_until_recent_mark_lands():
         result = await _check_interrupted(AsyncMock(return_value=False), service=service, return_value=connection)
     assert result is None
     assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_pod", [False, True])
+async def test_interrupted_check_without_matching_mark(context_factory, other_pod):
+    service = _redis_service()
+    await _scored_on_all_eight(context_factory, service)
+    if other_pod:
+        await service.add_pending_pod(
+            RENTAL_OWNER, EXECUTOR, "other", kind=GPU_RESET_PENDING_KIND, gpu_uuids=H200_UUIDS
+        )
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    result = await _check_interrupted(
+        AsyncMock(return_value=True), service=service, gpu_uuids=H200_UUIDS, return_value=connection
+    )
+    assert result == ResetRunCheck(container_running=True)
+    assert await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR) is None
+    if other_pod:
+        assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, "other")
+    else:
+        _, event, ctx, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
+        assert event.reason_code == Msg.SCRAPE_FAILED_NO_GPU.reason
+        assert ctx.clear_verified_job_info
+
+
+@pytest.mark.asyncio
+async def test_interrupted_check_keeps_recorded_gpu_list():
+    service = _redis_service()
+    await _reset_in_progress(service)
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    result = await _check_interrupted(AsyncMock(return_value=False), service=service, return_value=connection)
+    assert result == ResetRunCheck(container_running=False)
+    recent = await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)
+    assert recent.gpu_uuids == H200_UUIDS
