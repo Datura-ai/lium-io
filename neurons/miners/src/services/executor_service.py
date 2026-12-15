@@ -20,7 +20,7 @@ from core.utils import _m, get_extra_info
 from daos.executor import ExecutorDao
 from dependencies.signer import get_central_signer
 from models.executor import Executor
-from services.node_address import executor_session
+from services.node_address import ExecutorSession, executor_session
 from services.ssh_service import MinerSSHService
 from services.validator_trust_service import validator_trust
 
@@ -463,7 +463,7 @@ class ExecutorService:
         deadline: float | None = None,
         refusals: dict[str, str] | None = None,
         signature: str | None = None,
-        session: aiohttp.ClientSession | None = None,  # noqa: TID251 - Type only, created by executor_session.
+        session: ExecutorSession | None = None,
     ) -> ExecutorSSHInfo | None:
         """TODO: Send API request to executor with pubkey
 
@@ -601,7 +601,7 @@ class ExecutorService:
     async def remove_pubkey_from_executor(
         self, executor: Executor, pubkey: str, validator_signature: str,
         signature: str | None = None,
-        session: aiohttp.ClientSession | None = None,  # noqa: TID251 - Type only, created by executor_session.
+        session: ExecutorSession | None = None,
     ) -> bool:
         """Ask the executor to remove the pubkey.
 

@@ -23,6 +23,7 @@ as given and an executor on the operator's private network keeps working.
 
 import ipaddress
 import socket
+from typing import NewType
 
 import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
@@ -86,7 +87,11 @@ class PublicOnlyResolver(AbstractResolver):
         await self._resolver.close()
 
 
-def executor_session(*, limit: int = 100, **kwargs) -> aiohttp.ClientSession:
+# Only sessions created with the node address checks belong on executor requests.
+ExecutorSession = NewType("ExecutorSession", aiohttp.ClientSession)
+
+
+def executor_session(*, limit: int = 100, **kwargs) -> ExecutorSession:
     """A session for requests to nodes; a redirect ends the request instead of being followed.
     In central mode every request's IP-literal host is checked before anything is sent."""
     trace_configs = []
@@ -97,10 +102,11 @@ def executor_session(*, limit: int = 100, **kwargs) -> aiohttp.ClientSession:
     redirect_check = aiohttp.TraceConfig()
     redirect_check.on_request_redirect.append(_refuse_redirect)
     trace_configs.append(redirect_check)
-    return aiohttp.ClientSession(
+    session = aiohttp.ClientSession(
         connector=aiohttp.TCPConnector(resolver=PublicOnlyResolver(), limit=limit),
         trace_configs=trace_configs, **kwargs
     )
+    return ExecutorSession(session)
 
 
 async def _refuse_redirect(_session, _context, params: aiohttp.TraceRequestRedirectParams) -> None:
