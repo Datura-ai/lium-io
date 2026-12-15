@@ -3449,6 +3449,7 @@ async def test_start_container_restarts_ssh_after_docker_start(docker_service, m
             "executor_ssh_username": "root",
             "executor_ssh_port": 2200,
         },
+        ssh_client=ssh_client,  # the static sshd is handed over from the host
     )
 
 

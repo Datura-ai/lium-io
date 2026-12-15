@@ -9313,6 +9313,7 @@ class DockerService:
         raise_if_container_gone: bool = False,
         sshd_verdict_key: str | None = None,
         sshd_failed_stamp: str = "1",
+        ssh_client: asyncssh.SSHClientConnection | None = None,
     ) -> bool:
         # sshd_verdict_key: a filler create (Lium's own image) records the executor's sshd
         # verdict for SshdBootstrapCheck; a renter's image can break sshd itself, so it records nothing.
@@ -9356,7 +9357,9 @@ class DockerService:
         )
         try:
             static_dir = (
-                await self._copy_static_sshd(docker_client, container_name=container_name, log_extra=log_extra)
+                await self._copy_static_sshd(
+                    docker_client, container_name=container_name, log_extra=log_extra, ssh_client=ssh_client
+                )
                 if settings.STATIC_SSHD_ENABLED
                 else None
             )
@@ -9467,12 +9470,77 @@ class DockerService:
         await self._record_sshd_verdict(sshd_verdict_key, failed=False, log_extra=log_extra)
         return True
 
+    async def _copy_static_sshd_from_host(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        build: static_sshd.StaticSshdBuild,
+        *,
+        container_name: str,
+        log_extra: dict,
+    ) -> bool:
+        """Install the build in the container from the executor's copy; the files cross the SSH link once per
+        executor and build (the upload), not on every create. False when no copy could be kept there (the caller
+        streams the files instead, as before); a failed copy step raises static_sshd.CopyFailed as the streamed copy
+        does."""
+        command = build.host_install_command(container_name)
+        unavailable = None
+        try:
+            result = await ssh_client.run(command, check=False, timeout=120)
+            if result.exit_status == static_sshd.HOST_CACHE_MISSING:
+                token = uuid4().hex[:12]
+                renamed = False
+                try:
+                    for step, data in build.host_upload_steps(token):
+                        uploaded = await ssh_client.run(step, input=data, encoding=None, check=False, timeout=300)
+                        if uploaded.exit_status != 0:
+                            unavailable = f"upload exit {uploaded.exit_status}: {uploaded.stderr!r}"
+                            break
+                    else:
+                        renamed = True
+                except (asyncssh.Error, OSError, TimeoutError) as exc:
+                    # nothing went into the pod yet: a broken upload streams the build, as a failed one does
+                    unavailable = f"upload raised: {exc!r}"
+                finally:
+                    if not renamed:
+                        # a step failed (disk full, a corrupt file) or raised: drop this upload's own staging dir,
+                        # so the host keeps nothing but the one verified copy per build
+                        with contextlib.suppress(asyncssh.Error, OSError, TimeoutError):
+                            await ssh_client.run(build.host_discard_command(token), check=False, timeout=60)
+                if renamed:
+                    result = await ssh_client.run(command, check=False, timeout=120)
+                    if result.exit_status == static_sshd.HOST_CACHE_MISSING:
+                        unavailable = "the uploaded copy did not verify"
+        except (asyncssh.Error, OSError, TimeoutError) as exc:
+            error = str(exc)
+        else:
+            if unavailable is not None:
+                # e.g. no space or a read-only dir: the pod still gets the build, streamed as before
+                logger.warning(_m(
+                    "No copy of the pinned static sshd could be kept on the executor; streaming it into the pod",
+                    extra=get_extra_info({**log_extra, "reason": unavailable}),
+                ))
+                return False
+            if result.exit_status == 0:
+                return True
+            error = f"exit {result.exit_status}: {result.stderr}"
+        logger.warning(_m(
+            "Copying the pinned static sshd from the host failed",
+            extra=get_extra_info({**log_extra, "error": error}),
+        ))
+        raise static_sshd.CopyFailed("host copy")
+
     async def _copy_static_sshd(
-        self, docker_client: RentalDockerSdkClient, *, container_name: str, log_extra: dict
+        self,
+        docker_client: RentalDockerSdkClient,
+        *,
+        container_name: str,
+        log_extra: dict,
+        ssh_client: asyncssh.SSHClientConnection | None = None,
     ) -> str | None:
         """Copy the pinned static sshd into an image that has none, so no package mirror is needed at rent.
         Returns the in-container dir for the bootstrap's --static-dir; None leaves the image's own sshd (or, with no
-        committed build for its arch, the package install). A failed copy step raises static_sshd.CopyFailed: the
+        committed build for its arch, the package install). With ``ssh_client`` (the host) the files come from the
+        executor's copy of the build instead of through the exec socket, unless no copy can be kept there. A failed copy step raises static_sshd.CopyFailed: the
         files left may be an older build or a mix of two, so the bootstrap must not start them, nor fall back to the
         mirrors."""
         try:
@@ -9500,6 +9568,10 @@ class DockerService:
             return None
         if probe.stamp == build.sums.strip():
             # a restarted container keeps the copy it got at create
+            return static_sshd.IN_CONTAINER_DIR
+        if ssh_client is not None and await self._copy_static_sshd_from_host(
+            ssh_client, build, container_name=container_name, log_extra=log_extra
+        ):
             return static_sshd.IN_CONTAINER_DIR
         for argv, data in build.copy_steps():
             try:
@@ -14056,6 +14128,7 @@ class DockerService:
                             else None
                         ),
                         sshd_failed_stamp=sshd_bootstrap_failed_stamp(payload.docker_image, bool(payload.is_sysbox)),
+                        ssh_client=ssh_client,
                     ):
                         soft_failed_step = current_step
                     if soft_failed_step is None and not gets_no_key_and_no_sshd_of_ours:
@@ -15688,6 +15761,7 @@ class DockerService:
             container_name=container_name,
             log_tag=f"start_container_{pod_id}",
             log_extra=default_extra,
+            ssh_client=ssh_client,
         )
         if encrypted_volume_name:
             # the executor's start watcher skips encrypted pods (no SSH before the remount): bring the platform
