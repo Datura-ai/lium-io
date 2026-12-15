@@ -1217,8 +1217,12 @@ class SubtensorClient:
         block_hash = node.get_chain_head()
         if not block_hash:
             raise ValueError("Missing chain head for miner allocation")
-        weights = node.query("SubtensorModule", "SubnetEmissionWeights", [self.netuid], block_hash=block_hash).value
-        issuance_rao = node.query("SubtensorModule", "SubnetAlphaOutEmission", [self.netuid], block_hash=block_hash).value
+        # query_multi raises on a node error. query decodes the storage default instead: miner 0.41.
+        storage_keys = [
+            node.create_storage_key("SubtensorModule", storage_name, [self.netuid], block_hash=block_hash)
+            for storage_name in ("SubnetEmissionWeights", "SubnetAlphaOutEmission")
+        ]
+        (_, weights), (_, issuance_rao) = node.query_multi(storage_keys, block_hash=block_hash)
 
         u64_max = (1 << 64) - 1
         if not isinstance(weights, list) or len(weights) != 5 or any(

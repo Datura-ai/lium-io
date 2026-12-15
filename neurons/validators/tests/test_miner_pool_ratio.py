@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from async_substrate_interface.errors import SubstrateRequestException
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.price_provider import PriceProvider
@@ -19,6 +20,12 @@ from tests.helpers import scoring_rates
 TAO_PRICE = 400.0
 ALPHA_RATE = 0.01
 WEIGHTS_9726536 = [0, 0, 1660206966633859584, 5718490662849960960, 11068046444225731071]
+# what the chain keeps for a subnet that never set its weights: miner 0.41
+DEFAULT_WEIGHTS = [0, 0, 3320329489486196244, 7563207292111677685, 7563207292111677686]
+
+
+def _storage_read(weights, issuance_rao):
+    return [("SubnetEmissionWeights", weights), ("SubnetAlphaOutEmission", issuance_rao)]
 
 
 @pytest.fixture
@@ -33,10 +40,7 @@ def provider():
         provider = PriceProvider()
     provider.get_tao_price = AsyncMock(return_value=TAO_PRICE)
     provider.get_alpha_rate = AsyncMock(return_value=ALPHA_RATE)
-    client.get_node.return_value.query.side_effect = [
-        SimpleNamespace(value=WEIGHTS_9726536),
-        SimpleNamespace(value=1_000_000_000),
-    ]
+    client.get_node.return_value.query_multi.return_value = _storage_read(WEIGHTS_9726536, 1_000_000_000)
     return provider
 
 
@@ -70,14 +74,13 @@ async def test_a_failed_read_keeps_the_last_good_pool_two_hours_then_scores_noth
     assert await provider.get_miner_pool_ratio() == pytest.approx(0.60)
 
     node = provider.subtensor_client.get_node.return_value
-    node.query.side_effect = [SimpleNamespace(value=WEIGHTS_9726536), RuntimeError("chain down")]
+    node.query_multi.side_effect = RuntimeError("chain down")
     now[0] += 899
     assert await provider.get_miner_pool_ratio() == pytest.approx(0.60)
-    assert node.query.call_count == 2
+    assert node.query_multi.call_count == 1
     now[0] += 1
     assert await provider.get_miner_pool_ratio() == pytest.approx(0.60)
-    assert node.query.call_count == 4
-    node.query.side_effect = RuntimeError("chain down")
+    assert node.query_multi.call_count == 2
     now[0] += 6299
     assert await provider.get_miner_pool_ratio() == pytest.approx(0.60)
 
@@ -108,10 +111,7 @@ async def test_a_failed_read_keeps_the_last_good_pool_two_hours_then_scores_noth
     ],
 )
 async def test_a_refused_read_with_no_earlier_value_scores_nothing(provider, weights, issuance):
-    provider.subtensor_client.get_node.return_value.query.side_effect = [
-        SimpleNamespace(value=weights),
-        SimpleNamespace(value=issuance),
-    ]
+    provider.subtensor_client.get_node.return_value.query_multi.return_value = _storage_read(weights, issuance)
     incentive = await _incentive(provider)
 
     assert incentive._calculate_rental_share(10.0) == 0.0
@@ -212,12 +212,23 @@ def test_miner_allocation_and_issuance_share_one_block(provider, weights, issuan
     client = provider.subtensor_client
     client.netuid = 7
     node = client.get_node.return_value
-    node.query.side_effect = [SimpleNamespace(value=weights), SimpleNamespace(value=issuance)]
+    node.query_multi.return_value = _storage_read(weights, issuance)
 
     assert client.get_miner_alpha_per_block() == pytest.approx(expected)
     node.get_chain_head.assert_called_once_with()
     head = node.get_chain_head.return_value
-    assert node.query.call_args_list == [
+    assert node.create_storage_key.call_args_list == [
         call("SubtensorModule", "SubnetEmissionWeights", [7], block_hash=head),
         call("SubtensorModule", "SubnetAlphaOutEmission", [7], block_hash=head),
     ]
+    node.query_multi.assert_called_once_with([node.create_storage_key.return_value] * 2, block_hash=head)
+
+
+@pytest.mark.asyncio
+async def test_a_node_error_is_a_failed_read_not_the_default_miner_share(provider):
+    node = provider.subtensor_client.get_node.return_value
+    # on a JSON-RPC error `query` decodes the storage default and `query_multi` raises
+    node.query.side_effect = [SimpleNamespace(value=DEFAULT_WEIGHTS), SimpleNamespace(value=1_000_000_000)]
+    node.query_multi.side_effect = SubstrateRequestException("Client error: UnknownBlock")
+
+    assert await provider.get_miner_pool_ratio() is None
