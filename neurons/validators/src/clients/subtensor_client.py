@@ -1222,7 +1222,8 @@ class SubtensorClient:
             node.create_storage_key("SubtensorModule", storage_name, [self.netuid], block_hash=block_hash)
             for storage_name in ("SubnetEmissionWeights", "SubnetAlphaOutEmission")
         ]
-        (_, weights), (_, issuance_rao) = node.query_multi(storage_keys, block_hash=block_hash)
+        values = {key.storage_function: value for key, value in node.query_multi(storage_keys, block_hash=block_hash)}
+        weights, issuance_rao = values.get("SubnetEmissionWeights"), values.get("SubnetAlphaOutEmission")
 
         u64_max = (1 << 64) - 1
         if not isinstance(weights, list) or len(weights) != 5 or any(

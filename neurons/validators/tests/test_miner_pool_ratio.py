@@ -25,7 +25,10 @@ DEFAULT_WEIGHTS = [0, 0, 3320329489486196244, 7563207292111677685, 7563207292111
 
 
 def _storage_read(weights, issuance_rao):
-    return [("SubnetEmissionWeights", weights), ("SubnetAlphaOutEmission", issuance_rao)]
+    return [
+        (SimpleNamespace(storage_function="SubnetEmissionWeights"), weights),
+        (SimpleNamespace(storage_function="SubnetAlphaOutEmission"), issuance_rao),
+    ]
 
 
 @pytest.fixture
@@ -232,3 +235,11 @@ async def test_a_node_error_is_a_failed_read_not_the_default_miner_share(provide
     node.query_multi.side_effect = SubstrateRequestException("Client error: UnknownBlock")
 
     assert await provider.get_miner_pool_ratio() is None
+
+
+@pytest.mark.asyncio
+async def test_the_values_are_matched_by_storage_name_not_by_answer_order(provider):
+    node = provider.subtensor_client.get_node.return_value
+    node.query_multi.return_value = _storage_read(WEIGHTS_9726536, 1_000_000_000)[::-1]
+
+    assert await provider.get_miner_pool_ratio() == pytest.approx(0.60)
