@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import dataclasses
 import enum
+import hashlib
 import ipaddress
 import json
 import logging
@@ -2464,6 +2465,14 @@ class _UnkillableParkedContainer(Exception):
 
 class _ParkedLayerUnreadable(Exception):
     """The parked layer has no readable upper dir (a container already stopped on the containerd store)."""
+
+
+def _request_image_label(payload: ContainerCreateRequest) -> str:
+    """A custom build reuses its pod tag even after its Dockerfile or build context changes."""
+    if not payload.dockerfile_content:
+        return payload.docker_image
+    inputs = json.dumps([payload.dockerfile_content, payload.build_context_sha256], separators=(",", ":"))
+    return f"{payload.docker_image}#build-sha256:{hashlib.sha256(inputs.encode()).hexdigest()}"
 
 
 class _EditSwap:
@@ -5969,7 +5978,7 @@ class DockerService:
             labels={
                 LIUM_POD_ID_LABEL: payload.pod_id,
                 LIUM_CREATE_COMMAND_LABEL: payload.command_id,
-                LIUM_REQUEST_IMAGE_LABEL: payload.docker_image,
+                LIUM_REQUEST_IMAGE_LABEL: _request_image_label(payload),
             },
             before_create=lambda: _refuse_filler_during_customer_create(payload),
             # a customer pod created since the cleanup's listing is seen here, before the filler starts
@@ -13280,7 +13289,7 @@ class DockerService:
                         # a fresh start would bring the pod back without the renter's files
                         layer_image, layer_bytes = await edit_swap.commit_parked(
                             payload.pod_id,
-                            payload.docker_image,
+                            _request_image_label(payload),
                             (host_probe.docker_root_dir if host_probe is not None else "")
                             or await self.get_docker_root_dir(ssh_client),
                             payload.gpu_uuids or (),

@@ -527,3 +527,30 @@ async def test_commit_times_only_the_size_reads_it_runs(svc, monkeypatch, limit)
     expected = ["parked"] if limit is None else ["parked", "all_containers"]
     assert [read["size_read"] for read in reads] == expected
     assert all(read["size_read_seconds"] >= 0 for read in reads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["dockerfile", "context", "legacy", "same"])
+async def test_custom_build_recreate_checks_build_inputs_not_just_the_pod_tag(svc, monkeypatch, change):
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20, dockerfile_content="FROM scratch", build_context_sha256="a" * 64)
+    payload.docker_image = svc._custom_build_image_tag(payload.pod_id)
+    monkeypatch.setattr(svc, "_custom_build_image", AsyncMock(return_value=(True, None, None)))
+    old = payload.docker_image
+    if change != "legacy":
+        previous = payload.model_copy()
+        if change == "dockerfile":
+            previous.dockerfile_content = "FROM scratch\nENV VERSION=old"
+        if change == "context":
+            previous.build_context_sha256 = "b" * 64
+        old = docker_service_module._request_image_label(previous)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, labelled=old)
+    if change != "same":
+        result = await _refused(svc, monkeypatch, payload, ssh)
+        assert "another image" in result.detail
+        return
+    _patch_happy(svc, monkeypatch, ssh)
+    assert isinstance(await _run(svc, payload), ContainerCreated)
+    spec = svc._run_rental_docker_create_with_port_retry.await_args.kwargs["run_spec"]
+    assert spec.labels["io.lium.request_image"] == old
+    assert old != payload.docker_image and "FROM scratch" not in old
