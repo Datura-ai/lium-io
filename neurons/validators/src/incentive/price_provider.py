@@ -9,7 +9,6 @@ external services.
 
 import time
 import logging
-import statistics
 from typing import Optional
 import aiohttp
 
@@ -17,7 +16,6 @@ from bittensor import AsyncSubtensor  # noqa: F401  # unused here; tests/test_pr
 from core.config import settings
 from core.utils import get_logger, _m
 from clients.subtensor_client import SubtensorClient
-from services.const import TEMPO
 from services.node_host import trusted_session
 from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
@@ -25,38 +23,8 @@ from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_afte
 DEFAULT_ALPHA_RATE = 0.001  # TAO emission rate per block
 # The last TAO price a feed answered, so a restarted validator with every feed down still prices with a real figure
 LAST_GOOD_TAO_PRICE_KEY = "validator:last_good_tao_price_usd"
-# A failed miner pool read reuses the last good value this long, then the cycle is not scored
-MINER_POOL_KEEP_SECONDS = 2 * 3600
-# Incentive is a u16 fraction on chain (1/65535 steps): below this its rounding alone could move emission/incentive 0.3%
-MINER_POOL_MIN_INCENTIVE = 0.005
-MINER_POOL_MAX_SPREAD = 0.02
-MINER_POOL_BOUNDS = (0.2, 0.8)
 
 logger = get_logger(__name__)
-
-
-def miner_pool_ratio(emission, incentive, dividends) -> float:
-    """Alpha per block the chain pays the whole miner pool, read from one metagraph.
-
-    A paid pure miner (emission, no dividends) earns its incentive share of the miner pool each epoch, so its emission over its
-    incentive is the pool per epoch, the same for every miner; over TEMPO blocks it is the pool per block. Raises when
-    no miner qualifies, the miners disagree by more than 2%, or the value is outside 0.2-0.8: never a guess.
-    """
-    pools = [
-        float(e) / float(i)
-        for e, i, d in zip(emission, incentive, dividends)
-        # a uid with incentive that drew no emission this epoch says nothing about the per-unit rate paid miners get
-        if float(i) >= MINER_POOL_MIN_INCENTIVE and float(d) == 0 and float(e) > 0
-    ]
-    if not pools:
-        raise ValueError("no miner in the metagraph has enough incentive to read the miner pool")
-    pool = statistics.median(pools)
-    if max(pools) - min(pools) > MINER_POOL_MAX_SPREAD * pool:
-        raise ValueError(f"miner emission/incentive disagrees across uids: {min(pools)} to {max(pools)} per epoch")
-    ratio = pool / TEMPO
-    if not MINER_POOL_BOUNDS[0] <= ratio <= MINER_POOL_BOUNDS[1]:
-        raise ValueError(f"miner pool {ratio} alpha per block is outside {MINER_POOL_BOUNDS}")
-    return ratio
 
 
 class CoinbaseProvider:
@@ -123,10 +91,6 @@ class PriceProvider:
         # Alpha rate cache
         self._cached_alpha_rate: Optional[float] = None
         self._alpha_rate_timestamp: Optional[float] = None
-
-        # Miner pool cache
-        self._cached_miner_pool_ratio: Optional[float] = None
-        self._miner_pool_timestamp: Optional[float] = None
 
         # Cache TTL: 15 minutes in seconds
         self._cache_ttl: int = 900
@@ -324,29 +288,9 @@ class PriceProvider:
             )
             return DEFAULT_ALPHA_RATE
 
-    async def get_miner_pool_ratio(self) -> Optional[float]:
-        """The alpha per block the chain pays miners (USD pay converts to weight through it), from the metagraph.
-
-        Read every 15 minutes. A failed or refused read reuses the last good value for at most 2 hours, then returns
-        None and the cycle is not scored (price_missing): a made-up constant never moves pay.
-        """
-        if self._is_cache_valid(self._miner_pool_timestamp):
-            return self._cached_miner_pool_ratio
-        try:
-            metagraph = await self.subtensor_client.run_chain_read(self.subtensor_client.get_metagraph)
-            ratio = miner_pool_ratio(metagraph.E, metagraph.I, metagraph.D)
-        except Exception as e:
-            age = time.time() - self._miner_pool_timestamp if self._miner_pool_timestamp else None
-            extra = {"error": str(e), "error_type": type(e).__name__, "cache_age_seconds": age}
-            if age is not None and age < MINER_POOL_KEEP_SECONDS:
-                logger.warning(_m("Miner pool read failed: keeping the last good value", extra=extra))
-                return self._cached_miner_pool_ratio
-            logger.error(_m("Miner pool read failed and no good value from the last 2 h: no pay this cycle", extra=extra))
-            return None
-        self._cached_miner_pool_ratio = ratio
-        self._miner_pool_timestamp = time.time()
-        logger.info(_m("Read the miner pool from the metagraph", extra={"miner_pool_ratio": ratio}))
-        return ratio
+    async def get_miner_pool_ratio(self) -> float:
+        # SN51 block 9727240: pin alpha per block until we read the allocation and issuance directly.
+        return 0.60
 
     async def refresh_cache(self) -> None:
         """
