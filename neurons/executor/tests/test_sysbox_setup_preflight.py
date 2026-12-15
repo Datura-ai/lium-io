@@ -132,7 +132,7 @@ STUBS = {
         """\
         #!/bin/bash
         case "$1" in
-            --query-gpu=driver_version) echo "${STUB_NV_DRIVER:-580.65.06}" ;;
+            --query-gpu=driver_version) echo "${STUB_NV_DRIVER:-580.178.04}" ;;
             --query-gpu=name) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_NAME:-NVIDIA H100 80GB HBM3}"; done ;;
             --query-gpu=memory.total) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_MEM_MIB:-81559}"; done ;;
             --query-gpu=name,memory.total) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_NAME:-NVIDIA H100 80GB HBM3}, ${STUB_NV_MEM_MIB:-81559}"; done ;;
@@ -189,7 +189,7 @@ STUBS = {
 GOOD_FILES = {
     "etc/os-release": 'NAME="Ubuntu"\nVERSION_ID="22.04"\nID=ubuntu\n',
     "proc/modules": "ip_tables 32768 3 iptable_nat,iptable_filter\niptable_nat 16384 1\niptable_filter 16384 1\n",
-    "proc/driver/nvidia/version": "NVRM version: 580.65.06\n",
+    "proc/driver/nvidia/version": "NVRM version: 580.178.04\n",
     "var/lib/docker/.keep": "",
 }
 
@@ -318,6 +318,29 @@ def test_docker_29_1_passes_plainly(tmp_path):
 
 
 # ── nvidia ───────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("driver", "required"),
+    [
+        ("580.65.06", "580.178.04"),   # the old minimum is below its branch's floor
+        ("570.1.1", "580.178.04"),     # below every branch: the lowest floor
+        ("595.84", "595.91.07"),
+        ("590.48.01", "595.91.07"),    # an unlisted branch takes the next listed one up
+    ],
+)
+def test_a_driver_below_its_branch_floor_is_a_fix_naming_that_floor(tmp_path, driver, required):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": driver})
+    assert rc == 1
+    assert f"NVIDIA driver {driver} is below {required}, the validators' minimum for its branch" in out
+    assert f"nvidia-smi must then show {required} or newer" in out
+
+
+@pytest.mark.parametrize("driver", ["580.178.04", "595.91.07", "610.57.04", "620.1.1"])
+def test_a_driver_at_its_branch_floor_or_above_every_branch_passes(tmp_path, driver):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": driver})
+    assert rc == 0
+    assert f"PASS NVIDIA driver {driver} (8 GPU(s))." in out
 
 
 # ── iptables modules (ticket-0309) ───────────────────────────────────────────

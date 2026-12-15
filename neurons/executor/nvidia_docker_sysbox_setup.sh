@@ -128,6 +128,16 @@ version3_ge() {
         exit 0 }'
 }
 
+driver_required_version() {
+    # the validators' rule (core/nvidia_driver.py): the floor of the lowest listed branch at or above the driver's own,
+    # the highest floor above them all, and never below MIN_NVIDIA_DRIVER
+    local major=${1%%.*} floor
+    for floor in $NVIDIA_DRIVER_BRANCH_FLOORS; do
+        [ "${floor%%.*}" -ge "$major" ] && break
+    done
+    if version3_ge "$floor" "$MIN_NVIDIA_DRIVER"; then echo "$floor"; else echo "$MIN_NVIDIA_DRIVER"; fi
+}
+
 kernel_supports_idmapped() {
     # overlayfs over ID-mapped mounts landed in 5.19; without it sysbox falls back to shiftfs
     version_ge "$(uname -r)" 5 19
@@ -294,7 +304,8 @@ fail_no_idmapped() {
 # sysbox. `--check` runs them all plus the checks on what this script installs. Paths under
 # SYSBOX_SETUP_HOST_ROOT so tests can point them at a fixture tree; commands are stubbed on PATH.
 
-MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: an idle node below it earns nothing after the cutoff
+MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: a node below this minimum already fails the listing check
+NVIDIA_DRIVER_BRANCH_FLOORS="580.178.04 595.91.07 610.57.04 615.71.09"   # validators' NVIDIA_DRIVER_BRANCH_FLOORS (ascending)
 MIN_DISK_TO_VRAM_RATE="1.5"     # validators' MIN_DISK_TO_VRAM_RATE (rental_price.py): idle pay needs total disk >= 1.5x total VRAM
 MIN_FREE_STORAGE_GB=100         # VerifyX storage challenge: "Insufficient storage: N GB allocated, 100 GB required"
 NODE_IMAGES_GB=40               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
@@ -1511,7 +1522,7 @@ nvidia_driver_package() {
 }
 
 check_nvidia_driver() {
-    local driver
+    local driver required gpus
     if ! command -v nvidia-smi &>/dev/null; then
         pf_fix "nvidia-smi not found — no NVIDIA driver installed." \
             "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # Ubuntu; or your vendor's driver package"
@@ -1525,12 +1536,14 @@ check_nvidia_driver() {
             "sudo reboot   # then check 'nvidia-smi'; if it still fails: sudo dkms autoinstall && sudo reboot"
         return 1
     fi
-    if version3_ge "$driver" "$MIN_NVIDIA_DRIVER"; then
-        pf_pass "NVIDIA driver $driver ($(nvidia-smi --list-gpus 2>/dev/null | grep -c '^GPU') GPU(s))."
+    required=$(driver_required_version "$driver")
+    gpus="$(nvidia-smi --list-gpus 2>/dev/null | grep -c '^GPU') GPU(s)"
+    if version3_ge "$driver" "$required"; then
+        pf_pass "NVIDIA driver $driver ($gpus)."
         return 0
     fi
-    pf_fix "NVIDIA driver $driver is below $MIN_NVIDIA_DRIVER, the validators' minimum — an idle node below it earns nothing." \
-        "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # stop rentals first"
+    pf_fix "NVIDIA driver $driver is below $required, the validators' minimum for its branch — a node below it is held and earns nothing." \
+        "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # stop rentals first; nvidia-smi must then show $required or newer"
 }
 
 check_nvidia_toolkit() {
