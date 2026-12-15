@@ -2715,6 +2715,25 @@ class _EditSwap:
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
 
+    @contextlib.contextmanager
+    def _time_layer_size_read(self, read: str) -> Iterator[None]:
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            logger.info(
+                _m(
+                    "Timed a platform recreate layer size read",
+                    extra=get_extra_info(
+                        {
+                            **self.default_extra,
+                            "size_read": read,
+                            "size_read_seconds": round(time.monotonic() - started, 3),
+                        }
+                    ),
+                )
+            )
+
     async def commit_parked(
         self, pod_id: str, request_image: str, docker_root_dir: str, pod_gpu_uuids: Iterable[str] = (),
         *, storage_limit_gb: int | None
@@ -2737,7 +2756,8 @@ class _EditSwap:
             '{{range .HostConfig.DeviceRequests}}{{join .DeviceIDs ","}},{{end}}'
         )
         try:
-            read = await self._run(f"/usr/bin/docker inspect --size -f {fmt} {parked}")
+            with self._time_layer_size_read("parked"):
+                read = await self._run(f"/usr/bin/docker inspect --size -f {fmt} {parked}")
             if read.exit_status != 0:
                 raise Exception((read.stderr or "").strip() or f"exit {read.exit_status}")
             labelled, run_image, written, earlier, layer_pod, cards = (read.stdout or "").strip().split("|")
@@ -2752,7 +2772,9 @@ class _EditSwap:
             # Without layer quotas there are no unwritten grants to reserve for other containers.
             neighbours = 0
             if storage_limit_gb is not None:
-                neighbours = _neighbours_unwritten_bytes(await _read_writable_layers(self.ssh_client), self.container_name)
+                with self._time_layer_size_read("all_containers"):
+                    layers = await _read_writable_layers(self.ssh_client)
+                neighbours = _neighbours_unwritten_bytes(layers, self.container_name)
             driver = str((await self._run("/usr/bin/docker info --format '{{.Driver}}'")).stdout or "").strip()
             if driver != "overlay2":
                 # the containerd store writes the commit under containerd's root: measured only on Docker's own disk

@@ -509,3 +509,21 @@ async def test_the_create_lock_is_kept_alive_through_the_commit(svc, monkeypatch
     assert isinstance(result, ContainerCreated)
     # renewed during the commit, and once more when it ended
     assert lock.reacquire.await_count >= 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [None, 30])
+async def test_commit_times_only_the_size_reads_it_runs(svc, monkeypatch, limit):
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=limit)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload)
+    _patch_happy(svc, monkeypatch, ssh)
+    extra = Mock(wraps=docker_service_module.get_extra_info)
+    monkeypatch.setattr(docker_service_module, "get_extra_info", extra)
+
+    await _run(svc, payload)
+
+    reads = [call.args[0] for call in extra.call_args_list if call.args and "size_read_seconds" in call.args[0]]
+    expected = ["parked"] if limit is None else ["parked", "all_containers"]
+    assert [read["size_read"] for read in reads] == expected
+    assert all(read["size_read_seconds"] >= 0 for read in reads)
