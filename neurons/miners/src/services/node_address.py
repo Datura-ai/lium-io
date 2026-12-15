@@ -89,13 +89,17 @@ class PublicOnlyResolver(AbstractResolver):
 def executor_session(*, limit: int = 100, **kwargs) -> aiohttp.ClientSession:
     """A session for requests to nodes; a redirect ends the request instead of being followed.
     In central mode every request's IP-literal host is checked before anything is sent."""
-    checks = aiohttp.TraceConfig()
+    trace_configs = []
     if settings.CENTRAL_MODE:
-        checks.on_request_start.append(_refuse_non_public_literal)
-    checks.on_request_redirect.append(_refuse_redirect)
+        literal_check = aiohttp.TraceConfig()
+        literal_check.on_request_start.append(_refuse_non_public_literal)
+        trace_configs.append(literal_check)
+    redirect_check = aiohttp.TraceConfig()
+    redirect_check.on_request_redirect.append(_refuse_redirect)
+    trace_configs.append(redirect_check)
     return aiohttp.ClientSession(
         connector=aiohttp.TCPConnector(resolver=PublicOnlyResolver(), limit=limit),
-        trace_configs=[checks], **kwargs
+        trace_configs=trace_configs, **kwargs
     )
 
 

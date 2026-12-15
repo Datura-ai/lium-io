@@ -6,6 +6,7 @@ serve stale data when a refresh fails, back off after a failed refresh,
 and filter by executor_id locally.
 """
 
+import asyncio
 from unittest.mock import Mock
 
 import aiohttp
@@ -28,10 +29,11 @@ SNAPSHOT = {
 
 @pytest.fixture(autouse=True)
 def reset_cache():
+    # fresh lock per test: asyncio primitives bind to the first loop that uses them
     MinerPortalAPI._snapshot = {}
     MinerPortalAPI._snapshot_fetched_at = None
     MinerPortalAPI._last_refresh_attempt_at = None
-    MinerPortalAPI._refresh_task = None
+    MinerPortalAPI._refresh_lock = asyncio.Lock()
     yield
 
 
