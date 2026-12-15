@@ -2263,7 +2263,10 @@ class InterruptedRunHost:
         if cmd.startswith("pgrep -f"):
             return make_command_result(self.steps_exit == 0, exit_code=self.steps_exit)
         if "inspect -f '{{.State.Status}}'" in cmd:
-            return make_command_result(True, f"{self.statuses.pop(0)}\n")
+            status = self.statuses.pop(0)
+            if status.startswith("Error"):
+                return make_command_result(False, stderr=status, exit_code=1)
+            return make_command_result(True, f"{status}\n")
         raise AssertionError(f"an interrupted reset check sent a step: {cmd}")
 
 
@@ -2333,3 +2336,11 @@ def test_the_step_probe_finds_a_running_step_and_never_itself(step):
     finally:
         process.kill()
         process.wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, expected", [(NAME, False), (NAME + "-other", None)])
+async def test_interrupted_missing_container_requires_the_exact_name(name, expected):
+    missing = f"Error: No such object: {name}"
+    state, _ = await _interrupted_state(InterruptedRunHost(statuses=(missing, missing)))
+    assert state is expected

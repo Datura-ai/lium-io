@@ -17901,14 +17901,20 @@ class DockerService:
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
             # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
             try:
+                # Discovery can still miss cards after the interrupted run. Hand protection over
+                # before lifting the delete block, even when the container did not come back up.
+                await self.redis_service.mark_gpu_reset_recent(
+                    payload.miner_hotkey, payload.executor_id, payload.pod_id, payload.gpu_uuids,
+                    RECENT_RENTER_GPU_RESET_SECONDS,
+                )
                 await self.redis_service.remove_pending_pod(
                     payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND
                 )
             except Exception as exc:
                 logger.warning(
-                    _m("Interrupted GPU reset mark not removed", extra=get_extra_info({**default_extra, "error": str(exc)}))
+                    _m("Interrupted GPU reset mark handoff failed", extra=get_extra_info({**default_extra, "error": str(exc)}))
                 )
-                return GpuResetReport(ok=False, detail="the interrupted run's pending mark was not removed")
+                return GpuResetReport(ok=False, detail="the interrupted reset mark handoff failed")
             return GpuResetReport(ok=True, container_restarted=running)
 
         report: GpuResetReport = await self._pod_gpu_operation(

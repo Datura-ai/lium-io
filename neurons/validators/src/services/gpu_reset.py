@@ -41,6 +41,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from core.docker_utils import reports_missing_container
 from payload_models.payloads import GpuResetErrorCode, GpuResetOutcome
 from protocol.vc_protocol.validator_requests import ResetVerifiedJobEvidence
 from services.gpu_wedge import cure_wedged_gpus
@@ -1240,6 +1241,8 @@ async def _interrupted_reset_read(runner: SSHCommandRunner, container_name: str)
     if steps.exit_code != 1:  # 0: a step still runs; any other exit: unknown
         return None
     state = await _run(runner, f"{DOCKER} inspect -f '{{{{.State.Status}}}}' {shlex.quote(container_name)}")
+    if state.exit_code != 0 and reports_missing_container(state.stderr or "", container_name):
+        return False  # confirmed absent, subject to the same two settled host reads as a stopped container
     status = (state.stdout or "").strip() if state.exit_code == 0 else ""
     if status == "running":
         return True

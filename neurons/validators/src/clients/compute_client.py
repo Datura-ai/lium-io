@@ -1194,6 +1194,30 @@ class ComputeClient:
             live, _ = self.accepted_command_ids[command_id]
             self.accepted_command_ids[command_id] = (live - 1, time.monotonic())
 
+    async def _unstarted_after_lead_loss(self, request: BaseServerRequest, claim: str) -> None:
+        # The backend resends a pending create, but never a reboot/edit of an existing pod.
+        # A previous claim attempt may have landed before its reply was lost. Release only our
+        # unstarted claim, and leave any other run or cached answer to the normal duplicate path.
+        service = self.container_service.redis_service
+        command_id = request.command_id
+        await self._until_stored(
+            f"release unstarted backend command {command_id}",
+            lambda: service.update_backend_command(command_id, claim, "", 0),
+        )
+        if not isinstance(request, ContainerCreateRequest):
+            return
+        if not request.local_volume:
+            rented = await self._until_stored("identify an unstarted reboot", service.rented_pod_ids)
+            if request.pod_id not in rented:
+                return
+        existing = await self._until_stored(
+            f"check superseded reboot {command_id}", lambda: service.get_backend_command(command_id)
+        )
+        if existing is not None:
+            await self._handle_backend_command_duplicate(request, existing)
+            return
+        await self._reply_drain_failure(request)
+
     async def miner_driver(self, job_request: BaseServerRequest):
         if not job_request.command_id:
             return await self._run_miner_job(job_request)
@@ -1212,12 +1236,11 @@ class ComputeClient:
                 )
                 break
             except ConnectorLeadLost:
-                # nothing claimed or run, and never retried: this connector no longer leads, so the backend's resend
-                # goes to the new leader (the lead keeper hands the lead back and this process exits)
                 logger.warning(_m(
                     "Backend command not run: this connector does not hold the lead",
                     extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
                 ))
+                await self._unstarted_after_lead_loss(job_request, claim)
                 return None
             except (redis.exceptions.RedisError, ConnectionError, TimeoutError):
                 # any Redis failure, a server rejection (OOM, busy, read-only) included, is recoverable: never answered
@@ -1260,11 +1283,7 @@ class ComputeClient:
                 "Backend command superseded before its run: not run",
                 extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
             ))
-            # a claim still this run's would hold the unstarted command as running for good: release it so a resend runs
-            await self._until_stored(
-                f"release unstarted backend command {command_id}",
-                lambda: redis_service.update_backend_command(command_id, claim, "", 0),
-            )
+            await self._unstarted_after_lead_loss(job_request, claim)
             return None
 
         responses: list[str] = []
@@ -2003,6 +2022,9 @@ class ComputeClient:
                     return
             except Exception as exc:
                 self._log_backend_create_tracking_error(pod_id, exc)  # unrecorded: answered as not started below
+        await self._reply_drain_failure(job_request)
+
+    async def _reply_drain_failure(self, job_request: BaseServerRequest) -> None:
         error_code = (
             FailedContainerErrorCodes.NoSshKeys
             if isinstance(job_request, AddSshPublicKeyRequest)

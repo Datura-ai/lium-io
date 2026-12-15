@@ -800,3 +800,50 @@ async def test_a_reboot_failure_the_backend_lost_in_a_restart_is_sent_again_on_t
     code = FailedContainerErrorCodes.ExecutorUnreachable.value
     assert failures(first) == [("reboot-a", code)]
     assert failures(again) == [("reboot-a", code)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before", "after", "cached"])
+async def test_lead_loss_answers_the_unstarted_reboot_with_its_dispatch_id(client, phase):
+    service = client.container_service.redis_service
+    reboot = request("reboot-dispatch")
+    if phase == "cached":
+        service.rented_pod_ids = AsyncMock(return_value={"pod"})
+    else:
+        reboot.local_volume = "existing-volume"
+    if phase == "after":
+        claim = service.claim_backend_command
+
+        async def lose_lead(*args):
+            result = await claim(*args)
+            await service.redis.set(LEAD_KEY, "new-leader")
+            return result
+
+        service.claim_backend_command = lose_lead
+    else:
+        await service.redis.set(LEAD_KEY, "new-leader")
+
+    await client.miner_driver(reboot)
+
+    client.container_service.handle_container.assert_not_awaited()
+    [reply] = client.message_queue
+    assert reply.command_id == reboot.command_id
+    assert client.container_service.container_error_reply.call_args.args[2] == FailedContainerErrorCodes.ExceptionError
+
+
+@pytest.mark.asyncio
+async def test_lead_loss_does_not_fail_a_reboot_claimed_by_another_run(client):
+    service = client.container_service.redis_service
+    reboot = request("reboot-dispatch")
+    reboot.local_volume = "existing-volume"
+    await service.redis.set(LEAD_KEY, "new-leader")
+    key = BACKEND_COMMAND_PREFIX + reboot.command_id
+    other = json.dumps({"state": "running", "owner": "other"})
+    await service.redis.set(key, other)
+
+    await client.miner_driver(reboot)
+
+    assert await service.redis.get(key) == other
+    client.container_service.handle_container.assert_not_awaited()
+    client.container_service.container_error_reply.assert_not_called()
+    assert not client.message_queue
