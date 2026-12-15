@@ -348,6 +348,14 @@ async def open_public_connection(
         return await asyncio.open_connection(host, port, **kwargs)
 
 
+async def dial_public(host: str, port: int) -> socket.socket:
+    """A connected TCP socket to ``host:port`` at a validated address (a name resolved once, a literal checked);
+    NodeHostError for a non-public address, the connect's OSError otherwise."""
+    loop = asyncio.get_running_loop()
+    infos = await resolve_node_host(host, port) or await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return await _dial_first(loop, infos)
+
+
 def dial_validated(infos: list, timeout: float | None) -> socket.socket:
     """Blocking TCP connect to the first reachable address of ``resolve_public_host``'s results (no lookup)."""
     last_error: OSError | None = None
