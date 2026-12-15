@@ -8,7 +8,7 @@ GPUs have higher caps to accommodate larger deployments.
 
 from dataclasses import dataclass
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from lium_core.shared_config.defaults import DEFAULT_SHARED_CONFIG
 
 
@@ -178,6 +178,8 @@ RENTAL_PRICES_PER_HOUR.update({
 # H100 and RTX PRO 6000 = 5 single cards and 4 full chassis (Rustam, 7 Dec 2026): idle supply grew
 # faster than renter demand.
 #
+# B300, B200 and H200 = 2 single cards and 2 full chassis (Rustam, 11 Dec 2026): idle pay follows renter demand.
+#
 # GB300 and GB200 = 1 single card and 1 full chassis (Rustam, 7 Dec 2026): see their idle rate above.
 #
 # The 1× cap also dilutes the free GPUs of partially rented split 8× nodes: their free
@@ -186,9 +188,9 @@ RENTAL_PRICES_PER_HOUR.update({
 # tier), the 1× bucket for a 1-card split minimum, so those cards share that cap with
 # the idle single-card nodes.
 MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
-    "B300": {1: 4, 8: 32},
-    "B200": {1: 10, 8: 64},
-    "H200": {1: 5, 8: 32},
+    "B300": {1: 2, 8: 16},
+    "B200": {1: 2, 8: 16},
+    "H200": {1: 2, 8: 16},
     "H100": {1: 5, 8: 32},
     "RTX 4090": {1: 10, 8: 64},
     "A100": {1: 10, 8: 32},
@@ -472,6 +474,7 @@ class IncentiveConfig(BaseModel):
     def validate_max_unrented_gpus(
         cls,
         v: dict[str, dict[int, int]],
+        info: ValidationInfo,
     ) -> dict[str, dict[int, int]]:
         """Every value must be a `dict[int, int]` with positive bucket keys and
         non-negative integer caps. An empty dict is allowed (opts out of subsidy).
@@ -482,6 +485,9 @@ class IncentiveConfig(BaseModel):
                     f"max_unrented_gpus[{gpu_type!r}] must be dict[int, int], got: {cap!r}"
                 )
             for bucket, bucket_cap in cap.items():
+                # JSON object keys are strings. Only accept the canonical spelling of an integer.
+                if info.mode == "json" and isinstance(bucket, str) and bucket == str(int(bucket)):
+                    bucket = int(bucket)
                 if not isinstance(bucket, int) or isinstance(bucket, bool) or bucket <= 0:
                     raise ValueError(
                         f"max_unrented_gpus[{gpu_type!r}] bucket key must be positive int, "

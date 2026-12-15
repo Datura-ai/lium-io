@@ -10,10 +10,12 @@ from uuid import uuid4
 import pytest
 
 from core.config import settings
-from core.validator import settle_cycle_results, specs_to_publish
-from incentive import rental_price
+from core.validator import settle_cycle_results
+from core.wave_publisher import specs_to_publish
 from incentive.default import DefaultIncentive
-from incentive.rental_price import score_added_result
+from incentive.estimates import score_added_result
+from incentive.policy import ScoringPolicy
+from tests.helpers import scoring_rates
 from protocol.vc_protocol.compute_requests import ExecutorConfig, FillerInfo, FillerRevenueByGpuConfig
 from services import executor_rollout
 from services.executor_rollout import (
@@ -33,8 +35,7 @@ from test_rental_change_withheld import GPU_USAGE, MINER, NODE, _fail, _listed
 from test_rental_price_estimate import (  # noqa: F401
     _make_incentive,
     _make_job,
-    mock_price_provider,
-    mock_redis,
+    rates,
     rental_config,
 )
 from test_rented_host_gpu_fault_reset import _redis_service
@@ -286,7 +287,8 @@ async def test_a_credited_row_carries_this_cycles_image_report_judged_on_the_end
 
     assert credited.carried_for_rental_change
     assert credited.executor_image_report == {**_OUTDATED_REPORT, "rented_when_read": True}
-    assert not DefaultIncentive._record_outdated_image_reason(credited)
+    incentive = DefaultIncentive(settings.incentive, scoring_rates(), {}, {}, policy=ScoringPolicy.current())
+    assert not incentive._record_outdated_image_reason(credited)
 
 
 @pytest.mark.asyncio
@@ -393,16 +395,16 @@ async def test_a_result_the_rollout_window_withholds_is_not_credited_and_its_pas
 @pytest.mark.asyncio
 async def test_the_withhold_uses_the_window_sync_read_at_cycle_end_without_a_second_registry_read():
     validator_process = _validator_process(_tracker(_FakeRedis()))
-    validator_process.fetch_executor_digest_or_none = AsyncMock()
-    validator_process.record_withheld_verdicts = AsyncMock()
+    validator_process.rollout.fetch_executor_digest_or_none = AsyncMock()
+    validator_process.rollout.record_withheld_verdicts = AsyncMock()
     outdated = _fail(ExecutorImageMessages.OUTDATED.reason)
 
-    standing, withheld = await validator_process.withhold_verdicts_for_rollout(
-        {MINER: [outdated]}, J0, "batch-1", _open_window(), window_read_at_end=True
+    standing, withheld = await validator_process.rollout.withhold_verdicts_for_rollout(
+        {MINER: [outdated]}, J0, "batch-1", _open_window()
     )
 
     assert standing == {MINER: []} and [w.result for w in withheld] == [outdated]
-    validator_process.fetch_executor_digest_or_none.assert_not_awaited()
+    validator_process.rollout.fetch_executor_digest_or_none.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -464,7 +466,7 @@ async def test_the_flag_off_changes_nothing_and_consumes_nothing(monkeypatch, ca
         assert (snapshot, miner_hotkey, row) == ("snap", MINER, credited)
         return row.model_copy(update={"incentive": 0.25})
 
-    monkeypatch.setattr(rental_price, "score_added_result", scored)
+    monkeypatch.setattr(executor_rollout, "score_added_result", scored)
     with caplog.at_level("INFO"):
         await log_would_credit(would_credit, None, service, "snap")
         await log_would_credit(would_credit, None, service, None)
@@ -473,7 +475,7 @@ async def test_the_flag_off_changes_nothing_and_consumes_nothing(monkeypatch, ca
     assert [r.msg.extra["would_add_incentive"] for r in logged] == [0.25, None]
 
 
-async def _one_cycle(enabled, monkeypatch, config, redis, prices, previous, start, end):
+async def _one_cycle(enabled, monkeypatch, config, cycle_rates, previous, start, end):
     """One cycle from the same state: the node's real pass before it, then this cycle's rule failure and a control."""
     monkeypatch.setattr(settings, "RENTAL_CHANGE_CARRY_ENABLED", enabled)
     service = _redis_service()
@@ -485,13 +487,14 @@ async def _one_cycle(enabled, monkeypatch, config, redis, prices, previous, star
         cycle, service, start, end, coldkeys, set(), NO_ROLLOUT, job_block=BLOCK
     )
     standing, _withheld = await withhold_rental_change_verdicts(cycle, start, end, service, set())
-    incentive = _make_incentive(config, redis, prices, standing, monkeypatch)
+    incentive = _make_incentive(config, cycle_rates, standing)
     incentive.total_gpu_model_count_map = settle_cycle_results(standing, {})
-    await incentive.calculate_mining_scores()
+    incentive.calculate_mining_scores()
     if enabled:
         return incentive.miner_incentives[MINER]
     [(hotkey, credited, _extra)] = would_credit
-    return (await score_added_result(config, redis, incentive.get_snapshot(), hotkey, credited)).incentive
+    await service.set_portion_per_gpu_type(credited.gpu_model, cycle_rates.gpu_portions[credited.gpu_model])
+    return (await score_added_result(config, service, incentive.get_snapshot(), hotkey, credited)).incentive
 
 
 @pytest.mark.asyncio
@@ -505,9 +508,9 @@ async def _one_cycle(enabled, monkeypatch, config, redis, prices, previous, star
     ids=["lium_filler_started", "pod_started", "pod_ended"],
 )
 async def test_the_would_credit_reward_is_what_the_enabled_cycle_pays(
-    monkeypatch, rental_config, mock_redis, mock_price_provider, start, end, previous  # noqa: F811
+    monkeypatch, rental_config, rates, start, end, previous  # noqa: F811
 ):
-    inputs = (rental_config, mock_redis, mock_price_provider)
+    inputs = (rental_config, rates)
     forecast = await _one_cycle(False, monkeypatch, *inputs, previous(), start, end)
     paid = await _one_cycle(True, monkeypatch, *inputs, previous(), start, end)
 

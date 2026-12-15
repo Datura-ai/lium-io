@@ -225,15 +225,22 @@ class Settings(BaseSettings):
     # ships CUDA 13.0. Non-compliant unrented executors are fully gated (multiplier 0).
     # Currently-rented executors are always exempt.
     MIN_NVIDIA_DRIVER_VERSION: str = Field(env="MIN_NVIDIA_DRIVER_VERSION", default="580.65.06")
-    # A second floor per driver branch (the major version): a driver is compared with the floor of the highest listed
-    # branch at or below its own; one older than the lowest listed branch is below. off = not checked; log (default) =
-    # the NVML check event records the floor a driver is below, nothing else changes; on = below it counts as below
-    # MIN_NVIDIA_DRIVER_VERSION (the incentive gate and the rental probe). Set on only with the security owner.
+    # A second floor per driver branch (the major version): a driver is compared with the floor of the lowest listed
+    # branch at or above its own, so an unlisted branch between two listed ones is below. off = not checked; log =
+    # the NVML check event records the floor a driver is below, nothing else changes; on (default) = below it counts
+    # as below MIN_NVIDIA_DRIVER_VERSION: the incentive gate at once (a free node earns no idle incentive), and from
+    # NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM (unix seconds, UTC) the rental probe also holds a free node (hidden, no
+    # new rentals). Changed only with the security owner.
     NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE: Literal["off", "log", "on"] = Field(
-        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", default="log"
+        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", default="on"
+    )
+    NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM: int = Field(
+        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", default=1_797_595_200  # 2026-12-18T12:00:00Z
     )
     NVIDIA_DRIVER_BRANCH_FLOORS: str = Field(
-        env="NVIDIA_DRIVER_BRANCH_FLOORS", default="580.159.03,595.71.05", pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$"
+        env="NVIDIA_DRIVER_BRANCH_FLOORS",
+        default="580.178.04,595.91.07,610.57.04,615.71.09",
+        pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$",
     )
 
     TIME_DELTA_FOR_EMISSION: float = 0.01
@@ -650,6 +657,9 @@ class Settings(BaseSettings):
     # verifies sshd again. Enforcing by default: a listed node renters cannot reach. Off = logged as
     # SSHD_BOOTSTRAP_FAILED_OBSERVED, score unchanged.
     SSHD_BOOTSTRAP_ENFORCEMENT_ENABLED: bool = Field(env="SSHD_BOOTSTRAP_ENFORCEMENT_ENABLED", default=True)
+    # DAH-6634: Engy forbids keys and logins of ours in its container. On = an Engy filler gets no key, no sshd
+    # bootstrap and no host key of ours at create, and no periodic sshd probe. Off until one prod start is tested.
+    ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED: bool = Field(env="ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", default=False)
     REGISTRY_PULL_CHECK_ENABLED: bool = Field(env="REGISTRY_PULL_CHECK_ENABLED", default=True)
     REGISTRY_PULL_PROBE_INTERVAL_HOURS: float = Field(
         env="REGISTRY_PULL_PROBE_INTERVAL_HOURS", default=6.0, gt=0

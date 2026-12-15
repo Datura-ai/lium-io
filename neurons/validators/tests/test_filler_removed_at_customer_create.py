@@ -720,6 +720,88 @@ async def test_the_running_check_leaves_a_killed_exiting_filler_to_dockerd(svc, 
     assert not [cmd for cmd in _commands(ssh_client) if _FILLER_ID in cmd and "docker rm" in cmd]
 
 
+# DAH-8174: DAH-5019 lets the create go on while the killed filler still holds the GPU; the rental-start power
+# read then timed out on it (the next renter's create failed at gpu_power_restore; validation never kills one).
+@pytest.mark.asyncio
+async def test_a_settled_exiting_filler_is_left_for_this_creates_power_read(
+    docker_service, retry_ssh_mock, _short_removal_bound
+):
+    ssh_client = _stuck_filler_host(f"HOSTPID\nPROC\t{_STUCK_ID}\t4242\tD\t4194564\tnv_teardown\n")
+    ds_module._exiting_fillers_of_create.set({})
+
+    await docker_service.remove_fillers_at_ssh_connect(ssh_client, {"executor_uuid": "exec-1"}, "pod_target", [])
+
+    assert list(ds_module._exiting_fillers_of_create.get()) == [_STUCK_ID]
+
+
+def _create_after_an_exiting_filler(svc, monkeypatch, *, gone_after_relists: int, deadline_s: float):
+    """A customer create whose at-connect removal let a killed filler exit (as the settle does); the host lists
+    the filler until ``gone_after_relists`` rm+listings. Returns the host and the power-read mock, which records
+    whether the filler was still listed when the read began."""
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_RELIST_SECONDS", 0.01)
+    ssh_client = _ssh_client(inspect_exit=0)
+    _patch_happy(svc, monkeypatch, ssh_client)
+    steps = _patch_filler_touching_steps(svc, monkeypatch)
+    removal_result = steps["remove_fillers_at_ssh_connect"].return_value
+
+    async def removal_leaves_filler_exiting(*args, **kwargs):
+        ds_module._exiting_fillers_of_create.get()[_STUCK_ID] = asyncio.get_running_loop().time() + deadline_s
+        return removal_result
+
+    steps["remove_fillers_at_ssh_connect"].side_effect = removal_leaves_filler_exiting
+    relists = 0
+    default_run = ssh_client.run.side_effect
+
+    def run(cmd, *args, **kwargs):
+        nonlocal relists
+        if cmd.startswith("/usr/bin/docker rm -fv") and "printf 'RM" in cmd and _STUCK_ID in cmd:
+            relists += 1
+            listed = "" if relists >= gone_after_relists else f"NAME\tfiller_stuck {_STUCK_ID}\n"
+            return _listing(f"RM\t0\n{listed}PS\t0\n")
+        return default_run(cmd, *args, **kwargs)
+
+    ssh_client.run.side_effect = run
+    read = steps["_restore_gpu_power_for_uncapped_pod"]
+    read.listed_at_read = []
+
+    def rental_start_read(*args, record_rental_start=False, **kwargs):
+        # the early restore (no record) runs beside the removal; only the rental-start read needs the GPU free
+        if record_rental_start:
+            read.listed_at_read.append(relists < gone_after_relists)
+            if read.fails_with:
+                raise RuntimeError(read.fails_with)
+
+    read.fails_with = None
+    read.side_effect = rental_start_read
+    return ssh_client, read
+
+
+@pytest.mark.asyncio
+async def test_the_rental_start_power_read_waits_for_a_killed_filler_to_exit(svc, monkeypatch):
+    ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=3, deadline_s=5)
+
+    result = await _run(svc, _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL))
+
+    assert isinstance(result, ContainerCreated)
+    assert read.listed_at_read == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_filler_that_outlives_the_deadline_fails_the_power_read_as_before(svc, monkeypatch):
+    ssh_client, read = _create_after_an_exiting_filler(svc, monkeypatch, gone_after_relists=10**6, deadline_s=0.05)
+    reason = "GPU power state could not be read to record the rental start: TimeoutError TimeoutError()"
+    read.fails_with = reason
+
+    result = await _run(svc, _payload(workload_kind=WorkloadKind.CUSTOMER_RENTAL))
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "gpu_power_restore"
+    assert reason in (result.detail or "")
+    # it waited (relisting) until the kill's own deadline, then read once as today
+    assert read.listed_at_read == [True]
+    assert [cmd for cmd in _commands(ssh_client) if _STUCK_ID in cmd and "printf 'RM" in cmd]
+
+
 @pytest.mark.asyncio
 async def test_a_failed_rm_logs_dockerds_reason_before_retrying(
     docker_service, retry_ssh_mock, caplog

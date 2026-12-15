@@ -115,6 +115,13 @@ FILLER_IMAGE_REPOSITORIES = tuple(
 )
 
 
+# DAH-6634: Engy forbids any key or login of ours in its container and records each one it finds, so the validator
+# writes no key into these fillers and runs nothing of its own sshd setup in them.
+NO_EXEC_FILLER_IMAGE_REPOSITORIES = tuple(
+    repository for repository, workload in FILLER_WORKLOADS.items() if workload.strategy == "ENGY_TEE"
+)
+
+
 def image_repository(image: str) -> str:
     reference = image.split("@", 1)[0]
     name, _, tag = reference.rpartition(":")
@@ -1134,8 +1141,11 @@ class ContainerCleanup:
                     )
                 )
                 killed = await ssh_client.run(DockerCommand.kill_container_processes(container_name))
-                result = await ssh_client.run(DockerCommand.remove_with_volumes(container_name))
-                if result.exit_status != 0:
+                # processes that outlived the kill keep it unremovable: an rm now would hide them, still running
+                left = DockerCommand.processes_left(getattr(killed, "stdout", "") or "")
+                if not left:
+                    result = await ssh_client.run(DockerCommand.remove_with_volumes(container_name))
+                if left or result.exit_status != 0:
                     logger.error(
                         _m(
                             f"Container {container_name} survives docker rm -f and a direct kill",

@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Any
 
+from services.executor_image_policy import UNVERIFIED_IMAGE_REMEDIATION
+
 from .models import AVAILABILITY_CATEGORY, build_msg
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -978,6 +980,16 @@ class ExecutorImageMessages:
         category="policy",
         impact="Score set to 0 until the node runs the official executor image",
     )
+    # the UNOFFICIAL verdict when no image digest was read (the scrape could not bind the executor's own container):
+    # nothing showed a mismatch, so the provider is told the image could not be verified
+    UNVERIFIED = MessageTemplate(
+        event="Executor image could not be verified",
+        reason="EXECUTOR_IMAGE_UNOFFICIAL",
+        severity="error",
+        category="policy",
+        impact="Score set to 0 until the executor's image can be verified",
+        remediation=UNVERIFIED_IMAGE_REMEDIATION,
+    )
 
 
 class SysboxRequiredMessages:
@@ -1014,6 +1026,21 @@ class SysboxRequiredMessages:
         remediation=(
             "Make `nvidia-smi` work on the host (reset or reboot), then reinstall the NVIDIA container "
             "toolkit; the sysbox check runs again on the next cycle."
+        ),
+    )
+    # The hook refused before nvidia-container-cli ran: it could not read the container's config.json. The
+    # GPUs themselves work and the error is not sysbox-only, so this names the runtime and toolkit setup.
+    NVIDIA_HOOK_SPEC_UNREADABLE = MessageTemplate(
+        event="NVIDIA container hook cannot read the container spec",
+        reason="NVIDIA_HOOK_SPEC_UNREADABLE",
+        severity="warning",
+        category="runtime",
+        impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
+        remediation=(
+            "The GPUs work, but the NVIDIA hook cannot read the container's spec, usually a container runtime "
+            "or NVIDIA toolkit setup or permission problem after a Docker root change. With no rented pods on "
+            "the host, check AppArmor denials in `dmesg` and re-run the NVIDIA container toolkit setup for the "
+            "runtime Docker uses; the sysbox check runs again on the next cycle."
         ),
     )
     NVIDIA_TOOLKIT_CDI_MODE = MessageTemplate(
@@ -1411,6 +1438,38 @@ class RentalNetworkMessages:
     OK = MessageTemplate(
         event="The lium-rentals Docker network is usable for a rental",
         reason="RENTAL_NETWORK_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
+class HostIpForwardMessages:
+    # with forwarding off Docker gives every pod a network that reaches nothing ("IPv4 forwarding is disabled")
+    DISABLED = MessageTemplate(
+        event="Host IPv4 forwarding is disabled; rental pods get no network",
+        reason="HOST_IP_FORWARD_DISABLED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; node hidden and not rentable while the host answers forwarding off, listed "
+        "again on the first cycle that reads it on (a running rental is kept)",
+        remediation=(
+            "Every rental on this node fails: net.ipv4.ip_forward is 0, so containers cannot reach the network "
+            "(Docker warns \"IPv4 forwarding is disabled. Networking will not work.\"). Enable it with "
+            "`sysctl -w net.ipv4.ip_forward=1` and keep it across reboots with `net.ipv4.ip_forward = 1` in "
+            "/etc/sysctl.d/99-ip-forward.conf, and check that no other sysctl file or firewall tool sets it back to 0."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host IPv4 forwarding not read this cycle",
+        reason="HOST_IP_FORWARD_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the host's setting",
+    )
+    OK = MessageTemplate(
+        event="Host IPv4 forwarding is enabled",
+        reason="HOST_IP_FORWARD_OK",
         severity="info",
         category="policy",
         impact="Proceed",
@@ -1991,10 +2050,13 @@ class GpuUsageMessages:
         "name and io.lium.pod_id label, or free the GPU; otherwise leave it running and contact Lium "
         "support with the container name."
     )
+    # the process runs on this node's own GPU, so a live rental of another node on it means one GPU listed as two nodes
     ORPHANED_CONTAINER_OF_A_LIVE_RENTAL_REMEDIATION = (
-        "{orphaned_container} is named like a Lium pod container{pod}, and no live rental on this "
-        "node uses it: {rental_status}. Do not stop or remove it: contact Lium support with the "
-        "container name."
+        "{orphaned_container}{pod} runs on this node's GPU, but its rental is live on another node: "
+        "the same physical GPU is listed as two nodes. Each GPU can be listed as one node only, so this "
+        "node scores 0 while that rental runs. Do not stop or remove the container: it is a renter's "
+        "live pod. Remove this node's listing and keep the rented one. If this GPU is listed only once, "
+        "contact Lium support with the container name."
     )
     FOREIGN_PROCESS = MessageTemplate(
         event="Foreign GPU process on idle executor",
@@ -3244,6 +3306,15 @@ class RentalProbeMessages:
         category="runtime",
         impact="Score set to 0 and the verified job cleared until a probe passes; the node is probed again next cycle while it stays idle",
     )
+    # the remediation names the version the node must reach (rendered per node); the provider portal shows it
+    DRIVER_BELOW_MINIMUM = MessageTemplate(
+        event="Not rentable: the NVIDIA driver is below the required version",
+        reason="NVIDIA_DRIVER_BELOW_MINIMUM",
+        severity="error",
+        category="policy",
+        impact="Hidden and takes no new rentals until the driver is upgraded; a rental already on it is not touched",
+        remediation="Upgrade the NVIDIA driver to the required version or newer in the same branch.",
+    )
     NOT_YET_PROVEN = MessageTemplate(
         event="Not listed yet: no rental probe has passed on this node",
         reason="RENTAL_PROBE_NOT_YET_PROVEN",
@@ -3759,6 +3830,37 @@ class RentedPodNetworkMessages:
     NOT_RENTED = MessageTemplate(
         event="Rented pod network summary skipped: no running rental",
         reason="RENTED_POD_NETWORK_NOT_RENTED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
+class RentedFabricPortMessages:
+    OK = MessageTemplate(
+        event="Rented node fabric ports up",
+        reason="RENTED_FABRIC_PORT_OK",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    DOWN = MessageTemplate(
+        event="Rented node lost a fabric port it had active",
+        reason="RENTED_FABRIC_PORT_DOWN",
+        severity="warning",
+        category="runtime",
+        impact="Proceed; the backend decides whom to tell",
+    )
+    UNREAD = MessageTemplate(
+        event="Rented node fabric ports not read",
+        reason="RENTED_FABRIC_PORT_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed; no verdict this cycle",
+    )
+    NOT_RENTED = MessageTemplate(
+        event="Fabric port check skipped: no running rental",
+        reason="RENTED_FABRIC_PORT_NOT_RENTED",
         severity="info",
         category="runtime",
         impact="Proceed",
