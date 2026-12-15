@@ -3,6 +3,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
+import redis.exceptions
 from incentive.burn_service import verified_burner_hotkey
 
 from clients.backend_client import BackendClient, BackendRejected
@@ -435,11 +436,18 @@ class SettlementService:
                 return False
         return True
 
-    async def _load_unlanded_window(self) -> bool:
+    async def _load_unlanded_window(self, *, allow_unavailable: bool = False) -> bool:
         if self._unlanded_window is not None:
             return True
         try:
             raw = await self.redis_service.get(UNLANDED_WINDOW_KEY)
+        except Exception as exc:
+            if allow_unavailable and isinstance(exc, (OSError, redis.exceptions.RedisError)):
+                self.log.warning("[settlement] saved window unavailable, continuing live weights in off mode", error=str(exc))
+                return True
+            self.log.error("[settlement] cannot read the saved window", error=str(exc))
+            return False
+        try:
             kept = json.loads(raw) if raw else None
             if kept is not None:
                 if not isinstance(kept, list) or len(kept) != 2:
@@ -486,7 +494,10 @@ class SettlementService:
         """Resolve any earlier landing before a live submission can replace LastUpdate.
         If it never landed, persist the window without a chain baseline until enforce retries it.
         """
-        if not await self._load_unlanded_window():
+        # Default validators must keep submitting during Redis outages. An enforce rollback
+        # requires both settlement keys drained first. Never ignore a known or malformed window.
+        allow_unavailable = settings.SETTLEMENT_MODE == "off" and not self._unacknowledged_inclusions
+        if not await self._load_unlanded_window(allow_unavailable=allow_unavailable):
             return False
         if self._unlanded_window is None or self._unlanded_window[1] is None:
             return True

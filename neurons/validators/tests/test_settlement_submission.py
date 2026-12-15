@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import redis.exceptions
 
 from clients.backend_client import (
     DEFINITIVE_REJECTIONS,
@@ -1008,3 +1009,28 @@ async def test_live_waits_if_newly_discovered_landing_cannot_be_saved(monkeypatc
     await validator.set_weights_if_due()
     validator.subtensor_client.set_weights.assert_not_awaited()
     assert json.loads(store[UNLANDED_WINDOW_KEY]) == [342, 123456]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+async def test_window_read_outage_only_allows_default_live_mode(monkeypatch, mode):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", mode)
+    validator = _restart_with_window({}, [])
+    validator.redis_service.get.side_effect = redis.exceptions.ConnectionError("redis down")
+    await validator.set_weights_if_due()
+    assert validator.subtensor_client.set_weights.await_count == int(mode == "off")
+    validator.redis_service.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+async def test_off_cannot_ignore_malformed_or_cached_window(monkeypatch, cached):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "off")
+    validator = _restart_with_window({UNLANDED_WINDOW_KEY: "broken"}, [])
+    if cached:
+        validator.settlement._unlanded_window = (342, 123456)
+        validator.redis_service.get.side_effect = ConnectionError("redis down")
+    await validator.set_weights_if_due()
+    validator.subtensor_client.set_weights.assert_not_awaited()
