@@ -884,7 +884,11 @@ class Pipeline:
             not isinstance(step, ParallelStage)
             and len(ran) == 1
             and ran[0].result.channel_open_stalled
-            and step.check_id in {"executor.validate.host_pid_max", "executor.validate.host_ip_forward"}
+            and step.check_id in {
+                "executor.validate.host_pid_max",
+                "executor.validate.host_ip_forward",
+                "executor.validate.rental_network",
+            }
         )
         if (
             self.reconnect is not None

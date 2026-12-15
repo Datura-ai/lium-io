@@ -377,18 +377,25 @@ async def test_a_failed_reconnect_ends_the_run_on_the_transport_failure_whatever
     assert len(calls) == 1 and not later.sessions
 
 
-@pytest.mark.parametrize("probe", ["host_pid_max", "host_ip_forward"])
+@pytest.mark.parametrize("probe", ["host_pid_max", "host_ip_forward", "rental_network"])
 @pytest.mark.parametrize("second_stall", [False, True])
 async def test_stalled_channel_read_replaces_the_connection_at_most_once(monkeypatch, probe, second_stall):
     import asyncio
 
     from services.task.checks.host_ip_forward import HostIpForwardCheck
     from services.task.checks.host_pid_max import HostPidMaxCheck
+    from services.task.checks.rental_network import RentalNetworkCheck
     from tests.test_host_ip_forward_check import _ctx as host_context, _ssh as answering
 
     monkeypatch.setattr(f"services.task.checks.{probe}.READ_TIMEOUT_SECONDS", 0.02)
-    pid = probe == "host_pid_max"
-    check = HostPidMaxCheck() if pid else HostIpForwardCheck()
+    check, answer = {
+        "host_pid_max": (HostPidMaxCheck(), "4194304"),
+        "host_ip_forward": (HostIpForwardCheck(), "1"),
+        "rental_network": (
+            RentalNetworkCheck(),
+            '[{"Driver":"bridge","Options":{"com.docker.network.bridge.enable_icc":"false"}}]',
+        ),
+    }[probe]
     pending = []
 
     def stalled():
@@ -399,7 +406,7 @@ async def test_stalled_channel_read_replaces_the_connection_at_most_once(monkeyp
         return ssh
 
     old = stalled()
-    fresh = stalled() if second_stall else answering(0, "4194304" if pid else "1")
+    fresh = stalled() if second_stall else answering(0, answer)
     reconnect, calls = _reconnect([fresh])
     try:
         ok, events, _ = await Pipeline([check], _NullSink(), reconnect=reconnect).run(host_context(old))
