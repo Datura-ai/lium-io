@@ -806,15 +806,16 @@ async def test_run_container_refuses_a_same_named_network_that_does_not_isolate(
 
 
 @pytest.mark.asyncio
-async def test_run_container_creates_the_container_with_the_spec_labels_and_the_cpu_label():
+async def test_run_container_creates_the_container_with_the_spec_labels_and_the_cpu_and_memory_labels():
     api_client = FakeApiClient()
 
-    spec = ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
+    spec = ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4, memory_gb=220)
     await RentalDockerSdkClient(api_client).run_container(spec)
 
     assert api_client.created_container["labels"] == {
         "io.lium.pod_id": "t",
         "io.lium.cpu_count": "4",
+        "io.lium.memory_gb": "220",
         rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
     }
 
