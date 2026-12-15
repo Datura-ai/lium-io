@@ -1596,11 +1596,13 @@ def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int
 
 
 async def _flatten_sizing_budget(
-    ssh_client: asyncssh.SSHClientConnection, image: str, container_name: str, facts: ImageDiskFacts | None = None
+    ssh_client: asyncssh.SSHClientConnection, image: str, container_name: str, facts: ImageDiskFacts | None = None,
+    *, is_custom_build: bool = False,
 ) -> int | None:
     """The disk a full-node create's sizing keeps free for a flatten it may need: the copy (`flatten_copy_bytes`)
     and, as the flatten's own check does, what the node's other containers may still write. None: no copy."""
-    copy = await flatten_copy_bytes(ssh_client, image, facts)
+    # Built images share a placeholder reference. Size this build without publishing facts for that reference.
+    copy = await flatten_copy_bytes(ssh_client, image, None if is_custom_build else facts)
     if copy is None:
         return None
     try:
@@ -13332,7 +13334,7 @@ class DockerService:
                         and payload.disk_share >= 1.0
                     ):
                         flatten_copy = await _flatten_sizing_budget(
-                            ssh_client, payload.docker_image, container_name, image_facts
+                            ssh_client, payload.docker_image, container_name, image_facts, is_custom_build=is_custom_build
                         )
 
                     # resolve effective sizing, then create docker volume

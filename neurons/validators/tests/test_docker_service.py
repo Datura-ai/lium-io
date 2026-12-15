@@ -13805,6 +13805,19 @@ async def test_the_sizing_hands_the_create_the_images_layers_and_size_for_its_re
     assert (facts.layers, facts.size_bytes) == (42, 7 * _GIB)
 
 
+@pytest.mark.asyncio
+async def test_custom_build_reserves_the_copy_without_reporting_a_shared_image_size():
+    facts = image_flatten_module.ImageDiskFacts()
+    ssh = _node_ssh("")
+    with patch.object(docker_service_module, "flatten_copy_bytes", AsyncMock(return_value=7 * _GIB)) as size:
+        budget = await docker_service_module._flatten_sizing_budget(
+            ssh, "built", "pod_x", facts, is_custom_build=True
+        )
+    size.assert_awaited_once_with(ssh, "built", None)
+    assert budget == 7 * _GIB
+    assert facts.layers is None and facts.size_bytes is None
+
+
 def test_others_running_counts_only_the_other_customer_creates_on_the_executor():
     registry = docker_service_module._CustomerCreateRegistry()
     own, other = (Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL) for _ in range(2))
