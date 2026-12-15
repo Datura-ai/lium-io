@@ -522,6 +522,9 @@ class Settings(BaseSettings):
     # DAH-8197 — a rented pod created without swap whose cgroup allows swap. Off: recorded as a warning only,
     # until prod data shows how many nodes it hits. On: the check fails and the score is 0.
     RENTED_POD_SWAP_SCORE_ENABLED: bool = Field(env="RENTED_POD_SWAP_SCORE_ENABLED", default=False)
+    # Zero a rented node's score when host memory outside Lium's containers exceeds the host RAM the rented
+    # pods' limits leave. Off: the reading is only logged in the check's what_we_saw, to count nodes before it scores.
+    HOST_RAM_TAKEN_SCORE_ENABLED: bool = Field(env="HOST_RAM_TAKEN_SCORE_ENABLED", default=False)
     # a rented image without sshd gets the pinned static OpenSSH (services/static_sshd.py) instead of an
     # apt install from public mirrors; with CRITICAL=1 in its versions.env, running pods on it get the new build too.
     # On by default so a critical pin reaches pods without a per-deployment step; set false only to roll back.
