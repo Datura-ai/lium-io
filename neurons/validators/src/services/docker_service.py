@@ -1346,6 +1346,7 @@ CUSTOM_BUILD_LOG_FILE = "/var/lib/docker/lium-build.log"
 CUSTOM_BUILD_RC_FILE = "/var/lib/docker/lium-build.rc"
 # label on every capped build volume (value: its build container's name)
 CUSTOM_BUILD_VOLUME_LABEL = "lium-custom-build"
+_CUSTOM_BUILD_SCRATCH_DIR = f"{_DEFAULT_DOCKER_ROOT_DIR}/tmp"
 
 
 def custom_build_storage_mount(driver: str, data_gb: float, scratch_gb: float, dind_name: str) -> str:
@@ -1363,7 +1364,7 @@ def custom_build_storage_mount(driver: str, data_gb: float, scratch_gb: float, d
             f"volume-label={CUSTOM_BUILD_VOLUME_LABEL}={dind_name}"
         )
         + " "
-        for target, size_gb in ((_DEFAULT_DOCKER_ROOT_DIR, data_gb), (f"{_DEFAULT_DOCKER_ROOT_DIR}/tmp", scratch_gb))
+        for target, size_gb in ((_DEFAULT_DOCKER_ROOT_DIR, data_gb), (_CUSTOM_BUILD_SCRATCH_DIR, scratch_gb))
     )
 
 
@@ -11578,7 +11579,12 @@ class DockerService:
                 if min(data_gb, scratch_gb) < 1:
                     await self.stream_log(CUSTOM_BUILD_NO_ROOM_REASON, "error", log_tag)
                     return CustomBuildOutcome(False, "build_no_room", CUSTOM_BUILD_NO_ROOM_REASON)
-                build_storage = custom_build_storage_mount(build_volume_driver, data_gb, scratch_gb, dind_name)
+                # Without an explicit temp directory dockerd tries to replace <data-root>/tmp
+                # on startup. The capped scratch mount must stay in place for docker save.
+                build_storage = (
+                    f"--env DOCKER_TMPDIR={_CUSTOM_BUILD_SCRATCH_DIR} "
+                    + custom_build_storage_mount(build_volume_driver, data_gb, scratch_gb, dind_name)
+                )
                 # docker_size's whole MiB: the bytes the scratch volume, which bounds each staged copy, can grow to
                 build_volume_bytes = int(scratch_gb * 1024) * 1024**2
             pids_limit = self._rental_pids_limit(payload.cpu_count, host_pid_max)

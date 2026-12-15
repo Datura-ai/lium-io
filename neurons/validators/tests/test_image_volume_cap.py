@@ -318,8 +318,12 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
     if mount:
         dind_name = svc._dind_container_name(payload.pod_id)
         assert docker_service_module.custom_build_storage_mount("vloopback:v2", *mount, dind_name) in run_dind
+        # dockerd replaces its default tmp directory on startup unless explicitly configured.
+        assert " --env DOCKER_TMPDIR=/var/lib/docker/tmp " in run_dind
+        assert "dst=/var/lib/docker/tmp,volume-driver=vloopback:v2," in run_dind
     else:  # the node caps no pod at all: nothing to size it to
         assert "--mount" not in run_dind
+        assert "DOCKER_TMPDIR" not in run_dind
 
 
 _STUB_DOCKER = """#!/bin/sh
