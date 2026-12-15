@@ -12632,6 +12632,9 @@ class DockerService:
             await self.redis_service.remove_pending_pod(
                 payload.miner_hotkey, payload.executor_id, payload.pod_id, command_id=payload.command_id
             )
+            # RentingInProgress keeps a rental pending. Only fillers defer
+            # to a customer create. Rentals need a terminal build failure.
+            filler = payload.workload_kind == WorkloadKind.FILLER
             return FailedContainerRequest(
                 miner_hotkey=payload.miner_hotkey,
                 executor_id=payload.executor_id,
@@ -12639,8 +12642,10 @@ class DockerService:
                 workload_kind=payload.workload_kind,
                 msg="Another build is in progress on this node",
                 error_type=FailedContainerErrorTypes.ContainerCreationFailed,
-                error_code=FailedContainerErrorCodes.RentingInProgress,
-                failure_step="build_node_busy",
+                error_code=(
+                    FailedContainerErrorCodes.RentingInProgress if filler else FailedContainerErrorCodes.UnknownError
+                ),
+                failure_step="customer_create_in_flight" if filler else "build_node_busy",
             )
 
         # DAH-2211: a custom-build payload carries `dockerfile_content` (may be

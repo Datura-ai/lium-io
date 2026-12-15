@@ -1791,13 +1791,22 @@ async def test_the_build_context_is_written_inside_the_capped_build_volume(svc, 
 
 
 @pytest.mark.asyncio
-async def test_rental_refused_while_capped_build_holds_disk(svc, monkeypatch):
+@pytest.mark.parametrize("kind,step,code", [
+    ("CUSTOMER_RENTAL", "build_node_busy", "UnknownError"),
+    ("FILLER", "customer_create_in_flight", "RentingInProgress"),
+])
+async def test_create_refused_while_capped_build_holds_disk(svc, monkeypatch, kind, step, code):
+    from payload_models.payloads import WorkloadKind
     from services.docker_service import _capped_build_admission, executor_key
 
-    payload = _base_payload()
+    payload = _base_payload().model_copy(update={"workload_kind": WorkloadKind(kind)})
     ssh = _make_dind_ssh()
     _patch_create_container_happy(svc, monkeypatch, ssh)
     async with _capped_build_admission[executor_key(payload)]:
         result = await svc.create_container(payload, _executor_info_for(payload), Mock(), "key")
-    assert result.failure_step == "build_node_busy"
+    assert result.failure_step == step
+    assert result.error_code == docker_service.FailedContainerErrorCodes[code]
+    svc.redis_service.remove_pending_pod.assert_awaited_once_with(
+        payload.miner_hotkey, payload.executor_id, payload.pod_id, command_id=payload.command_id
+    )
     assert not ssh.calls
