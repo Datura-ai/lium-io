@@ -248,6 +248,8 @@ from services.rental_docker_sdk import (
     DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     FILLER_VOLUME_LABELS,
     HOST_KILL_EXIT_CODES,
+    PULL_STALL_MIN_BYTES,
+    PULL_STALL_WINDOW_SECONDS,
     ContainerCreateRefused,
     ContainerExecSpec,
     ContainerNameHeldByOtherCreate,
@@ -264,6 +266,7 @@ from services.rental_docker_sdk import (
     RentalDockerConnectionError,
     RentalDockerContainerRestartingError,
     RentalDockerOperationError,
+    RentalDockerPullStalled,
     RentalPodBridgeGone,
     created_container_id,
     RentalPodNetworkMoveFailed,
@@ -1536,30 +1539,50 @@ def _flatten_reserved_bytes(
     return storage_limit_gb * 1024**3
 
 
-# name, --storage-opt size (empty without one), bytes written and the volume at /var/lib/docker (a Sysbox pod's
-# sparse inner-Docker volume; empty without one), for every container on the node
+# name, full ID, whether it runs, its restart policy, --storage-opt size (empty without one), bytes written and the
+# volume at /var/lib/docker (a Sysbox pod's sparse inner-Docker volume; empty without one), for every container on the
+# node. Every field is a Go field of the CLI's typed container (`.ID`, not the JSON key `.Id`): one unknown field makes
+# the CLI re-run the whole template on the raw JSON, where `index` of a null StorageOpt fails and SizeRw prints as a
+# float.
 _WRITABLE_LAYERS_COMMAND = (
     "/usr/bin/docker ps -aq | xargs -r /usr/bin/docker inspect --size "
-    "--format '{{.Name}} {{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
+    "--format '{{.Name}} {{.ID}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}} "
+    "{{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
     "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}'"
 )
+
+
+def _writable_layers_command() -> str:
+    """_WRITABLE_LAYERS_COMMAND, first turning off the restart policy of each filler a customer create killed
+    (fillers_exiting_after_kill): the validator never starts a filler, so one the listing then shows stopped with no
+    policy stays down through the flatten."""
+    if not fillers_exiting_after_kill:
+        return _WRITABLE_LAYERS_COMMAND
+    ids = " ".join(shlex.quote(container_id) for container_id in sorted(fillers_exiting_after_kill))
+    # one already removed fails its update alone; the listing below shows the state of the rest
+    return f"/usr/bin/docker update --restart=no {ids} >/dev/null 2>&1; {_WRITABLE_LAYERS_COMMAND}"
 
 
 def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int:
     """What the node's other containers may still write: each one's layer cap less what it wrote, plus, for a Sysbox
     pod, its whole sparse inner-Docker volume (sized as its layer cap, the other half of its storage allowance; counted
     in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. The pod's own
-    container and its parked ones (PARKED_SUFFIXES) are skipped: the pod's reserve holds that allowance. Raises
+    container and its parked ones (PARKED_SUFFIXES) are skipped: the pod's reserve holds that allowance. So is a
+    filler a customer create killed whose every process was exiting (fillers_exiting_after_kill), once this listing
+    shows it stopped with no restart policy (_writable_layers_command turned it off): it can write nothing more while
+    dockerd finishes its removal. Running again, or with a policy left, it counts like any neighbour. Raises
     ValueError on a line it cannot read and on a rental container with no layer cap (its writes are unbounded)."""
     own = {container_name, *(container_name + suffix for suffix in PARKED_SUFFIXES)}
     total = 0
     for line in inspect_stdout.splitlines():
         if not line.strip():
             continue
-        name, cap, written, *inner_docker = line.split(" ")
+        name, container_id, running, restart_policy, cap, written, *inner_docker = line.split(" ")
         name = name.lstrip("/")
         if name in own:
             continue  # the pod's own allowance (its container, or the one an edit or reboot parked) is in its reserve
+        if container_id in fillers_exiting_after_kill and running == "false" and restart_policy in ("", "no"):
+            continue
         if not cap:
             if name.startswith((POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX)):
                 raise ValueError(f"no storage size on {name}")
@@ -1580,7 +1603,7 @@ async def _flatten_sizing_budget(
     if copy is None:
         return None
     try:
-        layers = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=120)
+        layers = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
         return copy + _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
     except Exception:  # the copy alone: the flatten's own disk check still guards
         return copy
@@ -1873,6 +1896,10 @@ class DockerLoginFailed(RentalDockerOperationError):
         super().__init__(text)
 
 
+PULL_STALLED_SENTENCE = (
+    f"The image download on this node stopped making progress (under {PULL_STALL_MIN_BYTES // (1024 * 1024)} MB in "
+    f"{PULL_STALL_WINDOW_SECONDS // 60} minutes), so the pod was not created; another node may pull this image faster"
+)
 IMAGE_ACCESS_UNCONFIRMED_SENTENCE = (
     "The image registry did not confirm access to this image; check the template's registry credentials and retry"
 )
@@ -2218,10 +2245,15 @@ async def _remove_kept_containers(ssh_client: asyncssh.SSHClientConnection, cont
                 # fails `rm -f` forever: kill its init and shim directly and try once more, as container_cleanup
                 # does (DAH-2991)
                 for container_id in ids:
-                    await _run_with_host_timeout(
+                    killed = await _run_with_host_timeout(
                         ssh_client, DockerCommand.kill_container_processes(container_id), _PARK_COMMAND_TIMEOUT_SECONDS
                     )
+                    if DockerCommand.processes_left(killed.stdout):
+                        # its processes still run: removing the container would hide them from every later delete
+                        raise KeptContainersNotRemoved(f"processes outlived the direct kill: {killed.stdout.strip()}")
                 removed = await _run_with_host_timeout(ssh_client, rm, _PARK_COMMAND_TIMEOUT_SECONDS)
+        except KeptContainersNotRemoved:
+            raise
         except Exception as exc:
             raise KeptContainersNotRemoved(f"docker rm did not answer: {exc!r}") from exc
         if removed.exit_status != 0:
@@ -2720,7 +2752,9 @@ class _EditSwap:
         stopped, init_gone = await self._docker_reports_stopped(parked, deadline, probe)
         if init_gone:
             direct = re.sub(r"init=\w+", "init=gone", direct)
-        return direct, stopped
+        # processes of the container that outlived the direct kill (or a kill that verified no id) fail the park,
+        # whatever Docker reports of the container
+        return direct, stopped and not DockerCommand.processes_left(direct)
 
     async def _unless_deleted(self, work: Awaitable):
         """The work's result, unless the pod's delete cancels this edit first: a delete waits
@@ -3017,7 +3051,8 @@ class _InflightCreateRegistry:
             yield started
         finally:
             watches = self._start_watches[key]
-            watches.remove(started)
+            # by identity: an overlapping block's list is equal (both [] or both [True]) and must stay
+            watches[:] = [watch for watch in watches if watch is not started]
             if not watches:
                 del self._start_watches[key]
 
@@ -3083,6 +3118,10 @@ class _InflightCreateRegistry:
 
     def is_running(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         return bool(self._matching(pod_id, executor))
+
+    def runs_uncancelled(self, pod_id: str) -> bool:
+        """A create of the pod runs on some registration and no delete has cancelled it."""
+        return any(not create.cancelled_by_delete for create in self._matching(pod_id, None))
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
@@ -3447,6 +3486,11 @@ own_sweep_removals = _OwnSweepRegistry()
 # exiting; dockerd finishes that removal, so the running check after `docker run` does not rm them again.
 # shortcut: a plain set, only rare stuck removals are added; prune it if that ever stops being rare
 fillers_exiting_after_kill: set[str] = set()
+# DAH-8174: the fillers this create let exit after the kill, each with its cleanup deadline: an exiting filler
+# still holds the GPU, so the rental-start power read waits for it to leave the listing first
+_exiting_fillers_of_create: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar(
+    "_exiting_fillers_of_create", default=None
+)
 
 
 def _kill_and_read_filler_processes_command(container_ids: list[str]) -> str:
@@ -5322,7 +5366,7 @@ class DockerService:
             if beside_other_create is not None and beside_other_create():
                 # its grant is not on the node yet, so the copy cannot keep it free
                 raise ImageFlattenNoDisk(FLATTEN_NO_DISK_RENTER_SENTENCE)
-            layers = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=120)
+            layers = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
             reserved_bytes += _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
             flat_image = await flatten_image_on_host(
                 ssh_client, image, lease=lease, reserved_bytes=reserved_bytes, sized_mark=sized_mark.strip()
@@ -7464,6 +7508,8 @@ class DockerService:
             )
             return CustomerContainerRemoval(False, listing)
         fillers_exiting_after_kill.update(targets)
+        if (own := _exiting_fillers_of_create.get()) is not None:
+            own.update(dict.fromkeys(targets, cleanup_deadline))
         return CustomerContainerRemoval(False, await self._list_all_containers(ssh_client))
 
     async def _listing_once_gone(
@@ -7491,6 +7537,23 @@ class DockerService:
             if listing is not None and not set(targets) & (set(listing[0]) | set(listing[1].values())):
                 return listing
         return None
+
+    async def _wait_for_exiting_fillers_gone(
+        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict
+    ) -> None:
+        """DAH-8174: the fillers this create killed and let exit (DAH-5012/5019) hold the GPU until dockerd
+        finishes them, so the rental-start power read races them; wait for them to leave the listing, within the
+        cleanup deadline the kill already had. Past it the create goes on as before."""
+        exiting = _exiting_fillers_of_create.get()
+        if not exiting:
+            return
+        listing = await self._listing_once_gone(ssh_client, list(exiting), max(exiting.values()))
+        logger.info(
+            _m(
+                "Waited for the killed fillers to exit before the rental-start power read",
+                extra=get_extra_info({**default_extra, "container_names": list(exiting), "gone": listing is not None}),
+            )
+        )
 
     @staticmethod
     async def _rm_containers(
@@ -8535,6 +8598,39 @@ class DockerService:
             )
         return value == "1"
 
+    async def _volume_holds_gocryptfs(
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, default_extra: dict | None = None
+    ) -> bool:
+        """Whether a kept workspace volume is a gocryptfs ciphertext root. Read in a helper container that mounts it by
+        name, as the cache sweep does: the SSH session lands in the executor, where the volume's host path is not."""
+        if not _is_safe_docker_volume_name(local_volume):
+            raise RuntimeError(f"workspace volume name {local_volume!r} is not one Docker accepts")
+        volume = shlex.quote(local_volume)
+        command = (
+            f"/usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
+            f"timeout 60 /usr/bin/docker run --rm -v {volume}:/v:ro {ALPINE_HELPER_IMAGE} test -f /v/gocryptfs.conf"
+        )
+        result = await ssh_client.run(command, check=False)
+        # the helper is this volume's first mount since the stop, so it meets the same left-behind plugin
+        # mountpoint the pod's own launch would; repair it the same way, once, before reading again
+        if (
+            result.exit_status not in (0, 1)
+            and _is_stale_vloopback_mountpoint_error(f"{result.stderr or ''}{result.stdout or ''}")
+            and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra or {})
+        ):
+            result = await ssh_client.run(command, check=False)
+        if result.exit_status not in (0, 1):
+            if "no such volume" in f"{result.stderr or ''}{result.stdout or ''}".lower():
+                raise WorkspaceVolumeMissingError(
+                    f"workspace volume {local_volume} is no longer on the host; the pod's kept disk is gone"
+                )
+            # never read as "plain": that would mount an encrypted volume's ciphertext as the renter's files
+            raise RuntimeError(
+                f"could not read whether workspace volume {local_volume} is encrypted "
+                f"(exit_status={result.exit_status}): stderr={(result.stderr or '')[:200]!r}"
+            )
+        return result.exit_status == 0
+
     async def _encrypted_local_volume_name(
         self,
         docker_client: RentalDockerSdkClient,
@@ -9250,6 +9346,7 @@ class DockerService:
         raise_if_container_gone: bool = False,
         sshd_verdict_key: str | None = None,
         sshd_failed_stamp: str = "1",
+        ssh_client: asyncssh.SSHClientConnection | None = None,
     ) -> bool:
         # sshd_verdict_key: a filler create (Lium's own image) records the executor's sshd
         # verdict for SshdBootstrapCheck; a renter's image can break sshd itself, so it records nothing.
@@ -9293,7 +9390,9 @@ class DockerService:
         )
         try:
             static_dir = (
-                await self._copy_static_sshd(docker_client, container_name=container_name, log_extra=log_extra)
+                await self._copy_static_sshd(
+                    docker_client, container_name=container_name, log_extra=log_extra, ssh_client=ssh_client
+                )
                 if settings.STATIC_SSHD_ENABLED
                 else None
             )
@@ -9404,12 +9503,77 @@ class DockerService:
         await self._record_sshd_verdict(sshd_verdict_key, failed=False, log_extra=log_extra)
         return True
 
+    async def _copy_static_sshd_from_host(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        build: static_sshd.StaticSshdBuild,
+        *,
+        container_name: str,
+        log_extra: dict,
+    ) -> bool:
+        """Install the build in the container from the executor's copy; the files cross the SSH link once per
+        executor and build (the upload), not on every create. False when no copy could be kept there (the caller
+        streams the files instead, as before); a failed copy step raises static_sshd.CopyFailed as the streamed copy
+        does."""
+        command = build.host_install_command(container_name)
+        unavailable = None
+        try:
+            result = await ssh_client.run(command, check=False, timeout=120)
+            if result.exit_status == static_sshd.HOST_CACHE_MISSING:
+                token = uuid4().hex[:12]
+                renamed = False
+                try:
+                    for step, data in build.host_upload_steps(token):
+                        uploaded = await ssh_client.run(step, input=data, encoding=None, check=False, timeout=300)
+                        if uploaded.exit_status != 0:
+                            unavailable = f"upload exit {uploaded.exit_status}: {uploaded.stderr!r}"
+                            break
+                    else:
+                        renamed = True
+                except (asyncssh.Error, OSError, TimeoutError) as exc:
+                    # nothing went into the pod yet: a broken upload streams the build, as a failed one does
+                    unavailable = f"upload raised: {exc!r}"
+                finally:
+                    if not renamed:
+                        # a step failed (disk full, a corrupt file) or raised: drop this upload's own staging dir,
+                        # so the host keeps nothing but the one verified copy per build
+                        with contextlib.suppress(asyncssh.Error, OSError, TimeoutError):
+                            await ssh_client.run(build.host_discard_command(token), check=False, timeout=60)
+                if renamed:
+                    result = await ssh_client.run(command, check=False, timeout=120)
+                    if result.exit_status == static_sshd.HOST_CACHE_MISSING:
+                        unavailable = "the uploaded copy did not verify"
+        except (asyncssh.Error, OSError, TimeoutError) as exc:
+            error = str(exc)
+        else:
+            if unavailable is not None:
+                # e.g. no space or a read-only dir: the pod still gets the build, streamed as before
+                logger.warning(_m(
+                    "No copy of the pinned static sshd could be kept on the executor; streaming it into the pod",
+                    extra=get_extra_info({**log_extra, "reason": unavailable}),
+                ))
+                return False
+            if result.exit_status == 0:
+                return True
+            error = f"exit {result.exit_status}: {result.stderr}"
+        logger.warning(_m(
+            "Copying the pinned static sshd from the host failed",
+            extra=get_extra_info({**log_extra, "error": error}),
+        ))
+        raise static_sshd.CopyFailed("host copy")
+
     async def _copy_static_sshd(
-        self, docker_client: RentalDockerSdkClient, *, container_name: str, log_extra: dict
+        self,
+        docker_client: RentalDockerSdkClient,
+        *,
+        container_name: str,
+        log_extra: dict,
+        ssh_client: asyncssh.SSHClientConnection | None = None,
     ) -> str | None:
         """Copy the pinned static sshd into an image that has none, so no package mirror is needed at rent.
         Returns the in-container dir for the bootstrap's --static-dir; None leaves the image's own sshd (or, with no
-        committed build for its arch, the package install). A failed copy step raises static_sshd.CopyFailed: the
+        committed build for its arch, the package install). With ``ssh_client`` (the host) the files come from the
+        executor's copy of the build instead of through the exec socket, unless no copy can be kept there. A failed copy step raises static_sshd.CopyFailed: the
         files left may be an older build or a mix of two, so the bootstrap must not start them, nor fall back to the
         mirrors."""
         try:
@@ -9437,6 +9601,10 @@ class DockerService:
             return None
         if probe.stamp == build.sums.strip():
             # a restarted container keeps the copy it got at create
+            return static_sshd.IN_CONTAINER_DIR
+        if ssh_client is not None and await self._copy_static_sshd_from_host(
+            ssh_client, build, container_name=container_name, log_extra=log_extra
+        ):
             return static_sshd.IN_CONTAINER_DIR
         for argv, data in build.copy_steps():
             try:
@@ -11620,18 +11788,19 @@ class DockerService:
         pods (no-op when the artifacts do not exist).
 
         `unless_create_runs` (a delete's call): both are named by the pod alone, so each removal is skipped once a
-        create of the pod runs on any registration; that create removes its own on failure (DAH-6531).
+        create of the pod runs on any registration; that create removes its own on failure (DAH-6531). A create a
+        delete cancelled does not skip it: it may exit without reaching its own removal, and nothing else removes them.
         """
         image_tag = self._custom_build_image_tag(pod_id)
         scratch_dir = self._custom_build_scratch_dir(pod_id)
         try:
-            if unless_create_runs and inflight_creates.is_running(pod_id):
+            if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
                 return
             await ssh_client.run(
                 f"/usr/bin/docker image rm {shlex.quote(image_tag)} 2>/dev/null || true",
                 check=False,
             )
-            if unless_create_runs and inflight_creates.is_running(pod_id):
+            if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
                 return
             await ssh_client.run(
                 f"/usr/bin/rm -rf {shlex.quote(scratch_dir)}",
@@ -12016,6 +12185,7 @@ class DockerService:
 
         log_tag = "container_creation"
         current_step = "start"
+        _exiting_fillers_of_create.set({})
         # DAH-2703: the container reached the host and then disappeared from it — the host-reaper
         # signature. `container_created` keeps it honest: before `docker run` succeeds there is
         # nothing to remove, so a missing container there is an ordinary create failure.
@@ -12626,6 +12796,10 @@ class DockerService:
                                 image=payload.docker_image, auth_config=auth_config
                             )
                         except Exception as exc:
+                            if is_rental_docker_transport_drop(exc):
+                                # the node's Docker session dropped and its re-open did not recover: the host's
+                                # failure at this step, judged like any other, never the registry's verdict
+                                raise
                             # a pull cannot stand in for this answer: with the image on the host the daemon can
                             # complete it from its own store without asking the registry, so the create stops here
                             logger.warning(
@@ -12800,6 +12974,9 @@ class DockerService:
                             )
                         except _CreateCancelledByDelete:
                             raise
+                        except RentalDockerPullStalled as exc:
+                            # the renter is told why at once, not left on a pull that cannot finish
+                            raise RequestedCapabilityUnavailable(PULL_STALLED_SENTENCE) from exc
                         except Exception as exc:
                             # a node that stopped answering is not the login's fault: report the dead transport
                             if login_error is None or is_transport_not_reopened(exc):
@@ -13169,6 +13346,32 @@ class DockerService:
                             ),
                         )
 
+                # A kept volume stays as it was made: a gocryptfs volume mounted plain shows the renter its
+                # ciphertext and backs that up, so a recreate that cannot open it is refused instead.
+                if (
+                    payload.local_volume
+                    and payload.enable_volume_encryption
+                    and not use_encrypted_volume
+                    and payload.workload_kind != WorkloadKind.FILLER
+                ):
+                    current_step = "encrypted_volume_check"
+                    try:
+                        holds_gocryptfs = await self._volume_holds_gocryptfs(
+                            ssh_client, payload.local_volume, default_extra
+                        )
+                    except WorkspaceVolumeMissingError:
+                        current_step = WORKSPACE_VOLUME_MISSING_STEP
+                        raise
+                    if holds_gocryptfs:
+                        if payload.is_sysbox:
+                            current_step = "encrypted_volume_image_unsupported"
+                            raise RuntimeError(
+                                "this image cannot open the pod's encrypted volume: it lacks the "
+                                f"{_ENCRYPTED_VOLUME_IMAGE_LABEL}=1 label"
+                            )
+                        current_step = "encrypted_volume_node_unsupported"
+                        raise RuntimeError("this node cannot open the pod's encrypted volume: it does not run sysbox")
+
                 if payload.bootstrap_restore and use_encrypted_volume:
                     if _ENCRYPTED_BOOTSTRAP_RESTORE_ON_HOLD:
                         # See the constant: the pod's entrypoint would run while the restore
@@ -13445,6 +13648,7 @@ class DockerService:
                     # restore a filler create may have capped these GPUs (its Redis records) or the
                     # host may have lowered a limit with no record (the live floor raise).
                     if not beside_fillers:
+                        await self._wait_for_exiting_fillers_gone(ssh_client, default_extra)
                         current_step = "gpu_power_restore"  # the host's nvidia-smi, unless the state error below
                         try:
                             await self._restore_gpu_power_for_uncapped_pod(
@@ -13983,6 +14187,7 @@ class DockerService:
                             else None
                         ),
                         sshd_failed_stamp=sshd_bootstrap_failed_stamp(payload.docker_image, bool(payload.is_sysbox)),
+                        ssh_client=ssh_client,
                     ):
                         soft_failed_step = current_step
                     if soft_failed_step is None and not gets_no_key_and_no_sshd_of_ours:
@@ -15615,6 +15820,7 @@ class DockerService:
             container_name=container_name,
             log_tag=f"start_container_{pod_id}",
             log_extra=default_extra,
+            ssh_client=ssh_client,
         )
         if encrypted_volume_name:
             # the executor's start watcher skips encrypted pods (no SSH before the remount): bring the platform
@@ -16970,6 +17176,9 @@ class DockerService:
             )
         killed = await ssh_client.run(DockerCommand.kill_container_processes(payload.container_name))
         log.info("Killed the container's processes", result=(killed.stdout or "").strip())
+        if DockerCommand.processes_left(killed.stdout):
+            # removing the container now would confirm a delete while its processes still run on the host
+            raise Exception(f"the container's processes outlived the direct kill: {(killed.stdout or '').strip()}")
         return await self._force_remove_container(docker_client, payload, log)
 
     async def _reset_leftover_clock_locks_before_create(
@@ -17262,8 +17471,8 @@ class DockerService:
                 # DAH-2211: always-on inline cleanup of custom-build artifacts
                 # for this pod. No-op if the pod was not a custom build.
                 # (self-guarding: logs and never raises)
-                # DAH-6531: named by the pod alone, so skipped while a create of the pod runs on any registration (a
-                # moved pod's create on a daemon both share), checked right before each removal
+                # DAH-6531: named by the pod alone, so skipped while a create of the pod no delete cancelled runs on any
+                # registration (a moved pod's create on a daemon both share), checked right before each removal
                 await self._cleanup_custom_build_artifacts(
                     ssh_client=ssh_client,
                     pod_id=payload.pod_id,

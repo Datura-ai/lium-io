@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -172,7 +173,7 @@ def test_environment_reaches_the_static_sshd_without_pam(tmp_path, static):
 # --- create: an image without sshd gets the build
 
 
-async def _install(probe_stdout, build, copy_status=0):
+async def _install(probe_stdout, build, copy_status=0, *, ssh_client=None, container_name="pod_1"):
     calls = []
 
     async def exec_op(*, docker_client, operation, exec_spec, log_extra):
@@ -190,7 +191,8 @@ async def _install(probe_stdout, build, copy_status=0):
         patch("services.docker_service.static_sshd.load_build", lambda arch: build if arch == "x86_64" else None),
     ):
         ok = await service.install_open_ssh_server_and_start_ssh_service_with_rental_docker(
-            Mock(), container_name="pod_1", log_tag="t", log_extra={}
+            Mock(), container_name=container_name, log_tag="t", log_extra={},
+            **({"ssh_client": ssh_client} if ssh_client else {}),
         )
     return ok, calls
 
@@ -241,6 +243,242 @@ async def test_a_restarted_pod_on_the_current_build_is_not_copied_again(tmp_path
 
     assert "exec_copy_static_sshd" not in [op for op, _ in calls]
     assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
+
+
+class _Host:
+    """The executor host behind its SSH link: runs each command with sh; a docker exec into pod_N runs in place, with
+    the pod's fixed dir moved to <pods>/pod_N. Counts the bytes that cross the link."""
+
+    def __init__(self, pods):
+        self.pods = pods
+        self.bytes_sent = 0
+
+    async def run(self, command, *, input=None, encoding="utf-8", check=False, timeout=None):
+        self.bytes_sent += len(input or b"")
+        for line in command.splitlines():
+            if "docker" in line:
+                # every exec into the pod runs as root, as the streamed copy's do: an image USER cannot write /opt
+                argv = shlex.split(line)
+                argv = argv[argv.index("/usr/bin/docker"):]
+                assert argv[:5] == ["/usr/bin/docker", "exec", "-u", "0", "-i"], line
+                pod = argv[5]
+                command = command.replace(f"/usr/bin/docker exec -u 0 -i {pod} ", "").replace(
+                    static_sshd.IN_CONTAINER_DIR, str(self.pods / pod)
+                )
+        result = subprocess.run(["sh", "-c", command], input=input, capture_output=True, timeout=30)
+        return SimpleNamespace(exit_status=result.returncode, stdout=result.stdout.decode(), stderr=result.stderr.decode())
+
+
+@pytest.mark.asyncio
+async def test_n_creates_on_one_host_send_the_build_over_the_link_at_most_once(tmp_path):
+    # the connector OOM: every create streamed the ~26 MB build through the validator's link to the pod
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _Host(tmp_path / "pods")
+    build_size = sum(map(len, build.files.values())) + len(build.sums.encode())
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        for n in range(3):
+            ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name=f"pod_{n}")
+            assert ok is True
+            assert "exec_copy_static_sshd" not in [op for op, _ in calls]
+            assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
+
+    assert host.bytes_sent == build_size
+    for n in range(3):
+        # each pod runs the whole build and carries its stamp, as with the streamed copy
+        assert (tmp_path / "pods" / f"pod_{n}" / "SHA256SUMS").read_text() == build.sums
+        assert _live_build_is_whole(tmp_path / "pods" / f"pod_{n}")
+
+
+@pytest.mark.asyncio
+async def test_a_host_copy_that_no_longer_matches_its_sums_is_replaced_not_used(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _Host(tmp_path / "pods")
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_0"))[0]
+        (tmp_path / "host" / os.path.basename(build.host_dir) / "sshd").write_bytes(b"tampered")
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_1"))[0]
+
+    assert (tmp_path / "pods" / "pod_1" / "sshd").read_bytes() == build.files["sshd"]
+    assert _live_build_is_whole(tmp_path / "pods" / "pod_1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("swap_binary", [False, True], ids=["manifest_only", "manifest_and_binary"])
+async def test_a_host_copy_whose_sums_were_substituted_is_replaced_and_never_reaches_the_pod(tmp_path, swap_binary):
+    # the host copy's SHA256SUMS is provider-writable: only the validator's pinned manifest may vouch for the copy
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _Host(tmp_path / "pods")
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_0"))[0]
+        copy = tmp_path / "host" / os.path.basename(build.host_dir)
+        if swap_binary:
+            (copy / "sshd").write_bytes(b"substituted")
+        # a manifest that still verifies the copy it sits in: sshd's line rewritten, or dropped
+        lines = [line for line in build.sums.splitlines() if not line.endswith("  sshd")]
+        if swap_binary:
+            lines.append(f"{hashlib.sha256(b'substituted').hexdigest()}  sshd")
+        (copy / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_1"))[0]
+
+    assert (tmp_path / "pods" / "pod_1" / "SHA256SUMS").read_text() == build.sums
+    assert (tmp_path / "pods" / "pod_1" / "sshd").read_bytes() == build.files["sshd"]
+    # a swapped binary got the copy replaced; with only the manifest swapped the files still match the pin, and that
+    # stray manifest is no longer read by anything
+    assert (copy / "sshd").read_bytes() == build.files["sshd"]
+
+
+def test_the_pinned_sums_reach_the_host_byte_for_byte_and_a_backslash_is_refused(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    out = subprocess.run(["sh", "-c", build._pinned_sums], capture_output=True, text=True, timeout=30).stdout
+    assert out == build.sums
+    with pytest.raises(ValueError):
+        static_sshd.StaticSshdBuild(arch="x86_64", files={}, sums="abc  sshd\\n")._pinned_sums
+
+
+@pytest.mark.asyncio
+async def test_an_executor_where_no_copy_can_be_kept_still_gets_the_build_streamed(tmp_path):
+    # the copy dir cannot be made (under a file: refused even for root); the create used to work and must still
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _Host(tmp_path / "pods")
+    (tmp_path / "not_a_dir").write_text("")
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "not_a_dir" / "static_sshd")):
+        ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host)
+
+    assert ok is True
+    assert [op for op, _ in calls].count("exec_copy_static_sshd") == 6
+    assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
+
+
+class _FailingUploadHost(_Host):
+    """A host whose upload breaks part way: "disk_full" writes the file then fails the step (as cat does on ENOSPC);
+    "corrupt" alters one file in transit, so the staged set fails its SHA256SUMS check; "timeout" raises from the
+    SSH link mid-upload."""
+
+    def __init__(self, pods, mode):
+        super().__init__(pods)
+        self.mode = mode
+
+    async def run(self, command, *, input=None, encoding="utf-8", check=False, timeout=None):
+        is_sshd_upload = command.startswith("cat > ") and command.endswith("/sshd")
+        if is_sshd_upload and self.mode == "corrupt":
+            input = b"x" + input[1:]
+        if is_sshd_upload and self.mode == "timeout":
+            raise TimeoutError
+        result = await super().run(command, input=input, encoding=encoding, check=check, timeout=timeout)
+        if is_sshd_upload and self.mode == "disk_full":
+            return SimpleNamespace(exit_status=1, stdout="", stderr="cat: write error: No space left on device")
+        return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["disk_full", "corrupt", "timeout"])
+async def test_failed_uploads_leave_nothing_on_the_host(tmp_path, mode):
+    # each failed upload left its staging dir behind: the host's disk grew by one build per create
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _FailingUploadHost(tmp_path / "pods", mode)
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        for n in range(3):
+            ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name=f"pod_{n}")
+            # the pod still gets the build, streamed as before
+            assert ok is True
+            assert [op for op, _ in calls].count("exec_copy_static_sshd") == 6
+
+    assert list((tmp_path / "host").iterdir()) == []
+
+
+class _PublishedMeanwhileHost(_Host):
+    """Another create publishes the build between this upload's check of the copy dir and what follows it."""
+
+    def __init__(self, pods, publish):
+        super().__init__(pods)
+        self.publish = publish
+
+    async def run(self, command, **kwargs):
+        if "mv -T " in command:  # the upload's publishing step, not the in-pod install script
+            command = command.replace("; fi; ", f"; fi; {self.publish}; ", 1)
+        return await super().run(command, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_copy_published_during_an_upload_is_used_and_the_upload_leaves_nothing(tmp_path):
+    # the losing rename failed on the published dir, left its staging copy and streamed the build again
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=_Host(tmp_path / "pods"),
+                               container_name="pod_0"))[0]
+        shutil.move(build.host_dir, tmp_path / "published")
+        published_inode = tmp_path / "published_inode"
+        host = _PublishedMeanwhileHost(
+            tmp_path / "pods",
+            f"cp -a {tmp_path / 'published'} {build.host_dir} && stat -c %i {build.host_dir} > {published_inode}",
+        )
+        ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_1")
+        # the losing upload replaced the published dir another create may be installing from
+        assert os.stat(build.host_dir).st_ino == int(published_inode.read_text())
+
+    assert ok is True
+    assert "exec_copy_static_sshd" not in [op for op, _ in calls]
+    assert [p.name for p in (tmp_path / "host").iterdir()] == [os.path.basename(build.host_dir)]
+    assert _live_build_is_whole(tmp_path / "pods" / "pod_1")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_host_copy_fails_the_install_and_starts_nothing(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_status=1, stdout="", stderr="gone")))
+
+    ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host)
+
+    assert ok is False
+    assert [op for op, _ in calls] == ["exec_probe_static_sshd"]
+
+
+class _RefusingOnceHost(_Host):
+    """The container runtime refuses the Nth docker exec once, before it runs (a transient OCI setns error), as
+    Docker can even after the container passed its running checks; every other exec runs. Docker prints that
+    refusal on stdout; ``stream`` 2 sends it to stderr instead."""
+
+    def __init__(self, pods, refused_exec, stream=1):
+        super().__init__(pods)
+        count, self.refuse = pods.parent / "exec_count", pods.parent / "refuse_once.sh"
+        self.refuse.write_text(
+            f'n=$(($(cat {count} 2>/dev/null || echo 0) + 1)); echo $n > {count}; [ $n -ne {refused_exec} ] && '
+            'exec "$@"; echo "OCI runtime exec failed: exec failed: unable to start container process: '
+            f'error executing setns process caused: exit status 1: unknown" >&{stream}; exit 126\n'
+        )
+        self.refuse.chmod(0o755)
+
+    async def run(self, command, **kwargs):
+        command = re.sub(r"(-i pod_\d+) sh ", rf"\1 {self.refuse} sh ", command)
+        return await super().run(command, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [1, 2])
+@pytest.mark.parametrize("refused_exec", [1, 6])
+async def test_a_copy_exec_the_runtime_refuses_once_is_retried_and_the_whole_build_goes_in(
+    tmp_path, refused_exec, stream
+):
+    # the streamed copy's execs retry this refusal per step; the host copy stopped at it and failed the install
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        assert (await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=_Host(tmp_path / "pods"),
+                               container_name="pod_0"))[0]
+        host = _RefusingOnceHost(tmp_path / "pods", refused_exec, stream)
+        ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name="pod_1")
+
+    assert ok is True
+    assert "exec_copy_static_sshd" not in [op for op, _ in calls]
+    assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
+    assert (tmp_path / "pods" / "pod_1" / "SHA256SUMS").read_text() == build.sums
+    assert _live_build_is_whole(tmp_path / "pods" / "pod_1")
 
 
 # --- the security condition: a CRITICAL pin goes into running pods

@@ -61,7 +61,11 @@ def calculate_scores(
     ):
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Required executor image is outdated")
+        # an UNOFFICIAL verdict with no digest read is an unread image, not a mismatch (executor_image_policy)
+        unread = image_report.status is ImageVerdict.UNOFFICIAL and image_report.observed_digest is None
+        warning_messages.append(
+            "Executor image could not be verified" if unread else "Required executor image is outdated"
+        )
 
     # Machine price check
     # DAH-5088: no cap for an unknown model priced like a reference (the backend's worker skips it too): the
