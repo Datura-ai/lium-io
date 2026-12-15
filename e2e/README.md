@@ -117,7 +117,7 @@ and its refusal is `SYSBOX_REQUIRED_MISSING` (the requirement is always on; neit
 sysbox, and on a GPU-less runner the scrape halts the pipeline before the check, so bare metal is the only place the
 AVAILABLE verdict can be observed).
 
-**`tests/rental`** — `MinerService.handle_container`: `ContainerCreateRequest` for the executor → a container from
+**`tests/rental`** — `ContainerService.handle_container`: `ContainerCreateRequest` for the executor → a container from
 `pod/Dockerfile` (ubuntu + openssh-server; `seed` loads it onto the executor's dockerd) with the renter's key,
 `ContainerCreated` with the port map; the renter's key opens the pod on the executor's address (what `lium exec`
 does); no `/dev/nvidia0` inside on a GPU-less host (with `E2E_GPU=1` the suite expects `nvidia-smi -L` to list GPUs — not yet observed);

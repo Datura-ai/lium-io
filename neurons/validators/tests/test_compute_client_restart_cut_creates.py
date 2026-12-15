@@ -26,6 +26,7 @@ from payload_models.payloads import (
 )
 from protocol.vc_protocol.compute_requests import Response
 import services.redis_service as redis_service_module
+from services.container_service import ContainerService
 from services.redis_service import (
     GPU_CLOCKS_PENDING_KIND,
     GPU_RESET_PENDING_KIND,
@@ -64,8 +65,8 @@ def _client(redis_service: RedisService) -> ComputeClient:
     client = ComputeClient.__new__(ComputeClient)
     client.message_queue = []
     client.logging_extra = {"validator_hotkey": "validator-hotkey"}
-    client.miner_service = MagicMock()
-    client.miner_service.redis_service = redis_service
+    client.container_service = MagicMock()
+    client.container_service.redis_service = redis_service
     client.resume_by_pod_id = {}
     client._restart_reported_create_ids = {}
     client.deleted_pod_ids = set()
@@ -711,7 +712,7 @@ async def test_every_delete_answer_echoes_its_own_command_id(deleted: bool, node
     client.lock = asyncio.Lock()
     client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
     ids = {"pod_id": "pod-1", "miner_hotkey": "miner-hk", "executor_id": "exec-1"}
-    client.miner_service.handle_container = AsyncMock(
+    client.container_service.handle_container = AsyncMock(
         return_value=ContainerDeleted(**ids) if deleted else FailedContainerRequest(**ids, msg="not the node left")
     )
     fields = {**ids, "container_name": "", "command_id": "cmd-1"}
@@ -736,7 +737,7 @@ async def test_a_creates_result_is_queued_only_once_it_left_the_in_flight_regist
     client.lock = asyncio.Lock()
     client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
     ids = {"pod_id": "pod-1", "miner_hotkey": "miner-hk", "executor_id": "exec-1"}
-    client.miner_service.handle_container = AsyncMock(return_value=FailedContainerRequest(**ids, msg="late"))
+    client.container_service.handle_container = AsyncMock(return_value=FailedContainerRequest(**ids, msg="late"))
     at_retirement: list[tuple[int, bool]] = []
     retire = client._retire_backend_create_record
 
@@ -751,6 +752,36 @@ async def test_a_creates_result_is_queued_only_once_it_left_the_in_flight_regist
     assert at_retirement == [(0, True)]
     assert [m.msg for m in client.message_queue] == ["late"]
     assert not inflight_creates.is_running("pod-1", ("miner-hk", "exec-1"))
+
+
+@pytest.mark.asyncio
+async def test_a_command_is_stored_finished_after_its_create_left_the_registry_and_before_its_result_is_queued(
+    monkeypatch,
+) -> None:
+    """A duplicate of the create replays the finished state, so it is stored only once the create left the registry;
+    and before the result can be sent, so a restart after the send never runs the create again."""
+    from services.docker_service import inflight_creates
+
+    redis_service = _redis_service()
+    client = _client(redis_service)
+    client.lock = asyncio.Lock()
+    client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
+    ids = {"pod_id": "pod-1", "miner_hotkey": "miner-hk", "executor_id": "exec-1"}
+    client.container_service.handle_container = AsyncMock(return_value=FailedContainerRequest(**ids, msg="late"))
+    at_finish: list[tuple[int, bool]] = []
+
+    async def finishing(command_id: str, claim: str, value: str, ttl: int) -> None:
+        at_finish.append((len(client.message_queue), inflight_creates.is_running("pod-1", ("miner-hk", "exec-1"))))
+
+    monkeypatch.setattr(redis_service, "update_backend_command", finishing)
+    monkeypatch.setattr(redis_service, "accept_create_dispatch", AsyncMock())
+    monkeypatch.setattr("clients.compute_client.CREATE_DISPATCH_RECORD_RETRY_DELAYS", (0,))
+    request = _create_request()
+
+    await client._accept_then_drive(request, 1, client.miner_driver(request))
+
+    assert at_finish == [(0, False)]
+    assert [m.msg for m in client.message_queue] == ["late"]
 
 
 @pytest.mark.asyncio
@@ -840,7 +871,7 @@ async def _create_and_send_container_created(redis_service: RedisService, comman
             container_name="c-1", volume_name="v-1", port_maps=[(22, 40022)], command_id=command_id,
         )
 
-    client.miner_service.handle_container = handle_container
+    client.container_service.handle_container = handle_container
     request = ContainerCreateRequest.model_construct(
         pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", workload_kind=WorkloadKind.CUSTOMER_RENTAL,
         command_id=command_id,
@@ -1672,13 +1703,11 @@ async def test_a_cut_off_create_lock_release_that_redis_fails_is_logged_not_rais
 
 
 def _draining_client(redis_service: RedisService) -> ComputeClient:
-    from services.miner_service import MinerService
-
     client = _client(redis_service)
     client.lock = asyncio.Lock()
     client.draining = True  # past the rollout's SIGTERM
     client.miner_driver = MagicMock()
-    client.miner_service._handle_container_error = lambda *args: MinerService._handle_container_error(None, *args)
+    client.container_service.container_error_reply = ContainerService.container_error_reply
     return client
 
 

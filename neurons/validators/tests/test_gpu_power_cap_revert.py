@@ -20,8 +20,12 @@ from unittest.mock import AsyncMock
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from helpers import build_services, build_state
+from core.config import settings
+from core.miner_wave import SettledWave
+from core.validator import Validator
 from incentive.config import IncentiveConfig
-from incentive.rental_price import NCU_PROFILING_UNRESTRICTED, RentalPriceIncentive
+from incentive.rental_limits import NCU_PROFILING_UNRESTRICTED
+from incentive.scoring import calculate_incentive
 from payload_models.payloads import GpuPowerLimit
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.const import DEFAULT_JOB_OWNER_LIUM
@@ -661,10 +665,6 @@ async def test_the_cap_stamps_this_boot_on_a_frozen_record() -> None:
 # ---------------------------- no incentive gate ----------------------------
 
 
-def _build_incentive(redis: FakeRedis) -> RentalPriceIncentive:
-    return RentalPriceIncentive(IncentiveConfig(), redis, {}, {})
-
-
 def _redis_with_reverts(count: int) -> FakeRedis:
     now = time.time()
     history = GpuPowerCapRevertHistory(
@@ -707,11 +707,22 @@ def _make_job(is_rented: bool = False) -> JobResult:
 
 
 @pytest.mark.asyncio
-async def test_recorded_reverts_do_not_withhold_idle_pay() -> None:
+async def test_recorded_reverts_do_not_withhold_idle_pay(monkeypatch) -> None:
     # the validator gate misfired on split nodes at a filler swap, so recorded reverts no longer gate pay
-    incentive = _build_incentive(_redis_with_reverts(5))
+    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.0)
+    prices = AsyncMock()
+    prices.get_tao_price.return_value = 500.0
+    prices.get_alpha_rate.return_value = 0.5
+    prices.get_miner_pool_ratio.return_value = 0.455
+    monkeypatch.setattr("core.validator.cycle_prices", prices)
+    validator = Validator()
+    validator.incentive = IncentiveConfig(algorithm="rental_price")
+    validator.redis_service = _redis_with_reverts(5)
+    validator.redis_service.get_portion_per_gpu_type = AsyncMock(return_value=0.3)
+    settled = SettledWave({"miner": [_make_job()]}, [], {H200: 8}, [])
 
-    result = await incentive.calculate_executor_score(_make_job())
+    inputs, _ = await validator.prepare_scoring([], settled)
+    [result] = calculate_incentive(inputs).results_by_hotkey["miner"]
 
     assert result.eligible_for_rental_share is True
     assert "reverts_gpu_power_cap" not in "\n".join(result.incentive_logs)

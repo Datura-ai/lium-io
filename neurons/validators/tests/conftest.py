@@ -62,6 +62,24 @@ def _fresh_validator_process_idle_passes():
     _idle_passes.clear()
 
 
+@pytest.fixture(autouse=True)
+def _driver_branch_floors_not_yet_enforced():
+    """The branch floors are on by default and their rental hold starts at a wall-clock time
+    (NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM): a test that is not about them sees neither, and none changes its
+    verdict when that time passes. A test of the floors sets the mode, and the start time to 0, itself."""
+    from unittest import mock
+
+    from core.config import settings
+
+    # not monkeypatch: an autouse request would set it up first and so undo every test's own patches last, after the
+    # other fixtures' teardowns (a test's patched time.monotonic then ran dry in a teardown)
+    with (
+        mock.patch.object(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "log"),
+        mock.patch.object(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 2**62),
+    ):
+        yield
+
+
 @pytest.fixture
 def make_pcc_job() -> Callable[..., "JobResult"]:
     """Factory for a rental-price `JobResult` (one node, one GPU model, N cards) with the fields the
