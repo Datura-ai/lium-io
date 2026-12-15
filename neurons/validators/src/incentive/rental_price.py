@@ -117,7 +117,7 @@ class RentalPriceIncentive(DefaultIncentive):
         self.epoch_subnet_emission: float = 0.0
         self.validator_tao_price_usd: float | None = None
         self.validator_alpha_rate_tao_per_block: float | None = None
-        # alpha per block the chain pays miners, read from the metagraph; None means no pay can be converted
+        # alpha per block the chain pays miners; None means no pay can be converted
         self.miner_pool_ratio: float | None = None
         # Store the snapshot so estimation can derive per-model totals from it.
         self._seed_snapshot = snapshot
@@ -1156,7 +1156,7 @@ class RentalPriceIncentive(DefaultIncentive):
         epoch_subnet_emission = TEMPO * tao_price * alpha_rate
         rental_share = (total_rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600
                        / miner_pool_ratio / epoch_subnet_emission)
-        miner_pool_ratio = alpha per block the chain pays miners, read from the metagraph
+        miner_pool_ratio = alpha per block the chain pays miners
 
         Args:
             total_rental_cost: Total rental cost in USD per hour

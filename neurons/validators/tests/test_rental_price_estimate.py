@@ -10,6 +10,7 @@ from incentive.estimates import score_added_result
 from incentive.policy import ScoringPolicy
 from incentive.rental_models import ExecutorEstimateParams, RentalPriceEstimate
 from incentive.rental_price import RentalPriceIncentive
+from services.const import SECONDS_PER_BLOCK, TEMPO
 from services.task_service import JobResult
 from tests.helpers import scoring_rates
 
@@ -96,6 +97,24 @@ def _make_job(executor_id: str, gpu_model: str, gpu_count: int, is_rented: bool,
 
 
 # ── estimate_executor() — unrented path ──────────────────────────────────────
+
+
+def test_idle_target_and_snapshot_use_the_same_miner_pool(rental_config, rates):
+    rates = rates.model_copy(update={"tao_price": 600 / (TEMPO * 0.6), "alpha_rate": 1.0, "miner_pool_ratio": 0.6})
+    policy = ScoringPolicy.current().model_copy(update={"total_burn_emission": 0.925})
+    rental_config.rental_prices_per_hour["H100"] = 100 * 3600 / (TEMPO * SECONDS_PER_BLOCK * 8)
+    job = _make_job("idle", "H100", 8, is_rented=False)
+    incentive = RentalPriceIncentive(rental_config, rates, {"miner": [job]}, {}, policy=policy)
+
+    incentive.calculate_mining_scores()
+    snapshot = incentive.get_snapshot()
+    estimator = RentalPriceIncentive(rental_config, rates, {}, {}, policy=policy, snapshot=snapshot)
+    estimate = estimator.estimate_executor(ExecutorEstimateParams(gpu_model="H100", gpu_count=8, is_rented=False))
+
+    assert job.incentive == pytest.approx(1 / 6)
+    assert incentive.mining_share == pytest.approx(0.075)
+    assert incentive.burn_share == pytest.approx(0.925 - 1 / 6)
+    assert estimate.usd_per_epoch == pytest.approx(100)
 
 
 def test_estimate_executor_unrented_ineligible_gpu_returns_zero(rental_config, rates):
