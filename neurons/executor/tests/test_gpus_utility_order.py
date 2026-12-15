@@ -61,7 +61,7 @@ def _sweep(monkeypatch, frees, docker_root=None):
         yield True
 
     monkeypatch.setattr(gu.subprocess, "run", run)
-    monkeypatch.setattr(gu.psutil, "disk_usage", lambda p: SimpleNamespace(free=next(free)))
+    monkeypatch.setattr("psutil.disk_usage", lambda p: SimpleNamespace(free=next(free)))
     monkeypatch.setattr(gu.pynvml, "nvmlInit", lambda: (_ for _ in ()).throw(RuntimeError("no gpu")))
     monkeypatch.setattr(gu, "trusted_session", lambda: _Session())
     monkeypatch.setattr(gu, "cache_pull_lock", lock)

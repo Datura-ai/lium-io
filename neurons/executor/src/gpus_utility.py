@@ -1,12 +1,11 @@
 import asyncio
 import logging
-import os
 import subprocess
 import aiohttp
 import click
 import pynvml
-import psutil
 
+from services.disk_space import free_bytes_for_an_image
 from services.pull_lock import cache_pull_lock
 from services.dial import trusted_session
 
@@ -65,13 +64,8 @@ def _pull_template_image(docker_image: str, docker_image_tag: str, expected_dige
 
 
 def _free_bytes_for_an_image() -> int:
-    # Docker's data root can be another filesystem than "/": a pull needs the room there too.
-    # That root is a host path; in the executor container (pid: host) the host is under /proc/1/root.
-    free = psutil.disk_usage('/').free
     info = subprocess.run(['docker', 'info', '--format', '{{.DockerRootDir}}'], capture_output=True, text=True)
-    root = info.stdout.strip() if info.returncode == 0 else ''
-    seen = next((p for p in ('/proc/1/root' + root, root) if root.startswith('/') and os.path.isdir(p)), None)
-    return min(free, psutil.disk_usage(seen).free) if seen else free
+    return free_bytes_for_an_image(info.stdout.strip() if info.returncode == 0 else None)
 
 
 def _remove_other_tags(docker_image: str, docker_image_tag: str) -> None:

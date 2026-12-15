@@ -32,6 +32,7 @@ import pynvml
 from core.config import settings
 from core.logger import get_logger
 from services.cache_prefetch_state import STATE_PATH, CachePrefetchState, Outcome
+from services.disk_space import HOST_ROOT, free_bytes_for_an_image
 from services.pre_pull_service import STREAM_READ_TIMEOUT_SECONDS, PrePuller, _remove_ref, rental_activity
 from services.pull_lock import cache_pull_lock
 from services.dial import trusted_session
@@ -184,6 +185,35 @@ async def _cleanup_old_tags(
     return error
 
 
+def _free_bytes_for_an_image(client: "docker.DockerClient") -> int:
+    try:
+        docker_root = client.info().get("DockerRootDir")
+    except Exception as e:
+        logger.warning(f"Could not read Docker's data root: {e}")
+        docker_root = None
+    return free_bytes_for_an_image(docker_root)
+
+
+async def _make_room(
+    client: "docker.DockerClient",
+    repository: str,
+    keep_tag: str,
+    keep_tags: frozenset[str],
+    state: CachePrefetchState,
+) -> bool:
+    """Remove the repository's other tags to make room for ``keep_tag``; True when it tried.
+
+    Idle only, as the prune: a rental being created may have just found one of them locally.
+    """
+    busy = await asyncio.to_thread(rental_activity, client)
+    if busy:
+        logger.info(f"Disk short for {repository}:{keep_tag} but node busy ({busy}); old tags kept")
+        return False
+    cleanup_error = await _cleanup_old_tags(client, repository, keep_tag, keep_tags)
+    state.note_cleanup_error(f"{repository}:{keep_tag}", cleanup_error)
+    return True
+
+
 async def _ensure_template(
     client: "docker.DockerClient",
     data: dict,
@@ -247,13 +277,12 @@ async def _ensure_template(
     # Ensure enough disk headroom before pulling.
     if docker_image_size:
         required_space = int(docker_image_size * MIN_DISK_SPACE_MULTIPLIER)
-        available_space = psutil.disk_usage("/").free
+        available_space = await asyncio.to_thread(_free_bytes_for_an_image, client)
         if available_space < required_space:
             # The previous default normally goes only after the new one is pulled (below), so a
             # switch back finds it still here; it goes first only when the new one cannot fit beside it.
-            cleanup_error = await _cleanup_old_tags(client, docker_image, docker_image_tag, keep_tags)
-            state.note_cleanup_error(image_ref, cleanup_error)
-            available_space = psutil.disk_usage("/").free
+            if await _make_room(client, docker_image, docker_image_tag, keep_tags, state):
+                available_space = await asyncio.to_thread(_free_bytes_for_an_image, client)
         state.note_disk(image_ref, required_space, available_space)
         if available_space < required_space:
             logger.warning(
@@ -293,15 +322,15 @@ async def _ensure_template(
             # off, and DAH-2470 must not change that.
             state.note_pull_error(image_ref, e)
             state.record_image_outcome(image_ref, Outcome.PULL_FAILED, error=e)
+            if "no space left on device" in str(e).lower():
+                # the free-space read missed the disk the pull fills: free it for the next try
+                await _make_room(client, docker_image, docker_image_tag, keep_tags, state)
             raise
         state.note_pull_ok(image_ref)
         state.record_image_outcome(image_ref, Outcome.PULL_OK)
 
     cleanup_error = await _cleanup_old_tags(client, docker_image, docker_image_tag, keep_tags)
     state.note_cleanup_error(image_ref, cleanup_error)
-
-
-HOST_ROOT = "/proc/1/root"
 
 
 def _containerd_roots() -> list[str]:

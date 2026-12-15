@@ -53,6 +53,7 @@ def node(tmp_path, monkeypatch):
     payloads = tmp_path / "validator-payloads"
     (payloads / "services").mkdir(parents=True)
     (payloads / "gpus_utility.py").write_text(_marker_script(tmp_path / "VALIDATOR_MONITOR", sleep=True))
+    (payloads / "services" / "disk_space.py").write_text("")
     (payloads / "services" / "pull_lock.py").write_text("")
     (payloads / "inspector_executor.py").write_text(_marker_script(tmp_path / "VALIDATOR_INSPECTOR"))
     (payloads / "verifyx_executor.py").write_text(_marker_script(tmp_path / "VALIDATOR_VERIFYX"))
