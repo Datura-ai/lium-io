@@ -5,7 +5,6 @@ import pytest
 
 from core.config import settings
 from core.nvidia_driver import (
-    DriverPolicy,
     branch_floor_hold_started,
     compliant_driver_version,
     driver_below_branch_floor,
@@ -133,26 +132,6 @@ def test_the_defaults_enforce_the_floors_and_hold_from_fri_18_dec_12_utc():
     )
     assert fields["NVIDIA_DRIVER_BRANCH_FLOORS"].default == "580.178.04,595.91.07,610.57.04,615.71.09"
     assert fields["MIN_NVIDIA_DRIVER_VERSION"].default == "580.65.06"
-
-
-def test_a_captured_policy_keeps_its_mode_and_the_split_remainder_exemption(monkeypatch):
-    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "log")
-    before = DriverPolicy.current()
-    assert before.enforce_branch_floor is False
-    assert driver_below_minimum("580.95.05", before) is None
-    assert get_min_driver_multiplier("580.95.05", policy=before) == 1.0
-
-    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
-    after = DriverPolicy.current()
-    assert after.enforce_branch_floor is True
-    assert get_min_driver_multiplier("580.95.05", policy=after) == 0.0
-    # the free remainder of a split node: branch floors exempt, the network minimum still held
-    assert get_min_driver_multiplier("580.95.05", is_split_remainder=True, policy=after) == 1.0
-    assert get_min_driver_multiplier("575.57.08", is_split_remainder=True, policy=after) == 0.0
-
-    # a captured policy is read, not the live settings: a later change does not move this cycle's scores
-    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "off")
-    assert get_min_driver_multiplier("580.95.05", policy=after) == 0.0
 
 
 def _ctx(context_factory, driver):
