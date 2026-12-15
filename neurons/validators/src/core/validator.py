@@ -359,6 +359,8 @@ class Validator:
 
     async def submit_live_weights(self) -> None:
         # the accumulator goes on chain as is; the backend learns the block it landed in
+        if not await self.settlement.prepare_live_submission():
+            return
         live_scores, live_cycle_ids = self.miner_scores, self.live_cycle_ids
         block_before = await self.settlement.current_block_or_none()
         accepted, block = await self.subtensor_client.set_weights(
