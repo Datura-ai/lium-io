@@ -4,6 +4,7 @@ import time
 from typing import Any
 
 import aiohttp
+import bittensor
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 # Short on purpose: rental key-submits refresh the snapshot between waves, and a node
 # registered after such a refresh is invisible to a wave that starts inside the TTL --
 # it then waits a whole extra 15-min cycle (DAH-2957). The wave itself still collapses
-# into one bulk request through the single-flight lock below.
+# into one bulk request through the shared refresh task below.
 SNAPSHOT_TTL_SECONDS = 30
 FAILED_REFRESH_RETRY_SECONDS = 30
 BULK_FETCH_TIMEOUT_SECONDS = 15
@@ -35,14 +36,16 @@ class MinerPortalAPI:
     _snapshot: dict[str, list[dict[str, Any]]] = {}
     _snapshot_fetched_at: float | None = None
     _last_refresh_attempt_at: float | None = None
-    _refresh_lock: asyncio.Lock = asyncio.Lock()
+    _refresh_task: asyncio.Task[dict[str, list[dict[str, Any]]]] | None = None
 
     @classmethod
     async def fetch_executors(
-        cls, miner_hotkey: str, executor_id: str | None
+        cls, miner_hotkey: str, executor_id: str | None, signer: bittensor.Keypair | None = None
     ) -> list[dict[str, Any]]:
         # serve one miner's executors from the shared snapshot, refreshing it when stale
-        snapshot = await cls._get_snapshot()
+        snapshot = await cls._get_snapshot(signer)
+        if cls._snapshot_fetched_at is None:
+            raise RuntimeError("Executor snapshot unavailable")
         executors = snapshot.get(miner_hotkey, [])
         if executor_id:
             # case-insensitive: the replaced DB-side filter compared UUIDs, not strings
@@ -58,106 +61,106 @@ class MinerPortalAPI:
         )
 
     @classmethod
-    async def _get_snapshot(cls) -> dict[str, list[dict[str, Any]]]:
-        # single-flight refresh: the first caller past TTL fetches, the rest await it
+    async def _get_snapshot(cls, signer: bittensor.Keypair | None) -> dict[str, list[dict[str, Any]]]:
+        # A short removal deadline must not cancel the refresh needed by a concurrent upload.
         if cls._is_fresh():
             return cls._snapshot
+        if cls._refresh_task is None or cls._refresh_task.done():
+            cls._refresh_task = asyncio.create_task(cls._refresh_snapshot(signer))
+        return await asyncio.shield(cls._refresh_task)
 
-        async with cls._refresh_lock:
-            if cls._is_fresh():
-                return cls._snapshot
-            # after a failed refresh, don't hammer the portal on every call; None means
-            # never attempted - monotonic counts from host boot, so a 0.0 sentinel would
-            # silently swallow the very first refresh on a freshly booted host
-            if (
-                cls._last_refresh_attempt_at is not None
-                and time.monotonic() - cls._last_refresh_attempt_at < FAILED_REFRESH_RETRY_SECONDS
-            ):
-                return cls._snapshot
-            cls._last_refresh_attempt_at = time.monotonic()
+    @classmethod
+    async def _refresh_snapshot(cls, signer: bittensor.Keypair | None) -> dict[str, list[dict[str, Any]]]:
+        # after a failed refresh, don't hammer the portal on every call; None means
+        # never attempted - monotonic counts from host boot, so a 0.0 sentinel would
+        # silently swallow the very first refresh on a freshly booted host
+        if (
+            cls._last_refresh_attempt_at is not None
+            and time.monotonic() - cls._last_refresh_attempt_at < FAILED_REFRESH_RETRY_SECONDS
+        ):
+            return cls._snapshot
+        cls._last_refresh_attempt_at = time.monotonic()
 
-            try:
-                snapshot = await cls._fetch_bulk_snapshot()
-            except asyncio.CancelledError:
-                # bypasses `except Exception`; without this log a cancelled refresh
-                # (validator dropped the connection mid-fetch) would leave no trace
-                logger.warning(
-                    _m("Executor snapshot refresh cancelled mid-fetch", extra=get_extra_info({}))
-                )
-                raise
-            except Exception as e:
-                had_snapshot = cls._snapshot_fetched_at is not None
-                logger.error(
-                    _m(
-                        "Failed to refresh executor snapshot from portal - serving stale snapshot"
-                        if had_snapshot
-                        else "No executor snapshot available and portal refresh failed"
-                        " - serving EMPTY executor list for ALL miners",
-                        extra=get_extra_info(
-                            {
-                                "url": cls._bulk_snapshot_url(),
-                                "error": str(e),
-                                "error_type": type(e).__name__,
-                                "stale_hotkeys": len(cls._snapshot),
-                                "stale_age_seconds": int(
-                                    time.monotonic() - cls._snapshot_fetched_at
-                                )
-                                if cls._snapshot_fetched_at is not None
-                                else None,
-                            }
-                        ),
-                    ),
-                    exc_info=True,
-                )
-                return cls._snapshot
-
-            if not snapshot and cls._snapshot:
-                # a sudden "no opted-in miners at all" is far more likely a portal bug than
-                # a real mass opt-out; replacing the snapshot would zero every fleet
-                logger.warning(
-                    _m(
-                        "Portal returned an empty bulk snapshot while a populated one exists"
-                        " - keeping the previous snapshot",
-                        extra=get_extra_info(
-                            {
-                                "previous_hotkeys": len(cls._snapshot),
-                                "stale_age_seconds": int(
-                                    time.monotonic() - cls._snapshot_fetched_at
-                                )
-                                if cls._snapshot_fetched_at is not None
-                                else None,
-                            }
-                        ),
-                    )
-                )
-                cls._snapshot_fetched_at = time.monotonic()
-                return cls._snapshot
-
-            cls._snapshot = snapshot
-            cls._snapshot_fetched_at = time.monotonic()
-            logger.info(
+        try:
+            snapshot = await cls._fetch_bulk_snapshot(signer)
+        except asyncio.CancelledError:
+            logger.warning(
+                _m("Executor snapshot refresh cancelled mid-fetch", extra=get_extra_info({}))
+            )
+            raise
+        except Exception as e:
+            had_snapshot = cls._snapshot_fetched_at is not None
+            logger.error(
                 _m(
-                    "Refreshed executor snapshot from portal",
+                    "Failed to refresh executor snapshot from portal - serving stale snapshot"
+                    if had_snapshot
+                    else "No executor snapshot available and portal refresh failed",
                     extra=get_extra_info(
                         {
-                            "hotkeys": len(snapshot),
-                            "executors": sum(len(v) for v in snapshot.values()),
+                            "url": cls._bulk_snapshot_url(),
+                            "error": str(e),
+                            "error_type": type(e).__name__,
+                            "stale_hotkeys": len(cls._snapshot),
+                            "stale_age_seconds": int(
+                                time.monotonic() - cls._snapshot_fetched_at
+                            )
+                            if cls._snapshot_fetched_at is not None
+                            else None,
+                        }
+                    ),
+                ),
+                exc_info=True,
+            )
+            return cls._snapshot
+
+        if not snapshot and cls._snapshot:
+            # a sudden "no opted-in miners at all" is far more likely a portal bug than
+            # a real mass opt-out; replacing the snapshot would zero every fleet
+            logger.warning(
+                _m(
+                    "Portal returned an empty bulk snapshot while a populated one exists"
+                    " - keeping the previous snapshot",
+                    extra=get_extra_info(
+                        {
+                            "previous_hotkeys": len(cls._snapshot),
+                            "stale_age_seconds": int(
+                                time.monotonic() - cls._snapshot_fetched_at
+                            )
+                            if cls._snapshot_fetched_at is not None
+                            else None,
                         }
                     ),
                 )
             )
+            cls._snapshot_fetched_at = time.monotonic()
             return cls._snapshot
+
+        cls._snapshot = snapshot
+        cls._snapshot_fetched_at = time.monotonic()
+        logger.info(
+            _m(
+                "Refreshed executor snapshot from portal",
+                extra=get_extra_info(
+                    {
+                        "refresh_ms": round((cls._snapshot_fetched_at - cls._last_refresh_attempt_at) * 1000, 2),
+                        "hotkeys": len(snapshot),
+                        "executors": sum(len(v) for v in snapshot.values()),
+                    }
+                ),
+            )
+        )
+        return cls._snapshot
 
     @classmethod
     def _bulk_snapshot_url(cls) -> str:
         return f"{settings.MINER_PORTAL_API_URL}/miners/executors"
 
     @classmethod
-    async def _fetch_bulk_snapshot(cls) -> dict[str, list[dict[str, Any]]]:
+    async def _fetch_bulk_snapshot(cls, signer: bittensor.Keypair | None = None) -> dict[str, list[dict[str, Any]]]:
         # one portal request for every opted-in miner's executors, grouped by hotkey
         api_url = cls._bulk_snapshot_url()
 
-        keypair = settings.get_bittensor_wallet().get_hotkey()
+        keypair = signer if signer is not None else settings.get_bittensor_wallet().get_hotkey()
         auth = AuthenticateRequest.from_keypair(keypair)
         headers = {
             "hotkey": auth.payload.miner_hotkey,

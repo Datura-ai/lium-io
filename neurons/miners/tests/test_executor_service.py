@@ -47,9 +47,7 @@ def miner_keypair():
 @pytest.fixture
 def executor_service(miner_keypair, monkeypatch):
     """ExecutorService with mocked DAO and wallet — no real DB or wallet needed."""
-    service = ExecutorService.__new__(ExecutorService)
-    service.executor_dao = MagicMock()
-    service.ssh_service = MagicMock()
+    service = ExecutorService(MagicMock(), MagicMock())
 
     # Replace settings in executor_service with a mock (Pydantic Settings does not allow
     # setattr of non-fields like get_bittensor_wallet).
@@ -680,8 +678,7 @@ def test_an_update_writes_only_the_fields_the_portal_sent(tmp_path, messages, ex
         session.add(Executor(uuid=node_id, address="10.0.0.1", port=22, validator="5MinerValidator", price_per_gpu=3.0))
         session.commit()
     with Session(engine) as session:
-        service = ExecutorService.__new__(ExecutorService)
-        service.executor_dao = ExecutorDao(session)
+        service = ExecutorService(ExecutorDao(session), MagicMock())
 
         for fields in messages:
             sent = UpdateExecutorRequest.model_validate_json(

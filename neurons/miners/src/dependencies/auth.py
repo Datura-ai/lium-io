@@ -9,11 +9,21 @@ from datura.requests.validator_requests import SimpleValidatorRequest
 from fastapi import Depends, Header, HTTPException, status
 
 from core import config as core_config
+from core.utils import _m
+from dependencies.signer import get_central_signer
 from services.validator_service import ValidatorService
 
 logger = logging.getLogger(__name__)
 
 AUTH_MESSAGE_MAX_AGE = 10  # Maximum age of authentication message in seconds
+
+
+async def _central_validator_service() -> ValidatorService:
+    # Central requests read the in-memory trust set without a database session.
+    return ValidatorService(validator_dao=None)
+
+
+validator_dependency = _central_validator_service if core_config.settings.CENTRAL_MODE else ValidatorService
 
 
 async def verify_validator_signature(
@@ -61,7 +71,7 @@ async def verify_validator_auth_from_headers(
     x_miner_hotkey: Annotated[str, Header(alias="X-Miner-Hotkey")],
     x_timestamp: Annotated[int, Header(alias="X-Timestamp")],
     x_signature: Annotated[str, Header(alias="X-Signature")],
-    validator_service: Annotated[ValidatorService, Depends(ValidatorService)],
+    validator_service: Annotated[ValidatorService, Depends(validator_dependency)],
 ) -> str:
     """Verify validator authentication from headers (REST API).
     
@@ -111,6 +121,13 @@ async def verify_validator_auth_from_headers(
     max_age_ms = AUTH_MESSAGE_MAX_AGE * 1000
 
     # Symmetric window: AUTH_MESSAGE_MAX_AGE seconds either way, for small clock differences between servers
+    age_ms = now_ms - timestamp_ms
+    if abs(age_ms) > max_age_ms:
+        logger.warning(_m("validator_timestamp_rejected", {
+            "status": 401,
+            "reason": "stale" if age_ms > 0 else "future",
+            "age_ms": age_ms if abs(age_ms) <= 86_400_000 else None,
+        }))
     if timestamp_ms < now_ms - max_age_ms:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -177,6 +194,7 @@ async def verify_validator_auth_from_headers(
             detail=f"Signature verification error: {str(e)}"
         )
     
+    logger.info(_m("validator_authenticated", {"age_ms": age_ms}))
     return validator_hotkey
 
 
@@ -217,11 +235,12 @@ ACCEPT_UNBOUND_SIGNATURES = True
 
 async def verify_simple_validator_signature(
     request: SimpleValidatorRequest,
-    validator_service: Annotated[ValidatorService, Depends(ValidatorService)],
+    validator_service: Annotated[ValidatorService, Depends(validator_dependency)],
     x_validator_hotkey: Annotated[str | None, Header(alias="X-Validator-Hotkey")] = None,
     x_miner_hotkey: Annotated[str | None, Header(alias="X-Miner-Hotkey")] = None,
     x_timestamp: Annotated[int | None, Header(alias="X-Timestamp")] = None,
     x_signature: Annotated[str | None, Header(alias="X-Signature")] = None,
+    signer: Annotated[bittensor.Keypair | None, Depends(get_central_signer)] = None,
 ) -> str:
     """Verify simple validator signature and return validator_hotkey if valid.
 
@@ -247,7 +266,8 @@ async def verify_simple_validator_signature(
             if None in (x_validator_hotkey, x_miner_hotkey, x_timestamp) or x_validator_hotkey != validator_hotkey:
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incomplete signed headers")
             # /executors returns this wallet's list, also in CENTRAL_MODE (where the header check skips the miner)
-            own_hotkey = core_config.settings.get_bittensor_wallet().get_hotkey().ss58_address
+            keypair = signer if signer is not None else core_config.settings.get_bittensor_wallet().get_hotkey()
+            own_hotkey = keypair.ss58_address
             if x_miner_hotkey != own_hotkey:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Authentication names another miner")
             return await verify_validator_auth_from_headers(
