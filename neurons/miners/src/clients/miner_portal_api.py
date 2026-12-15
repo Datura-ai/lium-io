@@ -4,6 +4,7 @@ import time
 from typing import Any
 
 import aiohttp
+import bittensor
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -39,10 +40,10 @@ class MinerPortalAPI:
 
     @classmethod
     async def fetch_executors(
-        cls, miner_hotkey: str, executor_id: str | None
+        cls, miner_hotkey: str, executor_id: str | None, signer: bittensor.Keypair | None = None
     ) -> list[dict[str, Any]]:
         # serve one miner's executors from the shared snapshot, refreshing it when stale
-        snapshot = await cls._get_snapshot()
+        snapshot = await cls._get_snapshot(signer)
         executors = snapshot.get(miner_hotkey, [])
         if executor_id:
             # case-insensitive: the replaced DB-side filter compared UUIDs, not strings
@@ -58,7 +59,7 @@ class MinerPortalAPI:
         )
 
     @classmethod
-    async def _get_snapshot(cls) -> dict[str, list[dict[str, Any]]]:
+    async def _get_snapshot(cls, signer: bittensor.Keypair | None = None) -> dict[str, list[dict[str, Any]]]:
         # single-flight refresh: the first caller past TTL fetches, the rest await it
         if cls._is_fresh():
             return cls._snapshot
@@ -77,7 +78,7 @@ class MinerPortalAPI:
             cls._last_refresh_attempt_at = time.monotonic()
 
             try:
-                snapshot = await cls._fetch_bulk_snapshot()
+                snapshot = await cls._fetch_bulk_snapshot(signer)
             except asyncio.CancelledError:
                 # bypasses `except Exception`; without this log a cancelled refresh
                 # (validator dropped the connection mid-fetch) would leave no trace
@@ -153,11 +154,11 @@ class MinerPortalAPI:
         return f"{settings.MINER_PORTAL_API_URL}/miners/executors"
 
     @classmethod
-    async def _fetch_bulk_snapshot(cls) -> dict[str, list[dict[str, Any]]]:
+    async def _fetch_bulk_snapshot(cls, signer: bittensor.Keypair | None = None) -> dict[str, list[dict[str, Any]]]:
         # one portal request for every opted-in miner's executors, grouped by hotkey
         api_url = cls._bulk_snapshot_url()
 
-        keypair = settings.get_bittensor_wallet().get_hotkey()
+        keypair = signer if signer is not None else settings.get_bittensor_wallet().get_hotkey()
         auth = AuthenticateRequest.from_keypair(keypair)
         headers = {
             "hotkey": auth.payload.miner_hotkey,
