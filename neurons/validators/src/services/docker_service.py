@@ -2927,7 +2927,18 @@ class _EditSwap:
             remove = f"/usr/bin/docker rm -fv {shlex.quote(self.replacement_id)}"
             removed = await self._run(remove)
             if removed.exit_status != 0 and "no such container" not in (removed.stderr or "").lower():
-                await self._run(remove)
+                retry = await self._run(remove)
+                if retry.exit_status != 0:
+                    logger.warning(
+                        _m(
+                            "Failed edit replacement removal failed twice",
+                            extra=get_extra_info({
+                                **self.default_extra,
+                                "first_error": (removed.stderr or "").strip()[:512],
+                                "error": (retry.stderr or "").strip()[:512],
+                            }),
+                        )
+                    )
         elif not self.name_held_by_other:
             await self._run(f"/usr/bin/docker rm -fv {q_name} 2>/dev/null || true")
         error: str | None = None

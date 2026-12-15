@@ -3112,7 +3112,7 @@ def _restore_whose_start_fails(failing_start):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("occupied", [False, True])
-async def test_failed_edit_retries_only_its_replacement_before_rename(occupied):
+async def test_failed_edit_retries_only_its_replacement_before_rename(occupied, monkeypatch):
     from services.docker_service import _EditSwap
 
     swap = _EditSwap(_ssh_recording(), "pod_abc", {})
@@ -3124,14 +3124,21 @@ async def test_failed_edit_retries_only_its_replacement_before_rename(occupied):
     async def run(command):
         attempts.append(command)
         if command.startswith("/usr/bin/docker rm"):
-            return _ssh_result(exit_status=int(len(attempts) == 1 or occupied))
+            return _ssh_result(exit_status=int(len(attempts) == 1 or occupied), stderr=f"refusal {len(attempts)}")
         if command.startswith("/usr/bin/docker rename"):
             return _ssh_result(exit_status=int(occupied), stderr="name in use" if occupied else "")
         return _ssh_result()
 
     swap._run = run
+    warning = Mock()
+    monkeypatch.setattr("services.docker_service.logger.warning", warning)
     await swap.restore()
 
+    if occupied:
+        assert warning.call_args.args[0].extra["first_error"] == "refusal 1"
+        assert warning.call_args.args[0].extra["error"] == "refusal 2"
+    else:
+        assert all("first_error" not in call.args[0].extra for call in warning.call_args_list)
     assert attempts[:3] == [removed, removed, f"/usr/bin/docker rename {swap.parked_name} pod_abc"]
     assert [cmd for cmd in attempts if "docker rm" in cmd] == [removed, removed]
     assert bool(swap.undo_error) == occupied
