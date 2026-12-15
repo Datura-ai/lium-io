@@ -1211,6 +1211,26 @@ class SubtensorClient:
             instance.set_subtensor()
         return cls._subtensor
 
+    def get_miner_alpha_per_block(self) -> float:
+        # Read both inputs at one block so a split change cannot mix chain states.
+        node = self.get_node()
+        block_hash = node.get_chain_head()
+        if not block_hash:
+            raise ValueError("Missing chain head for miner allocation")
+        weights = node.query("SubtensorModule", "SubnetEmissionWeights", [self.netuid], block_hash=block_hash).value
+        issuance_rao = node.query("SubtensorModule", "SubnetAlphaOutEmission", [self.netuid], block_hash=block_hash).value
+
+        u64_max = (1 << 64) - 1
+        if not isinstance(weights, list) or len(weights) != 5 or any(
+            not isinstance(weight, int) or isinstance(weight, bool) or not 0 <= weight <= u64_max for weight in weights
+        ):
+            raise ValueError("Expected five unsigned 64-bit subnet emission weights")
+        # Burn, recycle, owner, validator, miner. Gamma can receive a separate share.
+        miner_weight = weights[4]
+        if not miner_weight or not isinstance(issuance_rao, int) or isinstance(issuance_rao, bool) or issuance_rao <= 0:
+            raise ValueError("Miner weight and alpha issuance must be positive")
+        return (miner_weight / u64_max) * (issuance_rao / 1_000_000_000)
+
     def get_alpha_rate(self) -> float:
         # `subtensor.get_subnet_price()` reads the `Swap.AlphaSqrtPrice` storage item,
         # which the finney runtime removed when the `Swap` pallet was migrated to a new
