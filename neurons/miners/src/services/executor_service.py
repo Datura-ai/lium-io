@@ -167,14 +167,24 @@ async def _read_capped(response: aiohttp.ClientResponse, limit: int = MAX_EXECUT
     return bytes(body)
 
 
-async def _executor_own_hotkey(session, executor: Executor, deadline: float) -> str | None:
+class PortalExecutor(pydantic.BaseModel):
+    """Read-only roster entry. Portal lookups never need SQLAlchemy session tracking."""
+
+    uuid: UUID
+    address: str
+    port: int
+    validator: str
+    price_per_gpu: float | None = None
+
+
+async def _executor_own_hotkey(session, executor: Executor | PortalExecutor, deadline: float) -> str | None:
     async with _identity_slots:
         if time.monotonic() >= deadline:
             return None
         return await _read_identity(session, executor, deadline)
 
 
-async def _read_identity(session: aiohttp.ClientSession, executor: Executor, deadline: float) -> str | None:  # type only  # noqa: TID251
+async def _read_identity(session: aiohttp.ClientSession, executor: Executor | PortalExecutor, deadline: float) -> str | None:  # type only  # noqa: TID251
     """The miner hotkey the executor says it is set up for (its public /miner-identity), None when it does not answer.
 
     Not trusted for anything but picking which owner signature to relay: the executor checks that signature against its
@@ -202,18 +212,27 @@ _executor_own_hotkeys: dict[str, str] = {}
 _identity_reads: set[asyncio.Task] = set()
 
 
-async def _learn_own_hotkey(executor: Executor, operation: "_KeyOperation | None", deadline: float) -> None:
-    async with (nullcontext(operation.session) if operation else executor_session()) as session:
-        own = await _executor_own_hotkey(session, executor, deadline)
-    if own:
-        _executor_own_hotkeys[str(executor.uuid)] = own
+async def _learn_own_hotkey(executor: Executor | PortalExecutor, deadline: float) -> None:
+    # Discovery may outlive a fast upload. Open its session only once a slot is available.
+    try:
+        async with asyncio.timeout_at(deadline), _identity_slots:
+            if time.monotonic() >= deadline:
+                return
+            async with executor_session() as session:
+                own = await _read_identity(session, executor, deadline)
+            if own:
+                _executor_own_hotkeys.setdefault(str(executor.uuid), own)
+    except TimeoutError:
+        return
 
 
-def _learn_own_hotkey_later(executor: Executor, operation: "_KeyOperation | None", deadline: float) -> None:
-    reads = operation.identity_reads if operation else _identity_reads
-    task = asyncio.create_task(_learn_own_hotkey(executor, operation, deadline))
-    reads.add(task)
-    task.add_done_callback(reads.discard)
+def _learn_own_hotkey_later(executor: Executor | PortalExecutor, operation: "_KeyOperation | None", deadline: float) -> None:
+    task = asyncio.create_task(_learn_own_hotkey(executor, deadline))
+    _identity_reads.add(task)
+    task.add_done_callback(_identity_reads.discard)
+    if operation:
+        operation.identity_reads.add(task)
+        task.add_done_callback(operation.identity_reads.discard)
 
 
 @dataclass
@@ -453,7 +472,7 @@ class ExecutorService:
         self, validator_hotkey: str, miner_hotkey: str, executor_id: Optional[str] = None,
         host_keys: dict[str, str] | None = None,
         node_accounts: dict[str, dict] | None = None,
-    ) -> list[Executor]:
+    ) -> list[Executor | PortalExecutor]:
         """`host_keys`, when given, is filled (central mode) with each node's SSH host key as the portal recorded it
         at registration, by executor id, from the same portal read as the list (DAH-5729). `node_accounts` likewise
         gets the hotkeys and account claim the portal checked the node against (`node_hotkeys`, `account_claim`,
@@ -472,7 +491,7 @@ class ExecutorService:
         )
 
         # Expected fields per executor from portal: uuid, validator, address, port, price_per_gpu
-        result: list[Executor] = []
+        roster: list[Executor | PortalExecutor] = []
         for item in portal_rows:
             try:
                 if item.get("validator_hotkey") not in served_keys:
@@ -486,8 +505,8 @@ class ExecutorService:
                         "hotkeys": [str(h) for h in item["node_hotkeys"]],
                         "claim": item.get("account_claim") or None,
                     }
-                result.append(
-                    Executor(
+                roster.append(
+                    PortalExecutor(
                         uuid=uuid,
                         validator=item.get("validator_hotkey"),
                         address=item.get("executor_ip_address"),
@@ -503,10 +522,10 @@ class ExecutorService:
                     )
                 )
 
-        return result
+        return roster
 
     async def send_pubkey_to_executor(
-        self, executor: Executor, pubkey: str, validator_signature: str,
+        self, executor: Executor | PortalExecutor, pubkey: str, validator_signature: str,
         nonce: str | None = None,
         miner_hotkey: str | None = None,
         validator_miner_signature: str | None = None,
@@ -663,7 +682,7 @@ class ExecutorService:
         return None
 
     async def remove_pubkey_from_executor(
-        self, executor: Executor, pubkey: str, validator_signature: str,
+        self, executor: Executor | PortalExecutor, pubkey: str, validator_signature: str,
         operation: _KeyOperation | None = None, deadline: float | None = None,
     ) -> bool:
         """Ask the executor to remove the pubkey.
@@ -734,7 +753,7 @@ class ExecutorService:
 
     async def _run_key_requests(
         self,
-        executors: list[Executor],
+        executors: list[Executor | PortalExecutor],
         pubkey: bytes,
         validator_signature: str,
         request: Callable[..., Coroutine],
@@ -760,6 +779,7 @@ class ExecutorService:
                     session, self._sign_pubkey(key), _targeted_slots if targeted else _bulk_slots
                 )
             signed = time.monotonic()
+            completed = False
             try:
                 for index, executor in enumerate(executors):
                     if central and index and index % 1536 == 0:
@@ -772,9 +792,10 @@ class ExecutorService:
                 if tasks:
                     timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
                     await asyncio.wait(tasks, timeout=timeout)
+                completed = len(tasks) == len(executors) and all(task.done() for task in tasks)
             finally:
                 pending = [task for task in tasks if not task.done()]
-                if operation:
+                if operation and not completed:
                     pending.extend(operation.identity_reads)
                 for task in pending:
                     task.cancel()
@@ -909,19 +930,32 @@ class ExecutorService:
         Raises:
             LookupError: no executor matched, so nothing could confirm a removal.
         """
-        deadline = _deadline(REMOVE_SSH_KEY_BUDGET_SECONDS, requested_at, received_at) if settings.CENTRAL_MODE else None
+        # The entire removal budget fits inside the allowed clock skew. Authentication checks
+        # signed age, but the local clock alone can measure how long cleanup has already waited.
+        deadline = _deadline(REMOVE_SSH_KEY_BUDGET_SECONDS, None, received_at) if settings.CENTRAL_MODE else None
+        started = time.monotonic()
         async with _lookup_budget(deadline):
             executors = await self.get_executors_for_validator(validator_hotkey, miner_hotkey, executor_id)
+        lookup_ms = round((time.monotonic() - started) * 1000)
         if not executors:
             raise LookupError(f"no executor found to remove the key from (executor_id={executor_id})")
         tasks = await self._run_key_requests(
             executors, pubkey, validator_signature, self.remove_pubkey_from_executor, deadline, bool(executor_id)
         )
-        return [
+        unconfirmed = [
             str(executor.uuid) for index, executor in enumerate(executors)
             if index >= len(tasks) or tasks[index].cancelled() or tasks[index].exception()
             or tasks[index].result() is not True
         ]
+
+        if settings.CENTRAL_MODE:
+            logger.info(_m("Executor cleanup", extra=get_extra_info({
+                "lookup_ms": lookup_ms,
+                "signed_age_ms": round((time.time() - requested_at) * 1000) if requested_at is not None else None,
+                "executors": len(executors),
+                "unconfirmed": len(unconfirmed),
+            })))
+        return unconfirmed
 
     async def get_pod_logs(
         self, validator_hotkey: str, miner_hotkey: str, executor_id: str, container_name: str

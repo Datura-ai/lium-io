@@ -400,3 +400,54 @@ async def test_connection_retry_needs_room_for_delay_and_minimum_attempt(central
     assert len(registration.accepted) == expected_attempts - 1
     assert registration.refused == {}
     central.signer.sign.assert_called_once_with("key")
+
+
+@pytest.mark.parametrize("clock_offset", [-8, 8])
+async def test_authenticated_cleanup_still_runs_with_clock_skew(central, monkeypatch, clock_offset):
+    node, = _nodes(1)
+    central.get_executors_for_validator = AsyncMock(return_value=[node])
+    removed = []
+
+    @asynccontextmanager
+    async def post(session, url, **kwargs):
+        removed.append(url)
+        yield _answer()
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+    monkeypatch.setattr(es, "time", SimpleNamespace(time=lambda: 1_800_000_000, monotonic=time.monotonic))
+    unconfirmed = await central.deregister_pubkey(
+        "v", "m", b"key", "sig", requested_at=1_800_000_000 + clock_offset,
+        received_at=time.monotonic(),
+    )
+
+    assert unconfirmed == []
+    assert removed == [f"http://{node.address}:{node.port}/remove_ssh_key"]
+
+
+async def test_prompt_upload_can_learn_identity_after_reply(central, monkeypatch):
+    node, = _nodes(1)
+    central.get_executors_for_validator = AsyncMock(return_value=[node])
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def post(session, url, **kwargs):
+        yield _answer()
+
+    @asynccontextmanager
+    async def get(session, url, **kwargs):
+        await release.wait()
+        identity = {"nonce": kwargs["params"]["nonce"], "miner_hotkey": "owner"}
+        yield _answer(200, json.dumps(identity).encode())
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+    monkeypatch.setattr(aiohttp.ClientSession, "get", get)
+
+    async with asyncio.timeout(1):
+        registration = await central.register_pubkey(
+            "v", "m", b"key", "sig", owner_hotkey_signatures={"owner": "signed"}
+        )
+        release.set()
+        await asyncio.gather(*es._identity_reads)
+
+    assert len(registration.accepted) == 1
+    assert es._executor_own_hotkeys[str(node.uuid)] == "owner"
