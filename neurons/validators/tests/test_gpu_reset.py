@@ -1635,6 +1635,9 @@ class PendingRedis(FakeRedis):
     remove_unacked_container_created = RedisService.remove_unacked_container_created
     _remove_unacked_container_created_unless = RedisService._remove_unacked_container_created_unless
 
+    async def release_pending_pod_ports(self, executor_id, pod_id):  # no port claims in this fake
+        pass
+
 
 @pytest.mark.asyncio
 async def test_the_gpu_reset_mark_is_its_own_kind_of_pending_pod():
