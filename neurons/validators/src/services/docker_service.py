@@ -4082,6 +4082,10 @@ class SshSessionMayStillBeTakenError(Exception):
     only SSH session (MaxSessions=1): no further command goes on this connection, the rent fails."""
 
 
+class ChannelOpenUnanswered(SshSessionMayStillBeTakenError):
+    """The remote did not acknowledge the open, even after the late-answer grace period."""
+
+
 def _close_process_opened_late(opening: asyncio.Future) -> None:
     if not opening.cancelled() and opening.exception() is None:
         opening.result().close()
@@ -4117,7 +4121,7 @@ async def _run_closing_channel_on_timeout(
         done, _ = await asyncio.wait({opening}, timeout=timeout)
         if not done:
             opening.add_done_callback(_close_process_opened_late)
-            raise SshSessionMayStillBeTakenError(
+            raise ChannelOpenUnanswered(
                 f"channel open not answered within {2 * timeout} s"
             ) from None
         if opening.exception() is None:

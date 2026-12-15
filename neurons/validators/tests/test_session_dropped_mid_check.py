@@ -375,3 +375,38 @@ async def test_a_failed_reconnect_ends_the_run_on_the_transport_failure_whatever
     assert not ok and events[-1].reason_code == TRANSPORT
     assert [e.reason_code for e in events] == (["PORTS_OK", TRANSPORT] if outcome == "passes" else [TRANSPORT])
     assert len(calls) == 1 and not later.sessions
+
+
+@pytest.mark.parametrize("probe", ["host_pid_max", "host_ip_forward"])
+@pytest.mark.parametrize("second_stall", [False, True])
+async def test_stalled_channel_read_replaces_the_connection_at_most_once(monkeypatch, probe, second_stall):
+    import asyncio
+
+    from services.task.checks.host_ip_forward import HostIpForwardCheck
+    from services.task.checks.host_pid_max import HostPidMaxCheck
+    from tests.test_host_ip_forward_check import _ctx as host_context, _ssh as answering
+
+    monkeypatch.setattr(f"services.task.checks.{probe}.READ_TIMEOUT_SECONDS", 0.02)
+    pid = probe == "host_pid_max"
+    check = HostPidMaxCheck() if pid else HostIpForwardCheck()
+    pending = []
+
+    def stalled():
+        ssh = _session()
+        opening = asyncio.get_running_loop().create_future()
+        pending.append(opening)
+        ssh.create_process.return_value = opening
+        return ssh
+
+    old = stalled()
+    fresh = stalled() if second_stall else answering(0, "4194304" if pid else "1")
+    reconnect, calls = _reconnect([fresh])
+    try:
+        ok, events, _ = await Pipeline([check], _NullSink(), reconnect=reconnect).run(host_context(old))
+        assert len(calls) == 1
+        old.abort.assert_called_once()
+        assert ok is not second_stall
+        assert (events[-1].reason_code == TRANSPORT) is second_stall
+    finally:
+        for opening in pending:
+            opening.cancel()
