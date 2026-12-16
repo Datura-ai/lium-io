@@ -22,7 +22,7 @@ from ..inspector_verdict import (
     unmatched_pod_names,
 )
 from ..messages import InspectorMessages as Msg
-from ..messages import render_message
+from ..messages import TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
 from ..models import ValidationEvent
 from .task_time import task_seconds_left
@@ -137,21 +137,28 @@ class InspectorRentedCheck:
                     "state": replace(ctx.state, inspector_event=inspector_event),
                 },
             )
+        from services.docker_service import SshSessionMayStillBeTakenError
+
         warnings = _collector_start_warnings(report)
+        rented_pod_ids = [p.pod_id for p in rented_pods]
+        transport_error = None
+        try:
+            off_platform_names = await _off_platform_names(ctx, unmatched_pod_names(findings, rented_pod_ids), rented_pods)
+        except SshSessionMayStillBeTakenError as exc:
+            off_platform_names = set()
+            transport_error = str(exc)
         verdict = build_verdict(
             report,
             findings,
-            rented_pod_ids=[p.pod_id for p in rented_pods],
+            rented_pod_ids=rented_pod_ids,
             sensor_attested=sensor_attested,
-            off_platform_names=await _off_platform_names(
-                ctx, unmatched_pod_names(findings, [p.pod_id for p in rented_pods]), rented_pods
-            ),
+            off_platform_names=off_platform_names,
         )
         if verdict.provider_origin:
             # a finding seen while the canary failed or the collector was down or just started
             # does not show the sensor saw everything, so that cycle still counts as blind
             await _record_blind_streak(ctx, _sensor_outcome(report, warnings))
-            return self._record_provider_origin(
+            finding = self._record_provider_origin(
                 ctx,
                 verdict=verdict,
                 report=report,
@@ -160,6 +167,15 @@ class InspectorRentedCheck:
                 result=result,
                 extra=extra,
             )
+            if transport_error is None:
+                return finding
+            event = render_message(
+                TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={"executor_uuid": ctx.executor.uuid, "transport_error": transport_error},
+            )
+            return CheckResult(passed=False, fatal=True, event=event, extra_events=[finding.event], updates=finding.updates)
 
         clean_what: dict[str, Any] = {
             "summary": report.get("summary", {}),
@@ -321,23 +337,24 @@ async def _off_platform_names(ctx: Context, names: set[str], rented_pods: list[R
     validator recorded on the executor nor a pod the backend ever had here. Any missing, failed or unclear answer
     keeps the finding a provider finding, as without this check; past the first few names nothing more is asked.
     Bounded by the task's remaining time: a decision cut short is no answer, so the findings stay provider findings
-    and the pipeline goes on."""
+    and the pipeline goes on only if the SSH session is free."""
     if not names:
         return set()
     seconds = min(_OWNERSHIP_DECISION_SECONDS, task_seconds_left(ctx) - _LATER_CHECKS_RESERVE_SECONDS)
     if seconds < _MIN_OWNERSHIP_DECISION_SECONDS:
         return set()
+    deadline = asyncio.get_running_loop().time() + seconds
     try:
-        async with asyncio.timeout(seconds):
-            return await _never_lium_pods(ctx, names, rented_pods)
+        if not await _rented_pods_present(ctx, rented_pods, deadline):
+            return set()
+        async with asyncio.timeout_at(deadline):
+            return await _never_lium_pods(ctx, names)
     except TimeoutError:
         logger.warning(_m("INSPECTOR_OWNERSHIP_DECISION_TIMED_OUT", extra=get_extra_info(ctx.default_extra)))
         return set()
 
 
-async def _never_lium_pods(ctx: Context, names: set[str], rented_pods: list[RentedPod]) -> set[str]:
-    if not await _rented_pods_present(ctx, rented_pods):
-        return set()
+async def _never_lium_pods(ctx: Context, names: set[str]) -> set[str]:
     try:
         recorded = await ctx.services.redis.hgetall(f"{RENTAL_PROBE_PODS_PREFIX}{ctx.executor.uuid}") or {}
     except Exception:
@@ -361,27 +378,28 @@ async def _never_lium_pods(ctx: Context, names: set[str], rented_pods: list[Rent
     return never
 
 
-async def _rented_pods_present(ctx: Context, rented_pods: list[RentedPod]) -> bool:
+async def _rented_pods_present(ctx: Context, rented_pods: list[RentedPod], deadline: float) -> bool:
     """True only when `docker inspect` shows every rented pod's container under its own name and under the id the
     validator created it with. A pod with no recorded id, or an unclear answer, is not presence: a name alone can
     belong to a replacement container."""
+    from services.docker_service import SshSessionMayStillBeTakenError, _run_closing_channel_on_timeout
+
     for pod in rented_pods:
         name = pod.docker_container_name
-        if not pod.container_id:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if not pod.container_id or remaining < _MIN_OWNERSHIP_DECISION_SECONDS:
             return False
         try:
-            process = await ctx.ssh.create_process(
-                f"/usr/bin/docker inspect -f '{{{{.Id}}}} {{{{.Name}}}}' {shlex.quote(name)}"
+            # The helper budgets opening, waiting for the command and confirming closure separately.
+            result = await _run_closing_channel_on_timeout(
+                ctx.ssh,
+                f"/usr/bin/docker inspect -f '{{{{.Id}}}} {{{{.Name}}}}' {shlex.quote(name)}",
+                remaining / 3,
             )
+        except (SshSessionMayStillBeTakenError, TimeoutError):
+            raise
         except Exception:
             return False
-        try:
-            result = await process.wait()
-        except Exception:
-            return False
-        finally:
-            # a read cut short by the decision's bound must not leave its channel open on the shared connection
-            process.close()
         fields = str(result.stdout or "").split()
         if result.exit_status != 0 or len(fields) != 2 or fields[1] != f"/{name}":
             return False

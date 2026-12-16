@@ -14,6 +14,7 @@ from neurons.validators.src.services.inspector_validation_service import (
 from neurons.validators.src.services.task.checks import inspector as inspector_check
 from neurons.validators.src.services.task.checks.inspector import InspectorRentedCheck
 from neurons.validators.src.services.task.messages import InspectorMessages as Msg
+from neurons.validators.src.services.task.messages import TenantEnforcementMessages
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
     RentedExecutorsResponse,
@@ -341,6 +342,7 @@ def _ssh(presence: str) -> AsyncMock:
     ssh = AsyncMock()
     process = MagicMock()
     process.close = MagicMock()
+    process.wait_closed = AsyncMock()
     if presence == "unclear":
         process.wait = AsyncMock(side_effect=TimeoutError())
     elif presence == "stalled":
@@ -513,7 +515,7 @@ async def _never_answers(*_args, **_kwargs):
     await asyncio.Event().wait()
 
 
-@pytest.mark.parametrize("stalled", ["backend-lookup", "rented-pod-read"])
+@pytest.mark.parametrize("stalled", ["backend-lookup", "rented-pod-read", "rented-pod-open"])
 @pytest.mark.asyncio
 async def test_the_ownership_decision_ends_within_the_task_budget_and_keeps_the_finding(
     context_factory, monkeypatch, stalled
@@ -523,6 +525,12 @@ async def test_the_ownership_decision_ends_within_the_task_budget_and_keeps_the_
     )
     if stalled == "backend-lookup":
         services.backend.get_pod_existed_on_executor.side_effect = _never_answers
+    elif stalled == "rented-pod-open":
+        async def open_late(_command):
+            await asyncio.sleep(0.75)
+            return ctx.ssh.create_process.return_value
+
+        ctx.ssh.create_process.side_effect = open_late
     monkeypatch.setattr(
         inspector_check,
         "task_seconds_left",
@@ -532,13 +540,68 @@ async def test_the_ownership_decision_ends_within_the_task_budget_and_keeps_the_
 
     result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=5)
 
+    assert result.passed
     assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
     assert result.event.what_we_saw["verdict"]["off_platform_containers"] == []
-    if stalled == "rented-pod-read":
-        # the cut-short read's channel is closed, not left open on the shared connection
-        ctx.ssh.create_process.return_value.close.assert_called()
-    else:
+    if stalled == "backend-lookup":
         services.backend.get_pod_existed_on_executor.assert_awaited_once()
+    else:
+        process = ctx.ssh.create_process.return_value
+        process.close.assert_called_once()
+        process.wait_closed.assert_awaited_once()
+        services.backend.get_pod_existed_on_executor.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stalled", ["open", "close"])
+@pytest.mark.asyncio
+async def test_an_unconfirmed_ssh_session_stops_later_checks_and_keeps_the_finding(context_factory, monkeypatch, stalled):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", presence="stalled")
+    monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.5)
+    process = ctx.ssh.create_process.return_value
+    opened = asyncio.Event()
+    closed = asyncio.Event()
+    process.close.side_effect = closed.set
+    if stalled == "open":
+        async def open_late(_command):
+            await opened.wait()
+            return process
+
+        ctx.ssh.create_process.side_effect = open_late
+    else:
+        process.wait_closed.side_effect = _never_answers
+
+    result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=2)
+    opened.set()
+    await asyncio.wait_for(closed.wait(), timeout=1)
+
+    assert not result.passed and result.fatal
+    assert result.event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
+    assert result.extra_events[0].reason_code == Msg.MALICIOUS_FINDINGS.reason
+    assert result.updates["state"].inspector_event["outcome"] == "MALICIOUS"
+    process.close.assert_called_once()
+    services.backend.get_pod_existed_on_executor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_second_ssh_read_starts_below_the_minimum_ownership_budget(context_factory, monkeypatch):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}")
+    pods = ctx.state.rented_data.executors[ctx.executor.uuid].pods
+    pods.append(RentedPod(pod_id="pod-2", container_name="pod_pod-2", container_id="2345abcd"))
+    monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.1)
+    process = ctx.ssh.create_process.return_value
+
+    async def read_first():
+        await asyncio.sleep(0.2)
+        return process.wait.return_value
+
+    process.wait.side_effect = read_first
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.passed
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    ctx.ssh.create_process.assert_awaited_once()
+    services.backend.get_pod_existed_on_executor.assert_not_awaited()
 
 
 @pytest.mark.asyncio
