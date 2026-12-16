@@ -295,9 +295,10 @@ async def test_a_node_back_from_a_dropout_is_not_listed_until_the_load_test_has_
     probe = "not json" if case == "probe_error" else probe_stdout("ok")
     ctx, _, pipeline = _hold_then_load_test_pipeline(context_factory, redis, all_cards=all_cards, probe=probe)
 
-    filler = {"id": "filler"} if case == "filler" else None
-    with patch.object(post_rental_gpu_recheck, "get_filler_only_container", return_value=filler):
-        ok, events, _ = await pipeline.run(ctx)
+    if case == "filler":
+        # the snapshot lists a filler the fake host cannot remove, so it keeps holding VRAM
+        ctx.state.rented_data.filler_containers_by_executor[ctx.executor.uuid] = "filler"
+    ok, events, _ = await pipeline.run(ctx)
 
     assert not ok
     assert events[-1].reason_code == RecheckMsg.WAITING_AFTER_GPU_LOSS.reason
