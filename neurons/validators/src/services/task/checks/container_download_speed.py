@@ -117,6 +117,16 @@ class EndpointReading:
     error: str | None = None
     detail: str | None = None
     network: str | None = None
+    # an upload that did not send CAP_BYTES within FETCH_TIMEOUT_SECONDS: no rate was measured (mbps stays None)
+    unfinished: bool = False
+
+    @property
+    def judged_mbps(self) -> float | None:
+        """The rate the verdict judges: the measured one, or for an unfinished upload the most it could have run at.
+        Never stored or shown as a rate: an unfinished upload is reported as not finished."""
+        if self.unfinished and self.seconds is not None:
+            return CAP_BYTES * 8 / max(self.seconds, 0.01) / 1e6
+        return self.mbps
 
 
 class Judgement(NamedTuple):
@@ -177,9 +187,12 @@ def parse_download_speed(stdout: str) -> list[EndpointReading]:
             mbps = got * 8 / max(seconds, 0.01) / 1e6
             readings.append(EndpointReading(name, got, seconds, mbps))
         elif timed_out and name in _UPLOAD_NAMES:
-            # CAP_BYTES not sent in the time: the upload ran at most this fast, a slow reading, not an error
-            upper = CAP_BYTES * 8 / max(seconds, 0.01) / 1e6
-            readings.append(EndpointReading(name, 0, seconds, upper, detail="upper bound: the upload did not finish"))
+            # CAP_BYTES not sent in the time: a slow reading judged by its upper bound (judged_mbps), not an error
+            readings.append(
+                EndpointReading(
+                    name, 0, seconds, detail=f"the upload did not finish in {FETCH_TIMEOUT_SECONDS} s", unfinished=True
+                )
+            )
         elif timed_out:
             readings.append(EndpointReading(name, got, seconds, error="timeout", detail=detail))
         else:
@@ -207,11 +220,11 @@ async def validator_reaches(url: str) -> bool:
 
 
 def _is_slow(r: EndpointReading) -> bool:
-    if r.mbps is None:
+    if r.judged_mbps is None:
         return False
     if r.endpoint in _UPLOAD_NAMES:
-        return r.mbps < settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
-    return r.mbps < settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS
+        return r.judged_mbps < settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
+    return r.judged_mbps < settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS
 
 
 def _is_bad(r: EndpointReading) -> bool:
@@ -233,7 +246,7 @@ def _remediation(state: "_State") -> str:
 async def _record_fleet(ctx: Context, readings: list[EndpointReading], now: float) -> None:
     """This node's judged readings into each endpoint's fleet window, tagged with its hotkey."""
     for r in readings:
-        if r.mbps is None and not _is_bad(r):
+        if r.judged_mbps is None and not _is_bad(r):
             continue
         # JSON, so no field the miner reports can split an entry
         member = json.dumps([ctx.miner_hotkey, str(ctx.executor.uuid), round(now, 3), int(_is_bad(r))])
@@ -395,7 +408,7 @@ class ContainerDownloadSpeedCheck:
         readings = await self._measure(ctx)
         judgement = await self._judge(ctx, readings)
         failing, no_verdict = judgement.is_failing, judgement.has_no_verdict
-        unmeasured = [r for r in readings if r.mbps is None]
+        unmeasured = [r for r in readings if r.judged_mbps is None]
         upload_refused = no_verdict and all(r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in unmeasured)
         upload_http_errors = state.upload_http_errors_in_a_row + 1 if upload_refused else 0
         if upload_http_errors > UPLOAD_HTTP_ERROR_READINGS_HELD:
@@ -477,7 +490,7 @@ class ContainerDownloadSpeedCheck:
         # decides nothing, so an unmeasured one cannot hold a standing download failure either
         return Judgement(
             is_failing=False,
-            has_no_verdict=any(r.mbps is None and (enforced or r.endpoint not in _UPLOAD_NAMES) for r in readings),
+            has_no_verdict=any(r.judged_mbps is None and (enforced or r.endpoint not in _UPLOAD_NAMES) for r in readings),
             would_fail=() if enforced else tuple(bad),
         )
 
