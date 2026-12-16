@@ -17910,9 +17910,11 @@ class DockerService:
             logger.error(_m(f"{label}: executor not trusted", extra=get_extra_info({**default_extra, "error": str(exc)})))
             return failed(str(exc))
 
+        request_id = payload.request_id if kind == GPU_RESET_PENDING_KIND else None
         if kind:
             await self.redis_service.add_pending_pod(
-                payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind, gpu_uuids=gpu_uuids
+                payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind, gpu_uuids=gpu_uuids,
+                request_id=request_id,
             )
         report: _PodGpuReport | None = None
         try:
@@ -17937,7 +17939,7 @@ class DockerService:
                 if kind:
                     # only this operation's mark: the pod's create mark and saved report are not its to clear
                     await self.redis_service.remove_pending_pod(
-                        payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind, request_id=request_id
                     )
             except Exception as exc:
                 logger.warning(
@@ -18085,16 +18087,20 @@ class DockerService:
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
             # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
             try:
-                # Carry forward only the GPUs recorded when this pod's operation began.
                 marks = await self.redis_service.gpu_reset_marks(payload.miner_hotkey, payload.executor_id)
-                pending = next((mark for mark in marks if mark.get("pod_id") == payload.pod_id), None)
+                pending = next(
+                    (mark for mark in marks
+                     if mark.get("pod_id") == payload.pod_id and mark.get("request_id") == payload.request_id),
+                    None,
+                )
                 if pending and pending.get("gpu_uuids"):
                     await self.redis_service.mark_gpu_reset_recent(
                         payload.miner_hotkey, payload.executor_id, payload.pod_id, pending["gpu_uuids"],
                         RECENT_RENTER_GPU_RESET_SECONDS,
                     )
                 await self.redis_service.remove_pending_pod(
-                    payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND
+                    payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND,
+                    request_id=payload.request_id,
                 )
             except Exception as exc:
                 logger.warning(

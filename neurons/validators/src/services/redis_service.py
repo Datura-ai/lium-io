@@ -1337,6 +1337,7 @@ class RedisService:
         command_id: str = "",
         synthetic_probe: bool = False,
         is_filler_create: bool = False,
+        request_id: str | None = None,
     ):
         now = int(time.time())
         # a renter's pod being created: the validation cycle on the node stops its GPU and network tests for it
@@ -1353,6 +1354,8 @@ class RedisService:
             item["gpu_uuids"] = list(gpu_uuids)
         if command_id:
             item["command_id"] = command_id
+        if request_id is not None:
+            item["request_id"] = request_id
 
         def stamp() -> RedisWrites:
             # read at each try: a retry after a newer create's EXEC must not write an older time over its stamp
@@ -1389,6 +1392,7 @@ class RedisService:
         kind: str | None = None,
         *,
         created: bool = False,
+        request_id: str | None = None,
     ):
         """Every pending mark of the pod, or only its marks of `kind` when given. command_id given (a rent-finished
         bound to one dispatch): only that dispatch's flag and saved report go, and ones that carry no id (written
@@ -1404,6 +1408,7 @@ class RedisService:
                 or other_dispatch(item.get("command_id", ""))
                 or bool(command_id and item.get("kind"))
                 or (kind is not None and item.get("kind") != kind)
+                or (kind == GPU_RESET_PENDING_KIND and item.get("request_id") != request_id)
             )
 
         await self._update_pending_pods(

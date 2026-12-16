@@ -157,7 +157,9 @@ def _gpus_listed(uuids: list[str]) -> dict:
 
 
 async def _reset_in_progress(service, gpu_uuids=H200_UUIDS) -> None:
-    await service.add_pending_pod(RENTAL_OWNER, EXECUTOR, POD_ID, kind=GPU_RESET_PENDING_KIND, gpu_uuids=gpu_uuids)
+    await service.add_pending_pod(
+        RENTAL_OWNER, EXECUTOR, POD_ID, kind=GPU_RESET_PENDING_KIND, gpu_uuids=gpu_uuids, request_id="r1"
+    )
 
 
 async def _reset_just_ended(service, gpu_uuids=H200_UUIDS) -> None:
@@ -839,9 +841,9 @@ def _reset_service(service, backend=None) -> DockerService:
     return docker_service
 
 
-async def _run_reset(service, backend=None, **connect):
+async def _run_reset(service, backend=None, request_id="r1", **connect):
     payload = ResetPodGpuRequest(
-        miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=["GPU-1"], request_id="r1"
+        miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=["GPU-1"], request_id=request_id
     )
     executor_info = MagicMock(address="203.0.113.5", ssh_port=22, tdx_quote=None)
     with patch("services.docker_service.asyncssh.import_private_key"), \
@@ -867,9 +869,9 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
     )
 
 
-async def _check_interrupted(state, mount=0, service=None, gpu_uuids=None, **connect):
+async def _check_interrupted(state, mount=0, service=None, gpu_uuids=None, request_id="r1", **connect):
     payload = ResetPodGpuRequest(
-        miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=gpu_uuids or ["GPU-1"], request_id="r1"
+        miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=gpu_uuids or ["GPU-1"], request_id=request_id
     )
     executor_info = MagicMock(address="203.0.113.5", ssh_port=22, tdx_quote=None)
     reset = AsyncMock()
@@ -1074,6 +1076,16 @@ async def test_the_reset_session_connect_is_bounded():
     await _run_reset(_redis_service(), new=connect)
 
     assert connect.call_args.kwargs["connect_timeout"] == POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_reset_cleanup_preserves_another_pending_reset_on_the_same_pod():
+    service = _redis_service()
+    await _reset_in_progress(service)
+
+    await _run_reset(service, request_id="r2", side_effect=OSError("dropped"))
+
+    assert [mark["request_id"] for mark in await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)] == ["r1"]
 
 
 @pytest.mark.asyncio
@@ -1749,13 +1761,13 @@ async def test_interrupted_reset_keeps_pending_until_recent_mark_lands():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("other_pod", [False, True])
-async def test_interrupted_check_without_matching_mark(context_factory, other_pod):
+@pytest.mark.parametrize("other_pod, request_id", [(None, None), ("other", "r1"), (POD_ID, None)])
+async def test_interrupted_check_without_matching_mark(context_factory, other_pod, request_id):
     service = _redis_service()
     await _scored_on_all_eight(context_factory, service)
     if other_pod:
         await service.add_pending_pod(
-            RENTAL_OWNER, EXECUTOR, "other", kind=GPU_RESET_PENDING_KIND, gpu_uuids=H200_UUIDS
+            RENTAL_OWNER, EXECUTOR, other_pod, kind=GPU_RESET_PENDING_KIND, gpu_uuids=H200_UUIDS, request_id=request_id
         )
     connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
     result = await _check_interrupted(
@@ -1764,11 +1776,29 @@ async def test_interrupted_check_without_matching_mark(context_factory, other_po
     assert result == ResetRunCheck(container_running=True)
     assert await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR) is None
     if other_pod:
-        assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, "other")
+        assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, other_pod)
     else:
         _, event, ctx, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
         assert event.reason_code == Msg.SCRAPE_FAILED_NO_GPU.reason
         assert ctx.clear_verified_job_info
+
+
+@pytest.mark.asyncio
+async def test_interrupted_check_only_promotes_the_matching_reset_on_the_same_pod():
+    service = _redis_service()
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    with patch.object(service, "remove_pending_pod", AsyncMock(side_effect=ConnectionError("down"))):
+        await _run_reset(service, request_id="r2", side_effect=OSError("dropped"))
+
+    await _check_interrupted(AsyncMock(return_value=False), service=service, return_value=connection)
+
+    assert await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR) is None
+    assert [mark["request_id"] for mark in await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)] == ["r2"]
+
+    await _check_interrupted(AsyncMock(return_value=False), service=service, request_id="r2", return_value=connection)
+
+    assert await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR) == []
+    assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)).gpu_uuids == ["GPU-1"]
 
 
 @pytest.mark.asyncio
