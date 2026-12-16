@@ -4045,6 +4045,10 @@ async def _with_own_duration(
     return AnswerWithOwnDuration(answer, ProfilerStep.since(step_name, started_ms))
 
 
+class SshChannelOpenTimeout(TimeoutError):
+    """The SSH channel did not open in time. No command response was awaited."""
+
+
 class SshSessionMayStillBeTakenError(Exception):
     """A timed-out channel whose open or close was not confirmed in time may still hold the host's
     only SSH session (MaxSessions=1): no further command goes on this connection, the rent fails."""
@@ -4090,7 +4094,7 @@ async def _run_closing_channel_on_timeout(
             ) from None
         if opening.exception() is None:
             await _close_channel_within(opening.result(), timeout)
-        raise
+        raise SshChannelOpenTimeout("SSH channel setup timed out") from None
     try:
         async with asyncio.timeout(timeout):
             return await process.wait()
@@ -5823,6 +5827,8 @@ class DockerService:
             res = await _run_closing_channel_on_timeout(
                 ssh_client, HOST_DOCKER_LIVENESS_COMMAND, _STUCK_FILLER_PROBE_TIMEOUT_SECONDS
             )
+        except SshChannelOpenTimeout:
+            raise
         except asyncio.TimeoutError:
             # only a read unanswered on a live session is dockerd's; a lost connection or refused channel propagates
             raise HostDockerUnresponsive(

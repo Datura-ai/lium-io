@@ -290,3 +290,36 @@ async def test_a_daemon_that_is_down_or_answers_nothing_is_refused(answer):
 
     with pytest.raises(HostDockerUnresponsive):
         await DockerService._require_host_docker_answers(ssh_client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["late_refusal", "late_open", "read"])
+async def test_only_a_timeout_after_channel_setup_implicates_docker(monkeypatch, phase):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_PROBE_TIMEOUT_SECONDS", 0.02)
+    process = Mock(wait_closed=AsyncMock(), wait=AsyncMock(side_effect=TimeoutError))
+    opening = asyncio.Future()
+    if phase == "read":
+        opening.set_result(process)
+    else:
+        # Complete setup only once the first deadline has expired and cleanup starts.
+        original_wait = asyncio.wait
+
+        async def finish_open(tasks, *, timeout):
+            if phase == "late_refusal":
+                opening.set_exception(asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "refused"))
+            else:
+                opening.set_result(process)
+
+            return await original_wait(tasks, timeout=timeout)
+
+        monkeypatch.setattr(ds_module.asyncio, "wait", finish_open)
+
+    client = Mock(create_process=Mock(return_value=opening))
+    with pytest.raises(HostDockerUnresponsive if phase == "read" else OSError):
+        await DockerService._require_host_docker_answers(client)
+    assert process.wait.await_count == int(phase == "read")
+    if phase != "late_refusal":
+        process.close.assert_called_once_with()
+        process.wait_closed.assert_awaited_once()
