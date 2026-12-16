@@ -273,6 +273,12 @@ class StaleContainerCleanupCheck:
                 is_orphan=lambda volume_id, age: _is_orphan_volume(ctx, volume_id, age),
             )
 
+        # DAH-8364: before the reclaim below, so a node under the floor frees the Engy cache, not the Dolphin one
+        removed_engy_caches = await ctx.services.container_cleanup.remove_engy_caches(
+            ssh_client=ssh_client,
+            executor_uuid=ctx.executor.uuid,
+        )
+
         # DAH-2475: give the DPHN filler cache back when the node can no longer afford it. This is
         # the ONLY caller — the create-time sweep deliberately never reclaims (it would raise free
         # disk, the backend would grant the cache again next cycle, and the node would re-download
@@ -294,6 +300,7 @@ class StaleContainerCleanupCheck:
                 "first_sight_grace": first_sight,
                 "rented_list_unknown": rented_list_unknown,
                 "reclaimed_cache_volumes": reclaimed_cache_volumes,
+                "removed_engy_caches": removed_engy_caches,
                 "removed_orphan_volumes": removed_orphan_volumes,
                 "swept_download_temporaries": swept_download_temporaries,
             },

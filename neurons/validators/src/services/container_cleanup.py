@@ -115,11 +115,12 @@ FILLER_IMAGE_REPOSITORIES = tuple(
 )
 
 
-# DAH-6634: Engy forbids any key or login of ours in its container and records each one it finds, so the validator
-# writes no key into these fillers and runs nothing of its own sshd setup in them.
-NO_EXEC_FILLER_IMAGE_REPOSITORIES = tuple(
+ENGY_IMAGE_REPOSITORIES = tuple(
     repository for repository, workload in FILLER_WORKLOADS.items() if workload.strategy == "ENGY_TEE"
 )
+# DAH-6634: Engy forbids any key or login of ours in its container and records each one it finds, so the validator
+# writes no key into these fillers and runs nothing of its own sshd setup in them.
+NO_EXEC_FILLER_IMAGE_REPOSITORIES = ENGY_IMAGE_REPOSITORIES
 
 
 def image_repository(image: str) -> str:
@@ -133,13 +134,18 @@ def idle_filler_images_removal_command(keep_image: str | None = None) -> str:
     """The idle filler images' removal; `keep_image` is the image a create is about to run, whose repository
     is left alone: a renter may rent the Engy image itself, and it has no container until docker run."""
     keep = image_repository(keep_image) if keep_image else None
-    repositories = [repository for repository in FILLER_IMAGE_REPOSITORIES if repository != keep]
+    return images_removal_command([repository for repository in FILLER_IMAGE_REPOSITORIES if repository != keep])
+
+
+def images_removal_command(repositories: list[str] | tuple[str, ...]) -> str:
     if not repositories:  # `docker image ls` without a filter would list every image
         return "true"
     return (
         "/usr/bin/docker image ls "
         + " ".join(f"--filter reference={repository}" for repository in repositories)
-        + " --format '{{.Repository}}:{{.Tag}}' | xargs -r /usr/bin/docker image rm >/dev/null 2>&1 || true"
+        # an older pull that lost its tag lists as `<repo>:<none>`, which `image rm` does not take: remove it by ID
+        + """ --format '{{if eq .Tag "<none>"}}{{.ID}}{{else}}{{.Repository}}:{{.Tag}}{{end}}'"""
+        + " | xargs -r /usr/bin/docker image rm >/dev/null 2>&1 || true"
     )
 
 
@@ -414,9 +420,15 @@ def never_started_check_containers(listing: str) -> list[str]:
 class ContainerCleanup:
     """Service for cleaning up stale containers on executor machines."""
 
-    def __init__(self, stale_threshold_minutes: int = FILLER_CONTAINER_GRACE_MINUTES, dry_run: bool = False):
+    def __init__(
+        self,
+        stale_threshold_minutes: int = FILLER_CONTAINER_GRACE_MINUTES,
+        dry_run: bool = False,
+        engy_cache_removal_enabled: bool = False,
+    ):
         self.stale_threshold_minutes = stale_threshold_minutes
         self.dry_run = dry_run
+        self.engy_cache_removal_enabled = engy_cache_removal_enabled
         # per executor: the last orphan-volume candidate examined, so a capped pass resumes after it
         self._orphan_volume_cursor: dict[str, str] = {}
 
@@ -752,6 +764,47 @@ class ContainerCleanup:
             return len(reclaimed)
         except Exception as e:
             logger.warning(_m("DPHN cache reclaim failed", extra=extra | {"error": str(e)}))
+            return 0
+
+    async def remove_engy_caches(self, ssh_client: asyncssh.SSHClientConnection, executor_uuid: str) -> int:
+        """DAH-8364: while Engy is off, its checkpoints (up to ~1.6 TB) and its image only hold provider disk.
+
+        No guard for a live container: dockerd refuses a volume or an image that any container still uses.
+        Returns how many volumes were removed.
+        """
+        if not self.engy_cache_removal_enabled:
+            return 0
+        extra = {"executor_uuid": executor_uuid}
+        try:
+            engy_volumes: list[str] = await self._get_cache_volumes(ssh_client, (ENGY_CACHE_VOLUME_PREFIX,))
+            if self.dry_run:
+                if engy_volumes:
+                    logger.info(
+                        _m(
+                            f"[DRY RUN] Would remove {len(engy_volumes)} Engy cache volume(s)",
+                            extra=extra | {"volumes": engy_volumes, "dry_run": True},
+                        )
+                    )
+                return 0
+            image_removal: str = images_removal_command(ENGY_IMAGE_REPOSITORIES)
+            if not engy_volumes:
+                await ssh_client.run(image_removal)
+                return 0
+            await ssh_client.run(
+                f"{REMOVE_CACHE_SWEEP_CONTAINER}; {DockerCommand.volume_remove(*engy_volumes)}; {image_removal}"
+            )
+            # `volume_remove` ends in `|| true`: re-list to count only what dockerd really removed
+            surviving: set[str] = set(await self._get_cache_volumes(ssh_client, (ENGY_CACHE_VOLUME_PREFIX,)))
+            removed: list[str] = [name for name in engy_volumes if name not in surviving]
+            logger.info(
+                _m(
+                    f"Removed {len(removed)} Engy cache volume(s)",
+                    extra=extra | {"volumes": removed, "kept_volumes": sorted(surviving)},
+                )
+            )
+            return len(removed)
+        except Exception as e:
+            logger.warning(_m("Engy cache removal failed", extra=extra | {"error": str(e)}))
             return 0
 
     async def remove_orphan_rental_volumes(

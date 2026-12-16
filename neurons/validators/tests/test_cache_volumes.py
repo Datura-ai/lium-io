@@ -1160,3 +1160,10 @@ async def test_a_rental_evicts_a_job_cache_only_when_it_needs_the_disk(docker_se
 
     assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is bool(removed)
     assert _removed_volumes(ssh_client) == removed
+
+
+def test_an_untagged_older_filler_image_is_removed_by_its_id():
+    # `:prod` moved to a new build: the old pull lists as `<repo>:<none>`, a name `docker image rm` refuses
+    command = idle_filler_images_removal_command()
+
+    assert """{{if eq .Tag "<none>"}}{{.ID}}{{else}}{{.Repository}}:{{.Tag}}{{end}}""" in command

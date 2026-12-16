@@ -665,6 +665,9 @@ class Settings(BaseSettings):
     # DAH-6634: Engy forbids keys and logins of ours in its container. On = an Engy filler gets no key, no sshd
     # bootstrap and no host key of ours at create, and no periodic sshd probe. Off until one prod start is tested.
     ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED: bool = Field(env="ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", default=False)
+    # DAH-8364: on = every cycle removes the engy_cache_* volumes and the Engy image from each node. Turn on only
+    # while Engy is off on the backend (LIUM_ENGY_TEE_STARTS_ENABLED=false): else each start downloads ~1.6 TB again.
+    ENGY_CACHE_REMOVAL_ENABLED: bool = Field(env="ENGY_CACHE_REMOVAL_ENABLED", default=False)
     REGISTRY_PULL_CHECK_ENABLED: bool = Field(env="REGISTRY_PULL_CHECK_ENABLED", default=True)
     REGISTRY_PULL_PROBE_INTERVAL_HOURS: float = Field(
         env="REGISTRY_PULL_PROBE_INTERVAL_HOURS", default=6.0, gt=0

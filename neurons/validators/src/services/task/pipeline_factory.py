@@ -209,7 +209,9 @@ class PipelineFactory:
 
         # Cleanup only reports, removing nothing, when the whole validator runs under DRY_RUN.
         logger.info(f"ContainerCleanup dry_run={settings.DRY_RUN}")
-        self.container_cleanup = ContainerCleanup(dry_run=settings.DRY_RUN)
+        self.container_cleanup = ContainerCleanup(
+            dry_run=settings.DRY_RUN, engy_cache_removal_enabled=settings.ENGY_CACHE_REMOVAL_ENABLED
+        )
         # One tracker for the factory's lifetime: build_pipeline() makes a new sink every cycle.
         self.status_tracker = StatusChangeTracker()
 

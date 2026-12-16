@@ -1142,6 +1142,7 @@ def _cleanup_check_ctx(removed: list[str], gpu_processes: list[dict], backend=No
     cleanup.cleanup.side_effect = remove
     cleanup.sweep_abandoned_download_temporaries.return_value = 0
     cleanup.reclaim_dphn_cache_when_disk_is_tight.return_value = 0
+    cleanup.remove_engy_caches.return_value = 0
     if redis is None:
         redis = AsyncMock()
         redis.sadd.return_value = 0  # seen before: no first-sight grace
@@ -2062,3 +2063,19 @@ async def test_an_unlisted_filler_is_gated_by_its_own_age(age_minutes, ended, re
 
     assert removed_names == ([filler] if removed else [])
     assert not any(LIVE_FILLER in c for c in rm_calls)
+
+
+@pytest.mark.asyncio
+async def test_the_check_removes_the_engy_caches_on_every_node_it_visits():
+    from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
+
+    ctx = _cleanup_check_ctx([], [])
+    ctx.services.container_cleanup.remove_engy_caches.return_value = 2
+
+    result = await StaleContainerCleanupCheck().run(ctx)
+
+    ctx.services.container_cleanup.remove_engy_caches.assert_awaited_once()
+    assert result.event.what_we_saw["removed_engy_caches"] == 2
+    # before the disk-tight reclaim: that one would take the Dolphin cache first
+    called = [name for name, _, _ in ctx.services.container_cleanup.mock_calls]
+    assert called.index("remove_engy_caches") < called.index("reclaim_dphn_cache_when_disk_is_tight")

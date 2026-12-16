@@ -387,3 +387,53 @@ async def test_the_stale_cleanup_removes_never_started_check_containers(cleanup)
 
     assert await cleanup.remove_never_started_check_containers(ssh_client, "exec-1") == 1
     assert any(c.startswith(f"/usr/bin/docker rm -f {CHECK_ID} ") for c in ssh_client.commands)
+
+
+# DAH-8364: Engy is off, so its checkpoints and image only hold provider disk.
+ENGY_IMAGE_REMOVAL = "--filter reference=ghcr.io/hanlinai/engy-golden-serve"
+
+
+@pytest.mark.asyncio
+async def test_the_engy_caches_stay_while_their_removal_is_off():
+    ssh_client = FakeSshClient([], ["engy_cache_hf_1565gb_kimi-k3"], free_gb=5000)
+
+    assert await ContainerCleanup().remove_engy_caches(ssh_client, "exec-1") == 0
+    assert ssh_client.commands == []
+
+
+@pytest.mark.asyncio
+async def test_the_engy_caches_and_image_go_and_the_other_caches_stay():
+    ssh_client = FakeSshClient(
+        [], ["engy_cache_hf_1565gb_kimi-k3", "engy_cache_hf_510gb_glm", "dphn_cache_hf_x", "job_cache_40gb_0123456789ab"],
+        free_gb=5000,
+    )
+
+    assert await ContainerCleanup(engy_cache_removal_enabled=True).remove_engy_caches(ssh_client, "exec-1") == 2
+    assert _removed(ssh_client) == ["engy_cache_hf_1565gb_kimi-k3", "engy_cache_hf_510gb_glm"]
+    (image_removal,) = [c for c in ssh_client.commands if "image rm" in c]
+    assert ENGY_IMAGE_REMOVAL in image_removal and "dolphin" not in image_removal
+
+
+@pytest.mark.asyncio
+async def test_the_engy_image_goes_from_a_node_with_no_engy_cache():
+    ssh_client = FakeSshClient([], ["dphn_cache_hf_x"], free_gb=5000)
+
+    assert await ContainerCleanup(engy_cache_removal_enabled=True).remove_engy_caches(ssh_client, "exec-1") == 0
+    assert _removed(ssh_client) == []
+    assert any(ENGY_IMAGE_REMOVAL in c and "image rm" in c for c in ssh_client.commands)
+
+
+@pytest.mark.asyncio
+async def test_an_engy_cache_docker_refuses_is_not_counted_as_removed():
+    ssh_client = FakeSshClient([], ["engy_cache_hf_1565gb_kimi-k3"], free_gb=5000, refuses={"engy_cache_hf_1565gb_kimi-k3"})
+
+    assert await ContainerCleanup(engy_cache_removal_enabled=True).remove_engy_caches(ssh_client, "exec-1") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_removes_no_engy_cache():
+    ssh_client = FakeSshClient([], ["engy_cache_hf_1565gb_kimi-k3"], free_gb=5000)
+
+    cleanup = ContainerCleanup(dry_run=True, engy_cache_removal_enabled=True)
+    assert await cleanup.remove_engy_caches(ssh_client, "exec-1") == 0
+    assert not [c for c in ssh_client.commands if "volume rm" in c or "image rm" in c]

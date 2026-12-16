@@ -51,6 +51,9 @@ The code is `DockerService.select_affordable_cache_volumes`.
 - **The disk gets tight.** A node with no running filler that drops under the listing floor loses
   its caches.
 - **The filler changes its model.** A start sweeps the older volumes of its own family.
+- **The filler is switched off.** A validator flag removes all volumes of that family and the
+  filler's image from every node on each cycle. Now only Engy has one: `ENGY_CACHE_REMOVAL_ENABLED`.
+  Turn it on only while the backend starts no filler of that family.
 
 The code is `DockerService.reclaim_dphn_cache_for_rental`, `sweep_stale_cache_volumes` and
-`container_cleanup.py`.
+`container_cleanup.py` (`remove_engy_caches`).
