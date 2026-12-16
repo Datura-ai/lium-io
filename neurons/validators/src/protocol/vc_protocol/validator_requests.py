@@ -104,6 +104,7 @@ class PodContainerState(pydantic.BaseModel):
     pod_id: str
     container_state: ContainerState
     observed_at: datetime
+    cleanup_rental_id: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PodSshResult(str, enum.Enum):

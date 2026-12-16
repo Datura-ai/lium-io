@@ -930,6 +930,9 @@ class _PendingRedis(FakeRedis):
     _remove_unacked_container_created_unless = RedisService._remove_unacked_container_created_unless
     renting_in_progress = RedisService.renting_in_progress
 
+    async def release_pending_pod_ports(self, executor_id, pod_id):  # no port claims in this fake
+        pass
+
 
 @pytest.mark.asyncio
 async def test_a_failed_create_stamp_write_leaves_no_pending_pod_marker():

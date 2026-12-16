@@ -957,8 +957,9 @@ async def test_a_cycle_with_a_missing_rate_still_sends_the_reports_kept_from_ear
 
 @pytest.mark.asyncio
 async def test_scoring_a_split_node_twice_preserves_settled_inputs_and_does_not_book_weights(
-    validator_with_rental_price, create_job_result, create_neuron_info
+    validator_with_rental_price, create_job_result, create_neuron_info, mock_price_provider
 ):
+    mock_price_provider.get_miner_pool_ratio.return_value = 0.455
     validator = validator_with_rental_price
     validator.publish_gpu_estimates = AsyncMock()
     node = _job(create_job_result, executor_id="split", gpu_model="H100", gpu_count=8, is_rented=True)
@@ -976,7 +977,10 @@ async def test_scoring_a_split_node_twice_preserves_settled_inputs_and_does_not_
     saved = inputs.model_dump_json()
 
     first = calculate_incentive(inputs)
+    mock_price_provider.get_miner_pool_ratio.return_value = 0.60
     second = calculate_incentive(ScoringInputs.model_validate_json(saved))
+    assert inputs.rates.miner_pool_ratio == 0.455
+    mock_price_provider.get_miner_pool_ratio.assert_awaited_once()
 
     assert inputs.model_dump_json() == saved
 

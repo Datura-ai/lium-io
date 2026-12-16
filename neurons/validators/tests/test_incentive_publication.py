@@ -14,7 +14,7 @@ from core.wave_publisher import FAILED_MINER_EXECUTOR_UUID, WavePublisher
 from incentive.policy import ScoringPolicy
 from incentive.rates import ScoringRates
 from incentive.scoring import ScoringInputs, calculate_incentive, prepare_mining_scores
-from protocol.vc_protocol.validator_requests import ExecutorSpecRequest, PodContainerState, PodSshObservation
+from protocol.vc_protocol.validator_requests import ExecutorSpecRequest, PodContainerState, PodSshObservation, PodStatesReport
 from services.machine_spec_publisher import MachineSpecPublisher
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL
 from tests.test_incentive_flow import _run_sync_with_jobs
@@ -223,9 +223,13 @@ async def test_only_visible_rows_count_towards_the_batch_but_carried_nodes_keep_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("receivers", [ConnectionError("offline"), 0, 1])
-async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeypatch, receivers):
+@pytest.mark.parametrize("container_state", ["running", "absent"])
+async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeypatch, receivers, container_state):
     service = _publisher(monkeypatch)
-    state = PodContainerState(pod_id=str(UUID(int=20)), container_state="running", observed_at=SCORED_AT)
+    rental_id = str(UUID(int=21)) if container_state == "absent" else None
+    state = PodContainerState(
+        pod_id=str(UUID(int=20)), container_state=container_state, observed_at=SCORED_AT, cleanup_rental_id=rental_id
+    )
     node = _machine(1, pod_states=[state], availability_errors=[])
     other = _machine(2)
     key = (MINER, node.executor_info.uuid)
@@ -244,6 +248,12 @@ async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeyp
     else:
         assert [channel for channel, _ in attempts] == [MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, MACHINE_SPEC_CHANNEL]
         assert attempts[1][1]["pod_states"] == attempts[0][1]["pod_states"]
+        for model, (_, message) in zip((ExecutorSpecRequest, PodStatesReport), attempts[:2], strict=True):
+            wire = model(**message, validator_hotkey="synthetic-validator").model_dump(mode="json")
+            if rental_id:
+                assert wire["pod_states"][0]["cleanup_rental_id"] == rental_id
+            else:
+                assert "cleanup_rental_id" not in wire["pod_states"][0]
         assert service.cycle_published_availability == ({key: []} if receivers else {})
 
 
