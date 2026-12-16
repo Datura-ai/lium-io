@@ -830,10 +830,14 @@ class RentalDockerSdkClient:
         watchdog.start()
         try:
             try:
-                # not get_archive(): its stream turns the socket's read timeout off
-                response = api._get(
-                    api._url("/containers/{0}/archive", container_name), params={"path": path}, stream=True
+                # Requests reads redirect bodies even with allow_redirects=False to prepare Response.next.
+                request = requests.Request(
+                    "GET",
+                    api._url("/containers/{0}/archive", container_name),
+                    params={"path": path},
+                    headers=api._general_configs.get("HttpHeaders"),
                 )
+                response = api._custom_adapter.send(api.prepare_request(request), stream=True, timeout=api.timeout)
                 # The SDK status helper reads the entire error body. Close it unread instead.
                 if response.status_code == 404:
                     return b""
