@@ -1,9 +1,4 @@
 """A validator signature is good for one action: a removal never re-adds a key, an upload never removes one.
-
-/remove_ssh_key used to take the validator's signature over the bare public key, the same message
-/upload_ssh_key takes from a miner that relays no nonce, so a captured removal replayed to /upload_ssh_key
-re-added the key it removed and restarted its expiry. Removals now sign ssh_pubkey_removal_blob.
-Until every signer sends that message, /remove_ssh_key also takes the bare-key signature (dropped in a follow-up).
 """
 
 from unittest.mock import AsyncMock, MagicMock
@@ -71,30 +66,22 @@ def _body(miner_kp, validator_kp, signed_blob: str, nonce: str | None = None) ->
     return body
 
 
-def test_removal_signature_is_refused_on_upload(client, service, miner_kp, validator_kp):
-    removal = _body(miner_kp, validator_kp, ssh_pubkey_removal_blob(_SSH_KEY))
-    assert client.post("/remove_ssh_key", json=removal).status_code == 200
-    assert client.post("/upload_ssh_key", json=removal).status_code == 401
-    service.upload_ssh_key.assert_not_awaited()
-
-
-def test_remove_accepts_the_removal_message(client, service, miner_kp, validator_kp):
-    assert client.post("/remove_ssh_key", json=_body(miner_kp, validator_kp, ssh_pubkey_removal_blob(_SSH_KEY))).status_code == 200
-    service.remove_ssh_key.assert_awaited_once()
-
-
-def test_remove_accepts_the_bare_key_signature_for_now(client, service, miner_kp, validator_kp):
-    """mixed versions: a signer that still signs the bare key must still be able to remove it"""
-    assert client.post("/remove_ssh_key", json=_body(miner_kp, validator_kp, _SSH_KEY)).status_code == 200
-    service.remove_ssh_key.assert_awaited_once()
-
-
-def test_upload_signature_with_a_nonce_is_refused_on_remove(client, service, miner_kp, validator_kp):
-    nonce = fresh_upload_nonce()
-    upload = _body(miner_kp, validator_kp, ssh_pubkey_signing_blob(_SSH_KEY, nonce), nonce)
-    assert client.post("/upload_ssh_key", json=upload).status_code == 200
-    assert client.post("/remove_ssh_key", json=upload).status_code == 401
-    service.remove_ssh_key.assert_not_awaited()
+@pytest.mark.parametrize(
+    "form, upload_status, removal_status",
+    [
+        ("removal", 401, 200),
+        ("bare", 200, 401),
+        ("dated", 200, 401),
+    ],
+)
+def test_signature_is_scoped_to_one_action(client, service, miner_kp, validator_kp, form, upload_status, removal_status):
+    nonce = fresh_upload_nonce() if form == "dated" else None
+    blob = ssh_pubkey_removal_blob(_SSH_KEY) if form == "removal" else ssh_pubkey_signing_blob(_SSH_KEY, nonce)
+    body = _body(miner_kp, validator_kp, blob, nonce)
+    assert client.post("/upload_ssh_key", json=body).status_code == upload_status
+    assert client.post("/remove_ssh_key", json=body).status_code == removal_status
+    assert service.upload_ssh_key.await_count == int(upload_status == 200)
+    assert service.remove_ssh_key.await_count == int(removal_status == 200)
 
 
 @pytest.mark.parametrize("form", ["removal", "bare"])
