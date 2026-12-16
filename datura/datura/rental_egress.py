@@ -624,21 +624,22 @@ def _boot_read(bridges: list[str], host_root: str, i: int) -> str:
     script, dropin, own = (shlex.quote(host_root + p) for p in (path, dropin_path, unit_path))
     name = unit_path.rsplit("/", 1)[1]
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
-    # the FORWARD copy's drop as its script appends it to the FORWARD chain
-    held = "{}" if not what else "$FNEW {}"
-    lacks = "; ".join(
-        f"grep -qF -- {shlex.quote(held.format(drop_rule(bridge, proto, cidr)))} {script} || "
-        f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge} to {cidr}{what}')}"
-        for bridge in bridges
+    # Expand only the bridge name. The FORWARD script contains the literal shell variable $FNEW.
+    prefix = "'$FNEW '" if what else ""
+    checks = "; ".join(
+        f'grep -qF -- {prefix}"{drop_rule("$BOOT_BRIDGE", proto, cidr)}" {script} || '
+        f'echo "boot restore not installed: boot rules lack the {proto} drop of $BOOT_BRIDGE to {cidr}{what}"'
         for cidr in METADATA_CIDRS
         for proto in PROTOCOLS
     )
+    # The helper travels as one argument, so emit the checks once per copy.
+    lacks = f"for BOOT_BRIDGE in {shlex.join(bridges)}; do {checks}; done" if bridges else ":"
     return (
         f"if [ ! -f {script} ]; then echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif [ ! -f {own} ] || [ ! -f {dropin} ]; then echo 'boot restore not installed: drop-in not written{what}'; "
         f'elif ! R=$({need} {name} 2>/dev/null) || [ "$R" != no ] || ! R=$({need} docker.service 2>/dev/null) || '
         f"[ \"$R\" != no ]; then echo 'boot restore not installed: docker.service drop-in not loaded{what}'; "
-        f"else {lacks or ':'}; fi"
+        f"else {lacks}; fi"
     )
 
 

@@ -2528,16 +2528,16 @@ def test_a_root_executor_runs_no_container(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("pod_count", [32, 36])
-def test_the_apply_command_for_pod_bridges_still_starts(pod_count):
+def test_apply_and_read_commands_for_pod_bridges_still_start(pod_count):
     """Stand 2678-02: the shell gets the whole command as one argument, and the kernel refuses one over 128 KiB
     (E2BIG), so nothing applies. The executor inventories every labelled pod bridge, stopped pods' too."""
     bridges = [f"br-{i:012x}" for i in range(pod_count)]
     # The template and default bridge also need rules, but only pod bridges have counters.
     script = link_local_drop_script("br-ffffffffffff", ["docker0", *bridges], counted=bridges)
-    command = rental_egress._helper(script, "7")
-
-    assert len(command.encode()) < 131072
-    subprocess.run(["/bin/true", command], check=True)  # what the kernel takes as one argument
+    read = rental_egress.boot_restore_read_script(["br-ffffffffffff", "docker0", *bridges])
+    for command in (rental_egress._helper(script, "7"), rental_egress._helper(read)):
+        assert len(command.encode()) < 131072
+        subprocess.run(["/bin/true", command], check=True)  # what the kernel takes as one argument
 
 
 @pytest.mark.parametrize("script", ["apply", "cleanup"])
