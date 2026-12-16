@@ -1,13 +1,11 @@
 """Policies for the measurements that participate in scheduling."""
 
-from dataclasses import replace
 from datetime import timedelta
 
+from core.config import settings
 from services.const import MIN_PORT_COUNT
 
-from core.config import settings
-
-from ..check_schedule import CheckSchedule, Decision, DecisionInput, Snapshot, Status
+from ..check_schedule import CheckSchedule, Status
 from ..messages import VerifyXMessages
 from ..pipeline import CheckResult, Context
 from .port_count import PortCountCheck, split_port_shortfall
@@ -32,7 +30,6 @@ class PortSchedule(CheckSchedule):
                 "sysbox_runtime",
             ),
             spec_keys=("verified_ports", "sysbox_runtime"),
-            verdict_check_id=PortCountCheck.check_id,
         )
 
     @staticmethod
@@ -48,28 +45,21 @@ class PortSchedule(CheckSchedule):
         )
 
     @staticmethod
-    def status(measured: CheckResult, verdict: CheckResult) -> Status:
-        state = measured.updates.get("state")
-        if not state or state.port_probe_connection_lost or state.port_check_deferred:
+    def status(ctx: Context, result: CheckResult) -> Status:
+        # Judge the probe by the port count PortCountCheck would publish from it.
+        if "state" not in result.updates:
             return Status.UNKNOWN
-        counted = verdict.updates.get("state")
-        if counted and counted.rented_data is not state.rented_data:
+        probed = ctx.model_copy(update=result.updates)
+        state = probed.state
+        if state.port_probe_connection_lost or state.port_check_deferred:
             return Status.UNKNOWN
-        if not measured.passed or not verdict.passed:
+        count, rented, counted = PortCountCheck._count(probed, state.rented_data)
+        if rented:
+            return Status.UNKNOWN
+        if not result.passed or count < MIN_PORT_COUNT or split_port_shortfall(counted):
             return Status.FAIL
         if state.host_runtime_fault or state.dind_probe_error or state.specs.get("port_verify_first_miss"):
             return Status.UNKNOWN
-        return Status.PASS
-
-    @staticmethod
-    def cached_status(ctx: Context, cached: CheckResult) -> Status:
-        # Recount saved ports on the current rental snapshot without repeating a backend read.
-        restored = ctx.model_copy(update=cached.updates)
-        count, rented, state = PortCountCheck._count(restored, restored.state.rented_data)
-        if rented or state.port_check_deferred:
-            return Status.UNKNOWN
-        if count < MIN_PORT_COUNT or split_port_shortfall(state):
-            return Status.FAIL
         return Status.PASS
 
 
@@ -90,16 +80,16 @@ class VerifyXSchedule(CheckSchedule):
         return ctx.executor.address, ctx.state.gpu_model, ctx.state.gpu_count, ctx.state.gpu_uuids
 
     @staticmethod
-    def status(measured: CheckResult, verdict: CheckResult) -> Status:
-        if measured.event.reason_code == VerifyXMessages.NO_TASK_TIME.reason:
+    def status(ctx: Context, result: CheckResult) -> Status:
+        if result.event.reason_code == VerifyXMessages.NO_TASK_TIME.reason:
             return Status.UNKNOWN
-        if not verdict.passed:
+        if not result.passed:
             return Status.FAIL
-        if measured.event.reason_code != VerifyXMessages.VERIFY_SUCCESS.reason:
+        if result.event.reason_code != VerifyXMessages.VERIFY_SUCCESS.reason:
             return Status.UNKNOWN
         if (
-            measured.event.what_we_saw.get("unavailable_speed_readings")
-            or measured.updates["state"].verifyx_cold_retry is not None
+            result.event.what_we_saw.get("unavailable_speed_readings")
+            or result.updates["state"].verifyx_cold_retry is not None
         ):
             return Status.UNKNOWN
         return Status.PASS
@@ -121,21 +111,11 @@ class AllCardsSchedule(CheckSchedule):
         return ctx.executor.address, count, cards
 
     @staticmethod
-    def status(measured: CheckResult, verdict: CheckResult) -> Status:
-        if measured.all_cards is None or not measured.all_cards.per_card:
+    def status(ctx: Context, result: CheckResult) -> Status:
+        proof = result.all_cards
+        if proof is None or not proof.per_card:
             return Status.UNKNOWN
-        return Status.PASS if measured.all_cards.passed else Status.FAIL
-
-    def snapshot_to_save(
-        self, inputs: DecisionInput, actual: Snapshot, verdict: CheckResult, decision: Decision
-    ) -> Snapshot:
-        # A primary failure forces a fresh proof even when the proof itself passed.
-        if not verdict.passed and actual.status != Status.FAIL:
-            return replace(
-                actual,
-                status=Status.FAIL,
-                last_failure_at=inputs.now,
-                last_success_at=inputs.snapshot and inputs.snapshot.last_success_at,
-                updates={},
-            )
-        return super().snapshot_to_save(inputs, actual, verdict, decision)
+        if not proof.passed:
+            return Status.FAIL
+        # A failed primary leaves the proof without a verdict, so the next cycle proves again.
+        return Status.PASS if result.passed else Status.UNKNOWN

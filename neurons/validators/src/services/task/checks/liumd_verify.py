@@ -47,7 +47,7 @@ from core.utils import _m, get_extra_info
 
 from ..messages import LiumdVerifyMessages as Msg
 from ..messages import render_message
-from ..pipeline import Check, CheckResult, Context
+from ..pipeline import CheckResult, Context
 from .capability import get_filler_only_container
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .task_time import task_seconds_left
@@ -80,7 +80,6 @@ class LiumdVerifyCheck:
         if mode not in ("shadow", "enforce"):
             raise ValueError(f"unknown liumd mode {mode!r}")
         self.mode = mode
-        self.schedule_targets: tuple[Check, ...] = ()
         self.check_id = f"executor.liumd_{mode}"
         self.fatal = mode == "enforce"
         self._client_factory = client_factory or self._default_client

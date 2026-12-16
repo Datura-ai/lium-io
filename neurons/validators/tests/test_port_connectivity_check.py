@@ -62,6 +62,9 @@ class DummyRedis:
         # ticket-0494: executors whose last DinD probe that reached the container found sysbox
         self.sysbox_verified: dict[tuple[str, str], int] = {}
 
+    async def get(self, key: str) -> None:
+        return None
+
     async def record_sysbox_verified(self, miner_hotkey: str, executor_id: str, ttl_seconds: int) -> None:
         self.sysbox_verified[(miner_hotkey, executor_id)] = ttl_seconds
 

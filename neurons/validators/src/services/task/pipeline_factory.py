@@ -202,6 +202,7 @@ class PipelineFactory:
         """
         self.ssh_service = ssh_service
         self.redis_service = redis_service
+        self.snapshot_store = SnapshotStore()
         self.validation_service = validation_service
         self.verifyx_validation_service = verifyx_validation_service
         self.inspector_validation_service = InspectorValidationService()
@@ -859,15 +860,7 @@ class PipelineFactory:
         Returns:
             Configured Pipeline ready to run
         """
-        redis = getattr(self.redis_service, "schedule_redis", None)
-        for transport in checks:
-            if isinstance(transport, LiumdVerifyCheck) and transport.mode == "enforce":
-                matmul, verifyx = transport._selected()
-                transport.schedule_targets = tuple(
-                    check for check in checks
-                    if (matmul and isinstance(check, CapabilityCheck)) or (verifyx and isinstance(check, VerifyXCheck))
-                )
+        check_runner = None if settings.DRY_RUN else CheckRunner(self.snapshot_store)
         return Pipeline(
-            checks, sink=LoggerSink(logger, tracker=self.status_tracker), reconnect=reconnect,
-            check_runner=CheckRunner(SnapshotStore(redis)) if redis is not None and not settings.DRY_RUN else None,
+            checks, sink=LoggerSink(logger, tracker=self.status_tracker), reconnect=reconnect, check_runner=check_runner
         )

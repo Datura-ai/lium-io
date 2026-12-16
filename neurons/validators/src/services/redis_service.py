@@ -541,13 +541,6 @@ class RedisService:
                 retry_on_error=[redis.exceptions.ConnectionError, redis.exceptions.TimeoutError],
             )
         )
-        # Observation must never take a connection from a scoring check.
-        self.schedule_redis = aioredis.Redis(
-            connection_pool=aioredis.BlockingConnectionPool.from_url(
-                settings.get_redis_connection_url(), max_connections=4, timeout=0.1,
-                socket_connect_timeout=0.1, socket_timeout=0.1,
-            )
-        )
         self.pubsub_redis = aioredis.Redis(
             connection_pool=aioredis.BlockingConnectionPool.from_url(
                 settings.get_redis_connection_url(),
