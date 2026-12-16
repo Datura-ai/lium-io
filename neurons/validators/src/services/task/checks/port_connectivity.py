@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
-from datetime import timedelta
 from typing import Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
@@ -14,7 +13,6 @@ from services.redis_service import VerifiedPortsMemory
 from core.config import settings
 from core.utils import _m, get_extra_info
 
-from ..check_schedule import CheckSchedule, Status
 from ..host_disk import (
     DISK_PRESSURE_MAX_DEFERRALS,
     SNAPSHOT_SECONDS,
@@ -27,13 +25,11 @@ from ..messages import PortConnectivityMessages as Msg
 from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
+from .schedules import SYSBOX_TEST_TIMED_OUT, PortSchedule, port_setup_fingerprint
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
 
-# machine_scrape.py check_sysbox_gpu_compatibility's message when its 30 s `docker run --runtime=sysbox-runc` timed
-# out: a busy host, not a verdict on Sysbox
-SYSBOX_TEST_TIMED_OUT = "Test command timed out."
 # docker's stderr in that message when Sysbox's own daemons refused the create ("failed to get config from sysbox-fs:
 # ... connection refused"): the test ran and measured Sysbox down, unlike a timeout or a refused DinD probe
 SYSBOX_DAEMON_DOWN_MARKERS = ("sysbox-fs", "sysbox-mgr")
@@ -165,37 +161,7 @@ class PortConnectivityCheck:
     # starts named containers / recovers the pod on the host: never replayed after a dropped session
     replays_after_session_drop = False
     fatal = False
-    schedule = CheckSchedule(
-        interval=timedelta(hours=2),
-        state_fields=(
-            "verified_port_count", "verified_port_pairs", "probed_port_count",
-            "declared_port_count", "sysbox_runtime",
-        ),
-        spec_keys=("verified_ports", "sysbox_runtime"),
-        verdict_check_id="executor.validate.port_count",
-    )
-
-    def schedule_configuration(self, ctx: Context) -> tuple:
-        state = ctx.state
-        return (
-            self._port_setup_fingerprint(ctx), state.gpu_count, state.supports_gpu_splitting,
-            state.gpu_splitting_min_count, state.sysbox_runtime,
-            state.specs.get("sysbox_runtime_scrape_error") == SYSBOX_TEST_TIMED_OUT,
-        )
-
-    @staticmethod
-    def schedule_status(measured: CheckResult, verdict: CheckResult) -> Status:
-        state = measured.updates.get("state")
-        if not state or state.port_probe_connection_lost or state.port_check_deferred:
-            return Status.UNKNOWN
-        counted = verdict.updates.get("state")
-        if counted and counted.rented_data is not state.rented_data:
-            return Status.UNKNOWN
-        if not measured.passed or not verdict.passed or verdict.updates.get("port_count", 0) < MIN_PORT_COUNT:
-            return Status.FAIL
-        if state.host_runtime_fault or state.dind_probe_error or state.specs.get("port_verify_first_miss"):
-            return Status.UNKNOWN
-        return Status.PASS
+    schedule = PortSchedule()
 
     async def run(self, ctx: Context) -> CheckResult:
         extra = {**ctx.default_extra}
@@ -488,13 +454,6 @@ class PortConnectivityCheck:
             },
         )
 
-    @staticmethod
-    def _port_setup_fingerprint(ctx: Context) -> str:
-        # every input of the port selector: a memory from another setup is not republished
-        return (
-            f"{ctx.executor.address}|{ctx.executor.port_range}|{ctx.executor.port_mappings}|{ctx.executor.ssh_port}"
-        )
-
     async def _disk_pressure_gate(
         self,
         ctx: Context,
@@ -564,7 +523,7 @@ class PortConnectivityCheck:
             try:
                 redis = ctx.services.redis
                 memory = await redis.last_verified_ports(
-                    ctx.miner_hotkey, ctx.executor.uuid, self._port_setup_fingerprint(ctx)
+                    ctx.miner_hotkey, ctx.executor.uuid, port_setup_fingerprint(ctx)
                 )
                 sysbox_verified = await redis.is_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
                 deferrals = await redis.disk_pressure_deferrals(ctx.miner_hotkey, ctx.executor.uuid, shadow=shadow)
@@ -642,7 +601,7 @@ class PortConnectivityCheck:
             await redis.record_verified_ports(
                 ctx.miner_hotkey,
                 ctx.executor.uuid,
-                self._port_setup_fingerprint(ctx),
+                port_setup_fingerprint(ctx),
                 [(p.internal, p.external) for p in result.successful_ports],
                 VERIFIED_PORTS_MEMORY_TTL_SECONDS,
             )

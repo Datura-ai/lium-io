@@ -7,7 +7,7 @@ import logging
 import secrets
 import time
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Literal
 
 from protocol.vc_protocol.compute_requests import NetworkEMA
@@ -29,12 +29,12 @@ from services.verifyx_validation_service import (
     _is_speed_reading,
 )
 
-from ..check_schedule import CheckSchedule, Status
 from ..messages import VerifyXMessages as Msg, render_message, shown
 from ..pipeline import CheckResult, Context
 from .disk_space import DiskSpaceCheck
 from .rental_probe import has_standing_failure
 from .network_ema import compute_ema
+from .schedules import VerifyXSchedule
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -251,31 +251,7 @@ class VerifyXCheck:
     # a replay would advance this cycle's counters a second time
     replays_after_session_drop = False
     fatal = True
-    schedule = CheckSchedule(
-        interval=timedelta(hours=2),
-        network_keys=(
-            "verifyx_download_speed", "verifyx_upload_speed",
-            "ema_verifyx_download_speed", "ema_verifyx_upload_speed",
-        ),
-    )
-
-    @staticmethod
-    def schedule_configuration(ctx: Context) -> tuple:
-        return ctx.executor.address, ctx.state.gpu_model, ctx.state.gpu_count, ctx.state.gpu_uuids
-
-    @staticmethod
-    def schedule_status(measured: CheckResult, verdict: CheckResult) -> Status:
-        if measured.event.reason_code == Msg.NO_TASK_TIME.reason:
-            return Status.UNKNOWN
-        if not verdict.passed:
-            return Status.FAIL
-        if measured.event.reason_code != Msg.VERIFY_SUCCESS.reason:
-            return Status.UNKNOWN
-        if measured.event.what_we_saw.get("unavailable_speed_readings"):
-            return Status.UNKNOWN
-        if measured.updates["state"].verifyx_cold_retry is not None:
-            return Status.UNKNOWN
-        return Status.PASS
+    schedule = VerifyXSchedule()
 
     def _no_task_time(self, ctx: Context, what: dict) -> CheckResult:
         return CheckResult(

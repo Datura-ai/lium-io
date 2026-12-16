@@ -18,7 +18,6 @@ from services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND, NV
 from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
 from ..availability import ReachSource, ReachTarget
-from ..check_schedule import CheckSchedule, Status
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .gpu_model_truth import (
@@ -38,6 +37,7 @@ from .gpu_model_truth import (
 from .matmul_speed_log import log_matmul_speed
 from .rental_probe import has_standing_failure, revoke_rental_probe_pass_for_card_refusal
 from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
+from .schedules import AllCardsSchedule
 from .sshd_bootstrap import remove_lium_fillers
 
 if TYPE_CHECKING:
@@ -72,24 +72,7 @@ class CapabilityCheck:
 
     check_id = "gpu.validate.capability"
     fatal = True
-    schedule = CheckSchedule(measurement_id="matmul.all_cards")
-
-    @staticmethod
-    def schedule_configuration(ctx: Context) -> tuple | None:
-        gpu = ctx.state.specs.get("gpu") or {}
-        count = gpu.get("count") or 0
-        if not settings.MATMUL_ALLCARDS_CHECK_ENABLED or count <= 1:
-            return None
-        cards = [(card.get("name"), card.get("uuid")) for card in gpu.get("details") or []]
-        if len(cards) != count or not all(model and uuid for model, uuid in cards):
-            return None
-        return ctx.executor.address, count, cards
-
-    @staticmethod
-    def schedule_status(measured: CheckResult, verdict: CheckResult) -> Status:
-        if measured.all_cards is None or not measured.all_cards.per_card:
-            return Status.UNKNOWN
-        return Status.PASS if measured.all_cards.passed else Status.FAIL
+    schedule = AllCardsSchedule()
 
     async def _filler_sample(
         self, ctx: Context, specs: dict, filler_container: str, seen: bool, mismatches: list[GpuModelMismatch]

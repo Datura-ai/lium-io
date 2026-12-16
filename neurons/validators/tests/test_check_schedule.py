@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import orjson
 import pytest
 from fakeredis.aioredis import FakeRedis
-from neurons.validators.src.services.task.check_runner import CheckRunner, restore
+from neurons.validators.src.services.task.check_runner import CheckRunner
 from neurons.validators.src.services.task.check_schedule import (
     Action,
     DecisionInput,
@@ -124,7 +124,7 @@ async def test_restore_keeps_fresh_fields_and_replays_an_unchanged_false(context
         pipeline_id="next", state=replace(ctx.state, sysbox_runtime=True, specs={"gpu": {"count": 4}}),
     )
 
-    restored = restore(PortConnectivityCheck.check_id, current, snapshot)
+    restored = snapshot.restore(current, PortConnectivityCheck.check_id)
 
     assert restored.event.pipeline_id == "next"
     assert set(restored.updates) == {"state"}
@@ -140,14 +140,14 @@ async def test_restore_keeps_fresh_fields_and_replays_an_unchanged_false(context
 async def test_reservation_cannot_be_overwritten_by_expired_owner():
     redis = FakeRedis()
     store = SnapshotStore(redis)
-    first = await store.reserve("sample", "rental", "created")
-    assert await store.reserve("sample", "rental", "created") is None
+    async with store.reserve("sample", "rental", "created") as first:
+        async with store.reserve("sample", "rental", "created") as competing:
+            assert competing is None
 
-    await redis.delete("sample:owner")
-    second = await store.reserve("sample", "rental", "created")
-
-    assert not await store.commit(first, None)
-    assert await store.commit(second, None)
+        await redis.delete("sample:owner")
+        async with store.reserve("sample", "rental", "created") as second:
+            assert not await store.commit(first, None)
+            assert await store.commit(second, None)
 
 
 @pytest.mark.asyncio
@@ -274,10 +274,13 @@ async def test_lost_reservation_reply_does_not_lock_the_next_cycle(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(redis, "eval", lost_reply)
         with pytest.raises(TimeoutError):
-            await store.reserve("sample", "node", "created")
+            async with store.reserve("sample", "node", "created"):
+                pytest.fail("The read reply was lost")
 
     assert not await redis.exists("sample:owner")
-    assert await store.reserve("sample", "node", "created")
+    async with store.reserve("sample", "node", "created") as next_run:
+        assert next_run is not None
+        await store.commit(next_run, None)
 
 
 @pytest.mark.asyncio
@@ -459,7 +462,7 @@ async def test_parallel_lanes_keep_their_own_observations(caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["reserve", "commit"])
+@pytest.mark.parametrize("operation", ["_read", "commit"])
 async def test_pipeline_finishes_while_schedule_storage_is_blocked(monkeypatch, caplog, operation):
     caplog.set_level(logging.INFO)
     store = SnapshotStore(FakeRedis())
@@ -499,18 +502,53 @@ async def test_joint_transport_marks_both_plans_at_the_start_of_the_probe(monkey
     factory = schedule_factory(monkeypatch, ctx)
     runner = factory.build_pipeline([transport, VerifyXCheck(), CapabilityCheck()]).check_runner
     runner.prepare(transport, ctx)
-    plans = await asyncio.gather(*(attempt.plan for attempt in runner.pending.values()))
+    pending = list(runner.pending.values())
+    assert all(not live.started for live in pending)
 
     async def probe(ctx):
         assert set(runner.pending) == {VerifyXCheck.check_id, CapabilityCheck.check_id}
-        assert all(attempt.planned_before_start for attempt in runner.pending.values())
+        assert all(live.started for live in pending)
         return await PortConnectivityCheck().run(ctx)
 
     monkeypatch.setattr(transport, "run", probe)
     try:
         await runner.run(transport, ctx)
     finally:
-        runner.close(ctx)
+        runner.close()
         await runner.drain()
 
-    assert len(plans) == 2 and all(plans)
+    assert len(pending) == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_probe_releases_the_snapshot_before_retry():
+    store = SnapshotStore(FakeRedis())
+    runner = CheckRunner(store)
+    probe = PortConnectivityCheck()
+    probe.run = AsyncMock(side_effect=ConnectionError("connection lost"))
+    ctx = port_context()
+
+    with pytest.raises(ConnectionError):
+        await runner.run(probe, ctx)
+    await runner.drain()
+
+    assert not await store.redis.keys("*")
+    measured = await runner.run(PortConnectivityCheck(), ctx)
+    await runner.run(PortCountCheck(), ctx.model_copy(update=measured.updates))
+    await runner.drain()
+    assert (await stored_snapshot(store.redis)).status == Status.PASS
+
+
+@pytest.mark.asyncio
+async def test_unused_prefetch_returns_the_previous_snapshot_unchanged():
+    store = SnapshotStore(FakeRedis())
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    previous = await stored_snapshot(store.redis)
+    runner = CheckRunner(store)
+
+    runner.prepare(PortConnectivityCheck(), ctx)
+    runner.close()
+    await runner.drain()
+
+    assert await stored_snapshot(store.redis) == previous

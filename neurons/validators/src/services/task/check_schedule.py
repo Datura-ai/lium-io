@@ -1,9 +1,14 @@
 """Scheduling policy and the single, versioned snapshot of a check."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 from functools import cached_property
@@ -13,7 +18,11 @@ from uuid import uuid4
 import orjson
 from redis.asyncio import Redis
 
+from .messages import MessageTemplate, render_message
+from .pipeline import CheckResult, Context
+
 logger = logging.getLogger(__name__)
+_RESTORED = MessageTemplate("Saved check result", "SAVED_CHECK_RESULT", "info", "validation", "")
 
 
 class Action(StrEnum):
@@ -48,6 +57,40 @@ class Snapshot:
     last_success_at: float | None
     last_failure_at: float | None
     updates: dict[str, Any]
+
+    @classmethod
+    def from_result(
+        cls,
+        inputs: DecisionInput,
+        schedule: CheckSchedule,
+        measured: CheckResult,
+        verdict: CheckResult,
+    ) -> Snapshot:
+        previous = inputs.snapshot
+        now = inputs.now
+        status = schedule.status(measured, verdict)
+        return cls(
+            measured_at=now,
+            configuration=inputs.configuration,
+            status=status,
+            last_success_at=now if status == Status.PASS else (previous and previous.last_success_at),
+            last_failure_at=now if status == Status.FAIL else (previous and previous.last_failure_at),
+            updates=schedule.updates(measured) if status == Status.PASS else {},
+        )
+
+    def restore(self, ctx: Context, check_id: str) -> CheckResult:
+        # Rebuild only the declared outputs on this run's context. Never replay log context or commands.
+        event = render_message(_RESTORED, ctx=ctx, check_id=check_id, what={"measured_at": self.measured_at})
+        if "all_cards" in self.updates:
+            return CheckResult(passed=self.status == Status.PASS, event=event, all_cards=self.updates["all_cards"])
+        fields = dict(self.updates["state"])
+        if "verified_port_pairs" in fields:
+            fields["verified_port_pairs"] = [tuple(pair) for pair in fields["verified_port_pairs"]]
+        specs = {**ctx.state.specs, **self.updates["specs"]}
+        if "network" in self.updates["specs"]:
+            specs["network"] = {**(ctx.state.specs.get("network") or {}), **specs["network"]}
+        state = replace(ctx.state, **fields, specs=specs)
+        return CheckResult(passed=self.status == Status.PASS, event=event, updates={"state": state})
 
 
 @dataclass(frozen=True)
@@ -113,7 +156,7 @@ class IntervalExpired:
 
 
 @dataclass(frozen=True, kw_only=True)
-class CheckSchedule:
+class CheckSchedule(ABC):
     interval: timedelta | None = None
     extra_rules: tuple[Rule, ...] = ()
     state_fields: tuple[str, ...] = ()
@@ -122,9 +165,43 @@ class CheckSchedule:
     verdict_check_id: str | None = None
     measurement_id: str | None = None
 
+    @abstractmethod
+    def configuration(self, ctx: Context) -> tuple | None: ...
+
+    @abstractmethod
+    def status(self, measured: CheckResult, verdict: CheckResult) -> Status: ...
+
+    def cached_status(self, ctx: Context, cached: CheckResult) -> Status:
+        return Status.PASS if cached.passed else Status.FAIL
+
+    def updates(self, measured: CheckResult) -> dict[str, Any]:
+        # A measured False is evidence even when the scrape also said False.
+        if measured.all_cards is not None:
+            return {"all_cards": measured.all_cards}
+        state = measured.updates["state"]
+        selected = {name: getattr(state, name) for name in self.state_fields}
+        specs = {key: state.specs[key] for key in self.spec_keys}
+        if self.network_keys:
+            network = state.specs["network"]
+            specs["network"] = {key: network[key] for key in self.network_keys if key in network}
+        return {"state": selected, "specs": specs}
+
+    def snapshot_to_save(
+        self, inputs: DecisionInput, actual: Snapshot, verdict: CheckResult, decision: Decision
+    ) -> Snapshot:
+        if decision.action == Action.SKIP and inputs.snapshot:
+            return inputs.snapshot
+        return actual
+
     @cached_property
     def rules(self) -> tuple[Rule, ...]:
-        rules = (NeverChecked(), PreviousOutcome(), ConfigurationChanged(), Invalidated(), *self.extra_rules)
+        rules = (
+            NeverChecked(),
+            PreviousOutcome(),
+            ConfigurationChanged(),
+            Invalidated(),
+            *self.extra_rules,
+        )
         return (*rules, IntervalExpired(self.interval)) if self.interval else rules
 
     def decide(self, decision_input: DecisionInput) -> Decision:
@@ -166,22 +243,18 @@ class SnapshotStore:
         async with asyncio.timeout(0.1):
             await self.redis.set(node + ":invalidated", time.time(), ex=604800)
 
-    async def reserve(self, key: str, node: str, create_key: str) -> Reservation | None:
-        # The server can have acquired the lease even if its reply never arrives.
+    @asynccontextmanager
+    async def reserve(self, key: str, node: str, create_key: str) -> AsyncIterator[Reservation | None]:
+        # Redis may own the token even when the read reply never arrives.
         token = uuid4().hex
         try:
-            return await self._read(key, node, create_key, token)
+            yield await self._read(key, node, create_key, token)
         except BaseException:
-            await self.release(Reservation(key, token, None, 0))
+            try:
+                await self.commit(Reservation(key, token, None, 0), None)
+            except Exception:
+                logger.warning("Schedule reservation cleanup failed")
             raise
-
-    async def release(self, reservation: Reservation | None) -> None:
-        if reservation is None:
-            return
-        try:
-            await self.commit(reservation, None)
-        except Exception:
-            logger.warning("Schedule reservation cleanup failed")
 
     async def _read(self, key: str, node: str, create_key: str, token: str) -> Reservation | None:
         async with asyncio.timeout(0.1):
@@ -201,7 +274,5 @@ class SnapshotStore:
         encoded = orjson.dumps(snapshot) if snapshot else b""
         expires_at = int(snapshot.measured_at) + 7 * 86400 if snapshot else 0
         async with asyncio.timeout(0.1):
-            saved = await self.redis.eval(
-                _COMMIT, 2, key, key + ":owner", reservation.token, encoded, expires_at
-            )
+            saved = await self.redis.eval(_COMMIT, 2, key, key + ":owner", reservation.token, encoded, expires_at)
         return bool(saved)
