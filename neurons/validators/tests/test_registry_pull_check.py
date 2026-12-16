@@ -166,7 +166,7 @@ async def test_the_node_must_pull_from_ghcr_too(context_factory, ghcr_output, re
 
     async def registry(url=module.DOCKER_HUB_CONTROL_URL):
         probed.append(url)
-        return module.DockerHubAnswer(registry_up, "HTTP 401" if registry_up else "ClientConnectorError")
+        return module.DockerHubAnswer(registry_up, "manifest HTTP 200" if registry_up else "ClientConnectorError")
 
     runner = _PerImageRunner({module.REGISTRY_PULL_IMAGE: _pull_output(), module.GHCR_PULL_IMAGE: ghcr_output})
     ctx = context_factory(runner=runner, services=build_services(redis=FakeRedis()))
@@ -188,7 +188,7 @@ async def test_the_node_must_pull_from_ghcr_too(context_factory, ghcr_output, re
     if expect_fail:
         assert second.event.what_we_saw["pull"]["image"] == module.GHCR_PULL_IMAGE
         assert second.event.what_we_saw["pull"]["outcome"] == "tls_error"
-        assert probed and set(probed) == {"https://ghcr.io/v2/"}
+        assert probed and set(probed) == {module.GHCR_CONTROL_URL}
 
 
 def test_a_reset_on_the_daemon_socket_says_nothing_about_the_registry():
@@ -204,7 +204,7 @@ async def test_resets_fail_the_node_only_twice_in_a_row_and_only_while_the_valid
     clock.time = lambda: clock.now
 
     async def hub(url=module.DOCKER_HUB_CONTROL_URL):
-        return module.DockerHubAnswer(hub_up, "HTTP 401" if hub_up else "ClientConnectorError")
+        return module.DockerHubAnswer(hub_up, "manifest HTTP 200" if hub_up else "ClientConnectorError")
 
     ctx = context_factory(runner=_Runner(), services=build_services(redis=FakeRedis()))
     check = module.RegistryPullCheck()
@@ -227,3 +227,42 @@ async def test_resets_fail_the_node_only_twice_in_a_row_and_only_while_the_valid
     else:
         assert second.passed and second.event.what_we_saw["no_verdict"] == "registry_down"
         assert second.event.what_we_saw["failures_in_a_row"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,correct_digest", [(404, True), (401, True), (503, True), (200, False), (200, True)])
+async def test_ghcr_failure_requires_the_pinned_manifest(context_factory, status, correct_digest):
+    from unittest.mock import AsyncMock, MagicMock
+
+    image = module.GHCR_PULL_IMAGE
+    digest = image.split("@")[1]
+    clock = SimpleNamespace(now=1_790_000_000.0)
+    clock.time = lambda: clock.now
+    session = MagicMock()
+    # A responsive registry root alone used to count a shared missing image against every node.
+    session.get.return_value.__aenter__.return_value = SimpleNamespace(
+        status=200, json=AsyncMock(return_value={"token": "anonymous"})
+    )
+    session.head.return_value.__aenter__.return_value = SimpleNamespace(
+        status=status, headers={"Docker-Content-Digest": digest if correct_digest else "sha256:other"}
+    )
+    runner = _PerImageRunner({module.REGISTRY_PULL_IMAGE: _pull_output(), image: _pull_output("manifest unknown")})
+    ctx = context_factory(runner=runner, services=build_services(redis=FakeRedis()))
+    check = module.RegistryPullCheck()
+    with (
+        patch.object(module, "time", clock),
+        patch.object(module, "trusted_session") as factory,
+        patch.object(module, "_HUB_CONTROL_LOCK", asyncio.Lock()),
+        patch.object(module, "scheduled_pull_offset_seconds", lambda uuid: clock.now % (6 * 3600)),
+        patch.object(module, "_is_rented", lambda ctx: False),
+    ):
+        factory.return_value.__aenter__.return_value = session
+        first = await check.run(ctx)
+        clock.now += 7 * 3600
+        second = await check.run(ctx)
+
+    assert first.passed
+    available = status == 200 and correct_digest
+    assert second.passed is (not available)
+    assert second.event.what_we_saw["failures_in_a_row"] == (2 if available else 0)
+    assert session.head.call_args.args[0] == f"https://ghcr.io/v2/containerd/busybox/manifests/{digest}"

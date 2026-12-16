@@ -47,16 +47,24 @@ _REDIS_PREFIX = "registry_pull_probe"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
 _TAIL_CHARS = 600
 
-# the validator's own reading of Docker Hub, taken before a failed pull counts: if the validator cannot reach
-# it either, the node's failure says nothing about the node. One fetch per window, shared by every node
-DOCKER_HUB_CONTROL_URL = "https://registry-1.docker.io/v2/"
-# each image the node pulls, with the validator's control URL for its registry, in pull order
+
+# Cache by manifest URL, so neither a registry root nor an older image can vouch for a new digest.
+def _manifest_url(image: str, registry: str) -> str:
+    repository, digest = image.split("/", 1)[1].split("@")
+    return f"https://{registry}/v2/{repository}/manifests/{digest}"
+
+
+DOCKER_HUB_CONTROL_URL = _manifest_url(REGISTRY_PULL_IMAGE, "registry-1.docker.io")
+GHCR_CONTROL_URL = _manifest_url(GHCR_PULL_IMAGE, "ghcr.io")
 REGISTRY_PULL_CONTROLS = {
     REGISTRY_PULL_IMAGE: DOCKER_HUB_CONTROL_URL,
-    GHCR_PULL_IMAGE: "https://ghcr.io/v2/",
+    GHCR_PULL_IMAGE: GHCR_CONTROL_URL,
 }
-# /v2/ answers 401 to an anonymous client and 200 to an authenticated one; anything else is not a working hub
-_HUB_REACHABLE_STATUSES = frozenset({200, 401})
+_PUBLIC_REGISTRIES = {
+    DOCKER_HUB_CONTROL_URL: ("https://auth.docker.io/token", "registry.docker.io"),
+    GHCR_CONTROL_URL: ("https://ghcr.io/token", "ghcr.io"),
+}
+_INDEX_ACCEPT = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 _HUB_CONTROL_TIMEOUT_SECONDS = 10
 _HUB_CONTROL_KEY = "registry_pull_hub_control"
 HUB_CONTROL_TTL_SECONDS = 5 * 60
@@ -401,16 +409,28 @@ def _decode(raw: Any) -> str:
 
 
 async def probe_docker_hub(url: str = DOCKER_HUB_CONTROL_URL) -> DockerHubAnswer:
-    """The validator's own GET of a registry's root (Docker Hub's by default)."""
+    """Confirm the exact public index independently, within one total time budget."""
+    token_url, service = _PUBLIC_REGISTRIES[url]
+    repository, digest = url.split("/v2/", 1)[1].split("/manifests/")
+    params = {"service": service, "scope": f"repository:{repository}:pull"}
     try:
-        timeout = aiohttp.ClientTimeout(total=_HUB_CONTROL_TIMEOUT_SECONDS)
-        async with trusted_session(timeout=timeout) as session:
-            async with session.get(url, allow_redirects=False) as response:
-                return DockerHubAnswer(
-                    response.status in _HUB_REACHABLE_STATUSES, f"HTTP {response.status}"
-                )
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-        return DockerHubAnswer(False, f"{type(exc).__name__}: {exc}"[:200])
+        async with asyncio.timeout(_HUB_CONTROL_TIMEOUT_SECONDS), trusted_session() as session:
+            async with session.get(token_url, params=params, allow_redirects=False) as response:
+                if response.status != 200:
+                    return DockerHubAnswer(False, f"registry authorization HTTP {response.status}")
+                data = await response.json()
+                token = data.get("token") if isinstance(data, dict) else None
+                if not isinstance(token, str) or not token:
+                    return DockerHubAnswer(False, "no public pull token")
+            headers = {"Accept": _INDEX_ACCEPT, "Authorization": f"Bearer {token}"}
+            async with session.head(url, headers=headers, allow_redirects=False) as response:
+                if response.status != 200:
+                    return DockerHubAnswer(False, f"manifest HTTP {response.status}")
+                if response.headers.get("Docker-Content-Digest") != digest:
+                    return DockerHubAnswer(False, "unconfirmed manifest digest")
+                return DockerHubAnswer(True, "manifest HTTP 200")
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
+        return DockerHubAnswer(False, type(exc).__name__)
 
 
 class RegistryPullCheck:
@@ -431,7 +451,7 @@ class RegistryPullCheck:
     reading stands. A node fails once REGISTRY_PULL_FAILURES_BEFORE_VERDICT measured pulls in a row
     failed (timeout, DNS error, unreachable, manifest unknown): REGISTRY_PULL_FAILED, score 0.
 
-    A failed pull counts only if the validator's own GET of that registry's root (REGISTRY_PULL_CONTROLS) answers 200 or 401
+    A failed pull counts only if the validator independently confirms the pinned manifest digest
     (cached for HUB_CONTROL_TTL_SECONDS; a cached answer counts only if read after the pull began); else it is REGISTRY_PULL_NO_VERDICT_HUB_DOWN, neither counting nor
     resetting the streak. An outage the validator cannot see (Docker Hub's CDN in one region, a mirror many
     providers share) is not guarded here.
@@ -466,7 +486,7 @@ class RegistryPullCheck:
         hub_control: DockerHubControl | None = None
         failed = [reading for reading in readings if reading.failed]
         if failed:
-            # a failed pull counts when the validator reaches that registry itself; the first one that does decides
+            # a failed pull counts when the validator confirms the pinned manifest; the first one that does decides
             async with _HUB_CONTROL_LOCK:
                 controls = [
                     await self._read_docker_hub_control(
@@ -502,10 +522,10 @@ class RegistryPullCheck:
     async def _read_docker_hub_control(
         self, ctx: Context, now: float, *, pull_started: float, url: str = DOCKER_HUB_CONTROL_URL
     ) -> DockerHubControl:
-        """The validator's cached reading of Docker Hub, fetched again once stale. Runs under _HUB_CONTROL_LOCK.
+        """The validator's cached reading of this manifest, fetched again once stale. Runs under _HUB_CONTROL_LOCK.
 
         A pull can take REGISTRY_PULL_COMMAND_TIMEOUT_SECONDS, so a cached "reachable" counts the failure only if
-        it was read after the pull began; else Docker Hub may have gone down under the pull, and it is read again.
+        it was read after the pull began; else the image may have disappeared during the pull, and it is read again.
         A cached "unreachable" stands for the whole window, so an outage costs one fetch per window."""
         redis = ctx.services.redis
         key = f"{_HUB_CONTROL_KEY}:{url}"
@@ -532,7 +552,7 @@ class RegistryPullCheck:
         if not control.reachable:
             logger.warning(
                 _m(
-                    "REGISTRY_PULL_NO_VERDICT_HUB_DOWN: the validator cannot reach this registry either; "
+                    "REGISTRY_PULL_NO_VERDICT_HUB_DOWN: the validator could not confirm this manifest; "
                     f"its failed pulls are no verdict for the next {HUB_CONTROL_TTL_SECONDS // 60} minutes",
                     extra=get_extra_info({"url": url, "seen": control.seen}),
                 )
