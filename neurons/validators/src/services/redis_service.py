@@ -1390,6 +1390,15 @@ class RedisService:
         if superseded is not None and _saved_command_id(superseded) != command_id:
             await self.remove_unacked_container_created(pod_id, superseded)
 
+    async def clear_failed_reboot_marker(
+        self, miner_hotkey: str, executor_id: str, pod_id: str, command_id: str
+    ) -> None:
+        # No rent receipt here. Leave other dispatches, port reservations and reset marks alone.
+        def keep(item: dict) -> bool:
+            return item.get("pod_id") != pod_id or item.get("command_id") != command_id or bool(item.get("kind"))
+
+        await self._update_pending_pods(miner_hotkey, executor_id, lambda items: [i for i in items if keep(i)])
+
     async def remove_pending_pod(
         self,
         miner_hotkey: str,

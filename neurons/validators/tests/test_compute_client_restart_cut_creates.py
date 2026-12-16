@@ -111,6 +111,7 @@ async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
         reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
         old = _client(redis_service)
         assert await old._accept_create_dispatch(reboot, 1)
+        await redis_service.add_pending_pod("miner-hk", "exec-1", "pod-1", command_id=reboot.command_id)
         if phase == "answered":
             old.lock = asyncio.Lock()
             old.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
@@ -150,6 +151,7 @@ async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
         assert not await redis_service.inflight_backend_creates()
         return
     if phase != "create":
+        assert not await redis_service.get_pending_pods("miner-hk", "exec-1")
         [reply] = client.message_queue
         assert reply.command_id == reboot.command_id
         if phase == "answered":
@@ -1886,7 +1888,8 @@ async def test_a_reboot_of_a_running_pod_during_the_drain_is_answered_not_droppe
 
 
 @pytest.mark.asyncio
-async def test_a_key_add_during_the_drain_is_refused_unstarted_and_a_later_removal_runs() -> None:
+@pytest.mark.parametrize("lead_lost", [False, True])
+async def test_a_key_add_refused_unstarted_allows_a_later_removal(lead_lost) -> None:
     """NoSshKeys is the refusal the backend settles for that add only (nothing was run); any other failure holds the
     pod's key removals. The removal that follows runs on the new leader."""
     from payload_models.payloads import (
@@ -1903,7 +1906,11 @@ async def test_a_key_add_during_the_drain_is_refused_unstarted_and_a_later_remov
         user_public_keys=["k"], command_id="cmd-add",
     )
 
-    await _drain_message(client, add.model_dump_json())
+    if lead_lost:
+        await redis_service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "other")
+        await ComputeClient.miner_driver(client, add)
+    else:
+        await _drain_message(client, add.model_dump_json())
 
     client.miner_driver.assert_not_called()
     [reply] = client.message_queue

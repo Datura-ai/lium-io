@@ -1200,14 +1200,14 @@ class ComputeClient:
             f"release unstarted backend command {command_id}",
             lambda: service.update_backend_command(command_id, claim, "", 0),
         )
-        if not isinstance(request, ContainerCreateRequest):
+        if not isinstance(request, (ContainerCreateRequest, AddSshPublicKeyRequest)):
             return
-        if not request.local_volume:
+        if isinstance(request, ContainerCreateRequest) and not request.local_volume:
             rented = await self._until_stored("identify an unstarted reboot", service.rented_pod_ids)
             if request.pod_id not in rented:
                 return
         existing = await self._until_stored(
-            f"check superseded reboot {command_id}", lambda: service.get_backend_command(command_id)
+            f"check superseded command {command_id}", lambda: service.get_backend_command(command_id)
         )
         if existing is not None:
             await self._handle_backend_command_duplicate(request, existing)
@@ -2022,6 +2022,11 @@ class ComputeClient:
                 ),
                 create,
             ))
+        for report, create in reports:
+            if create.reboot_command and isinstance(report, FailedContainerRequest):
+                await redis_service.clear_failed_reboot_marker(
+                    create.miner_hotkey, create.executor_id, report.pod_id, create.reboot_command
+                )
         # pod id -> the interrupted creates' ids, retired once the pod's report is sent
         self._restart_reported_create_ids = reported_create_ids
         for report, create in reports:
