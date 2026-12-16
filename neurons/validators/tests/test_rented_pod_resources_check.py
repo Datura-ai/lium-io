@@ -96,10 +96,11 @@ def _ctx(context_factory, ssh, host_memory=None):
     return context_factory(state=state, ssh=ssh)
 
 
-async def _run(ctx, swap_scored=True, host_ram_scored=True):
+async def _run(ctx, swap_scored=True, host_ram_scored=True, memory_scored=True):
     with patch(SETTINGS) as s:
         s.RENTED_POD_RESOURCES_CHECK_ENABLED = True
         s.RENTED_POD_SWAP_SCORE_ENABLED = swap_scored
+        s.RENTED_POD_MEMORY_SCORE_ENABLED = memory_scored
         s.HOST_RAM_TAKEN_SCORE_ENABLED = host_ram_scored
         s.DRY_RUN = False
         return await RentedPodResourcesCheck().run(ctx)
@@ -282,6 +283,29 @@ async def test_disabled_skips(context_factory):
         result = await RentedPodResourcesCheck().run(ctx)
     assert result.passed is True
     assert result.event.reason_code == Msg.SKIPPED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_memory_cut_is_recorded_not_scored_until_its_flag_is_on(context_factory):
+    container = _container(memory=60 * GIB, memory_label="220")
+    ssh = _ssh(container, mems="0-3", memory_max="max", nodes=FOUR_NODES)
+    result = await _run(_ctx(context_factory, ssh), memory_scored=False)
+    assert _findings(result) == ["memory_reduced"]
+    assert result.passed is True
+    assert result.event.reason_code == Msg.MEMORY_REDUCED_RECORDED.reason
+    assert "rented_pod_resources_passed" not in result.updates
+
+
+@pytest.mark.asyncio
+async def test_a_cpu_cut_fails_with_the_memory_flag_off(context_factory):
+    result = await _run(_ctx(context_factory, _ssh(_container(cpuset="0-3"))), memory_scored=False)
+    assert result.passed is False
+
+
+def test_the_memory_cut_is_not_scored_by_default():
+    from core.config import Settings
+
+    assert Settings.model_fields["RENTED_POD_MEMORY_SCORE_ENABLED"].default is False
 
 
 def test_check_on_by_default():

@@ -27,7 +27,9 @@ _INSPECT_FORMAT = (
     '"memswap":{{json .HostConfig.MemorySwap}}}'
 )
 # The failing findings; oom_priority_raised is recorded only, a root renter can raise it themselves.
-SCORED_FINDINGS = ("cpuset_pinned", "cpu_quota_reduced", "memory_reduced")
+SCORED_FINDINGS = ("cpuset_pinned", "cpu_quota_reduced")
+# Fails the check only with RENTED_POD_MEMORY_SCORE_ENABLED; otherwise recorded only.
+MEMORY_FINDING = "memory_reduced"
 # A rental created with no swap whose cgroup chain allows swap (the host raised it after create).
 # Fails the check only with RENTED_POD_SWAP_SCORE_ENABLED; otherwise recorded only.
 SWAP_FINDING = "swap_allowed"
@@ -261,7 +263,9 @@ class RentedPodResourcesCheck:
             "memory_guard": {"set": len(memory_guard["set"]), "failed": memory_guard["failed"]},
             "host_ram": asdict(host_ram) if host_ram else None,
         }
-        if any(f in SCORED_FINDINGS for o in outcomes for f in o.findings):
+        found = {f for o in outcomes for f in o.findings}
+        scored = SCORED_FINDINGS + ((MEMORY_FINDING,) if settings.RENTED_POD_MEMORY_SCORE_ENABLED else ())
+        if found.intersection(scored):
             event = render_message(Msg.RESOURCES_REDUCED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(
                 passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
@@ -280,6 +284,9 @@ class RentedPodResourcesCheck:
             event = render_message(
                 Msg.PROC_FUSE_DISCONNECTED, ctx=ctx, check_id=self.check_id, what=what
             )
+            return CheckResult(passed=True, event=event, updates=verdicts)
+        if MEMORY_FINDING in found:
+            event = render_message(Msg.MEMORY_REDUCED_RECORDED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=True, event=event, updates=verdicts)
         if swap_allowed:
             event = render_message(Msg.SWAP_ALLOWED_RECORDED, ctx=ctx, check_id=self.check_id, what=what)
