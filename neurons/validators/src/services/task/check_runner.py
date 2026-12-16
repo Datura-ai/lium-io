@@ -68,6 +68,7 @@ class CheckRunner:
     def __init__(self, store: SnapshotStore, observe_only: bool = True):
         self.store = store
         self.observe_only = observe_only
+        self.log = StructuredLogger(logger)
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
         schedule: CheckSchedule | None = getattr(check, "schedule", None)
@@ -126,8 +127,9 @@ class CheckRunner:
             return actual
 
     def _log(self, ctx: Context, check_id: str, decision: Decision, **fields: Any) -> None:
-        StructuredLogger(logger, ctx.default_extra).info(
+        self.log.info(
             "Check schedule",
+            **ctx.default_extra,
             pipeline_id=ctx.pipeline_id,
             check_id=check_id,
             action=decision.action,
