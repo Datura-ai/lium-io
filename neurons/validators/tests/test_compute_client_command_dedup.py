@@ -648,7 +648,8 @@ async def test_ssh_key_remove_answer_echoes_the_request_command_id(client, answe
 
 
 @pytest.mark.asyncio
-async def test_a_create_failure_echoes_the_create_command_id(client):
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_a_create_failure_echoes_the_create_command_id(client, timeout, monkeypatch):
     """DAH-5592: the backend fences a creation failure on the create it answers (a late failure of a reboot the
     backend already gave up on must not fail or exempt the reboot that replaced it)."""
     client.container_service.handle_container.return_value = FailedContainerRequest(
@@ -659,8 +660,14 @@ async def test_a_create_failure_echoes_the_create_command_id(client):
         msg="failed",
     )
 
-    await client.miner_driver(request("create-a"))
+    create = request("create-a")
+    if timeout:
+        monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+        create.local_volume = "existing-volume"
+        client.container_service.redis_service.accepted_reboot = AsyncMock(side_effect=[TimeoutError, True])
+    await client.miner_driver(create)
 
+    client.container_service.handle_container.assert_awaited_once()
     assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["create-a"]
 
 
@@ -809,15 +816,24 @@ async def test_a_reboot_failure_the_backend_lost_in_a_restart_is_sent_again_on_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["before", "after", "cached"])
-async def test_lead_loss_answers_the_unstarted_reboot_with_its_dispatch_id(client, phase):
+@pytest.mark.parametrize("phase", ["before", "after", "cached", "during_retry"])
+async def test_lead_loss_answers_the_unstarted_reboot_with_its_dispatch_id(client, phase, monkeypatch):
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
     service = client.container_service.redis_service
     reboot = request("reboot-dispatch")
     if phase == "cached":
         service.rented_pod_ids = AsyncMock(return_value={"pod"})
     else:
         reboot.local_volume = "existing-volume"
-    if phase == "after":
+    if phase == "during_retry":
+        async def lookup(*args):
+            if service.accepted_reboot.await_count == 1:
+                raise TimeoutError
+            await service.redis.set(LEAD_KEY, "new-leader")
+            return True
+
+        service.accepted_reboot = AsyncMock(side_effect=lookup)
+    elif phase == "after":
         claim = service.claim_backend_command
 
         async def lose_lead(*args):
@@ -830,6 +846,8 @@ async def test_lead_loss_answers_the_unstarted_reboot_with_its_dispatch_id(clien
         await service.redis.set(LEAD_KEY, "new-leader")
 
     await client.miner_driver(reboot)
+    if phase == "during_retry":
+        assert service.accepted_reboot.await_count == 2
 
     client.container_service.handle_container.assert_not_awaited()
     [reply] = client.message_queue

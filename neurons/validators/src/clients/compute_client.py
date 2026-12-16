@@ -1256,6 +1256,13 @@ class ComputeClient:
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
+        # A retry can outlast the lease. Check ownership after the lookup, before dispatch.
+        reboot = False
+        if isinstance(job_request, ContainerCreateRequest):
+            reboot = await self._until_stored(
+                f"read accepted reboot {command_id}",
+                lambda: redis_service.accepted_reboot(job_request.pod_id, command_id),
+            )
         # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
         # leader's to answer
         while True:
@@ -1284,7 +1291,7 @@ class ComputeClient:
         held_token = _held_kept_answers.set(held)
         succeeded = False
         try:
-            result = await self._run_miner_job(job_request)
+            result = await self._run_miner_job(job_request, reboot=reboot)
             succeeded = True
             return result
         finally:
@@ -1450,6 +1457,8 @@ class ComputeClient:
         | InstallJupyterServerRequest
         | ResetPodGpuRequest
         | LockPodGpuClocksRequest,
+        *,
+        reboot: bool = False,
     ):
         # DAH-2728: track the create from the moment this task picks it up. The axon lookup below
         # fetches the whole miner set on a cold cache, so a delete arriving seconds later can sail
@@ -1474,7 +1483,7 @@ class ComputeClient:
             return await self._drive_miner_job(job_request)
         executor = executor_key(job_request)
         async with self._create_result_after_registry():
-            return await self._run_create_job(job_request, executor)
+            return await self._run_create_job(job_request, executor, reboot=reboot)
 
     @asynccontextmanager
     async def _create_result_after_registry(self):
@@ -1511,11 +1520,10 @@ class ComputeClient:
                 # no await since the lock was released: the dedup always finds the result in the queue or here
                 _held_create_result_lists.pop(id(held), None)
 
-    async def _run_create_job(self, job_request: ContainerCreateRequest, executor):
+    async def _run_create_job(self, job_request: ContainerCreateRequest, executor, *, reboot: bool = False):
         with inflight_creates.track(job_request.pod_id, executor):
             redis_service = self.container_service.redis_service
             pod_id = job_request.pod_id
-            reboot = bool(job_request.command_id and await redis_service.accepted_reboot(pod_id, job_request.command_id))
             resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
             if reboot:
                 create_id = f"reboot:{job_request.command_id}"

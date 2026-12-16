@@ -1972,7 +1972,7 @@ async def test_a_same_id_retry_whose_state_read_times_out_during_the_drain_leave
     release = asyncio.Event()
     success = MagicMock(name="the original's answer")
 
-    async def original_run(job_request) -> None:
+    async def original_run(job_request, *, reboot=False) -> None:
         await release.wait()
         async with client.lock:
             client.message_queue.append(success)
@@ -2014,7 +2014,7 @@ async def test_a_same_id_copy_whose_state_read_times_out_during_the_drain_never_
     client = _draining_client(redis_service)
     success = MagicMock(name="the original's answer")
 
-    async def original_run(job_request) -> None:
+    async def original_run(job_request, *, reboot=False) -> None:
         async with client.lock:
             client.message_queue.append(success)
 
