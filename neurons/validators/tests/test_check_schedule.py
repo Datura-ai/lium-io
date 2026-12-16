@@ -16,6 +16,7 @@ from neurons.validators.src.services.task.check_schedule import (
     Status,
 )
 from neurons.validators.src.services.task.checks.capability import CapabilityCheck
+from neurons.validators.src.services.task.checks.liumd_verify import LiumdVerifyCheck
 from neurons.validators.src.services.task.checks.port_connectivity import PortConnectivityCheck
 from neurons.validators.src.services.task.checks.port_count import PortCountCheck
 from neurons.validators.src.services.task.checks.verifyx import VerifyXCheck
@@ -52,6 +53,13 @@ def ports(store):
     return Pipeline([PortConnectivityCheck(), PortCountCheck()], AsyncMock(), check_runner=CheckRunner(store))
 
 
+async def run_pipeline(pipeline, ctx):
+    try:
+        return await pipeline.run(ctx)
+    finally:
+        await pipeline.check_runner.drain()
+
+
 def decisions(caplog):
     return [record.msg.extra for record in caplog.records if record.getMessage() == "Check schedule"]
 
@@ -67,11 +75,11 @@ async def test_observation_preserves_the_scheduled_window_and_returns_the_live_f
     redis = FakeRedis()
     store = SnapshotStore(redis)
     ctx = port_context()
-    assert (await ports(store).run(ctx))[0]
+    assert (await run_pipeline(ports(store), ctx))[0]
     first = await stored_snapshot(redis)
 
     ctx.services.connectivity.verified_port_count = 1
-    passed, events, final = await ports(store).run(ctx)
+    passed, events, final = await run_pipeline(ports(store), ctx)
 
     assert not passed
     assert final.port_count == 1
@@ -93,10 +101,10 @@ async def test_port_shortfall_never_seeds_a_pass(caplog):
     store = SnapshotStore(redis)
     ctx = port_context(1)
 
-    assert not (await ports(store).run(ctx))[0]
+    assert not (await run_pipeline(ports(store), ctx))[0]
     failure = await stored_snapshot(redis)
     ctx.services.connectivity.verified_port_count = MIN_PORT_COUNT
-    assert (await ports(store).run(ctx))[0]
+    assert (await run_pipeline(ports(store), ctx))[0]
 
     assert failure.status == Status.FAIL
     assert failure.updates == {}
@@ -110,7 +118,7 @@ async def test_port_shortfall_never_seeds_a_pass(caplog):
 async def test_restore_keeps_fresh_fields_and_replays_an_unchanged_false(context_factory):
     redis = FakeRedis()
     ctx = port_context()
-    await ports(SnapshotStore(redis)).run(ctx)
+    await run_pipeline(ports(SnapshotStore(redis)), ctx)
     snapshot = await stored_snapshot(redis)
     current = context_factory(
         pipeline_id="next", state=replace(ctx.state, sysbox_runtime=True, specs={"gpu": {"count": 4}}),
@@ -151,7 +159,7 @@ async def test_failure_of_observation_never_retries_or_suppresses_the_probe(capl
     probe = ctx.services.connectivity
     probe.verify_ports = AsyncMock(wraps=probe.verify_ports)
 
-    passed, _, _ = await ports(SnapshotStore(redis)).run(ctx)
+    passed, _, _ = await run_pipeline(ports(SnapshotStore(redis)), ctx)
 
     assert passed
     probe.verify_ports.assert_awaited_once()
@@ -165,7 +173,7 @@ async def test_cancellation_between_probe_and_verdict_releases_ownership():
     pipeline.checks[1].run = AsyncMock(side_effect=asyncio.CancelledError())
 
     with pytest.raises(asyncio.CancelledError):
-        await pipeline.run(port_context())
+        await run_pipeline(pipeline, port_context())
 
     assert not await redis.keys("*")
 
@@ -193,10 +201,12 @@ async def test_verifyx_restores_network_fields_without_advancing_ema(caplog):
     ctx = ctx.model_copy(update={"state": replace(ctx.state, specs={"gpu": {"count": 2}})})
     check = VerifyXCheck()
     await runner.run(check, ctx)
+    await runner.drain()
 
     previous = await stored_snapshot(redis)
     verifyx.updated_specs["network"]["download_speed"] = 2000
     current = await runner.run(check, ctx)
+    await runner.drain()
 
     assert previous.status == Status.PASS
     assert current.updates["state"].specs["network"]["verifyx_download_speed"] == 2000
@@ -220,10 +230,12 @@ async def test_all_cards_reuse_still_runs_primary_and_detects_a_failed_proof(mon
     validate = validation.validate_gpu_model_and_process_job
     validate.return_value = ValidationResult(success=True, all_cards=proof)
     await runner.run(CapabilityCheck(), ctx)
+    await runner.drain()
 
     previous = await stored_snapshot(redis)
     validate.return_value = ValidationResult(success=True, all_cards=replace(proof, passed=False))
     actual = await runner.run(CapabilityCheck(), ctx)
+    await runner.drain()
 
     assert actual.passed
     assert validate.await_count == 2
@@ -242,7 +254,9 @@ async def test_no_redis_for_an_ordinary_check_or_first_pass():
     first = ctx.model_copy(update={"config": replace(ctx.config, first_pass=True)})
 
     await runner.run(PortConnectivityCheck(), first)
+    await runner.drain()
     await runner.run(PortCountCheck(), ctx)
+    await runner.drain()
 
     redis.eval.assert_not_awaited()
 
@@ -286,6 +300,7 @@ async def test_single_card_failure_forces_retry_but_is_not_a_missed_proof(monkey
 
     for _ in range(3):
         await runner.run(CapabilityCheck(), ctx)
+        await runner.drain()
 
     _, failed, retry = decisions(caplog)
     assert failed["check_id"] == "matmul.all_cards"
@@ -300,9 +315,9 @@ async def test_rental_invalidates_a_previous_idle_measurement(caplog):
     store = SnapshotStore(FakeRedis())
     ctx = port_context()
 
-    await ports(store).run(ctx)
-    await ports(store).run(ctx.model_copy(update={"rented": True}))
-    await ports(store).run(ctx)
+    await run_pipeline(ports(store), ctx)
+    await run_pipeline(ports(store), ctx.model_copy(update={"rented": True}))
+    await run_pipeline(ports(store), ctx)
 
     assert [line["reason"] for line in decisions(caplog)] == [
         Reason.NEVER_CHECKED, Reason.BUSY, Reason.INVALIDATED,
@@ -315,12 +330,12 @@ async def test_unparseable_snapshot_leaves_the_pipeline_and_next_reservation_int
     redis = FakeRedis()
     store = SnapshotStore(redis)
     ctx = port_context()
-    await ports(store).run(ctx)
+    await run_pipeline(ports(store), ctx)
     key, = await redis.keys("*")
     await redis.set(key, b"not-json")
 
-    assert (await ports(store).run(ctx))[0]
-    assert (await ports(store).run(ctx))[0]
+    assert (await run_pipeline(ports(store), ctx))[0]
+    assert (await run_pipeline(ports(store), ctx))[0]
 
     assert [line["reason"] for line in decisions(caplog)] == [
         Reason.NEVER_CHECKED, Reason.UNAVAILABLE, Reason.NEVER_CHECKED,
@@ -339,7 +354,7 @@ async def test_redis_write_failure_preserves_actual_verdict_and_releases_token(m
         return await commit(reservation, snapshot)
 
     monkeypatch.setattr(store, "commit", refuse_save)
-    passed, _, current = await ports(store).run(port_context())
+    passed, _, current = await run_pipeline(ports(store), port_context())
 
     assert passed
     assert current.port_count == MIN_PORT_COUNT
@@ -347,25 +362,29 @@ async def test_redis_write_failure_preserves_actual_verdict_and_releases_token(m
     assert not await store.redis.keys("*")
 
 
-@pytest.mark.asyncio
-async def test_pipeline_factory_runs_a_real_port_pair_and_records_one_decision(monkeypatch, caplog):
-    caplog.set_level(logging.INFO)
+def schedule_factory(monkeypatch, ctx):
     monkeypatch.setattr(settings, "DRY_RUN", False)
     monkeypatch.setattr("neurons.validators.src.services.task.pipeline_factory.InspectorValidationService", AsyncMock)
-    ctx = port_context()
     services = ctx.services
     services.redis.schedule_redis = FakeRedis()
-    factory = PipelineFactory(
+    return PipelineFactory(
         ssh_service=services.ssh, redis_service=services.redis,
         validation_service=services.validation, verifyx_validation_service=services.verifyx,
         executor_connectivity_service=services.connectivity,
         backend_client=services.backend, pod_recovery=services.pod_recovery,
     )
+
+
+@pytest.mark.asyncio
+async def test_pipeline_factory_runs_a_real_port_pair_and_records_one_decision(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    ctx = port_context()
+    factory = schedule_factory(monkeypatch, ctx)
     checks = factory.build_checks()
     start = next(i for i, check in enumerate(checks) if isinstance(check, PortConnectivityCheck))
     pipeline = factory.build_pipeline(checks[start:start + 2])
 
-    passed, events, final = await pipeline.run(ctx)
+    passed, events, final = await run_pipeline(pipeline, ctx)
 
     assert passed
     assert final.port_count == MIN_PORT_COUNT
@@ -383,9 +402,10 @@ async def test_competing_cycle_cannot_publish_during_an_unfinished_port_count(ca
     owner = CheckRunner(store)
     probe = await owner.run(PortConnectivityCheck(), ctx)
 
-    assert (await ports(store).run(ctx))[0]
+    assert (await run_pipeline(ports(store), ctx))[0]
     await owner.run(PortCountCheck(), ctx.model_copy(update=probe.updates))
 
+    await owner.drain()
     competing, finished = decisions(caplog)
     assert competing["reason"] == Reason.IN_PROGRESS
     assert not competing["saved"]
@@ -398,11 +418,11 @@ async def test_fatal_probe_does_not_ask_the_probe_to_judge_its_own_cached_ports(
     caplog.set_level(logging.INFO)
     store = SnapshotStore(FakeRedis())
     ctx = port_context()
-    await ports(store).run(ctx)
+    await run_pipeline(ports(store), ctx)
     closed = MagicMock()
     closed.is_closed.return_value = True
 
-    passed, events, _ = await ports(store).run(ctx.model_copy(update={"ssh": closed}))
+    passed, events, _ = await run_pipeline(ports(store), ctx.model_copy(update={"ssh": closed}))
 
     assert not passed
     assert len(events) == 1
@@ -428,7 +448,7 @@ async def test_parallel_lanes_keep_their_own_observations(caplog):
     stage = ParallelStage([[PortConnectivityCheck(), PortCountCheck()], [VerifyXCheck()]])
     pipeline = Pipeline([stage], AsyncMock(), check_runner=CheckRunner(store))
 
-    passed, _, final = await pipeline.run(ctx)
+    passed, _, final = await run_pipeline(pipeline, ctx)
 
     assert passed
     assert final.port_count == MIN_PORT_COUNT
@@ -436,3 +456,61 @@ async def test_parallel_lanes_keep_their_own_observations(caplog):
     assert {line["check_id"] for line in decisions(caplog) if line["saved"]} == {
         PortConnectivityCheck.check_id, VerifyXCheck.check_id,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["reserve", "commit"])
+async def test_pipeline_finishes_while_schedule_storage_is_blocked(monkeypatch, caplog, operation):
+    caplog.set_level(logging.INFO)
+    store = SnapshotStore(FakeRedis())
+    pipeline = ports(store)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original = getattr(store, operation)
+
+    async def blocked(*args):
+        entered.set()
+        await release.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(store, operation, blocked)
+    try:
+        passed, _, final = await asyncio.wait_for(pipeline.run(port_context()), timeout=2)
+        await asyncio.wait_for(entered.wait(), timeout=2)
+    finally:
+        release.set()
+        await pipeline.check_runner.drain()
+
+    assert passed and final.port_count == MIN_PORT_COUNT
+    decision, = decisions(caplog)
+    assert decision["saved"]
+    assert decision["planned_before_start"] is False
+
+
+@pytest.mark.asyncio
+async def test_joint_transport_marks_both_plans_at_the_start_of_the_probe(monkeypatch):
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_VERIFYX", "enforce")
+    ctx = port_context()
+    cards = [{"name": "GPU", "uuid": str(index)} for index in range(2)]
+    ctx = ctx.model_copy(update={"state": replace(ctx.state, specs={"gpu": {"count": 2, "details": cards}})})
+    transport = LiumdVerifyCheck(mode="enforce")
+    factory = schedule_factory(monkeypatch, ctx)
+    runner = factory.build_pipeline([transport, VerifyXCheck(), CapabilityCheck()]).check_runner
+    runner.prepare(transport, ctx)
+    plans = await asyncio.gather(*(attempt.plan for attempt in runner.pending.values()))
+
+    async def probe(ctx):
+        assert set(runner.pending) == {VerifyXCheck.check_id, CapabilityCheck.check_id}
+        assert all(attempt.planned_before_start for attempt in runner.pending.values())
+        return await PortConnectivityCheck().run(ctx)
+
+    monkeypatch.setattr(transport, "run", probe)
+    try:
+        await runner.run(transport, ctx)
+    finally:
+        runner.close(ctx)
+        await runner.drain()
+
+    assert len(plans) == 2 and all(plans)

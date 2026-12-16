@@ -188,10 +188,11 @@ class PortConnectivityCheck:
         state = measured.updates.get("state")
         if not state or state.port_probe_connection_lost or state.port_check_deferred:
             return Status.UNKNOWN
+        counted = verdict.updates.get("state")
+        if counted and counted.rented_data is not state.rented_data:
+            return Status.UNKNOWN
         if not measured.passed or not verdict.passed or verdict.updates.get("port_count", 0) < MIN_PORT_COUNT:
             return Status.FAIL
-        if verdict.updates["state"].rented_data is not state.rented_data:
-            return Status.UNKNOWN
         if state.host_runtime_fault or state.dind_probe_error or state.specs.get("port_verify_first_miss"):
             return Status.UNKNOWN
         return Status.PASS

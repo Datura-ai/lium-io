@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import time
+from collections.abc import Coroutine
 from dataclasses import dataclass, replace
 from typing import Any, Protocol, cast
 
@@ -106,7 +107,6 @@ class Observation:
     cached: CheckResult | None
     read_ms: float
     overhead_ms: float
-    measured: CheckResult | None = None
     elapsed_ms: float | None = None
 
     @classmethod
@@ -154,7 +154,7 @@ class Observation:
         self, status: Status, updates: dict[str, Any], verdict: CheckResult
     ) -> Snapshot:
         # A failed primary forces the next proof even when we would have skipped this one.
-        if self.check.schedule.measurement_id and not verdict.passed:
+        if self.check.schedule.measurement_id and not verdict.passed and status != Status.FAIL:
             status, updates = Status.FAIL, {}
         elif self.cached and self.inputs.snapshot:
             return self.inputs.snapshot
@@ -171,53 +171,84 @@ class Observation:
         )
 
 
+@dataclass
+class Attempt:
+    plan: asyncio.Task[Observation | None]
+    planned_before_start: bool | None = None
+    measured: CheckResult | None = None
+    elapsed_ms: float | None = None
+
+
+# Retain writes even when the pipeline that started them has already returned.
+_background: set[asyncio.Task] = set()
+
+
 class CheckRunner:
     """One per pipeline. A measurement may need the immediately following check's verdict."""
 
     def __init__(self, store: SnapshotStore):
         self.store = store
-        self.pending: dict[str, Observation] = {}
+        self.pending: dict[str, Attempt] = {}
+        self.writes: set[asyncio.Task] = set()
+
+    def _submit(self, operation: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(operation)
+        self.writes.add(task)
+        _background.add(task)
+        task.add_done_callback(self.writes.discard)
+        task.add_done_callback(_background.discard)
+
+    def prepare(self, check: Check, ctx: Context) -> None:
+        # Start the read one step ahead. A slow Redis must never consume a live check's budget.
+        if ctx.config.first_pass:
+            return
+        targets = getattr(check, "schedule_targets", ()) or (check,)
+        for target in targets:
+            if target.check_id in self.pending or not isinstance(getattr(target, "schedule", None), CheckSchedule):
+                continue
+            plan = asyncio.create_task(self._begin(cast(ScheduledCheck, target), ctx))
+            self.pending[target.check_id] = Attempt(plan)
+
+    def _start(self, check: Check, ctx: Context) -> Attempt | None:
+        # Joint transport starts both measurements before their individual consumers run.
+        self.prepare(check, ctx)
+        for target in getattr(check, "schedule_targets", ()) or (check,):
+            attempt = self.pending.get(target.check_id)
+            if attempt and attempt.planned_before_start is None:
+                attempt.planned_before_start = attempt.plan.done()
+        return self.pending.pop(check.check_id, None)
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
-        # The live call is outside observer error handling, including on cancellation.
-        observation = await self._observation(check, ctx)
+        attempt = self._start(check, ctx)
         started = time.perf_counter()
         try:
             actual = await check.run(ctx)
         except BaseException:
-            if observation:
-                await self._abandon(ctx, observation)
+            if attempt:
+                self._submit(self._abandon(ctx, attempt))
             raise
 
-        if observation:
-            await self._record(ctx, observation, check, actual, _ms(started))
+        if attempt:
+            self._record(ctx, attempt, check, actual, _ms(started))
         elif actual.event.reason_code in (
             TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason,
             LiumdVerifyMessages.ENFORCE_FAILED.reason,
         ):
-            await self._invalidate(ctx)
+            self._submit(self._invalidate(ctx))
         return actual
 
-    async def _record(
-        self, ctx: Context, observation: Observation, check: Check, actual: CheckResult, elapsed_ms: float
+    def _record(
+        self, ctx: Context, attempt: Attempt, check: Check, actual: CheckResult, elapsed_ms: float
     ) -> None:
         # Keep the reservation across the probe and its separate verdict.
-        if observation.measured is None:
-            observation.elapsed_ms = elapsed_ms
-            observation.measured = actual
-            verdict_id = observation.check.schedule.verdict_check_id
+        if attempt.measured is None:
+            attempt.elapsed_ms = elapsed_ms
+            attempt.measured = actual
+            verdict_id = cast(ScheduledCheck, check).schedule.verdict_check_id
             if verdict_id and not (actual.fatal or actual.halt):
-                self.pending[verdict_id] = observation
+                self.pending[verdict_id] = attempt
                 return
-
-        await self._finish(ctx, observation, check, actual)
-
-    async def _observation(self, check: Check, ctx: Context) -> Observation | None:
-        if check.check_id in self.pending:
-            return self.pending.pop(check.check_id)
-        if ctx.config.first_pass or not isinstance(getattr(check, "schedule", None), CheckSchedule):
-            return None
-        return await self._begin(cast(ScheduledCheck, check), ctx)
+        self._submit(self._finish(ctx, attempt, check, actual))
 
     async def _invalidate(self, ctx: Context) -> None:
         try:
@@ -260,12 +291,20 @@ class CheckRunner:
             return None
 
     async def _finish(
-        self, ctx: Context, observation: Observation, judge: Check, verdict: CheckResult
+        self, ctx: Context, attempt: Attempt, judge: Check, verdict: CheckResult
     ) -> None:
+        observation = await attempt.plan
+        if observation is None:
+            return
+        observation.elapsed_ms = attempt.elapsed_ms
         started = time.perf_counter()
         check = observation.check
-        measured = observation.measured or verdict
-        fields: dict[str, Any] = {"read_ms": observation.read_ms, "saved": False}
+        measured = attempt.measured or verdict
+        fields: dict[str, Any] = {
+            "read_ms": observation.read_ms,
+            "planned_before_start": attempt.planned_before_start,
+            "saved": False,
+        }
         try:
             status = check.schedule_status(measured, verdict)
             selected = _project(check.schedule, measured) if status == Status.PASS else {}
@@ -277,7 +316,7 @@ class CheckRunner:
             fields["saved"] = await self.store.commit(observation.reservation, snapshot)
             fields["write_ms"] = _ms(write_start)
         except asyncio.CancelledError:
-            await self._abandon(ctx, observation)
+            await self._abandon(ctx, attempt)
             raise
         except Exception as exc:
             fields["error"] = type(exc).__name__
@@ -285,18 +324,26 @@ class CheckRunner:
         fields["overhead_ms"] = round(observation.overhead_ms + _ms(started), 3)
         self._log(ctx, check, observation.decision, **fields)
 
-    async def _abandon(self, ctx: Context, observation: Observation) -> None:
-        await self.store.release(observation.reservation)
-        self._log(ctx, observation.check, observation.decision, error="interrupted", saved=False)
-
-    async def close(self, ctx: Context) -> None:
-        for observation in self.pending.values():
+    async def _abandon(self, ctx: Context, attempt: Attempt) -> None:
+        observation = await attempt.plan
+        if not observation:
+            return
+        previous = observation.inputs.snapshot if attempt.planned_before_start is None else None
+        try:
+            await self.store.commit(observation.reservation, previous)
+        except Exception:
             await self.store.release(observation.reservation)
-            self._log(
-                ctx, observation.check, observation.decision, actual_status=Status.UNKNOWN,
-                saved=False, verdict_missing=True,
-            )
+        self._log(ctx, observation.check, observation.decision, actual_status=Status.UNKNOWN,
+                  saved=False, verdict_missing=True)
+
+    def close(self, ctx: Context) -> None:
+        for attempt in self.pending.values():
+            self._submit(self._abandon(ctx, attempt))
         self.pending.clear()
+
+    async def drain(self) -> None:
+        if self.writes:
+            await asyncio.gather(*tuple(self.writes))
 
     @staticmethod
     def _log(ctx: Context, check: ScheduledCheck, decision: Decision, **fields: Any) -> None:

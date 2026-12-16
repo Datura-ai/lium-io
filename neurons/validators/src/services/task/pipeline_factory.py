@@ -860,6 +860,13 @@ class PipelineFactory:
             Configured Pipeline ready to run
         """
         redis = getattr(self.redis_service, "schedule_redis", None)
+        for transport in checks:
+            if isinstance(transport, LiumdVerifyCheck) and transport.mode == "enforce":
+                matmul, verifyx = transport._selected()
+                transport.schedule_targets = tuple(
+                    check for check in checks
+                    if (matmul and isinstance(check, CapabilityCheck)) or (verifyx and isinstance(check, VerifyXCheck))
+                )
         return Pipeline(
             checks, sink=LoggerSink(logger, tracker=self.status_tracker), reconnect=reconnect,
             check_runner=CheckRunner(SnapshotStore(redis)) if redis is not None and not settings.DRY_RUN else None,

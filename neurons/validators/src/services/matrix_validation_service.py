@@ -1021,6 +1021,7 @@ class ValidationService:
                 logger.warning(_m(error_msg, extra=get_extra_info(log_extra)))
                 return ValidationResult(
                     success=False,
+                    all_cards=all_cards,
                     expected_uuid=verifier_params.uuid,
                     error_message=error_msg,
                     validator_error=True,
@@ -1048,6 +1049,7 @@ class ValidationService:
                 await self._kill_remote_matmul(ssh_client, run_tag, log_extra)
                 return ValidationResult(
                     success=False,
+                    all_cards=all_cards,
                     expected_uuid=verifier_params.uuid,
                     error_message=error_msg,
                     timed_out=True,
@@ -1063,6 +1065,7 @@ class ValidationService:
                 logger.error(_m(error_msg, extra=get_extra_info(log_extra)))
                 return ValidationResult(
                     success=False,
+                    all_cards=all_cards,
                     expected_uuid=verifier_params.uuid,
                     error_message=error_msg,
                     validator_error=True,
@@ -1075,6 +1078,7 @@ class ValidationService:
                 logger.error(_m(error_msg, extra=get_extra_info(log_extra)))
                 return ValidationResult(
                     success=False,
+                    all_cards=all_cards,
                     expected_uuid=verifier_params.uuid,
                     error_message=error_msg,
                     validator_error=True,
@@ -1088,6 +1092,7 @@ class ValidationService:
                 logger.error(_m(error_msg, extra=get_extra_info(log_extra)))
                 return ValidationResult(
                     success=False,
+                    all_cards=all_cards,
                     expected_uuid=verifier_params.uuid,
                     error_message=error_msg,
                     validator_error=True,
@@ -1110,6 +1115,7 @@ class ValidationService:
             logger.error(_m(error_msg, extra=default_extra))
             return ValidationResult(
                 success=False,
+                all_cards=all_cards,
                 error_message=error_msg,
                 validator_error=True,
             )

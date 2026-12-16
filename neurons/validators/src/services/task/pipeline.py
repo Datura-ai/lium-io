@@ -967,7 +967,7 @@ class Pipeline:
             passed, events, end_ctx = await self._run_checks(ctx)
         finally:
             if self.check_runner:
-                await self.check_runner.close(ctx)
+                self.check_runner.close(ctx)
         # another account's machine answered, or the machine could not be confirmed as the account's (a read that
         # still failed after the reconnect, which a relay can cause): no completion step touches it (DAH-6539)
         # a non-root login runs nothing on the host either: completion steps need the root login every script uses
@@ -1003,6 +1003,8 @@ class Pipeline:
         last_index = len(self.checks) - 1
 
         for index, step in enumerate(self.checks):
+            if self.check_runner and index < last_index:
+                self.check_runner.prepare(self.checks[index + 1], current_ctx)
             parallel = isinstance(step, ParallelStage)
             step_started = time.perf_counter()
             try:

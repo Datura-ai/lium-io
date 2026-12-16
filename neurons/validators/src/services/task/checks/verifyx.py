@@ -265,6 +265,8 @@ class VerifyXCheck:
 
     @staticmethod
     def schedule_status(measured: CheckResult, verdict: CheckResult) -> Status:
+        if measured.event.reason_code == Msg.NO_TASK_TIME.reason:
+            return Status.UNKNOWN
         if not verdict.passed:
             return Status.FAIL
         if measured.event.reason_code != Msg.VERIFY_SUCCESS.reason:
