@@ -1232,7 +1232,8 @@ class ComputeClient:
         while True:
             try:
                 existing = await redis_service.claim_backend_command(
-                    command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+                    command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token,
+                    job_request.pod_id if kept else None,
                 )
                 break
             except ConnectorLeadLost:
@@ -1259,12 +1260,6 @@ class ComputeClient:
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
-        if kept:
-            # indexed from the claim on, so a delete during the run drops the claim and the answer is never kept
-            await self._until_stored(
-                f"index kept reset answer {command_id}",
-                lambda: redis_service.index_kept_reset_answer(job_request.pod_id, command_id),
-            )
         # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
         # leader's to answer
         while True:

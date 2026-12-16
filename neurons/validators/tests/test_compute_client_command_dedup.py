@@ -55,11 +55,14 @@ class FakeRedis:
         """The claim, under the lead; else the compare-and-write, with 2 keys only while the lead key (KEYS[2]) holds
         ARGV[3], no expiry."""
         if script == CLAIM_BACKEND_COMMAND:
-            key, lead_key, claim, lead_token = args
+            key, lead_key, *index = args[:numkeys]
+            claim, lead_token, *member = args[numkeys:]
             if await self.get(lead_key) != lead_token:
                 return -1
             held = await self.get(key)
             if held is None:
+                if index:
+                    await self.sadd(index[0], member[0])
                 await self.set(key, claim)
                 return 0
             return held

@@ -171,19 +171,18 @@ async def test_a_backend_without_receipts_keeps_the_answer_900_seconds_as_before
 
 @pytest.mark.asyncio
 async def test_a_failed_index_write_is_retried_and_the_reset_runs_once_with_its_answer_kept(client, monkeypatch):
-    # answered "not started" with the claim released, a resend meanwhile could start it: the claim is held instead
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
     service = client.container_service.redis_service
-    index, failures = service.index_kept_reset_answer, [ConnectionError("redis down")]
+    index, failures = service.redis.sadd, [ConnectionError("redis down")]
 
     async def index_failing_once(*args):
         if failures:
-            await client.miner_driver(reset())  # the backend's resend while the index is retried
             raise failures.pop()
         return await index(*args)
 
-    service.index_kept_reset_answer = index_failing_once
+    service.redis.sadd = index_failing_once
     await client.miner_driver(reset())
+    assert not failures
 
     assert client.container_service.handle_container.await_count == 1
     assert client.message_queue == [client.container_service.handle_container.return_value]
@@ -522,6 +521,7 @@ async def test_a_reset_whose_claim_a_new_leaders_start_cut_off_before_its_run_ru
 
     async def cut_off_after_the_claim(*args):
         held = await claim(*args)
+        assert await service.redis.smembers("kept_reset_answers:pod") == {"reset"}
         await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
         return held
 

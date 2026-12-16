@@ -396,6 +396,9 @@ if redis.call('GET', KEYS[2]) ~= ARGV[2] then
 end
 local held = redis.call('GET', KEYS[1])
 if not held then
+    if KEYS[3] then
+        redis.call('SADD', KEYS[3], ARGV[3])
+    end
     redis.call('SET', KEYS[1], ARGV[1])
     return 0
 end
@@ -1483,14 +1486,22 @@ class RedisService:
         await self.remove_unacked_container_created(pod_id, saved)
 
     async def claim_backend_command(
-        self, command_id: str, claim: str, lead_key: str, lead_token: bytes | str
+        self, command_id: str, claim: str, lead_key: str, lead_token: bytes | str,
+        kept_pod_id: str | None = None,
     ) -> BackendCommand | None:
         """None: claimed (by this call, or by an earlier try of it whose reply was lost). Raises ConnectorLeadLost when
         lead_key no longer holds lead_token: a superseded connector never leaves a claim after the new leader's sweep."""
         # no expiry: a run outlasting any TTL (a frozen process) must never let a resend start a second run; a dead
         # process's claim is cleared on the next connector start
         key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
-        held = await self.redis.eval(CLAIM_BACKEND_COMMAND, 2, key, lead_key, claim, lead_token)
+        # A restart must never find a kept claim without the pod index used to retire it.
+        if kept_pod_id is not None:
+            held = await self.redis.eval(
+                CLAIM_BACKEND_COMMAND, 3, key, lead_key, f"{KEPT_RESET_ANSWERS_PREFIX}{kept_pod_id}",
+                claim, lead_token, command_id,
+            )
+        else:
+            held = await self.redis.eval(CLAIM_BACKEND_COMMAND, 2, key, lead_key, claim, lead_token)
         if held == -1:
             raise ConnectorLeadLost(lead_key)
         if held == 0:
@@ -1574,9 +1585,6 @@ class RedisService:
             ttl,
         )
         return written is not None  # no match returns nil; a DEL or SET returns its reply
-
-    async def index_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
-        await self.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
 
     async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
         """A receipt: the backend has the result, a resend would only replay it."""
