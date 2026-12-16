@@ -336,6 +336,31 @@ async def test_an_ssh_or_cipher_failure_is_flagged_as_ours(monkeypatch, cipher):
     assert result.validator_error is True
 
 
+@pytest.mark.asyncio
+async def test_a_stored_work_proof_failure_stops_failing_the_node_when_enforcement_is_off(context_factory, monkeypatch):
+    """lio#2305 review: with enforcement off, a stored work_proof_failed fails nothing, and a filler sample's
+    no_answer is a record only."""
+    monkeypatch.setattr(capability.settings, "FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES", 96)
+    blind = _no_answer("no CUDA-capable device is detected")
+    service = ScriptedSamplingService([blind, blind, blind])
+    redis = FakeRedis()
+
+    async def cycle():
+        state = build_state(
+            specs=_cards(8),
+            rented_data=RentedExecutorsResponse(
+                executors={}, banned_guids=[], filler_containers_by_executor={"executor-123": "filler_active"}
+            ),
+        )
+        ctx = context_factory(services=build_services(validation=service, redis=redis), state=state)
+        return await CapabilityCheck().run(ctx)
+
+    assert (await cycle()).event.reason_code == Msg.GPU_WORK_PROOF_FAILED.reason
+    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
+
+    assert (await cycle()).passed is True
+
+
 class _AllCardsService(SamplingValidationService):
     async def validate_gpu_model_and_process_job(self, **kwargs):
         # the scored call passes probe_all_cards only to turn it off

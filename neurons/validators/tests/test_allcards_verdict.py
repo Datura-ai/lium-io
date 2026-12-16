@@ -11,6 +11,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import asyncssh
 import pytest
@@ -513,3 +514,32 @@ async def test_in_shadow_a_failed_all_cards_run_fails_no_node(context_factory, s
     assert sorted(set(pinned)) == list(range(8))
     assert result.passed is True and result.event.reason_code == Msg.VERIFY_OK.reason
     assert state.allcards_not_proven is False
+
+
+@pytest.mark.asyncio
+async def test_in_shadow_a_node_rented_at_the_snapshot_runs_the_all_cards_proof_as_before(
+    context_factory, svc, monkeypatch  # noqa: F811
+):
+    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
+    ssh, pinned = _node({})
+
+    result, state = await _cycle(context_factory, svc, ssh, redis=FakeRedis(), rented_data=_live_rental())
+
+    assert sorted(set(pinned)) == list(range(8))
+    assert result.passed is True and state.allcards_not_proven is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforced", [False, True])
+async def test_a_refused_card_revokes_the_probe_pass_in_shadow_and_fails_the_node_under_enforcement(
+    context_factory, svc, monkeypatch, enforced  # noqa: F811
+):
+    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
+    revoke = AsyncMock()
+    monkeypatch.setattr(capability, "revoke_rental_probe_pass_for_card_refusal", revoke)
+    ssh, _ = _node({i: NO_DEVICE for i in range(1, 8)})
+
+    result, _ = await _cycle(context_factory, svc, ssh, redis=FakeRedis())
+
+    assert result.passed is (not enforced)
+    assert revoke.await_count == (0 if enforced else 1)

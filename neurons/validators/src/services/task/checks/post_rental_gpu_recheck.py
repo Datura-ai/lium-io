@@ -44,6 +44,7 @@ from ..messages import PostRentalGpuRecheckMessages as Msg
 from ..pipeline import CheckResult, Context
 from .capability import (
     GPU_MODEL_NO_VERDICT_TTL_SECONDS,
+    allcards_enforced,
     get_filler_only_container,
     judge_gpu_model,
     record_all_cards_pass,
@@ -149,6 +150,13 @@ async def _all_cards_no_verdict(ctx: Context, probe: AllCardsProbe, *, removed_f
         return True
     if all(c.get("ok") for c in probe.per_card):
         return probe.over_wall_clock
+    if not allcards_enforced():
+        # enforcement off: the rule from before DAH-6978. SSH errors and a first-run timeout say nothing about the
+        # cards, except a timeout on a run where another card finished (that card is stuck)
+        reasons = [c.get("reason") or "" for c in probe.per_card if not c.get("ok")]
+        if any(c.get("ok") for c in probe.per_card) and "timeout" in reasons:
+            return False
+        return all(r == "timeout" or r.startswith("ssh_error") for r in reasons)
     if probe.connection_lost:
         return True
     # removed_fillers: the backend can still list the fillers this recheck removed, whose cards are free now
@@ -178,7 +186,7 @@ class PostRentalGpuRecheckCheck:
         what: dict[str, Any] = {"executor_uuid": ctx.executor.uuid, "marker": asdict(marker)}
 
         rental = rental_of_this_node(ctx)
-        if rental is not None and rental.pods:
+        if allcards_enforced() and rental is not None and rental.pods:
             # the cycle snapshot lists a rental: its workload may still load the cards though it ended mid-cycle,
             # so the cards prove themselves in the first idle cycle (as CapabilityCheck does)
             what["skipped"] = "rented_at_snapshot"
@@ -186,8 +194,7 @@ class PostRentalGpuRecheckCheck:
             self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
             result = self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
             if result.passed:
-                # the flagged cards are unproven: RentalProbeCheck keeps the node off new offers this cycle,
-                # whatever MATMUL_ALLCARDS_ENFORCEMENT_ENABLED says (off, CapabilityCheck's skip keeps nothing back)
+                # the flagged cards are unproven: RentalProbeCheck keeps the node off new offers this cycle
                 result.updates = {"state": replace(ctx.state, allcards_not_proven=True)}
             return result
 

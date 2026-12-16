@@ -31,6 +31,11 @@ KEY = module.marker_key("miner-hotkey", default_executor().uuid)
 MARKER = {"at": "2026-10-15T00:00:00+00:00", "source": "gpu.validate.memory_health", "flags": []}
 
 
+@pytest.fixture(autouse=True)
+def _enforced(monkeypatch):
+    monkeypatch.setattr(module.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+
+
 class FakeValidation:
     def __init__(self, all_cards=None):
         self.all_cards = all_cards
@@ -317,8 +322,7 @@ async def test_a_channel_cut_on_a_live_connection_fails_even_on_a_card_our_workl
 @pytest.mark.asyncio
 async def test_a_node_rented_at_the_cycle_snapshot_is_not_probed_this_cycle(context_factory):
     """The A6000 case (DAH-6978): the rental ended mid-cycle and its workload still loaded the cards. The cards prove
-    themselves in the first idle cycle; this one is inconclusive, the marker stays and the node is not offered
-    (review 4751901215: with all-cards enforcement off nothing else holds it back)."""
+    themselves in the first idle cycle; this one is inconclusive, the marker stays and the node is not offered."""
     validation = FakeValidation(_all_cards("timeout_after_retry", "timeout_after_retry"))
     ctx = _idle_ctx(context_factory, FakeRunner(probe_stdout("ok")), validation)
     ctx = ctx.model_copy(update={"state": build_state(specs={"gpu": {"count": 2}}, rented_data=_live_rental())})
@@ -330,6 +334,59 @@ async def test_a_node_rented_at_the_cycle_snapshot_is_not_probed_this_cycle(cont
     assert result.event.what_we_saw["skipped"] == "rented_at_snapshot"
     assert KEY in ctx.services.redis.store
     assert result.updates["state"].allcards_not_proven is True
+
+
+@pytest.mark.asyncio
+async def test_with_enforcement_off_a_node_rented_at_the_cycle_snapshot_is_rechecked_as_before(
+    context_factory, monkeypatch
+):
+    # the stale-pod cycle: the recheck runs, an honest node passes and the cycle keeps its score
+    monkeypatch.setattr(module.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
+    validation = FakeValidation(_all_cards("", ""))
+    ctx = _idle_ctx(context_factory, FakeRunner(probe_stdout("ok")), validation)
+    ctx = ctx.model_copy(update={"state": build_state(specs={"gpu": {"count": 2}}, rented_data=_live_rental())})
+
+    result = await PostRentalGpuRecheckCheck().run(ctx)
+
+    assert validation.calls == 1
+    assert result.passed and result.event.reason_code == Msg.PASSED.reason
+    assert KEY not in ctx.services.redis.store
+    assert "state" not in (result.updates or {})
+
+
+@pytest.mark.parametrize(
+    ("all_cards", "inconclusive"),
+    [
+        (_all_cards("timeout", "timeout"), True),
+        (_all_cards("ssh_error: channel closed", ""), True),
+        (_all_cards("ssh_error: channel closed", "timeout"), True),
+        (_all_cards("ssh_error: connection lost", "ssh_error: connection lost"), True),
+        (_all_cards("", "", over_wall_clock=True), True),
+        (_all_cards("", "timeout_after_retry"), False),
+        (_all_cards("timeout", ""), False),
+        (_all_cards("", "exit_status=None", connection_closed=True), False),
+        (_all_cards("ssh_error: channel closed", "timeout_after_retry"), False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_with_enforcement_off_a_failed_all_cards_run_is_judged_as_before(
+    context_factory, monkeypatch, all_cards, inconclusive
+):
+    # SSH errors and a first-run timeout say nothing about the cards, whatever the backend has on them
+    monkeypatch.setattr(module.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
+    specs = {"gpu": {"count": 2, "details": [{"uuid": "GPU-0"}, {"uuid": "GPU-1"}]}}
+    ctx = _idle_ctx(context_factory, FakeRunner(probe_stdout("ok")), FakeValidation(all_cards), specs=specs)
+    ctx.services.backend.get_rented_executors_now.return_value = RentedExecutorsResponse(
+        executors={},
+        all_filler_containers_by_executor={ctx.executor.uuid: ["filler_e741"]},
+        filler_gpu_uuids_by_executor={ctx.executor.uuid: ["GPU-0"]},
+    )
+
+    result = await PostRentalGpuRecheckCheck().run(ctx)
+
+    expected = Msg.INCONCLUSIVE.reason if inconclusive else Msg.FAILED.reason
+    assert (result.passed, result.event.reason_code) == (inconclusive, expected)
+    assert KEY in ctx.services.redis.store
 
 
 @pytest.mark.asyncio

@@ -409,10 +409,11 @@ async def _allcards_skip_reason(ctx: Context) -> str | None:
     when the rental ended mid-cycle; the cards prove themselves in the first idle cycle, before the node is offered.
     `standing_probe_failure`: the all-cards run (up to minutes on a large node) would leave the rental probe, the only
     check that clears the failure, too little cycle time to ever run. Either way the single-card run still proves
-    card 0 and the node is not offered this cycle.
+    card 0 and the node is not offered this cycle. Enforcement off, a rented snapshot skips nothing: the run only
+    logs, as before DAH-6978.
     """
     rental = rental_of_this_node(ctx)
-    if rental is not None and rental.pods:
+    if allcards_enforced() and rental is not None and rental.pods:
         return "rented_at_snapshot"
     if await has_standing_failure(ctx):
         return "standing_probe_failure"
