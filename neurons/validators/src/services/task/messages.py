@@ -1028,6 +1028,21 @@ class SysboxRequiredMessages:
             "toolkit; the sysbox check runs again on the next cycle."
         ),
     )
+    # The hook refused before nvidia-container-cli ran: it could not read the container's config.json. The
+    # GPUs themselves work and the error is not sysbox-only, so this names the runtime and toolkit setup.
+    NVIDIA_HOOK_SPEC_UNREADABLE = MessageTemplate(
+        event="NVIDIA container hook cannot read the container spec",
+        reason="NVIDIA_HOOK_SPEC_UNREADABLE",
+        severity="warning",
+        category="runtime",
+        impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
+        remediation=(
+            "The GPUs work, but the NVIDIA hook cannot read the container's spec, usually a container runtime "
+            "or NVIDIA toolkit setup or permission problem after a Docker root change. With no rented pods on "
+            "the host, check AppArmor denials in `dmesg` and re-run the NVIDIA container toolkit setup for the "
+            "runtime Docker uses; the sysbox check runs again on the next cycle."
+        ),
+    )
     NVIDIA_TOOLKIT_CDI_MODE = MessageTemplate(
         event="NVIDIA container toolkit is in CDI mode",
         reason="NVIDIA_TOOLKIT_CDI_MODE",
@@ -2688,6 +2703,20 @@ class CapabilityMessages:
         ),
         remediation="No action needed.",
     )
+    ALLCARDS_DEFERRED = MessageTemplate(
+        event="GPU capability verification not scored: the connection to the node was lost during the all-cards work proof",
+        reason="GPU_VERIFY_DEFERRED_CONNECTION_LOST",
+        severity="warning",
+        category="runtime",
+        impact="Not scored this cycle; every card proves itself in the next idle cycle.",
+        remediation="Keep the node reachable over SSH.",
+    )
+    # impact of a deferral (RENTED_SKIPPED / ALLCARDS_DEFERRED) on a node with no live all-cards pass: the rental
+    # probe then does not pass the cycle (CYCLE_WITHOUT_ALLCARDS), so the score is not left unchanged
+    ALLCARDS_DEFERRED_WITHOUT_PASS_IMPACT = (
+        "Score set to 0 this cycle: the node has no valid all-cards pass, so it is not offered until every card "
+        "proves itself in the next idle cycle."
+    )
     # DAH-6332: the full check run with Lium's filler stopped gave no verdict
     FULL_CHECK_INCONCLUSIVE = MessageTemplate(
         event="GPU capability check after the filler stop gave no verdict",
@@ -3271,7 +3300,7 @@ class RentalProbeMessages:
         impact="Proceed",
     )
     CYCLE_WITHOUT_ALLCARDS = MessageTemplate(
-        event="Cycle not passed: the all-cards GPU work proof did not run this cycle",
+        event="Cycle not passed: the all-cards GPU work proof did not prove every card this cycle",
         reason="RENTAL_PROBE_CYCLE_WITHOUT_ALLCARDS",
         severity="warning",
         category="runtime",
@@ -3290,6 +3319,15 @@ class RentalProbeMessages:
         severity="error",
         category="runtime",
         impact="Score set to 0 and the verified job cleared until a probe passes; the node is probed again next cycle while it stays idle",
+    )
+    # the remediation names the version the node must reach (rendered per node); the provider portal shows it
+    DRIVER_BELOW_MINIMUM = MessageTemplate(
+        event="Not rentable: the NVIDIA driver is below the required version",
+        reason="NVIDIA_DRIVER_BELOW_MINIMUM",
+        severity="error",
+        category="policy",
+        impact="Hidden and takes no new rentals until the driver is upgraded; a rental already on it is not touched",
+        remediation="Upgrade the NVIDIA driver to the required version or newer in the same branch.",
     )
     NOT_YET_PROVEN = MessageTemplate(
         event="Not listed yet: no rental probe has passed on this node",
@@ -3686,26 +3724,68 @@ class LiumdVerifyMessages:
 
 class RentedPodResourcesMessages:
     """DAH-4564 — a host script `docker update --cpuset-cpus`-pins a rented pod, or cuts its CPU quota,
-    below 95% of the cores rented: RESOURCES_REDUCED zeroes the score. A raised oom_score_adj is recorded
+    below 95% of the cores rented, or cuts its reachable memory below 95% of the memory it was created with:
+    RESOURCES_REDUCED zeroes the score. A raised oom_score_adj is recorded
     in the event and never scored: a renter running as root can raise it himself."""
 
     RESOURCES_OK = MessageTemplate(
-        event="Rented pod CPU resources match the deployment",
+        event="Rented pod CPU and memory resources match the deployment",
         reason="RENTED_POD_RESOURCES_OK",
         severity="info",
         category="policy",
         impact="Proceed",
     )
     RESOURCES_REDUCED = MessageTemplate(
-        event="Host pinned or throttled a rented pod below 95% of its advertised CPUs",
+        event="Host pinned or throttled a rented pod below 95% of its advertised CPUs or memory",
         reason="RENTED_POD_RESOURCES_REDUCED",
         severity="error",
         category="policy",
         impact="Score set to 0",
         remediation=(
             "A host-side script changed the renter's container with `docker update` "
-            "(--cpuset-cpus, --cpus or --cpu-quota). A rental must keep at least 95% of its advertised "
-            "cores in both its cpuset and its CPU quota; remove the script or loosen it to that."
+            "(--cpuset-cpus, --cpus, --cpu-quota, --memory or --cpuset-mems) or in its cgroup. A rental must keep "
+            "at least 95% of its advertised cores in both its cpuset and its CPU quota, and of the memory it was "
+            "created with, counting the RAM of the NUMA nodes it may use; remove the script or loosen it to that."
+        ),
+    )
+    SWAP_ALLOWED = MessageTemplate(
+        event="Host lets a rented pod that was created without swap use swap",
+        reason="RENTED_POD_SWAP_ALLOWED",
+        severity="error",
+        category="policy",
+        impact="Score set to 0",
+        remediation=(
+            "The rental was created with no swap (memory equal to memory+swap), but memory.swap.max on the "
+            "pod's cgroup or one of its parents is above 0 or max, so the host changed it after create. "
+            "Set memory.swap.max back to 0 and remove whatever raised it."
+        ),
+    )
+    SWAP_ALLOWED_RECORDED = MessageTemplate(
+        event="Host lets a rented pod that was created without swap use swap (recorded only)",
+        reason="RENTED_POD_SWAP_ALLOWED",
+        severity="warning",
+        category="policy",
+        impact="Proceed without penalty; recorded only while RENTED_POD_SWAP_SCORE_ENABLED is off",
+        remediation=SWAP_ALLOWED.remediation,
+    )
+    MEMORY_REDUCED_RECORDED = MessageTemplate(
+        event="Host cut a rented pod's memory below 95% of the memory it was created with (recorded only)",
+        reason="RENTED_POD_MEMORY_REDUCED",
+        severity="warning",
+        category="policy",
+        impact="Proceed without penalty; recorded only while RENTED_POD_MEMORY_SCORE_ENABLED is off",
+        remediation=RESOURCES_REDUCED.remediation,
+    )
+    HOST_RAM_TAKEN = MessageTemplate(
+        event="Host memory outside Lium containers exceeds what the rented pods' limits leave",
+        reason="RENTED_POD_HOST_RAM_TAKEN",
+        severity="error",
+        category="policy",
+        impact="Score set to 0",
+        remediation=(
+            "Processes, VMs or containers outside Lium's pods hold more unreclaimable memory than the host's RAM "
+            "less the rented pods' memory limits (see host_ram, in kB), so a renter cannot get the memory it "
+            "rented. Stop them or move them off this machine."
         ),
     )
     PROC_FUSE_DISCONNECTED = MessageTemplate(

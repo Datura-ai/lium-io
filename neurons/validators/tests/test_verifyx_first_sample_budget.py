@@ -3,6 +3,7 @@ starved the rental check, ad2382f9). Too little time, or a cut by that budget, i
 validator's budget, not the node, decided it. An express recheck's earlier deadline counts as the task's."""
 
 import asyncio
+import os
 import time
 
 import pytest
@@ -459,14 +460,19 @@ def test_only_the_watchdogs_stop_writes_the_deadline_marker(tmp_path, monkeypatc
 def test_the_watchdog_stops_the_run_with_both_ssh_readers_gone(tmp_path, monkeypatch):
     # review at 77549c7: with the session's readers closed the marker write fails (EPIPE); the kill must still land
     import subprocess
-    import time
     from types import SimpleNamespace
 
     from neurons.validators.src.services.verifyx_validation_service import VerifyXValidationService
 
     done = tmp_path / "done"
+    child_pid_file = tmp_path / "child.pid"
     (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "verifyx_executor.py").write_text(f"import time; time.sleep(3); open({str(done)!r}, 'w')\n")
+    (tmp_path / "src" / "verifyx_executor.py").write_text(
+        "import os, time\n"
+        f"with open({str(child_pid_file)!r}, 'w') as pid_file: pid_file.write(str(os.getpid()))\n"
+        "time.sleep(3)\n"
+        f"open({str(done)!r}, 'w')\n"
+    )
     _trusted_payload(monkeypatch, tmp_path)
     executor = SimpleNamespace(python_path="/reported/python", root_dir="/reported/root")
     service = VerifyXValidationService.__new__(VerifyXValidationService)
@@ -476,8 +482,10 @@ def test_the_watchdog_stops_the_run_with_both_ssh_readers_gone(tmp_path, monkeyp
     run.stdout.close()
     run.stderr.close()
     run.wait(timeout=30)
-    time.sleep(3)
 
+    child_pid = int(child_pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
     assert not done.exists()
 
 

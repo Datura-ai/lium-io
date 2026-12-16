@@ -247,9 +247,9 @@ class ContextState:
     rental_network_usable: bool = True
     # VerifyXCheck skipped its run for a standing rental-probe failure; RentalProbeCheck then never passes the cycle
     verifyx_skipped_for_standing_probe_failure: bool = False
-    # CapabilityCheck skipped the enforced all-cards work proof for a standing rental-probe failure; RentalProbeCheck
-    # then never passes the cycle either
-    allcards_skipped_for_standing_probe_failure: bool = False
+    # CapabilityCheck has no all-cards work proof of every card this cycle (skipped, or deferred without a valid last
+    # pass); RentalProbeCheck then never passes the cycle, so the node is not offered until its cards prove themselves
+    allcards_not_proven: bool = False
     # DAH-5981: the error of this cycle's port probe when the SSH connection dropped mid-probe; None otherwise.
     # PortCountCheck then reports the lost connection, not a port shortfall it never measured.
     port_probe_connection_lost: str | None = None
@@ -265,6 +265,9 @@ class ContextState:
     # DAH-5651: this cycle's DinD test container was started on the host and never answered, so the host's
     # container runtime is failing; reaches the backend as ExecutorSpecRequest.host_runtime_fault
     host_runtime_fault: bool = False
+    # a rented node whose scrape saw sysbox-fs or sysbox-mgr down while `sysbox_runtime` keeps its last verified value;
+    # reaches the backend as ExecutorSpecRequest.sysbox_daemon_down, never as host_runtime_fault
+    sysbox_daemon_down: bool = False
     # the rented pods this cycle's pod checks judged, by pod id, each with its host-side fault codes ([] = clean);
     # None = no check judged a pod. Reaches the backend as ExecutorSpecRequest.rented_pod_faults
     rented_pod_faults: dict[str, list[str]] | None = None
@@ -315,6 +318,7 @@ class CheckResult(BaseModel):
     # The failure repeats an earlier read's verdict because this cycle's read got no answer: nothing was read off the
     # node, so a session that dropped under it is reconnected and read again, never ended on it as a finding.
     held_from_last_read: bool = False
+    channel_open_stalled: bool = False
 
 
 class Context(BaseModel):
@@ -399,6 +403,8 @@ class Context(BaseModel):
     # False only once RentedPodResourcesCheck sees a pinned cpuset or a cut CPU quota under
     # enforcement; the score gate lives in calculate_scores for the same reason as above.
     rented_pod_resources_passed: bool = True
+    # True when that failure is RENTED_POD_HOST_RAM_TAKEN (host memory outside the pods), not a CPU cut.
+    rented_pod_host_ram_taken: bool = False
     # False only once RentedThroughputCheck reads two slow readings among a side's last three on a rented node;
     # non-fatal, so the score gate lives in calculate_scores.
     rented_throughput_passed: bool = True
@@ -874,15 +880,29 @@ class Pipeline:
         release recreates containers); the check's own events and updates stay, so a fault it finished reading
         is still published. A connect that fails at the start of the run never gets here."""
         ran, error = await self._attempt(step, ctx)
+        # A late channel may still occupy the old session. Replay only these standalone reads,
+        # never a parallel stage or the pipeline prefix, and share the dropped-session budget.
+        stalled_read = (
+            not isinstance(step, ParallelStage)
+            and len(ran) == 1
+            and ran[0].result.channel_open_stalled
+            and step.check_id in {
+                "executor.validate.host_pid_max",
+                "executor.validate.host_ip_forward",
+                "executor.validate.rental_network",
+            }
+        )
         if (
             self.reconnect is not None
             and not self.reconnected
             and _replays_after_session_drop(step)
             # a fault the step already finished reading stands: a replay could read nothing and pass over it
             and not any(_a_finding(r) for r in ran if not r.result.passed)
-            and await _session_dropped(ctx.ssh)
+            and (stalled_read or await _session_dropped(ctx.ssh))
         ):
             self.reconnected = True
+            if stalled_read:
+                ctx.ssh.abort()
             try:
                 fresh = await self.reconnect()
             except (asyncssh.Error, OSError) as exc:

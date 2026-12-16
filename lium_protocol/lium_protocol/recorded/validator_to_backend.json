@@ -99,6 +99,12 @@
             "pod_id": "9a8b7c6d-5e4f-4302-b1a0-f9e8d7c6b5a4",
             "container_state": "reaped",
             "observed_at": "2026-09-08T20:31:05Z"
+          },
+          {
+            "pod_id": "1c73b68d-82be-4875-9dd2-15f9aabe4294",
+            "container_state": "absent",
+            "cleanup_rental_id": "65a3e619-ecd8-4162-b868-c300e9759264",
+            "observed_at": "2026-09-08T20:32:42Z"
           }
         ]
       }
@@ -121,6 +127,31 @@
         "log_status": "error",
         "job_batch_id": "2026-09-08T20:30:00+00:00",
         "collateral_deposited": false
+      }
+    },
+    {
+      "expect": "ExecutorSpecRequest",
+      "note": "a rented node whose scrape saw sysbox-fs down: it keeps its last verified sysbox_runtime and passes, with sysbox_daemon_down and no host_runtime_fault",
+      "message": {
+        "message_type": "ExecutorSpecRequest",
+        "miner_hotkey": "miner-hotkey",
+        "miner_coldkey": "miner-coldkey",
+        "validator_hotkey": "validator-hotkey",
+        "executor_uuid": "6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c",
+        "executor_ip": "203.0.113.10",
+        "executor_port": 8001,
+        "specs": {
+          "sysbox_runtime": true,
+          "sysbox_runtime_scrape_error": "OCI runtime create failed: failed to get config from sysbox-fs: connection refused"
+        },
+        "score": 1.0,
+        "synthetic_job_score": 1.0,
+        "log_text": "ok",
+        "log_status": "info",
+        "job_batch_id": "2026-09-08T20:30:00+00:00",
+        "collateral_deposited": false,
+        "host_runtime_fault": false,
+        "sysbox_daemon_down": true
       }
     },
     {
@@ -369,6 +400,12 @@
             "pod_id": "9a8b7c6d-5e4f-4302-b1a0-f9e8d7c6b5a4",
             "container_state": "reaped",
             "observed_at": "2026-09-08T20:31:05Z"
+          },
+          {
+            "pod_id": "1c73b68d-82be-4875-9dd2-15f9aabe4294",
+            "container_state": "absent",
+            "cleanup_rental_id": "65a3e619-ecd8-4162-b868-c300e9759264",
+            "observed_at": "2026-09-08T20:32:42Z"
           }
         ]
       }

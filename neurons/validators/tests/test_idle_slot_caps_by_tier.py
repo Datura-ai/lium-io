@@ -209,6 +209,9 @@ CMP_170HX = "NVIDIA CMP 170HX"
 H100 = "NVIDIA H100 80GB HBM3"
 H200_NVL = "NVIDIA H200 NVL"
 RTX_PRO_6000_SERVER = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+RTX_PRO_6000_WORKSTATION = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+RTX_PRO_6000_MAX_Q = "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"
+RTX_PRO_5000 = "NVIDIA RTX PRO 5000 Blackwell"
 GB300 = "NVIDIA GB300"
 GB200 = "NVIDIA GB200"
 
@@ -256,10 +259,36 @@ def test_idle_cmp_170hx_nodes_share_one_slot_per_bucket():
         assert result.effective_rate == pytest.approx(result.hourly_rate / 3)
 
 
-def test_rtx_pro_5000_single_card_idle_cap_is_five():
-    """DAH-7567: the single-card bucket pays for 5 cards; the 8-card bucket keeps the default."""
-    assert MAX_UNRENTED_GPUS_BY_TYPE["RTX PRO 5000"] == {1: 5, 8: 64}
-    assert IncentiveConfig().max_unrented_gpus["RTX PRO 5000"] == {1: 5, 8: 64}
+def test_rtx_pro_5000_idle_caps_are_five_single_cards_and_four_chassis():
+    """The single-card bucket pays for 5 cards (DAH-7567); the 8-card bucket pays four chassis
+    (Rustam, 15 Dec 2026)."""
+    assert MAX_UNRENTED_GPUS_BY_TYPE["RTX PRO 5000"] == {1: 5, 8: 32}
+    assert IncentiveConfig().max_unrented_gpus["RTX PRO 5000"] == {1: 5, 8: 32}
+
+
+@pytest.mark.parametrize("gpu_count", [1, 8])
+def test_idle_rtx_pro_5000_node_is_rated_at_forty_seven_cents(gpu_count: int):
+    """An idle RTX PRO 5000 node of each size is rated at $0.47 per GPU-hour (Rustam, 15 Dec 2026)."""
+    assert IncentiveConfig().rental_prices_per_hour[RTX_PRO_5000] == 0.47
+    jobs = {"miner": [_make_pcc_job("rtx-pro-5000", RTX_PRO_5000, gpu_count)]}
+
+    _run_with_production_config(jobs)
+
+    assert jobs["miner"][0].hourly_rate == pytest.approx(0.47)
+    assert jobs["miner"][0].effective_rate == pytest.approx(0.47)
+
+
+@pytest.mark.parametrize("gpu_model", [RTX_PRO_6000_SERVER, RTX_PRO_6000_WORKSTATION, RTX_PRO_6000_MAX_Q])
+@pytest.mark.parametrize("gpu_count", [1, 8])
+def test_idle_rtx_pro_6000_node_is_rated_at_seventy_cents(gpu_model: str, gpu_count: int):
+    """An idle RTX PRO 6000 node of each edition and size is rated at $0.70 per GPU-hour (Rustam, 15 Dec 2026)."""
+    assert IncentiveConfig().rental_prices_per_hour[gpu_model] == 0.70
+    jobs = {"miner": [_make_pcc_job("rtx-pro-6000", gpu_model, gpu_count)]}
+
+    _run_with_production_config(jobs)
+
+    assert jobs["miner"][0].hourly_rate == pytest.approx(0.70)
+    assert jobs["miner"][0].effective_rate == pytest.approx(0.70)
 
 
 @pytest.mark.parametrize("gpu_count", [1, 8])

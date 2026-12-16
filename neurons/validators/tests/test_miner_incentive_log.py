@@ -141,7 +141,7 @@ def _job(**overrides) -> JobResult:
             "no unrented-incentive capacity",
         ),
         (
-            lambda job: MinerLogLine.no_payout_because_nvidia_driver_below_minimum(job),
+            lambda job: MinerLogLine.no_payout_because_nvidia_driver_below_minimum(job, "580.178.04"),
             "nvidia_driver_below_minimum",
             "driver",
         ),

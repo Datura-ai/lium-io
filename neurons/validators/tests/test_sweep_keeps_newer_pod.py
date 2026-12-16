@@ -24,7 +24,7 @@ from services.docker_service import DockerService, own_sweep_removals
 
 NEWER = "11111111-1111-1111-1111-111111111111"
 LEFTOVER = "22222222-2222-2222-2222-222222222222"
-CLOSED = PodRentalActiveResponse(active=False)
+CLOSED = PodRentalActiveResponse(active=False, rental_closed_at="2026-12-15T15:00:00Z")
 ACTIVE = PodRentalActiveResponse(active=True, status="PENDING")
 
 
@@ -92,8 +92,16 @@ async def test_an_active_pod_is_kept_and_a_closed_leftover_removed_with_its_volu
 
 @pytest.mark.parametrize(
     "answer",
-    [None, ACTIVE, RuntimeError("backend down"), TimeoutError()],
-    ids=["no-answer", "active", "error", "timeout"],
+    [
+        None,
+        ACTIVE,
+        RuntimeError("backend down"),
+        TimeoutError(),
+        PodRentalActiveResponse(active=False),
+        PodRentalActiveResponse(active=False, status="DELETING", cleanup_allowed=True),
+        PodRentalActiveResponse(active=False, status="DELETING", balance_cleanup_allowed=True),
+    ],
+    ids=["no-answer", "active", "error", "timeout", "unknown", "old-permission", "balance-disk"],
 )
 @pytest.mark.asyncio
 async def test_a_pod_whose_rental_is_not_confirmed_closed_is_kept_with_its_volume(retry_ssh_mock, answer):
@@ -101,6 +109,18 @@ async def test_a_pod_whose_rental_is_not_confirmed_closed_is_kept_with_its_volum
 
     assert removed == ["pod_target"]
     assert f"volume_{NEWER}" not in sent and f"volume_{LEFTOVER}" not in sent
+
+
+@pytest.mark.asyncio
+async def test_a_balance_stop_without_a_disk_can_still_be_removed(retry_ssh_mock):
+    balance_stop = PodRentalActiveResponse(
+        active=False, status="DELETING", cleanup_allowed=True, balance_cleanup_allowed=True
+    )
+
+    removed, sent = await _sweep({NEWER: ACTIVE, LEFTOVER: balance_stop}, retry_ssh_mock)
+
+    assert removed == ["pod_target", f"pod_{LEFTOVER}"]
+    assert f"volume_{LEFTOVER}" in sent
 
 
 @pytest.mark.asyncio
