@@ -92,14 +92,14 @@ class CheckRunner:
     ) -> CheckResult:
         # one snapshot per node and check; a skip keeps it untouched until its window expires
         node = _node_key(ctx)
-        pod_created_at = await _pod_created_at(ctx)
-        with self.store.reserve(f"{node}:{check_id}", node, pod_created_at) as reservation:
-            if reservation is None:
-                self._log(ctx, check_id, Decision(Action.RUN, Reason.IN_PROGRESS))
-                return await check.run(ctx)
+        key = f"{node}:{check_id}"
+        invalidated_at = max(await _pod_created_at(ctx), self.store.invalidated_at(node))
+        if self.store.is_measuring(key):
+            self._log(ctx, check_id, Decision(Action.RUN, Reason.IN_PROGRESS))
+            return await check.run(ctx)
 
-            previous = reservation.previous
-            inputs = DecisionInput(previous, time.time(), configuration, reservation.invalidated_at)
+        with self.store.reserve(key) as previous:
+            inputs = DecisionInput(previous, time.time(), configuration, invalidated_at)
             decision = schedule.decide(inputs)
 
             if decision.action == Action.SKIP:
@@ -122,7 +122,7 @@ class CheckRunner:
             else:
                 # Only a pass is ever restored: after a fail or unknown the next run measures again.
                 updates = schedule.updates(actual) if status == Status.PASS else {}
-                self.store.save(reservation, Snapshot.from_result(inputs, status, updates))
+                self.store.save(key, Snapshot.from_result(inputs, status, updates))
                 self._log(ctx, check_id, decision, actual_status=status)
             return actual
 

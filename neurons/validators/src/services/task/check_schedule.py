@@ -192,50 +192,46 @@ class CheckSchedule(ABC):
         return Decision(Action.SKIP, Reason.FRESH_SUCCESS)
 
 
-@dataclass(frozen=True)
-class Reservation:
-    key: str
-    previous: Snapshot | None
-    invalidated_at: float
-
-
 class SnapshotStore:
     # In process for the observation phase: a restart only makes every check run as never measured.
     # Only a fresh measurement is saved, at the end, so the front holds the oldest and expires first.
     def __init__(self, ttl: timedelta = SNAPSHOT_TTL):
         self.ttl_seconds = ttl.total_seconds()
         self.snapshots: dict[str, tuple[float, bytes]] = {}
-        self.invalidated_at: dict[str, float] = {}
+        self.invalidations: dict[str, float] = {}
         self.held: set[str] = set()
 
     def invalidate(self, node: str) -> None:
-        self.invalidated_at.pop(node, None)
-        self.invalidated_at[node] = time.time()
+        self.invalidations.pop(node, None)
+        self.invalidations[node] = time.time()
+
+    def invalidated_at(self, node: str) -> float:
+        return self.invalidations.get(node, 0.0)
+
+    def is_measuring(self, key: str) -> bool:
+        return key in self.held
 
     @contextmanager
-    def reserve(self, key: str, node: str, invalidated_at: float) -> Iterator[Reservation | None]:
-        # None while another run measures the key. A run that raises drops the snapshot it held.
-        if key in self.held:
-            yield None
-            return
+    def reserve(self, key: str) -> Iterator[Snapshot | None]:
+        # Holds the key while it is measured and yields its last snapshot. A run that raises drops it.
         self.held.add(key)
         measured_at, encoded = self.snapshots.get(key, (0.0, b""))
         if measured_at < time.time() - self.ttl_seconds:
             encoded = b""
         try:
-            yield Reservation(key, _parse_snapshot(encoded), max(invalidated_at, self.invalidated_at.get(node, 0.0)))
+            yield _parse_snapshot(encoded)
         except BaseException:
             self.snapshots.pop(key, None)
             raise
         finally:
             self.held.discard(key)
 
-    def save(self, reservation: Reservation, snapshot: Snapshot) -> None:
-        self.snapshots.pop(reservation.key, None)
-        self.snapshots[reservation.key] = (snapshot.measured_at, orjson.dumps(snapshot))
+    def save(self, key: str, snapshot: Snapshot) -> None:
+        self.snapshots.pop(key, None)
+        self.snapshots[key] = (snapshot.measured_at, orjson.dumps(snapshot))
         expired_before = time.time() - self.ttl_seconds
         _drop_front_older_than(self.snapshots, expired_before, lambda entry: entry[0])
-        _drop_front_older_than(self.invalidated_at, expired_before, lambda invalidated_at: invalidated_at)
+        _drop_front_older_than(self.invalidations, expired_before, lambda invalidated_at: invalidated_at)
 
 
 def _drop_front_older_than(entries: dict, cutoff: float, timestamp: Callable[[Any], float]) -> None:

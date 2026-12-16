@@ -372,23 +372,21 @@ def test_store_drops_snapshots_measured_before_the_ttl(monkeypatch):
     store = SnapshotStore(ttl=timedelta(hours=1))
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 3700)
 
-    with store.reserve("old", "node", 0.0) as old:
-        store.save(old, Snapshot(0, "same", Status.PASS, 0, None, {}))
-    with store.reserve("recent", "node", 0.0) as recent:
-        store.save(recent, Snapshot(3600, "same", Status.PASS, 3600, None, {}))
+    with store.reserve("old"):
+        store.save("old", Snapshot(0, "same", Status.PASS, 0, None, {}))
+    with store.reserve("recent"):
+        store.save("recent", Snapshot(3600, "same", Status.PASS, 3600, None, {}))
 
     assert list(store.snapshots) == ["recent"]
 
 
-def test_second_run_on_a_held_key_gets_no_reservation():
+def test_reserved_key_reads_as_measuring_until_released():
     store = SnapshotStore()
 
-    with store.reserve("key", "node", 0.0) as owner:
-        with store.reserve("key", "node", 0.0) as competing:
-            assert competing is None
-        assert owner is not None
+    with store.reserve("key"):
+        assert store.is_measuring("key")
 
-    assert not store.held
+    assert not store.is_measuring("key")
 
 
 @pytest.mark.asyncio
@@ -418,8 +416,8 @@ def test_snapshot_past_the_ttl_reads_as_never_measured(monkeypatch):
     store = SnapshotStore(ttl=timedelta(hours=1))
     clock = iter([0, 0, 3700])
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: next(clock))
-    with store.reserve("key", "node", 0.0) as reservation:
-        store.save(reservation, Snapshot(0, "same", Status.PASS, 0, None, {}))
+    with store.reserve("key"):
+        store.save("key", Snapshot(0, "same", Status.PASS, 0, None, {}))
 
-    with store.reserve("key", "node", 0.0) as expired:
-        assert expired.previous is None
+    with store.reserve("key") as expired:
+        assert expired is None
