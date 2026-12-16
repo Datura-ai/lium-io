@@ -107,10 +107,11 @@ def test_low_disk_removes_the_previous_default_once_the_new_one_is_here(monkeypa
     assert _default_switch(monkeypatch, tmp_path, tags) == ["daturaai/pytorch:lium5"]
 
 
-def _ensure(monkeypatch, frees, docker_root=None, busy=None, pull_error=None, old_tags=("lium5",), old_size=100 * 1024**3):
+def _ensure(monkeypatch, frees, docker_root=None, busy=None, pull_error=None, old_tags=("lium5",), old_size=100 * 1024**3, shared_size=0, df=None):
     """Run the default-image refresh for :lium1 with :lium5 cached; returns its removals and pulls in order.
     ``frees``: what each free-space read answers, in order ("/" first, then ``docker_root`` when given).
-    ``busy``: what the idle check answers, or a callable that answers it."""
+    ``busy``: what the idle check answers, or a callable that answers it.
+    ``df``: what ``docker system df`` answers in place of the image list, or the error it raises."""
     import asyncio
 
     steps = []
@@ -133,9 +134,15 @@ def _ensure(monkeypatch, frees, docker_root=None, busy=None, pull_error=None, ol
     client.info.return_value = {"DockerRootDir": docker_root}
     client.images.get.side_effect = cts.docker.errors.ImageNotFound("no")
     client.df.return_value = {"Images": [
-        {"RepoTags": [f"daturaai/pytorch:{tag}"], "Size": old_size, "SharedSize": 0, "Containers": 0}
+        {"RepoTags": [f"daturaai/pytorch:{tag}"], "Size": old_size, "SharedSize": shared_size, "Containers": 0}
         for tag in old_tags
     ]}
+    if df is not None:
+        client.df.side_effect = df if isinstance(df, Exception) else None
+        client.df.return_value = df
+    client.images.list.return_value = [
+        MagicMock(tags=[f"daturaai/pytorch:{tag}"], attrs={"Size": old_size}) for tag in old_tags
+    ]
     client.images.remove.side_effect = lambda tag: steps.append(f"remove {tag}")
     data = {"docker_image": "daturaai/pytorch", "docker_image_tag": "lium1",
             "docker_image_size": 10 * 1024**3, "docker_image_digest": "sha256:aaa"}
@@ -178,6 +185,27 @@ def test_a_busy_node_keeps_the_previous_default_and_skips_a_pull_that_cannot_fit
 def test_the_previous_default_stays_when_its_removal_would_not_make_the_pull_fit(monkeypatch):
     # 5 GiB free + 1 GiB freed < 30 GiB needed: removing it would leave the node with neither image
     assert _ensure(monkeypatch, [SHORT_FREE], old_size=1024**3) == []
+
+
+def test_two_previous_defaults_that_share_their_layers_go_when_the_pull_cannot_fit(monkeypatch):
+    # df counts the layers the two share as freed by neither; removing both frees them
+    steps = _ensure(monkeypatch, [SHORT_FREE, ROOMY_FREE], old_tags=("lium5", "lium4"),
+                    old_size=20 * 1024**3, shared_size=19 * 1024**3)
+    assert steps == [REMOVE_OLD, "remove daturaai/pytorch:lium4", "pull sha256:aaa", "cleanup keeping lium1"]
+
+
+def test_one_previous_default_that_shares_its_layers_with_another_image_stays(monkeypatch):
+    assert _ensure(monkeypatch, [SHORT_FREE], shared_size=99 * 1024**3) == []
+
+
+def test_a_failed_docker_df_still_sends_the_previous_default_first(monkeypatch):
+    steps = _ensure(monkeypatch, [SHORT_FREE, ROOMY_FREE], df=TimeoutError("read timed out"))
+    assert steps == [REMOVE_OLD, "pull sha256:aaa", "cleanup keeping lium1"]
+
+
+def test_a_docker_df_without_an_image_list_still_sends_the_previous_default_first(monkeypatch):
+    steps = _ensure(monkeypatch, [SHORT_FREE, ROOMY_FREE], df={"ImageUsage": {}})
+    assert steps == [REMOVE_OLD, "pull sha256:aaa", "cleanup keeping lium1"]
 
 
 def test_a_pull_out_of_space_keeps_a_previous_default_smaller_than_the_new_one(monkeypatch):

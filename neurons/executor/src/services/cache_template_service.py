@@ -197,18 +197,37 @@ def _free_bytes_for_an_image(client: "docker.DockerClient") -> int:
 def _old_tags(images: list[dict], repository: str, keep: frozenset[str]) -> tuple[list[str], int]:
     """The repository's tags outside ``keep`` in a ``docker system df`` image list, and the bytes their removal frees.
 
-    Counted low: nothing for an image that keeps another tag or a container, or whose shared size is unknown.
+    Nothing for an image that keeps another tag or a container. One image frees its size less its
+    shared layers. Several images, or an unknown shared size, count in full: the layers they share
+    with each other go too, and a count too low would keep them, and the node without the new
+    default, for good.
     """
     tags: list[str] = []
-    freed = 0
+    removable: list[dict] = []
     for image in images:
         repo_tags = image.get("RepoTags") or []
         old = [tag for tag in repo_tags if (parts := tag.rpartition(":"))[0] == repository and parts[2] not in keep]
         tags += old
-        shared = image.get("SharedSize", -1)
-        if old and len(old) == len(repo_tags) and not image.get("Containers") and shared >= 0:
-            freed += image.get("Size", 0) - shared
+        if old and len(old) == len(repo_tags) and not image.get("Containers"):
+            removable.append(image)
+    freed = sum(image.get("Size", 0) for image in removable)
+    if len(removable) == 1:
+        freed -= max(removable[0].get("SharedSize", -1), 0)
     return tags, freed
+
+
+async def _images_with_sizes(client: "docker.DockerClient", repository: str) -> list[dict]:
+    """The ``docker system df`` image list; the repository's images with their sizes alone when df gives none."""
+    try:
+        # ponytail: df sizes every image, container and volume; only reached when the disk is short
+        images = (await asyncio.to_thread(client.df)).get("Images")
+    except Exception as e:
+        logger.warning(f"docker system df failed: {e}")
+        images = None
+    if images:
+        return images
+    listed = await asyncio.to_thread(client.images.list, repository)
+    return [{"RepoTags": image.tags, "Size": image.attrs.get("Size", 0)} for image in listed]
 
 
 async def _make_room(
@@ -225,8 +244,7 @@ async def _make_room(
     would hold neither image. Idle only, rechecked before each removal as the prune does: a
     rental being created may have just found one of them locally.
     """
-    # ponytail: df sizes every image, container and volume; only reached when the disk is short
-    images = (await asyncio.to_thread(client.df)).get("Images") or []
+    images = await _images_with_sizes(client, repository)
     tags, freed = _old_tags(images, repository, keep_tags | {keep_tag})
     if freed < shortfall:
         logger.info(f"Old tags of {repository} free {freed} of the {shortfall} bytes short; kept")
