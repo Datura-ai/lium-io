@@ -30,6 +30,8 @@ from services.redis_service import RENTAL_SUCCEED_MACHINE_SET, RedisService
 from services.ssh_service import SSHService
 from services.verifyx_validation_service import VerifyXValidationService
 
+from .check_runner import CheckRunner
+from .check_schedule import SnapshotStore
 from .checks import (
     BannedGpuCheck,
     BannedProviderCheck,
@@ -857,4 +859,8 @@ class PipelineFactory:
         Returns:
             Configured Pipeline ready to run
         """
-        return Pipeline(checks, sink=LoggerSink(logger, tracker=self.status_tracker), reconnect=reconnect)
+        redis = getattr(self.redis_service, "schedule_redis", None)
+        return Pipeline(
+            checks, sink=LoggerSink(logger, tracker=self.status_tracker), reconnect=reconnect,
+            check_runner=CheckRunner(SnapshotStore(redis)) if redis is not None and not settings.DRY_RUN else None,
+        )

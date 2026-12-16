@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
@@ -13,6 +14,7 @@ from services.redis_service import VerifiedPortsMemory
 from core.config import settings
 from core.utils import _m, get_extra_info
 
+from ..check_schedule import CheckSchedule, Status
 from ..host_disk import (
     DISK_PRESSURE_MAX_DEFERRALS,
     SNAPSHOT_SECONDS,
@@ -163,6 +165,36 @@ class PortConnectivityCheck:
     # starts named containers / recovers the pod on the host: never replayed after a dropped session
     replays_after_session_drop = False
     fatal = False
+    schedule = CheckSchedule(
+        interval=timedelta(hours=2),
+        state_fields=(
+            "verified_port_count", "verified_port_pairs", "probed_port_count",
+            "declared_port_count", "sysbox_runtime",
+        ),
+        spec_keys=("verified_ports", "sysbox_runtime"),
+        verdict_check_id="executor.validate.port_count",
+    )
+
+    def schedule_configuration(self, ctx: Context) -> tuple:
+        state = ctx.state
+        return (
+            self._port_setup_fingerprint(ctx), state.gpu_count, state.supports_gpu_splitting,
+            state.gpu_splitting_min_count, state.sysbox_runtime,
+            state.specs.get("sysbox_runtime_scrape_error") == SYSBOX_TEST_TIMED_OUT,
+        )
+
+    @staticmethod
+    def schedule_status(measured: CheckResult, verdict: CheckResult) -> Status:
+        state = measured.updates.get("state")
+        if not state or state.port_probe_connection_lost or state.port_check_deferred:
+            return Status.UNKNOWN
+        if not measured.passed or not verdict.passed or verdict.updates.get("port_count", 0) < MIN_PORT_COUNT:
+            return Status.FAIL
+        if verdict.updates["state"].rented_data is not state.rented_data:
+            return Status.UNKNOWN
+        if state.host_runtime_fault or state.dind_probe_error or state.specs.get("port_verify_first_miss"):
+            return Status.UNKNOWN
+        return Status.PASS
 
     async def run(self, ctx: Context) -> CheckResult:
         extra = {**ctx.default_extra}

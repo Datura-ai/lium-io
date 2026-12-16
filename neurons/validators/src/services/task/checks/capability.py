@@ -18,6 +18,7 @@ from services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND, NV
 from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
 from ..availability import ReachSource, ReachTarget
+from ..check_schedule import CheckSchedule, Status
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .gpu_model_truth import (
@@ -71,6 +72,24 @@ class CapabilityCheck:
 
     check_id = "gpu.validate.capability"
     fatal = True
+    schedule = CheckSchedule(measurement_id="matmul.all_cards")
+
+    @staticmethod
+    def schedule_configuration(ctx: Context) -> tuple | None:
+        gpu = ctx.state.specs.get("gpu") or {}
+        count = gpu.get("count") or 0
+        if not settings.MATMUL_ALLCARDS_CHECK_ENABLED or count <= 1:
+            return None
+        cards = [(card.get("name"), card.get("uuid")) for card in gpu.get("details") or []]
+        if len(cards) != count or not all(model and uuid for model, uuid in cards):
+            return None
+        return ctx.executor.address, count, cards
+
+    @staticmethod
+    def schedule_status(measured: CheckResult, verdict: CheckResult) -> Status:
+        if measured.all_cards is None or not measured.all_cards.per_card:
+            return Status.UNKNOWN
+        return Status.PASS if measured.all_cards.passed else Status.FAIL
 
     async def _filler_sample(
         self, ctx: Context, specs: dict, filler_container: str, seen: bool, mismatches: list[GpuModelMismatch]
@@ -313,7 +332,9 @@ class CapabilityCheck:
             if allcards_deferred and allcards_enforced():
                 state_changes["allcards_skipped_for_standing_probe_failure"] = True
             updates: dict = {"state": replace(ctx.state, **state_changes)} if state_changes else {}
-            return CheckResult(passed=True, event=event, updates=updates)
+            return CheckResult(
+                passed=True, event=event, updates=updates, all_cards=getattr(result, "all_cards", None)
+            )
 
         # Build detailed failure information
         failure_details = {}
@@ -355,7 +376,7 @@ class CapabilityCheck:
             check_id=self.check_id,
             what=failure_details,
         )
-        return CheckResult(passed=False, event=event)
+        return CheckResult(passed=False, event=event, all_cards=getattr(result, "all_cards", None))
 
 
 # What the probe answers when it never reached the UUID step: the wrapper prints "UUID:  None"

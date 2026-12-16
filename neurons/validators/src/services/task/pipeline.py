@@ -5,7 +5,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
-from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import asyncssh
 import redis.exceptions
@@ -18,7 +18,7 @@ from clients.backend_client import BackendClient
 from services.ssh_service import SSHService
 from services.file_encrypt_service import ScrapeBinaryBuild
 from services.redis_service import RedisService
-from services.matrix_validation_service import ValidationResult, ValidationService
+from services.matrix_validation_service import AllCardsProbe, ValidationResult, ValidationService
 from services.verifyx_validation_service import VerifyXResponse, VerifyXValidationService
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_connectivity.models import DindLogCause
@@ -38,6 +38,9 @@ from .messages import (
 )
 from .models import ValidationEvent
 from .runner import SSHCommandResult, SSHCommandRunner
+
+if TYPE_CHECKING:
+    from .check_runner import CheckRunner
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +309,7 @@ class ContextState:
 
 
 class CheckResult(BaseModel):
+    all_cards: AllCardsProbe | None = Field(default=None, exclude=True)
     passed: bool
     event: ValidationEvent
     updates: dict[str, Any] = {}
@@ -790,12 +794,14 @@ class Pipeline:
         checks: List[Check],
         sink: EventSink,
         reconnect: Callable[[], Awaitable[asyncssh.SSHClientConnection]] | None = None,
+        check_runner: "CheckRunner | None" = None,
     ):
         """`reconnect` opens a fresh session to the same node; without it a dropped session ends the run as before."""
         # DAH-6442: a check with `on_completion` runs once the run has ended, however it ended (passed, a fatal
         # failure or a halt), so a fatal check before it can never leave its host-side cleanup undone
         self.checks = [chk for chk in checks if not getattr(chk, "on_completion", False)]
         self.on_completion = [chk for chk in checks if getattr(chk, "on_completion", False)]
+        self.check_runner = check_runner
         self.sink = sink
         self.reconnect = reconnect
         # one reconnect per run: a session that drops again stands as the transport failure it is
@@ -803,7 +809,7 @@ class Pipeline:
 
     async def _run_check(self, chk: Check, ctx: Context) -> _RanCheck:
         started = time.perf_counter()
-        res = await chk.run(ctx)
+        res = await self.check_runner.run(chk, ctx) if self.check_runner else await chk.run(ctx)
         finished = time.perf_counter()
         return _RanCheck(check=chk, result=res, before_state=ctx.state, started=started, finished=finished)
 
@@ -957,7 +963,11 @@ class Pipeline:
         return current_ctx.model_copy(update=updates)
 
     async def run(self, ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:
-        passed, events, end_ctx = await self._run_checks(ctx)
+        try:
+            passed, events, end_ctx = await self._run_checks(ctx)
+        finally:
+            if self.check_runner:
+                await self.check_runner.close(ctx)
         # another account's machine answered, or the machine could not be confirmed as the account's (a read that
         # still failed after the reconnect, which a relay can cause): no completion step touches it (DAH-6539)
         # a non-root login runs nothing on the host either: completion steps need the root login every script uses

@@ -220,6 +220,7 @@ class ValidationResult:
     all_cards_card_refused: bool = False
     # The all-cards work-proof failed and at least one card gave a wrong answer (DAH-6332).
     all_cards_wrong_answer: bool = False
+    all_cards: "AllCardsProbe | None" = None
 
     def __bool__(self) -> bool:
         """Allow using ValidationResult in boolean context for backward compatibility."""
@@ -526,6 +527,7 @@ class ValidationService:
         judged.elapsed_seconds = elapsed_seconds
         judged.elapsed_source = elapsed_source
         if all_cards is not None:
+            judged.all_cards = all_cards
             judged.all_cards_card_refused = all_cards.card_refused
             judged.card_metrics = {
                 outcome["card_index"]: outcome["metrics"]
@@ -543,6 +545,7 @@ class ValidationService:
             return ValidationResult(
                 success=False,
                 error_message=f"{ALL_CARDS_FAILED_ERROR_PREFIX}: {all_cards.failure_reason}",
+                all_cards=all_cards,
                 all_cards_no_answer=all_cards.no_card_answered,
                 all_cards_wrong_answer=any(
                     c.get("reason") == "wrong_answer" for c in all_cards.per_card

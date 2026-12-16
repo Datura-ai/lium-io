@@ -9,6 +9,7 @@ from services.const import MIN_PORT_COUNT
 from services.port_utils import DEFAULT_PORT_RANGE_TEXT
 
 from ..availability import AVAILABILITY_CATEGORY, ReachSource, ReachTarget
+from ..check_schedule import Status
 from ..messages import PortConnectivityMessages, PortCountMessages as Msg, render_message
 from ..pipeline import CheckResult, Context, ContextState
 from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
@@ -219,6 +220,16 @@ class PortCountCheck:
             },
         )
         return port_count, is_rented, updated_state
+
+    def cached_status(self, ctx: Context, cached: CheckResult) -> Status:
+        # Recount saved ports on the current rental snapshot without repeating a backend read.
+        restored = ctx.model_copy(update=cached.updates)
+        count, rented, state = self._count(restored, restored.state.rented_data)
+        if rented or state.port_check_deferred:
+            return Status.UNKNOWN
+        if count < MIN_PORT_COUNT or split_port_shortfall(state):
+            return Status.FAIL
+        return Status.PASS
 
     async def run(self, ctx: Context) -> CheckResult:
         port_count, is_rented, updated_state = self._count(ctx, ctx.state.rented_data)
