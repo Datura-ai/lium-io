@@ -1,4 +1,4 @@
-"""Scheduling policy and the single, versioned snapshot of a check."""
+"""Scheduling policy and the single snapshot of a check."""
 
 from __future__ import annotations
 
@@ -11,10 +11,6 @@ from datetime import timedelta
 from enum import StrEnum
 from functools import cached_property
 from typing import Any, Protocol
-
-import orjson
-
-from services.matrix_validation_service import AllCardsProbe
 
 from .messages import MessageTemplate, render_message
 from .pipeline import CheckResult, Context
@@ -50,7 +46,7 @@ class Status(StrEnum):
 @dataclass(frozen=True)
 class Snapshot:
     measured_at: float
-    configuration: str
+    configuration: tuple
     status: Status
     last_success_at: float | None
     last_failure_at: float | None
@@ -73,15 +69,11 @@ class Snapshot:
         # Rebuild only the declared outputs on this run's context. Never replay log context or commands.
         event = render_message(_RESTORED, ctx=ctx, check_id=check_id, what={"measured_at": self.measured_at})
         if "all_cards" in self.updates:
-            proof = AllCardsProbe(**self.updates["all_cards"])
-            return CheckResult(passed=self.status == Status.PASS, event=event, all_cards=proof)
-        fields = dict(self.updates["state"])
-        if "verified_port_pairs" in fields:
-            fields["verified_port_pairs"] = [tuple(pair) for pair in fields["verified_port_pairs"]]
+            return CheckResult(passed=self.status == Status.PASS, event=event, all_cards=self.updates["all_cards"])
         specs = {**ctx.state.specs, **self.updates["specs"]}
         if "network" in self.updates["specs"]:
             specs["network"] = {**(ctx.state.specs.get("network") or {}), **specs["network"]}
-        state = replace(ctx.state, **fields, specs=specs)
+        state = replace(ctx.state, **self.updates["state"], specs=specs)
         return CheckResult(passed=self.status == Status.PASS, event=event, updates={"state": state})
 
 
@@ -89,7 +81,7 @@ class Snapshot:
 class DecisionInput:
     snapshot: Snapshot | None
     now: float
-    configuration: str
+    configuration: tuple
     invalidated_at: float
 
 
@@ -163,7 +155,6 @@ class CheckSchedule(ABC):
     def status(self, ctx: Context, result: CheckResult) -> Status: ...
 
     def updates(self, measured: CheckResult) -> dict[str, Any]:
-        # A measured False is evidence even when the scrape also said False.
         if measured.all_cards is not None:
             return {"all_cards": measured.all_cards}
         state = measured.updates["state"]
@@ -197,7 +188,7 @@ class SnapshotStore:
     # Only a fresh measurement is saved, at the end, so the front holds the oldest and expires first.
     def __init__(self, ttl: timedelta = SNAPSHOT_TTL):
         self.ttl_seconds = ttl.total_seconds()
-        self.snapshots: dict[str, tuple[float, bytes]] = {}
+        self.snapshots: dict[str, Snapshot] = {}
         self.invalidations: dict[str, float] = {}
         self.held: set[str] = set()
 
@@ -215,11 +206,11 @@ class SnapshotStore:
     def reserve(self, key: str) -> Iterator[Snapshot | None]:
         # Holds the key while it is measured and yields its last snapshot. A run that raises drops it.
         self.held.add(key)
-        measured_at, encoded = self.snapshots.get(key, (0.0, b""))
-        if measured_at < time.time() - self.ttl_seconds:
-            encoded = b""
+        snapshot = self.snapshots.get(key)
+        if snapshot and snapshot.measured_at < time.time() - self.ttl_seconds:
+            snapshot = None
         try:
-            yield _parse_snapshot(encoded)
+            yield snapshot
         except BaseException:
             self.snapshots.pop(key, None)
             raise
@@ -228,9 +219,9 @@ class SnapshotStore:
 
     def save(self, key: str, snapshot: Snapshot) -> None:
         self.snapshots.pop(key, None)
-        self.snapshots[key] = (snapshot.measured_at, orjson.dumps(snapshot))
+        self.snapshots[key] = snapshot
         expired_before = time.time() - self.ttl_seconds
-        _drop_front_older_than(self.snapshots, expired_before, lambda entry: entry[0])
+        _drop_front_older_than(self.snapshots, expired_before, lambda saved: saved.measured_at)
         _drop_front_older_than(self.invalidations, expired_before, lambda invalidated_at: invalidated_at)
 
 
@@ -241,10 +232,3 @@ def _drop_front_older_than(entries: dict, cutoff: float, timestamp: Callable[[An
             return
         del entries[oldest]
 
-
-def _parse_snapshot(encoded: bytes) -> Snapshot | None:
-    if not encoded:
-        return None
-    fields = orjson.loads(encoded)
-    fields["status"] = Status(fields["status"])
-    return Snapshot(**fields)

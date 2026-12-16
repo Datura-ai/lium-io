@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import time
 from typing import Any
 
-import orjson
 import redis.exceptions
 
 from core.log_message import StructuredLogger
@@ -69,6 +67,8 @@ class CheckRunner:
         self.store = store
         self.observe_only = observe_only
         self.log = StructuredLogger(logger)
+        # one runner per node run: the mark is read once, not before every scheduled check
+        self.pod_created_at: float | None = None
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
         schedule: CheckSchedule | None = getattr(check, "schedule", None)
@@ -85,16 +85,17 @@ class CheckRunner:
             self._log(ctx, check_id, Decision(Action.RUN, Reason.BUSY))
             return await check.run(ctx)
 
-        fingerprint = hashlib.sha256(orjson.dumps(configuration)).hexdigest()
-        return await self.run_scheduled(check, schedule, check_id, fingerprint, ctx)
+        return await self.run_scheduled(check, schedule, check_id, configuration, ctx)
 
     async def run_scheduled(
-        self, check: Check, schedule: CheckSchedule, check_id: str, configuration: str, ctx: Context
+        self, check: Check, schedule: CheckSchedule, check_id: str, configuration: tuple, ctx: Context
     ) -> CheckResult:
         # one snapshot per node and check; a skip keeps it untouched until its window expires
         node = _node_key(ctx)
         key = f"{node}:{check_id}"
-        invalidated_at = max(await _pod_created_at(ctx), self.store.invalidated_at(node))
+        if self.pod_created_at is None:
+            self.pod_created_at = await _pod_created_at(ctx)
+        invalidated_at = max(self.pod_created_at, self.store.invalidated_at(node))
         if self.store.is_measuring(key):
             self._log(ctx, check_id, Decision(Action.RUN, Reason.IN_PROGRESS))
             return await check.run(ctx)

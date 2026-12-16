@@ -14,7 +14,6 @@ from neurons.validators.src.services.task.check_schedule import (
     Snapshot,
     SnapshotStore,
     Status,
-    _parse_snapshot,
 )
 from neurons.validators.src.services.task.checks.capability import CapabilityCheck
 from neurons.validators.src.services.task.checks.port_connectivity import PortConnectivityCheck
@@ -62,8 +61,8 @@ def decisions(caplog):
 
 
 def stored_snapshot(store):
-    (_, encoded), = store.snapshots.values()
-    return _parse_snapshot(encoded)
+    (snapshot,) = store.snapshots.values()
+    return snapshot
 
 
 @pytest.mark.asyncio
@@ -145,8 +144,8 @@ async def test_cancelled_probe_releases_ownership():
 
 
 def test_expiry_and_rental_are_independent_of_the_last_shadow_run():
-    previous = Snapshot(100, "same", Status.PASS, 100, None, {})
-    inputs = DecisionInput(previous, 100 + 7200, "same", 0)
+    previous = Snapshot(100, ("same",), Status.PASS, 100, None, {})
+    inputs = DecisionInput(previous, 100 + 7200, ("same",), 0)
 
     assert PortConnectivityCheck.schedule.decide(inputs).reason == Reason.INTERVAL_EXPIRED
     assert VerifyXCheck.schedule.decide(inputs).reason == Reason.INTERVAL_EXPIRED
@@ -182,7 +181,6 @@ async def test_verifyx_restores_network_fields_without_advancing_ema(caplog):
 @pytest.mark.asyncio
 async def test_all_cards_reuse_still_runs_primary_and_detects_a_failed_proof(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
-    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     store = SnapshotStore()
     runner = CheckRunner(store)
     validation = AsyncMock()
@@ -212,7 +210,6 @@ async def test_all_cards_reuse_still_runs_primary_and_detects_a_failed_proof(mon
 @pytest.mark.asyncio
 async def test_primary_failure_leaves_the_proof_without_a_verdict(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
-    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     validation = AsyncMock()
     validate = validation.validate_gpu_model_and_process_job
     proof = AllCardsProbe(True, "", 31, False, [{"ok": True, "card_index": index} for index in range(2)])
@@ -373,9 +370,9 @@ def test_store_drops_snapshots_measured_before_the_ttl(monkeypatch):
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 3700)
 
     with store.reserve("old"):
-        store.save("old", Snapshot(0, "same", Status.PASS, 0, None, {}))
+        store.save("old", Snapshot(0, ("same",), Status.PASS, 0, None, {}))
     with store.reserve("recent"):
-        store.save("recent", Snapshot(3600, "same", Status.PASS, 3600, None, {}))
+        store.save("recent", Snapshot(3600, ("same",), Status.PASS, 3600, None, {}))
 
     assert list(store.snapshots) == ["recent"]
 
@@ -414,10 +411,10 @@ async def test_unreadable_pod_create_mark_counts_as_none(caplog):
 
 def test_snapshot_past_the_ttl_reads_as_never_measured(monkeypatch):
     store = SnapshotStore(ttl=timedelta(hours=1))
-    clock = iter([0, 0, 3700])
+    clock = iter([0, 3700])
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: next(clock))
     with store.reserve("key"):
-        store.save("key", Snapshot(0, "same", Status.PASS, 0, None, {}))
+        store.save("key", Snapshot(0, ("same",), Status.PASS, 0, None, {}))
 
     with store.reserve("key") as expired:
         assert expired is None

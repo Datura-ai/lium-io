@@ -2,7 +2,6 @@
 
 from datetime import timedelta
 
-from core.config import settings
 from services.const import MIN_PORT_COUNT
 
 from ..check_schedule import CheckSchedule, Status
@@ -98,7 +97,7 @@ class AllCardsSchedule(CheckSchedule):
     def configuration(self, ctx: Context) -> tuple | None:
         gpu = ctx.state.specs.get("gpu") or {}
         count = gpu.get("count") or 0
-        if not settings.MATMUL_ALLCARDS_CHECK_ENABLED or count <= 1:
+        if count <= 1:
             return None
         cards = [(card.get("name"), card.get("uuid")) for card in gpu.get("details") or []]
         if len(cards) != count or not all(model and uuid for model, uuid in cards):
