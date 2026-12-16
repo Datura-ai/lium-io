@@ -2195,3 +2195,78 @@ async def test_restart_during_reboot_ownership_check_reports_unstarted_command(m
     await restarted.fail_creates_cut_off_by_restart()
     [failure] = restarted.message_queue
     assert failure.command_id == reboot.command_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_success", [False, True])
+@pytest.mark.parametrize("rented", [False, True])
+async def test_reboot_restart_after_inflight_registration_never_resumes_or_contradicts_success(saved_success, rented):
+    service = _redis_service()
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    client = _client(service)
+    assert await client._accept_create_dispatch(reboot, 1)
+
+    async def exit_before_reply(request):
+        assert request.pod_id in await service.inflight_backend_creates()
+        if saved_success:
+            await service.add_pending_pod("miner-hk", "exec-1", "pod-1", command_id=request.command_id)
+            await service.add_unacked_container_created("pod-1", _success(request.command_id).model_dump_json())
+        # A killed connector does not unwind the create's finally block.
+        raise asyncio.CancelledError
+
+    client._drive_miner_job = exit_before_reply
+    client._retire_backend_create_record = AsyncMock()
+    with pytest.raises(asyncio.CancelledError):
+        await client.miner_driver(reboot)
+    await service.clear_running_backend_commands(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
+    service.rented_pod_ids = AsyncMock(return_value={"pod-1"} if rented else set())
+    restarted = _client(service)
+    await restarted.fail_creates_cut_off_by_restart()
+    assert restarted.resumed_creates_report.pod_ids == []
+    assert await service.inflight_backend_creates() == {}
+    if saved_success:
+        assert not restarted.message_queue
+        assert "pod-1" in await service.unacked_container_created()
+    else:
+        [failure] = restarted.message_queue
+        assert failure.command_id == reboot.command_id
+        assert failure.failure_step == "validator_restarted"
+
+
+@pytest.mark.asyncio
+async def test_restart_after_reboot_answer_before_send_replays_the_answer_then_retires_marker(monkeypatch):
+    service = _redis_service()
+    client = _client(service)
+    client.lock = asyncio.Lock()
+    client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    client.container_service.handle_container = AsyncMock(return_value=FailedContainerRequest(
+        pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", msg="original failure"
+    ))
+    await client._accept_then_drive(reboot, 1, client.miner_driver(reboot))
+    restarted = _client(service)
+    restarted.lock = asyncio.Lock()
+    restarted.message_queue = OutgoingMessages()
+    restarted.ws = object()
+    restarted.send_model = AsyncMock()
+    await restarted.fail_creates_cut_off_by_restart()
+    [reply] = restarted.message_queue
+    delete = service.delete
+
+    failures = [ConnectionError("cleanup unavailable")]
+
+    async def fail_once(key):
+        if failures:
+            raise failures.pop()
+        await delete(key)
+
+    monkeypatch.setattr(service, "delete", fail_once)
+    assert (reply.command_id, reply.msg) == (reboot.command_id, "original failure")
+    sender = asyncio.create_task(restarted.handle_send_messages())
+    try:
+        assert await _settle(lambda: _sent_and_settled(restarted))
+        restarted.send_model.assert_awaited_once_with(reply)
+        assert not await service.unstarted_reboots()
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
