@@ -409,6 +409,16 @@ async def test_unreadable_pod_create_mark_counts_as_none(caplog):
     assert decisions(caplog)[-1]["reason"] == Reason.NEVER_CHECKED
 
 
+@pytest.mark.asyncio
+async def test_run_context_carrying_a_decision_field_still_runs_and_logs(caplog):
+    caplog.set_level(logging.INFO)
+    ctx = port_context()
+    ctx = ctx.model_copy(update={"default_extra": {**ctx.default_extra, "gpu_count": 8, "pipeline_id": "outer"}})
+
+    assert (await run_pipeline(ports(SnapshotStore()), ctx))[0]
+    assert decisions(caplog)[-1]["pipeline_id"] == ctx.pipeline_id
+
+
 def test_snapshot_past_the_ttl_reads_as_never_measured(monkeypatch):
     store = SnapshotStore(ttl=timedelta(hours=1))
     clock = iter([0, 3700])

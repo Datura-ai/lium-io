@@ -128,13 +128,16 @@ class CheckRunner:
             return actual
 
     def _log(self, ctx: Context, check_id: str, decision: Decision, **fields: Any) -> None:
+        # merged, not passed as keywords: a key the run context already carries must not raise
         self.log.info(
             "Check schedule",
-            **ctx.default_extra,
-            pipeline_id=ctx.pipeline_id,
-            check_id=check_id,
-            action=decision.action,
-            reason=decision.reason,
-            gpu_count=ctx.state.gpu_count,
-            **fields,
+            **{
+                **ctx.default_extra,
+                "pipeline_id": ctx.pipeline_id,
+                "check_id": check_id,
+                "action": decision.action,
+                "reason": decision.reason,
+                "gpu_count": ctx.state.gpu_count,
+                **fields,
+            },
         )
