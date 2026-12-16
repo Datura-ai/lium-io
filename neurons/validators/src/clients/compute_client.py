@@ -1217,6 +1217,19 @@ class ComputeClient:
     async def miner_driver(self, job_request: BaseServerRequest):
         if not job_request.command_id:
             return await self._run_miner_job(job_request)
+        if not isinstance(job_request, ContainerCreateRequest):
+            return await self._run_backend_command(job_request)
+        # A delete must find the create even while the claim or reboot lookup is retrying.
+        pod_id, executor = job_request.pod_id, executor_key(job_request)
+        async with self._create_result_after_registry():
+            with inflight_creates.track(pod_id, executor):
+                try:
+                    return await self._run_backend_command(job_request)
+                finally:
+                    if inflight_creates.is_only_create(pod_id, executor):
+                        self.deleted_pod_ids.discard((pod_id, executor))
+
+    async def _run_backend_command(self, job_request: BaseServerRequest):
         command_id = job_request.command_id
         redis_service = self.container_service.redis_service
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
@@ -1259,10 +1272,12 @@ class ComputeClient:
         # A retry can outlast the lease. Check ownership after the lookup, before dispatch.
         reboot = False
         if isinstance(job_request, ContainerCreateRequest):
-            reboot = await self._until_stored(
-                f"read accepted reboot {command_id}",
-                lambda: redis_service.accepted_reboot(job_request.pod_id, command_id),
-            )
+            async def lookup() -> bool:
+                if inflight_creates.is_cancelled(job_request.pod_id, executor_key(job_request)):
+                    return False
+                return await redis_service.accepted_reboot(job_request.pod_id, command_id)
+
+            reboot = await self._until_stored(f"read accepted reboot {command_id}", lookup)
         # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
         # leader's to answer
         while True:
@@ -1291,6 +1306,15 @@ class ComputeClient:
         held_token = _held_kept_answers.set(held)
         succeeded = False
         try:
+            if isinstance(job_request, ContainerCreateRequest) and inflight_creates.is_cancelled(
+                job_request.pod_id, executor_key(job_request)
+            ):
+                # Cache the cancellation so a resend cannot recreate the deleted pod.
+                await self._reply_not_started(
+                    job_request, "The pod was deleted before creation started.", FailedContainerErrorCodes.ExceptionError
+                )
+                succeeded = True
+                return None
             result = await self._run_miner_job(job_request, reboot=reboot)
             succeeded = True
             return result

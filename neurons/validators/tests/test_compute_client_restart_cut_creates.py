@@ -1532,6 +1532,46 @@ async def test_a_create_whose_dispatch_never_records_does_not_run(monkeypatch) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["lookup", "ownership"])
+async def test_delete_during_create_lookup_prevents_dispatch_and_replay(monkeypatch, phase):
+    from services.docker_service import inflight_creates
+
+    service = _redis_service()
+    client = _client(service)
+    client.lock = asyncio.Lock()
+    client.message_queue = OutgoingMessages()
+    client.container_service.container_error_reply.return_value = FailedContainerRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", msg="deleted"
+    )
+    client._drive_miner_job = AsyncMock()
+    request = _create_request()
+    executor = ("miner-hk", "exec-1")
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    check = service.holds_backend_command
+
+    async def lookup(*args):
+        if phase == "lookup":
+            inflight_creates.cancel(request.pod_id, executor)
+            raise TimeoutError
+        return True
+
+    async def ownership(*args):
+        if phase == "ownership":
+            inflight_creates.cancel(request.pod_id, executor)
+        return await check(*args)
+
+    service.accepted_reboot = AsyncMock(side_effect=lookup)
+    service.holds_backend_command = ownership
+    await asyncio.wait_for(client.miner_driver(request), 2)
+    assert not inflight_creates.is_running(request.pod_id)
+    await asyncio.wait_for(client.miner_driver(request), 2)
+    assert [reply.command_id for reply in client.message_queue] == [request.command_id] * 2
+    client.container_service.container_error_reply.assert_called_once()
+    service.accepted_reboot.assert_awaited_once()
+    client._drive_miner_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_delete_while_the_dispatch_is_being_recorded_cancels_the_create(monkeypatch) -> None:
     """lium-io#1952: a renter's delete that lands during the acceptance retries finds the create in flight and cancels
     it, so the create never runs after the pod was answered deleted."""
