@@ -81,10 +81,14 @@ def test_a_second_apply_never_flushes_the_counting_chain_or_adds_a_second_copy(t
 def test_a_bridge_that_left_loses_its_rules_and_a_new_one_gets_them(tmp_path):
     env, state, root = _host(tmp_path)
     _run(link_local_drop_script("br-0123456789ab", [A, B], root, counted=[A, B]), env)
+    assert _rules(state) == [*rental_egress.ssh_count_rules(A), *rental_egress.ssh_count_rules(B)]
 
     _run(link_local_drop_script("br-0123456789ab", [B], root, counted=[B]), env)
 
     assert _rules(state) == list(rental_egress.ssh_count_rules(B))
+
+    _run(link_local_drop_script("br-0123456789ab", [], root, counted=[]), env)
+    assert _rules(state) == []
 
 
 def test_no_counted_list_leaves_the_apply_as_it_was():

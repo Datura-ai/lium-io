@@ -386,22 +386,28 @@ def ssh_count_step(bridges: list[str]) -> str:
     just put first, so the read never finds it ahead of our drops. Measurement only: a failure is reported on stdout
     and never fails the apply."""
     # 1 is "no such rule": any other failed check adds nothing, since a second copy would count those bytes twice
-    def ensure(chain: str, rule: str, add: str) -> str:
+    def ensure(chain: str, rule: str, add: str, label: str) -> str:
         return (
             f"$IPT -C {chain} {rule} 2>/dev/null; RC=$?; [ $RC -eq 0 ] || {{ [ $RC -eq 1 ] && $IPT {add} {rule}; }} || "
-            f'echo "{COUNT_FAILED}: {rule}"'
+            f'echo "{COUNT_FAILED}: {label}"'
         )
 
+    # Pass each counter rule as arguments once. Repeating the check, append and diagnostic
+    # per rule can push the nested helper command over the kernel's single-argument limit.
+    counter = ensure(COUNT_CHAIN, '"$@"', f"-A {COUNT_CHAIN}", "$*")
+    rx, tx = ssh_count_rules('"$COUNT_BRIDGE"')
+    jump = f"-j {COUNT_CHAIN}"
     keep = "".join(f"*' {r} '*) continue ;; " for b in bridges for r in ssh_count_rules(b))
     return "; ".join(
         [
             f"$IPT -N {COUNT_CHAIN} 2>/dev/null",
-            ensure("DOCKER-USER", f"-j {COUNT_CHAIN}", "-I DOCKER-USER 2"),
+            ensure("DOCKER-USER", jump, "-I DOCKER-USER 2", jump),
+            f"ensure_count() {{ {counter}; }}",
             f"if L=$($IPT -S {COUNT_CHAIN} 2>/dev/null); then printf '%s\\n' \"$L\" | while read -r OP C RULE; do "
             f'[ "$OP" = -A ] || continue; case " $RULE " in {keep}esac; '
             f'$IPT -D {COUNT_CHAIN} $RULE || echo "{COUNT_FAILED}: $RULE"; done; '
             f'else echo "{COUNT_FAILED}: chain not listed"; fi',
-            *(ensure(COUNT_CHAIN, r, f"-A {COUNT_CHAIN}") for b in bridges for r in ssh_count_rules(b)),
+            f"for COUNT_BRIDGE in {shlex.join(bridges)}; do ensure_count {rx}; ensure_count {tx}; done",
         ]
     )
 
