@@ -378,3 +378,15 @@ async def test_host_runtime_fault_leaves_the_port_probe_without_a_verdict(caplog
 
     assert decisions(caplog)[-1]["actual_status"] == Status.UNKNOWN
     assert stored_snapshot(store).status == Status.UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_port_probe_error_has_no_verdict(caplog):
+    caplog.set_level(logging.INFO)
+    store = SnapshotStore()
+    ctx = port_context()
+    ctx.services.connectivity.status = "error"
+
+    await run_pipeline(ports(store), ctx)
+
+    assert decisions(caplog)[-1]["actual_status"] == Status.UNKNOWN

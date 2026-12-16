@@ -356,9 +356,10 @@ class PortConnectivityCheck:
                 updated_state, specs={**updated_state.specs, "port_verify_first_miss": True}
             )
 
-        # a lost probe, a forgiven first miss or a host fault leaves no port count a later cycle could stand on
+        # a lost or broken probe, a forgiven first miss or a host fault leaves no port count a later cycle could stand on
         measured = not (
-            result.connection_lost
+            result.status == "error"
+            or result.connection_lost
             or result.host_runtime_fault
             or result.dind_error
             or "port_verify_first_miss" in extra_info
