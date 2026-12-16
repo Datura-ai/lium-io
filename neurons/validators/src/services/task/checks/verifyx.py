@@ -238,6 +238,12 @@ class ColdRetryPending:
     base_specs: dict
 
 
+@dataclass(frozen=True)
+class VerifyxMeasurement:
+    # holds nothing: the speed EMA the backend keeps is what a later cycle publishes
+    pass
+
+
 class VerifyXCheck:
     """Run the VerifyX hardware probe and update specs with its findings.
 
@@ -253,10 +259,16 @@ class VerifyXCheck:
     fatal = True
     schedule = CheckSchedule(interval=timedelta(hours=2))
 
+    def updates_from_measurement(self, ctx: Context, measurement: VerifyxMeasurement) -> dict[str, Any] | None:
+        # without an EMA at the backend the node would be scored as never measured: only a live run seeds one
+        stored_ema = _stored_network_ema(ctx)
+        if stored_ema is None or stored_ema.ema_verifyx_download_speed is None:
+            return None
+        return {"state": replace(ctx.state, specs=specs_with_last_known_verifyx_ema(ctx, stored_ema))}
+
     def _no_task_time(self, ctx: Context, what: dict) -> CheckResult:
         return CheckResult(
             passed=False,
-            measured=False,
             event=render_message(
                 Msg.NO_TASK_TIME,
                 ctx=ctx,
@@ -323,7 +335,6 @@ class VerifyXCheck:
                 passed=True,
                 event=event,
                 updates={"state": replace(ctx.state, specs=updated_specs)},
-                measured=False,
             )
 
         # The standing rental-probe failure fails this cycle and holds its VerifyX sample anyway
@@ -360,7 +371,6 @@ class VerifyXCheck:
                         ctx.state, specs=updated_specs, verifyx_skipped_for_standing_probe_failure=True
                     )
                 },
-                measured=False,
             )
 
         # DAH-3011: a first, unscored verification writes less RAM/disk (the measurements are still
@@ -440,7 +450,6 @@ class VerifyXCheck:
             passed=True,
             event=judged.event,
             updates={**(judged.updates or {}), "state": replace(state, verifyx_cold_retry=pending)},
-            measured=False,
         )
 
     def _judge(
@@ -580,9 +589,7 @@ class VerifyXCheck:
             if gate == "unseeded":
                 # A malformed download reading on a never-measured host: there is no EMA to keep
                 # and none to gate on. The event says why; the next sample seeds it.
-                return CheckResult(
-                    passed=True, event=event, updates={"state": updated_state}, measured=not unavailable_readings
-                )
+                return CheckResult(passed=True, event=event, updates={"state": updated_state})
             if gate == "deferred":
                 # DAH-3011: the first pass is never scored, and a fresh node's single cold sample fails
                 # this gate 14 % of the time (DAH-2959). Publish the raw sample, leave the EMA unseeded
@@ -599,9 +606,7 @@ class VerifyXCheck:
                 event.what_we_saw["bandwidth_gate"] = "deferred_to_first_scored_cycle"
                 event.what_we_saw["first_sample_download_speed_mbps"] = download_speed
                 event.what_we_saw["min_download_speed_mbps"] = MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
-                return CheckResult(
-                    passed=True, event=event, updates={"state": updated_state}, measured=not unavailable_readings
-                )
+                return CheckResult(passed=True, event=event, updates={"state": updated_state})
 
             if gate == "too_slow":
                 slow_event = render_message(
@@ -651,7 +656,7 @@ class VerifyXCheck:
                 updates={
                     "state": updated_state,
                 },
-                measured=not unavailable_readings,
+                measurement=None if unavailable_readings else VerifyxMeasurement(),
             )
 
         tally.record_probe_failed()

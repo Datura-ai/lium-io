@@ -1,14 +1,17 @@
-"""Run checks through their schedule: decide from the saved snapshot, run live, compare and save."""
+"""Run checks through their schedule: publish a fresh saved measurement, or run live and save a new one."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
-from typing import Any
+from dataclasses import fields
+from datetime import UTC, datetime
+from typing import Any, Protocol, runtime_checkable
 
 import redis.exceptions
 
+from core.config import settings
 from core.log_message import StructuredLogger
 from services.redis_service import create_started_at_key
 
@@ -20,14 +23,15 @@ from .check_schedule import (
     Reason,
     Snapshot,
     SnapshotStore,
-    Status,
 )
 from .checks.rented_mid_cycle import RENT_MARK_READ_TIMEOUT_SECONDS
 from .messages import (
+    CheckScheduleMessages,
     LiumdVerifyMessages,
     TenantEnforcementMessages,
+    render_message,
 )
-from .pipeline import Check, CheckResult, Context
+from .pipeline import Check, CheckResult, Context, ContextState
 
 logger = logging.getLogger(__name__)
 
@@ -37,21 +41,20 @@ RENTAL_STARTED_REASONS = (
 )
 
 
+@runtime_checkable
+class ScheduledCheck(Protocol):
+    check_id: str
+    schedule: CheckSchedule
+
+    async def run(self, ctx: Context) -> CheckResult: ...
+
+    def updates_from_measurement(self, ctx: Context, measurement: Any) -> dict[str, Any] | None:
+        """The updates a pass with this measurement makes to this cycle's context; None when it cannot stand now."""
+        ...
+
+
 def _node_key(ctx: Context) -> str:
     return f"{ctx.miner_hotkey}:{ctx.executor.uuid}"
-
-
-def _node_setup(ctx: Context) -> tuple:
-    # what a measurement holds for: the node's address, ports and cards; any change measures again
-    executor = ctx.executor
-    return (
-        executor.address,
-        executor.port_range,
-        executor.port_mappings,
-        executor.ssh_port,
-        ctx.state.gpu_model,
-        ctx.state.gpu_uuids,
-    )
 
 
 def _busy(ctx: Context) -> bool:
@@ -83,8 +86,7 @@ class CheckRunner:
         self.pod_created_at: float | None = None
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
-        schedule: CheckSchedule | None = getattr(check, "schedule", None)
-        if schedule is None or ctx.config.first_pass or not schedule.applies_to(ctx):
+        if not isinstance(check, ScheduledCheck) or ctx.config.first_pass:
             actual = await check.run(ctx)
             if actual.event.reason_code in RENTAL_STARTED_REASONS:
                 self.store.invalidate(_node_key(ctx))
@@ -107,19 +109,31 @@ class CheckRunner:
             return await check.run(ctx)
 
         with self.store.reserve(key) as previous:
-            inputs = DecisionInput(previous, time.time(), _node_setup(ctx), invalidated_at)
-            decision = schedule.decide(inputs)
-            actual = await check.run(ctx)
-            status = schedule.status(actual)
-            values = schedule.compared_values(actual) if status == Status.PASS else {}
-
+            now = time.time()
+            decision = check.schedule.decide(DecisionInput(previous, now, invalidated_at))
+            reused = None
             if previous and decision.action == Action.SKIP:
-                age_seconds = int(inputs.now - previous.measured_at)
-                comparison = _compare_with_reused_pass(previous, status, values)
-                self._log(ctx, check_id, decision, actual_status=status, age_seconds=age_seconds, **comparison)
+                reused = _result_from_measurement(check, ctx, previous)
+                if reused is None:
+                    decision = Decision(Action.RUN, Reason.NOT_REUSABLE_THIS_CYCLE)
+
+            if previous and reused:
+                age_seconds = int(now - previous.measured_at)
+                if settings.CHECK_SCHEDULE_SKIP_ENABLED:
+                    self._log(ctx, check_id, decision, age_seconds=age_seconds, skipped=True)
+                    return reused
+                # observation: the live result is returned and the saved measurement keeps its window
+                actual = await check.run(ctx)
+                comparison = _compare_reused_with_live(ctx, reused, actual)
+                self._log(ctx, check_id, decision, age_seconds=age_seconds, skipped=False, **comparison)
+                return actual
+
+            actual = await check.run(ctx)
+            if actual.measurement is None:
+                self.store.drop(key)
             else:
-                self.store.save(key, Snapshot(inputs.now, inputs.node_setup, status, values))
-                self._log(ctx, check_id, decision, actual_status=status)
+                self.store.save(key, Snapshot(now, actual.measurement))
+            self._log(ctx, check_id, decision, passed=actual.passed, measured=actual.measurement is not None)
             return actual
 
     def _log(self, ctx: Context, check_id: str, decision: Decision, **fields: Any) -> None:
@@ -138,14 +152,40 @@ class CheckRunner:
         )
 
 
-def _compare_with_reused_pass(reused: Snapshot, status: Status, values: dict[str, object]) -> dict[str, object]:
-    # a skip reuses only a saved pass: the live verdict and the values it measured say whether that was right
-    if status == Status.UNKNOWN:
-        return {}
-    saved = reused.compared_values
-    changed = {name: [saved.get(name), value] for name, value in values.items() if saved.get(name) != value}
+def _result_from_measurement(check: ScheduledCheck, ctx: Context, saved: Snapshot) -> CheckResult | None:
+    # the pass a skip returns: the check's updates on this cycle's context, under an event of this cycle
+    updates = check.updates_from_measurement(ctx, saved.measurement)
+    if updates is None:
+        return None
+    event = render_message(
+        CheckScheduleMessages.MEASUREMENT_REUSED,
+        ctx=ctx,
+        check_id=check.check_id,
+        what={"measured_at": datetime.fromtimestamp(saved.measured_at, UTC).isoformat()},
+    )
+    return CheckResult(passed=True, event=event, updates=updates)
+
+
+_ABSENT = object()
+
+
+def _compare_reused_with_live(ctx: Context, reused: CheckResult, live: CheckResult) -> dict[str, object]:
+    # what a skip would have published, against the live run on the same context
+    reused_state: ContextState = reused.updates.get("state", ctx.state)
+    live_state: ContextState = live.updates.get("state", ctx.state)
+    changed = [
+        state_field.name
+        for state_field in fields(ContextState)
+        if state_field.name != "specs"
+        and getattr(reused_state, state_field.name) != getattr(live_state, state_field.name)
+    ]
+    changed += [
+        f"specs.{key}"
+        for key in reused_state.specs.keys() | live_state.specs.keys()
+        if reused_state.specs.get(key, _ABSENT) != live_state.specs.get(key, _ABSENT)
+    ]
     return {
-        "match": status == Status.PASS and not changed,
-        "would_miss_failure": status == Status.FAIL,
-        **({"changed": changed} if changed else {}),
+        "would_miss_failure": not live.passed,
+        "live_measured": live.measurement is not None,
+        "changed": sorted(changed),
     }

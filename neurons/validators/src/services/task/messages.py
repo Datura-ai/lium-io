@@ -1870,6 +1870,16 @@ class InspectorMessages:
     )
 
 
+class CheckScheduleMessages:
+    MEASUREMENT_REUSED = MessageTemplate(
+        event="Check not run: its last measurement stands",
+        reason="CHECK_MEASUREMENT_REUSED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
 class TenantEnforcementMessages:
     HALF_STARTED_STOPS_RETRIED = MessageTemplate(
         event="Pending stops of half-started pods retried",

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional, Prot
 
 import asyncssh
 import redis.exceptions
-from pydantic import BaseModel, Field, SkipValidation
+from pydantic import BaseModel, Field
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 
@@ -18,7 +18,7 @@ from clients.backend_client import BackendClient
 from services.ssh_service import SSHService
 from services.file_encrypt_service import ScrapeBinaryBuild
 from services.redis_service import RedisService
-from services.matrix_validation_service import AllCardsProbe, ValidationResult, ValidationService
+from services.matrix_validation_service import ValidationResult, ValidationService
 from services.verifyx_validation_service import VerifyXResponse, VerifyXValidationService
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_connectivity.models import DindLogCause
@@ -309,11 +309,8 @@ class ContextState:
 
 
 class CheckResult(BaseModel):
-    # carried as is: the probe object is the matmul service's own, never parsed here
-    all_cards: SkipValidation[AllCardsProbe | None] = Field(default=None, exclude=True)
-    # False when the check passed or failed without measuring the node (deferred, cut short, a forgiven miss):
-    # a check schedule never stands on such a result
-    measured: bool = Field(default=True, exclude=True)
+    # what a pass measured that a later cycle may publish in place of a live run (CheckRunner); None: nothing to reuse
+    measurement: object | None = Field(default=None, exclude=True)
     passed: bool
     event: ValidationEvent
     updates: dict[str, Any] = {}

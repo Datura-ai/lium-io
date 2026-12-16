@@ -8,7 +8,7 @@ import time
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from core.config import settings
@@ -71,6 +71,11 @@ ALLCARDS_PASS_VALID_SECONDS = 24 * 60 * 60
 ALLCARDS_DEFERRED_KEY = "allcards_deferred:{miner_hotkey}:{executor_uuid}"
 
 
+@dataclass(frozen=True)
+class CapabilityMeasurement:
+    gpu_metrics: dict | None
+
+
 class CapabilityCheck:
     """Run the containerised GPU capability probe (nvidia-smi in Docker).
 
@@ -81,7 +86,12 @@ class CapabilityCheck:
 
     check_id = "gpu.validate.capability"
     fatal = True
-    schedule = CheckSchedule(judged_by_all_cards_proof=True)
+    schedule = CheckSchedule(interval=timedelta(hours=2))
+
+    def updates_from_measurement(self, ctx: Context, measurement: CapabilityMeasurement) -> dict[str, object]:
+        if measurement.gpu_metrics is None:
+            return {}
+        return {"state": replace(ctx.state, gpu_metrics=measurement.gpu_metrics)}
 
     async def _filler_sample(
         self, ctx: Context, specs: dict, filler_container: str, seen: bool, mismatches: list[GpuModelMismatch]
@@ -268,6 +278,8 @@ class CapabilityCheck:
             except Exception as exc:
                 failure_reason = str(exc)
         allcards = await judge_all_cards(ctx, specs, result, allcards_skip, removed_fillers=stop.fillers)
+        # a node of several cards is measured only by the proof of them all
+        all_cards_proven = allcards is None or allcards.outcome == ALLCARDS_PASSED
         if allcards is not None and not allcards_enforced():
             # shadow: the verdict is logged, never acted on
             logger.info(_m("All-cards verdict (shadow)", extra=get_extra_info({**ctx.default_extra, **allcards.as_dict()})))
@@ -331,7 +343,10 @@ class CapabilityCheck:
                 state_changes["allcards_not_proven"] = True
             updates: dict = {"state": replace(ctx.state, **state_changes)} if state_changes else {}
             return CheckResult(
-                passed=True, event=event, updates=updates, all_cards=getattr(result, "all_cards", None)
+                passed=True,
+                event=event,
+                updates=updates,
+                measurement=CapabilityMeasurement(result.metrics) if all_cards_proven else None,
             )
 
         # Build detailed failure information
@@ -381,7 +396,7 @@ class CapabilityCheck:
             check_id=self.check_id,
             what=failure_details,
         )
-        return CheckResult(passed=False, event=event, all_cards=getattr(result, "all_cards", None))
+        return CheckResult(passed=False, event=event)
 
 
 ALLCARDS_PASSED = "passed"

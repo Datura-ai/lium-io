@@ -470,6 +470,9 @@ class Settings(BaseSettings):
     # The all-cards GPU work-proof always runs; off, it runs in shadow (logs its verdict, fails no node). Kept until
     # the shadow readout of this build. Details: DAH-6978.
     MATMUL_ALLCARDS_ENFORCEMENT_ENABLED: bool = Field(env="MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", default=False)
+    # A scheduled check publishes its last measurement instead of running; off, it runs and logs what a skip would
+    # have published. Details: DAH-8344.
+    CHECK_SCHEDULE_SKIP_ENABLED: bool = Field(env="CHECK_SCHEDULE_SKIP_ENABLED", default=False)
     # Item 2b — send the advertised CPU-core count in the rental-verification health check so the
     # host's Docker daemon creates the probe with `--cpus=<advertised>` and rejects a count that
     # exceeds the machine's physical cores (a signal the lscpu wrapper cannot forge, since dockerd

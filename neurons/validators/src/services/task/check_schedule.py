@@ -10,8 +10,6 @@ from datetime import timedelta
 from enum import StrEnum
 from typing import Any
 
-from .pipeline import CheckResult, Context
-
 # A node nobody validated for a week is gone; its snapshot is not kept.
 SNAPSHOT_TTL = timedelta(days=7)
 
@@ -22,10 +20,8 @@ class Action(StrEnum):
 
 
 class Reason(StrEnum):
-    NEVER_CHECKED = "never_checked"
-    PREVIOUSLY_FAILED = "previously_failed"
-    NO_VERDICT = "no_verdict"
-    NODE_CHANGED = "node_changed"
+    NOTHING_TO_REUSE = "nothing_to_reuse"
+    NOT_REUSABLE_THIS_CYCLE = "not_reusable_this_cycle"
     INVALIDATED = "invalidated"
     INTERVAL_EXPIRED = "interval_expired"
     FRESH_SUCCESS = "fresh_success"
@@ -33,26 +29,17 @@ class Reason(StrEnum):
     IN_PROGRESS = "in_progress"
 
 
-class Status(StrEnum):
-    PASS = "pass"
-    FAIL = "fail"
-    UNKNOWN = "unknown"
-
-
 @dataclass(frozen=True)
 class Snapshot:
     measured_at: float
-    node_setup: tuple
-    status: Status
-    # the schedule's compared fields as this run measured them
-    compared_values: dict[str, object]
+    # what the check's last pass kept for a later cycle to publish (CheckResult.measurement)
+    measurement: object
 
 
 @dataclass(frozen=True)
 class DecisionInput:
     snapshot: Snapshot | None
     now: float
-    node_setup: tuple
     invalidated_at: float
 
 
@@ -64,46 +51,17 @@ class Decision:
 
 @dataclass(frozen=True)
 class CheckSchedule:
-    # how long a measured pass stands for the check; None keeps it until the node changes or SNAPSHOT_TTL ends
-    interval: timedelta | None = None
-    # published state fields a reused pass would carry over unchanged
-    compared_fields: tuple[str, ...] = ()
-    # scheduled on the all-cards proof the check carries, not on its own pass; a single card has no proof
-    judged_by_all_cards_proof: bool = False
-
-    def applies_to(self, ctx: Context) -> bool:
-        return not self.judged_by_all_cards_proof or (ctx.state.gpu_count or 0) > 1
-
-    def status(self, result: CheckResult) -> Status:
-        if self.judged_by_all_cards_proof:
-            proof = result.all_cards
-            if proof is None or not proof.per_card:
-                return Status.UNKNOWN
-            return Status.PASS if proof.passed else Status.FAIL
-        if not result.measured:
-            return Status.UNKNOWN
-        return Status.PASS if result.passed else Status.FAIL
-
-    def compared_values(self, result: CheckResult) -> dict[str, object]:
-        state = result.updates.get("state")
-        if state is None:
-            return {}
-        return {name: getattr(state, name) for name in self.compared_fields}
+    # how long a measured pass stands for the check
+    interval: timedelta
 
     def decide(self, decision_input: DecisionInput) -> Decision:
-        # only a fresh pass measured on the same node setup, with nothing rented since, may stand for this run
+        # only a fresh measurement, with nothing rented since, may stand for this run
         previous = decision_input.snapshot
         if previous is None:
-            return Decision(Action.RUN, Reason.NEVER_CHECKED)
-        if previous.status == Status.FAIL:
-            return Decision(Action.RUN, Reason.PREVIOUSLY_FAILED)
-        if previous.status == Status.UNKNOWN:
-            return Decision(Action.RUN, Reason.NO_VERDICT)
-        if previous.node_setup != decision_input.node_setup:
-            return Decision(Action.RUN, Reason.NODE_CHANGED)
+            return Decision(Action.RUN, Reason.NOTHING_TO_REUSE)
         if decision_input.invalidated_at > previous.measured_at:
             return Decision(Action.RUN, Reason.INVALIDATED)
-        if self.interval and decision_input.now - previous.measured_at >= self.interval.total_seconds():
+        if decision_input.now - previous.measured_at >= self.interval.total_seconds():
             return Decision(Action.RUN, Reason.INTERVAL_EXPIRED)
         return Decision(Action.SKIP, Reason.FRESH_SUCCESS)
 
@@ -141,6 +99,9 @@ class SnapshotStore:
             raise
         finally:
             self.held.discard(key)
+
+    def drop(self, key: str) -> None:
+        self.snapshots.pop(key, None)
 
     def save(self, key: str, snapshot: Snapshot) -> None:
         self.snapshots.pop(key, None)

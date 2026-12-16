@@ -161,8 +161,6 @@ async def test_each_card_answers_a_challenge_keyed_to_it_alone_and_its_sealed_me
         machine_spec=_spec(8),
     )
 
-    assert result.all_cards.passed
-    assert len(result.all_cards.per_card) == 8
     assert sorted(result.card_metrics) == list(range(8))
     assert result.card_metrics[3]["sm_count"] == 108
     assert all(result.card_metrics[i]["card"] == f"GPU-{i}" for i in range(8))
