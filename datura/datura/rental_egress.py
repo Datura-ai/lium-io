@@ -37,6 +37,7 @@ import logging
 import re
 import shlex
 from collections.abc import Awaitable, Callable
+from itertools import groupby
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -243,7 +244,14 @@ _STEP_FUNCS = (
 
 
 def _steps(steps: list[tuple[str, str]]) -> list[str]:
-    return [_STEP_FUNCS] + [f"step {name}; {command}" for name, command in steps]
+    lines = [_STEP_FUNCS]
+    for name, group in groupby(steps, key=lambda step: step[0]):
+        if name == "rule":
+            # One fail-fast block keeps the helper and both boot copies under the shell argument limit.
+            lines.append("step rule; " + " && ".join(command.removesuffix(" || fail") for _, command in group) + " || fail")
+        else:
+            lines.extend(f"step {name}; {command}" for _, command in group)
+    return lines
 
 
 # Detach the old releases' jumps (never read or flush their chains: another iptables build may have written them). One
@@ -442,9 +450,10 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
         ]
     chains = ("$FNEW",) if forward_only else ("$NEW", "$FNEW")
     for match in dict.fromkeys(([bridge] if bridge else []) + legacy_bridges):
-        for proto in PROTOCOLS:
-            for chain in chains:
-                steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
+        for cidr in METADATA_CIDRS:
+            for proto in PROTOCOLS:
+                for chain in chains:
+                    steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto, cidr)} || fail"))
     if forward_only:
         return steps + [
             ("forward-jump", _FORWARD_JUMP),
@@ -478,22 +487,6 @@ def link_local_drop_script(
     and swapped in; a swap killed after its insert leaves two jumps, and the next run keeps the first one
     (the newer) and takes the other out before flushing it.
     """
-    from itertools import groupby
-
-    def _steps(steps: list[tuple[str, str]]) -> list[str]:
-        lines = [_STEP_FUNCS]
-        for name, group in groupby(steps, key=lambda step: step[0]):
-            if name != "rule":
-                lines.extend(f"step {name}; {command}" for _, command in group)
-                continue
-            # One fail-fast block keeps the helper and both boot copies under the shell argument limit.
-            rules = []
-            for _, bridge_rules in groupby(group, key=lambda step: step[1].split(" -i ")[1].split()[0]):
-                templates = [command.removesuffix(" || fail") for _, command in bridge_rules]
-                rules.extend(command.replace(LINK_LOCAL_CIDR, cidr) for cidr in METADATA_CIDRS for command in templates)
-            lines.append("step rule; " + " && ".join(rules) + " || fail")
-        return lines
-
     lines = _steps(_drop_steps(bridge, legacy_bridges))
     # the same rules, run by systemd on the host before dockerd starts any container after a reboot. Tried again for
     # BOOT_WAIT_SECONDS: rules that can never apply (no iptables) must not keep Docker, and so the validator, off the

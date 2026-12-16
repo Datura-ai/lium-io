@@ -728,7 +728,7 @@ def _jumps_and_rules(state) -> list[tuple[str, list[str]]]:
     return [(j, (state / j).read_text().splitlines()) for j in jumps]
 
 
-@pytest.mark.parametrize("die_after", range(1, 11))
+@pytest.mark.parametrize("die_after", range(1, 19))
 def test_a_swap_killed_after_any_mutation_is_recovered_without_flushing_the_protection_in_force(tmp_path, die_after):
     """A is in force for the old bridge; a swap to the recreated bridge dies after its n-th mutation, then the next
     run completes. No run may flush a chain DOCKER-USER still jumps to, and the end state is one jump to a chain
@@ -763,7 +763,7 @@ def test_a_swap_killed_after_any_mutation_is_recovered_without_flushing_the_prot
 
 
 @pytest.mark.parametrize("ahead", ["ACCEPT -i eth9", "ACCEPT"])
-@pytest.mark.parametrize("die_after", range(1, 9))
+@pytest.mark.parametrize("die_after", range(1, 20))
 def test_a_swap_behind_a_rule_ahead_of_our_jump_never_leaves_the_host_without_one(tmp_path, ahead, die_after):
     """stand check 2544-15: a rule ahead of the jump in force (scoped to another interface, or not) does not make the
     apply take that jump out before the other chain is ready: after any mutation one of our jumps is still there."""
