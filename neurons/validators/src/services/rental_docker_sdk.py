@@ -23,7 +23,7 @@ import urllib3
 from core.utils import _m, get_extra_info
 from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rental_network  # noqa: F401 - re-exported
 from datura.requests.miner_requests import ExecutorSSHInfo
-from services.const import RENTAL_CPU_COUNT_LABEL
+from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
 from services.static_sshd import ENVIRONMENT_SCRIPT
 
@@ -1339,6 +1339,8 @@ class RentalDockerSdkClient:
                     labels={
                         **spec.labels,
                         **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
+                        # with the create token: an image LABEL of this key cannot hold it, so the check tells ours apart
+                        **({RENTAL_MEMORY_GB_LABEL: f"{spec.memory_gb}:{spec.create_token}"} if spec.memory_gb else {}),
                         RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
                     },
                 )
