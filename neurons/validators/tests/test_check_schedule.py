@@ -388,5 +388,6 @@ async def test_port_probe_error_has_no_verdict(caplog):
     ctx.services.connectivity.status = "error"
 
     await run_pipeline(ports(store), ctx)
+    await run_pipeline(ports(store), ctx)
 
-    assert decisions(caplog)[-1]["actual_status"] == Status.UNKNOWN
+    assert [line["actual_status"] for line in decisions(caplog)] == [Status.UNKNOWN, Status.UNKNOWN]
