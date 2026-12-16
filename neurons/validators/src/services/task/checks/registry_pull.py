@@ -350,6 +350,7 @@ class _ProbeState:
     at: float
     outcome: str
     failures_in_a_row: int = 0
+    failures_by_image: dict[str, int] = field(default_factory=dict)
     reading: dict[str, Any] = field(default_factory=dict)
     no_verdict: str | None = None
     hub_control: DockerHubControl | None = None
@@ -377,6 +378,7 @@ class _ProbeState:
                 "at": self.at,
                 "outcome": self.outcome,
                 "failures_in_a_row": self.failures_in_a_row,
+                "failures_by_image": self.failures_by_image,
                 "reading": self.reading,
                 "no_verdict": self.no_verdict,
                 "hub_control": asdict(self.hub_control) if self.hub_control else None,
@@ -392,6 +394,7 @@ class _ProbeState:
                 at=float(data["at"]),
                 outcome=str(data["outcome"]),
                 failures_in_a_row=int(data.get("failures_in_a_row", 0)),
+                failures_by_image={k: int(v) for k, v in (data.get("failures_by_image") or {}).items()},
                 reading=dict(data.get("reading") or {}),
                 no_verdict=data.get("no_verdict"),
                 hub_control=DockerHubControl(**hub_control) if hub_control else None,
@@ -448,7 +451,7 @@ class RegistryPullCheck:
     open, and once per REGISTRY_PULL_PROBE_RETRY_MINUTES while one is (so the second reading, or a fixed
     node's recovery, comes soon). A Docker Hub 429 (anonymous pulls are counted
     per IP, and a provider's nodes can share one) is no verdict, never a failure. Between pulls the last
-    reading stands. A node fails once REGISTRY_PULL_FAILURES_BEFORE_VERDICT measured pulls in a row
+    reading stands. A node fails once REGISTRY_PULL_FAILURES_BEFORE_VERDICT measured pulls of the same image in a row
     failed (timeout, DNS error, unreachable, manifest unknown): REGISTRY_PULL_FAILED, score 0.
 
     A failed pull counts only if the validator independently confirms the pinned manifest digest
@@ -481,37 +484,37 @@ class RegistryPullCheck:
             return self._verdict(ctx, last_state, probed=False)
 
         readings = [await self._pull(ctx, image) for image in REGISTRY_PULL_CONTROLS]
-        failures = last_state.failures_in_a_row
-        no_verdict: NoVerdict | None = None
-        hub_control: DockerHubControl | None = None
-        failed = [reading for reading in readings if reading.failed]
-        if failed:
-            # a failed pull counts when the validator confirms the pinned manifest; the first one that does decides
-            async with _HUB_CONTROL_LOCK:
-                controls = [
-                    await self._read_docker_hub_control(
-                        ctx,
-                        time.time(),
-                        pull_started=now,
-                        url=REGISTRY_PULL_CONTROLS[reading.image],
+        streaks = {image: last_state.failures_by_image.get(image, 0) for image in REGISTRY_PULL_CONTROLS}
+        # Before per-image counters, the deployed probe measured Docker Hub alone.
+        if not last_state.failures_by_image and last_state.failures_in_a_row:
+            legacy_image = last_state.reading.get("image", REGISTRY_PULL_IMAGE)
+            if legacy_image in streaks:
+                streaks[legacy_image] = last_state.failures_in_a_row
+        controls: dict[str, DockerHubControl] = {}
+        for pull in readings:
+            if pull.outcome == "ok":
+                streaks[pull.image] = 0
+            elif pull.failed:
+                async with _HUB_CONTROL_LOCK:
+                    control = await self._read_docker_hub_control(
+                        ctx, time.time(), pull_started=now, url=REGISTRY_PULL_CONTROLS[pull.image]
                     )
-                    for reading in failed
-                ]
-            counted = next((i for i, control in enumerate(controls) if control.reachable), None)
-            reading, hub_control = failed[counted or 0], controls[counted or 0]
-            if counted is not None:
-                failures += 1
-            else:
-                no_verdict = "registry_down"
-        else:
-            # an unmeasured pull neither counts nor resets the streak
-            reading = next((r for r in readings if r.outcome != "ok"), readings[0])
-            if reading.outcome == "ok":
-                failures = 0
+                controls[pull.image] = control
+                if control.reachable:
+                    streaks[pull.image] += 1
+
+        # Show the image responsible for the verdict, preferring a measured failure on ties.
+        reading = max(
+            readings,
+            key=lambda r: (streaks[r.image], r.failed, r.outcome != "ok"),
+        )
+        hub_control = controls.get(reading.image)
+        no_verdict: NoVerdict | None = "registry_down" if hub_control and not hub_control.reachable else None
         state = _ProbeState(
             at=now,
             outcome=reading.outcome,
-            failures_in_a_row=failures,
+            failures_in_a_row=streaks[reading.image],
+            failures_by_image=streaks,
             reading=reading.as_record(),
             no_verdict=no_verdict,
             hub_control=hub_control,

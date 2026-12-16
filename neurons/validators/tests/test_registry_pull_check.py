@@ -266,3 +266,30 @@ async def test_ghcr_failure_requires_the_pinned_manifest(context_factory, status
     assert second.passed is (not available)
     assert second.event.what_we_saw["failures_in_a_row"] == (2 if available else 0)
     assert session.head.call_args.args[0] == f"https://ghcr.io/v2/containerd/busybox/manifests/{digest}"
+
+
+@pytest.mark.asyncio
+async def test_failures_are_consecutive_only_within_one_image(context_factory):
+    clock = SimpleNamespace(now=1_790_000_000.0)
+    clock.time = lambda: clock.now
+
+    async def registry(url):
+        return module.DockerHubAnswer(True, "manifest HTTP 200")
+
+    hub, ghcr = module.REGISTRY_PULL_IMAGE, module.GHCR_PULL_IMAGE
+    ok, failed = _pull_output(), _pull_output(TLS_TEXT)
+    runner = _PerImageRunner({})
+    ctx = context_factory(runner=runner, services=build_services(redis=FakeRedis()))
+    check = module.RegistryPullCheck()
+    with (
+        patch.object(module, "time", clock),
+        patch.object(module, "probe_docker_hub", registry),
+        patch.object(module, "_HUB_CONTROL_LOCK", asyncio.Lock()),
+        patch.object(module, "scheduled_pull_offset_seconds", lambda uuid: clock.now % (6 * 3600)),
+        patch.object(module, "_is_rented", lambda ctx: False),
+    ):
+        for a, b, passed in [(failed, ok, True), (ok, failed, True), (failed, failed, False), ("", ok, True)]:
+            runner.outputs = {hub: a, ghcr: b}
+            result = await check.run(ctx)
+            assert result.passed is passed
+            clock.now += 7 * 3600
