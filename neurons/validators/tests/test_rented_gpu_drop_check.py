@@ -116,6 +116,7 @@ def _ctx(
         state=state,
         executor=executor,
         verified={"spec": f"{MODEL}:8", "uuids": ",".join(anchor)},
+        ssh=_attest_ssh([{"uuid": u, "cert_rc": 3} for u in listed]),
     )
 
 
@@ -924,6 +925,35 @@ async def test_the_pipeline_check_with_default_settings_reports_the_drop(context
 
 
 @pytest.mark.asyncio
+async def test_a_loss_without_replacements_skips_identity_judgement(context_factory):
+    services = _services()
+    ctx = _ctx(context_factory, services, listed=UUIDS[:-1])
+
+    with patch.object(rented_gpu_drop, "new_cards_withheld", return_value=None) as judge:
+        await RentedGpuDropCheck().run(ctx)
+
+    judge.assert_not_awaited()
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == UUIDS[-1:]
+
+
+@pytest.mark.asyncio
+async def test_a_changed_holder_before_the_drop_post_withholds_the_new_cards(context_factory):
+    from tests.test_verified_job_anchor_record import _redis_service
+
+    redis = _redis_service()
+    services = _services(redis=redis)
+    ctx = _ctx(context_factory, services, listed=NEW_SET).model_copy(update={"runner": FakeRunner(_report("ok"))})
+
+    async def devices(ctx, pods):
+        await redis.set_verified_job_info("miner-hotkey", "executor-999", uuids=NEW_SET[0], holders_seen={})
+
+    with patch.object(rented_gpu_drop, "read_pod_gpu_devices", devices):
+        await RentedGpuDropCheck().run(ctx)
+
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["gpu_details"] is None
+
+
+@pytest.mark.asyncio
 async def test_a_whole_set_of_other_cards_is_posted_with_the_new_cards(context_factory):
     services = _services()
     new = [f"GPU-b0b{i}-0000-0000-0000-00000000000{i}" for i in range(8)]
@@ -1134,6 +1164,7 @@ async def _post_new_set(context_factory, services, listed=NEW_SET, serials=None,
     host = {"cpu": {"count": 64}, "ram": {"total": 528_000_000.0}}
     ctx = _ctx(context_factory, services, listed=listed, host=host).model_copy(update=update)
     with patch(f"{IDENTITY}.settings") as s:
+        s.DRY_RUN = False
         s.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED = enforce
         s.CC_VBIOS_MINIMUMS = {}
         s.CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED = False

@@ -206,10 +206,14 @@ SECOND = "GPU-8f9a0b1c-2d3e-4f4a-8b5c-6d7e8f9a0b1c"
 async def _partial_swap(context_factory, added, redis=None, enforce=False, prev=f"{KEPT},{GONE}", current=None):
     # by default one anchored card kept, one gone, and one more card than anchored: not a full set change
     current = current or f"{KEPT},{added},{SECOND}"
+    from tests.test_rented_gpu_drop_check import _attest_ssh
+
     ctx = _ctx(context_factory, prev_uuids=prev, current_uuids=current, rented=_live_rental())
+    ctx = ctx.model_copy(update={"ssh": _attest_ssh([{"uuid": u, "cert_rc": 3} for u in current.split(",")])})
     if redis is not None:
         ctx = ctx.model_copy(update={"services": build_services(redis=redis)})
     with patch("neurons.validators.src.services.task.checks.gpu_attestation_identity.settings") as s:
+        s.DRY_RUN = False
         s.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED = enforce
         s.CC_VBIOS_MINIMUMS = {}
         s.CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED = False

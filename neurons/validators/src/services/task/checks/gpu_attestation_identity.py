@@ -35,6 +35,7 @@ from services.redis_service import (
     RedisWrites,
     _proof,
     pin_spellings,
+    placeholder_uuid,
     anchor_holder,
     anchor_uuids,
     gpu_anchor_holder_key,
@@ -122,17 +123,6 @@ IDENTITY_READ_ATTEMPTS = 3
 # index in redis_service). Refused in every mode: only attestation is evidence the host cannot fake. The NVML-only
 # findings (serial_moved, hardware_changed_under_uuid) fail the node only under the enforcement setting, as any finding.
 REANCHOR_REFUSING_FINDINGS = {"identity_moved", "identity_changed"}
-_HEX32 = re.compile(r"[0-9a-f]{32}")
-_UUID_PREFIXES = re.compile(r"^(?:(?:mig|gpu)-)+")
-
-
-def placeholder_uuid(gpu_uuid: str) -> bool:
-    """A UUID whose 32 hex digits are all one, in any case and spacing, with or without GPU-/MIG- prefixes (in any
-    order) and the dashes: a filler value, never a card's."""
-    digits = _UUID_PREFIXES.sub("", "".join(gpu_uuid.split()).lower())
-    digits = digits.split("/")[0].replace("-", "")
-    return bool(_HEX32.fullmatch(digits)) and len(set(digits)) == 1
-
 
 # ECC on/off moves the reported total by ~6%; a different model moves it far more.
 CAPACITY_TOLERANCE = 0.10
@@ -210,12 +200,19 @@ def verify_gpu_evidence(chain_pem: bytes, report: bytes, nonce: bytes, root: x50
 
 
 def parse_attest_output(stdout: str) -> list[dict]:
-    _, _, payload = (stdout or "").rpartition(ATTEST_MARKER)
-    try:
-        rows = json.loads(payload.strip().splitlines()[0]) if payload.strip() else []
-    except (ValueError, IndexError):
-        return []
-    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    _, marker, payload = (stdout or "").rpartition(ATTEST_MARKER)
+    if not marker:
+        raise ValueError("Missing GPU attestation marker")
+    rows = json.loads(payload.strip().partition("\n")[0])
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Expected a list of GPU attestation records")
+    for row in rows:
+        if any(
+            row.get(key) is not None and not isinstance(row[key], str)
+            for key in ("uuid", "serial", "vbios", "board_part", "pci", "chain", "report", "error")
+        ):
+            raise ValueError("Invalid GPU attestation field")
+    return rows
 
 
 def _text(raw) -> str | None:
@@ -331,15 +328,20 @@ async def new_cards_withheld(ctx: Context) -> str | None:
     GpuFingerprintCheck): judged once per cycle (the verdict is kept on ctx for the others) and only within the
     task's time left, so a slow read withholds the cards instead of the deadline cancelling the cycle."""
     listed = _listed(ctx)
-    if listed in ctx.gpu_cards_judged:
-        return ctx.gpu_cards_judged[listed]
+    cached = ctx.gpu_cards_judged.get(listed)
+    if isinstance(cached, str):
+        return cached
     fault = FAULT_IDENTITY_UNREAD
     budget = task_seconds_left(ctx) - JUDGE_RESERVE_SECONDS
     try:
         if budget <= 0:
             raise TimeoutError
         async with asyncio.timeout(budget):
-            judged = await GpuAttestationIdentityCheck(record=False).run(ctx.model_copy(update={"gpu_reanchor": True}))
+            if cached is not None:
+                await ctx.services.redis.write_atomically(RedisWrites().unchanged(cached))
+                return None
+            check = GpuAttestationIdentityCheck(record=False)
+            judged = await check.run(ctx.model_copy(update={"gpu_reanchor": True}))
         what = judged.event.what_we_saw or {}
         if not what.get("identity_unread"):
             # any failed verdict, not only a refusal, except one failed only on a finding a withheld cycle cannot clear
@@ -349,7 +351,10 @@ async def new_cards_withheld(ctx: Context) -> str | None:
                 and judged.updates.get("cc_vbios_passed") is not False
                 and not failed_on
             )
-            fault = None if judged.passed or cleared_only else FAULT_CARDS_WITHHELD
+            if judged.passed or cleared_only:
+                ctx.gpu_cards_judged[listed] = check.read
+                return None
+            fault = FAULT_CARDS_WITHHELD
     except Exception:  # noqa: BLE001 — no verdict is no clearance
         logger.warning(
             "identity judgement of the new GPU set failed", exc_info=True, extra={**ctx.default_extra, "budget": budget}
@@ -375,12 +380,12 @@ def _reanchor_refused(
     unread: bool,
     verified: dict | None,
 ) -> bool:
-    """A filler UUID is refused on any cycle. A set about to be anchored is also refused when another node's anchor
+    """A filler UUID is refused on a re-anchor. A set about to be anchored is also refused when another node's anchor
     holds a card of it (`elsewhere`), or the record could not be read; a new set (ctx.gpu_reanchor) also on a finding
     that an attested card of it was seen before under another UUID, or that a UUID of it is now on another attested
     card, and a first anchor on the former. `verified` is the node's own record as the check read it."""
     return (
-        bool(placeholders)
+        (ctx.gpu_reanchor and bool(placeholders))
         or (_claims_cards(ctx, verified) and bool(elsewhere or unread))
         or (ctx.gpu_reanchor and bool(REANCHOR_REFUSING_FINDINGS & set(findings)))
         # a first anchor too, when the card it attests is pinned under another UUID: the attestation proves it is that
@@ -413,7 +418,7 @@ class GpuAttestationIdentityCheck:
 
     In every mode, a set about to become the node's anchor (a re-anchor by GpuFingerprintCheck, or a first anchor) fails
     with GPU_REANCHOR_REFUSED and keeps the old anchor when the record cannot be read; a re-anchor also when an attested card
-    of it was seen before under another UUID or a UUID of it is now on another attested card; any set with a filler UUID always. When another node's
+    of it was seen before under another UUID, a UUID of it is now on another attested card, or it lists a filler UUID. When another node's
     anchor holds a card of it, it fails the same way under GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED; in shadow the
     refusal is logged, the score is kept, and the anchor write still never moves the anchor onto that card. Its
     judgement for the checks before it (new_cards_withheld) keeps a held card from the backend in every mode, and
@@ -435,6 +440,7 @@ class GpuAttestationIdentityCheck:
     def __init__(self, record: bool = True):
         # record=False judges only (RentedGpuDropCheck, before this check's turn): no pin is written
         self.record = record
+        self.read: dict[str, str | None] = {}
 
     async def run(self, ctx: Context) -> CheckResult:
         reported = sorted(set(reported_gpu_uuids(ctx)))
@@ -446,7 +452,6 @@ class GpuAttestationIdentityCheck:
         if ctx.ssh is not None and reported:
             try:
                 res = await asyncio.wait_for(ctx.ssh.run(build_attest_command(nonce)), timeout=ATTEST_TIMEOUT_SECONDS)
-                attest_unread = ATTEST_MARKER not in (res.stdout or "")
                 rows = parse_attest_output(res.stdout)
             except Exception as exc:
                 attest_unread = True
@@ -458,11 +463,17 @@ class GpuAttestationIdentityCheck:
         by_uuid = {row.get("uuid"): row for row in rows if row.get("uuid")}
         for gpu_uuid in reported:
             row = by_uuid.get(gpu_uuid)
-            if row is None or not row.get("chain") or not row.get("report"):
-                unavailable[gpu_uuid] = (
-                    "not_listed" if row is None
-                    else row.get("error") or f"cert_rc={row.get('cert_rc')},report_rc={row.get('report_rc')}"
-                )
+            if row is None:
+                attest_unread = True
+                unavailable[gpu_uuid] = "not_listed"
+                continue
+            if type(row.get("cert_rc")) is not int or (row["cert_rc"] == 0 and (
+                type(row.get("report_rc")) is not int or not row.get("chain")
+                or (row["report_rc"] == 0 and not row.get("report"))
+            )):
+                attest_unread = True
+            if not row.get("chain") or not row.get("report"):
+                unavailable[gpu_uuid] = row.get("error") or f"cert_rc={row.get('cert_rc')},report_rc={row.get('report_rc')}"
                 continue
             try:
                 verified[gpu_uuid] = verify_gpu_evidence(
@@ -545,7 +556,7 @@ class GpuAttestationIdentityCheck:
                 stored = dict(zip(keys, (_text(v) for v in await redis.mget(keys))))
                 if stored[GPU_ANCHOR_HOLDERS_BUILT_KEY] != GPU_ANCHOR_HOLDERS_BUILT:
                     # an index still being built may miss a card's holder: no claim is cleared on it
-                    if not await redis.backfill_gpu_anchor_holders():
+                    if settings.DRY_RUN or not await redis.backfill_gpu_anchor_holders():
                         raise AnchorIndexBuilding("GPU anchor index is being built")
                     held_keys = [gpu_anchor_holder_key(u) for u in reported]
                     stored.update(zip(held_keys, (_text(v) for v in await redis.mget(held_keys))))
@@ -669,9 +680,15 @@ class GpuAttestationIdentityCheck:
                 # committed only while every key decided on above still holds what was read; a change since (another
                 # node's pin, serial, hardware or holder entry) re-runs the read and the decision. A judgement
                 # (record=False) writes nothing, and its verdict too stands only on a read that still holds
-                await redis.write_atomically((writes if self.record else RedisWrites()).unchanged(stored))
+                if not self.record or settings.DRY_RUN:
+                    writes = RedisWrites()
+                await redis.write_atomically(writes.unchanged(stored))
+                if not self.record:
+                    self.read = stored
             except AnchorIndexBuilding:
-                raise
+                if _claims_cards(ctx, own_record):
+                    raise
+                unread = True
             except ReadChanged as exc:
                 logger.warning(
                     _m("gpu identity keys changed before the write, deciding again", extra={**ctx.default_extra, "error": str(exc)})
@@ -751,21 +768,15 @@ class GpuAttestationIdentityCheck:
             )
         # this cycle's set may become the anchor (with HardwareIdentityCheck's pass too), unless its cards changed
         # holder before the write
-        cleared = {
-            # a check that could not finish its reads hands on no holders, so its write takes no held card
-            **(
-                {}
-                if unread
-                else {
-                    "gpu_anchor_holders_seen": holders_seen,
-                    "gpu_attested_identities": proof,
-                    "gpu_claimed_identities": attested_ids,
-                    **({"gpu_identity_pins": pins} if self.record and pins else {}),
-                }
-            ),
-            # cards the host's answer never covered were not judged: the new set waits for a completed read
-            **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor and not attest_unread else {}),
-        }
+        cleared = {}
+        if not unread and not attest_unread:
+            cleared = {
+                "gpu_anchor_holders_seen": holders_seen,
+                "gpu_attested_identities": proof,
+                "gpu_claimed_identities": attested_ids,
+                **({"gpu_identity_pins": pins} if self.record and pins else {}),
+                **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
+            }
         if findings:
             if cc_vbios_fails and not enforce:  # identity is shadow-only here: lead with the enforced VBIOS finding
                 template = Msg.CC_VBIOS_BELOW_MINIMUM

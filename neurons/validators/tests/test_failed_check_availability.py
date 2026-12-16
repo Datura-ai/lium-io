@@ -454,6 +454,12 @@ async def test_create_task_says_nothing_against_the_node_for_our_own_errors(erro
     assert result.availability_errors == []
 
 
+def test_a_refused_reanchor_keeps_stored_restrictions() -> None:
+    event = _event("gpu.validate.attestation_identity", "GPU_REANCHOR_REFUSED", "warning")
+
+    assert run_availability_errors(False, [event]) is None
+
+
 def test_a_run_stopped_on_an_unread_pod_with_no_errors_sends_none_so_stored_restrictions_stay() -> None:
     events = [_event("gpu.scrape.machine_spec", "OK", "info"), _event("gpu.validate.loss_hold", "GPU_LOST_POD_UNREAD", "warning")]
 

@@ -108,7 +108,11 @@ def _ctx(
         executor=executor,
         verified={"spec": f"{MODEL}:4", "uuids": ",".join(anchor)},
         config=build_context_config(gpu_model_rates={MODEL: 1.0}),
-        ssh=_DockerHost(listed if pod_gpus is None else pod_gpus, [f"container_pod{n}" for n in range(1, len(pods) + 1)]),
+        ssh=_DockerHost(
+            listed if pod_gpus is None else pod_gpus,
+            [f"container_pod{n}" for n in range(1, len(pods) + 1)],
+            rows=[{"uuid": u, "cert_rc": 3} for u in listed],
+        ),
     )
 
 
@@ -123,7 +127,7 @@ class _DockerHost:
         self.calls.append(cmd)
         if self.gpus is None:
             raise OSError("ssh lost")
-        if "--gpu-attest--" in cmd:  # the GPU identity check's NVML read: no rows is a host whose cards cannot attest
+        if "--gpu-attest--" in cmd:
             return SimpleNamespace(exit_status=0, stdout="--gpu-attest--" + json.dumps(self.rows) + "\n", stderr="")
         per_pod = self.gpus if self.gpus and isinstance(self.gpus[0], list) else [self.gpus] * len(self.names)
         return SimpleNamespace(

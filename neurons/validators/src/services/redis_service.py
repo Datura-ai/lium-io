@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
@@ -595,8 +596,21 @@ def gpu_identity_attested_key(holder: str) -> str:
     return f"{GPU_IDENTITY_ATTESTED_PREFIX}:{holder}"
 
 
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+_UUID_PREFIXES = re.compile(r"^(?:(?:mig|gpu)-)+")
+
+
+def placeholder_uuid(gpu_uuid: str) -> bool:
+    """A UUID whose 32 hex digits are all one, in any case and spacing, with or without GPU-/MIG- prefixes (in any
+    order) and the dashes: a filler value, never a card's."""
+    digits = _UUID_PREFIXES.sub("", "".join(gpu_uuid.split()).lower())
+    digits = digits.split("/")[0].replace("-", "")
+    return bool(_HEX32.fullmatch(digits)) and len(set(digits)) == 1
+
+
 def anchor_uuids(record: dict | None) -> list[str]:
-    return [gpu_uuid_key(u) for u in ((record or {}).get(GPU_ANCHOR_KEY) or "").split(",") if u.strip()]
+    listed = ((record or {}).get(GPU_ANCHOR_KEY) or "").split(",")
+    return [gpu_uuid_key(u) for u in listed if u.strip() and not placeholder_uuid(u)]
 
 
 def _decoded(raw) -> str | None:
@@ -2074,9 +2088,7 @@ class RedisService:
                         # the proof follows the committed anchor: a re-anchor keeps none for the cards it left
                         pipe.set(
                             gpu_identity_attested_key(field),
-                            carried_proof(
-                                own_proof, {u: attested[u] for u in new if u in (attested or {})}, new, claims
-                            ),
+                            carried_proof(own_proof, attested or {}, held_after, claims),
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     elif contradicted:

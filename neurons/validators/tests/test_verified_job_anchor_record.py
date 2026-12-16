@@ -829,7 +829,9 @@ async def test_a_passing_anchor_writes_pins_only_for_the_cards_it_holds_after_th
         uuids="gpu-001,gpu-002",
         holders_seen={"gpu-001": f"hk2:{OTHER}", "gpu-002": None},
         pins=pins,
+        attested={"gpu-001": "id-1", "gpu-002": "id-2"},
     )
+    assert await _proof_ids(service) == {"gpu-002": "id-2"}
     assert await _holder(service, "gpu-001") == f"hk2:{OTHER}"
     # the live holder's card gets none of this record's pins; the card this record holds gets its own
     written = {k for k in pins if await service.redis.get(k) is not None}
@@ -840,10 +842,11 @@ async def test_a_passing_anchor_writes_pins_only_for_the_cards_it_holds_after_th
 async def test_the_index_build_indexes_existing_anchors_once_and_logs_each_pair_of_records_once(caplog):
     service = _redis_service()
     third = "33333333-3333-3333-3333-333333333333"
+    filler = "gpu-11111111-1111-1111-1111-111111111111"
     records = {
         f"hk:{EXECUTOR}": {"count": 9, "uuids": "gpu-001,gpu-002"},
         f"hk2:{OTHER}": {"count": 2, "uuids": "gpu-001,gpu-002,gpu-003"},
-        f"hk3:{third}": {"count": 1, "uuids": "gpu-004"},
+        f"hk3:{third}": {"count": 1, "uuids": f"gpu-004,{filler}"},
     }
     for field, record in records.items():
         await service.redis.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(record))
@@ -852,6 +855,7 @@ async def test_the_index_build_indexes_existing_anchors_once_and_logs_each_pair_
     with caplog.at_level("WARNING"):
         await service.backfill_gpu_anchor_holders()
         await service.backfill_gpu_anchor_holders()  # built: does nothing
+    assert await _holder(service, filler) is None
     assert [await _holder(service, u) for u in ("gpu-001", "gpu-002", "gpu-003", "gpu-004")] == [
         f"hk:{EXECUTOR}",
         f"hk:{EXECUTOR}",  # the record verified longest holds a card two anchor
