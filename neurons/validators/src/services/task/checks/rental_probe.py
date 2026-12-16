@@ -36,6 +36,7 @@ from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
 from services.redis_service import (
     RENTAL_PROBE_FAILED_PREFIX,
     RENTAL_PROBE_OK_PREFIX,
+    RENTAL_PROBE_PODS_PREFIX,
 )
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
@@ -326,6 +327,7 @@ class _ProbeOutcome:
     inconclusive_reason: str | None = None
     # A passed probe's teardown, left for RentalProbeCheck.run to start once the verdict is recorded
     teardown: Callable[[], Awaitable[None]] | None = None
+    pod_id: str | None = None
 
 
 @dataclass
@@ -1613,11 +1615,14 @@ async def _probe(
     passed hands its teardown to `run` instead (`outcome.teardown`): it runs after the verdict, off the
     node's first listing (p50 35 s, 5 Nov), see `_teardown_after_verdict`.
     """
-    outcome = _ProbeOutcome()
     pod_id = str(uuid.uuid4())
+    outcome = _ProbeOutcome(pod_id=pod_id)
     private_key, public_key = ctx.services.ssh.generate_keypair()
     log_extra = {**ctx.default_extra, "probe_pod_id": pod_id, "image": image_ref}
     created: ContainerCreated | None = None
+    # recorded before the create, so a teardown this process never finishes leaves the stale sweep a record
+    _PROBES_IN_FLIGHT[pod_id] = asyncio.current_task()
+    await ctx.services.redis.hset(_probe_pods_key(ctx), pod_id, ctx.miner_hotkey)
 
     try:
         created = await _step_container_start(
@@ -1911,6 +1916,45 @@ _TEARDOWN_TASK_PREFIX = "rental-probe-teardown:"
 # executor uuid -> the teardown of a probe that passed in a cycle with deferred proofs (True once the container is
 # removed); the deferred proofs wait on it (DAH-7730)
 _TEARDOWN_OF_EXECUTOR: dict[str, asyncio.Task[bool]] = {}
+# probe pod id -> the task in this process that still owns its container (the probe's run, then a passed
+# probe's teardown); the stale sweep leaves a probe container alone while that task is live
+_PROBES_IN_FLIGHT: dict[str, asyncio.Task | None] = {}
+
+
+def _probe_pods_key(ctx: Context) -> str:
+    return f"{RENTAL_PROBE_PODS_PREFIX}{ctx.executor.uuid}"
+
+
+async def remove_leftover_probe_containers(ctx: Context) -> list[str]:
+    """Remove the probe containers this validator recorded on the node and no live task here owns.
+
+    The decision comes only from the validator's own Redis record (written before the create), never from
+    the host: a pod_ container without a record is a renter's and is not looked at. A teardown killed with
+    its process (a restart) leaves the record, so the container goes on the next sweep. The record is
+    cleared once the container and its volume are gone; a record whose container never reached the host
+    is cleared the same way (`docker rm` of a missing name leaves nothing).
+    """
+    key = _probe_pods_key(ctx)
+    removed: list[str] = []
+    for raw in await ctx.services.redis.hgetall(key) or {}:
+        pod_id = raw.decode() if isinstance(raw, bytes) else str(raw)
+        owner = _PROBES_IN_FLIGHT.get(pod_id)
+        if owner is not None and not owner.done():
+            continue
+        container_name = f"{POD_CONTAINER_PREFIX}{pod_id}"
+        leftover = await _remove_over_shell(ctx, container_name=container_name, volume_name=f"volume_{pod_id}")
+        if leftover is not None:
+            logger.warning(
+                _m(
+                    "Leftover rental probe container could not be removed; retried next sweep",
+                    extra=get_extra_info({**ctx.default_extra, "probe_pod_id": pod_id, "error": leftover}),
+                )
+            )
+            continue
+        await ctx.services.redis.hdel(key, pod_id)
+        _PROBES_IN_FLIGHT.pop(pod_id, None)
+        removed.append(container_name)
+    return removed
 
 
 def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
@@ -1923,6 +1967,7 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
     task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=f"{_TEARDOWN_TASK_PREFIX}{ctx.miner_hotkey}")
     _TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(_TEARDOWNS_AFTER_VERDICT.discard)
+    _PROBES_IN_FLIGHT[outcome.pod_id] = task
     if _cycle_skipped_a_work_proof(ctx):
         # read (and dropped) at once by run(): a done task holds its context, so nothing else is kept
         _TEARDOWN_OF_EXECUTOR[ctx.executor.uuid] = task
@@ -1993,6 +2038,7 @@ async def _settle(
     """
     try:
         if created is None and outcome.create_step in _CREATE_STEPS_BEFORE_THE_HOST:
+            await _clear_probe_record(ctx, pod_id)
             return  # the create failed before the validator's SSH session to the host
         started = time.perf_counter()
         teardown_error: str | None = None
@@ -2035,6 +2081,8 @@ async def _settle(
                     extra=get_extra_info({**log_extra, "error": detail}),
                 ),
             )
+        else:
+            await _clear_probe_record(ctx, pod_id)
         if (
             teardown_error is not None
             and outcome.failed_step is None
@@ -2042,7 +2090,23 @@ async def _settle(
         ):
             outcome.inconclusive_reason = "teardown did not finish"
     finally:
+        # from here the stale sweep may remove what is left, using the record
+        _PROBES_IN_FLIGHT.pop(pod_id, None)
         await _remove_pending_pod(ctx, pod_id)
+
+
+async def _clear_probe_record(ctx: Context, pod_id: str) -> None:
+    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then
+    try:
+        await ctx.services.redis.hdel(_probe_pods_key(ctx), pod_id)
+    except Exception:
+        logger.warning(
+            _m(
+                "Rental probe could not clear its probe record",
+                extra=get_extra_info({**ctx.default_extra, "probe_pod_id": pod_id}),
+            ),
+            exc_info=True,
+        )
 
 
 async def _remove_over_shell(ctx: Context, *, container_name: str, volume_name: str) -> str | None:
