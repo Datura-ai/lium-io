@@ -1810,3 +1810,19 @@ async def test_create_refused_while_capped_build_holds_disk(svc, monkeypatch, ki
         payload.miner_hotkey, payload.executor_id, payload.pod_id, command_id=payload.command_id
     )
     assert not ssh.calls
+
+
+@pytest.mark.asyncio
+async def test_busy_retry_does_not_remove_the_active_builds_artifacts(svc, monkeypatch):
+    ssh = _make_dind_ssh()
+    _patch_create_container_happy(svc, monkeypatch, ssh)
+    cleanup = AsyncMock()
+    monkeypatch.setattr(svc, "_cleanup_custom_build_artifacts", cleanup)
+    payload = _base_payload(dockerfile_content="FROM ubuntu:24.04\n").model_copy(update={"storage_limit_gb": None})
+    builder = (docker_service.executor_key(payload), svc._dind_container_name(payload.pod_id))
+    monkeypatch.setattr(docker_service, "_active_builders", {builder})
+
+    result = await svc.create_container(payload, _executor_info_for(payload), Mock(ss58_address="validator"), "key")
+
+    assert result.failure_step == "build_node_busy"
+    cleanup.assert_not_awaited()

@@ -13585,13 +13585,13 @@ class DockerService:
                         )
                         raise
                     if not build_ok:
-                        # Best-effort scratch dir cleanup; image is most likely
-                        # absent on failure but `image rm` is idempotent.
-                        await self._cleanup_custom_build_artifacts(
-                            ssh_client=ssh_client,
-                            pod_id=payload.pod_id,
-                            default_extra=default_extra,
-                        )
+                        # A refused retry never owned the pod's shared tag or scratch directory.
+                        if build_failure_step != "build_node_busy":
+                            await self._cleanup_custom_build_artifacts(
+                                ssh_client=ssh_client,
+                                pod_id=payload.pod_id,
+                                default_extra=default_extra,
+                            )
                         # Raise so the existing except-Exception block in
                         # create_container emits the CCF FailedContainerRequest
                         # via the same path as today's pull failure. The tail

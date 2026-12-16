@@ -3331,3 +3331,20 @@ async def test_the_pre_start_read_back_passes_only_a_full_read_naming_the_pods_b
     _, error = await rental_egress_guard.read_back_rental_egress(SimpleNamespace(), "pod-network-id")
     assert error == expected
     assert seen["required"] == "pod-network-id"
+
+
+def test_last_rental_cleanup_after_upgrade_retires_previous_forward_state(tmp_path):
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    old_boot = root / "etc/lium/rental-egress-forward-boot.sh"
+    old_boot.parent.mkdir(parents=True, exist_ok=True)
+    old_boot.write_text("exit 42\n")  # sentinel for a stale boot action
+    old = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
+    for chain in old:
+        (state / chain).write_text("-i docker0 -j DROP\n")
+    (state / "FORWARD").write_text(f"{old[0]}\n{old[1]}\nDOCKER-USER\n")
+
+    subprocess.run(["sh", "-c", link_local_cleanup_script(str(root))], env=env, check=True)
+
+    assert (state / "FORWARD").read_text().splitlines() == ["DOCKER-USER"]
+    assert not any((state / chain).exists() for chain in old)
+    subprocess.run(["sh", str(old_boot)], env=env, check=True)

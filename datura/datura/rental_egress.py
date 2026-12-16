@@ -89,6 +89,9 @@ METADATA_CIDRS = (LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32")
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
 # A /1 executor still reconciles its own FORWARD pair and boot copy during rollout.
 FORWARD_CHAINS = ("LIUM-EGRESS-FWD2-A", "LIUM-EGRESS-FWD2-B")
+# Retire the previous generation only after the last rental ends, never during apply.
+_PREVIOUS_FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
+_PREVIOUS_FORWARD_BOOT = "/etc/lium/rental-egress-forward-boot.sh"
 # Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
 # swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule by ``ssh_count_step``
 COUNT_CHAIN = "LIUM-SSH-COUNT"
@@ -618,10 +621,11 @@ def _boot_read(bridges: list[str], host_root: str, i: int) -> str:
 def _boot_clear(host_root: str) -> str:
     """Replace an installed boot copy with a no-op: the drop-in keeps naming it, and a Docker start never brings back
     the rules of a rental that has ended."""
+    paths = [copy[0] for copy in BOOT_COPIES] + [_PREVIOUS_FORWARD_BOOT]
     return f"rm -f {shlex.quote(host_root + BOOT_LATE)}; " + "; ".join(
         f"if [ -f {script} ]; then printf 'exit 0\\n' > {script}.tmp && mv -f {script}.tmp {script} || "
         "{ echo 'boot rules not cleared' >&2; exit 4; }; fi"
-        for script in (shlex.quote(host_root + copy[0]) for copy in BOOT_COPIES)
+        for script in (shlex.quote(host_root + path) for path in paths)
     )
 
 
@@ -641,7 +645,7 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
         ),
     ]
     # FORWARD's pair first: its jump goes ahead of the host's rules, so it must not outlive DOCKER-USER's drops
-    for chain in FORWARD_CHAINS + CHAINS:
+    for chain in FORWARD_CHAINS + _PREVIOUS_FORWARD_CHAINS + CHAINS:
         # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself. Some
         # builds list a missing chain with another error: a chain that can then be created did not exist (it is removed
         # again); one that cannot is a real failed read.
