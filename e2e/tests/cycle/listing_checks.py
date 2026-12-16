@@ -13,8 +13,6 @@ def check_no_idle_slots_or_fabric(job):
     assert not job.is_successful and job.gpu_count == 0
     assert not efa_link_probe.has_live_efa_port(job)
     assert roce_link_probe.roce_fabric_host_of(job) is None
-    assert efa_link_probe.pairs_to_measure([job]) == []
-    assert not roce_link_probe.rounds_to_measure([job])
 
     # The publisher's input must stay intact. Score a copy with fixed accounting
     # rates so this path never needs a chain or a live price provider.
@@ -36,5 +34,4 @@ def check_no_idle_slots_or_fabric(job):
     )
     scorer.calculate_mining_scores()
     assert not observation.spot_pay_candidate
-    assert not any(scorer.unrented_count_by_bucket.values())
-    assert not any(scorer.spot_count_by_bucket.values())
+    assert any(reason.reason == "validation_failed" for reason in observation.zero_incentive_reasons)

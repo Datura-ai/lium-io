@@ -107,6 +107,7 @@ def test_cycle_verdict_is_published_for_the_platform(services):
     msg = lib.wait_for(lambda: sub.get_message(timeout=1.0), timeout=30, interval=0.2, what="MACHINE_SPEC_CHANNEL message")
     body = json.loads(msg["data"])
     lib.write_artifact("machine-spec-message.json", body)
+    assert body["specs"]["is_spot"] is True
     assert body["executor_uuid"] == lib.EXECUTOR_UUID
     assert body["miner_hotkey"] == lib.MINER_HOTKEY and body["job_batch_id"] == payload.job_batch_id
     assert body["executor_ip"] == lib.EXECUTOR_IP and body["executor_ssh_port"] == lib.EXECUTOR_SSH_PORT
