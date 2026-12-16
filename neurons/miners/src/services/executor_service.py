@@ -3,6 +3,9 @@ import json
 import logging
 import secrets
 import time
+from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
+from functools import partial
 from typing import Annotated, Optional, Union
 from uuid import UUID
 
@@ -15,8 +18,9 @@ from fastapi import Depends
 from core.config import settings
 from core.utils import _m, get_extra_info
 from daos.executor import ExecutorDao
+from dependencies.signer import get_central_signer
 from models.executor import Executor
-from services.node_address import executor_session
+from services.node_address import ExecutorSession, executor_session
 from services.ssh_service import MinerSSHService
 from services.validator_trust_service import validator_trust
 
@@ -211,7 +215,13 @@ class PubkeyRegistration(pydantic.BaseModel):
 
 
 class ExecutorService:
-    def __init__(self, executor_dao: Annotated[ExecutorDao, Depends(ExecutorDao)], ssh_service: Annotated[MinerSSHService, Depends(MinerSSHService)]):
+    def __init__(
+        self,
+        executor_dao: Annotated[ExecutorDao, Depends(ExecutorDao)],
+        ssh_service: Annotated[MinerSSHService, Depends(MinerSSHService)],
+        signer: Annotated[bittensor.Keypair | None, Depends(get_central_signer)] = None,
+    ):
+        self.signer = signer
         self.executor_dao = executor_dao
         self.ssh_service = ssh_service
 
@@ -402,11 +412,11 @@ class ExecutorService:
         from clients.miner_portal_api import MinerPortalAPI
 
         # Properly await the async HTTP call
-        data = await MinerPortalAPI.fetch_executors(miner_hotkey, executor_id)
+        data = await MinerPortalAPI.fetch_executors(miner_hotkey, executor_id, signer=self.signer)
         logger.info(
             _m(
                 "Fetched executors from portal",
-                extra=get_extra_info({"miner_hotkey": miner_hotkey, "executor_id": executor_id, "data": data}),
+                extra=get_extra_info({"miner_hotkey": miner_hotkey, "executor_id": executor_id, "executors": len(data)}),
             ),
         )
 
@@ -452,6 +462,8 @@ class ExecutorService:
         owner_hotkey_signatures: dict[str, str] | None = None,
         deadline: float | None = None,
         refusals: dict[str, str] | None = None,
+        signature: str | None = None,
+        session: ExecutorSession | None = None,
     ) -> ExecutorSSHInfo | None:
         """TODO: Send API request to executor with pubkey
 
@@ -470,12 +482,11 @@ class ExecutorService:
         if deadline is None:
             deadline = time.monotonic() + UPLOAD_SSH_KEY_BUDGET_SECONDS
         url = f"http://{executor.address}:{executor.port}/upload_ssh_key"
-        keypair: bittensor.Keypair = settings.get_bittensor_wallet().get_hotkey()
         payload = {
             "public_key": pubkey,
             "validator_signature": validator_signature,
             "data_to_sign": pubkey,
-            "signature": f"0x{keypair.sign(pubkey).hex()}"
+            "signature": signature if signature is not None else self._sign_pubkey(pubkey)
         }
         if nonce is not None:
             payload["nonce"] = nonce
@@ -496,7 +507,7 @@ class ExecutorService:
                 extra=get_extra_info(base_log_extra),
             ),
         )
-        async with executor_session() as session:
+        async with (nullcontext(session) if session is not None else executor_session()) as session:
             # DAH-6740: relay only the entry the executor checks (an owner's whole map can pass its 256 KiB body limit),
             # known from an earlier identity read; the upload itself never waits on that read
             looked_up = False
@@ -549,12 +560,12 @@ class ExecutorService:
                             )
                             return None
                         response_obj: dict = json.loads(body)
-                        logger.info(
+                        logger.debug(
                             _m(
                                 "Received response from executor",
                                 extra=get_extra_info({
                                     **base_log_extra,
-                                    "response": response_obj,
+                                    "response_bytes": len(body),
                                 }),
                             ),
                         )
@@ -587,7 +598,11 @@ class ExecutorService:
                     return None
         return None
 
-    async def remove_pubkey_from_executor(self, executor: Executor, pubkey: str, validator_signature: str) -> bool:
+    async def remove_pubkey_from_executor(
+        self, executor: Executor, pubkey: str, validator_signature: str,
+        signature: str | None = None,
+        session: ExecutorSession | None = None,
+    ) -> bool:
         """Ask the executor to remove the pubkey.
 
         Args:
@@ -598,12 +613,11 @@ class ExecutorService:
         """
         timeout = aiohttp.ClientTimeout(total=10)  # 5 seconds timeout
         url = f"http://{executor.address}:{executor.port}/remove_ssh_key"
-        keypair: bittensor.Keypair = settings.get_bittensor_wallet().get_hotkey()
         payload = {
             "public_key": pubkey,
             "validator_signature": validator_signature,
             "data_to_sign": pubkey,
-            "signature": f"0x{keypair.sign(pubkey).hex()}"
+            "signature": signature if signature is not None else self._sign_pubkey(pubkey)
         }
         base_log_extra = {
             "executor_id": str(executor.uuid),
@@ -618,9 +632,9 @@ class ExecutorService:
                 extra=get_extra_info(base_log_extra),
             ),
         )
-        async with executor_session(timeout=timeout) as session:
+        async with (nullcontext(session) if session is not None else executor_session()) as session:
             try:
-                async with session.post(url, json=payload, allow_redirects=False) as response:
+                async with session.post(url, json=payload, timeout=timeout, allow_redirects=False) as response:
                     if response.status != 200:
                         logger.error(
                             _m(
@@ -645,6 +659,44 @@ class ExecutorService:
                     ),
                 )
         return False
+
+    def _sign_pubkey(self, pubkey: str) -> str:
+        signer = self.signer if self.signer is not None else settings.get_bittensor_wallet().get_hotkey()
+        return f"0x{signer.sign(pubkey).hex()}"
+
+    async def _run_key_requests(
+        self,
+        executors: list[Executor],
+        pubkey: bytes,
+        validator_signature: str,
+        request: Callable[..., Coroutine],
+        deadline: float | None = None,
+    ) -> list[asyncio.Task]:
+        # Only the key signature and transport are common to every executor in this operation.
+        if not executors:
+            return []
+        key = pubkey.decode("utf-8")
+        signature = self._sign_pubkey(key) if settings.CENTRAL_MODE else None
+        # One slot per target prevents slow peers from consuming the other peers' timeouts.
+        async with (
+            executor_session(limit=len(executors), cookie_jar=aiohttp.DummyCookieJar())
+            if settings.CENTRAL_MODE else nullcontext()
+        ) as session:
+            tasks = [
+                asyncio.create_task(request(executor, key, validator_signature, signature=signature, session=session))
+                for executor in executors
+            ]
+            try:
+                timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                await asyncio.wait(tasks, timeout=timeout)
+            finally:
+                # No caller may keep using the shared session after it closes.
+                pending = [task for task in tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+        return tasks
 
     async def register_pubkey(
         self,
@@ -687,26 +739,14 @@ class ExecutorService:
         executors = await self.get_executors_for_validator(
             validator_hotkey, miner_hotkey, executor_id, host_keys=host_keys, node_accounts=node_accounts
         )
-        tasks = [
-            asyncio.create_task(
-                self.send_pubkey_to_executor(
-                    executor, pubkey.decode("utf-8"), validator_signature, nonce=nonce,
-                    miner_hotkey=miner_hotkey, validator_miner_signature=validator_miner_signature,
-                    owner_hotkey_signatures=owner_hotkey_signatures, deadline=deadline, refusals=refusals,
-                ),
-                name=f"{executor}.send_pubkey_to_executor",
-            )
-            for executor in executors
-        ]
-
-        # DAH-5734: answer by the deadline with the uploads that finished. Attempt 1 always gets its full 10 s, so a few
-        # dead executors could push the answer past the validator's 30 s and it then skipped the whole hotkey (4 Nov).
-        done, pending = set(), set()
-        if tasks:
-            done, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - time.monotonic()))
-        for task in pending:
-            task.cancel()
-        results = [task.result() for task in done if not task.exception() and task.result()]
+        upload = partial(
+            self.send_pubkey_to_executor, nonce=nonce, miner_hotkey=miner_hotkey,
+            validator_miner_signature=validator_miner_signature,
+            owner_hotkey_signatures=owner_hotkey_signatures, deadline=deadline, refusals=refusals,
+        )
+        tasks = await self._run_key_requests(executors, pubkey, validator_signature, upload, deadline)
+        pending = {task for task in tasks if task.cancelled()}
+        results = [task.result() for task in tasks if not task.cancelled() and not task.exception() and task.result()]
         for info in results:
             # no portal read here: the uploads can outlast the snapshot cache, and the reply must meet its deadline
             if isinstance(info, ExecutorSSHInfo):
@@ -760,15 +800,11 @@ class ExecutorService:
         executors = await self.get_executors_for_validator(validator_hotkey, miner_hotkey, executor_id)
         if not executors:
             raise LookupError(f"no executor found to remove the key from (executor_id={executor_id})")
-        tasks = [
-            asyncio.create_task(
-                self.remove_pubkey_from_executor(executor, pubkey.decode("utf-8"), validator_signature),
-                name=f"{executor}.remove_pubkey_from_executor",
-            )
-            for executor in executors
+        tasks = await self._run_key_requests(executors, pubkey, validator_signature, self.remove_pubkey_from_executor)
+        return [
+            str(executor.uuid) for executor, task in zip(executors, tasks)
+            if task.cancelled() or task.exception() or task.result() is not True
         ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        return [str(executor.uuid) for executor, removed in zip(executors, results) if removed is not True]
 
     async def get_pod_logs(
         self, validator_hotkey: str, miner_hotkey: str, executor_id: str, container_name: str

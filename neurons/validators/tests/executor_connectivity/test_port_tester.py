@@ -389,3 +389,17 @@ def test_a_reply_the_validator_has_not_read_yet_never_stalls_the_probe_process()
         os.close(req_w)
         os.close(rep_r)
         child.join(5)
+
+
+@pytest.mark.asyncio
+async def test_reply_reader_does_not_kill_an_already_exited_child(mocker):
+    tester = PortTester()
+    child = await asyncio.create_subprocess_exec("true", stdout=asyncio.subprocess.PIPE)
+    assert await child.wait() == 0
+    kill = mocker.spy(child, "kill")
+    tester._proc = child
+
+    await tester._read_replies(child)
+
+    kill.assert_not_called()
+    assert tester._proc is None
