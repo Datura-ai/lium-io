@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import orjson
@@ -6,6 +7,7 @@ import pytest
 from fakeredis.aioredis import FakeRedis
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.matrix_validation_service import ProofTiming
+from services.redis_service import RedisService, create_started_at_key
 from services.task.check_schedule import CheckName, Outcome, Reason, ScheduleObserver
 from services.task.checks.capability import CapabilityCheck
 from services.task.checks.port_connectivity import PortConnectivityCheck
@@ -13,6 +15,7 @@ from services.task.checks.port_count import PortCountCheck
 from services.task.checks.verifyx import VerifyXCheck
 from services.task.messages import (
     CapabilityMessages,
+    LiumdVerifyMessages,
     PortConnectivityMessages,
     PortCountMessages,
     VerifyXMessages,
@@ -26,12 +29,13 @@ from tests.test_port_connectivity_check import (
     DummyConnectivityService,
     DummyRedis,
 )
+from tests.test_verifyx_check import _run_ema_cycle
 
 
 @pytest.fixture
 def node():
     redis = DummyRedis()
-    redis.redis = FakeRedis()
+    redis.schedule_redis = FakeRedis()
     services = build_services(
         redis=redis, backend=DummyBackendService(),
         connectivity=DummyConnectivityService(success=True, verified_port_count=3),
@@ -89,7 +93,7 @@ async def test_missing_or_deferred_measurement_cannot_seed_a_pass(node):
     report = await ScheduleObserver().compare(node, events, ProofTiming(), 1)
 
     assert report == {}
-    assert await node.services.redis.redis.dbsize() == 0
+    assert await node.services.redis.schedule_redis.dbsize() == 0
 
 
 @pytest.mark.asyncio
@@ -153,7 +157,7 @@ async def test_busy_cycle_without_events_invalidates_an_idle_sample(node):
 async def test_stale_cycle_keeps_the_newer_snapshot(node):
     events = [event(node, VerifyXCheck, VerifyXMessages.VERIFY_SUCCESS)]
     observer = ScheduleObserver()
-    redis = node.services.redis.redis
+    redis = node.services.redis.schedule_redis
     await observer.compare(node, events, ProofTiming(), 5)
 
     report = await observer.compare(node, events, ProofTiming(), 2)
@@ -168,7 +172,7 @@ async def test_stale_cycle_keeps_the_newer_snapshot(node):
 async def test_observer_handles_unavailable_redis_outside_the_pipeline(node, caplog):
     events = [event(node, VerifyXCheck, VerifyXMessages.VERIFY_SUCCESS)]
     observer = ScheduleObserver()
-    node.services.redis.redis.get = AsyncMock(side_effect=TimeoutError)
+    node.services.redis.schedule_redis.mget = AsyncMock(side_effect=TimeoutError)
 
     observer.submit(node, events, ProofTiming(), 1)
     await asyncio.gather(*observer.pending)
@@ -210,22 +214,21 @@ async def test_background_observation_logs_redis_costs(node, caplog):
 
 
 @pytest.mark.asyncio
-async def test_express_rechecks_override_the_proposed_schedule(node):
-    observer = ScheduleObserver()
+async def test_unscored_express_run_cannot_seed_the_schedule(node):
+    express = node.model_copy(update={"deadline_monotonic": 123.0, "config": replace(node.config, first_pass=True)})
     events = [event(node, CapabilityCheck, CapabilityMessages.VERIFY_OK)]
-    await observer.compare(node, events, ProofTiming(True, 1), 1)
-    express = node.model_copy(update={"deadline_monotonic": 123.0})
 
-    report = await observer.compare(express, events, ProofTiming(True, 2), 2)
+    report = await ScheduleObserver().compare(express, events, ProofTiming(True, 2), 2)
 
-    assert report["checks"][CheckName.ALL_CARDS]["reason"] == Reason.EXPRESS
+    assert report == {}
+    assert await node.services.redis.schedule_redis.dbsize() == 0
 
 
 @pytest.mark.asyncio
 async def test_an_overlapping_writer_cannot_overwrite_the_newer_snapshot(node):
     observer = ScheduleObserver()
     events = [event(node, CapabilityCheck, CapabilityMessages.VERIFY_OK)]
-    redis = node.services.redis.redis
+    redis = node.services.redis.schedule_redis
     save = redis.eval
 
     async def finish_newer_cycle_first(*args):
@@ -237,5 +240,139 @@ async def test_an_overlapping_writer_cannot_overwrite_the_newer_snapshot(node):
     report = await observer.compare(node, events, ProofTiming(True, 1), 2)
     following = await observer.compare(node, events, ProofTiming(True, 1), 4)
 
-    assert not report["saved"]
+    assert report["stale"]
     assert following["checks"][CheckName.ALL_CARDS]["reason"] == Reason.RETRY
+
+
+@pytest.mark.asyncio
+async def test_missing_verifyx_reading_cannot_seed_reuse(node, context_factory):
+    incomplete = await _run_ema_cycle(context_factory, download="fast")
+    assert incomplete.passed
+    observer = ScheduleObserver()
+
+    first = await observer.compare(node, [incomplete.event], ProofTiming(), 1)
+    complete = event(node, VerifyXCheck, VerifyXMessages.VERIFY_SUCCESS)
+    following = await observer.compare(node, [complete], ProofTiming(), 2)
+
+    assert first["checks"][CheckName.VERIFYX]["actual"] == Outcome.UNKNOWN
+    assert following["checks"][CheckName.VERIFYX]["reason"] == Reason.RETRY
+
+
+def test_observer_does_not_borrow_a_scoring_connection():
+    service = RedisService()
+    assert service.schedule_redis.connection_pool is not service.redis.connection_pool
+    assert service.schedule_redis.connection_pool.max_connections == 4
+
+
+@pytest.mark.asyncio
+async def test_short_rental_between_two_idle_observations_invalidates_the_proof(node):
+    observer = ScheduleObserver()
+    events = [event(node, CapabilityCheck, CapabilityMessages.VERIFY_OK)]
+    await observer.compare(node, events, ProofTiming(True, 1), 1000)
+    stamp = create_started_at_key(node.miner_hotkey, node.executor.uuid)
+    await node.services.redis.schedule_redis.set(stamp, "1.5")
+
+    after = await observer.compare(node, events, ProofTiming(True, 1), 2000)
+    following = await observer.compare(node, events, ProofTiming(True, 1), 3000)
+
+    assert after["checks"][CheckName.ALL_CARDS]["reason"] == Reason.RENTAL
+    assert following["checks"][CheckName.ALL_CARDS]["reason"] == Reason.REUSE
+
+
+@pytest.mark.asyncio
+async def test_first_miss_does_not_hide_a_definitive_port_count_failure(node):
+    node.state.specs["port_verify_first_miss"] = True
+    events = [
+        event(node, PortConnectivityCheck, PortConnectivityMessages.VERIFY_OK),
+        event(node, PortCountCheck, PortCountMessages.INSUFFICIENT_PORTS),
+    ]
+
+    report = await ScheduleObserver().compare(node, events, ProofTiming(), 1)
+
+    assert report["checks"][CheckName.PORTS]["actual"] == Outcome.FAIL
+
+
+@pytest.mark.asyncio
+async def test_liumd_error_before_capability_invalidates_previous_proof(node):
+    observer = ScheduleObserver()
+    events = [event(node, CapabilityCheck, CapabilityMessages.VERIFY_OK)]
+    await observer.compare(node, events, ProofTiming(True, 1), 1)
+    failure = render_message(LiumdVerifyMessages.ENFORCE_FAILED, ctx=node, check_id="executor.liumd_enforce")
+
+    await observer.compare(node, [failure], ProofTiming(), 2)
+    following = await observer.compare(node, events, ProofTiming(True, 1), 3)
+
+    assert following["checks"][CheckName.ALL_CARDS]["reason"] == Reason.RETRY
+
+
+@pytest.mark.asyncio
+async def test_newer_writer_rechecks_an_older_write_that_won_the_race(node):
+    observer = ScheduleObserver()
+    events = [event(node, CapabilityCheck, CapabilityMessages.VERIFY_OK)]
+    redis = node.services.redis.schedule_redis
+    save = redis.eval
+
+    async def finish_older_cycle_first(*args):
+        redis.eval = save
+        await observer.compare(node, events, ProofTiming(True, 5), 1)
+        return await save(*args)
+
+    redis.eval = finish_older_cycle_first
+    failed = [event(node, CapabilityCheck, CapabilityMessages.VERIFY_FAILED)]
+    report = await observer.compare(node, failed, ProofTiming(True, 1), 2)
+    following = await observer.compare(node, events, ProofTiming(True, 1), 3)
+
+    assert report["saved"]
+    assert following["checks"][CheckName.ALL_CARDS]["reason"] == Reason.RETRY
+
+
+@pytest.mark.asyncio
+async def test_combined_liumd_verifyx_keeps_the_outcome_without_a_fake_duration(node):
+    local = node.model_copy(update={"state": replace(node.state, liumd_verifyx=object())})
+    events = [event(local, VerifyXCheck, VerifyXMessages.VERIFY_SUCCESS)]
+
+    report = await ScheduleObserver().compare(local, events, ProofTiming(), 1)
+
+    verifyx = report["checks"][CheckName.VERIFYX]
+    assert verifyx["actual"] == Outcome.PASS
+    assert verifyx["elapsed_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_retry_emitted_as_an_extra_event_does_not_report_partial_time(node):
+    first = event(node, VerifyXCheck, VerifyXMessages.VERIFY_SUCCESS)
+    first.what_we_saw["cold_sample_retry"] = "pending"
+    retry = event(node, VerifyXCheck, VerifyXMessages.VERIFY_FAILED)
+    retry.context.pop("execution_time_ms")
+
+    report = await ScheduleObserver().compare(node, [first, retry], ProofTiming(), 1)
+
+    verifyx = report["checks"][CheckName.VERIFYX]
+    assert verifyx["actual"] == Outcome.FAIL
+    assert verifyx["elapsed_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_busy_cycle_does_not_rewrite_an_existing_busy_snapshot(node):
+    observer = ScheduleObserver()
+    busy = node.model_copy(update={"rented": True})
+    await observer.compare(busy, [], ProofTiming(), 1)
+    redis = node.services.redis.schedule_redis
+    redis.eval = AsyncMock()
+
+    await observer.compare(busy, [], ProofTiming(), 2)
+
+    redis.eval.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_probe_precedes_first_miss_when_count_is_available(node):
+    node.state.specs["port_verify_first_miss"] = True
+    events = [
+        event(node, PortConnectivityCheck, PortConnectivityMessages.VERIFY_FAILED),
+        event(node, PortCountCheck, PortCountMessages.PORT_COUNT_RECORDED),
+    ]
+
+    report = await ScheduleObserver().compare(node, events, ProofTiming(), 1)
+
+    assert report["checks"][CheckName.PORTS]["actual"] == Outcome.FAIL

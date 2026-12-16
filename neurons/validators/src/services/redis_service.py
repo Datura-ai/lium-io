@@ -306,6 +306,7 @@ def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
 # Bounding the pool makes a burst QUEUE on an existing connection instead of opening a new one, and
 # the retry rides out a blip that lasts less than a second.
 REDIS_MAX_CONNECTIONS = 64
+SCHEDULE_MAX_CONNECTIONS = 4
 # Subscriptions get their own small pool. `pubsub.listen()` is a BLOCKING read on channels that are
 # idle most of the time, and redis-py falls back to the connection's socket_timeout when the caller
 # passes no deadline — so a subscription sharing the command pool is torn down after
@@ -536,6 +537,10 @@ class RedisService:
                 retry=Retry(ExponentialBackoff(cap=1.0, base=0.1), REDIS_RETRY_ATTEMPTS),
                 retry_on_error=[redis.exceptions.ConnectionError, redis.exceptions.TimeoutError],
             )
+        )
+        # Observations must never queue scoring or publication behind their Redis calls.
+        self.schedule_redis = aioredis.Redis.from_url(
+            settings.get_redis_connection_url(), max_connections=SCHEDULE_MAX_CONNECTIONS
         )
         self.pubsub_redis = aioredis.Redis(
             connection_pool=aioredis.BlockingConnectionPool.from_url(

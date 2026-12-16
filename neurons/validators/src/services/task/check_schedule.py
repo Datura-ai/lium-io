@@ -10,6 +10,7 @@ from hashlib import sha256
 import orjson
 from core.log_message import _m
 from services.matrix_validation_service import ProofTiming
+from services.redis_service import SCHEDULE_MAX_CONNECTIONS, create_started_at_key
 
 from .checks.capability import CapabilityCheck
 from .checks.port_connectivity import PortConnectivityCheck
@@ -18,8 +19,10 @@ from .checks.rental_owner import rental_of_this_node
 from .checks.verifyx import VerifyXCheck
 from .messages import (
     CapabilityMessages,
+    LiumdVerifyMessages,
     PortConnectivityMessages,
     PortCountMessages,
+    TenantEnforcementMessages,
     VerifyXMessages,
 )
 from .models import ValidationEvent
@@ -46,7 +49,6 @@ class Reason(StrEnum):
     RETRY = "retry"
     EXPIRED = "expired"
     RENTAL = "rental"
-    EXPRESS = "express"
     REUSE = "reuse"
 
 
@@ -55,7 +57,7 @@ class Measurement:
     name: CheckName
     target: str
     outcome: Outcome
-    elapsed_ms: int
+    elapsed_ms: int | None
 
 
 @dataclass(frozen=True)
@@ -113,15 +115,15 @@ def fingerprint(*values: object) -> str:
 
 
 def port_outcome(probe: ValidationEvent, count: ValidationEvent | None, ctx: Context) -> Outcome:
-    if ctx.state.specs.get("port_verify_first_miss") or ctx.state.port_probe_connection_lost:
+    if ctx.state.port_probe_connection_lost or count is None:
         return Outcome.UNKNOWN
+    if count.reason_code != PortCountMessages.PORT_COUNT_RECORDED.reason or count.what_we_saw.get("listing_hidden"):
+        return Outcome.FAIL
     if probe.reason_code == PortConnectivityMessages.VERIFY_FAILED.reason:
         return Outcome.FAIL
-    if count is None:
+    if ctx.state.specs.get("port_verify_first_miss"):
         return Outcome.UNKNOWN
-    if count.reason_code == PortCountMessages.PORT_COUNT_RECORDED.reason and not count.what_we_saw.get("listing_hidden"):
-        return Outcome.PASS
-    return Outcome.FAIL
+    return Outcome.PASS
 
 
 def port_measurement(ctx: Context, events: dict[str, ValidationEvent]) -> Measurement | None:
@@ -138,21 +140,28 @@ def port_measurement(ctx: Context, events: dict[str, ValidationEvent]) -> Measur
     return Measurement(CheckName.PORTS, target, outcome, probe.context["execution_time_ms"])
 
 
+def verifyx_elapsed_ms(ctx: Context, readings: list[ValidationEvent]) -> int | None:
+    # A combined liumd run or a retry emitted as an extra event has no separate timing.
+    if ctx.state.liumd_verifyx is not None or any("execution_time_ms" not in r.context for r in readings):
+        return None
+    return sum(reading.context["execution_time_ms"] for reading in readings)
+
+
 def verifyx_measurement(ctx: Context, events: list[ValidationEvent]) -> Measurement | None:
-    # The liumd consumer's duration does not include its remote run.
     readings = [event for event in events if event.check_id == VerifyXCheck.check_id]
-    if not readings or ctx.state.liumd_verifyx is not None:
+    if not readings:
         return None
     verify = readings[-1]
     if verify.what_we_saw.get("cold_sample_retry") == "pending" or ctx.state.verifyx_cold_retry:
         outcome = Outcome.UNKNOWN
     elif verify.reason_code == VerifyXMessages.VERIFY_SUCCESS.reason:
-        outcome = Outcome.PASS
+        # The gate can pass on a previous EMA without a fresh reading.
+        outcome = Outcome.UNKNOWN if verify.what_we_saw.get("unavailable_speed_readings") else Outcome.PASS
     elif verify.reason_code.startswith("VERIFYX_FAILED"):
         outcome = Outcome.FAIL
     else:
         return None
-    elapsed = sum(reading.context.get("execution_time_ms", 0) for reading in readings)
+    elapsed = verifyx_elapsed_ms(ctx, readings)
     return Measurement(CheckName.VERIFYX, fingerprint(ctx.executor.address, ctx.state.gpu_uuids), outcome, elapsed)
 
 
@@ -180,7 +189,7 @@ return 1
 class ScheduleObserver:
     def __init__(self):
         self.pending: set[asyncio.Task] = set()
-        self.slots = asyncio.Semaphore(4)
+        self.slots = asyncio.Semaphore(SCHEDULE_MAX_CONNECTIONS)
 
     def submit(self, ctx: Context, events: list[ValidationEvent], proof: ProofTiming, started_ms: int) -> None:
         # Do not queue unbounded work or wait for Redis on an executor's deadline.
@@ -211,51 +220,76 @@ class ScheduleObserver:
         if rentals is None or ctx.config.first_pass:
             return {}
         rental = rental_of_this_node(ctx)
-        busy = ctx.rented or bool(rental and rental.pods) or bool(rentals.get_filler_container(ctx.executor.uuid))
+        reasons = {event.reason_code for event in events}
+        busy = (
+            ctx.rented or bool(rental and rental.pods) or bool(rentals.get_filler_container(ctx.executor.uuid))
+            or TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason in reasons
+        )
         by_check = {event.check_id: event for event in events}
         capability = by_check.get(CapabilityCheck.check_id)
-        invalidate = capability is not None and capability.reason_code != CapabilityMessages.VERIFY_OK.reason
+        invalidate = LiumdVerifyMessages.ENFORCE_FAILED.reason in reasons or (
+            capability is not None and capability.reason_code != CapabilityMessages.VERIFY_OK.reason
+        )
         samples = [] if busy else [
             port_measurement(ctx, by_check), verifyx_measurement(ctx, events), proof_measurement(ctx, proof)
         ]
         if not any(samples) and not busy and not invalidate:
             return {}
-        key = f"validator:schedule:v1:{ctx.miner_hotkey}:{ctx.executor.uuid}"
-        redis = ctx.services.redis.redis
-        started = time.perf_counter()
-        raw = await redis.get(key)
-        read_ms = elapsed_ms(started)
-        stored = orjson.loads(raw) if raw else {}
-        if stored.get("started_ms", 0) >= now:
-            return {"stale": True}
-        snapshots = {} if busy else stored.get("checks", {})
-        override = Reason.RENTAL if stored.get("busy") else None
-        if ctx.deadline_monotonic is not None:
-            override = Reason.EXPRESS
-        cycle = Cycle(now, override, invalidate)
-        report = cycle.simulate(snapshots, samples)
-        encoded = orjson.dumps({"started_ms": now, "busy": busy, "checks": snapshots})
-        started = time.perf_counter()
-        saved = await redis.eval(_SAVE, 1, key, raw or b"", encoded)
-        return {
-            "checks": report, "busy": busy, "saved": bool(saved), "snapshot_bytes": len(encoded),
-            "read_ms": read_ms, "write_ms": elapsed_ms(started), "gpu_count": ctx.state.gpu_count,
-        }
+        cycle = Cycle(now, busy, invalidate, list(filter(None, samples)))
+        return await cycle.save(ctx)
 
 
 @dataclass(frozen=True)
 class Cycle:
     started_ms: int
-    override: Reason | None
+    busy: bool
     invalidate_proof: bool
+    samples: list[Measurement]
 
-    def simulate(self, snapshots: dict, samples: list[Measurement | None]) -> dict:
+    async def save(self, ctx: Context) -> dict:
+        # A faster older writer can win the first race. Recalculate once against its snapshot.
+        key = f"validator:schedule:v1:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        stamp_key = create_started_at_key(ctx.miner_hotkey, ctx.executor.uuid)
+        redis = ctx.services.redis.schedule_redis
+        read_ms = write_ms = 0.0
+        for _ in range(2):
+            started = time.perf_counter()
+            raw, stamp = await redis.mget(key, stamp_key)
+            read_ms += elapsed_ms(started)
+            stored = orjson.loads(raw) if raw else {}
+            if stored.get("started_ms", 0) >= self.started_ms:
+                return {"stale": True}
+            if self.busy and stored.get("busy"):
+                return {}
+            encoded, report = self.update(stored, float(stamp or 0) * 1000)
+            started = time.perf_counter()
+            saved = await redis.eval(_SAVE, 1, key, raw or b"", encoded)
+            write_ms += elapsed_ms(started)
+            if saved:
+                break
+        return {
+            "checks": report, "busy": self.busy, "saved": bool(saved), "snapshot_bytes": len(encoded),
+            "read_ms": read_ms, "write_ms": write_ms, "gpu_count": ctx.state.gpu_count,
+        }
+
+    def update(self, stored: dict, rental_ms: float) -> tuple[bytes, dict]:
+        # A create stamp survives short rentals that neither rented list saw.
+        after_rental = stored.get("busy") or rental_ms > stored.get("started_ms", 0)
+        snapshots = {} if self.busy or after_rental else stored.get("checks", {})
+        report = self.simulate(snapshots, after_rental)
+        interrupted = self.busy or rental_ms > self.started_ms
+        encoded = orjson.dumps({
+            "started_ms": self.started_ms, "busy": interrupted, "checks": {} if interrupted else snapshots
+        })
+        return encoded, report
+
+    def simulate(self, snapshots: dict, after_rental: bool) -> dict:
         # An unsuccessful primary requires another proof even if the full proof passed or was absent.
         report = {}
-        for sample in filter(None, samples):
+        for sample in self.samples:
             saved = snapshots.get(sample.name)
             previous = Snapshot(**saved) if saved else None
-            reason = self.override or SCHEDULES[sample.name].reason(previous, sample.target, self.started_ms)
+            reason = Reason.RENTAL if after_rental else SCHEDULES[sample.name].reason(previous, sample.target, self.started_ms)
             snapshot = next_snapshot(previous, sample, self.started_ms, reason)
             snapshots[sample.name.value] = asdict(snapshot)
             report[sample.name.value] = {
