@@ -11,7 +11,7 @@ from typing import Any
 import orjson
 import redis.exceptions
 
-from core.utils import _m
+from core.log_message import StructuredLogger
 from services.redis_service import create_started_at_key
 
 from .check_schedule import (
@@ -126,19 +126,12 @@ class CheckRunner:
             return actual
 
     def _log(self, ctx: Context, check_id: str, decision: Decision, **fields: Any) -> None:
-        logger.info(
-            _m(
-                "Check schedule",
-                extra={
-                    "pipeline_id": ctx.pipeline_id,
-                    "executor_uuid": ctx.executor.uuid,
-                    "job_batch_id": ctx.config.job_batch_id,
-                    "check_id": check_id,
-                    "action": decision.action,
-                    "reason": decision.reason,
-                    "observe_only": self.observe_only,
-                    "gpu_count": ctx.state.gpu_count,
-                    **fields,
-                },
-            )
+        StructuredLogger(logger, ctx.default_extra).info(
+            "Check schedule",
+            pipeline_id=ctx.pipeline_id,
+            check_id=check_id,
+            action=decision.action,
+            reason=decision.reason,
+            gpu_count=ctx.state.gpu_count,
+            **fields,
         )
