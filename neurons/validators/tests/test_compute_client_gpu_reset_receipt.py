@@ -101,22 +101,13 @@ async def test_the_receipt_drops_the_kept_answer_after_the_answer_window(client)
 
     assert await redis.smembers("kept_reset_answers:pod") == set()
     client.get_miner_axon_info.assert_not_awaited()
-    redis.now += 901
-    assert await kept_answer(client) is None
-
-
-@pytest.mark.asyncio
-async def test_a_resend_handled_after_the_receipt_replays_and_never_resets_again(client):
-    # lio#2733 review at 1bcf880: a resend already on its way (another socket's after a takeover) lands after the
-    # receipt; with the record deleted it found no claim and ran the reset a second time
-    await client.miner_driver(reset())
-    await client.miner_driver(GpuResetResultReceipt(**POD, reset_command_id="reset"))
-
     await client.miner_driver(reset())
 
     assert client.container_service.handle_container.await_count == 1
     response = client.container_service.handle_container.return_value
     assert client.message_queue == [response, response]
+    redis.now += 901
+    assert await kept_answer(client) is None
 
 
 @pytest.mark.asyncio
@@ -574,3 +565,16 @@ async def test_a_backend_that_sends_no_list_leaves_the_kept_answer(client):
     client.container_service.redis_service.redis.now += 10 * 900
 
     assert await kept_answer(client) is not None
+
+
+@pytest.mark.asyncio
+async def test_interrupted_stopped_pod_replays_recorded_outcome(client):
+    await cut_off(client, reset().model_dump_json())
+    service = client.container_service.redis_service
+    await service.set("reset_progress:reset", json.dumps([dict(index=0, uuid="GPU-1", result="reset")]))
+    client.container_service.handle_container.side_effect = host_shows(False)
+    await client.check_interrupted_resets()
+    await checks_done(client)
+    [answer] = client.message_queue
+    assert answer.pod_stopped and answer.stopped_by_reset and not answer.container_restarted
+    assert [gpu.uuid for gpu in answer.gpus] == ["GPU-1"]

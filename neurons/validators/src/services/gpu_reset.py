@@ -939,6 +939,7 @@ async def reset_pod_gpus(
     local_volume_path: str | None = None,
     settle_seconds: float = 2.0,
     keep_waiting: Callable[[], bool] = lambda: False,
+    save_progress: Callable[[GpuResetReport], Awaitable[None]] | None = None,
 ) -> GpuResetReport:
     """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
     started once it ends (False once anything else waits on the pod, such as its delete)."""
@@ -1046,6 +1047,8 @@ async def reset_pod_gpus(
             stop_failed = True
             raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, f"docker stop failed: {_tail(stopped.stderr)}")
         report.pod_stopped = True
+        if save_progress:
+            await save_progress(report)
         # docker stop killed every process of the pod: anything still on the targets is someone else's,
         # except a probe of the validator's own session (as in the precheck)
         own_cgroup = await _own_cgroup(runner)
@@ -1149,6 +1152,8 @@ async def reset_pod_gpus(
             # the latch cure is no reset: the report stays not ok (each GPU reads latch_cleared, never reset)
             if report.gpus and all(gpu.result == "latch_cleared" for gpu in report.gpus):
                 notes.append("only the latch clear ran")
+        if save_progress:
+            await save_progress(report)
     except GpuResetRefused as refused:
         report.error_code = refused.code
         notes.append(refused.detail)
@@ -1295,17 +1300,14 @@ async def renter_gpu_reset_in_progress(redis, miner_hotkey: str, executor_id: st
     return any(pod_id is None or mark.get("pod_id") == pod_id for mark in marks)
 
 
-async def renter_gpu_reset_recent_mark(redis, miner_hotkey: str, executor_id: str) -> RecentGpuReset | None:
-    """The node's mark of a renter reset that ended within RECENT_RENTER_GPU_RESET_SECONDS; a Redis error (or
-    anything but a mark) is none, so the checks run."""
+async def renter_gpu_reset_recent_marks(redis, miner_hotkey: str, executor_id: str) -> list[RecentGpuReset]:
     try:
-        mark = await redis.gpu_reset_recent(miner_hotkey, executor_id)
+        marks = await redis.recent_gpu_resets(miner_hotkey, executor_id)
     except Exception:
-        return None
-    return mark if isinstance(mark, RecentGpuReset) else None
+        return []
+    return marks if isinstance(marks, list) else []
 
 
 async def renter_gpu_reset_recent(redis, miner_hotkey: str, executor_id: str, pod_id: str | None = None) -> bool:
-    """True on a readable recent-reset mark on the node, or on that pod when pod_id is given."""
-    mark = await renter_gpu_reset_recent_mark(redis, miner_hotkey, executor_id)
-    return mark is not None and pod_id in (None, mark.pod_id)
+    marks = await renter_gpu_reset_recent_marks(redis, miner_hotkey, executor_id)
+    return any(pod_id in (None, mark.pod_id) for mark in marks)

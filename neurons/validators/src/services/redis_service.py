@@ -1425,7 +1425,17 @@ class RedisService:
             if not created:
                 await self.release_pending_pod_ports(executor_id, pod_id)
 
-    async def accept_create_dispatch(self, pod_id: str, command_id: str, accepted_ns: int) -> None:
+    async def unstarted_reboots(self) -> list[str]:
+        replies = []
+        async for key in self.redis.scan_iter(match="unstarted_reboot:*", count=100):
+            raw = await self.redis.get(key)
+            if raw:
+                replies.append(raw)
+        return replies
+
+    async def accept_create_dispatch(
+        self, pod_id: str, command_id: str, accepted_ns: int, reboot_failure: str | None = None
+    ) -> None:
         """Records a create the backend sent, placed by `accepted_ns`, the time the receive loop took its message: the
         latest acceptance is the pod's current dispatch, however late its record lands (a write retried after a Redis
         error cannot put an older dispatch above a newer one). A command id seen before (a redelivery) keeps its
@@ -1436,9 +1446,12 @@ class RedisService:
                 try:
                     await pipe.watch(key)
                     order = _dispatch_order(await pipe.get(key))
-                    if command_id not in (e[0] for e in order):
+                    first = command_id not in (e[0] for e in order)
+                    if first:
                         order = sorted([*order, [command_id, accepted_ns]], key=lambda e: e[1])
                     pipe.multi()
+                    if first and reboot_failure:
+                        pipe.set(f"unstarted_reboot:{command_id}", reboot_failure, ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
                     pipe.set(key, json.dumps(order[-CREATE_DISPATCH_ORDER_KEPT:]), ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
                     await pipe.execute()
                     return
@@ -1795,9 +1808,24 @@ class RedisService:
     async def mark_gpu_reset_recent(
         self, miner_hotkey: str, executor_id: str, pod_id: str, gpu_uuids: list[str], seconds: int
     ) -> None:
-        # ponytail: one pod per node; a second pod's reset in the same window replaces the first
         mark = RecentGpuReset(pod_id=pod_id, gpu_uuids=gpu_uuids)
-        await self.set(f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}", mark.model_dump_json(), ex=seconds)
+        key = f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}"
+        # Keep the last mark readable by older validators. Each member has its own deadline.
+        now = time.time()
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.set(key, mark.model_dump_json(), ex=seconds)
+            pipe.zremrangebyscore(key + ":window", "-inf", now)
+            pipe.zadd(key + ":window", {mark.model_dump_json(): now + seconds})
+            pipe.expire(key + ":window", seconds)
+            await pipe.execute()
+
+    async def recent_gpu_resets(self, miner_hotkey: str, executor_id: str) -> list[RecentGpuReset]:
+        key = f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}:window"
+        values = await self.redis.zrangebyscore(key, f"({time.time()}", "+inf")
+        if values:
+            return [RecentGpuReset.model_validate_json(value) for value in values]
+        legacy = await self.gpu_reset_recent(miner_hotkey, executor_id)
+        return [legacy] if legacy else []
 
     async def gpu_reset_recent(self, miner_hotkey: str, executor_id: str) -> RecentGpuReset | None:
         """The node's renter GPU reset that ended within the mark's TTL, if any."""

@@ -2163,3 +2163,19 @@ async def test_the_drain_waits_for_a_delayed_hand_back_write() -> None:
 
     assert "pod-1" in await redis_service.inflight_backend_creates()  # written before the exit
     await receiving
+
+
+@pytest.mark.asyncio
+async def test_reboot_accepted_before_claim_is_settled_by_restart():
+    service = _redis_service()
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    assert await _client(service)._accept_create_dispatch(reboot, 1)
+    restarted = _client(service)
+    await restarted.fail_creates_cut_off_by_restart()
+    [failure] = restarted.message_queue
+    assert failure.command_id == reboot.command_id
+    assert failure.failure_step == "validator_restarted"
+    await service.accept_create_dispatch(reboot.pod_id, "newer", 2)
+    newer = _client(service)
+    await newer.fail_creates_cut_off_by_restart()
+    assert not newer.message_queue

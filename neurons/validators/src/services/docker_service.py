@@ -18097,8 +18097,16 @@ class DockerService:
                     # a pod this start brought up
                     raise GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, str(refused)) from refused
 
+            async def save_progress(progress: GpuResetReport) -> None:
+                await self.redis_service.set(
+                    f"reset_progress:{payload.command_id}",
+                    json.dumps([gpu.model_dump(mode="json") for gpu in progress.gpus]),
+                    ex=7 * 86400,
+                )
+
             return await reset_pod_gpus(
                 runner,
+                save_progress=save_progress if payload.answer_until_receipt and payload.command_id else None,
                 container_name=payload.container_name,
                 pod_gpu_uuids=payload.gpu_uuids,
                 gpu_indices=payload.gpu_indices,
@@ -18157,10 +18165,22 @@ class DockerService:
                 return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
             # a run cut off between its start and its remount leaves the pod up without its encrypted mount: never
             # answered as restarted; the start's pending half-started stop puts it down and the next check reads that
-            if running and await self._holds_its_encrypted_mount(
-                executor_info, private_key, payload.container_name, payload.local_volume_path or ""
-            ) not in (0, 2):
-                return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
+            if running:
+                path = payload.local_volume_path or ""
+                mount = await self._holds_its_encrypted_mount(executor_info, private_key, payload.container_name, path)
+                if mount == 1:
+                    async with self.rental_docker_client_factory.connect(
+                        executor_info=executor_info, private_key=private_key
+                    ) as client:
+                        identity = await client.container_identity(container_name=payload.container_name)
+                    if identity:
+                        recorded = (payload.container_name, identity, datetime.now(timezone.utc).isoformat(), path)
+                        await self._mark_half_started_stop_pending(executor_info, payload.pod_id, recorded, default_extra)
+                        self._stop_half_started_container_later(
+                            executor_info, private_key, recorded, payload.pod_id, default_extra
+                        )
+                if mount not in (0, 2):
+                    return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
             # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
             try:

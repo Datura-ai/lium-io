@@ -869,7 +869,7 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
     )
 
 
-async def _check_interrupted(state, mount=0, service=None, gpu_uuids=None, request_id="r1", **connect):
+async def _check_interrupted(state, mount=0, service=None, docker=None, gpu_uuids=None, request_id="r1", **connect):
     payload = ResetPodGpuRequest(
         miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=gpu_uuids or ["GPU-1"], request_id=request_id
     )
@@ -882,7 +882,7 @@ async def _check_interrupted(state, mount=0, service=None, gpu_uuids=None, reque
             patch("services.docker_service.interrupted_reset_state", state), \
             patch.object(DockerService, "_holds_its_encrypted_mount", AsyncMock(return_value=mount)), \
             patch("services.docker_service.reset_pod_gpus", reset):
-        result = await _reset_service(service or _redis_service()).check_interrupted_reset(
+        result = await (docker or _reset_service(service or _redis_service())).check_interrupted_reset(
             payload, executor_info, MagicMock(), "encrypted"
         )
     reset.assert_not_awaited()
@@ -1810,3 +1810,33 @@ async def test_interrupted_check_keeps_recorded_gpu_list():
     assert result == ResetRunCheck(container_running=False)
     recent = await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)
     assert recent.gpu_uuids == H200_UUIDS
+
+
+@pytest.mark.asyncio
+async def test_two_recent_resets_cover_their_own_missing_cards(context_factory):
+    service = _redis_service()
+    await _scored_on_all_eight(context_factory, service)
+    await service.mark_gpu_reset_recent(RENTAL_OWNER, EXECUTOR, POD_ID, H200_UUIDS[:4], 60)
+    await service.mark_gpu_reset_recent(RENTAL_OWNER, EXECUTOR, "other", H200_UUIDS[4:], 60)
+    assert await renter_gpu_reset_recent(service, RENTAL_OWNER, EXECUTOR, POD_ID)
+    _, event, _, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
+    assert event.reason_code == Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mount", [1, None])
+async def test_only_confirmed_missing_mount_queues_fenced_stop(mount):
+    docker = _reset_service(_redis_service())
+    docker.rental_docker_client_factory = MagicMock()
+    client = docker.rental_docker_client_factory.connect.return_value.__aenter__.return_value
+    client.container_identity = AsyncMock(return_value="id@started")
+    docker._mark_half_started_stop_pending = AsyncMock()
+    docker._stop_half_started_container_later = MagicMock()
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    assert await _check_interrupted(AsyncMock(return_value=True), mount=mount, docker=docker, return_value=connection) is None
+    if mount == 1:
+        assert docker._mark_half_started_stop_pending.await_args.args[2][1] == "id@started"
+        docker._stop_half_started_container_later.assert_called_once()
+    else:
+        docker._mark_half_started_stop_pending.assert_not_awaited()
+        docker._stop_half_started_container_later.assert_not_called()

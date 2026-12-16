@@ -2359,3 +2359,17 @@ async def test_interrupted_missing_container_requires_the_exact_name(name, expec
     missing = f"Error: No such object: {name}"
     state, _ = await _interrupted_state(InterruptedRunHost(statuses=(missing, missing)))
     assert state is expected
+
+
+@pytest.mark.asyncio
+async def test_stop_and_gpu_outcomes_are_saved_before_start():
+    snapshots = []
+
+    async def save(report):
+        snapshots.append((report.pod_stopped, len(report.gpus)))
+
+    async def start():
+        assert snapshots == [(True, 0), (True, 2)]
+
+    report, _ = await _reset(FakeHost(), start=start, save_progress=save)
+    assert report.container_restarted

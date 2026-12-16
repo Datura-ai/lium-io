@@ -767,8 +767,11 @@ class ComputeClient:
                         if getattr(log_to_send, "failure_step", None) == CREATE_CUT_OFF_BY_RESTART_STEP:
                             # kept until now so a second restart before the send reports it again;
                             # only the interrupted creates' own records, never a retry's newer one
-                            for create_id in self._restart_reported_create_ids.pop(log_to_send.pod_id, ()):
-                                await self._retire_backend_create_record(log_to_send.pod_id, create_id)
+                            if log_to_send.command_id:
+                                await self.container_service.redis_service.delete(f"unstarted_reboot:{log_to_send.command_id}")
+                            else:
+                                for create_id in self._restart_reported_create_ids.pop(log_to_send.pod_id, ()):
+                                    await self._retire_backend_create_record(log_to_send.pod_id, create_id)
                     except Exception as exc:
                         if isinstance(exc, FrameTooBig):
                             # checked before the send: requeued, it went first on every reconnect and closed each new
@@ -1258,6 +1261,10 @@ class ComputeClient:
                 )
                 return None
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+        if isinstance(job_request, ContainerCreateRequest):
+            await self._until_stored(
+                f"retire accepted reboot {command_id}", lambda: redis_service.delete(f"unstarted_reboot:{command_id}")
+            )
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
         # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
@@ -1362,6 +1369,10 @@ class ComputeClient:
                 break
             logger.info(_m("Interrupted GPU reset not confirmed ended on the host: checked again", extra=extra))
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+        # Only a confirmed stop writes progress. A running host alone cannot prove a restart.
+        progress = await self._until_stored(
+            f"read reset progress {command_id}", lambda: redis_service.get(f"reset_progress:{command_id}")
+        )
         answer = PodGpuResetResult(
             miner_hotkey=request.miner_hotkey,
             executor_id=request.executor_id,
@@ -1371,11 +1382,13 @@ class ComputeClient:
             ok=False,
             # the code an old validator and the backend already read as "the reset's effect on the pod is not known"
             error_code=GpuResetErrorCode.ExecutorUnreachable,
-            # never confirmed: the run may have ended before its stop, so a running container proves no restart
-            container_restarted=False,
+            # A confirmed stop followed by a running host proves a restart.
+            container_restarted=progress is not None and result.container_running,
             detail="interrupted by a validator restart and not run again; the container is now "
             + ("running" if result.container_running else "stopped"),
-            pod_stopped=None,
+            pod_stopped=True if progress is not None else None,
+            stopped_by_reset=progress is not None,
+            gpus=json.loads(progress) if progress is not None else [],
         ).model_dump_json()
         stored = await self._until_stored(
             f"answer interrupted reset {command_id}", lambda: redis_service.answer_cut_off_reset(command_id, answer)
@@ -1548,9 +1561,20 @@ class ComputeClient:
         """lium-io#1952: placed by the time its message was taken, before the create runs, so an older dispatch delayed
         on its way to its mark can neither drop nor overwrite a newer one's saved success. False when Redis failed."""
         try:
-            await self.container_service.redis_service.accept_create_dispatch(
-                job_request.pod_id, job_request.command_id, accepted_ns
-            )
+            service = self.container_service.redis_service
+            args = (job_request.pod_id, job_request.command_id, accepted_ns)
+            if job_request.local_volume or job_request.pod_id in await service.rented_pod_ids():
+                # Persist only the command-bound failure, never the create payload.
+                failure = FailedContainerRequest(
+                    miner_hotkey=job_request.miner_hotkey, executor_id=job_request.executor_id,
+                    pod_id=job_request.pod_id, workload_kind=job_request.workload_kind,
+                    command_id=job_request.command_id, failure_step=CREATE_CUT_OFF_BY_RESTART_STEP,
+                    error_code=FailedContainerErrorCodes.ExceptionError,
+                    msg="The validator restarted before the reboot began. Please try again.",
+                )
+                await service.accept_create_dispatch(*args, reboot_failure=failure.model_dump_json())
+            else:
+                await service.accept_create_dispatch(*args)
             return True
         except Exception as exc:
             logger.warning(
@@ -1876,6 +1900,12 @@ class ComputeClient:
         resumed MAX_CREATE_RESUMES times is reported failed, which frees the node. Every one's flag is cleared.
         Reports are queued only once the whole sweep succeeded, so a retried sweep never sends one twice."""
         redis_service = self.container_service.redis_service
+        reboots = []
+        for raw in await redis_service.unstarted_reboots():
+            failure = FailedContainerRequest.model_validate_json(raw)
+            if (await redis_service.current_create_dispatch(failure.pod_id) == failure.command_id
+                    and await redis_service.get_backend_command(failure.command_id) is None):
+                reboots.append(failure)
         creates = await redis_service.inflight_backend_creates()
         unacked = await redis_service.unacked_container_created() if creates else {}
         rented_pod_ids = await redis_service.rented_pod_ids() if creates else frozenset()
@@ -1945,6 +1975,8 @@ class ComputeClient:
                 create,
             ))
         # pod id -> the interrupted creates' ids, retired once the pod's report is sent
+        for failure in reboots:
+            self.message_queue.append(failure)
         self._restart_reported_create_ids = reported_create_ids
         for report, create in reports:
             self.message_queue.append(report)
