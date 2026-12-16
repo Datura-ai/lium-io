@@ -1,5 +1,6 @@
 import asyncio
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -274,6 +275,10 @@ def _batch_verifier(mocker, test_many, external=None):
     port_tester = mocker.Mock()
     port_tester.test_many = mocker.AsyncMock(side_effect=test_many)
     mocker.patch.object(BatchVerifier, "REPROBE_DELAY_SEC", 0)
+    # Yield between simulated attempts without waiting for the two-second retry delay.
+    verifier_asyncio = SimpleNamespace(**vars(asyncio))
+    verifier_asyncio.sleep = lambda delay: asyncio.sleep(0 if delay == 2 else delay)
+    mocker.patch("services.executor_connectivity.port_verifiers.asyncio", verifier_asyncio)
     return BatchVerifier(port_tester, runner, external), port_tester
 
 
