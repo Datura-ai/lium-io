@@ -1,6 +1,6 @@
 """Every cycle, the rental probe's egress probe runs in a container on the node's docker networks; a node whose
-containers reach none of the targets is reported CONTAINER_NO_OUTBOUND_WOULD_FAIL once the next reading confirms it.
-Shadow only: no result ever fails, is fatal or carries updates."""
+containers reach none of the targets fails under NO_OUTBOUND_INTERNET once the next reading on the same network confirms
+it."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from services.task.checks.container_outbound import (
     ContainerOutboundCheck,
     outbound_command,
     read_networks,
+    verdict_of,
 )
 from services.task.checks.outbound_internet import (
     EGRESS_PROBE_SCRIPT,
@@ -27,6 +28,7 @@ from services.task.checks.outbound_internet import (
     egress_probe_script,
     parse_egress_probe,
 )
+from services.task.availability import availability_errors
 from services.task.messages import ContainerOutboundMessages as Msg
 from services.task.messages import OutboundInternetMessages
 from services.task.runner import SSHCommandResult
@@ -89,6 +91,8 @@ class FleetRedis:
 
     def __init__(self, bad: int = 0, total: int = 30):
         self.store: dict[str, str] = {}
+        # a renter's create running now (RentedMidCycleCheck's mark)
+        self.pending: list[dict] = []
         # the other nodes keep reading every cycle: always inside the window, however far a test moves the clock
         self.fleet = [
             (float("inf"), json.dumps([f"5Other{i}", f"node-{i}", Clock.now, int(i < bad)])) for i in range(total)
@@ -99,6 +103,9 @@ class FleetRedis:
 
     async def set(self, key, value, ex=None):
         self.store[key] = value
+
+    async def get_pending_pods(self, miner_hotkey, executor_uuid):
+        return self.pending
 
     async def record_endpoint_speed(self, endpoint, member, now, window_seconds):
         assert endpoint == module.FLEET_KEY
@@ -175,19 +182,23 @@ def test_command_uses_the_helper_image_bounds_and_removes_each_probe():
     assert all(url in cmd for _, _, url in module.OUTBOUND_TARGETS)
 
 
+def verdict(stdout: str, count: int) -> str:
+    return verdict_of([reading["verdict"] for _, reading in read_networks(stdout, count)])
+
+
 def test_parse_needs_every_target_to_fail_on_a_network():
-    assert read_networks(UP, 1)[0] == "ok"
-    assert read_networks(DOWN, 1)[0] == "no_egress"
-    assert read_networks(ONE_TARGET_DOWN, 1)[0] == "ok"
+    assert verdict(UP, 1) == "ok"
+    assert verdict(DOWN, 1) == "no_egress"
+    assert verdict(ONE_TARGET_DOWN, 1) == "ok"
     # any HTTP status is outbound working
-    assert read_networks(network(0, "n", pypi="403", hf="000", cf="000"), 1)[0] == "ok"
+    assert verdict(network(0, "n", pypi="403", hf="000", cf="000"), 1) == "ok"
     # a network with no output, or a probe that died before every target, is no reading
-    assert read_networks("", 1)[0] == "unmeasured"
-    assert read_networks("\n".join(DOWN.splitlines()[:3]), 1)[0] == "unmeasured"
+    assert verdict("", 1) == "unmeasured"
+    assert verdict("\n".join(DOWN.splitlines()[:3]), 1) == "unmeasured"
     # one of two pod networks down fails the node
     two = UP + network(1, "lium-rentals-pod_b", pypi="dns", hf="dns", cf="dns")
-    verdict, networks = read_networks(two, 2)
-    assert verdict == "no_egress" and networks["lium-rentals-pod_b"]["reason"] == "dns_failed"
+    assert verdict(two, 2) == "no_egress"
+    assert dict(read_networks(two, 2))["lium-rentals-pod_b"]["reason"] == "dns_failed"
 
 
 def test_the_shared_script_runs_in_a_real_shell_and_names_each_target(tmp_path):
@@ -208,7 +219,7 @@ def test_the_shared_script_runs_in_a_real_shell_and_names_each_target(tmp_path):
     assert "lium_egress ep=hf dns=fail" in out and "lium_egress ep=pypi tool=curl http=200" in out
     assert "lium_egress ep=cf tool=curl http=000" in out
     assert parse_egress_probe(out, 3).verdict == "ok"
-    assert read_networks("lium_net i=0 name=n\n" + out.replace("http=200", "http=000"), 1)[0] == "no_egress"
+    assert verdict("lium_net i=0 name=n\n" + out.replace("http=200", "http=000"), 1) == "no_egress"
 
 
 @pytest.mark.parametrize(
@@ -233,6 +244,60 @@ def test_the_probe_runs_on_a_network_docker_has(tmp_path, existing, probed):
     assert f"lium_net i=0 name={probed}\n" in out and f"ran on {probed}\n" in out
 
 
+@pytest.mark.parametrize(
+    ("create_ok", "template"),
+    [(True, "present"), (False, "present"), (True, "made"), (True, "uncreatable")],
+)
+def test_an_idle_node_is_read_on_a_fresh_bridge_made_like_a_new_rentals(tmp_path, create_ok, template):
+    # a broken lium-rentals template carries no rental, so an idle node is read on what its next rental gets: a new
+    # bridge with the rental options and the template's MTU, removed after; one that cannot be made judges nothing.
+    # With no template yet it is made first, as the rental path does, so the probe bridge takes a rental's subnet;
+    # a template that still is not there judges nothing, as the probe bridge could take its subnet
+    log = tmp_path / "log"
+    state = tmp_path / "template"
+    if template == "present":
+        state.touch()
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$*" >> {log}\ncase "$1 $2" in\n'
+        '"network ls") echo stale-probe-net;;\n'
+        f'"network inspect") [ -e {state} ] || exit 1; echo 1450;;\n'
+        f'"network create") case "$*" in *outbound-probe*) exit {0 if create_ok else 1};; '
+        f'*) {"exit 1" if template == "uncreatable" else f"touch {state}"};; esac;;\n'
+        'run*) while [ "$1" != --network ]; do shift; done; echo "ran on $2";;\nesac\n'
+    )
+    docker.chmod(0o755)
+    cmd = outbound_command(False, ["lium-rentals"]).replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30).stdout
+    calls = log.read_text().splitlines()
+    assert "network rm stale-probe-net" in calls  # a dropped session's leftover is removed first
+    creates = [line for line in calls if line.startswith("network create")]
+    made_template = [line for line in creates if line.endswith(" lium-rentals")]
+    if template == "present":
+        assert not made_template
+    else:  # the template first, exactly as the rental path makes it
+        assert made_template == [
+            "network create --driver bridge -o com.docker.network.bridge.enable_icc=false "
+            "--label io.lium.purpose=rental-isolation lium-rentals"
+        ]
+        assert creates.index(made_template[0]) == 0
+    if template == "uncreatable":  # no probe bridge beside a missing template: nothing is judged
+        assert creates == made_template
+        assert "ran on bridge\n" in out and "lium_net i=0 name=bridge\n" in out
+        return
+    create = creates[-1]
+    assert "-o com.docker.network.bridge.enable_icc=false" in create
+    assert "-o com.docker.network.driver.mtu=1450" in create
+    assert "--label io.lium.purpose=outbound-probe" in create
+    pnet = create.split()[-1]
+    assert pnet.startswith("lium-outbound-net-") and "ran on lium-rentals\n" not in out
+    if create_ok:
+        assert f"ran on {pnet}\n" in out and "lium_net i=0 name=lium-rentals\n" in out
+        assert f"network rm {pnet}" in calls
+    else:
+        assert "ran on bridge\n" in out and "lium_net i=0 name=bridge\n" in out
+
+
 def test_the_rental_probe_keeps_its_one_target_reading():
     # the shared script still probes only pypi for the rental probe, and its one-target readings are unchanged
     assert [name for name, _, _ in EGRESS_PROBE_TARGETS] == ["pypi"]
@@ -243,53 +308,204 @@ def test_the_rental_probe_keeps_its_one_target_reading():
     assert parse_egress_probe("lium_egress ep=pypi tool=none http=000").verdict == "unmeasured"
 
 
-def shadow_only(res) -> bool:
-    """Passed, never fatal, no state updates: no effect on the score, idle pay or rentability."""
-    return res.passed and not res.fatal and not res.updates
-
-
-async def test_idle_outage_is_a_would_fail_reading_only_when_the_next_reading_confirms_it(caplog):
-    with flags() as clock, caplog.at_level("INFO"):
+async def test_idle_outage_fails_the_cycle_only_when_the_next_reading_confirms_it():
+    with flags() as clock:
         ctx = make_ctx(FakeRunner(DOWN, DOWN), FleetRedis())
         first, second = await cycles(clock, ctx, 2)
+    assert first.passed and first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+    assert not second.passed and second.event.reason_code == NO_OUTBOUND_INTERNET
+    assert second.fatal is True  # idle: the cycle fails, so no score and no new rental
+    assert [e.reason_code for e in availability_errors([first.event, second.event])] == [NO_OUTBOUND_INTERNET]
+
+
+async def test_a_renters_create_during_an_idle_probe_is_no_verdict_and_keeps_the_streak():
+    # the node was idle at cycle start; a renter's create that started since then gets its own bridge, so the idle
+    # reading says nothing about it: no fatal verdict, and the stored streak stays as it was
+    from services.redis_service import PENDING_RENTER_CREATE
+
+    redis = FleetRedis()
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN, DOWN), redis)
+        (first,) = await cycles(clock, ctx, 1)
+        redis.pending = [{"pod_id": "p-new", PENDING_RENTER_CREATE: True}]
+        (during,) = await cycles(clock, ctx, 1)
+        redis.pending = []
+        (after,) = await cycles(clock, ctx, 1)
     assert first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
-    assert second.event.reason_code == Msg.WOULD_FAIL.reason
-    assert shadow_only(first) and shadow_only(second) and not ContainerOutboundCheck.fatal
-    lines = [r for r in caplog.records if "CONTAINER_OUTBOUND" in r.getMessage()]
-    assert [r.msg.extra["shadow_verdict"] for r in lines] == [None, "would_fail"]
-    assert all(r.msg.extra["enforced"] is False for r in lines)
-    # never the enforced reason: providers see nothing new until going live is its own change
-    assert NO_OUTBOUND_INTERNET not in {first.event.reason_code, second.event.reason_code}
+    assert during.passed and during.fatal is not True
+    assert during.event.reason_code == Msg.UNMEASURED.reason
+    assert "p-new" in during.event.what_we_saw["no_verdict"]
+    assert not after.passed and after.fatal is True  # the streak of one was kept, so the next reading confirms it
+
+
+@pytest.mark.parametrize("status", ["PENDING", "REBOOT_PENDING", "STOPPED"])
+async def test_a_rental_whose_pods_run_on_no_network_yet_is_never_probed_or_judged(status):
+    # listed before this cycle's read but still being created (or stopped): no pod network exists to probe, and the
+    # idle bridge is not the renter's, so no probe, no verdict and the stored streak kept
+    redis = FleetRedis()
+    with flags() as clock:
+        runner = FakeRunner(DOWN, DOWN)
+        (first,) = await cycles(clock, make_ctx(runner, redis), 1)
+        pod = RentedPod(pod_id="p-pending", container_name="pod_p-pending", status=status)
+        (during,) = await cycles(clock, make_ctx(runner, redis, rented_data=rented(pod)), 1)
+        (after,) = await cycles(clock, make_ctx(runner, redis), 1)
+    assert first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+    assert during.passed and during.fatal is not True and "rented_throughput_passed" not in (during.updates or {})
+    assert during.event.reason_code == Msg.UNMEASURED.reason
+    assert "p-pending" in during.event.what_we_saw["no_verdict"]
+    assert len(runner.commands) == 2  # the idle cycles only
+    assert not after.passed and after.fatal is True  # the streak of one was kept
+
+
+async def test_a_renters_create_that_starts_after_the_probe_is_still_no_verdict():
+    # the recheck runs last: a create that starts while the validator reads its own control targets still counts
+    redis = FleetRedis()
+
+    async def reaches_while_a_create_starts(url):
+        from services.redis_service import PENDING_RENTER_CREATE
+
+        redis.pending = [{"pod_id": "p-late", PENDING_RENTER_CREATE: True}]
+        return True
+
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN), redis)
+        (first,) = await cycles(clock, ctx, 1)
+        redis.pending = []
+        with patch.object(module, "validator_reaches", reaches_while_a_create_starts):
+            (second,) = await cycles(clock, ctx, 1)
+    assert first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+    assert second.passed and second.event.reason_code == Msg.UNMEASURED.reason
+    assert "p-late" in second.event.what_we_saw["no_verdict"]
 
 
 async def test_recovery_passes_and_clears_the_streak():
     with flags() as clock:
         ctx = make_ctx(FakeRunner(DOWN, DOWN, UP, DOWN), FleetRedis())
         results = await cycles(clock, ctx, 4)
-    assert all(shadow_only(r) for r in results)
-    assert results[1].event.reason_code == Msg.WOULD_FAIL.reason
+    assert [r.passed for r in results] == [True, False, True, True]
     assert results[2].event.reason_code == Msg.OK.reason
     # the streak restarted: one failure after the recovery is not a verdict
     assert results[3].event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
 
 
-async def test_a_lasting_outage_reports_would_fail_every_cycle():
+async def test_a_lasting_outage_fails_every_cycle():
     with flags() as clock:
         ctx = make_ctx(FakeRunner(DOWN, DOWN, DOWN, DOWN), FleetRedis())
         results = await cycles(clock, ctx, 4)
-    assert [r.event.reason_code for r in results[1:]] == [Msg.WOULD_FAIL.reason] * 3
-    assert all(shadow_only(r) for r in results)
+    assert [r.passed for r in results] == [True, False, False, False]
 
 
-async def test_rented_outage_never_touches_the_score_or_the_rental():
+async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_stops_the_rental():
     pod = RentedPod(pod_id="p1", container_name="pod_p1", status="RUNNING")
     with flags() as clock:
-        runner = FakeRunner(DOWN, DOWN)
+        down_on_own = network(0, "lium-rentals-pod_p1", pypi="dns", hf="000", cf="000")
+        runner = FakeRunner(down_on_own, down_on_own)
         ctx = make_ctx(runner, FleetRedis(), rented_data=rented(pod))
         _, second = await cycles(clock, ctx, 2)
     assert "for n in lium-rentals-pod_p1 lium-rentals;" in runner.commands[0]  # the pod's own network, in our container
-    assert second.event.reason_code == Msg.WOULD_FAIL.reason
-    assert shadow_only(second)  # no rented_throughput_passed update, so calculate_scores is unchanged
+    assert not second.passed and second.fatal is None and not ContainerOutboundCheck.fatal
+    assert second.event.reason_code == NO_OUTBOUND_INTERNET
+    assert second.updates["rented_throughput_passed"] is False
+    assert "no outbound" in second.updates["rented_throughput_slow_detail"]
+    # hidden from new rentals too, while the running rental is kept
+    errors = availability_errors([second.event])
+    assert [(e.reason_code, e.reach_target) for e in errors] == [(NO_OUTBOUND_INTERNET, "internet")]
+
+
+_A_DOWN = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000") + network(1, "lium-rentals-pod_b")
+_B_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_b", pypi="dns", hf="000", cf="000")
+_A_UNREAD_B_DOWN = "lium_net i=0 name=lium-rentals-pod_a\n" + network(
+    1, "lium-rentals-pod_b", pypi="dns", hf="000", cf="000"
+)
+_A_UP_B_UNREAD = network(0, "lium-rentals-pod_a") + "lium_net i=1 name=lium-rentals-pod_b\n"
+_ONCE, _FAIL = Msg.NO_OUTBOUND_ONCE.reason, NO_OUTBOUND_INTERNET
+
+
+@pytest.mark.parametrize(
+    "answers, expected",
+    [
+        # each network failed once, then pod b's twice in a row: only then is it a verdict
+        ([_A_DOWN, _B_DOWN, _B_DOWN], [_ONCE, _ONCE, _FAIL]),
+        # pod b's readings never keep pod a's old single failure alive past the gap
+        ([_A_DOWN, *[_A_UNREAD_B_DOWN] * 5, _A_DOWN], [_ONCE, _ONCE, _FAIL, _FAIL, _FAIL, _FAIL, _ONCE]),
+        # pod a's own pass counts even when pod b gave no reading that cycle
+        ([_A_DOWN, _A_UP_B_UNREAD, _A_DOWN], [_ONCE, Msg.UNMEASURED.reason, _ONCE]),
+    ],
+)
+async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row(answers, expected):
+    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(*answers), FleetRedis(), rented_data=rented(*pods))
+        results = await cycles(clock, ctx, len(answers))
+    assert [r.event.reason_code for r in results] == expected
+
+
+_DOWN_ON = {name: network(0, name, pypi="dns", hf="000", cf="000") for name in ("lium-rentals", "bridge")}
+
+
+@pytest.mark.parametrize(
+    "pod_ids, ran_on",
+    [
+        ("a", "lium-rentals"),  # the pod's own bridge is gone: the probe ran on the rentals template
+        ("a", "bridge"),
+        ("", "bridge"),  # an idle node without lium-rentals: a new rental gets its own bridge, never this one
+    ],
+    ids=["rented-on-rentals-template", "rented-on-default-bridge", "idle-on-default-bridge"],
+)
+async def test_a_probe_on_another_network_than_asked_judges_nothing(pod_ids, ran_on):
+    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in pod_ids]
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(*[_DOWN_ON[ran_on]] * 3), FleetRedis(), rented_data=rented(*pods))
+        results = await cycles(clock, ctx, 3)
+    assert [r.event.reason_code for r in results] == [Msg.UNMEASURED.reason] * 3
+    assert all(r.passed for r in results)
+
+
+_C_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")
+_A_ONLY_DOWN = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000")
+
+
+@pytest.mark.parametrize(
+    "steps, expected",
+    [
+        # pod a failed, passed while pod b's failure was not judged (the validator reached none of the targets
+        # either), then failed: one failure in a row, not two
+        ([(_A_DOWN, "ab", True), (_B_DOWN, "ab", False), (_A_DOWN, "ab", True)], [_ONCE, Msg.UNMEASURED.reason, _ONCE]),
+        # pod c is gone; its stored count stays, but only pod a was read: the check answers, with no verdict
+        ([(_C_DOWN, "ac", True), (_C_DOWN, "ac", True), (_A_ONLY_DOWN, "a", True)], [_ONCE, _FAIL, _ONCE]),
+    ],
+    ids=["pass-clears-own-network-when-another-is-not-judged", "stored-count-of-an-unread-network-is-no-verdict"],
+)
+async def test_each_network_is_judged_on_its_own_reading_this_cycle(steps, expected):
+    redis, reachable = FleetRedis(), [reaches for _, _, reaches in steps]
+
+    async def reaches(url):
+        return reachable[0]
+
+    results = []
+    with flags() as clock, patch.object(module, "validator_reaches", reaches):
+        for answer, pod_ids, _ in steps:
+            pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in pod_ids]
+            results += await cycles(clock, make_ctx(FakeRunner(answer), redis, rented_data=rented(*pods)), 1)
+            reachable.pop(0)
+    assert [r.event.reason_code for r in results] == expected
+    assert results[-1].passed
+
+
+@pytest.mark.parametrize(
+    "dropped",
+    [
+        "lium_net i=0 name=lium-rentals\n",  # the session closed before the probe printed
+        result(error_type="ssh_channel_closed"),
+    ],
+)
+async def test_a_cycle_with_no_probe_output_judges_nothing_even_inside_a_streak(dropped):
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN, dropped, DOWN), FleetRedis())
+        results = await cycles(clock, ctx, 4)
+    # the dropped cycle is no reading: no verdict from the stored streak, and the streak survives it
+    assert results[2].event.reason_code == Msg.UNMEASURED.reason
+    assert [r.passed for r in results] == [True, False, True, False]
 
 
 async def test_a_fleet_wide_failure_penalises_nobody_and_alerts(caplog):
