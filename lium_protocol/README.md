@@ -6,7 +6,7 @@ The validator↔backend wire, once. Pydantic v2 models for:
 - `lium_protocol.backend_to_validator` — every message the backend sends down that socket (`BackendMessageType`, 20 types: container lifecycle (with the identity-checked delete on a node a moved pod left), ssh keys, backups, Jupyter, the estimate request, the staging-only forced cycle, the one-node recheck), plus the three typeless replies it sends there (`SOCKET_REPLIES`: `Response`, `RentedMachineResponse`, `RevenuePerGpuTypeResponse` — no `message_type`, told apart by the request the validator is waiting for).
 - `lium_protocol.http` — the bodies of the backend HTTP API the validator reads between cycles (`HTTP_MODELS`, 10 bodies).
 
-No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.22.0`) is semver over the wire.
+No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.23.0`) is semver over the wire.
 
 ## Using it
 
@@ -104,6 +104,7 @@ To undo a wire change that is not released yet, `git revert` alone is not enough
 - `2.20.0` — `ResetPodGpuRequest.answer_until_receipt` (optional, default false) and `GpuResetResultReceipt` (backend → validator; `reset_command_id`): a backend that sets the flag sends the receipt once it has handled the reset's `PodGpuResetResult`, a replay or a late one included. The validator then keeps that reset's finished answer until the receipt or the pod's delete (a node-left delete included) instead of for 900 s, so a resend of the same `command_id` after any outage or validator restart replays the result and never resets the GPUs twice. A flagged request requires a nonempty `command_id` (the answer is kept under it). Without the flag (an older backend): as before. `AwaitedGpuResets` (backend → validator; `reset_command_ids`), sent once on every connect before any resend: the validator drops every answer kept until a receipt whose id is not listed (a reset still running is left to finish), so the answer of a pod now served by another validator does not stay forever. A backend that sends no list changes nothing; an older validator ignores the message.
 - `2.21.0` — PodGpuResetResult.stopped_by_reset: true when this reset's own docker stop succeeded, including a reset refused after the stop and before any GPU was reset; false for a container found already stopped.
 - `2.22.0` — `ExecutorSpecRequest.sysbox_daemon_down` (optional): the machine scrape of a rented node saw its Sysbox daemons down (the sysbox-runc test refused by sysbox-fs or sysbox-mgr), while `sysbox_runtime` keeps the node's last verified value and the report can still pass. Separate from `host_runtime_fault`, so no billing, refund or penalty read sees it. An older backend ignores the key; an older validator never sends it.
+- `2.23.0` — Add optional cleanup targets to RentedExecutorsResponse, cleanup permissions to PodRentalActiveResponse and cleanup_rental_id to PodContainerState.
 - `1.0.0` — first release.
 
 ## Tests
