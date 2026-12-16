@@ -5,6 +5,8 @@ failed; an inability to measure never fails."""
 from __future__ import annotations
 
 import json
+import subprocess
+import tracemalloc
 from types import SimpleNamespace
 from unittest.mock import ANY, patch
 
@@ -14,19 +16,31 @@ from neurons.validators.src.services.task.checks.rented_pod_resources import (
     _INIT_READ_SCRIPT,
     RentedPodResourcesCheck,
     _inspected,
+    _numa_memory,
     host_ram_outside_pods,
     pod_verdict_updates,
 )
 from neurons.validators.src.services.task.messages import RentedPodResourcesMessages as Msg
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
-from services.const import RENTAL_CPU_COUNT_LABEL
+from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
+from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL
 
 from tests.helpers import build_state
 
 SETTINGS = "neurons.validators.src.services.task.checks.rented_pod_resources.settings"
 
 
-def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, period=0, memory=0):
+GIB = 2**30
+# a 4-node host, about 62 GiB of RAM per NUMA node (kB)
+FOUR_NODES = "0:65000000,1:65000000,2:65000000,3:65000000,"
+
+
+def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, period=0, memory=0, memory_label=None):
+    labels = {
+        **({RENTAL_CPU_COUNT_LABEL: label} if label else {}),
+        # as the create writes it: bound to the create token of the same container
+        **({RENTAL_MEMORY_GB_LABEL: f"{memory_label}:tok", RENTAL_CREATE_TOKEN_LABEL: "tok"} if memory_label else {}),
+    }
     return {
         "name": "/pod_1",
         "cpuset": cpuset,
@@ -34,14 +48,15 @@ def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, perio
         "quota": quota,
         "period": period,
         "oom": oom,
-        "pid": 4242,
-        "labels": {RENTAL_CPU_COUNT_LABEL: label} if label else None,
         "memory": memory,
+        "pid": 4242,
+        "labels": labels or None,
     }
 
 
 def _ssh(
-    container=None, init_oom=500, raise_exc=None, cgroup_cpuset="", cpu_max="", proc_err="", runtime_fault="1"
+    container=None, init_oom=500, raise_exc=None, cgroup_cpuset="", cpu_max="", proc_err="", runtime_fault="1",
+    mems="", memory_max="", nodes="",
 ):
     async def run(cmd, *args, **kwargs):
         if raise_exc is not None:
@@ -51,7 +66,9 @@ def _ssh(
             return SimpleNamespace(exit_status=0 if container else 1, stdout=out, stderr="")
         return SimpleNamespace(
             exit_status=0,
-            stdout=f"4242|{init_oom}|{cgroup_cpuset}|{cpu_max}|{runtime_fault}|{proc_err}\n",
+            stdout=(
+                f"4242|{init_oom}|{cgroup_cpuset}|{cpu_max}|{runtime_fault}|{mems}|{memory_max}|{nodes}|{proc_err}\n"
+            ),
             stderr="",
         )
 
@@ -74,9 +91,10 @@ def _ctx(context_factory, ssh, host_memory=None):
     return context_factory(state=state, ssh=ssh)
 
 
-async def _run(ctx, host_ram_scored=True):
+async def _run(ctx, host_ram_scored=True, memory_scored=True):
     with patch(SETTINGS) as s:
         s.RENTED_POD_RESOURCES_CHECK_ENABLED = True
+        s.RENTED_POD_MEMORY_SCORE_ENABLED = memory_scored
         s.HOST_RAM_TAKEN_SCORE_ENABLED = host_ram_scored
         s.DRY_RUN = False
         return await RentedPodResourcesCheck().run(ctx)
@@ -127,6 +145,112 @@ async def test_reduced_nano_cpus_fails(context_factory):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "memory, mems, memory_max, findings",
+    [
+        # created with 220 GiB on a whole host; nothing changed
+        (220 * GIB, "0-3", "max", []),
+        # `docker update --memory=60GiB --cpuset-mems=3` right after the create
+        (60 * GIB, "3", "max", ["memory_reduced"]),
+        # the limit left alone, the pod's memory pinned to one NUMA node: that node's RAM is all it can use
+        (220 * GIB, "3", "max", ["memory_reduced"]),
+        # memory.max written into the cgroup directly, HostConfig untouched
+        (220 * GIB, "0-3", f";{60 * GIB};max", ["memory_reduced"]),
+        # a little kept back stays inside the 95% floor
+        (210 * GIB, "0-3", "max", []),
+    ],
+)
+async def test_memory_cut_below_the_deployment_fails(context_factory, memory, mems, memory_max, findings):
+    container = _container(memory=memory, memory_label="220")
+    ssh = _ssh(container, mems=mems, memory_max=memory_max, nodes=FOUR_NODES)
+    result = await _run(_ctx(context_factory, ssh))
+    assert _findings(result) == findings
+    assert result.passed is (not findings)
+
+
+def test_a_huge_host_mems_range_is_not_expanded():
+    tracemalloc.start()
+    try:
+        assert _numa_memory("0-3000000", FOUR_NODES) is None
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 2**20
+    assert _numa_memory("0-99999999999", FOUR_NODES) is None
+    assert _numa_memory("1-2", FOUR_NODES) == 2 * 65000000 * 1024
+
+
+@pytest.mark.asyncio
+async def test_memory_of_a_pod_created_before_the_label_is_not_judged(context_factory):
+    ssh = _ssh(_container(memory=60 * GIB), mems="3", memory_max="max", nodes=FOUR_NODES)
+    result = await _run(_ctx(context_factory, ssh))
+    assert _findings(result) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels",
+    [
+        # an image LABEL on a pod created before the validator wrote the label: no token, or not this create's token
+        {RENTAL_MEMORY_GB_LABEL: "100000"},
+        {RENTAL_MEMORY_GB_LABEL: "100000", RENTAL_CREATE_TOKEN_LABEL: "tok"},
+        {RENTAL_MEMORY_GB_LABEL: "100000:forged", RENTAL_CREATE_TOKEN_LABEL: "tok"},
+        {RENTAL_MEMORY_GB_LABEL: "100000:forged"},
+        {RENTAL_MEMORY_GB_LABEL: "100000:"},
+    ],
+)
+async def test_a_memory_label_that_came_from_the_image_is_not_judged(context_factory, labels):
+    container = {**_container(memory=GIB), "labels": labels}
+    result = await _run(_ctx(context_factory, _ssh(container, mems="0-3", memory_max="max", nodes=FOUR_NODES)))
+    assert _findings(result) == []
+    assert result.event.what_we_saw["pods"][0]["deployed_memory_gb"] is None
+
+
+def _init_read(tmp_path, cgroup: str, files: dict[str, str]) -> list[str]:
+    """Run the real init read script for PID 7 against a fake /proc and cgroup v2 tree; its fields."""
+    (tmp_path / "proc/7").mkdir(parents=True)
+    (tmp_path / "proc/7/cgroup").write_text(f"0::{cgroup}\n")
+    for path, text in {"cgroup.controllers": "", **files}.items():
+        target = tmp_path / "cg" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text + "\n")
+    script = _INIT_READ_SCRIPT.format(pids="7")
+    script = script.replace("/sys/fs/cgroup", f"{tmp_path}/cg").replace("/proc/$p/cgroup", f"{tmp_path}/proc/$p/cgroup")
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30).stdout
+    return out.strip().split("|", 8)
+
+
+def test_cgroups_below_the_container_root_are_not_read(tmp_path):
+    # a Sysbox renter owns the cgroups below its container's: a low limit it wrote there is not the host's
+    pod = "system.slice/docker-" + "ab" * 32 + ".scope"
+    inner = f"{pod}/renter/docker/{'cd' * 32}"
+    files = {
+        "system.slice/memory.max": "max",
+        "system.slice/cpu.max": "max 100000",
+        f"{pod}/memory.max": str(2 * GIB),
+        f"{pod}/cpu.max": "800000 100000",
+        f"{pod}/cpuset.cpus.effective": "0-7",
+        f"{pod}/cpuset.mems.effective": "0-1",
+        f"{inner}/memory.max": "104857600",
+        f"{inner}/cpu.max": "10000 100000",
+        f"{inner}/cpuset.cpus.effective": "0",
+        f"{inner}/cpuset.mems.effective": "0",
+    }
+    host_levels = ("0-7", ";800000 100000;max 100000", "0-1", f";{2 * GIB};max")
+    parts = _init_read(tmp_path / "moved", f"/{inner}", files)
+    assert (parts[2], parts[3], parts[5], parts[6]) == host_levels
+    # the container's own cgroup is still read when init sits in it
+    parts = _init_read(tmp_path / "plain", f"/{pod}", files)
+    assert (parts[2], parts[3], parts[5], parts[6]) == host_levels
+
+
+def test_memory_is_not_read_on_a_cgroup_path_without_a_container_id(tmp_path):
+    files = {"x/memory.max": "104857600", "x/cpu.max": "max 100000", "x/cpuset.mems.effective": "0"}
+    parts = _init_read(tmp_path, "/x", files)
+    assert (parts[3], parts[5], parts[6]) == (";max 100000", "", "")
+
+
+@pytest.mark.asyncio
 async def test_raised_oom_score_is_recorded_never_failed(context_factory):
     result = await _run(_ctx(context_factory, _ssh(_container(), init_oom=1000)))
     assert result.passed is True
@@ -153,6 +277,29 @@ async def test_disabled_skips(context_factory):
         result = await RentedPodResourcesCheck().run(ctx)
     assert result.passed is True
     assert result.event.reason_code == Msg.SKIPPED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_memory_cut_is_recorded_not_scored_until_its_flag_is_on(context_factory):
+    container = _container(memory=60 * GIB, memory_label="220")
+    ssh = _ssh(container, mems="0-3", memory_max="max", nodes=FOUR_NODES)
+    result = await _run(_ctx(context_factory, ssh), memory_scored=False)
+    assert _findings(result) == ["memory_reduced"]
+    assert result.passed is True
+    assert result.event.reason_code == Msg.MEMORY_REDUCED_RECORDED.reason
+    assert "rented_pod_resources_passed" not in result.updates
+
+
+@pytest.mark.asyncio
+async def test_a_cpu_cut_fails_with_the_memory_flag_off(context_factory):
+    result = await _run(_ctx(context_factory, _ssh(_container(cpuset="0-3"))), memory_scored=False)
+    assert result.passed is False
+
+
+def test_the_memory_cut_is_not_scored_by_default():
+    from core.config import Settings
+
+    assert Settings.model_fields["RENTED_POD_MEMORY_SCORE_ENABLED"].default is False
 
 
 def test_check_on_by_default():
