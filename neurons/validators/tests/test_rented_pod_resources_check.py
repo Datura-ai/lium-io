@@ -35,13 +35,17 @@ GIB = 2**30
 FOUR_NODES = "0:65000000,1:65000000,2:65000000,3:65000000,"
 
 
-def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, period=0, memory=0, memory_label=None):
+def _container(
+    cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, period=0, memory=16 * GIB, memswap=16 * GIB,
+    memory_label=None,
+):
     labels = {
         **({RENTAL_CPU_COUNT_LABEL: label} if label else {}),
         # as the create writes it: bound to the create token of the same container
         **({RENTAL_MEMORY_GB_LABEL: f"{memory_label}:tok", RENTAL_CREATE_TOKEN_LABEL: "tok"} if memory_label else {}),
     }
     return {
+        "memswap": memswap,
         "name": "/pod_1",
         "cpuset": cpuset,
         "nano": nano,
@@ -56,7 +60,7 @@ def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, perio
 
 def _ssh(
     container=None, init_oom=500, raise_exc=None, cgroup_cpuset="", cpu_max="", proc_err="", runtime_fault="1",
-    mems="", memory_max="", nodes="",
+    mems="", memory_max="", nodes="", swap_max="",
 ):
     async def run(cmd, *args, **kwargs):
         if raise_exc is not None:
@@ -67,7 +71,8 @@ def _ssh(
         return SimpleNamespace(
             exit_status=0,
             stdout=(
-                f"4242|{init_oom}|{cgroup_cpuset}|{cpu_max}|{runtime_fault}|{mems}|{memory_max}|{nodes}|{proc_err}\n"
+                f"4242|{init_oom}|{cgroup_cpuset}|{cpu_max}|{runtime_fault}|{mems}|{memory_max}|{nodes}|{swap_max}"
+                f"|{proc_err}\n"
             ),
             stderr="",
         )
@@ -91,9 +96,10 @@ def _ctx(context_factory, ssh, host_memory=None):
     return context_factory(state=state, ssh=ssh)
 
 
-async def _run(ctx, host_ram_scored=True, memory_scored=True):
+async def _run(ctx, swap_scored=True, host_ram_scored=True, memory_scored=True):
     with patch(SETTINGS) as s:
         s.RENTED_POD_RESOURCES_CHECK_ENABLED = True
+        s.RENTED_POD_SWAP_SCORE_ENABLED = swap_scored
         s.RENTED_POD_MEMORY_SCORE_ENABLED = memory_scored
         s.HOST_RAM_TAKEN_SCORE_ENABLED = host_ram_scored
         s.DRY_RUN = False
@@ -359,6 +365,71 @@ async def test_cgroup_written_directly_is_seen(context_factory, cgroup_cpuset, c
     result = await _run(_ctx(context_factory, ssh))
     assert _findings(result) == findings
     assert result.passed is (not findings)
+
+
+# A rental created with no swap (Memory == MemorySwap) gets memory.swap.max 0 at create. The pod can swap only when
+# every level of its cgroup path allows it (the kernel stops swap at the first 0), so every level is read.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "swap_max, container, findings, reason",
+    [
+        (";0;0;0", _container(), [], Msg.RESOURCES_OK.reason),
+        (";0;max", _container(), [], Msg.RESOURCES_OK.reason),  # a parent slice reads max on every host; the pod's 0 holds
+        (";4294967296;0", _container(), [], Msg.RESOURCES_OK.reason),  # a parent at 0 stops the pod's raised limit
+        (";4294967296;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # the pod's own scope raised
+        (";max;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),
+        (";1;max;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # any byte above 0 at every level
+        (";max", _container(memswap=32 * GIB), [], Msg.RESOURCES_OK.reason),  # created with swap: not judged
+        (";max", _container(memory=0, memswap=0), [], Msg.RESOURCES_OK.reason),  # no memory limit recorded
+        ("", _container(), [], Msg.RESOURCES_OK.reason),  # cgroup v1 or unreadable: nothing seen, nothing judged
+    ],
+)
+async def test_swap_allowed_on_the_cgroup_chain_fails(context_factory, swap_max, container, findings, reason):
+    result = await _run(_ctx(context_factory, _ssh(container, swap_max=swap_max)))
+    assert _findings(result) == findings
+    assert result.event.reason_code == reason
+    assert result.passed is (not findings)
+    if findings:
+        assert result.updates["rented_pod_resources_passed"] is False
+        assert result.event.what_we_saw["pods"][0]["swap_max_chain"] == swap_max
+
+
+@pytest.mark.asyncio
+async def test_cpu_finding_keeps_its_own_event_beside_swap(context_factory):
+    result = await _run(_ctx(context_factory, _ssh(_container(cpuset="2-7"), swap_max=";max")))
+    assert result.passed is False
+    assert result.event.reason_code == Msg.RESOURCES_REDUCED.reason
+    assert _findings(result) == ["cpuset_pinned", "swap_allowed"]
+
+
+@pytest.mark.asyncio
+async def test_swap_allowed_is_recorded_only_while_the_swap_score_is_off(context_factory):
+    result = await _run(_ctx(context_factory, _ssh(_container(), swap_max=";max;max")), swap_scored=False)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.SWAP_ALLOWED_RECORDED.reason
+    assert result.event.severity == Msg.SWAP_ALLOWED_RECORDED.severity
+    assert _findings(result) == ["swap_allowed"]
+    assert "rented_pod_resources_passed" not in result.updates
+
+
+@pytest.mark.asyncio
+async def test_memory_finding_still_fails_beside_unscored_swap(context_factory):
+    container = _container(memory=60 * GIB, memswap=60 * GIB, memory_label="220")
+    ssh = _ssh(container, mems="0-3", memory_max="max", nodes=FOUR_NODES, swap_max=";max")
+    result = await _run(_ctx(context_factory, ssh), swap_scored=False)
+    assert result.passed is False
+    assert result.event.reason_code == Msg.RESOURCES_REDUCED.reason
+    assert _findings(result) == ["memory_reduced", "swap_allowed"]
+
+
+def test_the_swap_score_is_off_by_default():
+    from core.config import Settings
+
+    assert Settings.model_fields["RENTED_POD_SWAP_SCORE_ENABLED"].default is False
+
+
+def test_the_swap_limit_is_read_at_every_level_of_the_pods_cgroup():
+    assert 'cat "$d/memory.swap.max"' in _INIT_READ_SCRIPT
 
 
 @pytest.mark.asyncio

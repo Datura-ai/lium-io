@@ -3748,6 +3748,26 @@ class RentedPodResourcesMessages:
             "created with, counting the RAM of the NUMA nodes it may use; remove the script or loosen it to that."
         ),
     )
+    SWAP_ALLOWED = MessageTemplate(
+        event="Host lets a rented pod that was created without swap use swap",
+        reason="RENTED_POD_SWAP_ALLOWED",
+        severity="error",
+        category="policy",
+        impact="Score set to 0",
+        remediation=(
+            "The rental was created with no swap (memory equal to memory+swap), but memory.swap.max on the "
+            "pod's cgroup or one of its parents is above 0 or max, so the host changed it after create. "
+            "Set memory.swap.max back to 0 and remove whatever raised it."
+        ),
+    )
+    SWAP_ALLOWED_RECORDED = MessageTemplate(
+        event="Host lets a rented pod that was created without swap use swap (recorded only)",
+        reason="RENTED_POD_SWAP_ALLOWED",
+        severity="warning",
+        category="policy",
+        impact="Proceed without penalty; recorded only while RENTED_POD_SWAP_SCORE_ENABLED is off",
+        remediation=SWAP_ALLOWED.remediation,
+    )
     MEMORY_REDUCED_RECORDED = MessageTemplate(
         event="Host cut a rented pod's memory below 95% of the memory it was created with (recorded only)",
         reason="RENTED_POD_MEMORY_REDUCED",

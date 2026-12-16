@@ -515,6 +515,9 @@ class Settings(BaseSettings):
     # pinned or throttled the renter below 95% of its advertised cores, and zero its score. A raised
     # oom_score_adj is recorded only, never scored.
     RENTED_POD_RESOURCES_CHECK_ENABLED: bool = Field(env="RENTED_POD_RESOURCES_CHECK_ENABLED", default=True)
+    # DAH-8197 — a rented pod created without swap whose cgroup allows swap. Off: recorded as a warning only,
+    # until prod data shows how many nodes it hits. On: the check fails and the score is 0.
+    RENTED_POD_SWAP_SCORE_ENABLED: bool = Field(env="RENTED_POD_SWAP_SCORE_ENABLED", default=False)
     # DAH-8179 — a rented pod whose memory the host cut below 95% of what it was created with. Off: recorded as
     # a warning only, until prod data shows how many nodes it hits. On: the check fails and the score is 0.
     RENTED_POD_MEMORY_SCORE_ENABLED: bool = Field(env="RENTED_POD_MEMORY_SCORE_ENABLED", default=False)
