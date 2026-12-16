@@ -543,22 +543,33 @@ def _boot_restore(boots: tuple[str, ...], host_root: str) -> str:
     starts after; daemon-reload when a file is new or systemd has not loaded it yet. Nothing of Docker's own start
     settings is changed."""
     installs = "; ".join(_boot_install(boot, host_root, i) for i, boot in enumerate(boots))
+    # Keep the original reader contract while advertising both versions. Copy the installed
+    # script rather than expanding the helper command with a third set of per-bridge rules.
+    compatibility = _boot_install(None, host_root, len(BOOT_COPIES))
     # one reload for every copy that changed or is not loaded yet
     reload = (
         'if [ -n "$RELOAD" ] && ! $HOST_NS systemctl daemon-reload; then '
         "BOOT_FAILED=1; echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
     )
-    # Leave the previous boot protection intact if the replacement could not be installed.
-    retire = _retire_boot_script(host_root + _PREVIOUS_FORWARD_BOOT)
     return (
-        f"{_systemd_docker(host_root)}RELOAD=; BOOT_FAILED=; {installs}; {reload}; "
-        f'if [ -z "$BOOT_FAILED" ]; then {retire}; fi; fi'
+        f"{_systemd_docker(host_root)}RELOAD=; BOOT_FAILED=; {installs}; "
+        f'if [ -z "$BOOT_FAILED" ]; then {compatibility}; fi; {reload}; fi'
     )
 
 
-def _boot_install(boot: str, host_root: str, i: int) -> str:
-    path, unit_path, dropin_path, what = BOOT_COPIES[i]
-    script, dropin, own = (shlex.quote(host_root + p) for p in (path, dropin_path, unit_path))
+def _boot_install(boot: str | None, host_root: str, i: int) -> str:
+    if boot is None:
+        path = _PREVIOUS_FORWARD_BOOT
+        unit_path = "/etc/systemd/system/lium-rental-egress-forward-boot.service"
+        dropin_path = "/etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf"
+        what = " (compatibility copy)"
+        write = f"cat {shlex.quote(host_root + BOOT_FORWARD_SCRIPT)}"
+    else:
+        path, unit_path, dropin_path, what = BOOT_COPIES[i]
+        write = f"printf '%s\\n' {shlex.quote(boot)}"
+    # Bind repeated paths once to keep the 32-bridge helper within the kernel argument limit.
+    paths = f"BS={shlex.quote(host_root + path)} BD={shlex.quote(host_root + dropin_path)} BU={shlex.quote(host_root + unit_path)}"
+    script, dropin, own = '"$BS"', '"$BD"', '"$BU"'
     dirs = " ".join(shlex.quote(host_root + p.rsplit("/", 1)[0]) for p in (path, dropin_path))
     name = unit_path.rsplit("/", 1)[1]
     after = "".join(f" {BOOT_COPIES[j][1].rsplit('/', 1)[1]}" for j in range(i))
@@ -578,8 +589,8 @@ def _boot_install(boot: str, host_root: str, i: int) -> str:
     # reported here; a pod start refuses on it (apply_rules with a required network), so no pod Docker would
     # restart at boot is started without the boot copy
     return (
-        f"if ! mkdir -p {dirs}; then BOOT_FAILED=1; echo 'boot restore not installed: directories not created{what}'; "
-        f"elif ! {{ printf '%s\\n' {shlex.quote(boot)} > {script}.tmp && mv -f {script}.tmp {script}; }}; then "
+        f"{paths}; if ! mkdir -p {dirs}; then BOOT_FAILED=1; echo 'boot restore not installed: directories not created{what}'; "
+        f"elif ! {{ {write} > {script}.tmp && mv -f {script}.tmp {script}; }}; then "
         f"BOOT_FAILED=1; echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif ! {{ printf {unit} > {own}.tmp && printf {hook} > {dropin}.tmp; }}; then "
         f"BOOT_FAILED=1; echo 'boot restore not installed: drop-in not written{what}'; "

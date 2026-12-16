@@ -14533,8 +14533,9 @@ class DockerService:
                         # Docker mounts a volume subpath only once it exists; it then copies the image's files into
                         # it. Inside the failed-create cleanup, so a failure here removes the new volume and build.
                         current_step = "image_volumes"
-                        if created_local_volume and not use_encrypted_volume:
-                            # the dirs make the workspace nonempty, which ends Docker's copy of the image's files
+                        if not use_encrypted_volume:
+                            # Reused volumes can be empty too. Let Docker copy only into an empty volume
+                            # before creating the subdirectories, without a separate emptiness check.
                             await self._seed_fresh_workspace(
                                 ssh_client,
                                 local_volume,

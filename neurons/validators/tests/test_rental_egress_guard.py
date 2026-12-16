@@ -3368,6 +3368,11 @@ def test_upgrade_retires_previous_state_when_rental_networks_remain(tmp_path):
     assert _verdict(state, "docker0") is None
     assert _verdict(state, template) == _verdict(state, pod) == "DROP"
 
+    # Validators still reading the original unit must see current bridges, including on a fresh install.
+    assert old_boot.read_bytes() == (root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")).read_bytes()
+    assert (root / "etc/systemd/system/lium-rental-egress-forward-boot.service").is_file()
+    assert (root / "etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf").is_file()
+
     for chain in state.iterdir():
         if chain.name.startswith("LIUM-"):
             chain.unlink()

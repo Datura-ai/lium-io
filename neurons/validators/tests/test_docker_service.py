@@ -9553,9 +9553,12 @@ async def test_an_edit_keeps_image_volumes_only_in_a_sized_workspace(docker_serv
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_plain_workspace_is_seeded_from_the_image_before_its_volume_dirs_exist(docker_service, monkeypatch):
+@pytest.mark.parametrize("existing", [None, "volume_existing"])
+async def test_plain_workspace_seed_precedes_image_volume_dirs(docker_service, monkeypatch, existing):
     # Docker copies an image's /root files into an empty volume only: the seed must run before the mkdir
     _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_driver_of_reused_volume", AsyncMock(return_value="local"))
+    monkeypatch.setattr(docker_service, "_reused_volume_is_capped", AsyncMock(return_value=True))
     order = []
     seed = AsyncMock(side_effect=lambda *a, **k: order.append(("seed", a, k)))
     make_dirs = AsyncMock(side_effect=lambda *a, **k: order.append(("mkdir", a, k)))
@@ -9577,6 +9580,7 @@ async def test_a_fresh_plain_workspace_is_seeded_from_the_image_before_its_volum
         memory_gb=1,
         volume_limit_gb=80,
         storage_limit_gb=40,
+        local_volume=existing,
         available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
         pod_mapping=[],
         active_container_names=[],
@@ -9603,6 +9607,8 @@ async def test_a_fresh_plain_workspace_is_seeded_from_the_image_before_its_volum
     assert [step for step, _, _ in order] == ["seed", "mkdir"]
     _, seed_args, _ = order[0]
     assert client.run_specs[-1].image == image_id
+    if existing:
+        assert seed_args[1] == existing
     assert image_id in seed_args and ("/data",) in seed_args
 
 
