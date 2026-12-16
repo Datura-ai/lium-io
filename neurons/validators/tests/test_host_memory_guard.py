@@ -92,9 +92,10 @@ def _run_memory_min(
         # as systemd: Id resolves an alias (sd/<unit>.id), ControlGroup (sd/<unit>.cg) defaults to the unit under
         # system.slice, and set-property writes the unit's cgroup as well
         f'S="{state}"; C="{root}"; '
-        'cg() { cat "$S/$1.cg" 2>/dev/null || { [ "$1" = system.slice ] && echo /system.slice || echo "/system.slice/$1"; }; }; '
-        'case "$1" in show) case "$3" in Id) cat "$S/$5.id" 2>/dev/null || echo "$5";; ControlGroup) cg "$5";; '
-        '*) cat "$S/$5" 2>/dev/null || echo 0;; esac;; '
+        r'property() { [ -f "$1" ] && IFS= read -r value < "$1" && printf "%s\n" "$value"; }; '
+        'cg() { property "$S/$1.cg" || { [ "$1" = system.slice ] && echo /system.slice || echo "/system.slice/$1"; }; }; '
+        'case "$1" in show) case "$3" in Id) property "$S/$5.id" || echo "$5";; ControlGroup) cg "$5";; '
+        '*) property "$S/$5" || echo 0;; esac;; '
         f'is-active) case " {" ".join(active)} " in *" $3 "*) ;; *) exit 1;; esac;; '
         f"set-property) {set_property};; esac\n",
     )
