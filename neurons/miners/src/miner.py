@@ -20,8 +20,11 @@ wait_for_services_sync()
 async def app_lifespan(app: FastAPI):
     # before the first request: the sign-in check and the executor list read the trusted validator
     await asyncio.to_thread(validator_trust.load)
-    trust_task = asyncio.create_task(run_validator_trust_refresh())
     miner = Miner()
+    if settings.CENTRAL_MODE:
+        # Rotate the signing key by restarting with the new wallet.
+        app.state.central_signer = miner.wallet.get_hotkey()
+    trust_task = asyncio.create_task(run_validator_trust_refresh())
     # Run the miner in the background
     task = asyncio.create_task(miner.start())
 

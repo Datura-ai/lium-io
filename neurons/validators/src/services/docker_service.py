@@ -178,7 +178,7 @@ from services.gpu_reset import (
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
-from services.host_memory_guard import apply_host_memory_guard
+from services.host_memory_guard import apply_host_memory_guard, host_ram_reserve_kib
 from services.host_pid_max import (
     MIN_RENTAL_PIDS_LIMIT as _MIN_RENTAL_PIDS_LIMIT,
     READ_HOST_PID_MAX_COMMAND,
@@ -2922,9 +2922,26 @@ class _EditSwap:
         q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
         # replaced by the outcome below; stays if the undo raises before it
         self.undo_error = "the undo did not finish"
-        if self.replacement_id or not self.name_held_by_other:
-            q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
-            await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
+        if self.replacement_id:
+            # A restarting replacement may still own the name after a failed removal. Retry
+            # once by the same Docker ID. A sibling that took the name must survive the undo.
+            remove = f"/usr/bin/docker rm -fv {shlex.quote(self.replacement_id)}"
+            removed = await self._run(remove)
+            if removed.exit_status != 0 and "no such container" not in (removed.stderr or "").lower():
+                retry = await self._run(remove)
+                if retry.exit_status != 0:
+                    logger.warning(
+                        _m(
+                            "Failed edit replacement removal failed twice",
+                            extra=get_extra_info({
+                                **self.default_extra,
+                                "first_error": (removed.stderr or "").strip()[:512],
+                                "error": (retry.stderr or "").strip()[:512],
+                            }),
+                        )
+                    )
+        elif not self.name_held_by_other:
+            await self._run(f"/usr/bin/docker rm -fv {q_name} 2>/dev/null || true")
         error: str | None = None
         if self.keep_parked and start:
             # a kept one comes back mounted or not as it was parked, and keeps its kept name until it runs:
@@ -4083,6 +4100,10 @@ class SshSessionMayStillBeTakenError(Exception):
     only SSH session (MaxSessions=1): no further command goes on this connection, the rent fails."""
 
 
+class ChannelOpenUnanswered(SshSessionMayStillBeTakenError):
+    """The remote did not acknowledge the open, even after the late-answer grace period."""
+
+
 def _close_process_opened_late(opening: asyncio.Future) -> None:
     if not opening.cancelled() and opening.exception() is None:
         opening.result().close()
@@ -4118,7 +4139,7 @@ async def _run_closing_channel_on_timeout(
         done, _ = await asyncio.wait({opening}, timeout=timeout)
         if not done:
             opening.add_done_callback(_close_process_opened_late)
-            raise SshSessionMayStillBeTakenError(
+            raise ChannelOpenUnanswered(
                 f"channel open not answered within {2 * timeout} s"
             ) from None
         if opening.exception() is None:
@@ -5957,10 +5978,7 @@ class DockerService:
         """
         if not host_ram_kib:
             return memory_gb
-        reserve_kib = max(
-            settings.RENTAL_HOST_RAM_RESERVE_GB * _KIB_PER_GIB,
-            host_ram_kib * settings.RENTAL_HOST_RAM_RESERVE_PERCENT / 100,
-        )
+        reserve_kib = host_ram_reserve_kib(host_ram_kib)
         share = min(max(gpu_share, 0.0), 1.0)
         ceiling_gb = max(int(((host_ram_kib - reserve_kib) * share) // _KIB_PER_GIB), 1)
         return min(memory_gb, ceiling_gb) if memory_gb else ceiling_gb
@@ -6236,9 +6254,31 @@ class DockerService:
         logger.info(f"executor {executor_id}: skipping {len(available_ports) - len(free)} ports a port check holds")
         return free
 
-    async def _record_pending_pod_ports(self, executor_id: str, external_ports: list[int]) -> None:
+    async def _skip_sibling_pending_ports(
+        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict
+    ) -> dict:
+        """The backend's free ports less those this validator gave another pod's create on the node that has not ended.
+        The backend lists a pod's ports as busy only once its create reports, so two creates on one node read the same
+        offer; SSH takes the highest free port and the rest the lowest, so both would get the same host ports. Not
+        skipped when too few are left: those ports are held, and using them fails the bind."""
         try:
-            await self.redis_service.record_pending_pod_ports(executor_id, external_ports, POD_PORTS_PENDING_TTL_SECONDS)
+            pending = await self.redis_service.pending_pod_ports(executor_id, exclude_pod=pod_id)
+        except Exception as e:
+            logger.warning(f"pending pod ports unknown for executor {executor_id}: {str(e)[:100]}")
+            return available_ports
+        own = {mapping["external_port"] for mapping in pod_mapping.values()}
+        free = {port: mapping for port, mapping in available_ports.items() if port not in pending or port in own}
+        if len(free) < len(available_ports):
+            logger.info(
+                f"executor {executor_id}: skipping {len(available_ports) - len(free)} ports another pod's create holds"
+            )
+        return free
+
+    async def _record_pending_pod_ports(self, executor_id: str, pod_id: str, external_ports: list[int]) -> None:
+        try:
+            await self.redis_service.record_pending_pod_ports(
+                executor_id, external_ports, POD_PORTS_PENDING_TTL_SECONDS, pod_id=pod_id
+            )
         except Exception as e:
             logger.warning(f"pending pod ports not recorded for executor {executor_id}: {str(e)[:100]}")
 
@@ -6274,6 +6314,9 @@ class DockerService:
                 # DAH-6376: a running port check binds its ports on the host network, and a pod given one of
                 # them fails to bind it ("port is already allocated"). The backend's list does not know them.
                 available_ports = await self._skip_probe_held_ports(executor_id, available_ports, required_port_count)
+                available_ports = await self._skip_sibling_pending_ports(
+                    executor_id, str(pod_id), available_ports, pod_mapping
+                )
                 if not pod_mapping and len(available_ports) < required_port_count:
                     logger.warning(
                         f"Insufficient ports available ({len(available_ports)}/{required_port_count}) "
@@ -6353,7 +6396,7 @@ class DockerService:
                         jupyter_port_map = (mapping[0], mapping[2])
 
                 # Port reservation now handled by backend; a port check reads these until the backend lists them
-                await self._record_pending_pod_ports(executor_id, [mapping[2] for mapping in mappings])
+                await self._record_pending_pod_ports(executor_id, str(pod_id), [mapping[2] for mapping in mappings])
 
                 return mappings, jupyter_port_map
 
@@ -7088,7 +7131,7 @@ class DockerService:
                     )
                 )
                 return False
-            return answer is not None and not answer.active
+            return answer is not None and answer.allows_container_cleanup()
 
         # a fixed number of workers share the list, so tasks and timers stay bounded however many names it holds
         pending = iter(names)
@@ -8602,6 +8645,39 @@ class DockerService:
             )
         return value == "1"
 
+    async def _volume_holds_gocryptfs(
+        self, ssh_client: asyncssh.SSHClientConnection, local_volume: str, default_extra: dict | None = None
+    ) -> bool:
+        """Whether a kept workspace volume is a gocryptfs ciphertext root. Read in a helper container that mounts it by
+        name, as the cache sweep does: the SSH session lands in the executor, where the volume's host path is not."""
+        if not _is_safe_docker_volume_name(local_volume):
+            raise RuntimeError(f"workspace volume name {local_volume!r} is not one Docker accepts")
+        volume = shlex.quote(local_volume)
+        command = (
+            f"/usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "
+            f"timeout 60 /usr/bin/docker run --rm -v {volume}:/v:ro {ALPINE_HELPER_IMAGE} test -f /v/gocryptfs.conf"
+        )
+        result = await ssh_client.run(command, check=False)
+        # the helper is this volume's first mount since the stop, so it meets the same left-behind plugin
+        # mountpoint the pod's own launch would; repair it the same way, once, before reading again
+        if (
+            result.exit_status not in (0, 1)
+            and _is_stale_vloopback_mountpoint_error(f"{result.stderr or ''}{result.stdout or ''}")
+            and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra or {})
+        ):
+            result = await ssh_client.run(command, check=False)
+        if result.exit_status not in (0, 1):
+            if "no such volume" in f"{result.stderr or ''}{result.stdout or ''}".lower():
+                raise WorkspaceVolumeMissingError(
+                    f"workspace volume {local_volume} is no longer on the host; the pod's kept disk is gone"
+                )
+            # never read as "plain": that would mount an encrypted volume's ciphertext as the renter's files
+            raise RuntimeError(
+                f"could not read whether workspace volume {local_volume} is encrypted "
+                f"(exit_status={result.exit_status}): stderr={(result.stderr or '')[:200]!r}"
+            )
+        return result.exit_status == 0
+
     async def _encrypted_local_volume_name(
         self,
         docker_client: RentalDockerSdkClient,
@@ -9317,6 +9393,7 @@ class DockerService:
         raise_if_container_gone: bool = False,
         sshd_verdict_key: str | None = None,
         sshd_failed_stamp: str = "1",
+        ssh_client: asyncssh.SSHClientConnection | None = None,
     ) -> bool:
         # sshd_verdict_key: a filler create (Lium's own image) records the executor's sshd
         # verdict for SshdBootstrapCheck; a renter's image can break sshd itself, so it records nothing.
@@ -9360,7 +9437,9 @@ class DockerService:
         )
         try:
             static_dir = (
-                await self._copy_static_sshd(docker_client, container_name=container_name, log_extra=log_extra)
+                await self._copy_static_sshd(
+                    docker_client, container_name=container_name, log_extra=log_extra, ssh_client=ssh_client
+                )
                 if settings.STATIC_SSHD_ENABLED
                 else None
             )
@@ -9471,12 +9550,77 @@ class DockerService:
         await self._record_sshd_verdict(sshd_verdict_key, failed=False, log_extra=log_extra)
         return True
 
+    async def _copy_static_sshd_from_host(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        build: static_sshd.StaticSshdBuild,
+        *,
+        container_name: str,
+        log_extra: dict,
+    ) -> bool:
+        """Install the build in the container from the executor's copy; the files cross the SSH link once per
+        executor and build (the upload), not on every create. False when no copy could be kept there (the caller
+        streams the files instead, as before); a failed copy step raises static_sshd.CopyFailed as the streamed copy
+        does."""
+        command = build.host_install_command(container_name)
+        unavailable = None
+        try:
+            result = await ssh_client.run(command, check=False, timeout=120)
+            if result.exit_status == static_sshd.HOST_CACHE_MISSING:
+                token = uuid4().hex[:12]
+                renamed = False
+                try:
+                    for step, data in build.host_upload_steps(token):
+                        uploaded = await ssh_client.run(step, input=data, encoding=None, check=False, timeout=300)
+                        if uploaded.exit_status != 0:
+                            unavailable = f"upload exit {uploaded.exit_status}: {uploaded.stderr!r}"
+                            break
+                    else:
+                        renamed = True
+                except (asyncssh.Error, OSError, TimeoutError) as exc:
+                    # nothing went into the pod yet: a broken upload streams the build, as a failed one does
+                    unavailable = f"upload raised: {exc!r}"
+                finally:
+                    if not renamed:
+                        # a step failed (disk full, a corrupt file) or raised: drop this upload's own staging dir,
+                        # so the host keeps nothing but the one verified copy per build
+                        with contextlib.suppress(asyncssh.Error, OSError, TimeoutError):
+                            await ssh_client.run(build.host_discard_command(token), check=False, timeout=60)
+                if renamed:
+                    result = await ssh_client.run(command, check=False, timeout=120)
+                    if result.exit_status == static_sshd.HOST_CACHE_MISSING:
+                        unavailable = "the uploaded copy did not verify"
+        except (asyncssh.Error, OSError, TimeoutError) as exc:
+            error = str(exc)
+        else:
+            if unavailable is not None:
+                # e.g. no space or a read-only dir: the pod still gets the build, streamed as before
+                logger.warning(_m(
+                    "No copy of the pinned static sshd could be kept on the executor; streaming it into the pod",
+                    extra=get_extra_info({**log_extra, "reason": unavailable}),
+                ))
+                return False
+            if result.exit_status == 0:
+                return True
+            error = f"exit {result.exit_status}: {result.stderr}"
+        logger.warning(_m(
+            "Copying the pinned static sshd from the host failed",
+            extra=get_extra_info({**log_extra, "error": error}),
+        ))
+        raise static_sshd.CopyFailed("host copy")
+
     async def _copy_static_sshd(
-        self, docker_client: RentalDockerSdkClient, *, container_name: str, log_extra: dict
+        self,
+        docker_client: RentalDockerSdkClient,
+        *,
+        container_name: str,
+        log_extra: dict,
+        ssh_client: asyncssh.SSHClientConnection | None = None,
     ) -> str | None:
         """Copy the pinned static sshd into an image that has none, so no package mirror is needed at rent.
         Returns the in-container dir for the bootstrap's --static-dir; None leaves the image's own sshd (or, with no
-        committed build for its arch, the package install). A failed copy step raises static_sshd.CopyFailed: the
+        committed build for its arch, the package install). With ``ssh_client`` (the host) the files come from the
+        executor's copy of the build instead of through the exec socket, unless no copy can be kept there. A failed copy step raises static_sshd.CopyFailed: the
         files left may be an older build or a mix of two, so the bootstrap must not start them, nor fall back to the
         mirrors."""
         try:
@@ -9504,6 +9648,10 @@ class DockerService:
             return None
         if probe.stamp == build.sums.strip():
             # a restarted container keeps the copy it got at create
+            return static_sshd.IN_CONTAINER_DIR
+        if ssh_client is not None and await self._copy_static_sshd_from_host(
+            ssh_client, build, container_name=container_name, log_extra=log_extra
+        ):
             return static_sshd.IN_CONTAINER_DIR
         for argv, data in build.copy_steps():
             try:
@@ -13245,6 +13393,32 @@ class DockerService:
                             ),
                         )
 
+                # A kept volume stays as it was made: a gocryptfs volume mounted plain shows the renter its
+                # ciphertext and backs that up, so a recreate that cannot open it is refused instead.
+                if (
+                    payload.local_volume
+                    and payload.enable_volume_encryption
+                    and not use_encrypted_volume
+                    and payload.workload_kind != WorkloadKind.FILLER
+                ):
+                    current_step = "encrypted_volume_check"
+                    try:
+                        holds_gocryptfs = await self._volume_holds_gocryptfs(
+                            ssh_client, payload.local_volume, default_extra
+                        )
+                    except WorkspaceVolumeMissingError:
+                        current_step = WORKSPACE_VOLUME_MISSING_STEP
+                        raise
+                    if holds_gocryptfs:
+                        if payload.is_sysbox:
+                            current_step = "encrypted_volume_image_unsupported"
+                            raise RuntimeError(
+                                "this image cannot open the pod's encrypted volume: it lacks the "
+                                f"{_ENCRYPTED_VOLUME_IMAGE_LABEL}=1 label"
+                            )
+                        current_step = "encrypted_volume_node_unsupported"
+                        raise RuntimeError("this node cannot open the pod's encrypted volume: it does not run sysbox")
+
                 if payload.bootstrap_restore and use_encrypted_volume:
                     if _ENCRYPTED_BOOTSTRAP_RESTORE_ON_HOLD:
                         # See the constant: the pod's entrypoint would run while the restore
@@ -14060,6 +14234,7 @@ class DockerService:
                             else None
                         ),
                         sshd_failed_stamp=sshd_bootstrap_failed_stamp(payload.docker_image, bool(payload.is_sysbox)),
+                        ssh_client=ssh_client,
                     ):
                         soft_failed_step = current_step
                     if soft_failed_step is None and not gets_no_key_and_no_sshd_of_ours:
@@ -15692,6 +15867,7 @@ class DockerService:
             container_name=container_name,
             log_tag=f"start_container_{pod_id}",
             log_extra=default_extra,
+            ssh_client=ssh_client,
         )
         if encrypted_volume_name:
             # the executor's start watcher skips encrypted pods (no SSH before the remount): bring the platform
@@ -17115,7 +17291,15 @@ class DockerService:
                     )
                 )
                 return self._deletion_in_progress(payload, msg="A GPU operation is still running; retry deletion")
-            return await self._delete_container(payload, executor_info, keypair, private_key)
+            result = await self._delete_container(payload, executor_info, keypair, private_key)
+            if isinstance(result, ContainerDeleted):
+                # An offer may already be in flight when a create is acknowledged. Only a
+                # confirmed deletion frees those ports early. The TTL covers a lost release.
+                try:
+                    await self.redis_service.release_pending_pod_ports(str(payload.executor_id), str(payload.pod_id))
+                except Exception:
+                    logger.warning("Failed to release deleted pod's pending ports", exc_info=True)
+            return result
 
     async def _delete_on_node_left(
         self,

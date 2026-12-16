@@ -1045,6 +1045,21 @@ def test_a_price_outage_reports_no_burn_cap_reason_or_note(caplog):
     assert [r for r in caplog.records if "clamped to the incentive pool" in r.message] == []
 
 
+def test_usd_components_keep_their_targets_at_sixty_percent_miner_allocation():
+    nodes = [*_over_cap_cycle(8.0), _spot(filler_revenue_per_gpu_hour=2.0), _half_clamp_flex()]
+    rates = scoring_rates(tao_price=TAO_PRICE, alpha_rate=ALPHA_RATE, miner_pool_ratio=0.60)
+    incentive = RentalPriceIncentive(_config(), rates, {"hk": nodes}, {}, policy=ScoringPolicy.current())
+
+    incentive.calculate_mining_scores(observe_portions=cycle_monitor())
+
+    for node in nodes:
+        assert node.incentive_formula_inputs["fixed_ratio"] == pytest.approx(0.60)
+        paid_usd = node.incentive * TEMPO * TAO_PRICE * ALPHA_RATE * 0.60
+        assert paid_usd == pytest.approx(_paid_rate(node) * node.gpu_count * TEMPO * SECONDS_PER_BLOCK / 3600)
+    assert nodes[0].floor_top_up_rate > 0
+    assert nodes[-1].flex_spot_half_rate > 0
+
+
 def test_spot_and_floored_nodes_publish_both_terms_of_the_formula():
     incentive = _run(
         [*_over_cap_cycle(8.0), _node("plain-1x", gpu_count=1), _spot(filler_revenue_per_gpu_hour=2.0)],

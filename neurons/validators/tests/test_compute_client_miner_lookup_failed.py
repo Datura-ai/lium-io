@@ -3,11 +3,13 @@
 import asyncio
 import functools
 import json
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 from payload_models.payloads import (
     AddDebugSshKeyRequest,
     AddSshPublicKeyRequest,
@@ -112,18 +114,24 @@ def _cold_subtensor() -> SubtensorClient:
     return subtensor
 
 
-@pytest.fixture
-def stuck_chain(client, monkeypatch):  # noqa: F811
-    """The real lookup on a cold miner cache, whose chain read outlasts the answer the test waits for.
-    The read ends by itself: the loop's shutdown joins its thread."""
+@pytest_asyncio.fixture
+async def stuck_chain(client, monkeypatch):  # noqa: F811
+    """Keep the cold-cache read blocked through the assertions, then release it before loop shutdown."""
+    release_read = threading.Event()
+
+    def get_metagraph() -> None:
+        release_read.wait(timeout=3)
+
     monkeypatch.setattr(settings, "MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS", 0.2)
     subtensor = _cold_subtensor()
     subtensor._resolve_opted_in_miners = AsyncMock(return_value=[])
-    subtensor.get_metagraph = functools.partial(time.sleep, 3)
+    subtensor.get_metagraph = get_metagraph
     client.subtensor_client = subtensor
     client.get_miner_axon_info = functools.partial(ComputeClient.get_miner_axon_info, client)
     client.container_service.container_error_reply = ContainerService.container_error_reply
-    return client
+
+    yield client
+    release_read.set()
 
 
 @pytest.mark.asyncio
@@ -196,7 +204,7 @@ async def test_rent_finished_never_calls_the_miner_so_skips_its_lookup(lookup_fa
 
     await lookup_fails._drive_miner_job(ExecutorRentFinishedRequest(**POD, create_command_id="create"))
 
-    redis_service.remove_pending_pod.assert_awaited_once_with("miner", "executor", "pod", command_id="create")
+    redis_service.remove_pending_pod.assert_awaited_once_with("miner", "executor", "pod", command_id="create", created=True)
     lookup_fails.get_miner_axon_info.assert_not_called()
     assert list(lookup_fails.message_queue) == []
 

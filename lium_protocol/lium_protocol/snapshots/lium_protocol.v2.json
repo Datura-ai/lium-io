@@ -4753,6 +4753,18 @@
     },
     "PodContainerState": {
       "properties": {
+        "cleanup_rental_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cleanup Rental Id"
+        },
         "container_state": {
           "$ref": "#/$defs/ContainerState"
         },
@@ -5218,6 +5230,16 @@
           "title": "Active",
           "type": "boolean"
         },
+        "balance_cleanup_allowed": {
+          "default": false,
+          "title": "Balance Cleanup Allowed",
+          "type": "boolean"
+        },
+        "cleanup_allowed": {
+          "default": false,
+          "title": "Cleanup Allowed",
+          "type": "boolean"
+        },
         "executor_id": {
           "anyOf": [
             {
@@ -5640,6 +5662,20 @@
           },
           "title": "Banned Provider Guids",
           "type": "array"
+        },
+        "cleanup_pending_by_executor": {
+          "additionalProperties": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "title": "Cleanup Pending By Executor",
+          "type": "object"
         },
         "default_job_owner_by_executor": {
           "additionalProperties": {
