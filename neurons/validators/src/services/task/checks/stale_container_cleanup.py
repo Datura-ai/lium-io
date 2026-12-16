@@ -323,7 +323,8 @@ class StaleContainerCleanupCheck:
         pending = rented.cleanup_pending_by_executor.get(str(ctx.executor.uuid), []) if rented else []
         pending_ids = {pod.get("pod_id") for pod in pending}
         reaped = [state for state in await queue.states() if state.pod_id not in pending_ids]
-        absent = await _pending_cleanup_absences(ctx, pending) if pending else []
+        # Express rechecks share the wave's batch id. Their absence must not release a hold on an earlier pass.
+        absent = await _pending_cleanup_absences(ctx, pending) if pending and not ctx.config.first_pass else []
         if not unremovable_names and not reaped and not removed_names and not absent:
             return CheckResult(passed=True, event=event)
         # the GPU exemption for confirmed AND gone removals is claimed in run(), outside the budget

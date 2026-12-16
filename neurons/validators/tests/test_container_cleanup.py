@@ -1526,14 +1526,15 @@ async def test_pending_absence_survives_a_port_failure_or_a_rented_neighbor(pres
     assert not any(LIVE_POD in command for command in commands)
 
 
-@pytest.mark.asyncio
-async def test_a_volume_with_the_same_name_does_not_hide_a_missing_container():
+def _pending_cleanup_with_only_a_volume():
     ctx, _ = _pending_cleanup_context()
     run = ctx.ssh.run.side_effect
+    inspections = []
 
     async def inspect(command, **kwargs):
         if not command.startswith("/usr/bin/docker inspect"):
             return await run(command, **kwargs)
+        inspections.append(command)
         if "--type container" not in command:
             # Docker finds the volume, which has no .State.Status, and never reports the missing container.
             return MagicMock(exit_status=1, stdout="", stderr='template parsing error: map has no entry for key "State"')
@@ -1542,6 +1543,28 @@ async def test_a_volume_with_the_same_name_does_not_hide_a_missing_container():
         return MagicMock(exit_status=1, stdout="", stderr=stderr)
 
     ctx.ssh.run.side_effect = inspect
+    return ctx, inspections
+
+
+@pytest.mark.asyncio
+async def test_only_the_regular_run_can_confirm_cleanup_under_a_shared_batch_id():
+    ctx, inspections = _pending_cleanup_with_only_a_volume()
+    regular = dataclasses.replace(ctx.config, job_batch_id="2026-12-15 14:00:00", first_pass=False)
+    express = dataclasses.replace(regular, first_pass=True)
+    check = StaleContainerCleanupCheck()
+
+    cycle = await check.run(ctx.model_copy(update={"config": regular}))
+    recheck = await check.run(ctx.model_copy(update={"config": express}))
+
+    assert [s.container_state for s in cycle.updates["state"].pod_states] == [ContainerState.ABSENT]
+    assert not recheck.updates.get("state", ctx.state).pod_states
+    assert len(inspections) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_volume_with_the_same_name_does_not_hide_a_missing_container():
+    ctx, _ = _pending_cleanup_with_only_a_volume()
+
     checked = await StaleContainerCleanupCheck().run(ctx)
 
     assert [s.container_state for s in checked.updates.get("state", ctx.state).pod_states] == [ContainerState.ABSENT]
