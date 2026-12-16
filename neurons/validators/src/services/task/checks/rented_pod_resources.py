@@ -10,6 +10,7 @@ from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
 
 from core.config import settings
 from services.host_memory_guard import apply_host_memory_guard
+from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL
 
 from ..messages import RentedPodResourcesMessages as Msg
 from ..messages import render_message
@@ -38,6 +39,8 @@ MIN_RENTAL_MEMORY_SHARE = 0.95
 _DEFAULT_CPU_PERIOD_US = 100_000
 # Per init PID: oom_score_adj, then (cgroup v2) the effective cpuset and every cpu.max from the pod's
 # cgroup up to the root, so a host that writes the cgroup directly (not via docker update) is seen too.
+# The pod's cgroup is the container's own (the first path part with a 64-hex container id), never one below it:
+# a Sysbox renter owns those and can move its init into a child with any limit. No id in the path: no memory read.
 # After the sysbox-fs flag: the effective cpuset.mems, every memory.max up to the root and the host's per-node MemTotal.
 # Then 1 when the host's newest sysbox-fs is gone or younger than the pod's init (it died or restarted under the pod;
 # the newest, as an old one left running beside a restarted one would read as older than the pod),
@@ -54,12 +57,15 @@ _INIT_READ_SCRIPT = (
     "for p in {pids}; do "
     "o=$(cat /proc/$p/oom_score_adj 2>/dev/null); cs=; cm=; ms=; mm=; "
     "g=$(awk -F: '$1==\"0\"{{print $3}}' /proc/$p/cgroup 2>/dev/null); "
+    "g=$(printf %s \"$g\" | sed -E 's#([0-9a-f]{{64}}[^/]*)/.*#\\1#'); "
+    "h=$(printf %s \"$g\" | grep -cE '[0-9a-f]{{64}}'); "
     'if [ -n "$g" ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; then '
     'd="/sys/fs/cgroup$g"; cs=$(cat "$d/cpuset.cpus.effective" 2>/dev/null); '
     'ms=$(cat "$d/cpuset.mems.effective" 2>/dev/null); '
     'while [ "$d" != /sys/fs/cgroup ] && [ -n "$d" ]; do '
     'm=$(cat "$d/cpu.max" 2>/dev/null) && cm="$cm;$m"; '
     'x=$(cat "$d/memory.max" 2>/dev/null) && mm="$mm;$x"; d="${{d%/*}}"; done; fi; '
+    '[ "$h" = 1 ] || ms= mm=; '
     "pe=$(ps -o etimes= -p $p 2>/dev/null | tr -d ' '); fr=0; "
     'if [ -n "$se" ]; then [ -n "$pe" ] && [ "$se" -lt "$pe" ] && fr=1; elif [ -n "$sb" ]; then fr=1; fi; '
     "pf=$(cat /proc/$p/root/proc/sys/kernel/hostname 2>&1 >/dev/null | head -c 200); "
@@ -387,6 +393,14 @@ def _numa_memory(mems: str, nodes: str) -> int | None:
     return sum(total_kb[n] for n in allowed) * 1024
 
 
+def _deployed_memory_gb(labels: dict) -> int | None:
+    """The --memory our create recorded, else None (nothing to compare against). Docker copies an image's LABELs onto
+    a container created without ours (before the label), so the value counts only with its own create's token."""
+    gb, _, token = str(labels.get(RENTAL_MEMORY_GB_LABEL) or "").partition(":")
+    ours = token and token == labels.get(RENTAL_CREATE_TOKEN_LABEL)
+    return int(gb) if ours and gb.isascii() and gb.isdigit() else None
+
+
 def judge_pod(pod: InspectedPod, host_cpus: int | None) -> PodVerdict:
     try:
         deployed_cpus = int(pod.labels.get(RENTAL_CPU_COUNT_LABEL))
@@ -423,10 +437,7 @@ def judge_pod(pod: InspectedPod, host_cpus: int | None) -> PodVerdict:
         and init_oom > pod.oom_score_adj_deployed
     ):
         findings.append("oom_priority_raised")
-    try:
-        deployed_memory_gb = int(pod.labels.get(RENTAL_MEMORY_GB_LABEL))
-    except (TypeError, ValueError):
-        deployed_memory_gb = None  # created before the label: nothing to compare against
+    deployed_memory_gb = _deployed_memory_gb(pod.labels)
     reachable = [m for m in (pod.memory_bytes, pod.cgroup_memory_max, pod.numa_memory) if m]
     reachable_memory = min(reachable) if reachable else None
     if (

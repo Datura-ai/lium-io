@@ -815,7 +815,7 @@ async def test_run_container_creates_the_container_with_the_spec_labels_and_the_
     assert api_client.created_container["labels"] == {
         "io.lium.pod_id": "t",
         "io.lium.cpu_count": "4",
-        "io.lium.memory_gb": "220",
+        "io.lium.memory_gb": f"220:{spec.create_token}",
         rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
     }
 
