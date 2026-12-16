@@ -194,24 +194,59 @@ def _free_bytes_for_an_image(client: "docker.DockerClient") -> int:
     return free_bytes_for_an_image(docker_root)
 
 
+def _old_tags(images: list[dict], repository: str, keep: frozenset[str]) -> tuple[list[str], int]:
+    """The repository's tags outside ``keep`` in a ``docker system df`` image list, and the bytes their removal frees.
+
+    Counted low: nothing for an image that keeps another tag or a container, or whose shared size is unknown.
+    """
+    tags: list[str] = []
+    freed = 0
+    for image in images:
+        repo_tags = image.get("RepoTags") or []
+        old = [tag for tag in repo_tags if (parts := tag.rpartition(":"))[0] == repository and parts[2] not in keep]
+        tags += old
+        shared = image.get("SharedSize", -1)
+        if old and len(old) == len(repo_tags) and not image.get("Containers") and shared >= 0:
+            freed += image.get("Size", 0) - shared
+    return tags, freed
+
+
 async def _make_room(
     client: "docker.DockerClient",
     repository: str,
     keep_tag: str,
     keep_tags: frozenset[str],
     state: CachePrefetchState,
+    shortfall: int,
 ) -> bool:
-    """Remove the repository's other tags to make room for ``keep_tag``; True when it tried.
+    """Remove the repository's other tags when that frees ``shortfall`` bytes; True when it removed any.
 
-    Idle only, as the prune: a rental being created may have just found one of them locally.
+    When it would not free that much they stay: the pull could not fit either way, and the node
+    would hold neither image. Idle only, rechecked before each removal as the prune does: a
+    rental being created may have just found one of them locally.
     """
-    busy = await asyncio.to_thread(rental_activity, client)
-    if busy:
-        logger.info(f"Disk short for {repository}:{keep_tag} but node busy ({busy}); old tags kept")
+    # ponytail: df sizes every image, container and volume; only reached when the disk is short
+    images = (await asyncio.to_thread(client.df)).get("Images") or []
+    tags, freed = _old_tags(images, repository, keep_tags | {keep_tag})
+    if freed < shortfall:
+        logger.info(f"Old tags of {repository} free {freed} of the {shortfall} bytes short; kept")
         return False
-    cleanup_error = await _cleanup_old_tags(client, repository, keep_tag, keep_tags)
-    state.note_cleanup_error(f"{repository}:{keep_tag}", cleanup_error)
-    return True
+    error: str | None = None
+    removed = False
+    for tag in tags:
+        busy = await asyncio.to_thread(rental_activity, client)
+        if busy:
+            logger.info(f"Disk short for {repository}:{keep_tag} but node busy ({busy}); old tags kept")
+            break
+        try:
+            await asyncio.to_thread(client.images.remove, tag)
+            logger.info(f"Removed {tag} to make room for {repository}:{keep_tag}")
+            removed = True
+        except Exception as e:
+            logger.warning(f"Failed to remove image {tag}: {e}")
+            error = str(e)
+    state.note_cleanup_error(f"{repository}:{keep_tag}", error)
+    return removed
 
 
 async def _ensure_template(
@@ -281,7 +316,8 @@ async def _ensure_template(
         if available_space < required_space:
             # The previous default normally goes only after the new one is pulled (below), so a
             # switch back finds it still here; it goes first only when the new one cannot fit beside it.
-            if await _make_room(client, docker_image, docker_image_tag, keep_tags, state):
+            shortfall = required_space - available_space
+            if await _make_room(client, docker_image, docker_image_tag, keep_tags, state, shortfall):
                 available_space = await asyncio.to_thread(_free_bytes_for_an_image, client)
         state.note_disk(image_ref, required_space, available_space)
         if available_space < required_space:
@@ -322,9 +358,13 @@ async def _ensure_template(
             # off, and DAH-2470 must not change that.
             state.note_pull_error(image_ref, e)
             state.record_image_outcome(image_ref, Outcome.PULL_FAILED, error=e)
-            if "no space left on device" in str(e).lower():
-                # the free-space read missed the disk the pull fills: free it for the next try
-                await _make_room(client, docker_image, docker_image_tag, keep_tags, state)
+            if docker_image_size and "no space left on device" in str(e).lower():
+                # the free-space read missed the disk the pull fills: free it for the next try,
+                # when the old tags hold at least the new image's size
+                try:
+                    await _make_room(client, docker_image, docker_image_tag, keep_tags, state, docker_image_size)
+                except Exception as room_error:  # the pull error is the one to raise
+                    logger.warning(f"Could not make room for {image_ref}: {room_error}")
             raise
         state.note_pull_ok(image_ref)
         state.record_image_outcome(image_ref, Outcome.PULL_OK)

@@ -3,6 +3,7 @@ import logging
 import subprocess
 import aiohttp
 import click
+import psutil
 import pynvml
 
 from services.disk_space import free_bytes_for_an_image
@@ -68,8 +69,26 @@ def _free_bytes_for_an_image() -> int:
     return free_bytes_for_an_image(info.stdout.strip() if info.returncode == 0 else None)
 
 
-def _remove_other_tags(docker_image: str, docker_image_tag: str) -> None:
-    # every other locally cached tag of the template's repository
+def _node_busy() -> bool:
+    # a rental container or the validator's docker-over-ssh session; keep in step with
+    # rental_activity (services/pre_pull_service.py), which this standalone script cannot import
+    pods = subprocess.run(
+        ['docker', 'ps', '-a', '--filter', 'name=^pod_', '--format', '{{.Names}}'],
+        capture_output=True,
+        text=True
+    )
+    if pods.returncode != 0 or pods.stdout.strip():
+        return True
+    return any(
+        "dial-stdio" in part
+        for proc in psutil.process_iter(["cmdline"])
+        for part in proc.info.get("cmdline") or []
+    )
+
+
+def _remove_other_tags(docker_image: str, docker_image_tag: str, idle_only: bool = False) -> None:
+    # every other locally cached tag of the template's repository; idle_only: a rental being
+    # created may have just found one of them locally, so the node is rechecked before each
     docker_list_result = subprocess.run(
         ['docker', 'images', '--format', '{{.Repository}}:{{.Tag}}'],
         capture_output=True,
@@ -83,6 +102,9 @@ def _remove_other_tags(docker_image: str, docker_image_tag: str) -> None:
             continue
         repo, tag = image.split(':')
         if repo == docker_image and tag != docker_image_tag:
+            if idle_only and _node_busy():
+                logger.info(f"Node busy; {image} kept")
+                return
             remove_result = subprocess.run(
                 ['docker', 'rmi', image],
                 capture_output=True,
@@ -185,7 +207,7 @@ async def manage_docker_images(
                         if available_space < required_space:
                             # The previous default normally goes only after the new one is pulled (below),
                             # so a switch back finds it still here; it goes first only when the new one cannot fit.
-                            _remove_other_tags(docker_image, docker_image_tag)
+                            _remove_other_tags(docker_image, docker_image_tag, idle_only=True)
                             available_space = _free_bytes_for_an_image()
                         if available_space < required_space:
                             logger.warning(

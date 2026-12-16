@@ -36,7 +36,7 @@ class _Session(_Response):
         return _Response()
 
 
-def _sweep(monkeypatch, frees, docker_root=None):
+def _sweep(monkeypatch, frees, docker_root=None, pods=""):
     """One sweep with :lium5 cached and :lium1 the default; returns the docker steps in order.
     ``frees``: what each free-space read answers, in order ("/" first, then ``docker_root`` when given)."""
     steps = []
@@ -48,6 +48,8 @@ def _sweep(monkeypatch, frees, docker_root=None):
         if argv[1] == "images":
             cached = "" if "rmi daturaai/pytorch:lium5" in steps else "daturaai/pytorch:lium5\n"
             return SimpleNamespace(returncode=0, stdout=cached, stderr="")
+        if argv[1] == "ps":
+            return SimpleNamespace(returncode=0, stdout=pods, stderr="")
         if argv[1] == "image":  # inspect: the new tag is not here yet
             return SimpleNamespace(returncode=1, stdout="", stderr="")
         steps.append(f"{argv[1]} {argv[2]}")
@@ -62,6 +64,7 @@ def _sweep(monkeypatch, frees, docker_root=None):
 
     monkeypatch.setattr(gu.subprocess, "run", run)
     monkeypatch.setattr("psutil.disk_usage", lambda p: SimpleNamespace(free=next(free)))
+    monkeypatch.setattr("psutil.process_iter", lambda attrs: [])
     monkeypatch.setattr(gu.pynvml, "nvmlInit", lambda: (_ for _ in ()).throw(RuntimeError("no gpu")))
     monkeypatch.setattr(gu, "trusted_session", lambda: _Session())
     monkeypatch.setattr(gu, "cache_pull_lock", lock)
@@ -96,3 +99,8 @@ def test_a_full_docker_disk_beside_a_roomy_root_sends_the_previous_default_first
         "pull daturaai/pytorch@sha256:aaa",
         "tag daturaai/pytorch@sha256:aaa",
     ]
+
+
+def test_a_busy_node_keeps_the_previous_default_and_skips_a_pull_that_cannot_fit(monkeypatch):
+    # a rental being created may have just found :lium5 locally
+    assert _sweep(monkeypatch, [5 * 1024**3, 5 * 1024**3], pods="pod_x\n") == []

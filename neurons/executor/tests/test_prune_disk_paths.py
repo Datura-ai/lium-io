@@ -107,15 +107,16 @@ def test_low_disk_removes_the_previous_default_once_the_new_one_is_here(monkeypa
     assert _default_switch(monkeypatch, tmp_path, tags) == ["daturaai/pytorch:lium5"]
 
 
-def _ensure(monkeypatch, frees, docker_root=None, busy=None, pull_error=None):
-    """Run the default-image refresh for :lium1 with :lium5 cached; returns its cleanups and pulls in order.
-    ``frees``: what each free-space read answers, in order ("/" first, then ``docker_root`` when given)."""
+def _ensure(monkeypatch, frees, docker_root=None, busy=None, pull_error=None, old_tags=("lium5",), old_size=100 * 1024**3):
+    """Run the default-image refresh for :lium1 with :lium5 cached; returns its removals and pulls in order.
+    ``frees``: what each free-space read answers, in order ("/" first, then ``docker_root`` when given).
+    ``busy``: what the idle check answers, or a callable that answers it."""
     import asyncio
 
     steps = []
     free = iter(frees)
     monkeypatch.setattr(cts.psutil, "disk_usage", lambda p: Usage(free=next(free), percent=50))
-    monkeypatch.setattr(cts, "rental_activity", lambda c: busy)
+    monkeypatch.setattr(cts, "rental_activity", busy if callable(busy) else lambda c: busy)
 
     async def cleanup(client, repo, keep_tag, keep_tags=frozenset()):
         steps.append(f"cleanup keeping {keep_tag}")
@@ -131,6 +132,11 @@ def _ensure(monkeypatch, frees, docker_root=None, busy=None, pull_error=None):
     client = MagicMock()
     client.info.return_value = {"DockerRootDir": docker_root}
     client.images.get.side_effect = cts.docker.errors.ImageNotFound("no")
+    client.df.return_value = {"Images": [
+        {"RepoTags": [f"daturaai/pytorch:{tag}"], "Size": old_size, "SharedSize": 0, "Containers": 0}
+        for tag in old_tags
+    ]}
+    client.images.remove.side_effect = lambda tag: steps.append(f"remove {tag}")
     data = {"docker_image": "daturaai/pytorch", "docker_image_tag": "lium1",
             "docker_image_size": 10 * 1024**3, "docker_image_digest": "sha256:aaa"}
     try:
@@ -141,6 +147,7 @@ def _ensure(monkeypatch, frees, docker_root=None, busy=None, pull_error=None):
 
 
 ROOMY_FREE, SHORT_FREE = 500 * 1024**3, 5 * 1024**3
+REMOVE_OLD = "remove daturaai/pytorch:lium5"
 
 
 def test_the_previous_default_goes_after_the_pull_when_both_fit(monkeypatch):
@@ -149,20 +156,49 @@ def test_the_previous_default_goes_after_the_pull_when_both_fit(monkeypatch):
 
 def test_the_previous_default_goes_first_only_when_the_new_one_cannot_fit_beside_it(monkeypatch):
     steps = _ensure(monkeypatch, [SHORT_FREE, ROOMY_FREE])
-    assert steps == ["cleanup keeping lium1", "pull sha256:aaa", "cleanup keeping lium1"]
+    assert steps == [REMOVE_OLD, "pull sha256:aaa", "cleanup keeping lium1"]
 
 
 def test_a_full_docker_data_root_beside_a_roomy_root_sends_the_previous_default_first(monkeypatch, tmp_path):
     # "/" has room both times; Docker's own disk has none until the previous default goes
     steps = _ensure(monkeypatch, [ROOMY_FREE, SHORT_FREE, ROOMY_FREE, ROOMY_FREE], str(tmp_path))
-    assert steps == ["cleanup keeping lium1", "pull sha256:aaa", "cleanup keeping lium1"]
+    assert steps == [REMOVE_OLD, "pull sha256:aaa", "cleanup keeping lium1"]
 
 
 def test_a_pull_out_of_space_removes_the_previous_default_for_the_next_try(monkeypatch):
     steps = _ensure(monkeypatch, [ROOMY_FREE], pull_error="write /var/lib/docker/x: no space left on device")
-    assert steps == ["pull sha256:aaa", "cleanup keeping lium1", "raised"]
+    assert steps == ["pull sha256:aaa", REMOVE_OLD, "raised"]
 
 
 def test_a_busy_node_keeps_the_previous_default_and_skips_a_pull_that_cannot_fit(monkeypatch):
     # a rental being created may have just found :lium5 locally
     assert _ensure(monkeypatch, [SHORT_FREE], busy="rental container lium-x") == []
+
+
+def test_the_previous_default_stays_when_its_removal_would_not_make_the_pull_fit(monkeypatch):
+    # 5 GiB free + 1 GiB freed < 30 GiB needed: removing it would leave the node with neither image
+    assert _ensure(monkeypatch, [SHORT_FREE], old_size=1024**3) == []
+
+
+def test_a_pull_out_of_space_keeps_a_previous_default_smaller_than_the_new_one(monkeypatch):
+    steps = _ensure(monkeypatch, [ROOMY_FREE], pull_error="no space left on device", old_size=1024**3)
+    assert steps == ["pull sha256:aaa", "raised"]
+
+
+def test_a_pull_that_fails_for_another_reason_keeps_the_previous_default(monkeypatch):
+    steps = _ensure(monkeypatch, [ROOMY_FREE], pull_error="toomanyrequests: rate limit")
+    assert steps == ["pull sha256:aaa", "raised"]
+
+
+def test_a_rental_that_starts_between_two_removals_keeps_the_rest(monkeypatch):
+    answers = iter([None, "rental container pod_x"])
+    steps = _ensure(monkeypatch, [SHORT_FREE, SHORT_FREE], busy=lambda c: next(answers), old_tags=("lium5", "lium4"))
+    assert steps == [REMOVE_OLD]
+
+
+def test_a_failed_idle_check_does_not_hide_the_pull_error(monkeypatch):
+    def broken(client):
+        raise RuntimeError("docker down")
+
+    steps = _ensure(monkeypatch, [ROOMY_FREE], busy=broken, pull_error="no space left on device")
+    assert steps == ["pull sha256:aaa", "raised"]
