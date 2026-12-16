@@ -103,11 +103,9 @@ class CheckRunner:
             decision = schedule.decide(inputs)
 
             reused = previous if decision.action == Action.SKIP else None
-            if reused:
-                cached = reused.restore(ctx, check_id)
-                if not self.observe_only:
-                    self._log(ctx, check_id, decision)
-                    return cached
+            if reused and not self.observe_only:
+                self._log(ctx, check_id, decision)
+                return reused.restore(ctx, check_id)
 
             actual = await check.run(ctx)
             status = schedule.status(ctx, actual)
