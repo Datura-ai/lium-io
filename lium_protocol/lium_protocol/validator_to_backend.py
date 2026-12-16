@@ -211,6 +211,7 @@ class PodSshObservation(pydantic.BaseModel):
     result: PodSshResult
     errno: int | None = None
     fleet_ok: bool = True
+    observed_at: datetime | None = None
 
 
 class CouldNotLookCode(enum.StrEnum):

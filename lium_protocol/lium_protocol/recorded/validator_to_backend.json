@@ -215,12 +215,14 @@
           {
             "pod_id": "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f",
             "result": "banner",
+            "observed_at": "2026-09-25T10:15:12Z",
             "errno": null,
             "fleet_ok": true
           },
           {
             "pod_id": "9a8b7c6d-5e4f-4302-b1a0-f9e8d7c6b5a4",
             "result": "timeout",
+            "observed_at": "2026-09-25T10:15:15Z",
             "errno": 110,
             "fleet_ok": true
           }
@@ -265,6 +267,7 @@
           {
             "pod_id": "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f",
             "result": "refused",
+            "observed_at": "2026-09-25T10:15:11Z",
             "errno": 111,
             "fleet_ok": false
           }

@@ -124,6 +124,7 @@ class PodSshObservation(pydantic.BaseModel):
     result: PodSshResult
     errno: int | None = None
     fleet_ok: bool = True
+    observed_at: datetime | None = None
 
 
 # The backend bounds ExecutorSpecRequest.pod_states at 256 entries (lium-platform#312,
