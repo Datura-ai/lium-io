@@ -200,6 +200,12 @@ async def test_the_monitor_check_stops_and_counts_only_processes_in_the_executor
 async def test_a_monitor_that_ignores_term_is_gone_before_its_replacement_starts(node, monkeypatch):
     from services.task.checks import start_gpu_monitor
 
+    class IgnoredTermRunner(LocalRunner):
+        async def run(self, cmd, **kwargs):
+            # The legacy monitor ignores TERM. Keep every poll and all waits from KILL onward.
+            cmd = cmd.replace("sleep 0.1; done", '[ "$i" -lt 50 ] || sleep 0.1; done', 1)
+            return await super().run(cmd, **kwargs)
+
     legacy = node.tmp / "root" / "app" / "src" / "gpus_utility.py"
     legacy.parent.mkdir(parents=True)
     # stuck like a monitor in a driver call: TERM does not end it
@@ -211,7 +217,7 @@ async def test_a_monitor_that_ignores_term_is_gone_before_its_replacement_starts
     running = subprocess.Popen([sys.executable, str(legacy)])
     try:
         assert await _until(node.tmp / "LEGACY_MONITOR")
-        result = await StartGPUMonitorCheck().run(_ctx(node, LocalRunner(node.tmp)))
+        result = await StartGPUMonitorCheck().run(_ctx(node, IgnoredTermRunner(node.tmp)))
         assert result.passed and result.event.reason_code == "MONITOR_STARTED"
         assert running.poll() is not None  # already gone when the replacement was reported
     finally:

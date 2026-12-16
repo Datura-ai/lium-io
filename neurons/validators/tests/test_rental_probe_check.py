@@ -11,8 +11,10 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import count
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
@@ -243,6 +245,7 @@ class FakeRedis:
         self.expiries: dict[str, int | None] = {}
         # the renter creates running on the node now, as RentedMidCycleCheck reads them
         self.pending_pods: list[dict] = []
+        self.hashes: dict[str, dict[str, str]] = {}
 
     async def get_pending_pods(self, miner_hotkey, executor_id):
         return self.pending_pods
@@ -287,6 +290,19 @@ class FakeRedis:
 
     async def remove_pending_pod(self, miner_hotkey, executor_id, pod_id):
         self.removed_pending.append((miner_hotkey, executor_id, pod_id))
+
+    async def hset(self, key, field, value):
+        self.hashes.setdefault(key, {})[field] = value
+
+    async def hdel(self, key, *fields):
+        for f in fields:
+            self.hashes.get(key, {}).pop(f, None)
+
+    async def hgetall(self, key):
+        return {f.encode(): v.encode() for f, v in self.hashes.get(key, {}).items()}
+
+    def probe_records(self) -> set[str]:
+        return set(self.hashes.get(f"rental_probe_pods:{EXECUTOR.uuid}", {}))
 
     def stamped(self) -> bool:
         # stamped by this probe: the pass on record a test starts with does not count
@@ -457,9 +473,9 @@ def renter_path(
 
     async def open_connection(host, port, **_kwargs):
         seen["tcp"] = (host, port)
+        seen["tcp_connects"] += 1
         if not sshd_listens:
             raise ConnectionRefusedError(111, "Connection refused")
-        seen["tcp_connects"] += 1
         return FakeReader(SSH_BANNER if sshd_up() else b""), MagicMock()
 
     async def connect(**kwargs):
@@ -483,6 +499,19 @@ def renter_path(
         patch.object(module, "_SSH_LOGIN_BACKOFF_SECONDS", (0.01,)),
     ):
         yield seen
+
+
+@contextmanager
+def refused_ssh_attempts() -> Iterator[None]:
+    # Advance on each deadline check even if the connection fails before reaching the TCP stub.
+    with (
+        probe_settings(deadline=1),
+        renter_path(sshd_listens=False) as seen,
+        patch.object(module, "time", wraps=time) as clock,
+    ):
+        clock.monotonic.side_effect = count(time.monotonic(), 0.5)
+        yield
+        assert seen["tcp_connects"] == 2
 
 
 @pytest.mark.asyncio
@@ -605,7 +634,7 @@ async def test_a_failed_probe_clears_an_earlier_pass_stamp_and_records_the_faile
     relists it (review)."""
     redis = FakeRedis(last_ok=time.time() - 7 * 3600)
     ctx, docker, _ = make_probe_context(redis=redis)
-    with probe_settings(interval_hours=6, deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and result.event.reason_code == Msg.PROBE_FAILED.reason
     assert not redis.stamped()
@@ -615,7 +644,7 @@ async def test_a_failed_probe_clears_an_earlier_pass_stamp_and_records_the_faile
 
     # next cycle: the node is probed again, not skipped
     ctx, docker, _ = make_probe_context(redis=redis)
-    with probe_settings(interval_hours=6, deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.event.reason_code == Msg.PROBE_FAILED.reason
     assert len(docker.create_calls) == 1
@@ -680,7 +709,7 @@ async def test_a_failure_that_cannot_be_recorded_still_holds_a_proven_node_until
     redis = _FailureWriteRefused()
     redis.store[f"rental_probe_proven:{EXECUTOR.uuid}"] = "1"
     ctx, _, _ = make_probe_context(redis=redis)
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and redis.standing_failure() is None
 
@@ -1164,7 +1193,7 @@ async def test_a_standing_failure_holds_through_cycles_without_a_verdict_until_a
     node relisted without a clean probe fails a renter's pod first."""
     redis = FakeRedis()
     ctx, docker, _ = make_probe_context(redis=redis)
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         assert (await RentalProbeCheck().run(ctx)).passed is False
     assert redis.standing_failure() == STEP_SSHD_LISTEN
 
@@ -1324,6 +1353,7 @@ async def test_success_records_every_step_tears_down_and_stamps_the_interval():
     assert redis.expiries[f"rental_probe_ok:{EXECUTOR.uuid}"] == module._REDIS_STAMP_TTL_SECONDS
     probe_pod_id = docker.create_calls[0][0].pod_id
     assert redis.removed_pending == [(MINER, EXECUTOR.uuid, probe_pod_id)]
+    assert not redis.probe_records()  # the container is gone, so is the record
     assert result.updates == {"idle_check_passed": True}  # DAH-6784: the full check ran and passed
 
 
@@ -1724,7 +1754,7 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
     works) and the probe zeroes the node for its own missing container; or the backend cannot be read
     afterwards and the race is assumed away."""
     ctx, docker, _ = make_probe_context(rented_now=[rented_data(), rented_data(pods=1)])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True
     assert result.event.reason_code == Msg.INCONCLUSIVE.reason
@@ -1736,7 +1766,7 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
     # its pending mark is gone by the time the probe looks, and a false failure would then stand for the
     # filler's whole run
     ctx, docker, redis = make_probe_context(rented_now=[rented_data(), rented_data(fillers=1)])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.event.reason_code == Msg.INCONCLUSIVE.reason and result.updates == {}
     assert result.event.what_we_saw["reason"] == "node was given a filler during the probe"
@@ -1746,12 +1776,12 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
         redis=FakeRedis(failed_step=STEP_GPU_COUNT),
         rented_now=[rented_data(), rented_data(fillers=1)],
     )
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and result.event.what_we_saw["standing_failure"] is True
 
     ctx, docker, _ = make_probe_context(rented_now=[rented_data(), None])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
     assert result.event.what_we_saw["reason"] == "could not rule out a rental during the probe"
@@ -1764,7 +1794,7 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
             return False
 
     ctx, docker, _ = make_probe_context(redis=RedisFailingAfterTheProbe())
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
     assert result.event.what_we_saw["reason"] == "could not rule out a rental during the probe"
@@ -1776,7 +1806,7 @@ async def test_a_renters_create_running_beside_the_probe_is_not_penalised():
     dispatched during the probe runs beside it and sweeps `pod_<probe>` away; the backend may not list
     that pod yet, and only this validator's pending-pod mark shows a rent is being created."""
     ctx, docker, _ = make_probe_context(redis=FakeRedis(renting=[False, True]))
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
     assert result.event.what_we_saw["reason"] == "node was rented during the probe"
@@ -1843,6 +1873,106 @@ async def test_a_cancel_during_the_teardown_finishes_it_and_still_ends_the_run_c
     assert len(docker.delete_calls) == 1
     assert len(redis.removed_pending) == 1
     assert not redis.stamped()
+
+
+class _HangingDeleteDocker(FakeDocker):
+    """Records whether the probe record was in Redis at create time; delete_container waits on `release`."""
+
+    def __init__(self, redis: FakeRedis):
+        super().__init__()
+        self.redis = redis
+        self.recorded_at_create: bool | None = None
+        self.release = asyncio.Event()
+
+    async def create_container(self, payload, executor_info, keypair, private_key, **options):
+        self.recorded_at_create = payload.pod_id in self.redis.probe_records()
+        self.create_result = created(payload.pod_id)
+        return await super().create_container(payload, executor_info, keypair, private_key, **options)
+
+    async def delete_container(self, payload, executor_info, keypair, private_key):
+        self.delete_calls.append((payload, executor_info, keypair, private_key))
+        await self.release.wait()
+        return self.delete_result
+
+
+def _rm_commands(ctx) -> list[str]:
+    return [call.args[0] for call in ctx.ssh.run.call_args_list if "docker" in call.args[0]]
+
+
+@pytest.mark.asyncio
+async def test_a_passed_probe_whose_teardown_dies_mid_delete_is_removed_by_the_next_sweep():
+    """Regression: a restart kills a passed probe's teardown mid-delete; the stale sweep keeps the pod_ container
+    for good (the backend never knew the probe), and the node's default job refuses to start beside it."""
+    redis = FakeRedis()
+    docker = _HangingDeleteDocker(redis)
+    ctx, _, _ = make_probe_context(docker=docker, redis=redis)
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+        while not docker.delete_calls:
+            await asyncio.sleep(0.005)
+        for task in list(module._TEARDOWNS_AFTER_VERDICT):
+            task.cancel()
+        await asyncio.gather(*module._TEARDOWNS_AFTER_VERDICT, return_exceptions=True)
+    assert result.passed and docker.recorded_at_create is True
+    probe_pod_id = docker.create_calls[0][0].pod_id
+    assert redis.probe_records() == {probe_pod_id}
+
+    # a fresh process: only Redis and the host container are left
+    module._PROBES_IN_FLIGHT.clear()
+    fresh, _, _ = make_probe_context(redis=redis)
+    removed = await module.remove_leftover_probe_containers(fresh)
+
+    assert removed == [f"pod_{probe_pod_id}"]
+    assert any(f"docker rm -fv pod_{probe_pod_id}" in cmd for cmd in _rm_commands(fresh))
+    assert not redis.probe_records()
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_never_touches_a_pod_container_without_a_probe_record():
+    """Regression: the sweep decides from the host (a name or a label the provider controls) and removes a
+    renter's pod_ container."""
+    redis = FakeRedis()
+    await redis.hset(f"rental_probe_pods:{EXECUTOR.uuid}", "probe-1", MINER)
+    module._PROBES_IN_FLIGHT.clear()
+    ctx, _, _ = make_probe_context(redis=redis)
+    await module.remove_leftover_probe_containers(ctx)
+    commands = _rm_commands(ctx)
+    assert commands and all("probe-1" in cmd for cmd in commands)
+    assert not any("pod_renter" in cmd for cmd in commands)
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_leaves_a_probe_container_whose_teardown_is_still_running():
+    """Regression: the sweep removes a probe container while this process's teardown is still deleting it."""
+    redis = FakeRedis()
+    docker = _HangingDeleteDocker(redis)
+    ctx, _, _ = make_probe_context(docker=docker, redis=redis)
+    with probe_settings(), renter_path():
+        await RentalProbeCheck().run(ctx)
+        while not docker.delete_calls:
+            await asyncio.sleep(0.005)
+        probe_pod_id = docker.create_calls[0][0].pod_id
+        sweep, _, _ = make_probe_context(redis=redis)
+        assert await module.remove_leftover_probe_containers(sweep) == []
+        assert _rm_commands(sweep) == [] and redis.probe_records() == {probe_pod_id}
+        docker.release.set()
+        await teardowns_after_verdict()
+    assert not redis.probe_records()
+
+
+@pytest.mark.asyncio
+async def test_a_record_left_by_a_crash_before_the_create_is_only_cleared():
+    """Regression: a record whose container never reached the host stays forever, or makes the sweep fail."""
+    redis = FakeRedis()
+    await redis.hset(f"rental_probe_pods:{EXECUTOR.uuid}", "never-created", MINER)
+    module._PROBES_IN_FLIGHT.clear()
+    ctx, _, _ = make_probe_context(redis=redis)
+    ctx.ssh.run.side_effect = [
+        MagicMock(exit_status=1, stdout="", stderr="Error response from daemon: No such container: pod_never-created"),
+        MagicMock(exit_status=1, stdout="", stderr="Error response from daemon: get volume_never-created: no such volume"),
+    ]
+    removed = await module.remove_leftover_probe_containers(ctx)
+    assert removed == ["pod_never-created"] and not redis.probe_records()
 
 
 def test_docker_rm_exit_one_means_gone_only_with_no_such_container():
@@ -2199,7 +2329,7 @@ async def test_pipeline_carries_the_failed_step_to_the_reset_evidence():
         async def emit(self, event):  # pragma: no cover
             pass
 
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         ok, events, last_ctx = await Pipeline([RentalProbeCheck()], sink=Sink()).run(ctx)
     assert ok is False
     assert last_ctx.clear_verified_job_info is True
@@ -2446,7 +2576,7 @@ async def test_a_failure_beside_the_filler_it_started_with_fails_the_node():
     given during the probe, so a broken filler node is never failed."""
     fillers = rented_data(fillers=1)
     ctx, docker, redis = make_probe_context(rented=fillers, rented_now=[fillers, fillers])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
 
     assert result.passed is False and result.event.reason_code == Msg.PROBE_FAILED.reason
@@ -2461,7 +2591,7 @@ async def test_a_filler_given_during_a_probe_beside_another_is_no_verdict():
         rented=rented_data(fillers=1),
         rented_now=[rented_data(fillers=1), rented_data(fillers=2)],
     )
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
 
     assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
@@ -2479,7 +2609,7 @@ async def test_another_miners_rental_neither_skips_the_probe_nor_excuses_its_fai
         update={"miner_hotkey": "other-miner-hotkey", "executor_ip_port": "2222"}
     )
     ctx, docker, _ = make_probe_context(rented_now=[theirs, theirs])
-    with probe_settings(deadline=1), renter_path(sshd_listens=False):
+    with refused_ssh_attempts():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False
     assert len(docker.create_calls) == 1
