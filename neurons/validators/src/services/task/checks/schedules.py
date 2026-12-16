@@ -32,8 +32,7 @@ class PortSchedule(CheckSchedule):
             spec_keys=("verified_ports", "sysbox_runtime"),
         )
 
-    @staticmethod
-    def configuration(ctx: Context) -> tuple:
+    def configuration(self, ctx: Context) -> tuple:
         state = ctx.state
         return (
             port_setup_fingerprint(ctx),
@@ -44,8 +43,7 @@ class PortSchedule(CheckSchedule):
             state.specs.get("sysbox_runtime_scrape_error") == SYSBOX_TEST_TIMED_OUT,
         )
 
-    @staticmethod
-    def status(ctx: Context, result: CheckResult) -> Status:
+    def status(self, ctx: Context, result: CheckResult) -> Status:
         # Judge the probe by the port count PortCountCheck would publish from it.
         if "state" not in result.updates:
             return Status.UNKNOWN
@@ -75,12 +73,10 @@ class VerifyXSchedule(CheckSchedule):
             ),
         )
 
-    @staticmethod
-    def configuration(ctx: Context) -> tuple:
+    def configuration(self, ctx: Context) -> tuple:
         return ctx.executor.address, ctx.state.gpu_model, ctx.state.gpu_count, ctx.state.gpu_uuids
 
-    @staticmethod
-    def status(ctx: Context, result: CheckResult) -> Status:
+    def status(self, ctx: Context, result: CheckResult) -> Status:
         if result.event.reason_code == VerifyXMessages.NO_TASK_TIME.reason:
             return Status.UNKNOWN
         if not result.passed:
@@ -99,8 +95,7 @@ class AllCardsSchedule(CheckSchedule):
     def __init__(self):
         super().__init__(measurement_id="matmul.all_cards")
 
-    @staticmethod
-    def configuration(ctx: Context) -> tuple | None:
+    def configuration(self, ctx: Context) -> tuple | None:
         gpu = ctx.state.specs.get("gpu") or {}
         count = gpu.get("count") or 0
         if not settings.MATMUL_ALLCARDS_CHECK_ENABLED or count <= 1:
@@ -110,8 +105,7 @@ class AllCardsSchedule(CheckSchedule):
             return None
         return ctx.executor.address, count, cards
 
-    @staticmethod
-    def status(ctx: Context, result: CheckResult) -> Status:
+    def status(self, ctx: Context, result: CheckResult) -> Status:
         proof = result.all_cards
         if proof is None or not proof.per_card:
             return Status.UNKNOWN

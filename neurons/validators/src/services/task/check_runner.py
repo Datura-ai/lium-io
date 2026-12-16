@@ -102,8 +102,9 @@ class CheckRunner:
             inputs = DecisionInput(previous, time.time(), configuration, invalidated_at)
             decision = schedule.decide(inputs)
 
-            if decision.action == Action.SKIP:
-                cached = previous.restore(ctx, check_id)
+            reused = previous if decision.action == Action.SKIP else None
+            if reused:
+                cached = reused.restore(ctx, check_id)
                 if not self.observe_only:
                     self._log(ctx, check_id, decision)
                     return cached
@@ -111,13 +112,13 @@ class CheckRunner:
             actual = await check.run(ctx)
             status = schedule.status(ctx, actual)
 
-            if decision.action == Action.SKIP:
+            if reused:
                 # A skip follows only a saved pass, so the live status alone says whether it was right.
                 comparison = {} if status == Status.UNKNOWN else {
                     "match": status == Status.PASS,
                     "would_miss_failure": status == Status.FAIL,
                 }
-                age_seconds = int(inputs.now - previous.measured_at)
+                age_seconds = int(inputs.now - reused.measured_at)
                 self._log(ctx, check_id, decision, actual_status=status, age_seconds=age_seconds, **comparison)
             else:
                 # Only a pass is ever restored: after a fail or unknown the next run measures again.
