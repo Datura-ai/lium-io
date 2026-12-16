@@ -2366,10 +2366,10 @@ async def test_stop_and_gpu_outcomes_are_saved_before_start():
     snapshots = []
 
     async def save(report):
-        snapshots.append((report.pod_stopped, len(report.gpus)))
+        snapshots.append((report.pod_stopped, [gpu.result for gpu in report.gpus]))
 
     async def start():
-        assert snapshots == [(True, 0), (True, 2)]
+        assert snapshots == [(True, []), (True, ["failed", "failed"]), (True, ["reset", "reset"])]
 
     report, _ = await _reset(FakeHost(), start=start, save_progress=save)
     assert report.container_restarted

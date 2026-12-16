@@ -1261,10 +1261,6 @@ class ComputeClient:
                 )
                 return None
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
-        if isinstance(job_request, ContainerCreateRequest):
-            await self._until_stored(
-                f"retire accepted reboot {command_id}", lambda: redis_service.delete(f"unstarted_reboot:{command_id}")
-            )
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
         # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
@@ -1539,6 +1535,10 @@ class ComputeClient:
                     create_id,
                     resumes=resumes,
                 )
+                # The claim can disappear in a restart sweep. Only a durable in-flight record
+                # takes over from acceptance, never a duplicate or an ownership probe.
+                if job_request.command_id:
+                    await redis_service.delete(f"unstarted_reboot:{job_request.command_id}")
 
             retrying = None
             if not await self._write_backend_create_record(pod_id, add):

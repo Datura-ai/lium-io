@@ -1070,6 +1070,15 @@ async def reset_pod_gpus(
             pod_gpu_uuids=pod_gpu_uuids,
             whole_fabric=resets_whole_fabric(plan.owns_host, plan.host_services),
         )
+        if save_progress:
+            # Write ahead of the host call. A lost session must never imply that a card reset succeeded.
+            await save_progress(GpuResetReport(
+                ok=False, pod_stopped=True, stopped_during_reset=True,
+                gpus=[GpuResetOutcome(
+                    index=plan.index_by_uuid[u], uuid=u, result="failed",
+                    detail="GPU reset interrupted before its outcome was confirmed",
+                ) for u in plan.targets],
+            ))
         if not plan.owns_host:
             reset = await _run(runner, command, timeout=_RESET_TIMEOUT_SECONDS)
         else:

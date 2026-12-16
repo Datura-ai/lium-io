@@ -2179,3 +2179,19 @@ async def test_reboot_accepted_before_claim_is_settled_by_restart():
     newer = _client(service)
     await newer.fail_creates_cut_off_by_restart()
     assert not newer.message_queue
+
+
+@pytest.mark.asyncio
+async def test_restart_during_reboot_ownership_check_reports_unstarted_command(monkeypatch):
+    service = _redis_service()
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    client = _client(service)
+    assert await client._accept_create_dispatch(reboot, 1)
+    monkeypatch.setattr(service, "holds_backend_command", AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        await client.miner_driver(reboot)
+    await service.clear_running_backend_commands(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
+    restarted = _client(service)
+    await restarted.fail_creates_cut_off_by_restart()
+    [failure] = restarted.message_queue
+    assert failure.command_id == reboot.command_id

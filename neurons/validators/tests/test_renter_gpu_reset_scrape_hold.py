@@ -40,6 +40,8 @@ from services.gpu_reset import (
 )
 from services.docker_service import POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
 from services.redis_service import (
+    BACKEND_COMMAND_PREFIX,
+    BackendCommand,
     GPU_RESET_PENDING_KIND,
     LAST_SCORED_RESULT_TTL_SECONDS,
     RESET_VERIFIED_JOB_CHANNEL,
@@ -1840,3 +1842,15 @@ async def test_only_confirmed_missing_mount_queues_fenced_stop(mount):
     else:
         docker._mark_half_started_stop_pending.assert_not_awaited()
         docker._stop_half_started_container_later.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reset_progress_lasts_until_delete_and_cannot_be_recreated_by_a_late_write():
+    service = _redis_service()
+    await service.set(BACKEND_COMMAND_PREFIX + "op", BackendCommand(state="running", kept=True).model_dump_json())
+    await service.redis.sadd("kept_reset_answers:pod", "op")
+    await service.save_reset_progress("op", "[]")
+    assert await service.redis.ttl("reset_progress:op") == -1
+    await service.drop_kept_reset_answers_of_pod("pod")
+    await service.save_reset_progress("op", "[]")
+    assert await service.get("reset_progress:op") is None

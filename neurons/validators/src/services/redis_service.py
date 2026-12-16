@@ -1599,6 +1599,23 @@ class RedisService:
         )
         return written is not None  # no match returns nil; a DEL or SET returns its reply
 
+    async def save_reset_progress(self, command_id: str, outcomes: str) -> None:
+        """Keep evidence for exactly the lifetime of the unanswered command, including a lead change."""
+        key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw or BackendCommand.model_validate_json(raw).responses:
+                        return
+                    pipe.multi()
+                    pipe.set(f"reset_progress:{command_id}", outcomes)
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
+
     async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
         """A receipt: the backend has the result, a resend would only replay it."""
         await self._drop_finished_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
@@ -1613,6 +1630,7 @@ class RedisService:
             if command.state == "running":
                 return
             await self.update_backend_command(command_id, value, value, settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS)
+        await self.redis.delete(f"reset_progress:{command_id}")
         await self.redis.srem(index_key, command_id)
 
     async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:
@@ -1622,6 +1640,7 @@ class RedisService:
             if isinstance(command_id, bytes):
                 command_id = command_id.decode()
             await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+            await self.redis.delete(f"reset_progress:{command_id}")
         await self.redis.delete(key)
 
     async def keep_only_awaited_reset_answers(self, awaited: frozenset[str]) -> None:

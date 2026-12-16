@@ -18098,10 +18098,9 @@ class DockerService:
                     raise GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, str(refused)) from refused
 
             async def save_progress(progress: GpuResetReport) -> None:
-                await self.redis_service.set(
-                    f"reset_progress:{payload.command_id}",
+                await self.redis_service.save_reset_progress(
+                    payload.command_id,
                     json.dumps([gpu.model_dump(mode="json") for gpu in progress.gpus]),
-                    ex=7 * 86400,
                 )
 
             return await reset_pod_gpus(
