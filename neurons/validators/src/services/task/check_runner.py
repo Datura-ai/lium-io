@@ -59,9 +59,9 @@ async def _pod_created_at(ctx: Context) -> float:
     try:
         async with asyncio.timeout(RENT_MARK_READ_TIMEOUT_SECONDS):
             stamp = await ctx.services.redis.get(create_started_at_key(ctx.miner_hotkey, ctx.executor.uuid))
-    except (redis.exceptions.RedisError, TimeoutError):
+        return float(stamp) if stamp else 0.0
+    except (redis.exceptions.RedisError, TimeoutError, ValueError):
         return 0.0
-    return float(stamp) if stamp else 0.0
 
 
 class CheckRunner:
@@ -112,7 +112,11 @@ class CheckRunner:
             status = schedule.status(ctx, actual)
 
             if decision.action == Action.SKIP:
-                comparison = self.compare(ctx, schedule, cached, status)
+                # A skip follows only a saved pass, so the live status alone says whether it was right.
+                comparison = {} if status == Status.UNKNOWN else {
+                    "match": status == Status.PASS,
+                    "would_miss_failure": status == Status.FAIL,
+                }
                 age_seconds = int(inputs.now - previous.measured_at)
                 self._log(ctx, check_id, decision, actual_status=status, age_seconds=age_seconds, **comparison)
             else:
@@ -121,15 +125,6 @@ class CheckRunner:
                 self.store.save(reservation, Snapshot.from_result(inputs, status, updates))
                 self._log(ctx, check_id, decision, actual_status=status)
             return actual
-
-    @staticmethod
-    def compare(ctx: Context, schedule: CheckSchedule, cached: CheckResult, status: Status) -> dict[str, Any]:
-        cached_status = schedule.status(ctx, cached)
-        fields: dict[str, Any] = {"cached_status": cached_status}
-        if Status.UNKNOWN not in (cached_status, status):
-            fields["match"] = status == cached_status
-            fields["would_miss_failure"] = cached_status == Status.PASS and status == Status.FAIL
-        return fields
 
     def _log(self, ctx: Context, check_id: str, decision: Decision, **fields: Any) -> None:
         logger.info(

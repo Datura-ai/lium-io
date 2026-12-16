@@ -176,6 +176,7 @@ async def test_verifyx_restores_network_fields_without_advancing_ema(caplog):
     assert current.updates["state"].specs["network"]["verifyx_download_speed"] == 2000
     assert previous.updates["specs"]["network"]["verifyx_download_speed"] == 1000
     assert stored_snapshot(store) == previous
+    assert decisions(caplog)[-1]["match"] is True
 
 
 @pytest.mark.asyncio
@@ -401,3 +402,24 @@ async def test_pod_created_after_the_measurement_invalidates_it(caplog):
     await run_pipeline(ports(store), ctx)
 
     assert decisions(caplog)[-1]["reason"] == Reason.INVALIDATED
+
+
+@pytest.mark.asyncio
+async def test_unreadable_pod_create_mark_counts_as_none(caplog):
+    caplog.set_level(logging.INFO)
+    ctx = port_context()
+    ctx.services.redis.get = AsyncMock(return_value=b"not-a-number")
+
+    assert (await run_pipeline(ports(SnapshotStore()), ctx))[0]
+    assert decisions(caplog)[-1]["reason"] == Reason.NEVER_CHECKED
+
+
+def test_snapshot_past_the_ttl_reads_as_never_measured(monkeypatch):
+    store = SnapshotStore(ttl=timedelta(hours=1))
+    clock = iter([0, 0, 3700])
+    monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: next(clock))
+    with store.reserve("key", "node", 0.0) as reservation:
+        store.save(reservation, Snapshot(0, "same", Status.PASS, 0, None, {}))
+
+    with store.reserve("key", "node", 0.0) as expired:
+        assert expired.previous is None

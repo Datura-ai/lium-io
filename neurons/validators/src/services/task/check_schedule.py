@@ -219,7 +219,9 @@ class SnapshotStore:
             yield None
             return
         self.held.add(key)
-        _, encoded = self.snapshots.get(key, (0.0, b""))
+        measured_at, encoded = self.snapshots.get(key, (0.0, b""))
+        if measured_at < time.time() - self.ttl_seconds:
+            encoded = b""
         try:
             yield Reservation(key, _parse_snapshot(encoded), max(invalidated_at, self.invalidated_at.get(node, 0.0)))
         except BaseException:
