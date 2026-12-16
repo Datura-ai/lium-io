@@ -53,10 +53,14 @@ def _normalise(value):
 @pytest.mark.parametrize("entry", recorded("backend_to_validator"), ids=_ids("backend_to_validator"))
 def test_command_id_is_optional_and_ignored_by_old_message_model(entry: dict) -> None:
     from lium_protocol.backend_to_validator import ServerRequest
-    from lium_protocol.base import Message
+    from lium_protocol.base import Message, ProtocolError
 
     model = BACKEND_MESSAGES.parse_obj(entry["message"])
-    if isinstance(model, ServerRequest):
+    if getattr(model, "answer_until_receipt", False):
+        # the one exception: its answer is kept under the command_id, so a resend without one would run it again
+        with pytest.raises(ProtocolError, match="requires a command_id"):
+            BACKEND_MESSAGES.parse_obj({**entry["message"], "command_id": ""})
+    elif isinstance(model, ServerRequest):
         assert model.command_id == ""
         payload = {**entry["message"], "command_id": "retry"}
         assert BACKEND_MESSAGES.parse_obj(payload).command_id == "retry"
@@ -65,8 +69,8 @@ def test_command_id_is_optional_and_ignored_by_old_message_model(entry: dict) ->
         assert "command_id" not in type(model).model_fields
 
 
-@pytest.mark.parametrize("message_type", ["SshPubKeyAdded", "SshPubKeyRemoved", "FailedRequest"])
-def test_ssh_key_answer_command_id_is_optional(message_type: str) -> None:
+@pytest.mark.parametrize("message_type", ["SshPubKeyAdded", "SshPubKeyRemoved", "FailedRequest", "ContainerDeleted"])
+def test_answer_command_id_is_optional(message_type: str) -> None:
     message = {"message_type": message_type, "miner_hotkey": "m", "executor_id": "e", "pod_id": "p", "msg": "x"}
 
     assert VALIDATOR_MESSAGES.parse_obj(message).command_id == ""

@@ -167,8 +167,14 @@ async def fetch_docker_hub_digest(image: str) -> str | None:
         return None
 
 
-async def fetch_executor_image_digest() -> str | None:
+def _executor_image_ref() -> str:
+    """EXECUTOR_IMAGE_REF as Docker Hub's registry API names it: an image without a namespace is under library/."""
     ref = settings.EXECUTOR_IMAGE_REF
+    return ref if "/" in ref.partition(":")[0] else f"library/{ref}"
+
+
+async def fetch_executor_image_digest() -> str | None:
+    ref = _executor_image_ref()
     timeout = aiohttp.ClientTimeout(total=30)
     async with trusted_session(timeout=timeout) as session:
         return await fetch_registry_digest(session, ref, accept=_EXECUTOR_MANIFEST_ACCEPT)
@@ -188,7 +194,7 @@ async def executor_build_published(digest: str | None) -> bool | None:
     now = asyncio.get_running_loop().time()
     if cached is not None and (cached[0] or now - cached[1] < _NOT_PUBLISHED_TTL_SECONDS):
         return cached[0]
-    repository = settings.EXECUTOR_IMAGE_REF.partition(":")[0]
+    repository = _executor_image_ref().partition(":")[0]
     try:
         async with trusted_session(timeout=aiohttp.ClientTimeout(total=15)) as session:
             async with session.get(

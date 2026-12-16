@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from datura.requests.base import BaseRequest
 from datura.requests.miner_requests import PodLog
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_serializer
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_serializer, model_validator
 
 # absolute, no `.`/`..` segment, no shell metacharacter; `/lium-cipher` (the encrypted volume's ciphertext mount) and
 # `/mnt` (where an attached Volume mounts) are reserved
@@ -56,6 +56,19 @@ class CustomOptions(BaseModel):
             startup_commands=custom_options.startup_commands,
             shm_size=shm_size,
         )
+
+    @staticmethod
+    def user_port_count(custom_options: 'CustomOptions | None', enable_jupyter: bool | None) -> int:
+        """The port mappings a create asks for besides SSH and Jupyter, which the validator adds itself whatever the
+        list says. An initial_port_count of 0 asks for none; a negative one is unset."""
+        if not custom_options:
+            return 0
+        if custom_options.internal_ports:
+            own_ports = {22, 8888} if enable_jupyter else {22}
+            # distinct ports: generate_portMappings maps each container port once
+            return len(set(custom_options.internal_ports) - own_ports)
+        count = custom_options.initial_port_count
+        return count if count is not None and count >= 1 else 0
 
     @staticmethod
     def reserved_volume_paths(volumes: list[str] | None) -> list[str]:
@@ -239,6 +252,8 @@ class ContainerRequestType(enum.Enum):
     InstallJupyterServer = "InstallJupyterServer"
     ResetPodGpuRequest = "ResetPodGpuRequest"
     LockPodGpuClocksRequest = "LockPodGpuClocksRequest"
+    ContainerDeleteOnNodeLeftRequest = "ContainerDeleteOnNodeLeftRequest"
+    GpuResetResultReceipt = "GpuResetResultReceipt"
 
 
 class ForcedValidationCycleRequest(BaseModel):
@@ -256,6 +271,13 @@ class RecheckExecutorRequest(BaseModel):
 
     message_type: Literal["RecheckExecutorRequest"]
     executor_id: str
+
+
+class AwaitedGpuResets(BaseModel):
+    """On every connect, before any resend: the resets kept until a receipt that the backend still awaits."""
+
+    message_type: Literal["AwaitedGpuResets"]
+    reset_command_ids: list[str]
 
 
 class WorkloadKind(enum.Enum):
@@ -283,6 +305,22 @@ class ExternalVolumeInfo(BaseModel):
     iam_user_access_key: str = Field(repr=False)
     iam_user_secret_key: str = Field(repr=False)
     session_token: str | None = Field(default=None, repr=False)
+    # an S3-compatible store other than AWS (DAH-7653); absent means AWS S3, as before
+    endpoint: str | None = None
+    region: str | None = None
+
+
+def storage_repository_spec(volume_info: ExternalVolumeInfo, password: str | None) -> dict[str, object]:
+    """The executor's restic repository for this volume; every restic path builds it here, so none drops a field."""
+    return {
+        "bucket": volume_info.name,
+        "access_key_id": volume_info.iam_user_access_key,
+        "secret_access_key": volume_info.iam_user_secret_key,
+        "session_token": volume_info.session_token,
+        "password": password,
+        # the executor's RepositorySpec defaults both to AWS when absent
+        **{key: value for key in ("endpoint", "region") if (value := getattr(volume_info, key, None))},
+    }
 
 
 class BootstrapRestoreSpec(BaseModel):
@@ -489,6 +527,24 @@ class ResetPodGpuRequest(ContainerBaseRequest):
     request_id: str
     # the plaintext path of an encrypted pod volume: the restart remounts it; without it such a pod is refused
     local_volume_path: str | None = None
+    # the backend acknowledges the result with GpuResetResultReceipt: the finished answer is kept until then (or the
+    # pod's delete), so a resend after any outage replays it and never resets twice. False: kept 900 s, as before
+    answer_until_receipt: bool = False
+
+    @model_validator(mode="after")
+    def _kept_answer_needs_its_command_id(self) -> "ResetPodGpuRequest":
+        # the answer is kept under the command_id: without one, a resend would run the reset again
+        if self.answer_until_receipt and not self.command_id:
+            raise ValueError("answer_until_receipt requires a command_id")
+        return self
+
+
+class GpuResetResultReceipt(ContainerBaseRequest):
+    """The backend handled the PodGpuResetResult of the reset whose command_id is `reset_command_id`."""
+
+    message_type: ContainerRequestType = ContainerRequestType.GpuResetResultReceipt
+    # not command_id, which miner_driver dedupes on
+    reset_command_id: str
 
 
 class LockPodGpuClocksRequest(ContainerBaseRequest):
@@ -515,6 +571,15 @@ class ContainerDeleteRequest(ContainerBaseRequest):
     container_name: str
     local_volume: str | None = None
     external_volume: str | None = None
+
+
+class ContainerDeleteOnNodeLeftRequest(ContainerDeleteRequest):
+    """lium_protocol ContainerDeleteOnNodeLeftRequest: the delete for the node a moved pod left
+    (DockerService._delete_on_node_left). Only the pod's container labelled create_command_id is removed."""
+
+    message_type: ContainerRequestType = ContainerRequestType.ContainerDeleteOnNodeLeftRequest
+    # the create command id of the placement on the node left: only a container that create made is removed
+    create_command_id: str
 
 
 class GetPodLogsRequestFromServer(ContainerBaseRequest):
@@ -641,6 +706,8 @@ class ProfilerStepName(str, enum.Enum):
     # DAH-3246: the image-presence probe, once folded into DOCKER_PULL (whose value was ~0.4 s
     # of probe on a rental whose pull was skipped). Its own step from here on.
     DOCKER_IMAGE_INSPECT = "Docker image inspect step finished"
+    # DAH-6855: the rental egress rules written and read back, once part of the step after it
+    RENTAL_EGRESS = "Rental egress step finished"
     CUSTOM_DOCKER_BUILD = "Custom docker build step finished"
     DOCKER_PULL = "Docker pull step finished"
     CONTAINER_CLEANING = "Container cleaning step finished"
@@ -769,6 +836,9 @@ class ContainerCreated(ContainerBaseResponse):
     volume_encryption_status: VolumeEncryptionStatus | None = None
     # protocol 2.13.0: the ContainerCreateRequest's command_id, so the backend can tell which dispatch this completes
     command_id: str = ""
+    # the id Docker gave the container this create made; the backend lists it with the pod so a later
+    # cycle checks it is still that container
+    container_id: str | None = None
 
 
 class ContainerStarted(ContainerBaseResponse):
@@ -783,6 +853,8 @@ class ContainerStopped(ContainerBaseResponse):
 
 class ContainerDeleted(ContainerBaseResponse):
     message_type: ContainerResponseType = ContainerResponseType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, so the backend can tell which delete send this confirms
+    command_id: str = ""
 
 
 class SshPubKeyAdded(ContainerBaseResponse):
@@ -824,6 +896,8 @@ class FailedContainerErrorCodes(enum.Enum):
     # DAH-2703: the container we created was gone from the host before creation finished — a
     # host-side reaper, not a container that failed on its own.
     ContainerVanished = "ContainerVanished"
+    # a delete for the node a moved pod left found another placement's container or another boot; nothing deleted
+    NotTheNodeLeft = "NotTheNodeLeft"
     # DAH-6737: our own step (the undo's egress guard refused) left no container of the pod running, as Docker
     # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
     # is ExecutorUnreachable, the host's
@@ -925,6 +999,7 @@ class PodGpuResetResult(ContainerBaseResponse):
     gpus: list[GpuResetOutcome] = []
     detail: str | None = None
     pod_stopped: bool | None = None
+    stopped_by_reset: bool = False
 
 
 class GpuClockOutcome(BaseModel):

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import runpy
 import shlex
 import signal
 import subprocess
@@ -15,6 +16,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -61,7 +63,7 @@ def hold(seconds):
         return
     (root / "held").write_text(str(min(seconds, float(budget))))
     if seconds > float(budget):
-        os._exit(137)
+        sys.exit(137)
 
 
 def wait_for_release():
@@ -229,8 +231,21 @@ def _run_on_a_virtual_clock(arguments: list[str], *, lock_held_seconds: float = 
         clock.now += seconds
 
     def run(command: list[str], *, timeout: float | None = None, **_: Any) -> subprocess.CompletedProcess:
-        env = {**os.environ, "FAKE_DOCKER_TIMEOUT": str(math.inf if timeout is None else timeout)}
-        result = subprocess.run(command, capture_output=True, text=True, env=env)
+        # Only the virtual clock runs the fake Docker client in this interpreter.
+        assert command[0] == argv[0] and os.access(command[0], os.X_OK)
+        budget = str(math.inf if timeout is None else timeout)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(sys, "argv", command.copy()),
+            patch.dict(os.environ, FAKE_DOCKER_TIMEOUT=budget),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            pytest.raises(SystemExit) as exit_status,
+        ):
+            runpy.run_path(command[0], run_name="__main__")
+        result = subprocess.CompletedProcess(
+            command, exit_status.value.code, out.getvalue(), err.getvalue()
+        )
         held_file = root / "held"
         held = float(held_file.read_text()) if held_file.exists() else 0.0
         held_file.unlink(missing_ok=True)

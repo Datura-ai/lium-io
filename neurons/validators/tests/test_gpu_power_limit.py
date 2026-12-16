@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import time
 from unittest.mock import AsyncMock
 
+import asyncssh
 import neurons.validators.src.services.gpu_power_limit as gpl
 import pytest
 from helpers import FakeRedis as SharedFakeRedis
@@ -230,6 +231,56 @@ async def test_rental_start_record_survives_a_reboot_of_the_same_rental(
     assert _ratio(redis, "GPU-0") == expected
 
 
+@pytest.mark.parametrize(
+    ("name", "fails"),
+    [("NVIDIA GB10", False), ("NVIDIA H100 80GB HBM3", True)],
+    ids=["a gb10 has no settable cap", "another card with no reading is still unreadable"],
+)
+@pytest.mark.asyncio
+async def test_rental_start_skips_a_gpu_with_no_settable_power_cap(monkeypatch, name, fails) -> None:
+    # DAH-5863: nvidia-smi prints [N/A] for every power limit of a GB10, so its row never parses
+    monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))
+    monkeypatch.setattr(gpl, "_query_power_state", AsyncMock(return_value=_power(350)))
+    ssh = AsyncMock(run=AsyncMock(return_value=FakeRun(stdout=f"GPU-0, NVIDIA H100 80GB HBM3\nGPU-1, {name}\n")))
+    redis = SharedFakeRedis()
+
+    start = gpl.raise_low_power_limits_to_default(ssh, "ex-1", ["GPU-0", "GPU-1"], redis=redis, pod_id="pod-1")
+
+    if fails:
+        with pytest.raises(RuntimeError):
+            await start
+    else:
+        await start
+        assert _ratio(redis, "GPU-0") == {"pod_id": "pod-1", "ratio": 1.0}
+        assert gpl.rental_start_ratio_key("ex-1", "GPU-1") not in redis.store
+
+
+@pytest.mark.asyncio
+async def test_a_gb10_rental_start_passes_on_the_retry_after_a_failed_name_query(monkeypatch) -> None:
+    monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))
+    monkeypatch.setattr(gpl, "_query_power_state", AsyncMock(return_value=_power(350)))
+    names = FakeRun(stdout="GPU-0, NVIDIA H100 80GB HBM3\nGPU-1, NVIDIA GB10\n")
+    ssh = AsyncMock(run=AsyncMock(side_effect=[TimeoutError("nvidia-smi hung"), names]))
+    redis = SharedFakeRedis()
+    with pytest.raises(RuntimeError, match="GPU-1"):
+        await gpl.raise_low_power_limits_to_default(ssh, "ex-1", ["GPU-0", "GPU-1"], redis=redis, pod_id="pod-1")
+
+    await gpl.raise_low_power_limits_to_default(ssh, "ex-1", ["GPU-0", "GPU-1"], redis=redis, pod_id="pod-1")
+
+    assert _ratio(redis, "GPU-0") == {"pod_id": "pod-1", "ratio": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_a_rental_start_with_every_power_reading_asks_no_gpu_names(monkeypatch) -> None:
+    monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))
+    monkeypatch.setattr(gpl, "_query_power_state", AsyncMock(return_value=_power(350, 350)))
+    ssh = AsyncMock()
+
+    await gpl.raise_low_power_limits_to_default(ssh, "ex-1", ["GPU-0", "GPU-1"], redis=SharedFakeRedis(), pod_id="pod-1")
+
+    ssh.run.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_rental_start_of_a_rental_from_before_the_records_records_stock(monkeypatch) -> None:
     monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))
@@ -301,6 +352,35 @@ async def test_rental_start_record_read_outage_fails_the_create(monkeypatch) -> 
     monkeypatch.setattr(gpl, "_set_side_by_side", AsyncMock(return_value=0))
     with pytest.raises(gpl.GpuPowerRestoreStateError):
         await _rental_start(monkeypatch, SharedFakeRedis(failing=True), _power(280))
+
+
+def _ssh_timeout() -> asyncssh.TimeoutError:
+    # what ssh.run(timeout=...) raises when nvidia-smi does not answer; its str() is ""
+    return asyncssh.TimeoutError(None, POWER_STATE_CMD, None, None, None, None, "", "")
+
+
+@pytest.mark.asyncio
+async def test_a_power_state_query_timeout_names_itself() -> None:
+    ssh = AsyncMock()
+    ssh.run.side_effect = _ssh_timeout()
+
+    with pytest.raises(RuntimeError) as raised:
+        await gpl._query_power_state(ssh)
+
+    assert "TimeoutError" in str(raised.value)
+    assert f"{gpl.NVIDIA_SMI_TIMEOUT_SECONDS} s" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_rental_start_never_fails_with_an_empty_reason(monkeypatch) -> None:
+    monkeypatch.setattr(gpl, "_query_power_state", AsyncMock(side_effect=_ssh_timeout()))
+
+    with pytest.raises(RuntimeError) as raised:
+        await gpl.raise_low_power_limits_to_default(
+            AsyncMock(), "ex-1", None, redis=SharedFakeRedis(), pod_id="pod-1"
+        )
+
+    assert str(raised.value).startswith("GPU power state could not be read to record the rental start: TimeoutError")
 
 
 @pytest.mark.asyncio

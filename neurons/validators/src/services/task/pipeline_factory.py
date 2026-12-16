@@ -8,6 +8,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import cast
 
 import asyncssh
@@ -36,6 +37,7 @@ from .checks import (
     CapabilityCheck,
     CollateralStatusCheck,
     ContainerDownloadSpeedCheck,
+    ContainerOutboundCheck,
     CpuTruthCheck,
     CustomBuildOrphanSweepCheck,
     RentalEgressGuardCheck,
@@ -58,12 +60,13 @@ from .checks import (
     GpuThermalThrottleCheck,
     GpuUsageCheck,
     GpuVramPrecheck,
+    GraceHostArchCheck,
     SpecFloorCheck,
     GpuModelVerdictCheck,
     HardwareIdentityCheck,
     IdleDiskWriteCheck,
     InspectorRentedCheck,
-    LocalVerifyCheck,
+    LiumdVerifyCheck,
     LoginUserCheck,
     MachineSpecScrapeCheck,
     NodeAccountCheck,
@@ -79,10 +82,13 @@ from .checks import (
     RentalProbeCheck,
     RentedSinceStartCheck,
     RentalVerificationCheck,
+    RentedFabricPortCheck,
     RentedGpuDropCheck,
     RentedPodNetworkCheck,
     RentedPodOwnershipCheck,
     RentedPodResourcesCheck,
+    RentedPodStorageCheck,
+    StaticSshdPushCheck,
     RentedThroughputCheck,
     ScoreCheck,
     SpecChangeCheck,
@@ -94,8 +100,12 @@ from .checks import (
     DockerCpuCheck,
     NeedrestartGuardCheck,
     SysboxLayerResetCheck,
+    SysboxRuntimeWrapperCheck,
+    SysboxUpgradeCheck,
     HostPidMaxCheck,
+    HostIpForwardCheck,
     PidHostRequiredCheck,
+    RentalNetworkCheck,
     SysboxRequiredCheck,
     TdxHostCheck,
     RentedMidCycleCheck,
@@ -121,6 +131,20 @@ from .score_calculator import calculate_scores
 
 logger = logging.getLogger(__name__)
 
+
+
+
+
+def _liumd_checks(mode: str) -> list[Check]:
+    """The one liumd check, only when a step is in that mode."""
+    if not any(
+        getattr(settings, f"VALIDATOR_LIUMD_{step.upper()}") == mode
+        for step in ("matmul", "verifyx")
+    ):
+        return []
+    return [LiumdVerifyCheck(mode=mode)]
+
+
 JOB_LENGTH = 300
 
 # DAH-2211: singleton for per-executor cadence tracking across pipeline cycles.
@@ -131,8 +155,19 @@ _CUSTOM_BUILD_ORPHAN_SWEEP_SINGLETON = CustomBuildOrphanSweepCheck()
 # Same reason: per-executor cadence state, shared by the two positions. Never before a scored step:
 # a rented node is guarded inside TenantEnforcementCheck's rented halt, an idle node after ScoreCheck.
 _RENTAL_EGRESS_GUARD_LAST_RUN: dict[tuple, float] = {}
-_RENTAL_EGRESS_GUARD_RENTED = RentalEgressGuardCheck(rented_only=True, last_run=_RENTAL_EGRESS_GUARD_LAST_RUN)
-_RENTAL_EGRESS_GUARD_IDLE = RentalEgressGuardCheck(last_run=_RENTAL_EGRESS_GUARD_LAST_RUN)
+# DAH-6855: and the confirmed misses, so the error stands whichever position reads the node next
+_RENTAL_EGRESS_GUARD_MISSING: dict[tuple, dict] = {}
+_RENTAL_EGRESS_GUARD_STATE = {
+    "last_run": _RENTAL_EGRESS_GUARD_LAST_RUN,
+    "missing": _RENTAL_EGRESS_GUARD_MISSING,
+    "restored": set(),
+}
+_RENTAL_EGRESS_GUARD_RENTED = RentalEgressGuardCheck(rented_only=True, **_RENTAL_EGRESS_GUARD_STATE)
+# the fallback write when the pipeline ends before the in-run one
+_RENTAL_EGRESS_GUARD_IDLE = RentalEgressGuardCheck(**_RENTAL_EGRESS_GUARD_STATE)
+# DAH-6855: the idle read (an executor that applies the rules itself) or write (an older one), in the run so a
+# missing drop is its event
+_RENTAL_EGRESS_GUARD_IDLE_READ = RentalEgressGuardCheck(on_completion=False, **_RENTAL_EGRESS_GUARD_STATE)
 
 # DAH-2805: same reason — the download-temporary sweep inside this check carries its own per-executor
 # cadence, and a fresh instance every cycle would sweep every cycle.
@@ -196,6 +231,7 @@ class PipelineFactory:
         encrypted_private_key: str | None = None,
         task_started_at: float | None = None,
         deadline_monotonic: float | None = None,
+        check_started_at: datetime | None = None,
     ) -> Context:
         """Build the base validation context with all configuration.
 
@@ -210,6 +246,7 @@ class PipelineFactory:
                 create_container / delete_container calls (DAH-3436); None disables the probe
             task_started_at: time.monotonic() at the executor task's start, which its timeout counts from
             deadline_monotonic: an express recheck's own earlier deadline (time.monotonic()), or None
+            check_started_at: when the miner's answer this check connects from arrived, or None
             encrypted_files: Encrypted validation files
             tdx_attestation_passed: Whether TDX attestation passed
             gpu_attestation_passed: NVIDIA CC GPU attestation outcome (None = not performed)
@@ -248,6 +285,7 @@ class PipelineFactory:
             pipeline_id=pipeline_id,
             started_at_monotonic=task_started_at or time.monotonic(),
             deadline_monotonic=deadline_monotonic,
+            check_started_at=check_started_at,
             executor=executor_info,
             miner_hotkey=miner_info.miner_hotkey,
             miner_coldkey=miner_info.miner_coldkey,
@@ -340,10 +378,13 @@ class PipelineFactory:
                 NeedrestartGuardCheck(),
                 # DAH-6804: same place: installs the boot-time layer reset on idle Sysbox hosts without it
                 SysboxLayerResetCheck(),
+                # DAH-7354: then the runtime wrapper that shifts a failed start's layer back before each create
+                SysboxRuntimeWrapperCheck(),
                 # Non-fatal, right after the scrape. A rented node that lost a GPU fails the fatal
                 # GPU checks below (DETAILS_MISMATCH, GPU_MISSING), which halt the cycle before
                 # TenantEnforcementCheck; this reports it to the backend on that same cycle.
                 RentedGpuDropCheck(),
+                RentedFabricPortCheck(),
                 # DAH-4457: a node whose GPU dropped out is hidden until its cards stay back; before the fatal GPU
                 # checks and the rented short-circuit, so rented and idle nodes are held alike.
                 GpuLossHoldCheck(),
@@ -366,6 +407,7 @@ class PipelineFactory:
                 # here — before the rented short-circuit (TenantEnforcementCheck)
                 # — to gate rented and idle executors alike.
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 # pure-data hard floors on the scraped specs, before the rented short-circuit like the VRAM gate
                 SpecFloorCheck(),
                 # DAH-2928: pure-data, non-fatal report on specs.disk_health from the scrape. A
@@ -431,6 +473,10 @@ class PipelineFactory:
                 # Fatal, so it runs after the stale container cleanup and every non-fatal check above: a halt here
                 # must not leave an ended rental's container running on the host or skip one of them
                 HostPidMaxCheck(),
+                # the create refuses every rental on a lium-rentals network that is not an isolated bridge; same place
+                RentalNetworkCheck(),
+                # a host with IPv4 forwarding off gives every pod a network that reaches nothing; same place
+                HostIpForwardCheck(),
                 PortConnectivityCheck(),
                 PortCountCheck(),
                 # Before the rented short-circuit; it leaves a rented node alone itself (no pull beside a
@@ -448,10 +494,15 @@ class PipelineFactory:
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
+                RentedPodStorageCheck(),
+                # a critical pinned sshd into running pods; it writes into them, so never in the dry run
+                StaticSshdPushCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
+                # F-2121: every cycle, rented and idle; starts a container too, so never in the dry run either
+                ContainerOutboundCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
                 GpuModelVerdictCheck(),
                 TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED),
@@ -466,10 +517,9 @@ class PipelineFactory:
                 RentalVerificationCheck(),
                 # the rental probe can take up to 300 s, and a rent can land meanwhile
                 RentedMidCycleCheck(),
-                # liumd phase 1 (DAH-2834): one signed `POST /verify` runs the VerifyX and matmul
-                # challenges on the executor side by side; the two checks below consume a judged,
-                # passing answer and run over SSH otherwise. Off by default, never fatal.
-                LocalVerifyCheck(),
+                # DAH-2834: one signed `liumd run` for the steps put in enforce; the two checks
+                # below consume only a judged, passing answer. In enforce there is no SSH fallback.
+                *_liumd_checks("enforce"),
                 VerifyXCheck(),
                 # DAH-4961: the listing's disk floor, judged on the figure VerifyX just published (idle nodes only)
                 DiskSpaceCheck(),
@@ -502,8 +552,12 @@ class PipelineFactory:
                 IdleDiskWriteCheck(),
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
+                # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
+                *_liumd_checks("shadow"),
                 ScoreCheck(),
+                _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,
+                SysboxUpgradeCheck(),
                 FinalizeCheck(),
             ],
         )
@@ -533,10 +587,11 @@ class PipelineFactory:
         each deciding exactly as there, in an order that waits less.
 
         - The host prerequisites (port connectivity, port count, registry pull, sysbox, pid, docker CPU) and the
-          rental check run first, after `TenantEnforcementCheck` halted a rented node, so neither the executor's
-          `POST /verify` nor VerifyX can spend the rental check's time (DAH-5933 review).
-        - `LocalVerifyCheck` runs alone next: its VerifyX challenge measures the node's network, so nothing else
-          of ours may be pulling an image or copying a challenge while it does, and the matmul consumes its answer.
+          rental check run first, after `TenantEnforcementCheck` halted a rented node, so neither the liumd call
+          nor VerifyX can spend the rental check's time (DAH-5933 review).
+        - `LiumdVerifyCheck` runs alone next: its VerifyX challenge measures the node's network, so nothing else
+          of ours may be pulling an image or copying a challenge while it does, and the consumers read its judged
+          answer.
         - The GPU checks (matmul, fault probe, cached template) follow. `RentedSinceStartCheck` right after the matmul,
           and again right after the pinned-memory probe, halts a node whose customer pod either of them found started
           during the run, before any later GPU workload. Every check that re-reads the rentals mid-run is followed by
@@ -566,7 +621,10 @@ class PipelineFactory:
                 NeedrestartGuardCheck(),
                 # DAH-6804: same place: installs the boot-time layer reset on idle Sysbox hosts without it
                 SysboxLayerResetCheck(),
+                # DAH-7354: then the runtime wrapper that shifts a failed start's layer back before each create
+                SysboxRuntimeWrapperCheck(),
                 RentedGpuDropCheck(),
+                RentedFabricPortCheck(),
                 GpuLossHoldCheck(),
                 GpuThermalThrottleCheck(),
                 # a renter filling a node with no per-container disk limit fills the host (18 Oct): pure data, before the rented halt
@@ -577,6 +635,7 @@ class PipelineFactory:
                 GpuCountCheck(),
                 GpuModelValidCheck(),
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 SpecFloorCheck(),
                 DiskHealthCheck(),
                 GpuMemoryHealthCheck(),
@@ -603,13 +662,20 @@ class PipelineFactory:
                 _CUSTOM_BUILD_ORPHAN_SWEEP_SINGLETON,
                 # DAH-7041: same place as in build_checks(), after the stale container cleanup
                 HostPidMaxCheck(),
+                RentalNetworkCheck(),
+                HostIpForwardCheck(),
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
+                RentedPodStorageCheck(),
+                # a critical pinned sshd into running pods; it writes into them, so never in the dry run
+                StaticSshdPushCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
+                # F-2121: every cycle, rented and idle; starts a container too, so never in the dry run either
+                ContainerOutboundCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
                 GpuModelVerdictCheck(),
                 TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED),
@@ -630,8 +696,8 @@ class PipelineFactory:
                 RentalVerificationCheck(),
                 # A renter's create since the cycle started halts the run before each GPU workload.
                 RentedMidCycleCheck(),
-                # alone, so no traffic of ours shares the network it measures; ahead of the matmul that consumes it
-                LocalVerifyCheck(),
+                # one signed run, alone, so no traffic of ours shares the network it measures
+                *_liumd_checks("enforce"),
                 RentedMidCycleCheck(),
                 CapabilityCheck(),
                 # a customer pod CapabilityCheck found started during the run is handled right here, before the next
@@ -653,8 +719,12 @@ class PipelineFactory:
                 IdleDiskWriteCheck(),
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
+                # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
+                *_liumd_checks("shadow"),
                 ScoreCheck(),
+                _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,
+                SysboxUpgradeCheck(),
                 FinalizeCheck(),
             ],
         )
@@ -684,8 +754,10 @@ class PipelineFactory:
                 NeedrestartGuardCheck(write=False),
                 # DAH-6804: same place as in build_checks(); under DRY_RUN it reports and installs nothing
                 SysboxLayerResetCheck(write=False),
+                SysboxRuntimeWrapperCheck(write=False),
                 # RentedGpuDropCheck: same place as in build_checks(); under DRY_RUN it logs and posts nothing.
                 RentedGpuDropCheck(),
+                RentedFabricPortCheck(),
                 # DAH-4457: same place as in build_checks(); under DRY_RUN it reads the hold and writes none.
                 GpuLossHoldCheck(),
                 # ticket-0492: pure data, same place as in build_checks().
@@ -698,9 +770,14 @@ class PipelineFactory:
                 TdxHostCheck(),
                 # DAH-7041: one read-only cat; the dry run has no stale container cleanup to run first
                 HostPidMaxCheck(),
+                # one read-only docker network inspect
+                RentalNetworkCheck(),
+                # one read-only cat
+                HostIpForwardCheck(),
                 GpuCountCheck(),
                 GpuModelValidCheck(),
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 SpecFloorCheck(),
                 # DAH-2928: pure-data report on specs.disk_health, same place as in build_checks.
                 DiskHealthCheck(),
@@ -712,12 +789,13 @@ class PipelineFactory:
                 ProviderSideLoadCheck(),
                 # DAH-4564: read-only docker inspect + /proc read — safe in dry run.
                 RentedPodResourcesCheck(),
+                RentedPodStorageCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
                 # restore_stale_caps=False: dry run must not run nvidia-smi -pl on the executor or
                 # consume the shared gpu_power_restore:* records the production pipeline relies on.
                 GpuPowerLimitCheck(restore_stale_caps=False),
-                NvmlDigestCheck(),
+                NvmlDigestCheck(dry_run=True),
                 # DAH-3457: the UUID set is the node's identity and model:count is derived from it, so the
                 # fingerprint check runs first; a missing card is then GPU_MISSING, not SPEC_CHANGED.
                 GpuFingerprintCheck(),

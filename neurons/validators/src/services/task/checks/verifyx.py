@@ -368,15 +368,15 @@ class VerifyXCheck:
             if filler_refresh
             else {}
         )
-        # liumd phase 1: LocalVerifyCheck already ran this challenge through `POST /verify` and
-        # judged it with evaluate_verifyx_capture — the same function the SSH path ends in. Only a
-        # PASSING local result is consumed; anything else (and the cold-sample retry below) runs
-        # over SSH exactly as before.
-        local = getattr(ctx.state, "local_verify", None)
+        # The liumd transport already ran this challenge through `liumd run` and judged it with
+        # the SSH path's own functions. In enforce a failed judgement has already ended the run,
+        # and a pass is consumed here; in shadow only a pass is consumed and anything else (and
+        # the cold-sample retry below) runs over SSH as before.
+        local = ctx.state.liumd_verifyx
         transport = "ssh"
-        if local is not None and local.verifyx is not None:
-            result = local.verifyx
-            transport = "local_verify"
+        if local is not None:
+            result = local
+            transport = "liumd"
         else:
             budget = task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS
             if budget < MIN_COLD_RETRY_SECONDS:
@@ -797,8 +797,7 @@ def verifyx_verdict(
     ema_download = gated_download_ema(network, prev_ema)
     if download_gate(ema_download, prev_ema, first_pass=first_pass) == "too_slow":
         return False
-    # The verdict holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES, and the shadow
-    # skips the probes past it (liumd_shadow "upload_fallback_cap").
+    # The verdict holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES.
     upload_fallback = bool(network.get("cloudflare_upload_fallback"))
     upload = _fallback_upload_reading(network.get("upload_speed"), upload_fallback)
     prev_upload = prev_ema.ema_verifyx_upload_speed if prev_ema else None

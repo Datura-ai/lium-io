@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY
+import re
+
+from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY, diagnose_docker_run_error
 from services.executor_connectivity.models import DIND_INNER_DOCKERD_CODES
 
+from core.config import settings
+
+from ..availability import ReachSource, ReachTarget
 from ..messages import MessageTemplate, render_message
 from ..messages import SysboxRequiredMessages as Msg
 from ..models import ValidationEvent
@@ -15,7 +20,11 @@ _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE: dict[str, MessageTemplate] = {
     Msg.NVIDIA_RUNTIME_MISMATCH.reason: Msg.NVIDIA_RUNTIME_MISMATCH,
     Msg.NVIDIA_CONTAINER_HOOK_FAILED.reason: Msg.NVIDIA_CONTAINER_HOOK_FAILED,
     Msg.NVIDIA_TOOLKIT_CDI_MODE.reason: Msg.NVIDIA_TOOLKIT_CDI_MODE,
+    Msg.NVIDIA_HOOK_SPEC_UNREADABLE.reason: Msg.NVIDIA_HOOK_SPEC_UNREADABLE,
 }
+
+
+_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
 class SysboxRequiredCheck:
@@ -25,6 +34,9 @@ class SysboxRequiredCheck:
     AND is not currently rented is rejected here (fatal) so the pipeline halts before scoring
     and the executor is reported with a zero score. Already-rented no-sysbox machines are left
     untouched so live rentals are never disrupted.
+
+    With SYSBOX_MIN_VERSION_ENFORCE on, a rented node below SYSBOX_MIN_VERSION takes no new rentals
+    (availability error, not fatal); its running rental is kept.
     """
 
     check_id = "executor.validate.sysbox_required"
@@ -41,13 +53,59 @@ class SysboxRequiredCheck:
             # genuinely missing runtime, so a transient miss must not flip the executor instantly.
             return CheckResult(passed=False, event=self._render_missing_sysbox_event(ctx, is_rented))
 
-        event = render_message(
-            Msg.SYSBOX_OK,
-            ctx=ctx,
-            check_id=self.check_id,
-            what={"sysbox_runtime": ctx.state.sysbox_runtime, "is_rented": is_rented},
-        )
+        what: dict[str, bool | str] = {"sysbox_runtime": ctx.state.sysbox_runtime, "is_rented": is_rented}
+        outdated = self._version_below_minimum(ctx)
+        if outdated and not is_rented:
+            what["sysbox_below_minimum"] = outdated
+            if settings.SYSBOX_MIN_VERSION_ENFORCE == "on":
+                event = render_message(
+                    Msg.SYSBOX_OUTDATED,
+                    ctx=ctx,
+                    check_id=self.check_id,
+                    what=what,
+                    remediation=(
+                        f"Sysbox {outdated} is older than {settings.SYSBOX_MIN_VERSION}. "
+                        f"{Msg.SYSBOX_OUTDATED.remediation}"
+                    ),
+                )
+                return CheckResult(passed=False, event=event)
+        if outdated and is_rented and settings.SYSBOX_MIN_VERSION_ENFORCE == "on":
+            # a rented host takes no new pods on an old Sysbox: an availability error hides its free GPUs,
+            # and the running rental runs on (not fatal, the node stays verified)
+            what.update(
+                {
+                    "sysbox_below_minimum": outdated,
+                    "reach_source": str(ReachSource.VALIDATOR),
+                    "reach_target": str(ReachTarget.NODE),
+                }
+            )
+            event = render_message(
+                Msg.SYSBOX_OUTDATED_RENTED,
+                ctx=ctx,
+                check_id=self.check_id,
+                what=what,
+                remediation=(
+                    f"Sysbox {outdated} is older than {settings.SYSBOX_MIN_VERSION}. "
+                    f"{Msg.SYSBOX_OUTDATED_RENTED.remediation}"
+                ),
+            )
+            return CheckResult(passed=False, event=event, fatal=False)
+
+        event = render_message(Msg.SYSBOX_OK, ctx=ctx, check_id=self.check_id, what=what)
         return CheckResult(passed=True, event=event)
+
+    @staticmethod
+    def _version_below_minimum(ctx: Context) -> str | None:
+        """The node's Sysbox version when it reads as x.y.z below the minimum; None when unchecked or unreadable
+        (an unread version is the scrape's failure, not proof of an old Sysbox)."""
+        if settings.SYSBOX_MIN_VERSION_ENFORCE == "off":
+            return None
+        version = (ctx.state.specs or {}).get("sysbox_version")
+        installed = _VERSION.search(version or "")
+        if not installed:
+            return None
+        minimum = tuple(int(part) for part in settings.SYSBOX_MIN_VERSION.split("."))
+        return version if tuple(int(part) for part in installed.groups()) < minimum else None
 
     def _render_missing_sysbox_event(self, ctx: Context, is_rented: bool) -> ValidationEvent:
         """The failure event for an unrented node with no sysbox verdict: the plain SYSBOX_MISSING
@@ -66,6 +124,9 @@ class SysboxRequiredCheck:
         cause = ctx.state.dind_probe_error
         template = Msg.SYSBOX_MISSING
         nvidia_template = _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE.get(cause.code) if cause else None
+        # the node's own GPU test can be refused by the same hook: one matcher reads both errors
+        scrape_cause = diagnose_docker_run_error(scrape_error) if scrape_error else None
+        scrape_template = _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE.get(scrape_cause.code) if scrape_cause else None
         if nvidia_template is not None:
             # DAH-3634: the probe's `docker run` was refused by the NVIDIA container hook, so
             # no sysbox verdict was measured and the node cannot start any GPU container;
@@ -73,6 +134,10 @@ class SysboxRequiredCheck:
             template = nvidia_template
             what["dind_probe_error"] = cause.text
             remediation = f"The sysbox check could not run: {cause.text}. {template.remediation}"
+        elif scrape_template is not None:
+            # sysbox is there; the hook refused the node's sysbox GPU container, so "install sysbox" is wrong
+            template = scrape_template
+            remediation = f"The node's sysbox GPU test failed: {scrape_cause.text}. {template.remediation}"
         elif cause is not None:
             # DAH-2856: the probe's container came up but its sshd never answered, so no sysbox
             # verdict was measured at all; the cause read from the container's logs replaces

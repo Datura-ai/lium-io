@@ -61,7 +61,11 @@ def calculate_scores(
     ):
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Required executor image is outdated")
+        # an UNOFFICIAL verdict with no digest read is an unread image, not a mismatch (executor_image_policy)
+        unread = image_report.status is ImageVerdict.UNOFFICIAL and image_report.observed_digest is None
+        warning_messages.append(
+            "Executor image could not be verified" if unread else "Required executor image is outdated"
+        )
 
     # Machine price check
     # DAH-5088: no cap for an unknown model priced like a reference (the backend's worker skips it too): the
@@ -114,7 +118,11 @@ def calculate_scores(
     if not ctx.rented_pod_resources_passed:
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Host pinned or throttled a rented pod below its deployed CPUs")
+        warning_messages.append(
+            "Host memory outside Lium containers exceeds what the rented pods' limits leave"
+            if ctx.rented_pod_host_ram_taken
+            else "Host pinned or throttled a rented pod below its deployed CPUs"
+        )
 
     # Rented throughput gate: same mechanics.
     if not ctx.rented_throughput_passed:
@@ -145,7 +153,11 @@ def calculate_scores(
     if not ctx.hardware_identity_passed:
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Host hardware identity does not match the hardware")
+        warning_messages.append(
+            "Kernel GPU list could not be read (/proc/driver/nvidia/gpus)"
+            if ctx.kernel_gpu_uuids_missing
+            else "Host hardware identity does not match the hardware"
+        )
 
     # Kernel GPU view gate: BannedProviderCheck is non-fatal on a live rental, so only this
     # line zeroes the score there.

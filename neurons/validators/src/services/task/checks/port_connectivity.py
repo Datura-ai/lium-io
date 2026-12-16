@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT, PORT_VERIFY_FIRST_MISS_TTL_SECONDS
@@ -22,7 +22,7 @@ from ..host_disk import (
     parse_disk_pressure,
 )
 from ..messages import PortConnectivityMessages as Msg
-from ..messages import TenantEnforcementMessages, render_message
+from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
@@ -32,6 +32,15 @@ logger = logging.getLogger(__name__)
 # machine_scrape.py check_sysbox_gpu_compatibility's message when its 30 s `docker run --runtime=sysbox-runc` timed
 # out: a busy host, not a verdict on Sysbox
 SYSBOX_TEST_TIMED_OUT = "Test command timed out."
+# docker's stderr in that message when Sysbox's own daemons refused the create ("failed to get config from sysbox-fs:
+# ... connection refused"): the test ran and measured Sysbox down, unlike a timeout or a refused DinD probe
+SYSBOX_DAEMON_DOWN_MARKERS = ("sysbox-fs", "sysbox-mgr")
+
+
+def scrape_measured_sysbox_down(specs: dict | None) -> bool:
+    error = (specs or {}).get("sysbox_runtime_scrape_error")
+    return isinstance(error, str) and any(marker in error for marker in SYSBOX_DAEMON_DOWN_MARKERS)
+
 
 VERIFIED_PORTS_MEMORY_TTL_SECONDS = 24 * 3600
 # cycle time the DinD create leaves for the checks after it (a rented node's reads take up to ~4 min), so a slow
@@ -90,8 +99,11 @@ class _PressureGate:
     # DAH-5851: an idle node's deferred cycle is withheld, and the backend sweeps a row unpublished for 45 min,
     # so an idle node defers once in a row; a rented one up to DISK_PRESSURE_MAX_DEFERRALS
     max_deferrals: int = DISK_PRESSURE_MAX_DEFERRALS
+    # the disk reading's own verdict; never set for a deferral the reading did not ask for
     would_defer: bool = False
     deferred: bool = False
+    # DAH-7833: why this cycle deferred, so the structured fields name the cause the event text names
+    defer_cause: Literal["disk_pressure", "no_test_container"] = "disk_pressure"
 
     def event_fields(self) -> _PressureGateFields:
         if self.reading is None:
@@ -225,6 +237,20 @@ class PortConnectivityCheck:
                 extra=extra,
             )
             return CheckResult(passed=False, event=event, fatal=True)
+        if result.batch_start_hung and not result.host_runtime_fault:
+            # DAH-7833: Docker started no test container, so no port was measured: the same stuck Docker root the
+            # disk gate defers for, caught after its reading came in under the threshold. Not when DinD's sshd also
+            # never answered: that is the host-down fault, and deferring it would delay the renter's billing stop
+            gate = await self._defer_unmeasured(ctx, gate)
+            if gate.deferred:
+                return await self._deferred(
+                    ctx,
+                    gate,
+                    extra,
+                    busy_ports=set(rented_ports) | set(filler_ports),
+                    cause="no port test container started",
+                    template=Msg.VERIFY_DEFERRED_NO_TEST_CONTAINER,
+                )
         if result.dind_skipped:
             # DAH-6376: no DinD probe ran, so Sysbox is unmeasured, neither a pass nor a miss: it keeps the request
             # (a provider-side scrape timeout is not turned into SYSBOX_REQUIRED_MISSING)
@@ -311,6 +337,11 @@ class PortConnectivityCheck:
                 specs={**updated_state.specs, "sysbox_runtime": True},
                 sysbox_runtime=True,
             )
+        if rented_executor is not None and scrape_measured_sysbox_down(ctx.state.specs):
+            # a measured Sysbox failure on a rented node gets its own field, so the backend can refuse a renter's reboot
+            # into the same refusal; not host_runtime_fault, which stops billing. Nothing measured sets none.
+            extra_info["sysbox_daemon_down"] = True
+            updated_state = replace(updated_state, sysbox_daemon_down=True)
         if ports_saved and sysbox_memory.is_saved:
             _record_completed_check_save_time(readiness_key)
 
@@ -514,6 +545,18 @@ class PortConnectivityCheck:
                 memory = None
         return replace(gate, memory=memory, sysbox_verified=sysbox_verified, deferrals_in_a_row=deferrals)
 
+    async def _defer_unmeasured(self, ctx: Context, gate: _PressureGate) -> _PressureGate:
+        # the pressured reading's bounds: an eligible node, a memory to republish, deferrals left, a fresh memory
+        if not (
+            settings.DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED
+            and gate.deferral_eligible
+            and gate.memory is not None
+            and gate.deferrals_in_a_row < gate.max_deferrals
+            and _has_fresh_completed_check((ctx.miner_hotkey, ctx.executor.uuid))
+        ):
+            return gate
+        return await self._reserve_pressure_deferral(ctx, replace(gate, defer_cause="no_test_container"))
+
     async def _reserve_pressure_deferral(self, ctx: Context, gate: _PressureGate) -> _PressureGate:
         deferred = True
         deferrals = gate.deferrals_in_a_row
@@ -590,7 +633,14 @@ class PortConnectivityCheck:
             return False
 
     async def _deferred(
-        self, ctx: Context, gate: _PressureGate, extra: dict[str, object], *, busy_ports: set[int]
+        self,
+        ctx: Context,
+        gate: _PressureGate,
+        extra: dict[str, object],
+        *,
+        busy_ports: set[int],
+        cause: str | None = None,
+        template: MessageTemplate = Msg.VERIFY_DEFERRED,
     ) -> CheckResult:
         """No containers on a Docker root whose sync already stalls: the last completed check's ports are
         republished (PortCountCheck withholds an idle node's verdict; a rented node's free GPUs stay listed on them
@@ -605,7 +655,8 @@ class PortConnectivityCheck:
             "sysbox_runtime": sysbox,
             "verified_port_count": len(pairs),
             "probed_port_count": len(pairs),
-            "disk_pressure_deferred": True,
+            "disk_pressure_deferred": gate.defer_cause == "disk_pressure",
+            "port_check_deferred_cause": gate.defer_cause,
             "disk_pressure_deferrals_in_a_row": deferrals,
             "verified_ports_now_busy": len(gate.memory.pairs) - len(pairs),
         }
@@ -623,15 +674,20 @@ class PortConnectivityCheck:
             probed_port_count=len(pairs),
             verified_port_pairs=list(pairs),
             port_check_deferred=True,
+            port_check_deferred_cause=gate.defer_cause,
         )
         event = render_message(
-            Msg.VERIFY_DEFERRED,
+            template,
             ctx=ctx,
             check_id=self.check_id,
             what={
                 "message": (
-                    f"sync -f on the Docker root took {gate.reading.syncfs_seconds} s"
-                    f"{' (timed out)' if gate.reading.syncfs_timed_out else ''}; "
+                    (
+                        cause
+                        or f"sync -f on the Docker root took {gate.reading.syncfs_seconds} s"
+                        f"{' (timed out)' if gate.reading.syncfs_timed_out else ''}"
+                    )
+                    + "; "
                     f"{len(pairs)} ports from the last completed check republished, "
                     f"deferral {deferrals} of {gate.max_deferrals}"
                 ),
@@ -760,6 +816,12 @@ class PortConnectivityCheck:
                     # without sysbox forgets it - the next deferral may not pass SysboxRequired on it
                     await redis.clear_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
                 return _SysboxMemoryUpdate(is_saved=True)
+            if not sysbox_now and scrape_measured_sysbox_down(ctx.state.specs):
+                # the scrape saw Sysbox's daemon refuse it: the node keeps its last verified value whatever this probe
+                # (run without sysbox-runc) did, as a false would start the backend's next rental on it under runc;
+                # the failure goes out as the report's host runtime fault instead (run)
+                use_last_verified = await redis.is_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
+                return _SysboxMemoryUpdate(is_saved=True, use_last_verified=use_last_verified)
             # a probe that reached its container with sysbox-runc but whose Sysbox test timed out measured nothing too
             if sysbox_now or (result.dind_ok and not (sysbox_probed and result.sysbox_measured is None)):
                 return _SysboxMemoryUpdate(is_saved=True)

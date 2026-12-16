@@ -13,6 +13,8 @@ import pytest
 from neurons.validators.src.services.task.checks.rented_pod_resources import (
     _INIT_READ_SCRIPT,
     RentedPodResourcesCheck,
+    _inspected,
+    host_ram_outside_pods,
     pod_verdict_updates,
 )
 from neurons.validators.src.services.task.messages import RentedPodResourcesMessages as Msg
@@ -24,7 +26,7 @@ from tests.helpers import build_state
 SETTINGS = "neurons.validators.src.services.task.checks.rented_pod_resources.settings"
 
 
-def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, period=0):
+def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, period=0, memory=0):
     return {
         "name": "/pod_1",
         "cpuset": cpuset,
@@ -34,6 +36,7 @@ def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, perio
         "oom": oom,
         "pid": 4242,
         "labels": {RENTAL_CPU_COUNT_LABEL: label} if label else None,
+        "memory": memory,
     }
 
 
@@ -55,7 +58,7 @@ def _ssh(
     return SimpleNamespace(run=run)
 
 
-def _ctx(context_factory, ssh):
+def _ctx(context_factory, ssh, host_memory=None):
     rented = RentedExecutorsResponse(
         executors={
             "executor-123": RentedExecutor(
@@ -66,13 +69,15 @@ def _ctx(context_factory, ssh):
             )
         }
     )
-    state = build_state(specs={"cpu": {"count": 64}}, rented_data=rented)
+    specs = {"cpu": {"count": 64}, **({"host_memory": host_memory} if host_memory else {})}
+    state = build_state(specs=specs, rented_data=rented)
     return context_factory(state=state, ssh=ssh)
 
 
-async def _run(ctx):
+async def _run(ctx, host_ram_scored=True):
     with patch(SETTINGS) as s:
         s.RENTED_POD_RESOURCES_CHECK_ENABLED = True
+        s.HOST_RAM_TAKEN_SCORE_ENABLED = host_ram_scored
         s.DRY_RUN = False
         return await RentedPodResourcesCheck().run(ctx)
 
@@ -319,3 +324,102 @@ def test_dead_proc_fuse_text_claims_no_cause_and_asks_no_runtime_restart():
     assert "stopped or restarted" not in text
     assert "restart it" not in text
     assert "RENTED_POD_OWNERSHIP_RUNTIME_RESTARTED" in text
+
+
+GIB_KB = 1024 * 1024
+
+
+GIB_B = 1024 * GIB_KB
+
+
+def _host_memory(total_gib, unreclaimable_gib, no_cache_gib=None):
+    memory = {"mem_total_kb": total_gib * GIB_KB, "outside_workloads_unreclaimable_kb": unreclaimable_gib * GIB_KB}
+    if no_cache_gib is not None:
+        memory["outside_workloads_no_cache_kb"] = no_cache_gib * GIB_KB
+    return memory
+
+
+def _limited(limit_gib, **kw):
+    return _container(memory=limit_gib * GIB_B, **kw)
+
+
+@pytest.mark.asyncio
+async def test_host_ram_outside_the_pods_above_what_their_limits_leave_zeroes_the_score(context_factory):
+    # a 60 GiB host held 53 GiB outside Lium's containers; the whole-host pod's limit left it 8 GiB
+    result = await _run(_ctx(context_factory, _ssh(_limited(52)), _host_memory(60, 53)))
+    assert result.passed is False
+    assert result.event.reason_code == Msg.HOST_RAM_TAKEN.reason
+    assert result.updates == {
+        "rented_pod_resources_passed": False, "rented_pod_host_ram_taken": True, "state": ANY,
+    }
+    assert result.event.what_we_saw["host_ram"] == {
+        "total_kb": 60 * GIB_KB, "outside_pods_kb": 53 * GIB_KB, "pods_limit_kb": 52 * GIB_KB,
+        "left_kb": 8 * GIB_KB, "over_left": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_partial_rental_leaves_the_unrented_share_to_the_host(context_factory):
+    # half the GPUs rented: the pod's 26 GiB limit leaves 34 GiB, so 20 GiB outside still lets the renter reach it
+    result = await _run(_ctx(context_factory, _ssh(_limited(26)), _host_memory(60, 20)))
+    assert result.passed is True
+    assert result.event.reason_code == Msg.RESOURCES_OK.reason
+    assert result.event.what_we_saw["host_ram"]["over_left"] is False
+
+
+@pytest.mark.asyncio
+async def test_host_ram_is_logged_not_scored_until_its_flag_is_on(context_factory):
+    result = await _run(_ctx(context_factory, _ssh(_limited(52)), _host_memory(60, 53)), host_ram_scored=False)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.RESOURCES_OK.reason
+    assert "rented_pod_host_ram_taken" not in result.updates
+    assert result.event.what_we_saw["host_ram"]["over_left"] is True
+
+
+@pytest.mark.asyncio
+async def test_no_host_ram_verdict_when_the_pods_cannot_be_read(context_factory):
+    # their memory limits are part of the judgement: without them there is nothing to compare
+    ssh = _ssh(raise_exc=asyncssh.ConnectionLost("gone"))
+    result = await _run(_ctx(context_factory, ssh, _host_memory(60, 53)))
+    assert result.passed is True
+    assert result.event.reason_code != Msg.HOST_RAM_TAKEN.reason
+
+
+@pytest.mark.asyncio
+async def test_a_cpu_cut_keeps_its_own_reason_beside_a_host_ram_finding(context_factory):
+    result = await _run(_ctx(context_factory, _ssh(_limited(52, cpuset="2-7")), _host_memory(60, 53)))
+    assert result.event.reason_code == Msg.RESOURCES_REDUCED.reason
+    assert "rented_pod_host_ram_taken" not in result.updates
+    assert result.event.what_we_saw["host_ram"]["over_left"] is True
+
+
+def _pods(*limits_gib):
+    return [_inspected(_limited(g)) for g in limits_gib]
+
+
+def test_only_the_kernel_unreclaimable_figure_is_judged():
+    # the scrape's figure counts reclaimable kernel memory and the ZFS ARC: 53 GiB there, 6 GiB unreclaimable
+    assert host_ram_outside_pods({"host_memory": _host_memory(60, 6, no_cache_gib=53)}, _pods(52)).over_left is False
+    no_unreclaimable = {"host_memory": {"mem_total_kb": 60 * GIB_KB, "outside_workloads_no_cache_kb": 53 * GIB_KB}}
+    assert host_ram_outside_pods(no_unreclaimable, _pods(52)) is None
+
+
+def test_every_pods_limit_counts():
+    assert host_ram_outside_pods({"host_memory": _host_memory(60, 9)}, _pods(26, 26)).over_left is True
+    assert host_ram_outside_pods({"host_memory": _host_memory(60, 9)}, _pods(26, 0)) is None  # no limit: no verdict
+    assert host_ram_outside_pods({"host_memory": _host_memory(60, 9)}, []) is None
+
+
+@pytest.mark.parametrize(
+    "specs",
+    [
+        {},
+        {"host_memory": None},
+        {"host_memory": {"mem_total_kb": 60 * GIB_KB}},
+        {"host_memory": {"mem_total_kb": "60", "outside_workloads_unreclaimable_kb": 53 * GIB_KB}},
+        {"host_memory": {"mem_total_kb": 0, "outside_workloads_unreclaimable_kb": 53 * GIB_KB}},
+        {"host_memory": {"mem_total_kb": True, "outside_workloads_unreclaimable_kb": 53 * GIB_KB}},
+    ],
+)
+def test_a_missing_or_malformed_reading_is_no_verdict(specs):
+    assert host_ram_outside_pods(specs, _pods(52)) is None

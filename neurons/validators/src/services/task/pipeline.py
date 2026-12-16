@@ -4,9 +4,11 @@ import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
 from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import asyncssh
+import redis.exceptions
 from pydantic import BaseModel, Field
 
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -16,18 +18,17 @@ from clients.backend_client import BackendClient
 from services.ssh_service import SSHService
 from services.file_encrypt_service import ScrapeBinaryBuild
 from services.redis_service import RedisService
-from services.matrix_validation_service import ValidationService
-from services.verifyx_validation_service import VerifyXValidationService
+from services.matrix_validation_service import ValidationResult, ValidationService
+from services.verifyx_validation_service import VerifyXResponse, VerifyXValidationService
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_connectivity.models import DindLogCause
 from services.executor_image_policy import ExecutorImageReport, ExpectedImageSnapshot
-from services.local_verify_client import LocalVerifyOutcome
 from services.interactive_shell_service import InteractiveShellService
 from services.inspector_validation_service import InspectorValidationService
 from services.container_cleanup import ContainerCleanup
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
-from .availability import REASONS_THAT_HIDE_AT_ONCE, AvailabilityErrorCode
+from .availability import REASONS_THAT_HIDE_AT_ONCE, REASONS_THAT_KEEP_STORED, AvailabilityErrorCode
 from .messages import (
     LoginUserMessages,
     NodeAccountMessages,
@@ -81,6 +82,7 @@ class PodRecoverer(Protocol):
         pod_id: str,
         container_error: str | None,
         default_extra: dict[str, Any],
+        recorded_id: str | None = None,
     ) -> bool: ...
 
     async def recover_parked_pod_container(
@@ -95,6 +97,7 @@ class PodRecoverer(Protocol):
         local_volume_path: str | None,
         default_extra: dict[str, Any],
         stopped_by_recovery: bool = False,
+        recorded_id: str | None = None,
     ) -> bool: ...
 
     async def encrypted_volume_mount_missing(
@@ -111,6 +114,7 @@ class PodRecoverer(Protocol):
         pod_id: str,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
+        container_id: str | None = None,
     ) -> bool: ...
 
     async def unmounted_stop_outcome(self, pod_id: str) -> str | None: ...
@@ -185,9 +189,6 @@ class ContextState:
     upload_remote_dir: Optional[str] = None
     remote_dir: Optional[str] = None
     specs: dict[str, Any] = field(default_factory=dict)
-    # The normalized scrape document before later checks write into it; None when this cycle used
-    # the liumd document instead of the Python scrape.
-    scrape_specs: dict[str, Any] | None = None
     gpu_model: Optional[str] = None
     gpu_count: Optional[int] = None
     gpu_details: list[dict] = field(default_factory=list)
@@ -202,6 +203,8 @@ class ContextState:
     # attempted once per cycle. Bans match against these too.
     kernel_gpu_uuids: list[str] | None = None
     kernel_gpu_uuids_read_attempted: bool = False
+    # the list above is None because the validator's own read failed (SSH, timeout), not the node's
+    kernel_gpu_read_failed: bool = False
     # mounts that are not procfs at or under /proc/driver/nvidia/gpus ("<mount point> <fstype>");
     # non-empty = the kernel list above was withheld because it was read through them
     kernel_gpu_foreign_mounts: list[str] = field(default_factory=list)
@@ -218,7 +221,7 @@ class ContextState:
     kernel_gpu_minors: dict[str, int] | None = None
     kernel_gpu_pcis: dict[str, str] | None = None
     # the machine scrape's gpu_identity block (liumd), kept for HardwareIdentityCheck; None when
-    # the scrape had none (Python fallback or an older liumd)
+    # the document carried none (an older liumd)
     gpu_identity: dict | None = None
     verified_port_count: int = 0
     # verified_port_count is out of the ports probed this cycle (at most BATCH_PORT_VERIFICATION_SIZE,
@@ -237,6 +240,11 @@ class ContextState:
     # DAH-5244: this cycle's verified ports and sysbox were republished from the last completed check's memory,
     # not measured; a consumer that keeps "last good ports" must not store them as fresh.
     port_check_deferred: bool = False
+    # DAH-7833: why it was deferred ("disk_pressure" or "no_test_container"), so the withheld verdict and the rental
+    # probe's skip name the same cause as the port check's own event
+    port_check_deferred_cause: str = "disk_pressure"
+    # False once RentalNetworkCheck reads a lium-rentals network the create refuses; the rental probe then skips its create
+    rental_network_usable: bool = True
     # VerifyXCheck skipped its run for a standing rental-probe failure; RentalProbeCheck then never passes the cycle
     verifyx_skipped_for_standing_probe_failure: bool = False
     # CapabilityCheck skipped the enforced all-cards work proof for a standing rental-probe failure; RentalProbeCheck
@@ -257,6 +265,9 @@ class ContextState:
     # DAH-5651: this cycle's DinD test container was started on the host and never answered, so the host's
     # container runtime is failing; reaches the backend as ExecutorSpecRequest.host_runtime_fault
     host_runtime_fault: bool = False
+    # a rented node whose scrape saw sysbox-fs or sysbox-mgr down while `sysbox_runtime` keeps its last verified value;
+    # reaches the backend as ExecutorSpecRequest.sysbox_daemon_down, never as host_runtime_fault
+    sysbox_daemon_down: bool = False
     # the rented pods this cycle's pod checks judged, by pod id, each with its host-side fault codes ([] = clean);
     # None = no check judged a pod. Reaches the backend as ExecutorSpecRequest.rented_pod_faults
     rented_pod_faults: dict[str, list[str]] | None = None
@@ -282,17 +293,14 @@ class ContextState:
     # serves STALE content under an unchanged tag); None = not compared this cycle
     # (not cached / no backend digest / unreadable RepoDigest — strict fail-open).
     recommended_image_digest_match: bool | None = None
+    # the cached-template check passed this cycle only because the node's executor has not yet had its pre-pull of a
+    # new recommended image (UPDATE_PENDING): RentalProbeCheck skips, as its probe needs the current image
+    recommended_image_update_pending: bool = False
     executor_image_report: ExecutorImageReport | None = None
-    # liumd phase 1 (DAH-2834): what `POST /verify` answered this cycle, already judged. None =
-    # not attempted or fell back entirely; the capability and VerifyX checks consume a judged
-    # step when present and run over SSH otherwise.
-    local_verify: LocalVerifyOutcome | None = None
-    # The liumd shadow's docker and ports read, started right after machine_scrape so both see the
-    # same containers; awaited by the shadow at the end of the run. None = no shadow for this node.
-    liumd_shadow_facts_task: Any = None
-    # True once machine_scrape has tried to start that read, so a later shadow never falls back
-    # to a different Docker moment.
-    liumd_shadow_facts_attempted: bool = False
+    # The liumd transport's judged results for this cycle. None = not attempted; the capability
+    # and VerifyX checks consume a result when present and run over SSH otherwise.
+    liumd_matmul: ValidationResult | None = None
+    liumd_verifyx: VerifyXResponse | None = None
     # DAH-5462: VerifyX's cold first sample, re-measured by VerifyXColdRetryCheck just before scoring
     verifyx_cold_retry: Any = None
 
@@ -307,6 +315,10 @@ class CheckResult(BaseModel):
     fatal: bool | None = None
     # Events of checks this one ran inside itself, reported before its own (the scrape's GPU_LOST hold).
     extra_events: list[ValidationEvent] = []
+    # The failure repeats an earlier read's verdict because this cycle's read got no answer: nothing was read off the
+    # node, so a session that dropped under it is reconnected and read again, never ended on it as a finding.
+    held_from_last_read: bool = False
+    channel_open_stalled: bool = False
 
 
 class Context(BaseModel):
@@ -317,6 +329,8 @@ class Context(BaseModel):
     started_at_monotonic: float = Field(default_factory=time.monotonic)
     # an express recheck's own deadline (time.monotonic()), when it cancels the task before its timeout does
     deadline_monotonic: float | None = None
+    # when the miner's answer this check connects from arrived (wall clock); None outside a miner job
+    check_started_at: datetime | None = None
     executor: ExecutorSSHInfo
     miner_hotkey: str
     miner_coldkey: str | None = None
@@ -356,6 +370,9 @@ class Context(BaseModel):
     # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
     # makes this cycle's set the anchor.
     gpu_reanchor: bool = False
+    # DAH-7595: with gpu_reanchor, when no card of the anchored set stayed: the anchor it replaced and this cycle's scrape
+    # list the check accepted in its place ({"previous": [...], "current": [...]})
+    gpu_set_moved: dict[str, list[str]] | None = None
     # Set by SpecChangeCheck: the reset records this cycle's model:count, so the next cycle audits the node as it is now
     gpu_respec: bool = False
     collateral_deposited: bool = False
@@ -386,8 +403,10 @@ class Context(BaseModel):
     # False only once RentedPodResourcesCheck sees a pinned cpuset or a cut CPU quota under
     # enforcement; the score gate lives in calculate_scores for the same reason as above.
     rented_pod_resources_passed: bool = True
-    # False only once RentedThroughputCheck reads two slow readings in a row on a rented node; non-fatal, so the
-    # score gate lives in calculate_scores.
+    # True when that failure is RENTED_POD_HOST_RAM_TAKEN (host memory outside the pods), not a CPU cut.
+    rented_pod_host_ram_taken: bool = False
+    # False only once RentedThroughputCheck reads two slow readings among a side's last three on a rented node;
+    # non-fatal, so the score gate lives in calculate_scores.
     rented_throughput_passed: bool = True
     # True when that failure is RENTED_THROUGHPUT_NOT_RUN (no reading ran), not a slow reading.
     rented_throughput_not_run: bool = False
@@ -405,6 +424,8 @@ class Context(BaseModel):
     # False once HardwareIdentityCheck has a finding; non-fatal on a live rental, so the score
     # gate lives in calculate_scores.
     hardware_identity_passed: bool = True
+    # with hardware_identity_passed False: the cause is the unreadable kernel GPU list, not an identity finding
+    kernel_gpu_uuids_missing: bool = False
     # False only once BannedProviderCheck finds the kernel GPU view overlaid; the check is
     # non-fatal on a live rental, so the score gate lives in calculate_scores.
     kernel_gpu_view_passed: bool = True
@@ -445,6 +466,7 @@ PROVIDER_STATE_REASON_CODES: frozenset[str] = frozenset(
     {
         "EXECUTOR_IMAGE_OUTDATED",
         "EXECUTOR_IMAGE_UNOFFICIAL",
+        "GRACE_HOST_ARCH_REJECTED_WHILE_RENTED",
         "PROVIDER_BANNED",
         "PROVIDER_SIDE_LOAD_ABOVE_LIMIT",
     }
@@ -697,12 +719,22 @@ async def _session_dropped(ssh: asyncssh.SSHClientConnection) -> bool:
     return ssh.is_closed() is True
 
 
-_TRANSPORT_REASONS = frozenset(
+TRANSPORT_REASONS = frozenset(
     {
         TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason,
         RentalVerificationMessages.FILLER_TRANSPORT_UNREACHABLE.reason,
     }
 )
+
+
+def _ending_decides_publication(passed: bool, events: list[ValidationEvent]) -> bool:
+    """A failed run ended by a reason that hides the node at once, keeps the stored list, or lost the transport
+    (nothing was read, so nothing is published): its publication."""
+    return (
+        not passed
+        and bool(events)
+        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | TRANSPORT_REASONS
+    )
 
 
 def _not_terminal(ran: _RanCheck) -> _RanCheck:
@@ -719,6 +751,8 @@ def _a_finding(ran: _RanCheck) -> bool:
     # its extra events count too (the GPU recheck's failure carries GPU_LOST there)
     # NODE_ACCOUNT_UNVERIFIED is a read that did not finish, not a fault read off the node: a dropped session is
     # reconnected and the read run again (DAH-6539, Sergej lio#2288 at 72215ea)
+    if ran.result.held_from_last_read:
+        return False
     return any(
         (event.is_availability_error or event.reason_code in REASONS_THAT_HIDE_AT_ONCE)
         and event.reason_code != AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED
@@ -846,15 +880,29 @@ class Pipeline:
         release recreates containers); the check's own events and updates stay, so a fault it finished reading
         is still published. A connect that fails at the start of the run never gets here."""
         ran, error = await self._attempt(step, ctx)
+        # A late channel may still occupy the old session. Replay only these standalone reads,
+        # never a parallel stage or the pipeline prefix, and share the dropped-session budget.
+        stalled_read = (
+            not isinstance(step, ParallelStage)
+            and len(ran) == 1
+            and ran[0].result.channel_open_stalled
+            and step.check_id in {
+                "executor.validate.host_pid_max",
+                "executor.validate.host_ip_forward",
+                "executor.validate.rental_network",
+            }
+        )
         if (
             self.reconnect is not None
             and not self.reconnected
             and _replays_after_session_drop(step)
             # a fault the step already finished reading stands: a replay could read nothing and pass over it
             and not any(_a_finding(r) for r in ran if not r.result.passed)
-            and await _session_dropped(ctx.ssh)
+            and (stalled_read or await _session_dropped(ctx.ssh))
         ):
             self.reconnected = True
+            if stalled_read:
+                ctx.ssh.abort()
             try:
                 fresh = await self.reconnect()
             except (asyncssh.Error, OSError) as exc:
@@ -881,7 +929,7 @@ class Pipeline:
             and self.reconnect is not None
             and any(not r.result.passed for r in ran)
             # a check that already names the dead session keeps its own event and check_id
-            and not any(r.result.event.reason_code in _TRANSPORT_REASONS for r in ran)
+            and not any(r.result.event.reason_code in TRANSPORT_REASONS for r in ran)
             and await _session_dropped(ctx.ssh)
         ):
             findings = [r for r in ran if not r.result.passed and _a_finding(r)]
@@ -918,11 +966,23 @@ class Pipeline:
         for chk in self.on_completion:
             try:
                 res = await chk.run(end_ctx)
+            except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
+                # the validator's own Redis: what it holds is unknown, so the cycle is withheld, never sent without it
+                raise
             except Exception as exc:  # noqa: BLE001 — a completion step never changes the run's verdict
                 logger.warning(_m("Completion check failed", extra={**end_ctx.default_extra, "error": repr(exc)[:300]}))
                 continue
             # reported, but not one of the run's events: the verdict and its publication read the last of those
             await self.sink.emit(res.event)
+            # except an availability error it holds (a confirmed miss a run that ended early never re-read): the run
+            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run whose
+            # own end already decides what is published (hidden at once, or the stored list kept) is left as it is.
+            if (
+                res.event.is_availability_error
+                and all(e.reason_code != res.event.reason_code for e in events)
+                and not _ending_decides_publication(passed, events)
+            ):
+                events.insert(max(len(events) - 1, 0), res.event)
         return passed, events, end_ctx
 
     async def _run_checks(self, ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:

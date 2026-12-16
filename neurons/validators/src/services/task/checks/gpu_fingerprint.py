@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import logging
 
-from services.gpu_spec_table import H100_PCIE, H100_SXM
+from services.gpu_spec_table import H100_PCIE, H100_SXM, normalize_gpu_model
 from services.redis_service import GPU_ANCHOR_KEY
 
 from ..messages import GpuFingerprintMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
 from .banned_provider import has_live_rental
+from .rental_probe import revoke_rental_probe_pass
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +32,12 @@ _SAME_MODEL = {H100_SXM: H100_PCIE, "NVIDIA B300 SXM6 PC": "NVIDIA B300 SXM6 AC"
 
 def as_listed(spec: str) -> str:
     # DAH-5677: an H100 SXM-on-PCIe-adapter node verified before as "H100 80GB HBM3:N" is listed as "H100 PCIe:N" now
+    # a spec stored before a naming rule existed (a raw driver name) compares as the model it maps to now
     model, sep, count = spec.rpartition(":")
-    return f"{_SAME_MODEL[model]}{sep}{count}" if model in _SAME_MODEL else spec
+    if not sep:
+        return spec
+    model = normalize_gpu_model(model)
+    return f"{_SAME_MODEL.get(model, model)}{sep}{count}"
 
 
 def listed_model(spec: str) -> str:
@@ -123,13 +128,20 @@ class GpuFingerprintCheck:
                 return CheckResult(passed=True, event=event)
             # not a fault (owner decision, 29 Oct): anchor the new set and verify it now, rented or idle
             logger.info("GPU set of executor %s changed in full; re-anchored: %s", ctx.executor.uuid, current_uuids)
+            # other cards: the last probe proved the old ones, so the node is listed again on a probe of these
+            await revoke_rental_probe_pass(ctx, "full GPU set changed")
             event = render_message(
                 Msg.UUID_OK,
                 ctx=ctx,
                 check_id=self.check_id,
                 what={"gpu_uuids": current_uuids, "previous": prev_uuids, "reanchored": True, **seen},
             )
-            return CheckResult(passed=True, event=event, updates={"gpu_reanchor": True})
+            updates = {"gpu_reanchor": True}
+            # DAH-7595: set when no card of the anchored set is left (the node moved); a partial change may still be the
+            # same machine
+            if set(anchor).isdisjoint(current):
+                updates["gpu_set_moved"] = {"previous": anchor, "current": current}
+            return CheckResult(passed=True, event=event, updates=updates)
 
         if anchor and current and anchor != current:
             missing = sorted(set(anchor) - set(current))

@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import aiohttp
 import bittensor
+from datura.requests.miner_requests import canonical_executor_id
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from core.config import settings
@@ -27,6 +28,12 @@ class PortalExecutor(BaseModel):
     # The portal stamps rows with a naive datetime.utcnow(); registration → AVAILABLE is measured
     # from here, so it is read as UTC.
     created_at: datetime | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _canonical_id(cls, value: str) -> str:
+        # the miner's answer is keyed by the canonical id (ExecutorSSHInfo), so the lane's keys must be too
+        return canonical_executor_id(value)
 
     @field_validator("created_at")
     @classmethod

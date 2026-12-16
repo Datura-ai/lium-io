@@ -16,6 +16,8 @@ import pytest
 from core.config import settings
 from datura.requests.miner_requests import ExecutorSSHInfo
 
+from incentive import rental_limits
+from incentive.split_portions import expand_split_portions
 from neurons.validators.src.services.task.checks.finalize import FinalizeCheck
 from neurons.validators.src.services.task.checks.port_connectivity import PortConnectivityCheck
 from neurons.validators.src.services.task.checks.port_count import (
@@ -1079,7 +1081,6 @@ async def test_a_stale_split_nodes_reprobe_is_the_measurement_published_and_paid
 ):
     """Reviewer's case: the first probe verifies 21, then the re-probe finds `answering` free ports, with or
     without a one-GPU rental started since the snapshot. Published ports and idle pay use the re-probe."""
-    from incentive.rental_price import RentalPriceIncentive
 
     from tests.test_split_remainder_port_floor import MINER_HOTKEY, _build_incentive, _make_job
 
@@ -1116,11 +1117,70 @@ async def test_a_stale_split_nodes_reprobe_is_the_measurement_published_and_paid
         incentive = _build_incentive(
             _make_job(spec=final.state.specs, gpu_count=8, rented_gpu_count=1, is_rented=True)
         )
-        incentive._expand_partially_rented_split_results()
+        expand_split_portions(incentive.job_results)
         _, remainder = incentive.job_results[MINER_HOTKEY]
-        limited = RentalPriceIncentive._port_limited_remainder(remainder)
+        limited = rental_limits.port_limited_remainder(remainder)
         # 7 free one-GPU splits: paid only for as many as the re-probe found ports
         assert (limited.unpaid_gpu_count if limited else 0) == {0: 7, 3: 4, 21: 0}[answering]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True], ids=["idle", "replacement-rental"])
+@pytest.mark.parametrize("host_runtime_fault", [False, True], ids=["hung", "host-down"])
+async def test_a_stale_split_nodes_hung_reprobe_keeps_the_cycles_completed_reading(
+    context_factory, monkeypatch, host_runtime_fault, replacement
+):
+    """DAH-7833 review 3 (arhangel66): the re-probe's batch start hung, so no test container ran and no port was
+    measured. Like PortConnectivityCheck, that is no reading: the cycle's completed 21 stand and stay the check on
+    record. The host-down fault (DinD sshd never answered) is still published as measured, as there.
+    Review 4: a rental that started since the snapshot is still read after a hung re-probe and judged as rented,
+    not left on the idle shortfall verdict that hides the node."""
+    from neurons.validators.src.services.task.checks import port_connectivity
+    from services.executor_connectivity.models import PortVerificationResult
+
+    new_rental = RentedExecutor(
+        miner_hotkey="miner-hotkey",
+        executor_ip_address="127.0.0.1",
+        executor_ip_port="8001",
+        pods=[RentedPod(pod_id="pod-new", container_name="container_pod-new", rented_ports=[40000], gpu_count=1)],
+    )
+    rented_now = RentedExecutorsResponse(executors={EXECUTOR_UUID: new_rental} if replacement else {})
+    ctx = stale_split_ctx(context_factory, Firewalled(blocked=set()), 40023, rented_now=rented_now)
+    _, ctx = await apply(ctx, PortConnectivityCheck())
+    _, ctx = await apply(ctx, PortCountCheck())
+    assert ctx.state.specs["available_port_count"] == 21
+    dind = PortPair(40023, 40023)
+    monkeypatch.setattr(
+        ctx.services.connectivity.orchestrator,
+        "verify",
+        AsyncMock(
+            return_value=PortVerificationResult(
+                selected_ports=(dind,),
+                successful_ports=(dind,),
+                failed_ports=(),
+                dind_port=dind,
+                dind_ok=not host_runtime_fault,
+                sysbox_runtime=True,
+                status="ok",
+                batch_start_hung=True,
+                host_runtime_fault=host_runtime_fault,
+            )
+        ),
+    )
+
+    if replacement:
+        ctx.ssh.running.add("container_pod-new")
+        ctx.services.backend.active_pods.add("pod-new")
+    tenant_result, final = await apply(ctx, TenantEnforcementCheck())
+
+    assert ctx.services.connectivity.orchestrator.verify.await_count == 1
+    measured = (ctx.miner_hotkey, EXECUTOR_UUID) not in port_connectivity._COMPLETED_CHECK_SAVED_AT
+    if host_runtime_fault:
+        assert final.state.specs["available_port_count"] == final.port_count == 1 and measured
+    else:
+        assert final.state.specs["available_port_count"] == final.port_count == 21 and not measured
+    assert tenant_result.passed is replacement  # idle and short: hidden; rented again: judged as rented
+    assert final.rented is replacement
 
 
 class DroppedConnectionOrchestrator:

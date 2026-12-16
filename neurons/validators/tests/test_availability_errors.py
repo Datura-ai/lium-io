@@ -1,6 +1,7 @@
 """DAH-2748: an availability error means we could not reach something, and hides the node."""
 
 import socket
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
@@ -103,6 +104,7 @@ def test_the_class_names_who_could_not_reach_what() -> None:
 def _task_service_that_reaches_the_ssh_connect() -> TaskService:
     """A TaskService whose only live steps are key decryption and the attestation policy."""
     service = TaskService.__new__(TaskService)
+    service.held_resets = {}
     service.ssh_service = MagicMock()
     service.ssh_service.decrypt_payload = MagicMock(return_value="decrypted-key")
     service.attestation_service = MagicMock()
@@ -144,6 +146,31 @@ async def _run_cycle(
         rented_data=MagicMock(),
         default_docker_image_digests={},
     )
+
+
+@pytest.mark.parametrize("check_started_at", [None, datetime(2026, 12, 7, 12, 0, tzinfo=UTC)])
+@pytest.mark.asyncio
+async def test_task_forwards_check_started_at_to_pipeline_context(check_started_at: datetime | None) -> None:
+    service = _task_service_that_reaches_the_ssh_connect()
+    miner, executor = _a_job_for("node-9")
+    build_context = AsyncMock(side_effect=RuntimeError("stop at context creation"))
+    service.pipeline_factory = MagicMock(build_context=build_context)
+
+    with patch.object(task_service_module, "InteractiveShellService"):
+        await service.create_task(
+            miner_info=miner,
+            executor_info=executor,
+            keypair=MagicMock(ss58_address="5Val"),
+            private_key="key",
+            public_key="pub",
+            encrypted_files=MagicMock(),
+            rented_data=MagicMock(),
+            default_docker_image_digests={},
+            check_started_at=check_started_at,
+        )
+
+    build_context.assert_awaited_once()
+    assert build_context.await_args.kwargs["check_started_at"] == check_started_at
 
 
 class _ShellThatRefusesToConnect:
@@ -309,6 +336,7 @@ async def test_a_failure_after_the_shell_opened_reports_the_node_as_reachable() 
             return False
 
     service = TaskService.__new__(TaskService)
+    service.held_resets = {}
     service.ssh_service = MagicMock()
     service.ssh_service.decrypt_payload = MagicMock(return_value="key")
     service.attestation_service = MagicMock()

@@ -31,6 +31,10 @@ RENTED_MACHINE_PREFIX = "rented_machines_prefix"
 # set with every rebuild of the hash above: before the first one a missing machine proves nothing
 RENTED_MACHINES_SYNCED_KEY = "rented_machines_synced"
 PENDING_PODS_PREFIX = "pending_pods_prefix"
+# + executor uuid: hash of the rental probe's pod ids whose container may still be on the node. Written before
+# the probe's create, cleared only once the container is gone; no TTL and kept across a restart (unlike
+# PENDING_PODS_PREFIX), so the stale sweep can remove a probe container a killed teardown left behind
+RENTAL_PROBE_PODS_PREFIX = "rental_probe_pods:"
 # epoch seconds of the node's latest create (add_pending_pod); outlives VERIFYX_COMMAND_TIMEOUT_SECONDS (600) so a
 # VerifyX cold retry sees a create whose pending-pod marker came and went between two of its reads
 CREATE_STARTED_AT_PREFIX = "create_started_at"
@@ -57,6 +61,8 @@ CREATE_DISPATCH_ORDER_PREFIX = "create_dispatch_order:"
 CREATE_DISPATCH_ORDER_TTL_SECONDS = 24 * 3600
 CREATE_DISPATCH_ORDER_KEPT = 20
 BACKEND_COMMAND_PREFIX = "backend_command:"
+# a pod's GPU reset answers kept until their receipt (command ids), so the pod's delete drops them too
+KEPT_RESET_ANSWERS_PREFIX = "kept_reset_answers:"
 # DAH-5592: a create's replies that failed it for a host fault (the backend stops billing on these), by command id; sent
 # again on every backend socket for HOST_FAULT_FAILURE_RESEND_SECONDS, since one the backend lost (its database and
 # broker down, then a restart) is not otherwise sent again. The backend ignores a copy of one it already has.
@@ -103,16 +109,24 @@ RECENT_FILLER_PREFIX = "recent_filler:"
 # a filler stopped for a customer rent leaves the snapshot at once but stays on the host until its delete lands:
 # one cycle (~17 min) plus RENTAL_TEARDOWN_GRACE_MINUTES, with margin, from its create or the last cycle that listed it
 RECENT_FILLER_TTL_SECONDS = 45 * 60
-# filler container name -> set when the validator removed that filler itself (GPU recheck, failed sshd). The backend
-# closes the run only after ~30 min of missing reports; until then the container's absence is not a host kill.
+# "<executor uuid>:<filler container name>" -> set just before the validator removes that filler itself (GPU recheck,
+# failed sshd), running or already stopped, and dropped if the removal fails. The backend closes the run only after
+# ~30 min of missing reports; until then that container's absence is not a host kill (see filler_removed_by_validator_key).
 FILLER_REMOVED_BY_VALIDATOR_PREFIX = "filler_removed_by_validator:"
 FILLER_REMOVED_BY_VALIDATOR_TTL_SECONDS = 2 * 3600
+# the mark's value when the host had already stopped that filler before our removal: the stop is the host's and books
+FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL = "stopped_by_host"
 # set by a filler create whose sshd never came up in the container, cleared by one where it did or by
 # SshdBootstrapCheck's re-probe in a fresh container of the same image
 SSHD_BOOTSTRAP_FAILED_PREFIX = "sshd_bootstrap_failed"
 # prod, 24 h: failed filler creates on a broken node came 5 min to 2.7 h apart, so 6 h outlives the
 # longest gap about twice over; a stale stamp ends by itself
 SSHD_BOOTSTRAP_FAILED_TTL_SECONDS = 6 * 3600
+
+
+def filler_removed_by_validator_key(executor_uuid: str, filler_container: str) -> str:
+    # the node plus the filler's own container (filler_<run id>, new for every run): a later filler is never covered
+    return f"{FILLER_REMOVED_BY_VALIDATOR_PREFIX}{executor_uuid}:{filler_container}"
 
 
 def create_started_at_key(miner_hotkey: str, executor_id: str) -> str:
@@ -150,8 +164,10 @@ async def get_or_adopt_legacy(redis, key: str, legacy_key: str):
     pttl_ms = await redis.pttl(legacy_key)
     if pttl_ms == -2:  # expired between the two reads
         return None
-    await redis.set(key, raw, ex=None if pttl_ms < 0 else max(1, math.ceil(pttl_ms / 1000)))
-    return raw
+    # NX: a value written under `key` meanwhile (a newer hold or reading) is never replaced by the older legacy one
+    if await redis.set(key, raw, ex=None if pttl_ms < 0 else max(1, math.ceil(pttl_ms / 1000)), nx=True):
+        return raw
+    return await redis.get(key)
 
 
 # sshd_bootstrap.sh's verify_sshd line: sshd is installed but not running or listening
@@ -190,11 +206,25 @@ VERIFIED_PORTS_PREFIX = "verified_ports"
 # DAH-6376: external ports a port check is probing on an executor, and ports a pod was just given there
 PROBE_HELD_PORTS_PREFIX = "probe_held_ports"
 POD_PORTS_PENDING_PREFIX = "pod_ports_pending"
+
+
+def _pending_port_member(port: int, pod_id: str) -> str:
+    return f"{port}:{pod_id}" if pod_id else str(port)
+
+
+def _parse_pending_port_member(member: bytes | str) -> tuple[int, str]:
+    """(port, pod id); a member written before pod ids (a bare port) has no pod."""
+    port, _, pod_id = (member.decode() if isinstance(member, bytes) else member).partition(":")
+    return int(port), pod_id
+
 # DAH-5244: one key per executor counting port checks deferred in a row (":shadow" for the simulated count).
 DISK_PRESSURE_DEFERRALS_PREFIX = "disk_pressure_deferrals"
 # One key per executor: when this validator first found it without its recommended default image
 # (epoch seconds). Opens CachedTemplateVerificationCheck's fresh-node grace.
 CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
+# One key per recommended image ref: the target judged against (ref, plus digest when known) and when it
+# became current. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
+CACHED_TEMPLATE_TARGET_SINCE_PREFIX = "cached_template_target_since"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
 # One scheduled window is 75 blocks, about 15 minutes. A request older than a couple of sync
@@ -464,6 +494,36 @@ def _parse_pending_pods(data) -> list[dict]:
         logger.warning(f"Unexpected data type in get_pending_pods: {type(data)}")
         return []
     return data
+
+
+def _after_held_reset(cleared: dict, prev_info: dict, current_info: dict) -> dict:
+    """DAH-6951: a reset held to its cycle's end, sent after later runs of the node wrote the record from the same
+    `prev_info`: the reset happened first, so their writes stand on the cleared record, as when it was sent at once.
+    A later run only adds to the counts and sets spec/anchor, so what it added is the difference to `prev_info`."""
+    if any(current_info.get(k, 0) < prev_info.get(k, 0) for k in ("count", "failed")):
+        # a later reset already landed (sent at once): the record is already as it is after both
+        return current_info
+    return {
+        "count": current_info.get("count", 0) - prev_info.get("count", 0),
+        "failed": current_info.get("failed", 0) - prev_info.get("failed", 0),
+        **{
+            k: current_info.get(k, "") if current_info.get(k, "") != prev_info.get(k, "") else cleared[k]
+            for k in ("spec", GPU_ANCHOR_KEY)
+        },
+    }
+
+
+def _after_pass(data: dict, prev_info: dict, current_info: dict) -> dict:
+    """A pass's write, `data` (computed from `prev_info`), applied to the record as it is now: its count increment
+    lands on the current counts and it sets only the spec/anchor it changed, so a write committed after `prev_info`
+    was read (a reset) is never undone by the stale snapshot."""
+    return {
+        **{k: current_info.get(k, 0) + data[k] - prev_info.get(k, 0) for k in ("count", "failed")},
+        **{
+            k: data[k] if data[k] != prev_info.get(k, "") else current_info.get(k, "")
+            for k in ("spec", GPU_ANCHOR_KEY)
+        },
+    }
 
 
 class RedisService:
@@ -839,21 +899,32 @@ class RedisService:
     async def probe_held_ports(self, executor_id: str) -> set[int]:
         return {int(port) for port in await self.redis.smembers(f"{PROBE_HELD_PORTS_PREFIX}:{executor_id}")}
 
-    async def record_pending_pod_ports(self, executor_id: str, external_ports: list[int], ttl_seconds: int) -> None:
+    async def record_pending_pod_ports(
+        self, executor_id: str, external_ports: list[int], ttl_seconds: int, pod_id: str = ""
+    ) -> None:
         """A pod was just given these external ports; the backend's rental list may not show them yet.
-        Each port expires on its own (sorted-set score = expiry time), so a later pod never extends an earlier one's."""
+        Each port expires on its own (sorted-set score = expiry time), so a later pod never extends an earlier one's.
+        A member is `port:pod_id`, so the pod's own create skips none of them and failure releases them early."""
         if not external_ports:
             return
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         expires_at = time.time() + ttl_seconds
-        await self.redis.zadd(key, {str(port): expires_at for port in external_ports})
+        await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
         await self.redis.expire(key, ttl_seconds)
 
-    async def pending_pod_ports(self, executor_id: str) -> set[int]:
+    async def pending_pod_ports(self, executor_id: str, exclude_pod: str = "") -> set[int]:
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         now = time.time()
         await self.redis.zremrangebyscore(key, "-inf", now)
-        return {int(port) for port in await self.redis.zrangebyscore(key, now, "+inf")}
+        members = map(_parse_pending_port_member, await self.redis.zrangebyscore(key, now, "+inf"))
+        return {port for port, pod in members if not (exclude_pod and pod == exclude_pod)}
+
+    async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
+        """Release ports from a failed create."""
+        key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
+        mine = [m for m in await self.redis.zrange(key, 0, -1) if _parse_pending_port_member(m)[1] == pod_id]
+        if mine:
+            await self.redis.zrem(key, *mine)
 
     @staticmethod
     def _verified_ports_key(miner_hotkey: str, executor_id: str) -> str:
@@ -916,15 +987,36 @@ class RedisService:
 
         SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         """
-        key = f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}"
+        return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}", now, ttl_seconds)
+
+    async def target_current_since(self, image_ref: str, target: str, now: float, ttl_seconds: int) -> float:
+        """When `target` last became the recommended image this validator judges `image_ref` against (epoch s).
+
+        A tag moved away and back is current again from its return, not from its first sighting. Each read renews
+        the key, so a target stays current for as long as it is judged against.
+        """
+        key = f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"
+        async with self.lock:
+            raw = await self.redis.get(key)
+            since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
+            try:
+                since = float(since_text) if held == target else now
+            except ValueError:
+                since = now
+            await self.redis.set(key, f"{since!r} {target}", ex=ttl_seconds)
+        return since
+
+    async def _first_seen(self, key: str, now: float, ttl_seconds: int) -> float:
+        # SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         async with self.lock:
             await self.redis.set(key, repr(now), ex=ttl_seconds, nx=True)
             value = await self.redis.get(key)
         return float(value) if value is not None else now
 
-    async def set(self, key: str, value: str, ex: int | None = None):
-        """Set a key-value pair in Redis; `ex` is the key's lifetime in seconds (none = no expiry)."""
-        await self.redis.set(key, value, ex=ex)
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
+        """Set a key-value pair in Redis; `ex` is the key's lifetime in seconds (none = no expiry). With `nx`
+        the write happens only when `key` does not exist; returns whether it was written."""
+        return bool(await self.redis.set(key, value, ex=ex, nx=nx))
 
     async def add_volume_hold(self, key: str, token: str, exclusive: bool, ex: int, now: float | None = None) -> bool:
         """Adds `token` with a deadline `ex` seconds on (or renews its own) in one atomic step and returns True,
@@ -941,9 +1033,20 @@ class RedisService:
         """Get a value by key from Redis."""
         return await self.redis.get(key)
 
+    async def incr(self, key: str, ex: int | None = None) -> int:
+        """Increment a counter and return its new value; `ex` is a lifetime in seconds."""
+        async with self.lock:
+            value = await self.redis.incr(key)
+            if ex is not None:
+                await self.redis.expire(key, ex)
+            return int(value)
+
     async def pttl(self, key: str) -> int:
         """Milliseconds `key` has left; -1 with no expiry, -2 when it does not exist."""
         return await self.redis.pttl(key)
+
+    async def mset(self, values: dict[str, str]) -> None:
+        await self.redis.mset(values)
 
     async def mget(self, keys: list[str]) -> list:
         """Several GETs in one round trip; None for a missing key."""
@@ -1242,7 +1345,14 @@ class RedisService:
             await self.remove_unacked_container_created(pod_id, superseded)
 
     async def remove_pending_pod(
-        self, miner_hotkey: str, executor_id: str, pod_id: str, command_id: str = "", kind: str | None = None
+        self,
+        miner_hotkey: str,
+        executor_id: str,
+        pod_id: str,
+        command_id: str = "",
+        kind: str | None = None,
+        *,
+        created: bool = False,
     ):
         """Every pending mark of the pod, or only its marks of `kind` when given. command_id given (a rent-finished
         bound to one dispatch): only that dispatch's flag and saved report go, and ones that carry no id (written
@@ -1266,6 +1376,10 @@ class RedisService:
         if kind is None:  # clearing one kind of mark (a GPU reset's) is no create's receipt
             # rent-finished is the ContainerCreated's receipt; nothing is resent for a pod no longer pending
             await self._remove_unacked_container_created_unless(pod_id, other_dispatch)
+            # A queued create still has the offer from before the acknowledgement. Keep successful
+            # allocations until their existing expiry so that offer cannot reuse the ports.
+            if not created:
+                await self.release_pending_pod_ports(executor_id, pod_id)
 
     async def accept_create_dispatch(self, pod_id: str, command_id: str, accepted_ns: int) -> None:
         """Records a create the backend sent, placed by `accepted_ns`, the time the receive loop took its message: the
@@ -1340,15 +1454,24 @@ class RedisService:
                 # Redis may retry SET NX after storing our claim but losing the reply.
                 return None if existing == BackendCommand.model_validate_json(claim) else existing
 
+    async def get_backend_command(self, command_id: str) -> BackendCommand | None:
+        """the command's claim or cached answer, read without claiming it"""
+        existing = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        return None if existing is None else BackendCommand.model_validate_json(existing)
+
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
     ) -> None:
+        """ttl 0 keeps the value until it is deleted."""
         # Compare ownership atomically: a stale job must not touch a retry's claim.
         await self.redis.eval(
             """
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 if ARGV[2] == '' then
                     return redis.call('DEL', KEYS[1])
+                end
+                if ARGV[3] == '0' then
+                    return redis.call('SET', KEYS[1], ARGV[2])
                 end
                 return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
             end
@@ -1359,6 +1482,41 @@ class RedisService:
             value,
             ttl,
         )
+
+    async def index_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
+        await self.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
+        """A receipt: the backend has the result, a resend would only replay it."""
+        await self._drop_finished_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def _drop_finished_reset_answer(self, index_key: str, command_id: str) -> None:
+        """Only a finished answer goes, compared and deleted in one step: a reset still running keeps its claim, so a
+        resend of it can never start a second run."""
+        value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        if value is not None:
+            if BackendCommand.model_validate_json(value).state == "running":
+                return
+            await self.update_backend_command(command_id, value, "", 0)
+        await self.redis.srem(index_key, command_id)
+
+    async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:
+        """The pod's delete: no reset of it is resent any more."""
+        key = f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}"
+        for command_id in await self.redis.smembers(key):
+            if isinstance(command_id, bytes):
+                command_id = command_id.decode()
+            await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        await self.redis.delete(key)
+
+    async def keep_only_awaited_reset_answers(self, awaited: frozenset[str]) -> None:
+        """The backend's list on connect: an answer it no longer awaits is never resent, so it goes."""
+        async for key in self.redis.scan_iter(match=f"{KEPT_RESET_ANSWERS_PREFIX}*", count=100):
+            for command_id in await self.redis.smembers(key):
+                if isinstance(command_id, bytes):
+                    command_id = command_id.decode()
+                if command_id not in awaited:
+                    await self._drop_finished_reset_answer(key, command_id)
 
     async def clear_running_backend_commands(self) -> None:
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
@@ -1555,7 +1713,20 @@ class RedisService:
         # DAH-3457: the anchor outlives every write to the record; only a new executor id starts clean.
         # DAH-6645: the retired "anchor_broken" mark of older records is dropped here, not carried.
 
-        await self.hset(VERIFIED_JOB_COUNT_KEY, _verified_job_field(miner_hotkey, executor_id), json.dumps(data))
+        field = _verified_job_field(miner_hotkey, executor_id)
+        # read and written in one watched transaction, so a reset committed after `prev_info` was read is kept
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
+                    raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
+                    current = json.loads(raw) if raw else {}
+                    pipe.multi()
+                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(_after_pass(data, prev_info, current)))
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
 
     async def clear_verified_job_info(
         self,
@@ -1566,6 +1737,7 @@ class RedisService:
         evidence: dict | None = None,
         reanchor_uuids: str = '',
         respec: str = '',
+        held: bool = False,
         unrented_only: bool = False,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
@@ -1579,7 +1751,11 @@ class RedisService:
             "spec": spec,
             GPU_ANCHOR_KEY: uuids,
         }
-        await self.hset(VERIFIED_JOB_COUNT_KEY, _verified_job_field(miner_hotkey, executor_id), json.dumps(data))
+        field = _verified_job_field(miner_hotkey, executor_id)
+        if held:
+            await self._write_held_reset(field, data, prev_info)
+        else:
+            await self.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -1599,6 +1775,24 @@ class RedisService:
                 "unrented_only": unrented_only is True,
             },
         )
+
+    async def _write_held_reset(self, field: str, cleared: dict, prev_info: dict) -> None:
+        """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
+        transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
+        aborts it, and it is redone on that write, so the pass's write is never lost."""
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
+                    raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
+                    current = json.loads(raw) if raw else {}
+                    data = _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared
+                    pipe.multi()
+                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):
         field = _verified_job_field(miner_hotkey, executor_id)

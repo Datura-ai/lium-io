@@ -95,6 +95,9 @@ class FailedContainerErrorCodes(enum.Enum):
     ContainerVanished = "ContainerVanished"
     # DAH-3338: the miner knows the executor but could not reach it; distinct from InvalidExecutorId
     ExecutorUnreachable = "ExecutorUnreachable"
+    # a ContainerDeleteOnNodeLeftRequest found a container under the pod's name that the left placement did not
+    # make, or reached another boot; nothing was deleted
+    NotTheNodeLeft = "NotTheNodeLeft"
     # DAH-6737: the validator's own step left no container of the pod running: not billed, not a host fault
     PodDownNotHostFault = "PodDownNotHostFault"
 
@@ -331,6 +334,10 @@ class ExecutorSpecRequest(ValidatorMessage):
     # This cycle's DinD test container started on the host and its sshd never answered (a failing container
     # runtime). None from a publisher that predates the field.
     host_runtime_fault: bool | None = None
+    # A rented node whose machine scrape saw the Sysbox daemons down (its sysbox-runc test refused by sysbox-fs or
+    # sysbox-mgr). `sysbox_runtime` still carries the node's last verified value. Separate from `host_runtime_fault`:
+    # it is not a reason to stop billing. None from a publisher that predates the field.
+    sysbox_daemon_down: bool | None = None
     # 2.17.0: the rented pods this cycle's pod checks judged, by pod id, each with the host-side fault codes found on
     # it (`RENTED_POD_PROC_FUSE_DISCONNECTED`); [] = judged and clean. A pod not listed was not judged. None = no check
     # judged a pod, or a publisher that predates the field.
@@ -468,6 +475,8 @@ class ContainerCreated(PodContainerResponse):
     volume_encryption_status: VolumeEncryptionStatus | None = None
     # the ContainerCreateRequest's command_id, echoed so the backend can tell which dispatch this completes
     command_id: str = ""
+    # the id Docker gave the container this create made; None from an older validator
+    container_id: str | None = None
 
 
 @VALIDATOR_MESSAGES.register
@@ -485,6 +494,9 @@ class ContainerStopped(PodContainerResponse):
 @VALIDATOR_MESSAGES.register
 class ContainerDeleted(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, echoed so the backend can tell which delete send this confirms (a
+    # delayed answer to an earlier send must not confirm a later one); empty from an older validator
+    command_id: str = ""
 
 
 @VALIDATOR_MESSAGES.register
@@ -507,7 +519,8 @@ class SshPubKeyRemoved(PodContainerResponse):
 class FailedContainerRequest(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.FailedRequest
     # the failed request's command_id, echoed for an AddSshPublicKeyRequest, (since lium-io#2028) a
-    # ContainerCreateRequest and (DAH-7216) a ContainerDeleteRequest; empty otherwise and from older validators
+    # ContainerCreateRequest and (DAH-7216) a ContainerDeleteRequest, incl. a ContainerDeleteOnNodeLeftRequest; empty
+    # otherwise and from older validators
     command_id: str = ""
     error_type: FailedContainerErrorTypes = FailedContainerErrorTypes.ContainerCreationFailed
     error_code: FailedContainerErrorCodes | None = None
@@ -620,6 +633,10 @@ class PodGpuResetResult(PodContainerResponse):
     # earlier reset). False: it was seen running and never touched, so it runs as before (container_restarted is
     # then false too). None: not known (refused before its state was read, a lost session, an older validator)
     pod_stopped: bool | None = None
+    # this reset's own `docker stop` succeeded, so the pod is down because of this reset (also when it was refused
+    # before any GPU was reset). False: never stopped by it (found stopped, a stop that failed, or refused before the
+    # stop), and from validators older than this field
+    stopped_by_reset: bool = False
 
 
 class GpuClockOutcome(pydantic.BaseModel):
