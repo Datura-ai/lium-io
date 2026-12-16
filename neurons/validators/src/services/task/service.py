@@ -18,7 +18,7 @@ from services.attestation_service import AttestationError, AttestationNonce, Att
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExpectedImageSnapshot
 from services.interactive_shell_service import InteractiveShellService
-from services.matrix_validation_service import ValidationService
+from services.matrix_validation_service import ProofTiming, ValidationService, proof_timing
 from services.redis_service import RedisService
 from services.verifyx_validation_service import VerifyXValidationService
 
@@ -26,6 +26,7 @@ from core.config import settings
 from core.utils import _m, _StructuredMessage, get_extra_info
 from services.ssh_service import SSHService
 
+from .check_schedule import ScheduleObserver
 from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
@@ -55,6 +56,7 @@ from .result_handler import ResultHandler
 from .score_calculator import calculate_scores, zero_score_gate_failed
 
 logger = logging.getLogger(__name__)
+schedule_observer = ScheduleObserver()
 
 
 def budget_stop_reason(reason: str | None, events: list[ValidationEvent], ctx) -> str | None:
@@ -470,7 +472,18 @@ class TaskService:
                 )
                 checks = self.build_checks_for_run(first_pass, executor_info.uuid, rented_data)
                 pipeline = self.pipeline_factory.build_pipeline(checks, reconnect=reconnect_through(shell))
-                ok, events, last_context = await pipeline.run(base_ctx)
+                started_ms = time.time_ns() // 1_000_000
+                proof = ProofTiming()
+                token = proof_timing.set(proof)
+                try:
+                    ok, events, last_context = await pipeline.run(base_ctx)
+                finally:
+                    proof_timing.reset(token)
+                if not settings.DRY_RUN:
+                    try:
+                        schedule_observer.submit(last_context, events, proof, started_ms)
+                    except Exception as exc:
+                        logger.warning(_m("Check schedule submission failed", extra={"error_type": type(exc).__name__}))
 
                 result = await self.handle_pipeline_result(
                     ok, events, last_context, base_ctx, miner_info, executor_info, hold_rollout_resets, progress

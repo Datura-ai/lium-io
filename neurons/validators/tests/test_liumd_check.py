@@ -10,7 +10,7 @@ import services.task.checks.liumd_verify as liumd
 from core.config import settings
 from services.executor_api_client import LiumdAnswer, StepEvidence
 from services.liumd_exec_client import LiumdRefusal
-from services.matrix_validation_service import AllCardsPlan
+from services.matrix_validation_service import AllCardsPlan, ProofTiming, proof_timing
 from services.task.checks.liumd_verify import LiumdVerifyCheck
 
 from tests.helpers import build_context_config, build_services, build_state, make_context
@@ -246,7 +246,12 @@ async def test_enforce_times_the_cards_call_on_the_validator(monkeypatch):
     client = _StubClient([_cards_answer, _primary_answer])
     check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
 
-    result = await check.run(ctx)
+    timing = ProofTiming()
+    token = proof_timing.set(timing)
+    try:
+        result = await check.run(ctx)
+    finally:
+        proof_timing.reset(token)
 
     assert result.passed is True, result.event
     intents = client.intents
@@ -255,6 +260,8 @@ async def test_enforce_times_the_cards_call_on_the_validator(monkeypatch):
     assert intents[1]["steps"]["matmul"]["primary"] is True
     assert "devices" not in intents[1]["steps"]["matmul"]
     measured = validation.judge_all_cards.call_args.args[2]
+    assert timing.passed is True
+    assert timing.elapsed_ms == int(measured * 1000)
     assert measured != 0.001  # the executor's timing is not what judged the cards
 
 

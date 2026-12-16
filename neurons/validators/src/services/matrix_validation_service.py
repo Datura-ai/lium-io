@@ -6,6 +6,7 @@ import secrets
 import shlex
 import time
 import uuid as uuid4
+from contextvars import ContextVar
 from ctypes import CDLL, POINTER, c_char_p, c_longlong, c_void_p
 from dataclasses import dataclass
 
@@ -185,6 +186,16 @@ ALL_CARDS_FAILED_ERROR_PREFIX = "All-cards GPU work-proof failed"
 # executor's own word for the step when the answer came through the local transport.
 ELAPSED_SOURCE_VALIDATOR = "validator_wall_clock"
 ELAPSED_SOURCE_EXECUTOR = "executor_reported"
+
+
+@dataclass
+class ProofTiming:
+    passed: bool | None = None
+    elapsed_ms: int = 0
+
+
+# One pipeline may run checks in child tasks. Never keep a node's timing on the shared service.
+proof_timing: ContextVar[ProofTiming | None] = ContextVar("proof_timing", default=None)
 
 
 @dataclass
@@ -991,9 +1002,14 @@ class ValidationService:
         # card per sample instead (checks/capability.py, enforced there).
         all_cards = None
         if settings.MATMUL_ALLCARDS_CHECK_ENABLED and probe_all_cards:
+            started = time.perf_counter()
             all_cards = await self.probe_all_claimed_cards(
                 ssh_client, executor_info, default_extra, machine_spec
             )
+            timing = proof_timing.get()
+            if timing is not None and all_cards is not None and all_cards.per_card:
+                timing.elapsed_ms = int((time.perf_counter() - started) * 1000)
+                timing.passed = all_cards.passed
             failure = self.all_cards_failure(all_cards)
             if failure is not None:
                 return failure

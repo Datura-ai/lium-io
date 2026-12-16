@@ -2355,3 +2355,14 @@ async def test_a_hung_start_on_a_rented_node_hands_its_cause_to_idle_pay_scoring
 
     assert "deferred_idle_pay_port_count" in counted_state.specs
     assert counted_state.specs["port_check_deferred_cause"] == "no_test_container"
+
+
+@pytest.mark.asyncio
+async def test_observer_submission_failure_preserves_the_published_result(context_factory, monkeypatch):
+    submit = MagicMock(side_effect=RuntimeError("observer unavailable"))
+    monkeypatch.setattr(task_service_module.schedule_observer, "submit", submit)
+
+    await _create_task_on_a_session_lost_in_the_port_check(context_factory, monkeypatch)
+
+    submit.assert_called_once()
+    assert task_service_module.proof_timing.get() is None

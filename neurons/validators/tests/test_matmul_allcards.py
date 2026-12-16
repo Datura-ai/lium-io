@@ -678,3 +678,21 @@ async def test_a_cancelled_all_cards_run_kills_the_remote_matmuls_and_stays_canc
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(kills) == 1
+
+
+@pytest.mark.asyncio
+async def test_observer_times_the_proof_independently_of_the_primary_run(svc, monkeypatch):
+    _flags(monkeypatch, enforce=False)
+    monkeypatch.setattr(svc, "judge_primary", lambda *args, **kwargs: mvs.ValidationResult(success=True))
+    timing = mvs.ProofTiming()
+    token = mvs.proof_timing.set(timing)
+    try:
+        primary = await svc.validate_gpu_model_and_process_job(
+            ssh_client=_ssh(real_cards=1), executor_info=_executor(), default_extra={}, machine_spec=_spec(2)
+        )
+    finally:
+        mvs.proof_timing.reset(token)
+
+    assert primary.success
+    assert timing.passed is False
+    assert timing.elapsed_ms >= 0

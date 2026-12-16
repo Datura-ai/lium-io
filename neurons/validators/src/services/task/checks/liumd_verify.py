@@ -39,6 +39,7 @@ from services.matrix_validation_service import (
     MATRIX_VERIFY_TIMEOUT_SECONDS,
     MatmulChallenge,
     ValidationResult,
+    proof_timing,
 )
 from services.verifyx_validation_service import VerifyXChallenge, VerifyXResponse
 
@@ -616,6 +617,10 @@ class LiumdVerifyCheck:
             all_cards = ctx.services.validation.judge_all_cards(
                 cards, card_outcomes, wall_clock_s
             )
+            observation = proof_timing.get()
+            if observation is not None and self.mode == "enforce" and cards_elapsed_s is not None:
+                observation.passed = all_cards.passed
+                observation.elapsed_ms = int(cards_elapsed_s * 1000)
             self._metric(
                 ctx,
                 "allcards",
