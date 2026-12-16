@@ -31,6 +31,7 @@ from ...const import (
 from ..messages import StaleContainerCleanupMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
+from .rental_probe import remove_leftover_probe_containers
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +211,17 @@ class StaleContainerCleanupCheck:
             reserved.add(name)
             return True
 
+        # this validator's own probe containers, from its Redis record: the backend never knew them, so the
+        # sweep below can never confirm them ended. Before the snapshot, which then sees them gone.
+        try:
+            await remove_leftover_probe_containers(ctx)
+        except Exception as e:  # noqa: BLE001 - best effort, the record stays for the next cycle
+            logger.warning(
+                _m(
+                    "Leftover rental probe removal failed",
+                    extra={"executor_uuid": ctx.executor.uuid, "error": str(e)},
+                )
+            )
         # DAH-7109: the always-run reads below are answered from this one SSH call until a command changes the host
         ssh_client = await SnapshotSSH.take(ctx.ssh)
         if first_sight:
