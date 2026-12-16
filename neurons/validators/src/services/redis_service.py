@@ -1583,14 +1583,15 @@ class RedisService:
         await self._drop_finished_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
 
     async def _drop_finished_reset_answer(self, index_key: str, command_id: str) -> None:
-        """Only a finished answer goes, compared and deleted in one step: a reset still running keeps its claim, so a
-        resend of it can never start a second run."""
+        """Only a finished answer goes, compared and written in one step: a reset still running keeps its claim, so a
+        resend of it can never start a second run. A finished one keeps the answer window of any other command: a
+        resend already on its way (another socket's, or one handled beside the receipt) replays it, never runs again."""
         value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
         if value is not None:
             command = BackendCommand.model_validate_json(value)
             if command.state == "running":
                 return
-            await self.update_backend_command(command_id, value, "", 0)
+            await self.update_backend_command(command_id, value, value, settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS)
         await self.redis.srem(index_key, command_id)
 
     async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:

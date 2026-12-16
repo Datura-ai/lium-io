@@ -92,15 +92,31 @@ async def test_a_resend_after_the_old_answer_window_replays_without_resetting_ag
 
 
 @pytest.mark.asyncio
-async def test_the_receipt_drops_the_kept_answer(client):
+async def test_the_receipt_drops_the_kept_answer_after_the_answer_window(client):
+    redis = client.container_service.redis_service.redis
     await client.miner_driver(reset())
     client.get_miner_axon_info.reset_mock()
 
     await client.miner_driver(GpuResetResultReceipt(**POD, reset_command_id="reset"))
 
-    assert await kept_answer(client) is None
-    assert await client.container_service.redis_service.redis.smembers("kept_reset_answers:pod") == set()
+    assert await redis.smembers("kept_reset_answers:pod") == set()
     client.get_miner_axon_info.assert_not_awaited()
+    redis.now += 901
+    assert await kept_answer(client) is None
+
+
+@pytest.mark.asyncio
+async def test_a_resend_handled_after_the_receipt_replays_and_never_resets_again(client):
+    # lio#2733 review at 1bcf880: a resend already on its way (another socket's after a takeover) lands after the
+    # receipt; with the record deleted it found no claim and ran the reset a second time
+    await client.miner_driver(reset())
+    await client.miner_driver(GpuResetResultReceipt(**POD, reset_command_id="reset"))
+
+    await client.miner_driver(reset())
+
+    assert client.container_service.handle_container.await_count == 1
+    response = client.container_service.handle_container.return_value
+    assert client.message_queue == [response, response]
 
 
 @pytest.mark.asyncio
@@ -274,8 +290,9 @@ async def test_a_node_moved_while_the_validator_was_offline_loses_its_answer_on_
 
     await client.handle_message(awaited())
 
-    assert await kept_answer(client) is None
     assert await client.container_service.redis_service.redis.smembers("kept_reset_answers:pod") == set()
+    client.container_service.redis_service.redis.now += 901
+    assert await kept_answer(client) is None
 
 
 @pytest.mark.asyncio
@@ -299,7 +316,8 @@ async def test_an_empty_list_drops_only_answers_kept_for_a_receipt(client):
 
     await client.handle_message(awaited())
 
-    assert await kept_answer(client) is None
+    assert await redis.smembers("kept_reset_answers:pod") == set()
+    assert redis.values[BACKEND_COMMAND_PREFIX + "reset"][1] == redis.now + 900  # the kept one now expires
     assert await redis.get(BACKEND_COMMAND_PREFIX + "plain") is not None
 
 
