@@ -1,23 +1,19 @@
-"""Scheduling policy and the single snapshot of a check."""
+"""When a check's last measurement could stand in for the next run, and the in-process store that keeps it."""
 
 from __future__ import annotations
 
 import time
-from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
-from functools import cached_property
-from typing import Any, Protocol
+from typing import Any
 
-from .messages import MessageTemplate, render_message
 from .pipeline import CheckResult, Context
 
 # A node nobody validated for a week is gone; its snapshot is not kept.
 SNAPSHOT_TTL = timedelta(days=7)
-_RESTORED = MessageTemplate("Saved check result", "SAVED_CHECK_RESULT", "info", "validation", "")
 
 
 class Action(StrEnum):
@@ -29,9 +25,9 @@ class Reason(StrEnum):
     NEVER_CHECKED = "never_checked"
     PREVIOUSLY_FAILED = "previously_failed"
     NO_VERDICT = "no_verdict"
-    CONFIGURATION_CHANGED = "configuration_changed"
-    INTERVAL_EXPIRED = "interval_expired"
+    NODE_CHANGED = "node_changed"
     INVALIDATED = "invalidated"
+    INTERVAL_EXPIRED = "interval_expired"
     FRESH_SUCCESS = "fresh_success"
     BUSY = "busy"
     IN_PROGRESS = "in_progress"
@@ -46,42 +42,17 @@ class Status(StrEnum):
 @dataclass(frozen=True)
 class Snapshot:
     measured_at: float
-    configuration: tuple
+    node_setup: tuple
     status: Status
-    last_success_at: float | None
-    last_failure_at: float | None
-    updates: dict[str, Any]
-
-    @classmethod
-    def from_result(cls, inputs: DecisionInput, status: Status, updates: dict[str, Any]) -> Snapshot:
-        previous = inputs.snapshot
-        now = inputs.now
-        return cls(
-            measured_at=now,
-            configuration=inputs.configuration,
-            status=status,
-            last_success_at=now if status == Status.PASS else (previous and previous.last_success_at),
-            last_failure_at=now if status == Status.FAIL else (previous and previous.last_failure_at),
-            updates=updates,
-        )
-
-    def restore(self, ctx: Context, check_id: str) -> CheckResult:
-        # Rebuild only the declared outputs on this run's context. Never replay log context or commands.
-        event = render_message(_RESTORED, ctx=ctx, check_id=check_id, what={"measured_at": self.measured_at})
-        if "all_cards" in self.updates:
-            return CheckResult(passed=self.status == Status.PASS, event=event, all_cards=self.updates["all_cards"])
-        specs = {**ctx.state.specs, **self.updates["specs"]}
-        if "network" in self.updates["specs"]:
-            specs["network"] = {**(ctx.state.specs.get("network") or {}), **specs["network"]}
-        state = replace(ctx.state, **self.updates["state"], specs=specs)
-        return CheckResult(passed=self.status == Status.PASS, event=event, updates={"state": state})
+    # the schedule's compared fields as this run measured them
+    compared_values: dict[str, object]
 
 
 @dataclass(frozen=True)
 class DecisionInput:
     snapshot: Snapshot | None
     now: float
-    configuration: tuple
+    node_setup: tuple
     invalidated_at: float
 
 
@@ -91,95 +62,49 @@ class Decision:
     reason: Reason
 
 
-class Rule(Protocol):
-    def evaluate(self, decision_input: DecisionInput) -> Reason | None: ...
-
-
-class NeverChecked:
-    def evaluate(self, decision_input: DecisionInput) -> Reason | None:
-        if decision_input.snapshot is None:
-            return Reason.NEVER_CHECKED
-        return None
-
-
-class PreviousOutcome:
-    def evaluate(self, decision_input: DecisionInput) -> Reason | None:
-        previous = decision_input.snapshot
-        if previous and previous.status == Status.FAIL:
-            return Reason.PREVIOUSLY_FAILED
-        if previous and previous.status == Status.UNKNOWN:
-            return Reason.NO_VERDICT
-        return None
-
-
-class ConfigurationChanged:
-    def evaluate(self, decision_input: DecisionInput) -> Reason | None:
-        previous = decision_input.snapshot
-        if previous and previous.configuration != decision_input.configuration:
-            return Reason.CONFIGURATION_CHANGED
-        return None
-
-
-class Invalidated:
-    def evaluate(self, decision_input: DecisionInput) -> Reason | None:
-        previous = decision_input.snapshot
-        if previous and decision_input.invalidated_at > previous.measured_at:
-            return Reason.INVALIDATED
-        return None
-
-
 @dataclass(frozen=True)
-class IntervalExpired:
-    interval: timedelta
-
-    def evaluate(self, decision_input: DecisionInput) -> Reason | None:
-        previous = decision_input.snapshot
-        if previous and decision_input.now - previous.measured_at >= self.interval.total_seconds():
-            return Reason.INTERVAL_EXPIRED
-        return None
-
-
-@dataclass(frozen=True, kw_only=True)
-class CheckSchedule(ABC):
+class CheckSchedule:
+    # how long a measured pass stands for the check; None keeps it until the node changes or SNAPSHOT_TTL ends
     interval: timedelta | None = None
-    extra_rules: tuple[Rule, ...] = ()
-    state_fields: tuple[str, ...] = ()
-    spec_keys: tuple[str, ...] = ()
-    network_keys: tuple[str, ...] = ()
-    measurement_id: str | None = None
+    # published state fields a reused pass would carry over unchanged
+    compared_fields: tuple[str, ...] = ()
+    # scheduled on the all-cards proof the check carries, not on its own pass; a single card has no proof
+    judged_by_all_cards_proof: bool = False
 
-    @abstractmethod
-    def configuration(self, ctx: Context) -> tuple | None: ...
+    def applies_to(self, ctx: Context) -> bool:
+        return not self.judged_by_all_cards_proof or (ctx.state.gpu_count or 0) > 1
 
-    @abstractmethod
-    def status(self, ctx: Context, result: CheckResult) -> Status: ...
+    def status(self, result: CheckResult) -> Status:
+        if self.judged_by_all_cards_proof:
+            proof = result.all_cards
+            if proof is None or not proof.per_card:
+                return Status.UNKNOWN
+            return Status.PASS if proof.passed else Status.FAIL
+        if not result.measured:
+            return Status.UNKNOWN
+        return Status.PASS if result.passed else Status.FAIL
 
-    def updates(self, measured: CheckResult) -> dict[str, Any]:
-        if measured.all_cards is not None:
-            return {"all_cards": measured.all_cards}
-        state = measured.updates["state"]
-        selected = {name: getattr(state, name) for name in self.state_fields}
-        specs = {key: state.specs[key] for key in self.spec_keys}
-        if self.network_keys:
-            network = state.specs["network"]
-            specs["network"] = {key: network[key] for key in self.network_keys if key in network}
-        return {"state": selected, "specs": specs}
-
-    @cached_property
-    def rules(self) -> tuple[Rule, ...]:
-        rules = (
-            NeverChecked(),
-            PreviousOutcome(),
-            ConfigurationChanged(),
-            Invalidated(),
-            *self.extra_rules,
-        )
-        return (*rules, IntervalExpired(self.interval)) if self.interval else rules
+    def compared_values(self, result: CheckResult) -> dict[str, object]:
+        state = result.updates.get("state")
+        if state is None:
+            return {}
+        return {name: getattr(state, name) for name in self.compared_fields}
 
     def decide(self, decision_input: DecisionInput) -> Decision:
-        for rule in self.rules:
-            if reason := rule.evaluate(decision_input):
-                return Decision(Action.RUN, reason)
+        # only a fresh pass measured on the same node setup, with nothing rented since, may stand for this run
+        previous = decision_input.snapshot
+        if previous is None:
+            return Decision(Action.RUN, Reason.NEVER_CHECKED)
+        if previous.status == Status.FAIL:
+            return Decision(Action.RUN, Reason.PREVIOUSLY_FAILED)
+        if previous.status == Status.UNKNOWN:
+            return Decision(Action.RUN, Reason.NO_VERDICT)
+        if previous.node_setup != decision_input.node_setup:
+            return Decision(Action.RUN, Reason.NODE_CHANGED)
+        if decision_input.invalidated_at > previous.measured_at:
+            return Decision(Action.RUN, Reason.INVALIDATED)
+        if self.interval and decision_input.now - previous.measured_at >= self.interval.total_seconds():
+            return Decision(Action.RUN, Reason.INTERVAL_EXPIRED)
         return Decision(Action.SKIP, Reason.FRESH_SUCCESS)
 
 
@@ -231,4 +156,3 @@ def _drop_front_older_than(entries: dict, cutoff: float, timestamp: Callable[[An
         if timestamp(entries[oldest]) >= cutoff:
             return
         del entries[oldest]
-

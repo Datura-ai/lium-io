@@ -27,7 +27,6 @@ from neurons.validators.src.services.task.checks.port_connectivity import (
     PortConnectivityCheck,
 )
 from neurons.validators.src.services.task.checks.port_count import PortCountCheck
-from neurons.validators.src.services.task.checks.schedules import port_setup_fingerprint
 from neurons.validators.src.services.task.checks.sysbox_required import SysboxRequiredCheck
 from neurons.validators.src.services.task.messages import (
     GpuLossHoldMessages,
@@ -876,7 +875,7 @@ def _gate_ctx(
 def _remember(redis_service, ctx, pairs=MEMORY_PAIRS):
     # a completed check this validator process saved: the memory in Redis and the readiness to republish it
     redis_service.verified_ports[(ctx.miner_hotkey, "executor-123")] = {
-        "identity": port_setup_fingerprint(ctx),
+        "identity": PortConnectivityCheck._port_setup_fingerprint(ctx),
         "pairs": pairs,
         "ttl": 86400,
     }

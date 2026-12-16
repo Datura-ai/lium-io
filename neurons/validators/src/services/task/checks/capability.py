@@ -19,6 +19,7 @@ from services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND, NV
 from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
 from ..availability import ReachSource, ReachTarget
+from ..check_schedule import CheckSchedule
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .gpu_model_truth import (
@@ -38,7 +39,6 @@ from .gpu_model_truth import (
 from .matmul_speed_log import log_matmul_speed
 from .rental_probe import has_standing_failure, revoke_rental_probe_pass_for_card_refusal
 from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
-from .schedules import AllCardsSchedule
 from .sshd_bootstrap import remove_lium_fillers
 
 if TYPE_CHECKING:
@@ -81,7 +81,7 @@ class CapabilityCheck:
 
     check_id = "gpu.validate.capability"
     fatal = True
-    schedule = AllCardsSchedule()
+    schedule = CheckSchedule(judged_by_all_cards_proof=True)
 
     async def _filler_sample(
         self, ctx: Context, specs: dict, filler_container: str, seen: bool, mismatches: list[GpuModelMismatch]

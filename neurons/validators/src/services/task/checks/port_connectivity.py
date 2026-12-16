@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
@@ -21,15 +22,18 @@ from ..host_disk import (
     disk_pressure_command,
     parse_disk_pressure,
 )
+from ..check_schedule import CheckSchedule
 from ..messages import PortConnectivityMessages as Msg
 from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
-from .schedules import SYSBOX_TEST_TIMED_OUT, PortSchedule, port_setup_fingerprint
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
 
+# machine_scrape.py check_sysbox_gpu_compatibility's message when its 30 s `docker run --runtime=sysbox-runc` timed
+# out: a busy host, not a verdict on Sysbox
+SYSBOX_TEST_TIMED_OUT = "Test command timed out."
 # docker's stderr in that message when Sysbox's own daemons refused the create ("failed to get config from sysbox-fs:
 # ... connection refused"): the test ran and measured Sysbox down, unlike a timeout or a refused DinD probe
 SYSBOX_DAEMON_DOWN_MARKERS = ("sysbox-fs", "sysbox-mgr")
@@ -161,7 +165,7 @@ class PortConnectivityCheck:
     # starts named containers / recovers the pod on the host: never replayed after a dropped session
     replays_after_session_drop = False
     fatal = False
-    schedule = PortSchedule()
+    schedule = CheckSchedule(interval=timedelta(hours=2), compared_fields=("verified_port_count", "sysbox_runtime"))
 
     async def run(self, ctx: Context) -> CheckResult:
         extra = {**ctx.default_extra}
@@ -172,7 +176,7 @@ class PortConnectivityCheck:
                 ctx=ctx,
                 check_id=self.check_id,
             )
-            return CheckResult(passed=False, event=event)
+            return CheckResult(passed=False, event=event, measured=False)
 
         # Extract rented ports and pod names from context
         rented_data = ctx.state.rented_data
@@ -235,7 +239,7 @@ class PortConnectivityCheck:
                 },
                 extra=extra,
             )
-            return CheckResult(passed=False, event=event, fatal=True)
+            return CheckResult(passed=False, event=event, fatal=True, measured=False)
         if result.batch_start_hung and not result.host_runtime_fault:
             # DAH-7833: Docker started no test container, so no port was measured: the same stuck Docker root the
             # disk gate defers for, caught after its reading came in under the threshold. Not when DinD's sshd also
@@ -352,6 +356,13 @@ class PortConnectivityCheck:
                 updated_state, specs={**updated_state.specs, "port_verify_first_miss": True}
             )
 
+        # a lost probe, a forgiven first miss or a host fault leaves no port count a later cycle could stand on
+        measured = not (
+            result.connection_lost
+            or result.host_runtime_fault
+            or result.dind_error
+            or "port_verify_first_miss" in extra_info
+        )
         total = len(result.successful_ports) + len(result.failed_ports)
         pct = (len(result.successful_ports) / total * 100) if total > 0 else 0
         dind_status = "skipped" if result.dind_skipped else "ok" if result.dind_ok else "failed"
@@ -436,6 +447,7 @@ class PortConnectivityCheck:
                 passed=False,
                 event=event,
                 updates={"default_extra": {**extra, **extra_info}, "state": updated_state},
+                measured=measured,
             )
 
         event = render_message(
@@ -452,6 +464,14 @@ class PortConnectivityCheck:
                 "default_extra": {**extra, **extra_info},
                 "state": updated_state,
             },
+            measured=measured,
+        )
+
+    @staticmethod
+    def _port_setup_fingerprint(ctx: Context) -> str:
+        # every input of the port selector: a memory from another setup is not republished
+        return (
+            f"{ctx.executor.address}|{ctx.executor.port_range}|{ctx.executor.port_mappings}|{ctx.executor.ssh_port}"
         )
 
     async def _disk_pressure_gate(
@@ -523,7 +543,7 @@ class PortConnectivityCheck:
             try:
                 redis = ctx.services.redis
                 memory = await redis.last_verified_ports(
-                    ctx.miner_hotkey, ctx.executor.uuid, port_setup_fingerprint(ctx)
+                    ctx.miner_hotkey, ctx.executor.uuid, self._port_setup_fingerprint(ctx)
                 )
                 sysbox_verified = await redis.is_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
                 deferrals = await redis.disk_pressure_deferrals(ctx.miner_hotkey, ctx.executor.uuid, shadow=shadow)
@@ -601,7 +621,7 @@ class PortConnectivityCheck:
             await redis.record_verified_ports(
                 ctx.miner_hotkey,
                 ctx.executor.uuid,
-                port_setup_fingerprint(ctx),
+                self._port_setup_fingerprint(ctx),
                 [(p.internal, p.external) for p in result.successful_ports],
                 VERIFIED_PORTS_MEMORY_TTL_SECONDS,
             )
@@ -692,6 +712,7 @@ class PortConnectivityCheck:
             passed=True,
             event=event,
             updates={"default_extra": {**extra, **extra_info}, "state": updated_state},
+            measured=False,
         )
 
     @staticmethod

@@ -83,52 +83,27 @@ async def test_observation_preserves_the_scheduled_window_and_returns_the_live_f
     initial, repeated = decisions(caplog)
     assert initial["reason"] == Reason.NEVER_CHECKED
     assert repeated["action"] == Action.SKIP
-    assert repeated["would_miss_failure"]
     assert repeated["match"] is False
+    assert repeated["changed"] == {"verified_port_count": [MIN_PORT_COUNT, 1]}
     assert repeated["pipeline_id"] == ctx.pipeline_id
 
 
 @pytest.mark.asyncio
-async def test_port_shortfall_never_seeds_a_pass(caplog):
+async def test_forgiven_first_miss_has_no_verdict_and_a_repeated_miss_fails(caplog):
     caplog.set_level(logging.INFO)
     store = SnapshotStore()
-    ctx = port_context(1)
-
-    assert not (await run_pipeline(ports(store), ctx))[0]
-    failure = stored_snapshot(store)
-    ctx.services.connectivity.verified_port_count = MIN_PORT_COUNT
-    assert (await run_pipeline(ports(store), ctx))[0]
-
-    assert failure.status == Status.FAIL
-    assert failure.updates == {}
-    assert decisions(caplog)[-1]["reason"] == Reason.PREVIOUSLY_FAILED
-    success = stored_snapshot(store)
-    assert success.last_failure_at == failure.measured_at
-    assert success.last_success_at == success.measured_at
-
-
-@pytest.mark.asyncio
-async def test_restore_keeps_fresh_fields_and_replays_an_unchanged_false(context_factory):
-    store = SnapshotStore()
     ctx = port_context()
+    ctx.services.connectivity.success = False
+
     await run_pipeline(ports(store), ctx)
-    snapshot = stored_snapshot(store)
-    current = context_factory(
-        pipeline_id="next", state=replace(ctx.state, sysbox_runtime=True, specs={"gpu": {"count": 4}}),
-    )
+    await run_pipeline(ports(store), ctx)
+    failure = stored_snapshot(store)
+    ctx.services.connectivity.success = True
+    await run_pipeline(ports(store), ctx)
 
-    restored = snapshot.restore(current, PortConnectivityCheck.check_id)
-
-    assert restored.event.pipeline_id == "next"
-    assert set(restored.updates) == {"state"}
-    state = restored.updates["state"]
-    assert state.specs["gpu"] == {"count": 4}
-    assert state.sysbox_runtime is False
-    assert state.verified_port_pairs[0] == (8000, 8000)
-    assert current.state.sysbox_runtime is True
-    assert (await PortCountCheck().run(current.model_copy(update=restored.updates))).passed
-
-
+    assert [line["actual_status"] for line in decisions(caplog)] == [Status.UNKNOWN, Status.FAIL, Status.PASS]
+    assert [line["reason"] for line in decisions(caplog)][1:] == [Reason.NO_VERDICT, Reason.PREVIOUSLY_FAILED]
+    assert failure.compared_values == {}
 
 
 @pytest.mark.asyncio
@@ -144,18 +119,18 @@ async def test_cancelled_probe_releases_ownership():
 
 
 def test_expiry_and_rental_are_independent_of_the_last_shadow_run():
-    previous = Snapshot(100, ("same",), Status.PASS, 100, None, {})
+    previous = Snapshot(100, ("same",), Status.PASS, {})
     inputs = DecisionInput(previous, 100 + 7200, ("same",), 0)
 
     assert PortConnectivityCheck.schedule.decide(inputs).reason == Reason.INTERVAL_EXPIRED
     assert VerifyXCheck.schedule.decide(inputs).reason == Reason.INTERVAL_EXPIRED
     assert CapabilityCheck.schedule.decide(inputs).action == Action.SKIP
     assert CapabilityCheck.schedule.decide(replace(inputs, invalidated_at=101)).reason == Reason.INVALIDATED
-    assert CapabilityCheck.schedule.decide(replace(inputs, configuration="new")).reason == Reason.CONFIGURATION_CHANGED
+    assert CapabilityCheck.schedule.decide(replace(inputs, node_setup=("new",))).reason == Reason.NODE_CHANGED
 
 
 @pytest.mark.asyncio
-async def test_verifyx_restores_network_fields_without_advancing_ema(caplog):
+async def test_verifyx_skip_is_judged_by_the_live_pass(caplog):
     caplog.set_level(logging.INFO)
     store = SnapshotStore()
     runner = CheckRunner(store)
@@ -173,8 +148,8 @@ async def test_verifyx_restores_network_fields_without_advancing_ema(caplog):
 
     assert previous.status == Status.PASS
     assert current.updates["state"].specs["network"]["verifyx_download_speed"] == 2000
-    assert previous.updates["specs"]["network"]["verifyx_download_speed"] == 1000
     assert stored_snapshot(store) == previous
+    assert decisions(caplog)[-1]["action"] == Action.SKIP
     assert decisions(caplog)[-1]["match"] is True
 
 
@@ -187,7 +162,7 @@ async def test_all_cards_reuse_still_runs_primary_and_detects_a_failed_proof(mon
     ctx = idle_context(services=build_services(validation=validation))
     cards = [{"name": "GPU", "uuid": str(index)} for index in range(2)]
     specs = {"gpu": {"count": 2, "details": cards}}
-    ctx = ctx.model_copy(update={"state": replace(ctx.state, specs=specs)})
+    ctx = ctx.model_copy(update={"state": replace(ctx.state, specs=specs, gpu_count=2)})
     proof = AllCardsProbe(True, "", 31, False, [{"ok": True, "card_index": index} for index in range(2)])
     validate = validation.validate_gpu_model_and_process_job
     validate.return_value = ValidationResult(success=True, all_cards=proof)
@@ -202,36 +177,23 @@ async def test_all_cards_reuse_still_runs_primary_and_detects_a_failed_proof(mon
     assert previous.status == Status.PASS
     assert decisions(caplog)[-1]["action"] == Action.SKIP
     assert decisions(caplog)[-1]["would_miss_failure"]
-    assert "gpu_metrics" not in previous.updates
-
-
 
 
 @pytest.mark.asyncio
-async def test_primary_failure_leaves_the_proof_without_a_verdict(monkeypatch, caplog):
+async def test_all_cards_proof_is_scheduled_only_where_one_can_exist(caplog):
     caplog.set_level(logging.INFO)
     validation = AsyncMock()
-    validate = validation.validate_gpu_model_and_process_job
-    proof = AllCardsProbe(True, "", 31, False, [{"ok": True, "card_index": index} for index in range(2)])
-    primary_failed = ValidationResult(success=False, error_message="primary failed", all_cards=proof)
-    passed = ValidationResult(success=True, all_cards=proof)
-    validate.side_effect = [primary_failed, passed, passed, primary_failed]
+    validation.validate_gpu_model_and_process_job.return_value = ValidationResult(success=True)
     ctx = idle_context(services=build_services(validation=validation))
-    cards = [{"name": "GPU", "uuid": str(index)} for index in range(2)]
-    ctx = ctx.model_copy(update={"state": replace(ctx.state, specs={"gpu": {"count": 2, "details": cards}})})
     store = SnapshotStore()
     runner = CheckRunner(store)
 
-    for _ in range(4):
-        await runner.run(CapabilityCheck(), ctx)
+    await runner.run(CapabilityCheck(), ctx.model_copy(update={"state": replace(ctx.state, gpu_count=1)}))
+    assert decisions(caplog) == []
+    await runner.run(CapabilityCheck(), ctx.model_copy(update={"state": replace(ctx.state, gpu_count=2)}))
 
-    lines = decisions(caplog)
-    assert [line["reason"] for line in lines] == [
-        Reason.NEVER_CHECKED, Reason.NO_VERDICT, Reason.FRESH_SUCCESS, Reason.FRESH_SUCCESS,
-    ]
-    assert lines[0]["check_id"] == "matmul.all_cards"
-    assert lines[-1]["actual_status"] == Status.UNKNOWN
-    assert "would_miss_failure" not in lines[-1]
+    assert decisions(caplog)[-1]["actual_status"] == Status.UNKNOWN
+    assert stored_snapshot(store).status == Status.UNKNOWN
 
 
 @pytest.mark.asyncio
@@ -247,8 +209,6 @@ async def test_rental_invalidates_a_previous_idle_measurement(caplog):
     assert [line["reason"] for line in decisions(caplog)] == [
         Reason.NEVER_CHECKED, Reason.BUSY, Reason.INVALIDATED,
     ]
-
-
 
 
 def schedule_factory(monkeypatch, ctx):
@@ -279,27 +239,6 @@ async def test_pipeline_factory_runs_a_real_port_pair_and_records_one_decision(m
     assert len(events) == 2
     decision, = decisions(caplog)
     assert decision["actual_status"] == Status.PASS
-
-
-
-@pytest.mark.asyncio
-async def test_real_skip_returns_the_saved_measurement_without_probing():
-    store = SnapshotStore()
-    ctx = port_context()
-    await run_pipeline(ports(store), ctx)
-    probe = ctx.services.connectivity
-    probe.verify_ports = AsyncMock(wraps=probe.verify_ports)
-    pipeline = Pipeline(
-        [PortConnectivityCheck(), PortCountCheck()], AsyncMock(), check_runner=CheckRunner(store, observe_only=False)
-    )
-
-    passed, events, final = await run_pipeline(pipeline, ctx)
-
-    assert passed
-    probe.verify_ports.assert_not_awaited()
-    assert events[0].reason_code == "SAVED_CHECK_RESULT"
-    assert final.port_count == MIN_PORT_COUNT
-    assert (stored_snapshot(store)).status == Status.PASS
 
 
 @pytest.mark.asyncio
@@ -347,8 +286,6 @@ async def test_parallel_lanes_keep_their_own_observations(caplog):
     }
 
 
-
-
 @pytest.mark.asyncio
 async def test_failed_probe_releases_the_snapshot_before_retry():
     store = SnapshotStore()
@@ -370,9 +307,9 @@ def test_store_drops_snapshots_measured_before_the_ttl(monkeypatch):
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 3700)
 
     with store.reserve("old"):
-        store.save("old", Snapshot(0, ("same",), Status.PASS, 0, None, {}))
+        store.save("old", Snapshot(0, ("same",), Status.PASS, {}))
     with store.reserve("recent"):
-        store.save("recent", Snapshot(3600, ("same",), Status.PASS, 3600, None, {}))
+        store.save("recent", Snapshot(3600, ("same",), Status.PASS, {}))
 
     assert list(store.snapshots) == ["recent"]
 
@@ -424,7 +361,20 @@ def test_snapshot_past_the_ttl_reads_as_never_measured(monkeypatch):
     clock = iter([0, 3700])
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: next(clock))
     with store.reserve("key"):
-        store.save("key", Snapshot(0, ("same",), Status.PASS, 0, None, {}))
+        store.save("key", Snapshot(0, ("same",), Status.PASS, {}))
 
     with store.reserve("key") as expired:
         assert expired is None
+
+
+@pytest.mark.asyncio
+async def test_host_runtime_fault_leaves_the_port_probe_without_a_verdict(caplog):
+    caplog.set_level(logging.INFO)
+    store = SnapshotStore()
+    ctx = port_context()
+    ctx.services.connectivity.host_runtime_fault = True
+
+    await run_pipeline(ports(store), ctx)
+
+    assert decisions(caplog)[-1]["actual_status"] == Status.UNKNOWN
+    assert stored_snapshot(store).status == Status.UNKNOWN

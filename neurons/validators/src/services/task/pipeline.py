@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional, Prot
 
 import asyncssh
 import redis.exceptions
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SkipValidation
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 
@@ -309,7 +309,11 @@ class ContextState:
 
 
 class CheckResult(BaseModel):
-    all_cards: AllCardsProbe | None = Field(default=None, exclude=True)
+    # carried as is: the probe object is the matmul service's own, never parsed here
+    all_cards: SkipValidation[AllCardsProbe | None] = Field(default=None, exclude=True)
+    # False when the check passed or failed without measuring the node (deferred, cut short, a forgiven miss):
+    # a check schedule never stands on such a result
+    measured: bool = Field(default=True, exclude=True)
     passed: bool
     event: ValidationEvent
     updates: dict[str, Any] = {}

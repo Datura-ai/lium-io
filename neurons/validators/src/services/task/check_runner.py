@@ -41,6 +41,19 @@ def _node_key(ctx: Context) -> str:
     return f"{ctx.miner_hotkey}:{ctx.executor.uuid}"
 
 
+def _node_setup(ctx: Context) -> tuple:
+    # what a measurement holds for: the node's address, ports and cards; any change measures again
+    executor = ctx.executor
+    return (
+        executor.address,
+        executor.port_range,
+        executor.port_mappings,
+        executor.ssh_port,
+        ctx.state.gpu_model,
+        ctx.state.gpu_uuids,
+    )
+
+
 def _busy(ctx: Context) -> bool:
     rentals = ctx.state.rented_data
     if rentals is None:
@@ -63,35 +76,28 @@ async def _pod_created_at(ctx: Context) -> float:
 
 
 class CheckRunner:
-    def __init__(self, store: SnapshotStore, observe_only: bool = True):
+    def __init__(self, store: SnapshotStore):
         self.store = store
-        self.observe_only = observe_only
         self.log = StructuredLogger(logger)
         # one runner per node run: the mark is read once, not before every scheduled check
         self.pod_created_at: float | None = None
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
         schedule: CheckSchedule | None = getattr(check, "schedule", None)
-        configuration = schedule.configuration(ctx) if schedule and not ctx.config.first_pass else None
-        if schedule is None or configuration is None:
+        if schedule is None or ctx.config.first_pass or not schedule.applies_to(ctx):
             actual = await check.run(ctx)
             if actual.event.reason_code in RENTAL_STARTED_REASONS:
                 self.store.invalidate(_node_key(ctx))
             return actual
 
-        check_id = schedule.measurement_id or check.check_id
+        check_id = check.check_id
+        node = _node_key(ctx)
         if _busy(ctx):
-            self.store.invalidate(_node_key(ctx))
+            self.store.invalidate(node)
             self._log(ctx, check_id, Decision(Action.RUN, Reason.BUSY))
             return await check.run(ctx)
 
-        return await self.run_scheduled(check, schedule, check_id, configuration, ctx)
-
-    async def run_scheduled(
-        self, check: Check, schedule: CheckSchedule, check_id: str, configuration: tuple, ctx: Context
-    ) -> CheckResult:
         # one snapshot per node and check; a skip keeps it untouched until its window expires
-        node = _node_key(ctx)
         key = f"{node}:{check_id}"
         if self.pod_created_at is None:
             self.pod_created_at = await _pod_created_at(ctx)
@@ -101,29 +107,18 @@ class CheckRunner:
             return await check.run(ctx)
 
         with self.store.reserve(key) as previous:
-            inputs = DecisionInput(previous, time.time(), configuration, invalidated_at)
+            inputs = DecisionInput(previous, time.time(), _node_setup(ctx), invalidated_at)
             decision = schedule.decide(inputs)
-
-            reused = previous if decision.action == Action.SKIP else None
-            if reused and not self.observe_only:
-                self._log(ctx, check_id, decision)
-                return reused.restore(ctx, check_id)
-
             actual = await check.run(ctx)
-            status = schedule.status(ctx, actual)
+            status = schedule.status(actual)
+            values = schedule.compared_values(actual) if status == Status.PASS else {}
 
-            if reused:
-                # A skip follows only a saved pass, so the live status alone says whether it was right.
-                comparison = {} if status == Status.UNKNOWN else {
-                    "match": status == Status.PASS,
-                    "would_miss_failure": status == Status.FAIL,
-                }
-                age_seconds = int(inputs.now - reused.measured_at)
+            if previous and decision.action == Action.SKIP:
+                age_seconds = int(inputs.now - previous.measured_at)
+                comparison = _compare_with_reused_pass(previous, status, values)
                 self._log(ctx, check_id, decision, actual_status=status, age_seconds=age_seconds, **comparison)
             else:
-                # Only a pass is ever restored: after a fail or unknown the next run measures again.
-                updates = schedule.updates(actual) if status == Status.PASS else {}
-                self.store.save(key, Snapshot.from_result(inputs, status, updates))
+                self.store.save(key, Snapshot(inputs.now, inputs.node_setup, status, values))
                 self._log(ctx, check_id, decision, actual_status=status)
             return actual
 
@@ -141,3 +136,16 @@ class CheckRunner:
                 **fields,
             },
         )
+
+
+def _compare_with_reused_pass(reused: Snapshot, status: Status, values: dict[str, object]) -> dict[str, object]:
+    # a skip reuses only a saved pass: the live verdict and the values it measured say whether that was right
+    if status == Status.UNKNOWN:
+        return {}
+    saved = reused.compared_values
+    changed = {name: [saved.get(name), value] for name, value in values.items() if saved.get(name) != value}
+    return {
+        "match": status == Status.PASS and not changed,
+        "would_miss_failure": status == Status.FAIL,
+        **({"changed": changed} if changed else {}),
+    }
