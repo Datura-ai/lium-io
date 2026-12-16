@@ -266,6 +266,8 @@ class RentedExecutorsResponse(BaseModel):
     # executor_id -> [{pod_id, container_name}] of its pods being deleted. The executors map leaves them out, so the
     # rented halt reads their containers from here. An older backend names none.
     deleting_pods_by_executor: dict[str, list[dict[str, str]]] = {}
+    # Rentals awaiting a fresh container check. This list does not establish tenancy.
+    cleanup_pending_by_executor: dict[str, list[dict[str, str]]] = {}
 
     def get_filler_revenue_per_gpu_hour(
         self, base_model: str | None, gpu_count: int, min_gpu_hours: float
@@ -433,9 +435,18 @@ class PodRentalActiveResponse(BaseModel):
     # it revives a pod. Absent — an older backend, or a pod it does not know — means recovery of an
     # encrypted volume must stand down rather than guess a path.
     local_volume_path: str | None = None
-    # DAH-7635: the backend lets the container go before the rental closes: its delete can no longer be cancelled,
-    # and the reap is what closes that delete as done. Absent (an older backend) means wait for the close.
+    # An older backend also grants cleanup_allowed on ordinary deletes. Only a balance stop
+    # can permit early cleanup, and without cleanup_allowed it must keep the volume.
     cleanup_allowed: bool = False
+    balance_cleanup_allowed: bool = False
+
+    def allows_container_cleanup(self, *, keep_volume: bool = False) -> bool:
+        # active=False also covers an open deletion whose renter can still cancel.
+        if self.active:
+            return False
+        if self.rental_closed_at is not None:
+            return True
+        return self.status == "DELETING" and self.balance_cleanup_allowed and (keep_volume or self.cleanup_allowed)
 
 
 class PodHostRebootRecoveredResponse(BaseModel):

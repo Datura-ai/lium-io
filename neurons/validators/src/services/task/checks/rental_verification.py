@@ -64,27 +64,30 @@ _GPU_RUNTIME_QUARANTINE: dict[str, GpuRuntimeQuarantine] = {
     ),
 }
 
-async def _deleting_pod_states(ctx: Context, deleting_pods: list[dict]) -> list[PodContainerState]:
-    """DAH-7816: the container state of the pods the backend is still deleting (its skipped_rented answer names them;
-    the rented list leaves them out, so no other check reads them). A delete whose docker rm outlived its reply finishes
-    on the host later; an absent reading here is what lets the backend close that rental. The host's docker record
-    only, as gpu_loss_hold reads it; a pod this read did not observe is left out, never reported unknown."""
-    names = {str(pod.get("container_name")): str(pod.get("pod_id")) for pod in deleting_pods if pod.get("container_name")}
-    # It runs after the backend's answer, which may come late in the task: the read gets only the task time left
-    # past the probe cleanup's and the result's reserve, so it can never make the task cancel drop the cycle result.
+
+async def inspect_deleting_containers(ctx: Context, names: list[str]) -> asyncssh.SSHCompletedProcess | None:
+    # A late read must leave time for probe cleanup and publication.
     seconds = min(_DELETING_READ_TIMEOUT_SECONDS, task_seconds_left(ctx) - _CLEANUP_RESERVE_SECONDS)
     if not names or seconds < 1:
-        return []
+        return None
     try:
-        res = await asyncio.wait_for(
+        return await asyncio.wait_for(
             ctx.ssh.run(
-                "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' "
+                "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' -- "
                 + " ".join(shlex.quote(name) for name in names),
                 timeout=seconds,
             ),
             timeout=seconds,
         )
     except (asyncssh.Error, OSError, TimeoutError):
+        return None
+
+
+async def _deleting_pod_states(ctx: Context, deleting_pods: list[dict]) -> list[PodContainerState]:
+    # A delete may finish on the host after its reply times out. Only report pods Docker identified.
+    names = {str(pod.get("container_name")): str(pod.get("pod_id")) for pod in deleting_pods if pod.get("container_name")}
+    res = await inspect_deleting_containers(ctx, list(names))
+    if res is None:
         return []
     status: dict[str, str] = {}
     for line in (getattr(res, "stdout", "") or "").splitlines():

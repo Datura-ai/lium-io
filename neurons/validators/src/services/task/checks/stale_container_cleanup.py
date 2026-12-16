@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+from core.docker_utils import reports_missing_container
 from core.utils import _m
 # A pod or filler container created before the label: reaped only when the backend's record of
 # that pod or filler run confirms it ended. One pattern with the executor's rental egress rules.
@@ -26,12 +27,14 @@ from ...const import (
     unparked_name,
     FILLER_CONTAINER_PREFIX,
     LIUM_WORKLOAD_LOOKUPS_PER_CYCLE,
+    PARKED_SUFFIXES,
     POD_CONTAINER_PREFIX,
 )
 from ..messages import StaleContainerCleanupMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from .rental_probe import remove_leftover_probe_containers
+from .rental_verification import inspect_deleting_containers
 
 logger = logging.getLogger(__name__)
 
@@ -44,12 +47,8 @@ logger = logging.getLogger(__name__)
 # one hour of delay on a transient SSH error.
 DOWNLOAD_TEMPORARY_SWEEP_INTERVAL_SECONDS = 60 * 60
 
-# DAH-3338: a `reaped` state exists only after the removal and leaves the validator once, over the
-# MACHINE_SPEC_CHANNEL pub/sub — no subscriber at that moment and the backend never learns the
-# container is gone (the next cycle finds nothing to reap). So every reaped pod id is queued in
-# redis BEFORE its container is removed and re-sent with every cycle's pod_states until it is this
-# old; the backend's write is idempotent (a repeat changes nothing), so a re-send costs nothing.
-# The cycle's states go out in PodStatesReport chunks, so every queued id is sent every cycle.
+# A reap is queued only after Docker confirms removal. Held rentals get a fresh read
+# each cycle even if the validator died before it could queue the confirmation.
 REAPED_POD_STATE_RETENTION_SECONDS = 24 * 60 * 60
 # How long after its rental closed a volume is still the delete's to remove, not the low-disk sweep's.
 ENDED_RENTAL_VOLUME_GRACE = timedelta(hours=1)
@@ -186,7 +185,7 @@ class StaleContainerCleanupCheck:
             if (
                 inactive
                 and LEGACY_LIUM_CONTAINER_NAME.fullmatch(name) is not None
-                and (record.rental_closed_at is not None or record.cleanup_allowed)
+                and record.allows_container_cleanup()
             ):
                 confirmed.add(name)
             return inactive
@@ -210,6 +209,10 @@ class StaleContainerCleanupCheck:
                 return False
             reserved.add(name)
             return True
+
+        async def record_removal(name: str) -> None:
+            removed.append(name)
+            await queue.add(name)
 
         # this validator's own probe containers, from its Redis record: the backend never knew them, so the
         # sweep below can never confirm them ended. Before the snapshot, which then sees them gone.
@@ -235,12 +238,11 @@ class StaleContainerCleanupCheck:
                 ssh_client=ssh_client,
                 rented_data=ctx.state.rented_data,
                 executor_uuid=ctx.executor.uuid,
-                on_before_remove=queue.add,
                 lium_workload_ended=lium_workload_ended,
                 lium_pod_inactive=lium_pod_inactive,
                 lium_pod_elsewhere=lium_pod_elsewhere,
                 reserve_removal=reserve_removal,
-                on_removed=removed.append,
+                on_removed=record_removal,
             )
             # run() claims the GPU exemption from `removed`
             removed.extend(name for name in removed_names if name not in removed)
@@ -314,21 +316,21 @@ class StaleContainerCleanupCheck:
             )
         # DAH-2991: an orphan that survived removal still holds its ports; PortCountCheck names it
         # instead of reporting a bare count the provider has to diagnose by hand.
-        # DAH-3338: a reaped pod_* container is reported to the backend as `reaped`, so the rental
-        # it belonged to learns its container is confirmed gone without a route of its own. The
-        # report comes from the redis queue: this cycle's reaps plus every earlier one still inside
-        # the retention window, so a report lost on the pub/sub hop is sent again next cycle.
         for name in unremovable_names:
-            # queued before the attempt (the hook runs first), still on the host: not reaped
+            # An older queue entry cannot describe the container that just survived removal.
             await queue.drop(name)
-        reaped = await queue.states()
-        if not unremovable_names and not reaped and not removed_names:
+        rented = ctx.state.rented_data
+        pending = rented.cleanup_pending_by_executor.get(str(ctx.executor.uuid), []) if rented else []
+        pending_ids = {pod.get("pod_id") for pod in pending}
+        reaped = [state for state in await queue.states() if state.pod_id not in pending_ids]
+        absent = await _pending_cleanup_absences(ctx, pending) if pending else []
+        if not unremovable_names and not reaped and not removed_names and not absent:
             return CheckResult(passed=True, event=event)
         # the GPU exemption for confirmed AND gone removals is claimed in run(), outside the budget
         state = replace(
             ctx.state,
             orphaned_containers=unremovable_names,
-            pod_states=[*ctx.state.pod_states, *reaped],
+            pod_states=[*ctx.state.pod_states, *absent, *reaped],
         )
         return CheckResult(passed=True, event=event, updates={"state": state})
 
@@ -348,6 +350,34 @@ class StaleContainerCleanupCheck:
                 )
             )
             return True
+
+
+async def _pending_cleanup_absences(ctx: Context, pending: list[dict[str, str]]) -> list[PodContainerState]:
+    # A renamed or parked container can still occupy the host after its original name is gone.
+    targets: dict[tuple[str, str], list[str]] = {}
+    for pod in pending:
+        name = pod.get("container_name")
+        if not name or not pod.get("rental_id") or pod.get("miner_hotkey") != ctx.miner_hotkey:
+            continue
+        pod_id = pod_id_of_container(name)
+        if not pod_id or pod_id != pod.get("pod_id"):
+            continue
+        refs = [name, *(name + suffix for suffix in PARKED_SUFFIXES)]
+        if pod.get("container_id"):
+            refs.append(pod["container_id"])
+        targets[pod_id, pod["rental_id"]] = refs
+
+    inspected = await inspect_deleting_containers(ctx, [target for refs in targets.values() for target in refs])
+    if inspected is None or inspected.exit_status != 1:
+        return []
+    observed_at = datetime.now(UTC)
+    return [
+        PodContainerState(
+            pod_id=pod_id, cleanup_rental_id=rental_id, container_state=ContainerState.ABSENT, observed_at=observed_at
+        )
+        for (pod_id, rental_id), refs in targets.items()
+        if all(reports_missing_container(inspected.stderr or "", target) for target in refs)
+    ]
 
 
 async def _confirm_ended_workloads_of_reserved_removals(
@@ -374,8 +404,8 @@ async def _lium_workload_ended_here(
     ctx: Context, container_name: str, pod_records: dict[str, PodRentalActiveResponse | None] | None = None
 ) -> bool:
     """DAH-5117: the backend's record shows a pre-label pod_/filler_<uuid> was this node's Lium
-    workload and has ended: a rental with a close time or a delete the backend can no longer cancel
-    (DAH-7635), or a filler run in a terminal state.
+    workload and has ended: a closed rental, an authorized balance stop without a retained disk,
+    or a filler run in a terminal state.
     Only the canonical lowercase dashed name counts, labelled or not: the backend resolves an
     uppercase or dashless spelling to the same record, so each spelling would claim its own GPU
     exemption for one historical run (review 4392604823)."""
@@ -394,11 +424,7 @@ async def _lium_workload_ended_here(
         record = await ctx.services.backend.get_pod_rental_active(record_id)
         if pod_records is not None:
             pod_records[container_name] = record
-        ended = (
-            record is not None
-            and not record.active
-            and (record.rental_closed_at is not None or record.cleanup_allowed)
-        )
+        ended = record is not None and record.allows_container_cleanup()
     # a record with no owner never matches: it cannot prove the workload ran on this node
     return ended and record.executor_id is not None and record.executor_id == str(ctx.executor.uuid)
 
@@ -406,14 +432,13 @@ async def _lium_workload_ended_here(
 async def _lium_pod_inactive_here(
     ctx: Context, container_name: str, pod_records: dict[str, PodRentalActiveResponse | None] | None = None
 ) -> bool:
-    """The backend no longer counts this node's pod_<uuid> rental live: a balance stop in flight (DELETING) or a
-    closed rental. A stopped pod whose rental is still open reads active, so it keeps its container."""
+    """The cached volume list alone cannot distinguish a balance stop from a later ordinary delete."""
     record = await ctx.services.backend.get_pod_rental_active(unparked_name(container_name).partition("_")[2])
     if pod_records is not None:
         pod_records[container_name] = record
     return (
         record is not None
-        and not record.active
+        and record.allows_container_cleanup(keep_volume=True)
         and record.executor_id is not None
         and record.executor_id == str(ctx.executor.uuid)
     )
