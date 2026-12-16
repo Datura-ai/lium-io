@@ -1527,6 +1527,27 @@ async def test_pending_absence_survives_a_port_failure_or_a_rented_neighbor(pres
 
 
 @pytest.mark.asyncio
+async def test_a_volume_with_the_same_name_does_not_hide_a_missing_container():
+    ctx, _ = _pending_cleanup_context()
+    run = ctx.ssh.run.side_effect
+
+    async def inspect(command, **kwargs):
+        if not command.startswith("/usr/bin/docker inspect"):
+            return await run(command, **kwargs)
+        if "--type container" not in command:
+            # Docker finds the volume, which has no .State.Status, and never reports the missing container.
+            return MagicMock(exit_status=1, stdout="", stderr='template parsing error: map has no entry for key "State"')
+        targets = command.split(" -- ")[1].split()
+        stderr = "\n".join(f"Error response from daemon: No such container: {target}" for target in targets)
+        return MagicMock(exit_status=1, stdout="", stderr=stderr)
+
+    ctx.ssh.run.side_effect = inspect
+    checked = await StaleContainerCleanupCheck().run(ctx)
+
+    assert [s.container_state for s in checked.updates.get("state", ctx.state).pod_states] == [ContainerState.ABSENT]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["wrong-owner", "name-prefix", "no-id-answer", "parked", "timeout", "daemon"])
 async def test_pending_cleanup_requires_a_conclusive_inspect_on_the_original_host(missing):
     ctx, _ = _pending_cleanup_context(miner="other" if missing == "wrong-owner" else "miner-hotkey")

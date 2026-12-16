@@ -73,7 +73,7 @@ async def inspect_deleting_containers(ctx: Context, names: list[str]) -> asyncss
     try:
         return await asyncio.wait_for(
             ctx.ssh.run(
-                "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' -- "
+                "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' --type container -- "
                 + " ".join(shlex.quote(name) for name in names),
                 timeout=seconds,
             ),
