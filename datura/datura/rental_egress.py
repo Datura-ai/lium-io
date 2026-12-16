@@ -87,10 +87,8 @@ METADATA_CIDRS = (LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32")
 # ("is incompatible, use 'nft' tool"). Those chains are never read; only their DOCKER-USER jumps are detached
 # (OLD_CHAINS).
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
-# The same rules again, reached by FORWARD's own jump ahead of the host's rules that can let traffic through. A pair of
-# its own: a release that knows only CHAINS swaps and flushes those through DOCKER-USER, and must never flush the chain
-# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left.
-FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
+# A /1 executor still reconciles its own FORWARD pair and boot copy during rollout.
+FORWARD_CHAINS = ("LIUM-EGRESS-FWD2-A", "LIUM-EGRESS-FWD2-B")
 # Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
 # swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule by ``ssh_count_step``
 COUNT_CHAIN = "LIUM-SSH-COUNT"
@@ -121,12 +119,9 @@ HOST_ROOT = "/proc/1/root"
 BOOT_SCRIPT = "/etc/lium/rental-egress-boot.sh"
 BOOT_DROPIN = "/etc/systemd/system/docker.service.d/lium-rental-egress.conf"
 BOOT_UNIT = "/etc/systemd/system/lium-rental-egress-boot.service"
-# A second copy of the same rules under names of its own, started after the first. A release that knows only CHAINS
-# rewrites the first copy with rules that have no FORWARD guard; no such release knows these names, so the FORWARD guard
-# still comes back after a reboot.
-BOOT_FORWARD_SCRIPT = "/etc/lium/rental-egress-forward-boot.sh"
-BOOT_FORWARD_DROPIN = "/etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf"
-BOOT_FORWARD_UNIT = "/etc/systemd/system/lium-rental-egress-forward-boot.service"
+BOOT_FORWARD_SCRIPT = "/etc/lium/rental-egress-forward-v2-boot.sh"
+BOOT_FORWARD_DROPIN = "/etc/systemd/system/docker.service.d/lium-rental-egress-forward-v2.conf"
+BOOT_FORWARD_UNIT = "/etc/systemd/system/lium-rental-egress-forward-v2-boot.service"
 FORWARD_COPY = " (FORWARD copy)"
 # Present from a Docker start whose boot copy has not put the rules back until the next apply, which reports it
 BOOT_LATE = "/etc/lium/rental-egress-boot-late"

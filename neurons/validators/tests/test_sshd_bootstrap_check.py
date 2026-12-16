@@ -341,18 +341,19 @@ def test_the_probe_reruns_the_bootstrap_only_past_the_grace(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("flag_on", "image", "want"),
+    ("flag_on", "image", "label", "want"),
     [
-        (True, "ghcr.io/hanlinai/engy-golden-serve:v3", 3),
-        (True, "ghcr.io/hanlinai/engy-golden-serve@sha256:abc", 3),
-        (True, "ghcr.io/hanlinai/engy-golden-serve", 3),
-        (True, "daturaai/dolphin:latest", 0),
-        (True, "ghcr.io/hanlinai/engy-golden-serve-other:v1", 0),
-        (False, "ghcr.io/hanlinai/engy-golden-serve:v3", 0),
-        (False, "daturaai/dolphin:latest", 0),
+        (True, "sha256:ab12", "ghcr.io/hanlinai/engy-golden-serve:v3", 3),
+        (True, "ghcr.io/hanlinai/engy-golden-serve:v3", "", 3),
+        (True, "ghcr.io/hanlinai/engy-golden-serve@sha256:abc", "", 3),
+        (True, "ghcr.io/hanlinai/engy-golden-serve", "", 3),
+        (True, "daturaai/dolphin:latest", "", 0),
+        (True, "ghcr.io/hanlinai/engy-golden-serve-other:v1", "", 0),
+        (False, "ghcr.io/hanlinai/engy-golden-serve:v3", "", 0),
+        (False, "daturaai/dolphin:latest", "", 0),
     ],
 )
-def test_an_engy_filler_gets_no_exec_and_other_fillers_keep_the_probe(tmp_path, monkeypatch, flag_on, image, want):
+def test_an_engy_filler_gets_no_exec_and_other_fillers_keep_the_probe(tmp_path, monkeypatch, flag_on, image, label, want):
     import os
     import subprocess
     from datetime import datetime, timedelta, timezone
@@ -366,7 +367,19 @@ def test_an_engy_filler_gets_no_exec_and_other_fillers_keep_the_probe(tmp_path, 
     date.write_text('#!/bin/sh\ncommand -v gdate >/dev/null && exec gdate "$@"; exec /bin/date "$@"\n')
     date.chmod(0o755)
     started = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
-    docker.write_text(f'#!/bin/sh\nif [ "$1" = inspect ]; then echo "true {started} {image}"; else cat > {fed}; fi\n')
+    docker.write_text(
+        f"""#!/bin/sh
+if [ "$1" = inspect ]; then
+    case "$3" in
+        *'index .Config.Labels "io.lium.image"'*'.Config.Image'*) echo "true {started} {label or image}";;
+        *'.Config.Image'*) echo "true {started} {image}";;
+        *) exit 1;;
+    esac
+else
+    cat > {fed}
+fi
+"""
+    )
     docker.chmod(0o755)
     env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
 

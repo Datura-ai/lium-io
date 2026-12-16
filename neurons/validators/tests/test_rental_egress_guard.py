@@ -1773,6 +1773,24 @@ def test_an_older_release_flushing_docker_users_chains_leaves_forwards_own_guard
     assert all(line.endswith("-j DROP") for line in (state / ours).read_text().splitlines())
 
 
+def test_executor_v1_218_cannot_replace_the_forward_guard():
+    chains = {"LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B"}
+    boot_paths = {
+        "/etc/lium/rental-egress-forward-boot.sh",
+        "/etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf",
+        "/etc/systemd/system/lium-rental-egress-forward-boot.service",
+    }
+
+    forward_paths = {
+        rental_egress.BOOT_FORWARD_SCRIPT,
+        rental_egress.BOOT_FORWARD_DROPIN,
+        rental_egress.BOOT_FORWARD_UNIT,
+    }
+
+    assert chains.isdisjoint(rental_egress.FORWARD_CHAINS)
+    assert boot_paths.isdisjoint(forward_paths)
+
+
 def _verdict(state, bridge: str, chain: str = "FORWARD") -> str | None:
     """What the stub's rules do to tcp from ``bridge`` to the metadata address: walked rule by rule from ``chain``,
     into each chain a rule jumps to, back on its RETURN or end. None: nothing decided (FORWARD's policy)."""
