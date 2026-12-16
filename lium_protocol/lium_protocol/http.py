@@ -145,6 +145,7 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     # executor_id → the hotkey its node is listed under (pool hotkey for a custodied account), for
     # every listed executor; the validator's verified record treats a write by any other hotkey as foreign
     executor_owner_hotkeys: dict[str, str] = {}
+    cleanup_pending_by_executor: dict[str, list[dict[str, str]]] = {}
 
 
 class PodRentalActiveResponse(pydantic.BaseModel):
@@ -155,6 +156,8 @@ class PodRentalActiveResponse(pydantic.BaseModel):
     rental_closed_at: datetime | None = None
     # DAH-2545: where an encrypted rental volume is mounted in plaintext inside the container
     local_volume_path: str | None = None
+    cleanup_allowed: bool = False
+    balance_cleanup_allowed: bool = False
 
 
 class PodHostRebootRecoveredRequest(pydantic.BaseModel):

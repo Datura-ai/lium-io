@@ -20,6 +20,7 @@ async def read_freeing_the_session(
     """The host's answer; None when the read said nothing (`what["read_error"]` says why); or the fatal transport
     result when the channel's close could not be confirmed, since no later check could open one."""
     from services.docker_service import (  # docker_service imports this package
+        ChannelOpenUnanswered,
         SshSessionMayStillBeTakenError,
         _run_closing_channel_on_timeout,
     )
@@ -33,7 +34,9 @@ async def read_freeing_the_session(
             event = render_message(
                 TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE, ctx=ctx, check_id=check_id, what=what
             )
-            return CheckResult(passed=False, event=event, fatal=True)
+            return CheckResult(
+                passed=False, event=event, fatal=True, channel_open_stalled=isinstance(exc, ChannelOpenUnanswered)
+            )
         except (asyncssh.Error, TimeoutError, OSError) as exc:
             what["read_error"] = type(exc).__name__
             continue

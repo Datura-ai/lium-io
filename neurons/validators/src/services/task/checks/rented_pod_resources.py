@@ -6,10 +6,11 @@ import shlex
 from dataclasses import asdict, dataclass, replace
 
 import asyncssh
-from services.const import RENTAL_CPU_COUNT_LABEL
+from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
 
 from core.config import settings
 from services.host_memory_guard import apply_host_memory_guard
+from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL
 
 from ..messages import RentedPodResourcesMessages as Msg
 from ..messages import render_message
@@ -22,19 +23,32 @@ _INSPECT_FORMAT = (
     '{"name":{{json .Name}},"cpuset":{{json .HostConfig.CpusetCpus}},'
     '"nano":{{json .HostConfig.NanoCpus}},"quota":{{json .HostConfig.CpuQuota}},'
     '"period":{{json .HostConfig.CpuPeriod}},"oom":{{json .HostConfig.OomScoreAdj}},'
-    '"pid":{{json .State.Pid}},"labels":{{json .Config.Labels}}}'
+    '"pid":{{json .State.Pid}},"labels":{{json .Config.Labels}},"memory":{{json .HostConfig.Memory}},'
+    '"memswap":{{json .HostConfig.MemorySwap}}}'
 )
 # The failing findings; oom_priority_raised is recorded only, a root renter can raise it themselves.
 SCORED_FINDINGS = ("cpuset_pinned", "cpu_quota_reduced")
+# Fails the check only with RENTED_POD_MEMORY_SCORE_ENABLED; otherwise recorded only.
+MEMORY_FINDING = "memory_reduced"
+# A rental created with no swap whose cgroup chain allows swap (the host raised it after create).
+# Fails the check only with RENTED_POD_SWAP_SCORE_ENABLED; otherwise recorded only.
+SWAP_FINDING = "swap_allowed"
 # A host fault the renter cannot fix; reported with its own warning, never scored.
 PROC_FUSE_FINDING = "proc_fuse_disconnected"
 
 # Owner (19 Oct): a host may keep a little CPU back, but the rental must keep at least this share of
 # its advertised cores, in both the cpuset and the CPU quota.
 MIN_RENTAL_CPU_SHARE = 0.95
+# the same share of the --memory deployed must stay reachable: the limit, every memory.max above the pod, and the RAM
+# of the NUMA nodes its cpuset.mems allows (a host pinning a whole-host pod to one node cuts its RAM to that node's)
+MIN_RENTAL_MEMORY_SHARE = 0.95
 _DEFAULT_CPU_PERIOD_US = 100_000
 # Per init PID: oom_score_adj, then (cgroup v2) the effective cpuset and every cpu.max from the pod's
 # cgroup up to the root, so a host that writes the cgroup directly (not via docker update) is seen too.
+# The pod's cgroup is the container's own (the first path part with a 64-hex container id), never one below it:
+# a Sysbox renter owns those and can move its init into a child with any limit. No id in the path: no memory read.
+# After the sysbox-fs flag: the effective cpuset.mems, every memory.max up to the root, the host's per-node MemTotal,
+# and every memory.swap.max on the path (the pod can swap only when every level allows it: one 0 on the path stops swap).
 # Then 1 when the host's newest sysbox-fs is gone or younger than the pod's init (it died or restarted under the pod;
 # the newest, as an old one left running beside a restarted one would read as older than the pod),
 # and last the error of one read of the pod's own /proc/sys, which a dead sysbox-fs FUSE mount answers with
@@ -44,17 +58,26 @@ _INIT_READ_SCRIPT = (
     "se=$(ps -o etimes= -p \"$(pgrep -xn sysbox-fs)\" 2>/dev/null | tr -d ' '); "
     # the script runs in the executor container: the host's binary is seen through PID 1's root
     "sb=$([ -x /proc/1/root/usr/bin/sysbox-fs ] && echo 1); "
+    # the host's NUMA nodes and their MemTotal (kB): "<node>:<kB>,..."
+    "nd=$(for n in /sys/devices/system/node/node[0-9]*; do "
+    "printf '%s:%s,' \"${{n##*node}}\" \"$(awk '/MemTotal/{{print $4}}' \"$n/meminfo\" 2>/dev/null)\"; done); "
     "for p in {pids}; do "
-    "o=$(cat /proc/$p/oom_score_adj 2>/dev/null); cs=; cm=; "
+    "o=$(cat /proc/$p/oom_score_adj 2>/dev/null); cs=; cm=; ms=; mm=; sw=; "
     "g=$(awk -F: '$1==\"0\"{{print $3}}' /proc/$p/cgroup 2>/dev/null); "
+    "g=$(printf %s \"$g\" | sed -E 's#([0-9a-f]{{64}}[^/]*)/.*#\\1#'); "
+    "h=$(printf %s \"$g\" | grep -cE '[0-9a-f]{{64}}'); "
     'if [ -n "$g" ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; then '
     'd="/sys/fs/cgroup$g"; cs=$(cat "$d/cpuset.cpus.effective" 2>/dev/null); '
+    'ms=$(cat "$d/cpuset.mems.effective" 2>/dev/null); '
     'while [ "$d" != /sys/fs/cgroup ] && [ -n "$d" ]; do '
-    'm=$(cat "$d/cpu.max" 2>/dev/null) && cm="$cm;$m"; d="${{d%/*}}"; done; fi; '
+    'm=$(cat "$d/cpu.max" 2>/dev/null) && cm="$cm;$m"; '
+    'x=$(cat "$d/memory.max" 2>/dev/null) && mm="$mm;$x"; '
+    's=$(cat "$d/memory.swap.max" 2>/dev/null) && sw="$sw;$s"; d="${{d%/*}}"; done; fi; '
+    '[ "$h" = 1 ] || ms= mm=; '
     "pe=$(ps -o etimes= -p $p 2>/dev/null | tr -d ' '); fr=0; "
     'if [ -n "$se" ]; then [ -n "$pe" ] && [ "$se" -lt "$pe" ] && fr=1; elif [ -n "$sb" ]; then fr=1; fi; '
     "pf=$(cat /proc/$p/root/proc/sys/kernel/hostname 2>&1 >/dev/null | head -c 200); "
-    'echo "$p|$o|$cs|$cm|$fr|$pf"; done'
+    'echo "$p|$o|$cs|$cm|$fr|$ms|$mm|$nd|$sw|$pf"; done'
 )
 
 
@@ -70,10 +93,15 @@ class InspectedPod:
     oom_score_adj_deployed: int | None
     pid: int
     labels: dict
+    memory_bytes: int = 0  # HostConfig.Memory, 0 = no limit
     init_oom_score_adj: int | None = None
     cgroup_cpuset: str = ""
     cgroup_quota_cpus: float | None = None
     proc_fuse_disconnected: bool = False
+    memory_swap: int = 0  # HostConfig.MemorySwap in bytes
+    cgroup_memory_max: int | None = None
+    numa_memory: int | None = None
+    swap_max_chain: str = ""
 
 
 @dataclass(frozen=True)
@@ -85,6 +113,10 @@ class InitReading:
     # the pod's /proc/sys read gave an answer: no error, or "not connected" (a host fault only if sysbox-fs restarted
     # under the pod). Any other error, or no read, is no verdict on the pod
     proc_sys_answered: bool = False
+    # the tightest memory.max on the pod's cgroup path, and the RAM of the NUMA nodes its cpuset.mems allows (bytes)
+    cgroup_memory_max: int | None = None
+    numa_memory: int | None = None
+    swap_max_chain: str = ""
 
 
 @dataclass(frozen=True)
@@ -103,6 +135,9 @@ class PodVerdict:
     oom_score_adj_deployed: int | None
     oom_score_adj_init: int | None
     findings: list[str]
+    deployed_memory_gb: int | None = None
+    reachable_memory_gb: float | None = None
+    swap_max_chain: str = ""
 
 
 def _rented_pods(ctx: Context) -> list:
@@ -130,10 +165,43 @@ def pod_verdict_updates(ctx: Context, codes_by_container: dict[str, list[str]]) 
     return {"state": replace(ctx.state, rented_pod_faults=faults)} if faults else {}
 
 
+HOST_RAM_TAKEN_UPDATES = {"rented_pod_resources_passed": False, "rented_pod_host_ram_taken": True}
+
+
+@dataclass(frozen=True)
+class HostRamReading:
+    total_kb: int
+    outside_pods_kb: int
+    pods_limit_kb: int
+    left_kb: int  # host RAM minus the rented pods' memory limits
+    over_left: bool
+
+
+def host_ram_outside_pods(specs: dict | None, pods: list[InspectedPod]) -> HostRamReading | None:
+    """The host memory outside the pod_/filler_ containers, judged against the host RAM the rented pods'
+    memory limits leave. Above it, a renter cannot reach the limit it was sold; on a partial rental the unrented share
+    is room the host may use. Only the kernel's unreclaimable figure (liumd) is judged: the scrape's other figures
+    count reclaimable kernel memory and the ZFS ARC. None (never a verdict) when that figure or total is missing or not
+    a number, no pod was read, or a pod has no memory limit.
+    """
+    memory = (specs or {}).get("host_memory")
+    if not isinstance(memory, dict) or not pods or any(p.memory_bytes <= 0 for p in pods):
+        return None
+    total = memory.get("mem_total_kb")
+    outside = memory.get("outside_workloads_unreclaimable_kb")
+    if type(total) is not int or type(outside) is not int or total <= 0:
+        return None
+    limit = sum(p.memory_bytes for p in pods) // 1024
+    return HostRamReading(total, outside, limit, total - limit, outside > total - limit)
+
+
 class RentedPodResourcesCheck:
     """Read each running rented pod's HostConfig and its init PID's oom_score_adj and effective cgroup
     cpuset/cpu.max, and flag a host that cut the renter below MIN_RENTAL_CPU_SHARE of its advertised
-    cores (cpuset or quota), by `docker update` or by writing the cgroup directly.
+    cores (cpuset or quota), or its reachable memory below MIN_RENTAL_MEMORY_SHARE of the memory it was created
+    with (RENTAL_MEMORY_GB_LABEL), by `docker update` or by writing the cgroup directly, and a host whose memory
+    outside the Lium containers exceeds the host RAM the rented pods' memory limits leave (the renter's RAM is not
+    there; scored only with HOST_RAM_TAKEN_SCORE_ENABLED, logged otherwise).
 
     The validator never sets a cpuset and records the --cpus it deployed in an immutable label
     (RENTAL_CPU_COUNT_LABEL). Non-fatal: a cpuset/quota finding fails the check and zeroes the score.
@@ -166,12 +234,14 @@ class RentedPodResourcesCheck:
             pods = await self._inspect(ctx.ssh, names)
             init_reads_by_pid = await self._read_init(ctx.ssh, [p.pid for p in pods])
         except (asyncssh.Error, OSError) as exc:
-            return self._unknown(ctx, reason="ssh transport error", details={"error": repr(exc)})
+            pods, reason, details = [], "ssh transport error", {"error": repr(exc)}
+        else:
+            reason, details = "no rented container readable", {"pods": names}
         if not pods:
-            return self._unknown(
-                ctx, reason="no rented container readable", details={"pods": names}
-            )
+            return self._unknown(ctx, reason=reason, details=details)
 
+        # every rented pod's limit is needed: one missing would leave more room than the host really has
+        host_ram = host_ram_outside_pods(ctx.state.specs, pods if len(pods) == len(names) else [])
         host_cpus = advertised_cpu_count(ctx)
         outcomes = [
             judge_pod(_with_init(pod, init_reads_by_pid.get(pod.pid)), host_cpus) for pod in pods
@@ -191,16 +261,35 @@ class RentedPodResourcesCheck:
             "executor_uuid": ctx.executor.uuid,
             "pods": [asdict(o) for o in outcomes],
             "memory_guard": {"set": len(memory_guard["set"]), "failed": memory_guard["failed"]},
+            "host_ram": asdict(host_ram) if host_ram else None,
         }
-        if any(f in SCORED_FINDINGS for o in outcomes for f in o.findings):
+        found = {f for o in outcomes for f in o.findings}
+        scored = SCORED_FINDINGS + ((MEMORY_FINDING,) if settings.RENTED_POD_MEMORY_SCORE_ENABLED else ())
+        if found.intersection(scored):
             event = render_message(Msg.RESOURCES_REDUCED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(
                 passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
             )
+        swap_allowed = any(SWAP_FINDING in o.findings for o in outcomes)
+        if swap_allowed and settings.RENTED_POD_SWAP_SCORE_ENABLED:
+            event = render_message(Msg.SWAP_ALLOWED, ctx=ctx, check_id=self.check_id, what=what)
+            return CheckResult(
+                passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
+            )
+        # log-only until HOST_RAM_TAKEN_SCORE_ENABLED: the reading rides in what_we_saw for a node count first
+        if host_ram and host_ram.over_left and settings.HOST_RAM_TAKEN_SCORE_ENABLED:
+            event = render_message(Msg.HOST_RAM_TAKEN, ctx=ctx, check_id=self.check_id, what=what)
+            return CheckResult(passed=False, event=event, updates={**HOST_RAM_TAKEN_UPDATES, **verdicts})
         if any(PROC_FUSE_FINDING in o.findings for o in outcomes):
             event = render_message(
                 Msg.PROC_FUSE_DISCONNECTED, ctx=ctx, check_id=self.check_id, what=what
             )
+            return CheckResult(passed=True, event=event, updates=verdicts)
+        if MEMORY_FINDING in found:
+            event = render_message(Msg.MEMORY_REDUCED_RECORDED, ctx=ctx, check_id=self.check_id, what=what)
+            return CheckResult(passed=True, event=event, updates=verdicts)
+        if swap_allowed:
+            event = render_message(Msg.SWAP_ALLOWED_RECORDED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=True, event=event, updates=verdicts)
 
         event = render_message(Msg.RESOURCES_OK, ctx=ctx, check_id=self.check_id, what=what)
@@ -232,14 +321,18 @@ class RentedPodResourcesCheck:
         )
         reads = {}
         for line in (getattr(res, "stdout", "") or "").splitlines():
-            parts = line.strip().split("|", 5)
+            parts = line.strip().split("|", 9)
             if len(parts) < 4 or not parts[0].isdigit():
                 continue
             oom = int(parts[1]) if parts[1].lstrip("-").isdigit() else None
-            fuse_dead = len(parts) == 6 and parts[4] == "1" and "not connected" in parts[5]
+            whole = len(parts) == 10
+            fuse_dead = whole and parts[4] == "1" and "not connected" in parts[9]
             reads[int(parts[0])] = InitReading(
                 oom, parts[2].strip(), _cpu_max_cpus(parts[3]), fuse_dead,
-                len(parts) == 6 and (not parts[5].strip() or "not connected" in parts[5]),
+                whole and (not parts[9].strip() or "not connected" in parts[9]),
+                cgroup_memory_max=_memory_max(parts[6]) if whole else None,
+                numa_memory=_numa_memory(parts[5], parts[7]) if whole else None,
+                swap_max_chain=parts[8] if whole else "",
             )
         return reads
 
@@ -268,6 +361,8 @@ def _inspected(raw: dict) -> InspectedPod:
         oom_score_adj_deployed=_int(raw.get("oom")),
         pid=raw["pid"],
         labels=raw.get("labels") or {},
+        memory_bytes=_int(raw.get("memory")) or 0,
+        memory_swap=_int(raw.get("memswap")) or 0,
     )
 
 
@@ -281,8 +376,18 @@ def _with_init(pod: InspectedPod, read: InitReading | None) -> InspectedPod:
             "cgroup_cpuset": read.cgroup_cpuset,
             "cgroup_quota_cpus": read.cgroup_quota_cpus,
             "proc_fuse_disconnected": read.proc_fuse_disconnected,
+            "cgroup_memory_max": read.cgroup_memory_max,
+            "numa_memory": read.numa_memory,
+            "swap_max_chain": read.swap_max_chain,
         }
     )
+
+
+def _swap_allowed(chain: str) -> bool:
+    """Every readable memory.swap.max on the pod's cgroup path above 0 ("max" or a byte count): the kernel stops swap at
+    the first level that is 0, so one 0 anywhere on the path keeps the pod off swap. Unreadable levels are skipped."""
+    levels = [e for e in (x.strip() for x in chain.split(";")) if e == "max" or e.isdigit()]
+    return bool(levels) and all(e == "max" or int(e) > 0 for e in levels)
 
 
 def _cpu_max_cpus(chain: str) -> float | None:
@@ -293,6 +398,43 @@ def _cpu_max_cpus(chain: str) -> float | None:
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) > 0:
             limits.append(int(parts[0]) / int(parts[1]))
     return min(limits) if limits else None
+
+
+def _memory_max(chain: str) -> int | None:
+    """The tightest `memory.max` (bytes, or "max") on the pod's cgroup path."""
+    limits = [int(e) for e in chain.split(";") if e.strip().isdigit()]
+    return min(limits) if limits else None
+
+
+def _numa_memory(mems: str, nodes: str) -> int | None:
+    """Bytes of RAM on the NUMA nodes in `mems` (a cpuset list, e.g. "0-1,3"), from "<node>:<kB>,..." per host node."""
+    total_kb = {}
+    for entry in nodes.split(","):
+        node, _, kb = entry.partition(":")
+        if node.isdigit() and kb.strip().isdigit():
+            total_kb[int(node)] = int(kb)
+    allowed = set()
+    for part in filter(None, (p.strip() for p in mems.split(","))):
+        low, _, high = part.partition("-")
+        if not low.isdigit() or (high and not high.isdigit()):
+            return None
+        low, high = int(low), int(high or low)
+        # the host writes the range: filter the nodes it listed, never expand the range itself
+        listed = {n for n in total_kb if low <= n <= high}
+        if len(listed) != high - low + 1:
+            return None  # a node the host did not list
+        allowed |= listed
+    if not allowed:
+        return None
+    return sum(total_kb[n] for n in allowed) * 1024
+
+
+def _deployed_memory_gb(labels: dict) -> int | None:
+    """The --memory our create recorded, else None (nothing to compare against). Docker copies an image's LABELs onto
+    a container created without ours (before the label), so the value counts only with its own create's token."""
+    gb, _, token = str(labels.get(RENTAL_MEMORY_GB_LABEL) or "").partition(":")
+    ours = token and token == labels.get(RENTAL_CREATE_TOKEN_LABEL)
+    return int(gb) if ours and gb.isascii() and gb.isdigit() else None
 
 
 def judge_pod(pod: InspectedPod, host_cpus: int | None) -> PodVerdict:
@@ -331,6 +473,18 @@ def judge_pod(pod: InspectedPod, host_cpus: int | None) -> PodVerdict:
         and init_oom > pod.oom_score_adj_deployed
     ):
         findings.append("oom_priority_raised")
+    deployed_memory_gb = _deployed_memory_gb(pod.labels)
+    reachable = [m for m in (pod.memory_bytes, pod.cgroup_memory_max, pod.numa_memory) if m]
+    reachable_memory = min(reachable) if reachable else None
+    if (
+        deployed_memory_gb
+        and reachable_memory is not None
+        and reachable_memory < MIN_RENTAL_MEMORY_SHARE * deployed_memory_gb * 2**30
+    ):
+        findings.append("memory_reduced")
+    # created with no swap (Memory == MemorySwap) yet the kernel lets it swap: the host raised the limit after create
+    if pod.memory_bytes > 0 and pod.memory_swap == pod.memory_bytes and _swap_allowed(pod.swap_max_chain):
+        findings.append(SWAP_FINDING)
     if pod.proc_fuse_disconnected:
         findings.append(PROC_FUSE_FINDING)
     return PodVerdict(
@@ -348,4 +502,7 @@ def judge_pod(pod: InspectedPod, host_cpus: int | None) -> PodVerdict:
         oom_score_adj_deployed=pod.oom_score_adj_deployed,
         oom_score_adj_init=init_oom,
         findings=findings,
+        deployed_memory_gb=deployed_memory_gb,
+        reachable_memory_gb=round(reachable_memory / 2**30, 2) if reachable_memory else None,
+        swap_max_chain=pod.swap_max_chain,
     )

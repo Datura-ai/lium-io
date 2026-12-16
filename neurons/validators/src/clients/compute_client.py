@@ -2259,7 +2259,11 @@ class ComputeClient:
 
             # DAH-5380: a receipt names the dispatch it answers; a late one for an older create keeps a reboot's state
             await self.container_service.redis_service.remove_pending_pod(
-                job_request.miner_hotkey, job_request.executor_id, job_request.pod_id, command_id=job_request.create_command_id
+                job_request.miner_hotkey,
+                job_request.executor_id,
+                job_request.pod_id,
+                command_id=job_request.create_command_id,
+                created=True,
             )
         elif isinstance(job_request, GpuResetResultReceipt):
             await self.container_service.redis_service.drop_kept_reset_answer(
