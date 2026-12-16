@@ -172,6 +172,12 @@ def test_a_full_docker_data_root_beside_a_roomy_root_sends_the_previous_default_
     assert steps == [REMOVE_OLD, "pull sha256:aaa", "cleanup keeping lium1"]
 
 
+def test_a_short_docker_data_root_alone_never_skips_the_pull(monkeypatch, tmp_path):
+    # "/" has room, as the gate has always read; the old default is too small to help, so it stays
+    steps = _ensure(monkeypatch, [ROOMY_FREE, SHORT_FREE], str(tmp_path), old_size=1024**3)
+    assert steps == ["pull sha256:aaa", "cleanup keeping lium1"]
+
+
 def test_a_pull_out_of_space_removes_the_previous_default_for_the_next_try(monkeypatch):
     steps = _ensure(monkeypatch, [ROOMY_FREE], pull_error="write /var/lib/docker/x: no space left on device")
     assert steps == ["pull sha256:aaa", REMOVE_OLD, "raised"]

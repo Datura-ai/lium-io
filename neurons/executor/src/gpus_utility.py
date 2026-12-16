@@ -6,7 +6,7 @@ import click
 import psutil
 import pynvml
 
-from services.disk_space import free_bytes_for_an_image
+from services.disk_space import FreeDiskForAnImage, free_disk_for_an_image
 from services.pull_lock import cache_pull_lock
 from services.dial import trusted_session
 
@@ -64,9 +64,9 @@ def _pull_template_image(docker_image: str, docker_image_tag: str, expected_dige
     return True
 
 
-def _free_bytes_for_an_image() -> int:
+def _free_disk_for_an_image() -> FreeDiskForAnImage:
     info = subprocess.run(['docker', 'info', '--format', '{{.DockerRootDir}}'], capture_output=True, text=True)
-    return free_bytes_for_an_image(info.stdout.strip() if info.returncode == 0 else None)
+    return free_disk_for_an_image(info.stdout.strip() if info.returncode == 0 else None)
 
 
 def _node_busy() -> bool:
@@ -156,7 +156,7 @@ async def manage_docker_images(
         while True:
             try:
                 # Get disk space info
-                available_space = _free_bytes_for_an_image()
+                free = _free_disk_for_an_image()
 
                 async with session.get(backend_url) as response:
                     if response.status != 200:
@@ -204,11 +204,13 @@ async def manage_docker_images(
                         # Process template and pull image
                         required_space = int(docker_image_size * min_disk_space_multiplier)
 
-                        if available_space < required_space:
+                        if free.lowest_bytes < required_space:
                             # The previous default normally goes only after the new one is pulled (below),
                             # so a switch back finds it still here; it goes first only when the new one cannot fit.
                             _remove_other_tags(docker_image, docker_image_tag, idle_only=True)
-                            available_space = _free_bytes_for_an_image()
+                            free = _free_disk_for_an_image()
+                        # only "/" skips the pull, as before; a short data root is tried
+                        available_space = free.root_bytes
                         if available_space < required_space:
                             logger.warning(
                                 f"Skipping pull of {template} - insufficient disk space. "

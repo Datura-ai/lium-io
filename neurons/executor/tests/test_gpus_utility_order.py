@@ -101,6 +101,12 @@ def test_a_full_docker_disk_beside_a_roomy_root_sends_the_previous_default_first
     ]
 
 
+def test_a_short_docker_disk_alone_never_skips_the_pull(monkeypatch, tmp_path):
+    # "/" has room, as the gate has always read; a busy node keeps the previous default until the pull is done
+    steps = _sweep(monkeypatch, [500 * 1024**3, 5 * 1024**3, 500 * 1024**3, 5 * 1024**3], str(tmp_path), pods="pod_x\n")
+    assert steps == ["pull daturaai/pytorch@sha256:aaa", "tag daturaai/pytorch@sha256:aaa", "rmi daturaai/pytorch:lium5"]
+
+
 def test_a_busy_node_keeps_the_previous_default_and_skips_a_pull_that_cannot_fit(monkeypatch):
     # a rental being created may have just found :lium5 locally
     assert _sweep(monkeypatch, [5 * 1024**3, 5 * 1024**3], pods="pod_x\n") == []

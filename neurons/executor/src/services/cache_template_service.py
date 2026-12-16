@@ -32,7 +32,7 @@ import pynvml
 from core.config import settings
 from core.logger import get_logger
 from services.cache_prefetch_state import STATE_PATH, CachePrefetchState, Outcome
-from services.disk_space import HOST_ROOT, free_bytes_for_an_image
+from services.disk_space import HOST_ROOT, FreeDiskForAnImage, free_disk_for_an_image
 from services.pre_pull_service import STREAM_READ_TIMEOUT_SECONDS, PrePuller, _remove_ref, rental_activity
 from services.pull_lock import cache_pull_lock
 from services.dial import trusted_session
@@ -185,13 +185,13 @@ async def _cleanup_old_tags(
     return error
 
 
-def _free_bytes_for_an_image(client: "docker.DockerClient") -> int:
+def _free_disk_for_an_image(client: "docker.DockerClient") -> FreeDiskForAnImage:
     try:
         docker_root = client.info().get("DockerRootDir")
     except Exception as e:
         logger.warning(f"Could not read Docker's data root: {e}")
         docker_root = None
-    return free_bytes_for_an_image(docker_root)
+    return free_disk_for_an_image(docker_root)
 
 
 def _old_tags(images: list[dict], repository: str, keep: frozenset[str]) -> tuple[list[str], int]:
@@ -330,13 +330,15 @@ async def _ensure_template(
     # Ensure enough disk headroom before pulling.
     if docker_image_size:
         required_space = int(docker_image_size * MIN_DISK_SPACE_MULTIPLIER)
-        available_space = await asyncio.to_thread(_free_bytes_for_an_image, client)
-        if available_space < required_space:
+        free = await asyncio.to_thread(_free_disk_for_an_image, client)
+        if free.lowest_bytes < required_space:
             # The previous default normally goes only after the new one is pulled (below), so a
             # switch back finds it still here; it goes first only when the new one cannot fit beside it.
-            shortfall = required_space - available_space
+            shortfall = required_space - free.lowest_bytes
             if await _make_room(client, docker_image, docker_image_tag, keep_tags, state, shortfall):
-                available_space = await asyncio.to_thread(_free_bytes_for_an_image, client)
+                free = await asyncio.to_thread(_free_disk_for_an_image, client)
+        # only "/" skips the pull, as before: a short data root is tried, and its out-of-space is handled below
+        available_space = free.root_bytes
         state.note_disk(image_ref, required_space, available_space)
         if available_space < required_space:
             logger.warning(
