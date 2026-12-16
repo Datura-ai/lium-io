@@ -1801,6 +1801,8 @@ def _verdict(state, bridge: str, chain: str = "FORWARD") -> str | None:
         target = rental_egress._target(tokens) if tokens[0].startswith("-") else tokens[0]
         if not rental_egress._matches(tokens if tokens[0].startswith("-") else tokens[1:], bridge):
             continue
+        if target is None:  # counter-only rule, continue walking
+            continue
         if target in ("ACCEPT", "DROP", "RETURN"):
             return None if target == "RETURN" else target
         if (state / target).exists() and (decided := _verdict(state, bridge, target)):
@@ -3348,3 +3350,44 @@ def test_last_rental_cleanup_after_upgrade_retires_previous_forward_state(tmp_pa
     assert (state / "FORWARD").read_text().splitlines() == ["DOCKER-USER"]
     assert not any((state / chain).exists() for chain in old)
     subprocess.run(["sh", str(old_boot)], env=env, check=True)
+
+
+def test_upgrade_retires_previous_state_when_rental_networks_remain(tmp_path):
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    old_boot = root / "etc/lium/rental-egress-forward-boot.sh"
+    old_boot.parent.mkdir(parents=True, exist_ok=True)
+    old_boot.write_text("exit 42\n")
+    old = "LIUM-EGRESS-FWD-A"
+    (state / old).write_text("\n".join(_drops("docker0")) + "\n")
+    (state / "FORWARD").write_text(f"{old}\nDOCKER-USER\n")
+    assert _verdict(state, "docker0") == "DROP"
+
+    template, pod = "br-0123456789ab", "br-aaaaaaaaaaaa"
+    script = link_local_drop_script(template, [pod], str(root), counted=[pod])
+    subprocess.run(["sh", "-c", script], env=env, check=True)
+    assert _verdict(state, "docker0") is None
+    assert _verdict(state, template) == _verdict(state, pod) == "DROP"
+
+    for chain in state.iterdir():
+        if chain.name.startswith("LIUM-"):
+            chain.unlink()
+    (state / "FORWARD").write_text("DOCKER-USER\n")
+    (state / "DOCKER-USER").write_text("RETURN\n")
+    current = [root / path.lstrip("/") for path in (rental_egress.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT)]
+    for path in (old_boot, *current):
+        subprocess.run(["sh", str(path)], env=env, check=True)
+    assert _verdict(state, "docker0") is None
+    assert _verdict(state, template) == _verdict(state, pod) == "DROP"
+
+
+def test_upgrade_keeps_previous_boot_copy_when_install_fails(tmp_path):
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    old_boot = root / "etc/lium/rental-egress-forward-boot.sh"
+    old_boot.parent.mkdir(parents=True, exist_ok=True)
+    old_boot.write_text("exit 42\n")
+    (root / (rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/") + ".tmp")).mkdir()
+    script = link_local_drop_script("br-0123456789ab", [], str(root))
+    result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, check=True)
+    assert "boot restore not installed" in result.stdout
+    assert old_boot.read_text() == "exit 42\n"
+    assert _verdict(state, "br-0123456789ab") == "DROP"

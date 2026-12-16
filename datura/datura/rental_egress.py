@@ -89,7 +89,7 @@ METADATA_CIDRS = (LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32")
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
 # A /1 executor still reconciles its own FORWARD pair and boot copy during rollout.
 FORWARD_CHAINS = ("LIUM-EGRESS-FWD2-A", "LIUM-EGRESS-FWD2-B")
-# Retire the previous generation only after the last rental ends, never during apply.
+# An older executor may still apply its own pair. Retire that state only after its replacement is in force.
 _PREVIOUS_FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
 _PREVIOUS_FORWARD_BOOT = "/etc/lium/rental-egress-forward-boot.sh"
 # Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
@@ -507,6 +507,8 @@ def link_local_drop_script(
             *lines,
             f"step boot-late; if [ -f {mark} ]; then echo '{BOOT_LATE_LINE}'; rm -f {mark}; fi",
             f"step boot-restore; {_boot_restore(boots, host_root)}",
+            # Networks may outlive the last rental. Replace the live rules before retiring the old pair.
+            *(f"step {name}; {cmd}" for name, cmd in _remove_chain_steps(_PREVIOUS_FORWARD_CHAINS)),
             # after the boot copy, and not in it: counters need no restore before dockerd, the next apply adds them
             *([f"step ssh-count; {ssh_count_step(counted)}"] if counted is not None else []),
             "exit 0",
@@ -544,9 +546,14 @@ def _boot_restore(boots: tuple[str, ...], host_root: str) -> str:
     # one reload for every copy that changed or is not loaded yet
     reload = (
         'if [ -n "$RELOAD" ] && ! $HOST_NS systemctl daemon-reload; then '
-        "echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
+        "BOOT_FAILED=1; echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
     )
-    return f"{_systemd_docker(host_root)}RELOAD=; {installs}; {reload}; fi"
+    # Leave the previous boot protection intact if the replacement could not be installed.
+    retire = _retire_boot_script(host_root + _PREVIOUS_FORWARD_BOOT)
+    return (
+        f"{_systemd_docker(host_root)}RELOAD=; BOOT_FAILED=; {installs}; {reload}; "
+        f'if [ -z "$BOOT_FAILED" ]; then {retire}; fi; fi'
+    )
 
 
 def _boot_install(boot: str, host_root: str, i: int) -> str:
@@ -571,11 +578,11 @@ def _boot_install(boot: str, host_root: str, i: int) -> str:
     # reported here; a pod start refuses on it (apply_rules with a required network), so no pod Docker would
     # restart at boot is started without the boot copy
     return (
-        f"if ! mkdir -p {dirs}; then echo 'boot restore not installed: directories not created{what}'; "
+        f"if ! mkdir -p {dirs}; then BOOT_FAILED=1; echo 'boot restore not installed: directories not created{what}'; "
         f"elif ! {{ printf '%s\\n' {shlex.quote(boot)} > {script}.tmp && mv -f {script}.tmp {script}; }}; then "
-        f"echo 'boot restore not installed: boot rules not written{what}'; "
+        f"BOOT_FAILED=1; echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif ! {{ printf {unit} > {own}.tmp && printf {hook} > {dropin}.tmp; }}; then "
-        f"echo 'boot restore not installed: drop-in not written{what}'; "
+        f"BOOT_FAILED=1; echo 'boot restore not installed: drop-in not written{what}'; "
         # same bytes: still reloaded while systemd has not loaded them (an earlier run's reload failed); skipped only
         # when both queries succeed and answer exactly "no", so a query that failed never passes for loaded
         f"elif cmp {own}.tmp {own} >/dev/null 2>&1 && cmp {dropin}.tmp {dropin} >/dev/null 2>&1 && "
@@ -583,7 +590,7 @@ def _boot_install(boot: str, host_root: str, i: int) -> str:
         f'R=$({need} docker.service 2>/dev/null) && [ "$R" = no ]; then :; '
         f"elif ! {{ {{ [ ! -e {own}.tmp ] || mv -f {own}.tmp {own}; }} && {{ [ ! -e {dropin}.tmp ] || "
         f"mv -f {dropin}.tmp {dropin}; }}; }}; then "
-        f"echo 'boot restore not installed: docker.service drop-in not loaded{what}'; else RELOAD=1; fi"
+        f"BOOT_FAILED=1; echo 'boot restore not installed: docker.service drop-in not loaded{what}'; else RELOAD=1; fi"
     )
 
 
@@ -623,9 +630,34 @@ def _boot_clear(host_root: str) -> str:
     the rules of a rental that has ended."""
     paths = [copy[0] for copy in BOOT_COPIES] + [_PREVIOUS_FORWARD_BOOT]
     return f"rm -f {shlex.quote(host_root + BOOT_LATE)}; " + "; ".join(
+        _retire_boot_script(host_root + path) for path in paths
+    )
+
+
+def _remove_chain_steps(chains: tuple[str, ...]) -> list[tuple[str, str]]:
+    steps = []
+    for chain in chains:
+        # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself. Some
+        # builds list a missing chain with another error: a chain that can then be created did not exist (it is removed
+        # again); one that cannot is a real failed read.
+        steps.append((
+            f"remove-{chain}",
+            f"if ERR=$($IPT -n -L {chain} 2>&1 >/dev/null); then "
+            f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; "
+            f"if $IPT -C $C -j {chain} 2>/dev/null; then echo 'jump to {chain} not removed' >&2; exit 4; fi; done; "
+            f"$IPT -F {chain} || fail; $IPT -X {chain} || fail; "
+            f'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; '
+            f'*) if $IPT -N {chain} 2>/dev/null; then $IPT -X {chain} || fail; '
+            f'else echo "$ERR" >&2; exit 4; fi;; esac; fi'
+        ))
+    return steps
+
+
+def _retire_boot_script(path: str) -> str:
+    script = shlex.quote(path)
+    return (
         f"if [ -f {script} ]; then printf 'exit 0\\n' > {script}.tmp && mv -f {script}.tmp {script} || "
         "{ echo 'boot rules not cleared' >&2; exit 4; }; fi"
-        for script in (shlex.quote(host_root + path) for path in paths)
     )
 
 
@@ -645,20 +677,7 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
         ),
     ]
     # FORWARD's pair first: its jump goes ahead of the host's rules, so it must not outlive DOCKER-USER's drops
-    for chain in FORWARD_CHAINS + _PREVIOUS_FORWARD_CHAINS + CHAINS:
-        # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself. Some
-        # builds list a missing chain with another error: a chain that can then be created did not exist (it is removed
-        # again); one that cannot is a real failed read.
-        steps.append((
-            f"remove-{chain}",
-            f"if ERR=$($IPT -n -L {chain} 2>&1 >/dev/null); then "
-            f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; "
-            f"if $IPT -C $C -j {chain} 2>/dev/null; then echo 'jump to {chain} not removed' >&2; exit 4; fi; done; "
-            f"$IPT -F {chain} || fail; $IPT -X {chain} || fail; "
-            f'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; '
-            f'*) if $IPT -N {chain} 2>/dev/null; then $IPT -X {chain} || fail; '
-            f'else echo "$ERR" >&2; exit 4; fi;; esac; fi'
-        ))
+    steps.extend(_remove_chain_steps(FORWARD_CHAINS + _PREVIOUS_FORWARD_CHAINS + CHAINS))
     # the counting chain goes with them; one iptables cannot list is left (measurement only, never an error here)
     steps.append((
         "remove-count",
