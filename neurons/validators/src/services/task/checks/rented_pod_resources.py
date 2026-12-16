@@ -26,7 +26,9 @@ _INSPECT_FORMAT = (
     '"pid":{{json .State.Pid}},"labels":{{json .Config.Labels}},"memory":{{json .HostConfig.Memory}}}'
 )
 # The failing findings; oom_priority_raised is recorded only, a root renter can raise it themselves.
-SCORED_FINDINGS = ("cpuset_pinned", "cpu_quota_reduced", "memory_reduced")
+SCORED_FINDINGS = ("cpuset_pinned", "cpu_quota_reduced")
+# Fails the check only with RENTED_POD_MEMORY_SCORE_ENABLED; otherwise recorded only.
+MEMORY_FINDING = "memory_reduced"
 # A host fault the renter cannot fix; reported with its own warning, never scored.
 PROC_FUSE_FINDING = "proc_fuse_disconnected"
 
@@ -251,7 +253,9 @@ class RentedPodResourcesCheck:
             "memory_guard": {"set": len(memory_guard["set"]), "failed": memory_guard["failed"]},
             "host_ram": asdict(host_ram) if host_ram else None,
         }
-        if any(f in SCORED_FINDINGS for o in outcomes for f in o.findings):
+        found = {f for o in outcomes for f in o.findings}
+        scored = SCORED_FINDINGS + ((MEMORY_FINDING,) if settings.RENTED_POD_MEMORY_SCORE_ENABLED else ())
+        if found.intersection(scored):
             event = render_message(Msg.RESOURCES_REDUCED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(
                 passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
@@ -264,6 +268,9 @@ class RentedPodResourcesCheck:
             event = render_message(
                 Msg.PROC_FUSE_DISCONNECTED, ctx=ctx, check_id=self.check_id, what=what
             )
+            return CheckResult(passed=True, event=event, updates=verdicts)
+        if MEMORY_FINDING in found:
+            event = render_message(Msg.MEMORY_REDUCED_RECORDED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=True, event=event, updates=verdicts)
 
         event = render_message(Msg.RESOURCES_OK, ctx=ctx, check_id=self.check_id, what=what)

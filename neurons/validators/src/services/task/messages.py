@@ -3734,6 +3734,14 @@ class RentedPodResourcesMessages:
             "created with, counting the RAM of the NUMA nodes it may use; remove the script or loosen it to that."
         ),
     )
+    MEMORY_REDUCED_RECORDED = MessageTemplate(
+        event="Host cut a rented pod's memory below 95% of the memory it was created with (recorded only)",
+        reason="RENTED_POD_MEMORY_REDUCED",
+        severity="warning",
+        category="policy",
+        impact="Proceed without penalty; recorded only while RENTED_POD_MEMORY_SCORE_ENABLED is off",
+        remediation=RESOURCES_REDUCED.remediation,
+    )
     HOST_RAM_TAKEN = MessageTemplate(
         event="Host memory outside Lium containers exceeds what the rented pods' limits leave",
         reason="RENTED_POD_HOST_RAM_TAKEN",
