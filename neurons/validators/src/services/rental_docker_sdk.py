@@ -1339,7 +1339,8 @@ class RentalDockerSdkClient:
                     labels={
                         **spec.labels,
                         **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
-                        **({RENTAL_MEMORY_GB_LABEL: str(spec.memory_gb)} if spec.memory_gb else {}),
+                        # with the create token: an image LABEL of this key cannot hold it, so the check tells ours apart
+                        **({RENTAL_MEMORY_GB_LABEL: f"{spec.memory_gb}:{spec.create_token}"} if spec.memory_gb else {}),
                         RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
                     },
                 )

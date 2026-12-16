@@ -5,6 +5,7 @@ failed; an inability to measure never fails."""
 from __future__ import annotations
 
 import json
+import subprocess
 import tracemalloc
 from types import SimpleNamespace
 from unittest.mock import ANY, patch
@@ -22,6 +23,7 @@ from neurons.validators.src.services.task.checks.rented_pod_resources import (
 from neurons.validators.src.services.task.messages import RentedPodResourcesMessages as Msg
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
+from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL
 
 from tests.helpers import build_state
 
@@ -39,7 +41,8 @@ def _container(
 ):
     labels = {
         **({RENTAL_CPU_COUNT_LABEL: label} if label else {}),
-        **({RENTAL_MEMORY_GB_LABEL: memory_label} if memory_label else {}),
+        # as the create writes it: bound to the create token of the same container
+        **({RENTAL_MEMORY_GB_LABEL: f"{memory_label}:tok", RENTAL_CREATE_TOKEN_LABEL: "tok"} if memory_label else {}),
     }
     return {
         "memswap": memswap,
@@ -187,6 +190,69 @@ async def test_memory_of_a_pod_created_before_the_label_is_not_judged(context_fa
     ssh = _ssh(_container(memory=60 * GIB), mems="3", memory_max="max", nodes=FOUR_NODES)
     result = await _run(_ctx(context_factory, ssh))
     assert _findings(result) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels",
+    [
+        # an image LABEL on a pod created before the validator wrote the label: no token, or not this create's token
+        {RENTAL_MEMORY_GB_LABEL: "100000"},
+        {RENTAL_MEMORY_GB_LABEL: "100000", RENTAL_CREATE_TOKEN_LABEL: "tok"},
+        {RENTAL_MEMORY_GB_LABEL: "100000:forged", RENTAL_CREATE_TOKEN_LABEL: "tok"},
+        {RENTAL_MEMORY_GB_LABEL: "100000:forged"},
+        {RENTAL_MEMORY_GB_LABEL: "100000:"},
+    ],
+)
+async def test_a_memory_label_that_came_from_the_image_is_not_judged(context_factory, labels):
+    container = {**_container(memory=GIB), "labels": labels}
+    result = await _run(_ctx(context_factory, _ssh(container, mems="0-3", memory_max="max", nodes=FOUR_NODES)))
+    assert _findings(result) == []
+    assert result.event.what_we_saw["pods"][0]["deployed_memory_gb"] is None
+
+
+def _init_read(tmp_path, cgroup: str, files: dict[str, str]) -> list[str]:
+    """Run the real init read script for PID 7 against a fake /proc and cgroup v2 tree; its fields."""
+    (tmp_path / "proc/7").mkdir(parents=True)
+    (tmp_path / "proc/7/cgroup").write_text(f"0::{cgroup}\n")
+    for path, text in {"cgroup.controllers": "", **files}.items():
+        target = tmp_path / "cg" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text + "\n")
+    script = _INIT_READ_SCRIPT.format(pids="7")
+    script = script.replace("/sys/fs/cgroup", f"{tmp_path}/cg").replace("/proc/$p/cgroup", f"{tmp_path}/proc/$p/cgroup")
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30).stdout
+    return out.strip().split("|", 8)
+
+
+def test_cgroups_below_the_container_root_are_not_read(tmp_path):
+    # a Sysbox renter owns the cgroups below its container's: a low limit it wrote there is not the host's
+    pod = "system.slice/docker-" + "ab" * 32 + ".scope"
+    inner = f"{pod}/renter/docker/{'cd' * 32}"
+    files = {
+        "system.slice/memory.max": "max",
+        "system.slice/cpu.max": "max 100000",
+        f"{pod}/memory.max": str(2 * GIB),
+        f"{pod}/cpu.max": "800000 100000",
+        f"{pod}/cpuset.cpus.effective": "0-7",
+        f"{pod}/cpuset.mems.effective": "0-1",
+        f"{inner}/memory.max": "104857600",
+        f"{inner}/cpu.max": "10000 100000",
+        f"{inner}/cpuset.cpus.effective": "0",
+        f"{inner}/cpuset.mems.effective": "0",
+    }
+    host_levels = ("0-7", ";800000 100000;max 100000", "0-1", f";{2 * GIB};max")
+    parts = _init_read(tmp_path / "moved", f"/{inner}", files)
+    assert (parts[2], parts[3], parts[5], parts[6]) == host_levels
+    # the container's own cgroup is still read when init sits in it
+    parts = _init_read(tmp_path / "plain", f"/{pod}", files)
+    assert (parts[2], parts[3], parts[5], parts[6]) == host_levels
+
+
+def test_memory_is_not_read_on_a_cgroup_path_without_a_container_id(tmp_path):
+    files = {"x/memory.max": "104857600", "x/cpu.max": "max 100000", "x/cpuset.mems.effective": "0"}
+    parts = _init_read(tmp_path, "/x", files)
+    assert (parts[3], parts[5], parts[6]) == (";max 100000", "", "")
 
 
 @pytest.mark.asyncio
