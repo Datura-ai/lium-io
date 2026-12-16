@@ -202,9 +202,9 @@ async def test_a_dockerd_that_hangs_during_filler_removal_fails_the_create_at_on
 
     async def run(cmd, *args, **kwargs):
         nonlocal versions_asked
-        if cmd == HOST_DOCKER_LIVENESS_COMMAND:
+        if cmd == ds_module._host_bounded_command(HOST_DOCKER_LIVENESS_COMMAND, 0.05):
             versions_asked += 1
-            return await _hangs(cmd)
+            return _ssh_result(exit_status=124)
         if cmd == ds_module.DOCKER_PS_ALL_NAMES_IDS_CMD:
             return _ssh_result(stdout=f"filler_stuck {_FILLER_ID}\n")
         if "docker rm -fv" in cmd and _FILLER_ID in cmd:
@@ -298,6 +298,7 @@ async def test_only_a_timeout_after_channel_setup_implicates_docker(monkeypatch,
     from unittest.mock import Mock
 
     monkeypatch.setattr(ds_module, "_STUCK_FILLER_PROBE_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(ds_module, "_HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS", 0.01)
     process = Mock(wait_closed=AsyncMock(), wait=AsyncMock(side_effect=TimeoutError))
     opening = asyncio.Future()
     if phase == "read":

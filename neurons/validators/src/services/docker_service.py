@@ -5822,9 +5822,9 @@ class DockerService:
         """Raise HostDockerUnresponsive unless the host's dockerd answers `docker version` within the stuck-filler
         probe's own bound, _STUCK_FILLER_PROBE_TIMEOUT_SECONDS (asked only once a filler's rm timed out).
 
-        A timed-out read closes its channel first (SshSessionMayStillBeTakenError when that is not confirmed)."""
+        The host bounds docker version before the validator channel deadline."""
         try:
-            res = await _run_closing_channel_on_timeout(
+            res = await _run_with_host_timeout(
                 ssh_client, HOST_DOCKER_LIVENESS_COMMAND, _STUCK_FILLER_PROBE_TIMEOUT_SECONDS
             )
         except SshChannelOpenTimeout:
