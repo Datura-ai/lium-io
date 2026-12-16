@@ -417,6 +417,10 @@ class InflightBackendCreate(BaseModel):
     # stored (it carries the renter's environment and credentials); the backend re-sends it from its own records.
     resumes: int = 0
 
+    @property
+    def reboot_command(self) -> str:
+        return self.create_id.removeprefix("reboot:") if self.create_id.startswith("reboot:") else ""
+
 
 def _inflight_create_field(pod_id: str, create_id: str) -> str:
     # one field per execution, so overlapping creates of a pod each keep their own record
@@ -1425,16 +1429,8 @@ class RedisService:
             if not created:
                 await self.release_pending_pod_ports(executor_id, pod_id)
 
-    async def unstarted_reboots(self) -> list[str]:
-        replies = []
-        async for key in self.redis.scan_iter(match="unstarted_reboot:*", count=100):
-            raw = await self.redis.get(key)
-            if raw:
-                replies.append(raw)
-        return replies
-
     async def accept_create_dispatch(
-        self, pod_id: str, command_id: str, accepted_ns: int, reboot_failure: str | None = None
+        self, pod_id: str, command_id: str, accepted_ns: int, reboot: InflightBackendCreate | None = None
     ) -> None:
         """Records a create the backend sent, placed by `accepted_ns`, the time the receive loop took its message: the
         latest acceptance is the pod's current dispatch, however late its record lands (a write retried after a Redis
@@ -1450,8 +1446,8 @@ class RedisService:
                     if first:
                         order = sorted([*order, [command_id, accepted_ns]], key=lambda e: e[1])
                     pipe.multi()
-                    if first and reboot_failure:
-                        pipe.set(f"unstarted_reboot:{command_id}", reboot_failure, ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
+                    if first and reboot:
+                        pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, reboot.create_id), reboot.model_dump_json())
                     pipe.set(key, json.dumps(order[-CREATE_DISPATCH_ORDER_KEPT:]), ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
                     await pipe.execute()
                     return
@@ -1550,22 +1546,6 @@ class RedisService:
             return None if raw is None else BackendCommand.model_validate_json(raw)
         return held
 
-    async def backend_command(self, command_id: str) -> BackendCommand | None:
-        raw = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
-        return None if raw is None else BackendCommand.model_validate_json(raw)
-
-    async def unanswered_cut_off_resets(self) -> list[tuple[str, BackendCommand]]:
-        """Every cut-off reset with no answer yet, by command id."""
-        found = []
-        async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
-            value = await self.redis.get(key)
-            if value is None:
-                continue
-            command = BackendCommand.model_validate_json(value)
-            if command.owner == CUT_OFF_OWNER and not command.responses:
-                found.append(((key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX), command))
-        return found
-
     async def get_backend_command(self, command_id: str) -> BackendCommand | None:
         """the command's claim or cached answer, read without claiming it"""
         existing = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
@@ -1652,7 +1632,7 @@ class RedisService:
                 if command_id not in awaited:
                     await self._drop_finished_reset_answer(key, command_id)
 
-    async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> None:
+    async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> dict[str, str]:
         """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be
         going in a frozen process the lead passed from, so it is marked cut off (finished, no responses, its request
         kept): it is never rerun, and it is answered once the host shows no step of it still active.
@@ -1660,14 +1640,17 @@ class RedisService:
         Each write holds only while lead_key still holds lead_token: a start that lost the lead mid-way (a retry after
         a stall) never touches the claims of the connector leading now. A refused write raises ConnectorLeadLost, so
         the start is retried under the current lead and never counts as done with claims left behind."""
+        interrupted = {}
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
             value = await self.redis.get(key)
             if value is None:
                 continue
             command = BackendCommand.model_validate_json(value)
-            if command.state != "running":
-                continue
             command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
+            if command.state != "running":
+                if command.owner == CUT_OFF_OWNER and not command.responses and command.request:
+                    interrupted[command_id] = command.request
+                continue
             cut_off = (
                 BackendCommand(
                     state="finished", owner=CUT_OFF_OWNER, kept=True, request=command.request
@@ -1696,6 +1679,12 @@ class RedisService:
             )
             if written == -1:
                 raise ConnectorLeadLost(lead_key)
+            if written and command.kept and command.request:
+                interrupted[command_id] = command.request
+        return interrupted
+
+    async def accepted_reboot(self, pod_id: str, command_id: str) -> bool:
+        return bool(await self.redis.hexists(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, f"reboot:{command_id}")))
 
     async def add_inflight_backend_create(
         self,

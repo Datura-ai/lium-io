@@ -419,20 +419,14 @@ def host_shows(*states):
 
 
 @pytest.mark.asyncio
-async def test_the_cut_off_keeps_the_runs_request(client):
+@pytest.mark.parametrize("already_cut_off", [False, True])
+async def test_a_connector_start_answers_an_interrupted_reset_once_its_host_shows_no_step_active(client, already_cut_off):
     service = client.container_service.redis_service
     claim = BackendCommand(state="running", owner="run", kept=True, request=reset().model_dump_json())
     await service.claim_backend_command("reset", claim.model_dump_json(), LEAD_KEY, LEAD_TOKEN)
+    if already_cut_off:
+        await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
 
-    await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
-
-    marker = BackendCommand.model_validate_json(await kept_answer(client))
-    assert (marker.owner, marker.request) == (CUT_OFF_OWNER, claim.request)
-
-
-@pytest.mark.asyncio
-async def test_a_connector_start_answers_an_interrupted_reset_once_its_host_shows_no_step_active(client):
-    await cut_off(client, reset().model_dump_json())
     client.container_service.handle_container.side_effect = host_shows(True)
 
     await client.check_interrupted_resets()

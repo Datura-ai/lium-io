@@ -350,12 +350,6 @@ class ComputeClient:
         await self.take_connector_lead()
 
         # before any command is accepted: a running claim no sweep handled would hold its command for good
-        await self._until_stored(
-            "clear running backend commands on connector start",
-            lambda: self.container_service.redis_service.clear_running_backend_commands(
-                CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
-            ),
-        )
         await self.check_interrupted_resets()
         await self.fail_creates_cut_off_by_restart_until_done()
         asyncio.create_task(self.handle_send_messages())
@@ -767,10 +761,7 @@ class ComputeClient:
                         # Registration and even a cached reply precede delivery. A rented pod's
                         # in-flight record alone never gets a reply from the restart sweep.
                         if isinstance(log_to_send, (ContainerCreated, FailedContainerRequest)) and log_to_send.command_id:
-                            remove = functools.partial(
-                                self.container_service.redis_service.delete, f"unstarted_reboot:{log_to_send.command_id}"
-                            )
-                            await self._retire_with_retry(log_to_send.pod_id, remove)
+                            await self._retire_backend_create_record(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
                         elif getattr(log_to_send, "failure_step", None) == CREATE_CUT_OFF_BY_RESTART_STEP:
                             for create_id in self._restart_reported_create_ids.pop(log_to_send.pod_id, ()):
                                 await self._retire_backend_create_record(log_to_send.pod_id, create_id)
@@ -1352,7 +1343,7 @@ class ComputeClient:
         extra = get_extra_info({**self.logging_extra, "command_id": command_id, "pod_id": request.pod_id})
         while True:
             held = await self._until_stored(
-                f"read interrupted reset {command_id}", lambda: redis_service.backend_command(command_id)
+                f"read interrupted reset {command_id}", lambda: redis_service.get_backend_command(command_id)
             )
             if held is None or held.owner != CUT_OFF_OWNER or held.responses:
                 return  # answered, or dropped by its receipt or the pod's delete
@@ -1524,7 +1515,10 @@ class ComputeClient:
         with inflight_creates.track(job_request.pod_id, executor):
             redis_service = self.container_service.redis_service
             pod_id = job_request.pod_id
+            reboot = bool(job_request.command_id and await redis_service.accepted_reboot(pod_id, job_request.command_id))
             resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
+            if reboot:
+                create_id = f"reboot:{job_request.command_id}"
 
             async def add() -> None:
                 if (pod_id, executor) in self.deleted_pod_ids:
@@ -1539,7 +1533,7 @@ class ComputeClient:
                 )
 
             retrying = None
-            if not await self._write_backend_create_record(pod_id, add):
+            if not reboot and not await self._write_backend_create_record(pod_id, add):
                 retrying = asyncio.ensure_future(self._retry_backend_create_record(pod_id, add))
             create_id_token = renter_create_id.set(create_id)  # the create lock's owner, see executor_create_exclusion
             resumed_token = resumed_create.set(resumes > 0)
@@ -1551,7 +1545,8 @@ class ComputeClient:
                 if retrying is not None:
                     retrying.cancel()
                     await asyncio.wait({retrying})
-                await self._retire_backend_create_record(pod_id, create_id)
+                if not reboot:
+                    await self._retire_backend_create_record(pod_id, create_id)
                 if inflight_creates.is_only_create(pod_id):
                     self.deleted_pod_ids.discard((pod_id, executor))
 
@@ -1562,15 +1557,12 @@ class ComputeClient:
             service = self.container_service.redis_service
             args = (job_request.pod_id, job_request.command_id, accepted_ns)
             if job_request.local_volume or job_request.pod_id in await service.rented_pod_ids():
-                # Persist only the command-bound failure, never the create payload.
-                failure = FailedContainerRequest(
+                reboot = InflightBackendCreate(
                     miner_hotkey=job_request.miner_hotkey, executor_id=job_request.executor_id,
-                    pod_id=job_request.pod_id, workload_kind=job_request.workload_kind,
-                    command_id=job_request.command_id, failure_step=CREATE_CUT_OFF_BY_RESTART_STEP,
-                    error_code=FailedContainerErrorCodes.ExceptionError,
-                    msg="The validator restarted before confirming the reboot. Please check the pod before retrying.",
+                    workload_kind=job_request.workload_kind, started_at_unix_seconds=accepted_ns // 1_000_000_000,
+                    create_id=f"reboot:{job_request.command_id}",
                 )
-                await service.accept_create_dispatch(*args, reboot_failure=failure.model_dump_json())
+                await service.accept_create_dispatch(*args, reboot=reboot)
             else:
                 await service.accept_create_dispatch(*args)
             return True
@@ -1698,9 +1690,6 @@ class ComputeClient:
         remove = functools.partial(
             self.container_service.redis_service.remove_inflight_backend_create, pod_id, create_id
         )
-        await self._retire_with_retry(pod_id, remove)
-
-    async def _retire_with_retry(self, pod_id: str, remove: Callable[[], Awaitable[None]]) -> None:
         if not await self._write_backend_create_record(pod_id, remove):
             retiring = asyncio.ensure_future(self._retry_backend_create_record(pod_id, remove))
             _retiring_backend_create_records.add(retiring)
@@ -1872,11 +1861,13 @@ class ComputeClient:
         """A connector start: every kept reset cut off and not answered yet gets its host check (one stored without its
         request waits for a resend to bring it)."""
         interrupted = await self._until_stored(
-            "read interrupted resets", self.container_service.redis_service.unanswered_cut_off_resets
+            "clear running backend commands on connector start",
+            lambda: self.container_service.redis_service.clear_running_backend_commands(
+                CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+            ),
         )
-        for command_id, command in interrupted:
-            if command.request:
-                self._check_interrupted_reset(command_id, ResetPodGpuRequest.model_validate_json(command.request))
+        for command_id, request in interrupted.items():
+            self._check_interrupted_reset(command_id, ResetPodGpuRequest.model_validate_json(request))
 
     async def fail_creates_cut_off_by_restart_until_done(self) -> None:
         # retried before any new create is accepted: a record left by a failed sweep would keep the
@@ -1904,54 +1895,36 @@ class ComputeClient:
         Reports are queued only once the whole sweep succeeded, so a retried sweep never sends one twice."""
         redis_service = self.container_service.redis_service
         creates = await redis_service.inflight_backend_creates()
-        accepted = await redis_service.unstarted_reboots()
-        unacked = await redis_service.unacked_container_created() if creates or accepted else {}
+        unacked = await redis_service.unacked_container_created() if creates else {}
         rented_pod_ids = await redis_service.rented_pod_ids() if creates else frozenset()
-        reboot_pods = set()
-        reboots = []
-        for raw in accepted:
-            failure = FailedContainerRequest.model_validate_json(raw)
-            pod_id, command_id = failure.pod_id, failure.command_id
-            if await redis_service.current_create_dispatch(pod_id) != command_id:
-                continue
-            reboot_pods.add(pod_id)
-            # The success may have landed just before the crash, ahead of the command cache.
-            saved = unacked.get(pod_id)
-            if saved and await self._replayable_success(pod_id, saved, command_id):
-                await redis_service.delete(f"unstarted_reboot:{command_id}")
-                continue
-            cached = await redis_service.get_backend_command(command_id)
-            if cached is None:
-                reboots.append(failure)
-            elif cached.state == "finished":
-                for response in cached.responses:
-                    try:
-                        reply = BaseValidatorResponse.parse(response)
-                    except Exception:
-                        logger.exception("Could not replay reboot answer for %s", command_id)
-                        continue
-                    if isinstance(reply, (ContainerCreated, FailedContainerRequest)) and reply.command_id == command_id:
-                        reboots.append(reply)
-                        break
-                else:
-                    reboots.append(failure)
         resumed: list[str] = []
-        reports: list[tuple[FailedContainerRequest, InflightBackendCreate]] = []
+        reports: list[tuple[FailedContainerRequest | ContainerCreated, InflightBackendCreate]] = []
         reported_create_ids: dict[str, list[str]] = {}
         for pod_id, pod_creates in creates.items():
             if pod_id in self.resume_by_pod_id:
                 resumed.append(pod_id)  # resumed by an earlier attempt of this sweep, its record already counted
                 continue
-            create = max(pod_creates, key=lambda c: c.resumes)
-            if pod_id in unacked and await self._replayable_success(pod_id, unacked[pod_id]):
+            # A reboot is recorded at acceptance, before the claim. Only the current command
+            # can still be owed an answer. Never ask the backend to resume a reboot as a create.
+            if any(c.reboot_command for c in pod_creates):
+                current = await redis_service.current_create_dispatch(pod_id)
+                for item in pod_creates[:]:
+                    if item.reboot_command and item.reboot_command != current:
+                        await self._retire_backend_create_record(pod_id, item.create_id)
+                        pod_creates.remove(item)
+                if not pod_creates:
+                    continue
+            create = max(pod_creates, key=lambda c: (bool(c.reboot_command), c.resumes))
+            command_id = create.reboot_command
+            if pod_id in unacked and await self._replayable_success(pod_id, unacked[pod_id], command_id or None):
                 # DAH-5380: it was created, only the report is unanswered; the reconnect replays it ahead of the
                 # ResumedCreatesReport, so its pending flag and saved success stay and only the stale inflight records
                 # go (no running create owns them: the sweep runs before this connector accepts one)
                 for stale in pod_creates:
                     await self._retire_backend_create_record(pod_id, stale.create_id)
                 continue
-            if pod_id in reboot_pods or pod_id in rented_pod_ids or (
-                time.time() - create.started_at_unix_seconds > INFLIGHT_CREATE_MAX_AGE_SECONDS
+            if not command_id and (
+                pod_id in rented_pod_ids or time.time() - create.started_at_unix_seconds > INFLIGHT_CREATE_MAX_AGE_SECONDS
             ):
                 # DAH-5437: a create that ended but whose record removal failed; its container runs (or may, past
                 # the longest create), and a re-run would replace it by name
@@ -1959,10 +1932,11 @@ class ComputeClient:
                     await self._retire_backend_create_record(pod_id, stale.create_id)
                 continue
             # the validator wipes these flags on its own start; this covers a connector that restarted alone
-            await redis_service.remove_pending_pod(create.miner_hotkey, create.executor_id, pod_id)
+            if not command_id:
+                await redis_service.remove_pending_pod(create.miner_hotkey, create.executor_id, pod_id)
             for cut_off in pod_creates:  # whichever of the pod's cut-off creates held it
                 await redis_service.release_cut_off_create_lock(cut_off.executor_id, pod_id, cut_off.create_id)
-            if create.resumes < MAX_CREATE_RESUMES:
+            if not command_id and create.resumes < MAX_CREATE_RESUMES:
                 # the count survives another restart before the backend's re-send arrives; the re-sent create
                 # takes over this record (its create id), so the pod keeps one
                 await redis_service.add_inflight_backend_create(
@@ -1985,7 +1959,21 @@ class ComputeClient:
                     )
                 )
                 continue
-            reported_create_ids[pod_id] = [c.create_id for c in pod_creates]
+            if command_id:
+                for other in pod_creates:
+                    if other.create_id != create.create_id:
+                        await self._retire_backend_create_record(pod_id, other.create_id)
+                cached = await redis_service.get_backend_command(command_id)
+                if cached and cached.responses:
+                    try:
+                        reply = BaseValidatorResponse.parse(cached.responses[-1])
+                        if isinstance(reply, (ContainerCreated, FailedContainerRequest)) and reply.command_id == command_id:
+                            reports.append((reply, create))
+                            continue
+                    except Exception:
+                        logger.exception("Could not replay reboot answer for %s", command_id)
+            else:
+                reported_create_ids[pod_id] = [c.create_id for c in pod_creates]
             reports.append((
                 FailedContainerRequest(
                     miner_hotkey=create.miner_hotkey,
@@ -1994,21 +1982,21 @@ class ComputeClient:
                     workload_kind=create.workload_kind,
                     error_type=FailedContainerErrorTypes.ContainerCreationFailed,
                     error_code=FailedContainerErrorCodes.UnknownError,
-                    msg="The create was interrupted by a validator restart. Please try again.",
+                    command_id=command_id,
+                    msg="The validator restarted before confirming the reboot. Please check the pod before retrying."
+                    if command_id else "The create was interrupted by a validator restart. Please try again.",
                     detail=f"validator connector restarted during the create (started {create.started_at_unix_seconds})",
                     failure_step=CREATE_CUT_OFF_BY_RESTART_STEP,
                 ),
                 create,
             ))
         # pod id -> the interrupted creates' ids, retired once the pod's report is sent
-        for reply in reboots:
-            self.message_queue.append(reply)
         self._restart_reported_create_ids = reported_create_ids
         for report, create in reports:
             self.message_queue.append(report)
             logger.warning(
                 _m(
-                    "Create cut off by a connector restart, reported failed",
+                    "Queued create result after connector restart",
                     extra=get_extra_info({**self.logging_extra, "pod_id": report.pod_id, **create.model_dump(mode="json")}),
                 )
             )

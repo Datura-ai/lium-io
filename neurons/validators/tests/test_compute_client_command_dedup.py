@@ -88,6 +88,9 @@ class FakeRedis:
     async def hset(self, key, field, value):
         self.values.setdefault(key, ({}, float("inf")))[0][field] = value
 
+    async def hexists(self, key, field):
+        return field in await self.hgetall(key)
+
     async def hgetall(self, key):
         return dict(self.values.get(key, ({}, 0))[0])
 
