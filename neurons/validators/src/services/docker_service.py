@@ -1903,6 +1903,9 @@ PULL_STALLED_SENTENCE = (
 IMAGE_ACCESS_UNCONFIRMED_SENTENCE = (
     "The image registry did not confirm access to this image; check the template's registry credentials and retry"
 )
+IMAGE_REGISTRY_NO_ANSWER_SENTENCE = (
+    "The image registry did not answer for this image (busy or unreachable); retry in a few minutes"
+)
 # failure_step of a create the image registry did not answer for: the registry's outcome, not the node's
 REGISTRY_ACCESS_UNCONFIRMED_STEP = "registry_access_unconfirmed"
 
@@ -1930,10 +1933,12 @@ class RequestedCapabilityUnavailable(RuntimeError):
     """A fresh create refused itself because this node cannot give what the rental asked for (a Volume that
     did not mount, sysbox that cannot own the Volume, an image the registry did not confirm this rent can read).
     ``renter_sentence`` is the wire `msg`, like ContainerKilledDuringBootstrap's: it names the cause and carries
-    no host detail. ``diagnosis`` (one sanitized word) rides only in the exception text, which becomes `detail`."""
+    no host detail. ``diagnosis`` (one sanitized word) rides in the exception text, which becomes `detail`, and in
+    the failure detail's own `registry_diagnosis` key, which the backend reads."""
 
     def __init__(self, renter_sentence: str, diagnosis: str | None = None):
         self.renter_sentence = renter_sentence
+        self.diagnosis = diagnosis
         super().__init__(f"{renter_sentence} (registry: {diagnosis})" if diagnosis else renter_sentence)
 
 
@@ -12852,8 +12857,13 @@ class DockerService:
                                 )
                             )
                             current_step = REGISTRY_ACCESS_UNCONFIRMED_STEP
+                            diagnosis = registry_failure_class(exc)
+                            # only a refusal speaks to this rent's access; a busy or unreachable registry did not
+                            # answer at all, and a public image has no credentials to check
+                            refused = diagnosis in ("refused", "not_found") or diagnosis.startswith("http_4")
                             raise RequestedCapabilityUnavailable(
-                                IMAGE_ACCESS_UNCONFIRMED_SENTENCE, diagnosis=registry_failure_class(exc)
+                                IMAGE_ACCESS_UNCONFIRMED_SENTENCE if refused else IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
+                                diagnosis=diagnosis,
                             ) from exc
                         image_present = any(
                             repo_digest.endswith(f"@{registry_digest}") for repo_digest in local_repo_digests or ()
@@ -14563,6 +14573,12 @@ class DockerService:
                     "failure_step": current_step,
                     **({"error_class": error_class} if error_class else {}),
                     **({"container_logs_tail": log_tail} if log_tail else {}),
+                    # the registry's one-word answer as its own key, so the backend reads it without parsing `error`
+                    **(
+                        {"registry_diagnosis": last_exc.diagnosis}
+                        if isinstance(last_exc, RequestedCapabilityUnavailable) and last_exc.diagnosis
+                        else {}
+                    ),
                     # a failed edit's undo that did not bring the pod back: the reason never reads as restored
                     **({"undo_error": edit_swap.undo_error} if edit_swap is not None and edit_swap.undo_error else {}),
                 }),

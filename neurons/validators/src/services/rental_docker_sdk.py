@@ -245,7 +245,7 @@ def is_rental_docker_transport_error(exc: BaseException) -> bool:
     too. A Docker daemon answer (409, 500, no such image) is never a transport error.
     """
     for item in _iter_exception_chain(exc):
-        if isinstance(item, (RentalDockerTransportDropped, *_TRANSPORT_ERROR_TYPES)):
+        if isinstance(item, _TRANSPORT_DROP_TYPES):
             return True
         # urllib3/requests raise these when the reply over the SSH channel is cut off mid-body
         # ("Connection broken: IncompleteRead", "Response ended prematurely"); by type, as a container's
@@ -713,25 +713,42 @@ class RentalDockerSdkClient:
         drop reaches the caller as a transport failure.
         """
 
+        credentialed: list[Exception] = []
+
         async def digest(auth: dict[str, str]) -> str:
             distribution = await _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth)
             return distribution["Descriptor"]["digest"]
 
         async def ask() -> str:
+            credentialed.clear()
             if auth_config:
                 try:
                     return await digest(auth_config)
                 except Exception as exc:
                     if is_rental_docker_transport_error(exc):
                         raise
-            return await digest({})
+                    credentialed.append(exc)
+            try:
+                return await digest({})
+            except Exception as anonymous:
+                # a connection lost on the anonymous ask is the host's fault whatever the credentialed ask got
+                if not credentialed or is_rental_docker_transport_error(anonymous):
+                    raise
+            # both failed: the registry's answer to this rent's credentials names the cause, never the anonymous one
+            raise credentialed[0]
+
+        async def attempt() -> str:
+            try:
+                return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                # the fallback ran out of time: what the registry said to this rent's credentials still names the cause
+                if credentialed:
+                    raise credentialed[0] from None
+                raise
 
         try:
             # the deadline bounds each attempt, never the re-open between them: a cut re-open would read as the registry's
-            return await self._retry_once_on_transport_drop(
-                operation="registry digest",
-                attempt=lambda: asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS),
-            )
+            return await self._retry_once_on_transport_drop(operation="registry digest", attempt=attempt)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
