@@ -31,6 +31,8 @@ ROLLOUT_HOTKEYS="
 log() { echo "[dirty-limit] $*"; }
 clamp() { local value=$1 floor=$2 ceiling=$3; [ "$value" -gt "$ceiling" ] && value=$ceiling; [ "$value" -lt "$floor" ] && value=$floor; echo "$value"; }
 min() { [ "$1" -lt "$2" ] && echo "$1" || echo "$2"; }
+# $1 is within 1 % of the value we marked in $2: the kernel keeps max_bytes as a ratio, so the value read back moves
+near_ours() { [[ "$2" =~ ^[0-9]+$ ]] && local diff=$(($1 - $2)) && [ "${diff#-}" -le $(($2 / 100)) ]; }
 
 kernel_at_least_6_16() {
     local major minor
@@ -97,7 +99,7 @@ esac
 if [ "$safe" = 1 ] && [ -n "$bdi" ]; then
     disk_target=$((disk_mb * MB))
     strict_now=$(cat "$bdi/strict_limit") max_now=$(cat "$bdi/max_bytes")
-    if [ "$strict_now" = 1 ] && [ "$max_now" != "${disk_ours:-}" ] && [ "$max_now" -le "$disk_target" ]; then
+    if [ "$strict_now" = 1 ] && ! near_ours "$max_now" "${disk_ours:-}" && [ "$max_now" -le "$disk_target" ]; then
         log "the host's own disk limit ${max_now} B is lower; kept"
         disk_target=$max_now
     elif echo 1 > "$bdi/strict_limit" && echo "$disk_target" > "$bdi/max_bytes"; then

@@ -229,3 +229,13 @@ def test_a_kept_provider_limit_stays_kept_on_the_next_start(root: Path) -> None:
     run(root, mb_per_s=1000, fs="btrfs")
 
     assert node_limit(root) == (0, 0)
+
+
+def test_our_own_disk_limit_is_replaced_after_the_kernel_moved_it_a_little(root: Path) -> None:
+    # the kernel keeps max_bytes as a ratio, so the value read back moves with memory (AWS 7.0: 255.99 -> 256.26 MB)
+    run(root, mb_per_s=100)
+    (root / f"sys/class/bdi/{DISK}/max_bytes").write_text(f"{255_700_000}\n")
+
+    run(root, mb_per_s=1000)
+
+    assert disk_limit(root) == (1, 2 * GB)
