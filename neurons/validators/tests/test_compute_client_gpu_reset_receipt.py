@@ -111,14 +111,26 @@ async def test_the_receipt_drops_the_kept_answer_after_the_answer_window(client)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "delete",
-    [
-        ContainerDeleteRequest(**POD, container_name="container"),
-        ContainerDeleteOnNodeLeftRequest(**POD, container_name="container", create_command_id="create"),
-    ],
-)
-async def test_the_pods_delete_drops_the_kept_answer(client, delete):
+async def test_node_left_cleanup_preserves_the_current_reset_answer(client):
+    await client.miner_driver(reset())
+    client._drive_miner_job = AsyncMock()
+    cleanup = ContainerDeleteOnNodeLeftRequest(
+        **{**POD, "executor_id": "former"}, container_name="container", create_command_id="create"
+    )
+
+    await client.miner_driver(cleanup)
+    client._drive_miner_job.assert_awaited_once_with(cleanup)
+    client.container_service.redis_service.redis.now += 901
+    await client.miner_driver(reset())
+
+    client.container_service.handle_container.assert_awaited_once()
+    response = client.container_service.handle_container.return_value
+    assert client.message_queue == [response, response]
+
+
+@pytest.mark.asyncio
+async def test_the_pods_delete_drops_the_kept_answer(client):
+    delete = ContainerDeleteRequest(**POD, container_name="container")
     await client.miner_driver(reset())
     client._drive_miner_job = AsyncMock()
     client._retire_backend_create_records_of_pod = AsyncMock()

@@ -1551,15 +1551,13 @@ class ComputeClient:
         # past it and find nothing to cancel — and the create it raced then orphans its container.
         # DAH-6531: a node-left delete may be refused (another host, or a create of the pod running), so it leaves the
         # source create's records alone; that create retires its own record on exit
-        if isinstance(job_request, ContainerDeleteRequest):
-            # deleted or moved off this node: the backend never resends a reset of the pod here again
+        if isinstance(job_request, ContainerDeleteRequest) and not isinstance(
+            job_request, ContainerDeleteOnNodeLeftRequest
+        ):
             try:
                 await self.container_service.redis_service.drop_kept_reset_answers_of_pod(job_request.pod_id)
             except Exception:
                 logger.exception("Failed to drop the kept GPU reset answers of pod %s", job_request.pod_id)
-        if isinstance(job_request, ContainerDeleteRequest) and not isinstance(
-            job_request, ContainerDeleteOnNodeLeftRequest
-        ):
             # DAH-5437: the renter deleted this pod; a connector restart must not resume its in-flight create
             executor = executor_key(job_request)
             if inflight_creates.is_running(job_request.pod_id, executor):
