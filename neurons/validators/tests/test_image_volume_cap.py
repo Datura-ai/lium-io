@@ -466,4 +466,6 @@ async def test_delete_reaps_only_created_seeds_for_the_workspace(svc):  # noqa: 
     command = ssh.run.await_args.args[0]
     assert "--filter label=lium.workspace-seed=volume_pod" in command
     assert "--filter status=created" in command
+    assert "--filter volume=volume_pod" in command
+    assert "--filter 'name=_seed$'" in command
     assert "docker rm -v " in command
