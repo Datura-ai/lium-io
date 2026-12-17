@@ -741,6 +741,42 @@ async def test_only_a_sized_loopback_workspace_counts_as_capped(docker_service, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("helper", ["_seed_fresh_workspace", "_make_image_volume_dirs"])
+@pytest.mark.parametrize("retry", [None, "running", "finished"])
+async def test_workspace_setup_failure_only_reclaims_owned_volumes(
+    docker_service, executor_info, keypair, monkeypatch, helper, retry,
+):
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_local_volume", AsyncMock(return_value="vloopback:v2"))
+    client = docker_service.rental_docker_client_factory.client
+    client.image_volumes = ("/lium-fill",)
+    payload = _base_create_payload()
+    creates = docker_service_module.inflight_creates
+    with creates.track(payload.pod_id, docker_service_module.executor_key(payload)), ExitStack() as stack:
+        async def fail(*args):
+            if retry:
+                context = Context()
+                other = creates.track(payload.pod_id, ("other-miner", "other-executor"))
+                context.run(other.__enter__)
+                stack.callback(context.run, other.__exit__, None, None, None)
+                if retry == "finished":
+                    stack.close()
+            raise RuntimeError("workspace setup failed")
+
+        hook = AsyncMock(side_effect=fail)
+        monkeypatch.setattr(docker_service, helper, hook)
+        await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key",
+        )
+    hook.assert_awaited_once()
+    assert client.run_specs == []
+    pod_rm = f"docker rm -fv {docker_service.get_container_name(payload)}"
+    assert not any(pod_rm in cmd and not (pod_rm + "_seed") in cmd for cmd in ssh_client.commands)
+    assert any(f"docker volume rm volume_{payload.pod_id}" in cmd for cmd in ssh_client.commands) is (retry is None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("custom_dockerfile", [False, True])
 @pytest.mark.parametrize("overlap", [None, "same", "other", "during", "finished"])
 async def test_create_container_refuses_an_image_volume_on_a_docker_without_subpaths(

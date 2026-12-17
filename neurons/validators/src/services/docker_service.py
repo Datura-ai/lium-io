@@ -8903,17 +8903,14 @@ class DockerService:
 
         ``container_id``, once the create has one, is what gets read and removed: a concurrent
         retry for the same pod can be running its own container under ``container_name``.
-        Without an id, the name is removed only while no other create for ``pod_id`` is live.
+        Pod-scoped cleanup requires an id. Only explicit name-only callers omit the pod id.
         ``keep_container`` leaves the container alone: a re-sent create met the pod already running.
 
         DAH-2703: unproven cases (SSH dead, diagnostics failed) report False — never accuse a host
         on missing evidence.
         """
         container_missing = False
-        # without an id, the container under this name may be another live create's: leave it to that create
-        owns_container = not keep_container and (
-            container_id is not None or pod_id is None or inflight_creates.is_only_create(pod_id)
-        )
+        owns_container = not keep_container and (bool(container_id) or pod_id is None)
         try:
             if owns_container:
                 # DAH-2395: read the death evidence before `rm -fv` destroys it —
@@ -14432,7 +14429,33 @@ class DockerService:
                         )
                 image_volume_targets: tuple[str, ...] = ()
                 inspected_image_id: str | None = None
-                try:
+
+                @contextlib.asynccontextmanager
+                async def preparing_workspace():
+                    # Observe registrations throughout preparation and cleanup, including short retries.
+                    with inflight_creates.watch_starts(payload.pod_id, None) as started:
+                        owned = inflight_creates.owns_shared_artifacts(payload.pod_id)
+                        try:
+                            yield
+                        except Exception:
+                            def still_owned() -> bool:
+                                return owned and not started and inflight_creates.owns_shared_artifacts(payload.pod_id)
+
+                            if is_fresh_create and still_owned():
+                                await self._remove_host_volumes_of_refused_create(
+                                    ssh_client,
+                                    default_extra,
+                                    local_volume=local_volume if created_local_volume else None,
+                                    external_volume_name=external_volume_name,
+                                    still_owned=still_owned,
+                                )
+                            if is_custom_build and still_owned():
+                                await self._cleanup_custom_build_artifacts(
+                                    ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra
+                                )
+                            raise
+
+                async with preparing_workspace():
                     if effective_storage_limit_gb:
                         # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
                         current_step = "image_volumes"
@@ -14498,25 +14521,6 @@ class DockerService:
                         current_step = "image_volumes"
                         if not await self._reused_volume_is_capped(ssh_client, local_volume):
                             raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
-                except Exception:
-                    # A retry on another registration can start and finish while we sweep helpers.
-                    with inflight_creates.watch_starts(payload.pod_id, None) as started:
-                        def still_owned() -> bool:
-                            return not started and inflight_creates.owns_shared_artifacts(payload.pod_id)
-
-                        if is_fresh_create and still_owned():
-                            await self._remove_host_volumes_of_refused_create(
-                                ssh_client,
-                                default_extra,
-                                local_volume=local_volume if created_local_volume else None,
-                                external_volume_name=external_volume_name,
-                                still_owned=still_owned,
-                            )
-                        if is_custom_build and still_owned():
-                            await self._cleanup_custom_build_artifacts(
-                                ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra
-                            )
-                    raise
 
                 logger.info(
                     _m(
@@ -14562,10 +14566,7 @@ class DockerService:
                 profilers.append(ProfilerStep.since(ProfilerStepName.PORT_CHECK_WAIT, prev_timestamp))
                 prev_timestamp = now_ms()
 
-                container_id = None
-                try:
-                    # DAH-4663 (review): inside the failed-create cleanup, so a GPU it cannot reset refuses the create
-                    # without leaving its new volume or build artifacts behind
+                async with preparing_workspace():
                     current_step = "gpu_clock_reset"
                     await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
                     if image_volume_dirs:
@@ -14585,6 +14586,9 @@ class DockerService:
                                 default_extra,
                             )
                         await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
+
+                container_id = None
+                try:
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)

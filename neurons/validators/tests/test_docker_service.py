@@ -7412,9 +7412,9 @@ async def test_rental_create_keeps_a_same_name_container_another_create_made(doc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("live_creates, removed", [(1, True), (2, False)])
-async def test_failed_create_without_container_id_removes_by_name_only_when_no_other_create_is_live(
-    docker_service, monkeypatch, live_creates, removed,
+@pytest.mark.parametrize("live_creates", [1, 2])
+async def test_failed_create_without_container_id_never_removes_by_name(
+    docker_service, monkeypatch, live_creates,
 ):
     monkeypatch.setattr(
         docker_service, "capture_failed_container_diagnostics", AsyncMock(return_value=Mock(container_missing=False))
@@ -7427,7 +7427,7 @@ async def test_failed_create_without_container_id_removes_by_name_only_when_no_o
             await docker_service.cleanup_failed_container_creation(
                 ssh_client=Mock(), default_extra={}, container_name="pod_test", pod_id="test",
             )
-    assert any("rm -fv pod_test" in str(call) for call in ssh_commands.call_args_list) is removed
+    assert not any("rm -fv pod_test" in str(call) for call in ssh_commands.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -10169,7 +10169,7 @@ async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cle
         AsyncMock(side_effect=RuntimeError("GPU clocks a previous rental locked could not be reset: GPU-test")),
     )
     cleanup_spy = AsyncMock()
-    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup_spy)
+    monkeypatch.setattr(docker_service, "_remove_host_volumes_of_refused_create", cleanup_spy)
     docker_run = AsyncMock()
     monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", docker_run)
     pod_id = str(uuid4())
@@ -10202,17 +10202,21 @@ async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cle
         ssh_host_key=FAKE_SSH_HOST_KEY,
     )
 
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=Mock(ss58_address="validator-hotkey"),
-        private_key="encrypted",
-    )
+    with docker_service_module.inflight_creates.track(pod_id, docker_service_module.executor_key(payload)):
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=Mock(ss58_address="validator-hotkey"),
+            private_key="encrypted",
+        )
 
     assert isinstance(result, FailedContainerRequest)
-    cleanup_spy.assert_awaited_once()
-    assert cleanup_spy.await_args.kwargs["ssh_client"] is ssh_client
-    assert cleanup_spy.await_args.kwargs["remove_volume"] is removed
+    if removed:
+        cleanup_spy.assert_awaited_once()
+        assert cleanup_spy.await_args.args[0] is ssh_client
+        assert cleanup_spy.await_args.kwargs["local_volume"] == f"volume_{pod_id}"
+    else:
+        cleanup_spy.assert_not_awaited()
     docker_run.assert_not_awaited()
 
 
