@@ -73,7 +73,6 @@ from protocol.vc_protocol.compute_requests import (
 )
 from protocol.vc_protocol.validator_requests import (
     AuthenticateRequest,
-    CreateDriverHeartbeat,
     DuplicateExecutorsRequest,
     EstimateResponse,
     ExecutorSpecRequest,
@@ -201,11 +200,6 @@ class OutgoingMessages(list[DeliveryStamps]):
         if (held := _held_kept_answers.get()) is not None:
             held.append(message)
             return
-        super().append(message)
-        self.appended.set()
-
-    def append_beat(self, message: DeliveryStamps) -> None:
-        # not an answer to the command it beats for: never kept or replayed as one
         super().append(message)
         self.appended.set()
 
@@ -1267,15 +1261,6 @@ class ComputeClient:
                     if inflight_creates.is_only_create(pod_id, executor):
                         self.deleted_pod_ids.discard((pod_id, executor))
 
-    async def _beat_create(self, request: ContainerCreateRequest) -> None:
-        # The backend needs a liveness signal even though the local claim no longer expires.
-        while True:
-            await asyncio.sleep(settings.BACKEND_COMMAND_HEARTBEAT_SECONDS)
-            async with self.lock:
-                self.message_queue.append_beat(
-                    CreateDriverHeartbeat(pod_id=request.pod_id, command_id=request.command_id)
-                )
-
     async def _run_backend_command(self, job_request: BaseServerRequest):
         command_id = job_request.command_id
         redis_service = self.container_service.redis_service
@@ -1351,7 +1336,6 @@ class ComputeClient:
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
-        heartbeat = None
         succeeded = False
         try:
             if isinstance(job_request, ContainerCreateRequest) and inflight_creates.is_cancelled(
@@ -1363,16 +1347,10 @@ class ComputeClient:
                 )
                 succeeded = True
                 return None
-            if isinstance(job_request, ContainerCreateRequest):
-                heartbeat = asyncio.create_task(self._beat_create(job_request))
             result = await self._run_miner_job(job_request, reboot=reboot)
             succeeded = True
             return result
         finally:
-            if heartbeat is not None:
-                heartbeat.cancel()
-                with suppress(asyncio.CancelledError):
-                    await heartbeat
             _held_kept_answers.reset(held_token)
             command_responses.reset(token)
             # A failure without any answer releases the claim so a retry can run.
