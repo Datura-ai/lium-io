@@ -9,7 +9,7 @@ import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -88,7 +88,7 @@ class CapabilityCheck:
     fatal = True
     schedule = CheckSchedule(interval=timedelta(hours=2))
 
-    def updates_from_measurement(self, ctx: Context, measurement: CapabilityMeasurement) -> dict[str, object]:
+    def updates_from_measurement(self, ctx: Context, measurement: CapabilityMeasurement) -> dict[str, Any]:
         if measurement.gpu_metrics is None:
             return {}
         return {"state": replace(ctx.state, gpu_metrics=measurement.gpu_metrics)}

@@ -78,9 +78,19 @@ class CheckRunner:
         return actual
 
     def _result_from_measurement(self, check: ScheduledCheck, ctx: Context, saved: Snapshot) -> CheckResult | None:
-        # the schedule's own code never fails the check it wraps: a measurement that cannot be published runs live
+        # The pass a skip returns: the check's updates on this cycle's context, under an event of this cycle.
+        # The schedule's own code never fails the check it wraps: a measurement that cannot be published runs live.
         try:
-            return _result_from_measurement(check, ctx, saved)
+            updates = check.updates_from_measurement(ctx, saved.measurement)
+            if updates is None:
+                return None
+            event = render_message(
+                CheckScheduleMessages.MEASUREMENT_REUSED,
+                ctx=ctx,
+                check_id=check.check_id,
+                what={"measured_at": datetime.fromtimestamp(saved.measured_at, UTC).isoformat()},
+            )
+            return CheckResult(passed=True, event=event, updates=updates)
         except Exception as exc:  # noqa: BLE001
             self._log_failure(ctx, check.check_id, "result_from_measurement", exc)
             return None
@@ -108,7 +118,7 @@ class CheckRunner:
             },
         )
 
-    def _log(self, ctx: Context, check_id: str, decision: Decision, **fields: Any) -> None:
+    def _log(self, ctx: Context, check_id: str, decision: Decision, **decision_fields: Any) -> None:
         # merged, not passed as keywords: a key the run context already carries must not raise
         self.log.info(
             "Check schedule",
@@ -119,23 +129,9 @@ class CheckRunner:
                 "action": decision.action,
                 "reason": decision.reason,
                 "gpu_count": ctx.state.gpu_count,
-                **fields,
+                **decision_fields,
             },
         )
-
-
-def _result_from_measurement(check: ScheduledCheck, ctx: Context, saved: Snapshot) -> CheckResult | None:
-    # the pass a skip returns: the check's updates on this cycle's context, under an event of this cycle
-    updates = check.updates_from_measurement(ctx, saved.measurement)
-    if updates is None:
-        return None
-    event = render_message(
-        CheckScheduleMessages.MEASUREMENT_REUSED,
-        ctx=ctx,
-        check_id=check.check_id,
-        what={"measured_at": datetime.fromtimestamp(saved.measured_at, UTC).isoformat()},
-    )
-    return CheckResult(passed=True, event=event, updates=updates)
 
 
 _ABSENT = object()

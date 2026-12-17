@@ -58,7 +58,7 @@ class CheckSchedule:
 
 class SnapshotStore:
     # In process for the observation phase: a restart only makes every check run as never measured.
-    # Only a fresh measurement is saved, at the end, so the front holds the oldest and expires first.
+    # A measurement is saved when its run ends, so the front holds about the oldest and expires first.
     def __init__(self, ttl: timedelta = SNAPSHOT_TTL):
         self.ttl_seconds = ttl.total_seconds()
         self.snapshots: dict[str, Snapshot] = {}
