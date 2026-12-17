@@ -1475,13 +1475,7 @@ class RedisService:
                     pipe.multi()
                     if first and create:
                         pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create.create_id), create.model_dump_json())
-                    order = order[-CREATE_DISPATCH_ORDER_KEPT:]
-                    pipe.set(key, json.dumps(order), ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
-                    # Only declined reboots have a field expiry. Keep it aligned when the pod's order is renewed.
-                    pipe.hexpire(
-                        INFLIGHT_BACKEND_CREATES_KEY, CREATE_DISPATCH_ORDER_TTL_SECONDS,
-                        *(_inflight_create_field(pod_id, f"reboot:{cid}") for cid, _ in order), xx=True,
-                    )
+                    pipe.set(key, json.dumps(order[-CREATE_DISPATCH_ORDER_KEPT:]), ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
                     await pipe.execute()
                     return
                 except redis.exceptions.WatchError:
@@ -1725,10 +1719,23 @@ class RedisService:
         return interrupted
 
     async def expire_declined_reboot(self, pod_id: str, command_id: str) -> None:
-        await self.redis.hexpire(
-            INFLIGHT_BACKEND_CREATES_KEY, CREATE_DISPATCH_ORDER_TTL_SECONDS,
-            _inflight_create_field(pod_id, f"reboot:{command_id}"),
-        )
+        """Recheck the order after renewal. On connector restart the startup sweep owns the record."""
+        field = _inflight_create_field(pod_id, f"reboot:{command_id}")
+        key = f"{CREATE_DISPATCH_ORDER_PREFIX}{pod_id}"
+        # Check expiry and remove the matching field atomically, including on Redis 6.
+        while True:
+            remaining = await self.redis.eval(
+                """
+                if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return -2 end
+                local ttl = redis.call('PTTL', KEYS[2])
+                if ttl == -2 then redis.call('HDEL', KEYS[1], ARGV[1]) end
+                return ttl
+                """,
+                2, INFLIGHT_BACKEND_CREATES_KEY, key, field,
+            )
+            if remaining < 0:
+                return
+            await asyncio.sleep((remaining + 1) / 1000)
 
     async def accepted_reboot(self, pod_id: str, command_id: str) -> bool:
         return bool(await self.redis.hexists(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, f"reboot:{command_id}")))

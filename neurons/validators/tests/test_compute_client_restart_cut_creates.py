@@ -103,11 +103,18 @@ async def test_a_create_cut_off_by_a_restart_is_reported_failed_and_its_pending_
 
 
 @pytest.mark.asyncio
-async def test_progress_reboot_expires_with_renewed_dispatch_order_only():
-    service = _redis_service()
+async def test_progress_reboot_expires_with_renewed_dispatch_order_only(monkeypatch):
+    # Reject any attempt to use Redis 7.4 hash field expiry, including inside MULTI.
+    def unsupported(*args, **kwargs):
+        raise AssertionError("HEXPIRE not available on Redis 6")
+
+    service = _redis_service(FakeServer(version=(6, 2, 0)))
+    monkeypatch.setattr(service.redis, "hexpire", unsupported)
+    monkeypatch.setattr(type(service.redis.pipeline()), "hexpire", unsupported)
     client = _client(service)
     reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
     assert await client._accept_create_dispatch(reboot, 1)
+    client._retire_create_in_background = MagicMock()
     client.message_queue = OutgoingMessages()
     client.lock = asyncio.Lock()
     client.ws = object()
@@ -123,13 +130,24 @@ async def test_progress_reboot_expires_with_renewed_dispatch_order_only():
 
     now = time.time()
     ttl = redis_service_module.CREATE_DISPATCH_ORDER_TTL_SECONDS
-    with patch("time.time", return_value=now + ttl - 10):
+    clock = now
+
+    async def advance(seconds):
+        nonlocal clock
         assert await service.accepted_reboot("pod-1", reboot.command_id)
-        assert await client._accept_create_dispatch(reboot, 2)
-        assert await client._accept_create_dispatch(reboot.model_copy(update={"command_id": "other"}), 3)
-    with patch("time.time", return_value=now + ttl + 1):
-        assert await service.accepted_reboot("pod-1", reboot.command_id)
-    with patch("time.time", return_value=now + 2 * ttl):
+        wake_at = clock + seconds
+        if clock == now:
+            clock += ttl - 10
+            assert await client._accept_create_dispatch(reboot, 2)
+            assert await client._accept_create_dispatch(reboot.model_copy(update={"command_id": "other"}), 3)
+        clock = wake_at
+
+    client._retire_create_in_background.assert_called_once()
+    pod_id, expire = client._retire_create_in_background.call_args.args
+    assert pod_id == "pod-1"
+    with patch("time.time", side_effect=lambda: clock), patch.object(redis_service_module, "asyncio", sleep=advance):
+        await expire()
+        assert clock >= now + 2 * ttl - 10
         assert not await service.current_create_dispatch("pod-1")
         assert not await service.accepted_reboot("pod-1", reboot.command_id)
         assert await service.accepted_reboot("pod-1", "other")

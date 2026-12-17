@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING
 from core.docker_utils import reports_missing_container
 from payload_models.payloads import GpuResetErrorCode, GpuResetOutcome
 from protocol.vc_protocol.validator_requests import ResetVerifiedJobEvidence
+from services.executor_payload import SAME_MOUNT_NS
 from services.gpu_wedge import cure_wedged_gpus
 from services.redis_service import RecentGpuReset
 
@@ -1308,7 +1309,7 @@ async def _interrupted_reset_read(
     no step process, no container mid-transition); None while one may be, or when the host could not be read."""
     if await _reset_unit_pending(runner):
         return None
-    steps = await _run(runner, f"pgrep -f -- {shlex.quote(run_steps_pattern(container_name, gpu_uuids))}")
+    steps = await _run(runner, f"pgrep -f {SAME_MOUNT_NS} -- {shlex.quote(run_steps_pattern(container_name, gpu_uuids))}")
     if steps.exit_code != 1:  # 0: a step still runs; any other exit: unknown
         return None
     state = await _run(runner, f"{DOCKER} inspect -f '{{{{.State.Status}}}}' {shlex.quote(container_name)}")

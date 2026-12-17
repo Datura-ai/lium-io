@@ -787,7 +787,7 @@ class ComputeClient:
                             await self._retire_backend_create_record(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
                         elif isinstance(log_to_send, FailedContainerRequest) and log_to_send.command_id:
                             # RentingInProgress still needs restart recovery while the dispatch order lives.
-                            await self._write_backend_create_record(
+                            self._retire_create_in_background(
                                 log_to_send.pod_id,
                                 functools.partial(
                                     self.container_service.redis_service.expire_declined_reboot,
@@ -1793,9 +1793,12 @@ class ComputeClient:
             self.container_service.redis_service.remove_inflight_backend_create, pod_id, create_id
         )
         if not await self._write_backend_create_record(pod_id, remove):
-            retiring = asyncio.ensure_future(self._retry_backend_create_record(pod_id, remove))
-            _retiring_backend_create_records.add(retiring)
-            retiring.add_done_callback(_retiring_backend_create_records.discard)
+            self._retire_create_in_background(pod_id, remove)
+
+    def _retire_create_in_background(self, pod_id: str, remove: Callable[[], Awaitable[None]]) -> None:
+        retiring = asyncio.ensure_future(self._retry_backend_create_record(pod_id, remove))
+        _retiring_backend_create_records.add(retiring)
+        retiring.add_done_callback(_retiring_backend_create_records.discard)
 
     async def _retire_backend_create_records_of_pod(self, pod_id: str, executor: tuple[str, str]) -> None:
         # DAH-5437: every recorded create of the pod on this executor, so a connector restart resumes none of them;

@@ -2276,6 +2276,7 @@ class InterruptedRunHost:
         if cmd == gpu_reset.FABRIC_RESET_UNIT_PROCS:
             return make_command_result(True, f"{self.unit_procs}\n")
         if cmd.startswith("pgrep -f"):
+            assert cmd.startswith(f"pgrep -f {gpu_reset.SAME_MOUNT_NS} -- ")
             return make_command_result(self.steps_exit == 0, exit_code=self.steps_exit)
         if "inspect -f '{{.State.Status}}'" in cmd:
             status = self.statuses.pop(0)
@@ -2346,7 +2347,7 @@ async def test_an_interrupted_reset_reads_nothing_while_the_container_restarts()
     ],
 )
 def test_the_step_probe_finds_only_its_own_steps_and_never_itself(step, expected):
-    probe = f"pgrep -f -- {shlex.quote(gpu_reset.run_steps_pattern(NAME, U[:2]))}"
+    probe = f"pgrep -f {gpu_reset.SAME_MOUNT_NS} -- {shlex.quote(gpu_reset.run_steps_pattern(NAME, U[:2]))}"
     assert subprocess.run(["sh", "-c", probe]).returncode == 1  # nothing running: the probe did not match itself
     # a process whose command line is the step's
     process = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)", *step])
