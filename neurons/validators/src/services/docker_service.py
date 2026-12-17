@@ -18208,7 +18208,10 @@ class DockerService:
         active, else None. Reads only, under the same pod lock as a reset; only a conclusive check removes the run's
         gpu_reset mark."""
 
+        mount_missing = False
+
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
+            nonlocal mount_missing
             running = await interrupted_reset_state(runner, payload.container_name, payload.gpu_uuids)
             if running is None:
                 return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
@@ -18237,7 +18240,10 @@ class DockerService:
                         self._stop_half_started_container_later(
                             executor_info, private_key, recorded, payload.pod_id, default_extra
                         )
-                if mount not in (0, 2):
+                # A confirmed missing mount without a matching stop is not
+                # this reset's partial restart. Release its mark without cleanup.
+                mount_missing = mount == 1 and bool(payload.command_id) and not stopped
+                if mount not in (0, 2) and not mount_missing:
                     return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
             # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
@@ -18278,7 +18284,9 @@ class DockerService:
         )
         if not report.ok:
             return None
-        return ResetRunCheck(container_running=report.container_restarted, stopped_by_reset=report.pod_stopped)
+        return ResetRunCheck(
+            container_running=report.container_restarted, stopped_by_reset=report.pod_stopped, mount_missing=mount_missing
+        )
 
     async def lock_pod_gpu_clocks(
         self,

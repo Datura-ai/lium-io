@@ -1368,7 +1368,7 @@ class ComputeClient:
                 # It opens a fresh trusted connection and never repeats the reset.
                 pending = (
                     held and isinstance(held[-1], PodGpuResetResult)
-                    and not held[-1].ok and not held[-1].container_restarted and held[-1].pod_stopped is None
+                    and not held[-1].ok and not held[-1].container_restarted and not held[-1].stopped_by_reset
                     and await self._until_stored(
                         f"check pending stop {command_id}", lambda: redis_service.get(f"reset_stop_pending:{command_id}")
                     )
@@ -1449,6 +1449,11 @@ class ComputeClient:
                 f"read reset progress {command_id}", lambda: redis_service.get(f"reset_progress:{command_id}")
             )
             if result is not None:
+                # Progress may have arrived after the mount check. Recheck with
+                # that evidence rather than counting an unmounted pod as restarted.
+                if result.mount_missing and progress is not None:
+                    await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+                    continue
                 break
             if progress is None and not await self._until_stored(
                 f"check pending stop {command_id}", lambda: redis_service.get(f"reset_stop_pending:{command_id}")

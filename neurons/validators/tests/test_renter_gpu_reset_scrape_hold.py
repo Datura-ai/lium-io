@@ -1914,6 +1914,7 @@ async def test_interrupted_reset_needs_a_host_receipt_only_without_matching_prog
 @pytest.mark.parametrize("confirmed", [False, True])
 async def test_pending_stop_needs_matching_evidence_before_recovery_cleanup(confirmed):
     service = _redis_service()
+    await _reset_in_progress(service)
     await service.set("reset_stop_pending:reset", "1")
     await service.set("reset_progress:other", "[]")
     docker = _reset_service(service)
@@ -1929,4 +1930,8 @@ async def test_pending_stop_needs_matching_evidence_before_recovery_cleanup(conf
         )
     assert docker._mark_half_started_stop_pending.await_count == int(confirmed)
     assert docker._stop_half_started_container_later.call_count == int(confirmed)
-    assert result is None  # never report a restart without a verified mount
+    if confirmed:
+        assert result is None
+    else:
+        assert result is not None and result.mount_missing and result.container_running and not result.stopped_by_reset
+        assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)

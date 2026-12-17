@@ -703,7 +703,8 @@ async def test_recovery_can_outlast_the_answer_cache(client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unconfirmed_stop_uses_fresh_checks_before_publishing(client, monkeypatch):
+@pytest.mark.parametrize("pod_stopped", [None, True])
+async def test_unconfirmed_stop_uses_fresh_checks_before_publishing(client, monkeypatch, pod_stopped):
     service = client.container_service.redis_service
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
     calls = []
@@ -712,7 +713,7 @@ async def test_unconfirmed_stop_uses_fresh_checks_before_publishing(client, monk
         calls.append(job)
         if len(calls) == 1:
             await service.set("reset_stop_pending:reset", "1")
-            return PodGpuResetResult(**POD, request_id="reset", ok=False, pod_stopped=None)
+            return PodGpuResetResult(**POD, request_id="reset", ok=False, pod_stopped=pod_stopped)
         assert isinstance(job, InterruptedResetCheck)
         assert not client.message_queue
         assert not (await service.get_backend_command("reset")).responses
@@ -744,3 +745,27 @@ async def test_confirmed_restart_publishes_failure_without_another_check(client)
         client.container_service.handle_container.assert_awaited_once()
     finally:
         stop_checks(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_progress", [False, True])
+async def test_missing_mount_never_proves_a_restart(client, monkeypatch, late_progress):
+    await cut_off(client, reset().model_dump_json())
+    service = client.container_service.redis_service
+    await service.set("reset_stop_pending:reset", "1")
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+
+    async def check(job):
+        if client.container_service.handle_container.await_count == 1:
+            if late_progress:
+                await service.set("reset_progress:reset", "[]")
+            return ResetRunCheck(container_running=True, mount_missing=True)
+        return ResetRunCheck(container_running=False, stopped_by_reset=True)
+
+    client.container_service.handle_container.side_effect = check
+    await client.check_interrupted_resets()
+    await asyncio.wait_for(checks_done(client), 2)
+    [answer] = client.message_queue
+    assert not answer.ok and not answer.container_restarted
+    assert answer.stopped_by_reset is late_progress
+    assert client.container_service.handle_container.await_count == 1 + int(late_progress)
