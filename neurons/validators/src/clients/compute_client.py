@@ -247,6 +247,7 @@ class AuthenticationError(Exception):
 class ComputeClient:
     HEARTBEAT_PERIOD = 60
     draining: bool = False
+    startup_create_scan_pending: bool = False
 
     def __init__(
         self, keypair: bittensor.Keypair, compute_app_uri: str, container_service: ContainerService
@@ -358,7 +359,7 @@ class ComputeClient:
 
         # before any command is accepted: a running claim no sweep handled would hold its command for good
         await self.check_interrupted_resets()
-        await self.fail_creates_cut_off_by_restart_until_done()
+        self.startup_create_scan_pending = True
         asyncio.create_task(self.handle_send_messages())
         asyncio.create_task(self.subscribe_mesages_from_redis())
         asyncio.create_task(self.poll_rented_machines())
@@ -444,6 +445,12 @@ class ComputeClient:
             ) from exc
         if response.status != "success":
             raise AuthenticationError("auth request received failed response", response.errors)
+
+        # The old connector can still record a create until this socket authenticates.
+        # Scan once, before handling any new work. A reconnect must not resume live creates.
+        if self.startup_create_scan_pending:
+            await self.fail_creates_cut_off_by_restart_until_done()
+            self.startup_create_scan_pending = False
 
         if self.resumed_creates_report is not None and self.create_accepted_while_report_pending:
             # the backend fails a waiting create sent before THIS socket authenticated that is not listed, and listing

@@ -1840,7 +1840,13 @@ class RedisService:
         key = f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}:window"
         values = await self.redis.zrangebyscore(key, f"({time.time()}", "+inf")
         marks = [RecentGpuReset.model_validate_json(value) for value in values]
-        legacy = await self.gpu_reset_recent(miner_hotkey, executor_id)
+        try:
+            legacy = await self.gpu_reset_recent(miner_hotkey, executor_id)
+        except (redis.exceptions.RedisError, TimeoutError, ConnectionError):
+            if not marks:
+                raise
+            logger.warning("Legacy GPU reset mark unavailable, keeping active window", exc_info=True)
+            return marks
         if legacy and legacy not in marks:
             marks.append(legacy)
         return marks

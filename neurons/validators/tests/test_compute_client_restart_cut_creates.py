@@ -1493,11 +1493,24 @@ async def test_create_accepted_before_losing_lead_is_reported_for_resume():
     old = _client(redis_service)
     request = _create_request()
     await redis_service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "new-leader")
-    await old.handle_message(request.model_dump_json())
-    await (await old.miner_drivers.get())
     new = _client(redis_service)
-    await new.fail_creates_cut_off_by_restart()
-    assert new.resumed_creates_report.pod_ids == [request.pod_id]
+    new.keypair = None
+    new.startup_create_scan_pending = True
+
+    class HandoffSocket(_FakeSocket):
+        async def recv(self):
+            # Acceptance commits while the replacement is waiting for authentication.
+            await old.handle_message(request.model_dump_json())
+            await (await old.miner_drivers.get())
+            return await super().recv()
+
+    first, second = HandoffSocket(), _FakeSocket()
+    auth = MagicMock(model_dump_json=lambda: "auth")
+    with patch("clients.compute_client.AuthenticateRequest.from_keypair", return_value=auth):
+        await new.handle_connection(first)
+        await new.handle_connection(second)
+    assert json.loads(first.sent[1])["pod_ids"] == [request.pod_id]
+    assert second.sent == ["auth"]
     assert not new.message_queue
 
 
