@@ -94,7 +94,7 @@ jobs:
   validators:
     services:
       telemetry-redis:
-        image: redis:7.4.7-alpine
+        image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
         ports: ["16379:6379"]
     env:
       TEST_TELEMETRY_REDIS: redis://127.0.0.1:16379/14
