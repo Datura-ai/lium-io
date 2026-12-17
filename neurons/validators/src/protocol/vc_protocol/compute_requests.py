@@ -586,6 +586,8 @@ class DefaultDockerImage(BaseModel, extra="allow"):
     # DAH-2461 (resolved live from Docker Hub) so executors can pull digest-pinned;
     # the validator still verifies against its OWN Hub snapshot (DAH-2380), not this field.
     docker_image_digest: str | None = None
+    # True for an image the backend lists only for the executor's pre-pull (`include_pre_pull=true`).
+    pre_pull: bool = False
 
     @property
     def image_ref(self) -> str:

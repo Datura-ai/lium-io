@@ -1319,3 +1319,61 @@ def test_remediation_without_a_prefetch_document_says_why_the_image_fails():
 
     assert missing.endswith("to see why the image is missing.")
     assert stale.endswith("to see why the image on the host is stale.")
+
+
+# --- DAH-7596: shadow record of the staged pre-pull images a node holds ---
+
+_PRE_PULL = DefaultDockerImage(
+    docker_image="daturaai/torch", docker_image_tag="2.5.0", docker_image_digest="sha256:ccc", pre_pull=True
+)
+
+
+def _backend_with_pre_pull(*pre_pull_images):
+    backend = _backend(images=[_IMAGE])
+    backend.get_pre_pull_docker_images = AsyncMock(return_value=list(pre_pull_images))
+    return backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exit_status, stderr, recorded",
+    [
+        (0, "", {"daturaai/torch:2.5.0": True}),
+        (1, "Error response from daemon: No such image: daturaai/torch@sha256:ccc", {"daturaai/torch:2.5.0": False}),
+        (1, "Cannot connect to the Docker daemon", None),  # not proof that the image is absent
+    ],
+)
+async def test_pre_pull_image_presence_is_recorded(context_factory, exit_status, stderr, recorded):
+    ssh = _ssh_seq(_result(stdout=_LOCAL_MATCH), Mock(exit_status=exit_status, stdout="", stderr=stderr))
+    ctx = context_factory(
+        services=build_services(backend=_backend_with_pre_pull(_PRE_PULL)),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=ssh,
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.DIGEST_MATCH.reason
+    assert result.event.what_we_saw.get("pre_pull_cached") == recorded
+    # the executor pre-pulls by digest and sets no tag
+    assert "daturaai/torch@sha256:ccc" in ssh.run.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_pre_pull_record_never_changes_the_verdict(context_factory):
+    # the pre-pull inspect raises: the default image verdict stands and nothing is recorded
+    ssh = _ssh_seq(_result(stdout=_LOCAL_MATCH), RuntimeError("ssh down"))
+    ctx = context_factory(
+        services=build_services(backend=_backend_with_pre_pull(_PRE_PULL)),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=ssh,
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.DIGEST_MATCH.reason
+    assert "pre_pull_cached" not in result.event.what_we_saw

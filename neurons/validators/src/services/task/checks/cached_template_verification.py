@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -32,6 +33,8 @@ _PREFETCH_ERROR_CHARS = 200
 _FIRST_UNCACHED_TTL_SECONDS = 30 * 24 * 3600
 # The executor's own error, quoted to the provider; the writer already caps it at 500.
 _QUOTED_ERROR_CHARS = 300
+# Upper bound for the shadow pre-pull record: one backend call and one inspect per staged image.
+_PRE_PULL_RECORD_TIMEOUT_SECONDS = 20
 # A failing NOT_CACHED whose prefetch document names no cause.
 _NOT_CACHED_NEXT_STEP = (
     "Run `docker pull {ref}` on the host to see why the executor's pre-pull could not fetch it; "
@@ -451,6 +454,35 @@ class CachedTemplateVerificationCheck:
         what["update_grace"] = asdict(grace)
         return grace.pending
 
+    async def _pre_pull_cached(
+        self, ctx: Context, gpu_model: str, driver_version: str
+    ) -> dict[str, bool] | None:
+        """Shadow record (DAH-7596): which staged pre-pull images the node holds.
+
+        Never raises, so it can never change ``passed``.
+        """
+        try:
+            held: dict[str, bool] = {}
+            async with asyncio.timeout(_PRE_PULL_RECORD_TIMEOUT_SECONDS):
+                images = await ctx.services.backend.get_pre_pull_docker_images(gpu_model, driver_version)
+                for image in images:
+                    # the executor pre-pulls by digest and sets no tag
+                    ref = (
+                        f"{image.docker_image}@{image.docker_image_digest}"
+                        if image.docker_image_digest
+                        else image.image_ref
+                    )
+                    inspect = await ctx.ssh.run(
+                        '/usr/bin/docker image inspect --format "{{.Id}}" ' + shlex.quote(ref), check=False
+                    )
+                    if inspect.exit_status == 0:
+                        held[image.image_ref] = True
+                    elif "No such image" in str(getattr(inspect, "stderr", "") or ""):
+                        held[image.image_ref] = False
+            return held or None
+        except Exception:
+            return None
+
     async def run(self, ctx: Context) -> CheckResult:
         gpu_model = ctx.state.gpu_model
         driver_version = str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
@@ -641,6 +673,10 @@ class CachedTemplateVerificationCheck:
                 )
                 if remediation is None and template == Msg.NOT_CACHED:
                     remediation = _NOT_CACHED_NEXT_STEP.format(ref=pull_ref)
+
+        pre_pull_cached = await self._pre_pull_cached(ctx, gpu_model, driver_version)
+        if pre_pull_cached:
+            what["pre_pull_cached"] = pre_pull_cached
 
         event = render_message(
             template,

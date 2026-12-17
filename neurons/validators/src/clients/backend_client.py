@@ -408,6 +408,24 @@ class BackendClient:
         )
         return response.root if response is not None else None
 
+    async def get_pre_pull_docker_images(
+        self, gpu_model: str, driver_version: str
+    ) -> list[DefaultDockerImage]:
+        """The images the backend asks this GPU + driver combo to pre-pull, without the default image.
+
+        Same endpoint as `get_default_docker_image`, with `include_pre_pull=true`. Fails open to [].
+        """
+        query = urlencode(
+            {"gpu_model": gpu_model, "driver_version": driver_version, "include_pre_pull": "true"}
+        )
+        response = await self.get(
+            f"/executors/default-docker-image?{query}",
+            DefaultDockerImagesResponse,
+            add_signature=False,
+            timeout=5,
+        )
+        return [image for image in response.root if image.pre_pull] if response is not None else []
+
     async def get_pod_rental_active(self, pod_id: str) -> PodRentalActiveResponse | None:
         """Fetch whether the backend still considers a pod rental active."""
         return await self._signed_request(
