@@ -3380,6 +3380,15 @@ class _InflightCreateRegistry:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
         return sum(create.running for create in self._matching(pod_id, executor)) == 1
 
+    def owns_shared_artifacts(self, pod_id: str) -> bool:
+        """Different executor registrations can share a Docker daemon and its pod-named resources."""
+        executor = self._held.get().get(pod_id)
+        return (
+            executor is not None
+            and self.is_only_create(pod_id, executor)
+            and not any(pod == pod_id and key != executor for pod, key in self._creates)
+        )
+
     async def wait_until_done(self, pod_id: str, timeout: float, executor: ExecutorKey | None = None) -> bool:
         """Wait for the create(s) on this pod to leave, or to be in the run step that removes its own container
         (`removes_own_container`). False when the wait ran out."""
@@ -14484,7 +14493,7 @@ class DockerService:
                             raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
                 except Exception:
                     # A concurrent retry may already be restoring the same pod's workspace.
-                    if is_fresh_create and inflight_creates.is_only_create(payload.pod_id):
+                    if is_fresh_create and inflight_creates.owns_shared_artifacts(payload.pod_id):
                         await self._remove_host_volumes_of_refused_create(
                             ssh_client,
                             default_extra,
@@ -14493,7 +14502,7 @@ class DockerService:
                         )
                     # and the image it built, as a failed docker run does; named by pod, so left to another live
                     # create of the same pod (F-78)
-                    if is_custom_build and inflight_creates.is_only_create(payload.pod_id):
+                    if is_custom_build and inflight_creates.owns_shared_artifacts(payload.pod_id):
                         await self._cleanup_custom_build_artifacts(
                             ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra
                         )

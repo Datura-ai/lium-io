@@ -742,7 +742,7 @@ async def test_only_a_sized_loopback_workspace_counts_as_capped(docker_service, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom_dockerfile", [False, True])
-@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("overlap", [None, "same", "other"])
 async def test_create_container_refuses_an_image_volume_on_a_docker_without_subpaths(
     docker_service,
     executor_info,
@@ -769,7 +769,8 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
         if overlap:
             # A retry runs in a separate task. Nested registrations in one task count once.
             context = Context()
-            retry = creates.track(payload.pod_id, key)
+            retry_key = key if overlap == "same" else ("other-miner", "other-executor")
+            retry = creates.track(payload.pod_id, retry_key)
             context.run(retry.__enter__)
             stack.callback(context.run, retry.__exit__, None, None, None)
         result = await docker_service.create_container(
