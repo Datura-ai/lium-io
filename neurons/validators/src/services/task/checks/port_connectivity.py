@@ -71,11 +71,8 @@ def _record_completed_check_save_time(key: tuple[str, str]) -> None:
     _COMPLETED_CHECK_SAVED_AT[key] = now
 
 
-class _DiskPressureSpec(TypedDict, total=False):
+class _PressureGateFields(TypedDict, total=False):
     disk_pressure: dict[str, str | float | int | bool | None]
-
-
-class _PressureGateFields(_DiskPressureSpec, total=False):
     disk_pressure_eligible: bool
     disk_pressure_self_rent: bool
     default_job_owner: str | None
@@ -347,7 +344,6 @@ class PortConnectivityCheck:
                 **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
                 "sysbox_runtime": result.sysbox_runtime,
                 "verified_ports": [p.external for p in result.successful_ports],
-                **_disk_pressure_spec(gate),
             },
             sysbox_runtime=result.sysbox_runtime,
             verified_port_count=verified_port_count,
@@ -717,7 +713,6 @@ class PortConnectivityCheck:
                 **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
                 "sysbox_runtime": sysbox,
                 "verified_ports": [external for _, external in pairs],
-                **_disk_pressure_spec(gate),
             },
             sysbox_runtime=sysbox,
             verified_port_count=len(pairs),
@@ -885,8 +880,3 @@ class PortConnectivityCheck:
                 )
             )
             return _SysboxMemoryUpdate(is_saved=False)
-
-
-def _disk_pressure_spec(gate: _PressureGate) -> _DiskPressureSpec:
-    # the backend keeps one cycle's reading (lium-platform MachineSpecs.disk_pressure); none read, no key
-    return {"disk_pressure": gate.reading.as_spec()} if gate.reading is not None else {}
