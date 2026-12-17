@@ -1439,7 +1439,7 @@ class RedisService:
                 await self.release_pending_pod_ports(executor_id, pod_id)
 
     async def accept_create_dispatch(
-        self, pod_id: str, command_id: str, accepted_ns: int, reboot: InflightBackendCreate | None = None
+        self, pod_id: str, command_id: str, accepted_ns: int, create: InflightBackendCreate | None = None
     ) -> None:
         """Records a create the backend sent, placed by `accepted_ns`, the time the receive loop took its message: the
         latest acceptance is the pod's current dispatch, however late its record lands (a write retried after a Redis
@@ -1455,8 +1455,8 @@ class RedisService:
                     if first:
                         order = sorted([*order, [command_id, accepted_ns]], key=lambda e: e[1])
                     pipe.multi()
-                    if first and reboot:
-                        pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, reboot.create_id), reboot.model_dump_json())
+                    if first and create:
+                        pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create.create_id), create.model_dump_json())
                     pipe.set(key, json.dumps(order[-CREATE_DISPATCH_ORDER_KEPT:]), ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
                     await pipe.execute()
                     return
@@ -1839,10 +1839,11 @@ class RedisService:
     async def recent_gpu_resets(self, miner_hotkey: str, executor_id: str) -> list[RecentGpuReset]:
         key = f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}:window"
         values = await self.redis.zrangebyscore(key, f"({time.time()}", "+inf")
-        if values:
-            return [RecentGpuReset.model_validate_json(value) for value in values]
+        marks = [RecentGpuReset.model_validate_json(value) for value in values]
         legacy = await self.gpu_reset_recent(miner_hotkey, executor_id)
-        return [legacy] if legacy else []
+        if legacy and legacy not in marks:
+            marks.append(legacy)
+        return marks
 
     async def gpu_reset_recent(self, miner_hotkey: str, executor_id: str) -> RecentGpuReset | None:
         """The node's renter GPU reset that ended within the mark's TTL, if any."""

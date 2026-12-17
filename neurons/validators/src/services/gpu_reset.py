@@ -947,7 +947,8 @@ class ResetStopReceipt:
         return (
             f"trap '' HUP; umask 077; tmp={path}.$$.tmp; "
             """trap 'rm -f "$tmp"' EXIT; """
-            f'printf %s {self.token} > "$tmp" && {command} >/dev/null && mv -f "$tmp" {path}'
+            # A failed rename must not turn a confirmed stop into a failed stop. Redis still needs the result.
+            f'printf %s {self.token} > "$tmp" && {command} >/dev/null && {{ mv -f "$tmp" {path} || :; }}'
         )
 
     async def confirmed(self, runner: SSHCommandRunner) -> bool:

@@ -181,6 +181,13 @@ _held_kept_answers: ContextVar[list | None] = ContextVar("held_kept_answers", de
 # lium-io#1952: retries of a create's dispatch record that failed in the receive loop, before the create gives up
 CREATE_DISPATCH_RECORD_RETRY_DELAYS = (1, 2, 4, 8, 15, 30)
 
+
+def _terminal_create_reply(reply) -> bool:
+    return isinstance(reply, ContainerCreated) or (
+        isinstance(reply, FailedContainerRequest) and reply.error_code != FailedContainerErrorCodes.RentingInProgress
+    )
+
+
 class OutgoingMessages(list[DeliveryStamps]):
     # every append wakes the send loop, so a reply leaves at once instead of on the next 1 s poll
     def __init__(self) -> None:
@@ -760,7 +767,7 @@ class ComputeClient:
                         await self.send_model(log_to_send)
                         # Registration and even a cached reply precede delivery. A rented pod's
                         # in-flight record alone never gets a reply from the restart sweep.
-                        if isinstance(log_to_send, (ContainerCreated, FailedContainerRequest)) and log_to_send.command_id:
+                        if _terminal_create_reply(log_to_send) and log_to_send.command_id:
                             await self._retire_backend_create_record(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
                         elif getattr(log_to_send, "failure_step", None) == CREATE_CUT_OFF_BY_RESTART_STEP:
                             for create_id in self._restart_reported_create_ids.pop(log_to_send.pod_id, ()):
@@ -1549,7 +1556,8 @@ class ComputeClient:
         with inflight_creates.track(job_request.pod_id, executor):
             redis_service = self.container_service.redis_service
             pod_id = job_request.pod_id
-            resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
+            fresh_id = f"create:{job_request.command_id}" if job_request.command_id else uuid4().hex
+            resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, fresh_id))
             if reboot:
                 create_id = f"reboot:{job_request.command_id}"
 
@@ -1588,16 +1596,16 @@ class ComputeClient:
         on its way to its mark can neither drop nor overwrite a newer one's saved success. False when Redis failed."""
         try:
             service = self.container_service.redis_service
-            args = (job_request.pod_id, job_request.command_id, accepted_ns)
-            if job_request.local_volume or job_request.pod_id in await service.rented_pod_ids():
-                reboot = InflightBackendCreate(
+            reboot = job_request.local_volume or job_request.pod_id in await service.rented_pod_ids()
+            # Register before claiming the command. A resumed create already has a counted record.
+            create = None
+            if reboot or job_request.pod_id not in self.resume_by_pod_id:
+                create = InflightBackendCreate(
                     miner_hotkey=job_request.miner_hotkey, executor_id=job_request.executor_id,
                     workload_kind=job_request.workload_kind, started_at_unix_seconds=accepted_ns // 1_000_000_000,
-                    create_id=f"reboot:{job_request.command_id}",
+                    create_id=f"reboot:{job_request.command_id}" if reboot else f"create:{job_request.command_id}",
                 )
-                await service.accept_create_dispatch(*args, reboot=reboot)
-            else:
-                await service.accept_create_dispatch(*args)
+            await service.accept_create_dispatch(job_request.pod_id, job_request.command_id, accepted_ns, create)
             return True
         except Exception as exc:
             logger.warning(
@@ -2000,7 +2008,7 @@ class ComputeClient:
                 if cached and cached.responses:
                     try:
                         reply = BaseValidatorResponse.parse(cached.responses[-1])
-                        if isinstance(reply, (ContainerCreated, FailedContainerRequest)) and reply.command_id == command_id:
+                        if _terminal_create_reply(reply) and reply.command_id == command_id:
                             reports.append((reply, create))
                             continue
                     except Exception:

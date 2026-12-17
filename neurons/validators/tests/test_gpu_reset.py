@@ -2376,7 +2376,8 @@ async def test_stop_and_gpu_outcomes_are_saved_before_start():
 
 
 @pytest.mark.asyncio
-async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path):
+@pytest.mark.parametrize("rename_ok", [True, False])
+async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, rename_ok):
     from dataclasses import replace
 
     def receipt(request):
@@ -2389,6 +2390,8 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path):
             if stop in cmd or cmd.startswith("if [ -f "):
                 # Execute only the receipt logic locally, substituting the daemon's result.
                 shell = cmd.replace(stop, "true")
+                if not rename_ok:
+                    shell = shell.replace("mv -f", "false")
                 result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
                 return make_command_result(result.returncode == 0, result.stdout, exit_code=result.returncode)
             return await super().run(cmd, **kwargs)
@@ -2398,8 +2401,8 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path):
     assert not await marker.confirmed(host)
     with pytest.raises(gpu_reset.asyncio.CancelledError):
         await _reset(host, stop_receipt=marker, save_progress=AsyncMock(side_effect=gpu_reset.asyncio.CancelledError))
-    assert await receipt("first").confirmed(host)
+    assert await receipt("first").confirmed(host) is rename_ok
     assert not await receipt("second").confirmed(host)
     assert subprocess.run(["sh", "-c", receipt("second").stop("false")]).returncode != 0
     assert not await receipt("second").confirmed(host)
-    assert await receipt("first").confirmed(host)
+    assert await receipt("first").confirmed(host) is rename_ok

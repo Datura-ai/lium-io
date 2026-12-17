@@ -1816,11 +1816,18 @@ async def test_interrupted_check_keeps_recorded_gpu_list():
 
 
 @pytest.mark.asyncio
-async def test_two_recent_resets_cover_their_own_missing_cards(context_factory):
+@pytest.mark.parametrize("legacy_writer", [False, True])
+async def test_two_recent_resets_cover_their_own_missing_cards(context_factory, legacy_writer):
+    from services.redis_service import GPU_RESET_RECENT_PREFIX, RecentGpuReset
     service = _redis_service()
     await _scored_on_all_eight(context_factory, service)
     await service.mark_gpu_reset_recent(RENTAL_OWNER, EXECUTOR, POD_ID, H200_UUIDS[:4], 60)
-    await service.mark_gpu_reset_recent(RENTAL_OWNER, EXECUTOR, "other", H200_UUIDS[4:], 60)
+    if legacy_writer:
+        mark = RecentGpuReset(pod_id="other", gpu_uuids=H200_UUIDS[4:])
+        await service.redis.set(f"{GPU_RESET_RECENT_PREFIX}:{RENTAL_OWNER}:{EXECUTOR}", mark.model_dump_json(), ex=60)
+    else:
+        await service.mark_gpu_reset_recent(RENTAL_OWNER, EXECUTOR, "other", H200_UUIDS[4:], 60)
+    assert len(await service.recent_gpu_resets(RENTAL_OWNER, EXECUTOR)) == 2
     assert await renter_gpu_reset_recent(service, RENTAL_OWNER, EXECUTOR, POD_ID)
     _, event, _, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
     assert event.reason_code == Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason

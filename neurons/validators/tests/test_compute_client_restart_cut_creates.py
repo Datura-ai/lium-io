@@ -23,6 +23,7 @@ from payload_models.payloads import (
     ContainerDeleteRequest,
     ExecutorRentFinishedRequest,
     FailedContainerRequest,
+    FailedContainerErrorCodes,
     WorkloadKind,
 )
 from protocol.vc_protocol.compute_requests import Response
@@ -102,7 +103,7 @@ async def test_a_create_cut_off_by_a_restart_is_reported_failed_and_its_pending_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["create", "accepted", "claimed", "before_send", "answered", "saved_success", "superseded"])
+@pytest.mark.parametrize("phase", ["create", "accepted", "claimed", "before_send", "answered", "progress", "saved_success", "superseded"])
 async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
     redis_service = _redis_service()
     if phase == "create":
@@ -112,13 +113,25 @@ async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
         old = _client(redis_service)
         assert await old._accept_create_dispatch(reboot, 1)
         await redis_service.add_pending_pod("miner-hk", "exec-1", "pod-1", command_id=reboot.command_id)
-        if phase == "answered":
+        if phase in ("answered", "progress"):
             old.lock = asyncio.Lock()
             old.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
             old.container_service.handle_container = AsyncMock(return_value=FailedContainerRequest(
-                pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", msg="original failure"
+                pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", msg="original failure",
+                error_code=FailedContainerErrorCodes.RentingInProgress if phase == "progress" else None,
             ))
             await old.miner_driver(reboot)
+            if phase == "progress":
+                old.ws = object()
+                old.send_model = AsyncMock()
+                [progress] = old.message_queue
+                old.message_queue = OutgoingMessages()
+                old.message_queue.append(progress)
+                sender = asyncio.create_task(old.handle_send_messages())
+                await asyncio.sleep(0.01)
+                sender.cancel()
+                old.send_model.assert_awaited_once()
+                assert await redis_service.inflight_backend_creates()
         if phase == "superseded":
             await redis_service.accept_create_dispatch("pod-1", "newer", 2)
         if phase in ("claimed", "before_send", "saved_success"):
@@ -156,6 +169,8 @@ async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
         assert reply.command_id == reboot.command_id
         if phase == "answered":
             assert reply.msg == "original failure"
+        if phase == "progress":
+            assert reply.failure_step == CREATE_CUT_OFF_BY_RESTART_STEP
         assert await redis_service.inflight_backend_creates()
 
     sender = asyncio.create_task(client.handle_send_messages())
@@ -1449,11 +1464,11 @@ async def test_a_redelivered_create_keeps_its_first_acceptance_time(
     real_accept = redis_service.accept_create_dispatch
     fail = {"cmd-a": 1 if redelivery_records else 2}
 
-    async def flaky_accept(pod_id, command_id, accepted_ns):
+    async def flaky_accept(pod_id, command_id, accepted_ns, create):
         if fail.get(command_id):
             fail[command_id] -= 1
             raise redis.exceptions.ConnectionError("down")
-        await real_accept(pod_id, command_id, accepted_ns)
+        await real_accept(pod_id, command_id, accepted_ns, create)
 
     monkeypatch.setattr(redis_service, "accept_create_dispatch", flaky_accept)
     monkeypatch.setattr("clients.compute_client.CREATE_DISPATCH_RECORD_RETRY_DELAYS", (0,) * 6)
@@ -1471,6 +1486,20 @@ async def test_a_redelivered_create_keeps_its_first_acceptance_time(
 
     assert await redis_service.current_create_dispatch("pod-1") == "cmd-b"
     assert client.unrecorded_create_acceptances == {}
+
+@pytest.mark.asyncio
+async def test_create_accepted_before_losing_lead_is_reported_for_resume():
+    redis_service = _redis_service()
+    old = _client(redis_service)
+    request = _create_request()
+    await redis_service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "new-leader")
+    await old.handle_message(request.model_dump_json())
+    await (await old.miner_drivers.get())
+    new = _client(redis_service)
+    await new.fail_creates_cut_off_by_restart()
+    assert new.resumed_creates_report.pod_ids == [request.pod_id]
+    assert not new.message_queue
+
 
 @pytest.mark.asyncio
 async def test_the_receive_loop_records_each_create_as_the_pods_current_dispatch() -> None:
