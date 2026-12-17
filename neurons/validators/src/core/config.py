@@ -639,9 +639,8 @@ class Settings(BaseSettings):
     # the host's Docker root - the wait every `docker run` pays while a tenant's dirty pages sit on that filesystem
     # - and reads the Docker-root disk and host Dirty around it (services/task/host_disk.py). CHECK_ENABLED takes
     # the reading and logs it (the backend's specs.disk_pressure comes from liumd's machine specs, DAH-8401).
-    # ENFORCEMENT additionally lets a node
-    # rented by someone else, or running our filler, keep its last verified ports and sysbox instead of a port
-    # check into the stall (DISK_PRESSURE_MAX_DEFERRALS cycles in a row at most; the rental probe rents nothing on
+    # ENFORCEMENT additionally lets a node rented by someone else, or running our filler, keep its last verified
+    # ports and sysbox instead of a port check into the stall (DISK_PRESSURE_MAX_DEFERRALS cycles in a row at most; the rental probe rents nothing on
     # such a cycle), and leaves out the rented-throughput probe container under pressure (a probe that runs under
     # it judges no disk side). Shadow by default: a week of readings decides the flip.
     DISK_PRESSURE_CHECK_ENABLED: bool = Field(env="DISK_PRESSURE_CHECK_ENABLED", default=True)
