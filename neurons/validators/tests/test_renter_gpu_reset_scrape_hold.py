@@ -1856,8 +1856,10 @@ async def test_reset_progress_lasts_until_delete_and_cannot_be_recreated_by_a_la
     await service.save_reset_progress("op", "[]")
     assert await service.get("reset_progress:op") is None
 
+
 @pytest.mark.asyncio
-async def test_interrupted_reset_keeps_the_mark_until_the_stop_receipt_can_be_read():
+@pytest.mark.parametrize("saved_command", ["reset", "other", None])
+async def test_interrupted_reset_needs_a_host_receipt_only_without_matching_progress(saved_command):
     service = _redis_service()
     await _reset_in_progress(service)
     connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
@@ -1867,8 +1869,13 @@ async def test_interrupted_reset_keeps_the_mark_until_the_stop_receipt_can_be_re
             AsyncMock(return_value=False), service=service, command_id="reset", return_value=connection
         )
 
-    with patch("services.docker_service.ResetStopReceipt.confirmed", AsyncMock(side_effect=[TimeoutError, True])):
-        assert await check() is None
-        assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+    if saved_command:
+        await service.set(f"reset_progress:{saved_command}", "[]")
+    receipt = AsyncMock(side_effect=[TimeoutError, True])
+    with patch("services.docker_service.ResetStopReceipt.confirmed", receipt):
+        if saved_command != "reset":
+            assert await check() is None
+            assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
         assert await check() == ResetRunCheck(container_running=False, stopped_by_reset=True)
         assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+        assert receipt.await_count == (0 if saved_command == "reset" else 2)

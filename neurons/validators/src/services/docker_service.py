@@ -18186,10 +18186,11 @@ class DockerService:
                     return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
             stopped = False
             if payload.command_id:
-                receipt = ResetStopReceipt.for_reset(
+                # Even an empty outcome list confirms this stop. Only earlier interruptions need the host receipt.
+                progress = await self.redis_service.get(f"reset_progress:{payload.command_id}")
+                stopped = progress is not None or await ResetStopReceipt.for_reset(
                     payload.container_name, payload.pod_id, payload.request_id, payload.command_id
-                )
-                stopped = await receipt.confirmed(runner)
+                ).confirmed(runner)
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
             # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
             try:
