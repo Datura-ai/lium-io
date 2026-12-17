@@ -12461,17 +12461,17 @@ class DockerService:
         try:
             if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
                 return
-            await ssh_client.run(
+            await _run_with_host_timeout(
+                ssh_client,
                 f"/usr/bin/docker image rm {shlex.quote(image_tag)} 2>/dev/null || true",
-                check=False,
-                timeout=setup_timeout_s,
+                setup_timeout_s,
             )
             if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
                 return
-            await ssh_client.run(
+            await _run_with_host_timeout(
+                ssh_client,
                 f"/usr/bin/rm -rf {shlex.quote(scratch_dir)}",
-                check=False,
-                timeout=setup_timeout_s,
+                setup_timeout_s,
             )
         except Exception as exc:  # noqa: BLE001 — best-effort
             logger.warning(
