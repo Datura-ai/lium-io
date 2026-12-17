@@ -16,8 +16,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from payload_models.payloads import ContainerCreated, FailedContainerErrorCodes, FailedContainerRequest
 from test_dah2740_edit_park_then_swap import (  # noqa: F401 — _parked_at is the autouse fixed park time
+    _answer_parked_gpus,
     _docker,
     _edit_payload,
+    _gpu_request,
     _kept,
     _parked_at,
     _pod_name,
@@ -590,3 +592,27 @@ async def test_delete_during_first_commit_removes_the_late_image(svc, monkeypatc
     assert result.failure_step == "cancelled_by_delete"
     assert not images
     assert ssh.commands.index("/usr/bin/docker image rm sha256:late") > ssh.commands.index(_docker(ssh.commands, "commit")[0])
+
+@pytest.mark.parametrize("assigned", ["GPU-old", "GPU-new"])
+@pytest.mark.asyncio
+async def test_size_timeout_restores_only_still_assigned_cards(svc, monkeypatch, assigned):
+    payload = _edit_payload(keep_container_layer=True, gpu_uuids=[assigned])
+    ssh = _ssh_recording(after_undo="down")
+    _answer_parked_gpus(ssh, _gpu_request(["GPU-old"]), entries=2, host_rows=["GPU-old", "GPU-new"])
+    answer = ssh.run.side_effect
+
+    def timeout_size(cmd, *args, **kwargs):
+        if cmd.startswith("/usr/bin/docker inspect --size"):
+            return _ssh_result(exit_status=124)
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = timeout_size
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    result = await _run(svc, payload)
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "keep_container_layer"
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+    assert f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}" in ssh.commands
+    assert not _docker(ssh.commands, "rm -fv id-")
+    assert svc._bring_up_existing_container.await_count == int(assigned == "GPU-old")

@@ -2600,6 +2600,7 @@ class _EditSwap:
         self.copied_to_kept = False
         # commit_parked read the parked container's cards and not all of them are the pod's now: an undo cannot start it
         self.parked_cards_moved = False
+        self.keep_layer_gpu_uuids: set[str] | None = None
         # the overlay upper dir the last layer read used
         self._upper_dir: str | None = None
         # the plaintext path was mounted when parked (None: unknown); a failed edit restores that, kept or not
@@ -2811,6 +2812,8 @@ class _EditSwap:
         def refused(reason: str) -> Exception:
             return _KeepLayerRefused(f"[keep_container_layer] {reason}; the pod was not recreated")
 
+        # Save the assignment before the size read, which can time out before returning DeviceIDs.
+        self.keep_layer_gpu_uuids = set(pod_gpu_uuids)
         parked = shlex.quote(self.parked_id)
         fmt = shlex.quote(
             f'{{{{index .Config.Labels "{LIUM_REQUEST_IMAGE_LABEL}"}}}}|{{{{.Config.Image}}}}|{{{{.SizeRw}}}}|'
@@ -2825,7 +2828,7 @@ class _EditSwap:
             labelled, run_image, written, earlier, layer_pod, cards = (read.stdout or "").strip().split("|")
             # an undo starts the parked container on its own cards: once any of them is no longer the pod's, it cannot
             parked_cards = {card for card in cards.split(",") if card}
-            self.parked_cards_moved = bool(parked_cards) and not parked_cards <= set(pod_gpu_uuids)
+            self.parked_cards_moved = bool(parked_cards) and not parked_cards <= self.keep_layer_gpu_uuids
             # the bytes label counts only on this pod's own commit; it must be a whole, non-negative byte count
             earlier = (earlier if layer_pod == pod_id else "") or "0"
             if not (earlier.isascii() and earlier.isdigit()):
@@ -3190,6 +3193,9 @@ class _EditSwap:
             requested = container_gpu_uuids(json.loads((inspected.stdout or "").strip() or "null"), [])
             if not requested:
                 return False
+            if self.keep_layer_gpu_uuids is not None and not set(requested) <= self.keep_layer_gpu_uuids:
+                self.parked_cards_moved = True
+                return True
             listed = await self._run(COUNTED_HOST_GPU_LIST_CMD)
         except Exception:  # noqa: BLE001 — unknown keeps the start the undo always attempted
             return False
@@ -3269,10 +3275,16 @@ class _EditSwap:
             error = f"docker rename: {(renamed.stderr or '').strip()}"
         elif not start:
             # a kept one stays stopped under its kept name, out of every sweep
-            self.undo_error = "not started: the pod's GPUs are no longer on the node"
+            self.undo_error = (
+                "not started: parked GPUs no longer assigned"
+                if self.parked_cards_moved
+                else "not started: the pod's GPUs are no longer on the node"
+            )
             logger.warning(
                 _m(
-                    "Edit failed; restore skipped: pod GPUs no longer on node",
+                    "Edit failed; restore skipped: parked GPUs no longer assigned"
+                    if self.parked_cards_moved
+                    else "Edit failed; restore skipped: pod GPUs no longer on node",
                     extra=get_extra_info({**self.default_extra, "parked": self.parked_name, "restored": False}),
                 )
             )
