@@ -4,10 +4,12 @@
 # A tenant that writes faster than the disk fills the kernel's write queue in RAM. By default the queue
 # can grow to 20 % of RAM (hundreds of GB on a 2-4 TB node), and each container start or removal on the
 # node waits until that queue is on disk. Tests on 1-1.5 TB hosts: queue 101-180 GB -> 1.4 GB, Docker
-# wait 92-131 s -> 10-13 s, same write speed. Two limits, both sized by the measured disk speed:
-#   node:     vm.dirty_bytes = 10 s of disk speed, 1 GB .. min(10 % of RAM, 32 GB); background = half
-#   per-disk: strict_limit + max_bytes on the Docker-root disk = 2 s of disk speed, 256 MB .. min(2 GB, node / 2)
-# The per-disk limit is set only on ext4, or on XFS with kernel 6.16+: on Ubuntu 6.8 + XFS it stops writes.
+# wait 92-131 s -> 7-13 s. One of two limits, sized by the measured disk speed:
+#   per-disk: strict_limit + max_bytes on the Docker-root disk = 2 s of disk speed, 256 MB .. min(2 GB, node / 2).
+#             Only on ext4, or on XFS with kernel 6.16+: on Ubuntu 6.8 + XFS it stops writes.
+#   node:     vm.dirty_bytes = 10 s of disk speed, 1 GB .. min(10 % of RAM, 32 GB); background = half.
+#             Only where the per-disk limit cannot be set: it also slows pod volume writes 3x,
+#             and Docker does not wait for those (direct-I/O loop volumes).
 # A lower limit that the provider set is kept. The values reset at reboot; the executor sets them again at start.
 #
 # Fail-open: a failure logs a warning and the host keeps its current setting.
@@ -82,19 +84,7 @@ node_mb=$(clamp $((mb_per_s * 10)) 1000 "$(min $((ram_bytes / MB / 10)) 32000)")
 disk_mb=$(clamp $((mb_per_s * 2)) 256 "$(min 2000 $((node_mb / 2)))")
 read -r node_ours disk_ours 2>/dev/null < "$MARK"
 
-# node limit: keep the provider's own limit when it is lower (dirty_bytes 0 means the ratio of RAM is in force)
-node_target=$((node_mb * MB)) node_written=- disk_written=-
-node_effective=$node_now
-[ "$node_now" -eq 0 ] && node_effective=$((ratio * ram_bytes / 100))
-if [ "$node_now" != "${node_ours:-}" ] && [ "$node_effective" -le "$node_target" ]; then
-    log "the host's own node limit ${node_effective} B is lower; kept"
-    node_target=$node_now
-elif echo "$node_target" > "$VM/dirty_bytes" && echo $((node_target / 2)) > "$VM/dirty_background_bytes"; then
-    node_written=$(cat "$VM/dirty_bytes")
-else
-    log "write to $VM failed"
-    exit 1
-fi
+node_written=${node_ours:--} disk_written=${disk_ours:--}
 
 # per-disk limit: only where it is safe, and not over a stricter one the provider set
 disk_target=0
@@ -115,6 +105,24 @@ if [ "$safe" = 1 ] && [ -n "$bdi" ]; then
     else
         log "write to $bdi failed"
         disk_target=0
+    fi
+fi
+
+# node limit: only without a per-disk limit; keep the provider's own limit when it is lower
+# (dirty_bytes 0 means the ratio of RAM is in force)
+node_target=$node_now
+if [ "$disk_target" = 0 ]; then
+    node_target=$((node_mb * MB))
+    node_effective=$node_now
+    [ "$node_now" -eq 0 ] && node_effective=$((ratio * ram_bytes / 100))
+    if [ "$node_now" != "${node_ours:-}" ] && [ "$node_effective" -le "$node_target" ]; then
+        log "the host's own node limit ${node_effective} B is lower; kept"
+        node_target=$node_now
+    elif echo "$node_target" > "$VM/dirty_bytes" && echo $((node_target / 2)) > "$VM/dirty_background_bytes"; then
+        node_written=$(cat "$VM/dirty_bytes")
+    else
+        log "write to $VM failed"
+        exit 1
     fi
 fi
 

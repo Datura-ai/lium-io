@@ -92,18 +92,20 @@ def run(
     )
 
 
-def test_ext4_gets_the_node_and_the_disk_limit_from_the_disk_speed(root: Path) -> None:
+def test_ext4_gets_the_disk_limit_only(root: Path) -> None:
+    # a node limit would also slow pod volume writes 3x, and Docker does not wait for those
     completed = run(root, mb_per_s=1000)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert node_limit(root) == (10 * GB, 5 * GB)
+    assert node_limit(root) == (0, 0)
     assert disk_limit(root) == (1, 2 * GB)
     assert "[dirty-limit] set" in completed.stdout
 
 
-def test_xfs_on_kernel_6_16_or_newer_gets_both_limits(root: Path) -> None:
+def test_xfs_on_kernel_6_16_or_newer_gets_the_disk_limit_only(root: Path) -> None:
     run(root, fs="xfs", kernel="7.0.0-1021-aws")
 
+    assert node_limit(root) == (0, 0)
     assert disk_limit(root) == (1, 2 * GB)
 
 
@@ -144,9 +146,10 @@ def test_limits_are_kept_between_their_floors_and_ceilings(
     set_ram_gb(root, ram_gb)
 
     run(root, mb_per_s=mb_per_s)
-
-    assert node_limit(root)[0] == node
     assert disk_limit(root)[1] == disk
+
+    run(root, mb_per_s=mb_per_s, fs="btrfs")
+    assert node_limit(root)[0] == node
 
 
 def test_a_lower_limit_that_the_provider_set_is_kept(root: Path) -> None:
@@ -156,15 +159,16 @@ def test_a_lower_limit_that_the_provider_set_is_kept(root: Path) -> None:
     (root / f"sys/class/bdi/{DISK}/max_bytes").write_text(f"{512 * MB}\n")
 
     run(root, mb_per_s=1000)
-
-    assert node_limit(root) == (4 * GB, 1 * GB)
     assert disk_limit(root) == (1, 512 * MB)
+
+    run(root, mb_per_s=1000, fs="btrfs")
+    assert node_limit(root) == (4 * GB, 1 * GB)
 
 
 def test_a_higher_limit_that_the_provider_set_is_lowered(root: Path) -> None:
     (root / "proc/sys/vm/dirty_bytes").write_text(f"{100 * GB}\n")
 
-    run(root, mb_per_s=1000)
+    run(root, mb_per_s=1000, fs="btrfs")
 
     assert node_limit(root) == (10 * GB, 5 * GB)
 
@@ -175,16 +179,19 @@ def test_a_low_ratio_that_the_provider_set_is_kept(root: Path) -> None:
         "2\n"
     )  # 2 % of 64 GB is less than the 6.4 GB target
 
-    run(root, mb_per_s=1000)
+    run(root, mb_per_s=1000, fs="btrfs")
 
     assert node_limit(root) == (0, 0)
 
 
 def test_our_own_limit_from_an_earlier_start_is_replaced(root: Path) -> None:
     run(root, mb_per_s=100)
+    run(root, mb_per_s=100, fs="btrfs")
+    assert disk_limit(root) == (1, 256 * MB)
     assert node_limit(root)[0] == 1 * GB
 
     run(root, mb_per_s=1000)
+    run(root, mb_per_s=1000, fs="btrfs")
 
     assert node_limit(root) == (10 * GB, 5 * GB)
     assert disk_limit(root) == (1, 2 * GB)
@@ -218,7 +225,7 @@ def test_a_kept_provider_limit_stays_kept_on_the_next_start(root: Path) -> None:
     set_ram_gb(root, 64)
     (root / "proc/sys/vm/dirty_ratio").write_text("2\n")
 
-    run(root, mb_per_s=1000)
-    run(root, mb_per_s=1000)
+    run(root, mb_per_s=1000, fs="btrfs")
+    run(root, mb_per_s=1000, fs="btrfs")
 
     assert node_limit(root) == (0, 0)
