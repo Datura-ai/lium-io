@@ -263,6 +263,7 @@ from services.rental_docker_sdk import (
     DriverVolumeMount,
     PortBinding,
     rental_network_for,
+    HostDockerUnresponsive,
     RentalDockerConnectionError,
     RentalDockerContainerRestartingError,
     RentalDockerOperationError,
@@ -648,6 +649,10 @@ HOST_READ_GPU_COUNT_STEP = "host_read_gpu_count"
 HOST_MEMORY_GUARD_STEP = "host_memory_guard"
 # each fail-closed host read, on the validator side: its open, then its command
 _HOST_READ_TIMEOUT_SECONDS = 15
+# a create whose host dockerd gives no answer (HostDockerUnresponsive: its version request at the Docker SDK connect, or
+# `docker version` once a filler's rm timed out) fails here at once as the host's fault, instead of waiting on it
+HOST_DOCKER_UNRESPONSIVE_STEP = "host_docker_unresponsive"
+HOST_DOCKER_LIVENESS_COMMAND = "docker version --format '{{.Server.Version}}'"
 # DAH-5260: `docker volume rm` of the 1561 GB kimi-k3 cache unlinks ~1.5 TB; ext4 frees ~180 GB/s of
 # extents (22 GB in 0.12 s measured), so ~10 s. The bound only stops a wedged dockerd holding the create.
 CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS = 600
@@ -1349,7 +1354,7 @@ def volume_step_detail(exc: BaseException) -> str | None:
 # advertises is gone. Such a failure stands like a failed rental probe, so the node scores 0 until a
 # probe on it passes instead of going to the next renter. docker_run is left out: runc echoes the
 # renter's command in its start error, so no text there is the node's alone.
-_HOST_FAULT_CREATE_STEPS = frozenset({"volume_creation", "gpu_flags"})
+_HOST_FAULT_CREATE_STEPS = frozenset({"volume_creation", "gpu_flags", HOST_DOCKER_UNRESPONSIVE_STEP})
 # rental_probe.STEP_CONTAINER_START: the stamp reads as that probe step failing at the create step
 _RENTAL_PROBE_CONTAINER_START_STEP = "container_start"
 
@@ -4160,6 +4165,10 @@ async def _with_own_duration(
     return AnswerWithOwnDuration(answer, ProfilerStep.since(step_name, started_ms))
 
 
+class SshChannelOpenTimeout(TimeoutError):
+    """The SSH channel did not open in time. No command response was awaited."""
+
+
 class SshSessionMayStillBeTakenError(Exception):
     """A timed-out channel whose open or close was not confirmed in time may still hold the host's
     only SSH session (MaxSessions=1): no further command goes on this connection, the rent fails."""
@@ -4209,7 +4218,7 @@ async def _run_closing_channel_on_timeout(
             ) from None
         if opening.exception() is None:
             await _close_channel_within(opening.result(), timeout)
-        raise
+        raise SshChannelOpenTimeout("SSH channel setup timed out") from None
     try:
         async with asyncio.timeout(timeout):
             return await process.wait()
@@ -5935,6 +5944,27 @@ class DockerService:
             want = min(want, host_room)
         return want
 
+    @staticmethod
+    async def _require_host_docker_answers(ssh_client) -> None:
+        """Raise HostDockerUnresponsive unless the host's dockerd answers `docker version` within the stuck-filler
+        probe's own bound, _STUCK_FILLER_PROBE_TIMEOUT_SECONDS (asked only once a filler's rm timed out).
+
+        The host bounds docker version before the validator channel deadline."""
+        try:
+            res = await _run_with_host_timeout(
+                ssh_client, HOST_DOCKER_LIVENESS_COMMAND, _STUCK_FILLER_PROBE_TIMEOUT_SECONDS
+            )
+        except SshChannelOpenTimeout:
+            raise
+        except asyncio.TimeoutError:
+            # only a read unanswered on a live session is dockerd's; a lost connection or refused channel propagates
+            raise HostDockerUnresponsive(
+                f"the host's Docker daemon did not answer within {_STUCK_FILLER_PROBE_TIMEOUT_SECONDS} s; "
+                "failing the create instead of waiting on it"
+            ) from None
+        if getattr(res, "exit_status", 1) != 0 or not (getattr(res, "stdout", None) or "").strip():
+            raise HostDockerUnresponsive("the host's Docker daemon is not running or did not answer `docker version`")
+
     async def _read_host_pid_max(self, ssh_client) -> int | None:
         """The executor host's kernel.pid_max, read before `docker run`, or None when unreadable.
 
@@ -7557,6 +7587,11 @@ class DockerService:
         error = (
             f"[clean_existing_containers] docker rm -fv of filler {fillers} did not finish in time"
         )
+        # a daemon that no longer answers will not finish the rm: fail now as the host's fault, not at the deadline
+        try:
+            await self._require_host_docker_answers(ssh_client)
+        except (asyncssh.Error, OSError, SshSessionMayStillBeTakenError):
+            pass  # a lost connection or no channel says nothing about dockerd: the probe and re-list below decide
         try:
             # asyncssh's timeout= bounds only the command, not its channel open
             async with asyncio.timeout(_STUCK_FILLER_PROBE_TIMEOUT_SECONDS):
@@ -14622,6 +14657,8 @@ class DockerService:
                 current_step = "customer_create_in_flight"
             elif isinstance(e, _FillerRemovalStuck):
                 current_step = FILLER_REMOVAL_STUCK_STEP
+            elif isinstance(e, HostDockerUnresponsive):
+                current_step = HOST_DOCKER_UNRESPONSIVE_STEP
             # `error_class` (e.g. `port_collision`: dockerd could not bind the pod's host port)
             # rides in the event's detail next to the stage so the backend can count the class
             error_class = rental_docker_error_class(e) or port_collision_error_class(e)
