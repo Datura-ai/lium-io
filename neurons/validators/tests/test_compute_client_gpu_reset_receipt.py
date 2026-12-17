@@ -728,3 +728,19 @@ async def test_unconfirmed_stop_uses_fresh_checks_before_publishing(client, monk
     await client.miner_driver(reset())
     assert client.message_queue == [answer, answer]
     assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_confirmed_restart_publishes_failure_without_another_check(client):
+    service = client.container_service.redis_service
+    await service.set("reset_stop_pending:reset", "1")
+    answer = PodGpuResetResult(**POD, request_id="reset", ok=False, pod_stopped=None, container_restarted=True)
+    client.container_service.handle_container.return_value = answer
+    try:
+        await client.miner_driver(reset())
+        await client.miner_driver(reset())
+        assert client.message_queue == [answer, answer]
+        assert not client.interrupted_reset_checks
+        client.container_service.handle_container.assert_awaited_once()
+    finally:
+        stop_checks(client)

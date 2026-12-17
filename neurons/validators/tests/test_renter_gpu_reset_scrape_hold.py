@@ -1848,14 +1848,18 @@ async def test_two_recent_resets_cover_their_own_missing_cards(context_factory, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mount", [1, None])
 async def test_only_confirmed_missing_mount_queues_fenced_stop(mount):
-    docker = _reset_service(_redis_service())
+    service = _redis_service()
+    await service.set("reset_progress:reset", "[]")
+    docker = _reset_service(service)
     docker.rental_docker_client_factory = MagicMock()
     client = docker.rental_docker_client_factory.connect.return_value.__aenter__.return_value
     client.container_identity = AsyncMock(return_value="id@started")
     docker._mark_half_started_stop_pending = AsyncMock()
     docker._stop_half_started_container_later = MagicMock()
     connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
-    assert await _check_interrupted(AsyncMock(return_value=True), mount=mount, docker=docker, return_value=connection) is None
+    assert await _check_interrupted(
+        AsyncMock(return_value=True), mount=mount, docker=docker, command_id="reset", return_value=connection
+    ) is None
     if mount == 1:
         assert docker._mark_half_started_stop_pending.await_args.args[2][1] == "id@started"
         docker._stop_half_started_container_later.assert_called_once()
@@ -1904,3 +1908,25 @@ async def test_interrupted_reset_needs_a_host_receipt_only_without_matching_prog
         assert await check() == ResetRunCheck(container_running=False, stopped_by_reset=True)
         assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
         assert receipt.await_count == (0 if saved_command == "reset" else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_pending_stop_needs_matching_evidence_before_recovery_cleanup(confirmed):
+    service = _redis_service()
+    await service.set("reset_stop_pending:reset", "1")
+    await service.set("reset_progress:other", "[]")
+    docker = _reset_service(service)
+    docker.rental_docker_client_factory = MagicMock()
+    client = docker.rental_docker_client_factory.connect.return_value.__aenter__.return_value
+    client.container_identity = AsyncMock(return_value="id@started")
+    docker._mark_half_started_stop_pending = AsyncMock()
+    docker._stop_half_started_container_later = MagicMock()
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    with patch("services.docker_service.ResetStopReceipt.confirmed", AsyncMock(return_value=confirmed)):
+        result = await _check_interrupted(
+            AsyncMock(return_value=True), mount=1, docker=docker, command_id="reset", return_value=connection
+        )
+    assert docker._mark_half_started_stop_pending.await_count == int(confirmed)
+    assert docker._stop_half_started_container_later.call_count == int(confirmed)
+    assert result is None  # never report a restart without a verified mount

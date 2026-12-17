@@ -1368,7 +1368,7 @@ class ComputeClient:
                 # It opens a fresh trusted connection and never repeats the reset.
                 pending = (
                     held and isinstance(held[-1], PodGpuResetResult)
-                    and not held[-1].ok and held[-1].pod_stopped is None
+                    and not held[-1].ok and not held[-1].container_restarted and held[-1].pod_stopped is None
                     and await self._until_stored(
                         f"check pending stop {command_id}", lambda: redis_service.get(f"reset_stop_pending:{command_id}")
                     )

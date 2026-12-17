@@ -18212,12 +18212,21 @@ class DockerService:
             running = await interrupted_reset_state(runner, payload.container_name, payload.gpu_uuids)
             if running is None:
                 return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
+            stopped = False
+            if payload.command_id:
+                # Even an empty outcome list confirms this stop. Only earlier interruptions need the host receipt.
+                progress = await self.redis_service.get(f"reset_progress:{payload.command_id}")
+                stopped = progress is not None or await ResetStopReceipt.for_reset(
+                    payload.container_name, payload.pod_id, payload.request_id, payload.command_id
+                ).confirmed(runner)
+            # A pending mark alone does not establish that this reset stopped
+            # the container. Only a matching stop can own a partial restart.
             # a run cut off between its start and its remount leaves the pod up without its encrypted mount: never
             # answered as restarted; the start's pending half-started stop puts it down and the next check reads that
             if running:
                 path = payload.local_volume_path or ""
                 mount = await self._holds_its_encrypted_mount(executor_info, private_key, payload.container_name, path)
-                if mount == 1:
+                if mount == 1 and stopped:
                     async with self.rental_docker_client_factory.connect(
                         executor_info=executor_info, private_key=private_key
                     ) as client:
@@ -18230,13 +18239,6 @@ class DockerService:
                         )
                 if mount not in (0, 2):
                     return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
-            stopped = False
-            if payload.command_id:
-                # Even an empty outcome list confirms this stop. Only earlier interruptions need the host receipt.
-                progress = await self.redis_service.get(f"reset_progress:{payload.command_id}")
-                stopped = progress is not None or await ResetStopReceipt.for_reset(
-                    payload.container_name, payload.pod_id, payload.request_id, payload.command_id
-                ).confirmed(runner)
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
             # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
             try:
