@@ -163,8 +163,8 @@ def test_release_pr_passes(repo: Path, bump: str) -> None:
 
 
 def test_a_release_that_keeps_the_base_version_fails(repo: Path) -> None:
-    """a release rebased onto another release and resolved to the base's version deletes fragments but names no new wire:
-    it reads as a withdrawal that leaves the wire changed"""
+    """a release rebased onto another release and resolved to the base's version deletes fragments but names no new
+    wire: it reads as a withdrawal that leaves the wire changed"""
     tag_released(repo)
     change_wire(repo)
     fragment(repo, "new-field", "minor")
@@ -303,7 +303,8 @@ def test_a_withdrawal_that_leaves_another_fragment_of_its_base_fails(repo: Path)
     commit(repo, "two unreleased changes")
     (repo / "lium_protocol/changes/new-field.md").unlink()
     result = check(repo)
-    assert result.returncode == 1 and "must take every fragment on its base" in result.stdout and "kept.md" in result.stdout
+    assert result.returncode == 1 and "must take every fragment on its base" in result.stdout
+    assert "kept.md" in result.stdout
 
 
 def test_a_withdrawal_that_adds_a_fragment_fails(repo: Path) -> None:

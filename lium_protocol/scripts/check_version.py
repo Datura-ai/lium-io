@@ -79,7 +79,9 @@ def withdrawal_problems(base: str, version_at_head: str, new_fragments: list[str
         return [*found, f"tag {tag} is not fetched: a withdrawal is checked against the released wire"]
     wire = changed_wire_lines(tag, "HEAD")
     if wire:
-        found.append(f"a PR that withdraws a fragment must bring the wire back to {tag}, and it differs ({wire[0][:80]!r}…)")
+        found.append(
+            f"a PR that withdraws a fragment must bring the wire back to {tag}, and it differs ({wire[0][:80]!r}…)"
+        )
     return found
 
 
