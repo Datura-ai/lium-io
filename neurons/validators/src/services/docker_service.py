@@ -3079,6 +3079,7 @@ class _InflightCreate:
     # A retried rent can put a second create on the same pod while the first still runs, so the
     # entry outlives any single one of them and only the last to leave clears it.
     running: int = 0
+    attempts: Counter[object] = field(default_factory=Counter)
     cancelled_by_delete: bool = False
     # attempts in their run step, which removes its own container after a delete (`removes_own_container`)
     removing_own: int = 0
@@ -3142,7 +3143,7 @@ class _InflightCreateRegistry:
                 del self._start_watches[key]
 
     @contextlib.contextmanager
-    def track(self, pod_id: str, executor: ExecutorKey) -> Iterator[None]:
+    def track(self, pod_id: str, executor: ExecutorKey, command_id: str | None = None) -> Iterator[None]:
         held = self._held.get()
         if held.get(pod_id) == executor:
             yield
@@ -3153,12 +3154,17 @@ class _InflightCreateRegistry:
             started.append(True)
         create = self._creates.setdefault(key, _InflightCreate())
         create.running += 1
+        attempt = command_id or object()
+        create.attempts[attempt] += 1
         create.settle()
         try:
             yield
         finally:
             self._held.reset(token)
             create.running -= 1
+            create.attempts[attempt] -= 1
+            if not create.attempts[attempt]:
+                del create.attempts[attempt]
             if create.running <= 0:
                 self._creates.pop(key, None)
             create.settle()
@@ -3210,7 +3216,8 @@ class _InflightCreateRegistry:
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
-        return sum(create.running for create in self._matching(pod_id, executor)) == 1
+        # Every delivery stays cancellable, but resends share the original attempt's artifacts.
+        return sum(len(create.attempts) for create in self._matching(pod_id, executor)) == 1
 
     async def wait_until_done(self, pod_id: str, timeout: float, executor: ExecutorKey | None = None) -> bool:
         """Wait for the create(s) on this pod to leave, or to be in the run step that removes its own container

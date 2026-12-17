@@ -1838,8 +1838,17 @@ class RedisService:
 
     async def recent_gpu_resets(self, miner_hotkey: str, executor_id: str) -> list[RecentGpuReset]:
         key = f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}:window"
-        values = await self.redis.zrangebyscore(key, f"({time.time()}", "+inf")
-        marks = [RecentGpuReset.model_validate_json(value) for value in values]
+        marks = []
+        try:
+            values = await self.redis.zrangebyscore(key, f"({time.time()}", "+inf")
+        except (redis.exceptions.RedisError, TimeoutError, ConnectionError):
+            logger.warning("GPU reset window unavailable, checking legacy mark", exc_info=True)
+        else:
+            for value in values:
+                try:
+                    marks.append(RecentGpuReset.model_validate_json(value))
+                except ValidationError:
+                    logger.warning("Skipping malformed GPU reset window entry")
         try:
             legacy = await self.gpu_reset_recent(miner_hotkey, executor_id)
         except (redis.exceptions.RedisError, TimeoutError, ConnectionError):

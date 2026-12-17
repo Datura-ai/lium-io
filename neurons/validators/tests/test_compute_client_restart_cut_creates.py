@@ -2296,3 +2296,53 @@ async def test_the_drain_waits_for_a_delayed_hand_back_write() -> None:
 
     assert "pod-1" in await redis_service.inflight_backend_creates()  # written before the exit
     await receiving
+
+
+@pytest.mark.asyncio
+async def test_duplicate_preclaim_is_cancellable_but_not_a_distinct_create():
+    from services.docker_service import inflight_creates
+
+    client = _client(_redis_service())
+    request = _create_request()
+    executor = ("miner-hk", "exec-1")
+    release = asyncio.Event()
+    entered = asyncio.Queue()
+
+    async def waiting(req):
+        entered.put_nowait(req.command_id)
+        await release.wait()
+
+    client._run_backend_command = waiting
+    tasks = []
+    try:
+        for command, only in [("one", True), ("one", True), ("two", False)]:
+            tasks.append(asyncio.create_task(client.miner_driver(request.model_copy(update={"command_id": command}))))
+            assert await asyncio.wait_for(entered.get(), 2) == command
+            assert inflight_creates.is_only_create(request.pod_id) is only
+        assert inflight_creates.cancel(request.pod_id, executor)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert not inflight_creates.is_running(request.pod_id)
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_retires_only_matching_accepted_create():
+    service = _redis_service()
+    client = _client(service)
+    client.lock = asyncio.Lock()
+    client.message_queue = OutgoingMessages()
+    client.ws = object()
+    client.send_model = AsyncMock()
+    for create_id in ("create:cmd-1", "create:other"):
+        await service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER, create_id)
+    client.message_queue.append(FailedContainerRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", command_id="cmd-1", msg="claim failed"
+    ))
+    sender = asyncio.create_task(client.handle_send_messages())
+    try:
+        assert await _settle(lambda: _sent_and_settled(client))
+        assert _create_ids(await service.inflight_backend_creates(), "pod-1") == ["create:other"]
+    finally:
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)

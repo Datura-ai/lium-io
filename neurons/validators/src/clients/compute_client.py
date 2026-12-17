@@ -775,6 +775,9 @@ class ComputeClient:
                         # Registration and even a cached reply precede delivery. A rented pod's
                         # in-flight record alone never gets a reply from the restart sweep.
                         if _terminal_create_reply(log_to_send) and log_to_send.command_id:
+                            if isinstance(log_to_send, FailedContainerRequest):
+                                # A failure before dispatch never entered _run_create_job's cleanup.
+                                await self._retire_backend_create_record(log_to_send.pod_id, f"create:{log_to_send.command_id}")
                             await self._retire_backend_create_record(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
                         elif getattr(log_to_send, "failure_step", None) == CREATE_CUT_OFF_BY_RESTART_STEP:
                             for create_id in self._restart_reported_create_ids.pop(log_to_send.pod_id, ()):
@@ -1236,7 +1239,7 @@ class ComputeClient:
         # A delete must find the create even while the claim or reboot lookup is retrying.
         pod_id, executor = job_request.pod_id, executor_key(job_request)
         async with self._create_result_after_registry():
-            with inflight_creates.track(pod_id, executor):
+            with inflight_creates.track(pod_id, executor, job_request.command_id):
                 try:
                     return await self._run_backend_command(job_request)
                 finally:
@@ -1631,7 +1634,7 @@ class ComputeClient:
         pod_id = job_request.pod_id
         # this frame's tracking outlives the driver's: the result is queued once it ends too
         async with self._create_result_after_registry():
-            with inflight_creates.track(pod_id, executor_key(job_request)):
+            with inflight_creates.track(pod_id, executor_key(job_request), job_request.command_id):
                 for delay in CREATE_DISPATCH_RECORD_RETRY_DELAYS:
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(inflight_creates.wait_cancelled(pod_id), delay)

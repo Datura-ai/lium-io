@@ -1816,11 +1816,13 @@ async def test_interrupted_check_keeps_recorded_gpu_list():
 
 
 @pytest.mark.asyncio
-async def test_recent_window_protects_score_when_legacy_read_times_out(context_factory):
+@pytest.mark.parametrize("window_fails", [False, True])
+async def test_recent_mark_protects_score_when_other_read_times_out(context_factory, window_fails):
     service = _redis_service()
     await _scored_on_all_eight(context_factory, service)
     await service.mark_gpu_reset_recent(RENTAL_OWNER, EXECUTOR, POD_ID, H200_UUIDS, 60)
-    with patch.object(service, "gpu_reset_recent", AsyncMock(side_effect=redis.exceptions.TimeoutError)):
+    target, method = (service.redis, "zrangebyscore") if window_fails else (service, "gpu_reset_recent")
+    with patch.object(target, method, AsyncMock(side_effect=redis.exceptions.TimeoutError)):
         _, event, _, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
     assert event.reason_code == Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason
 
