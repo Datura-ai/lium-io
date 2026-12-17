@@ -585,11 +585,11 @@ def _boot_restore(boots: tuple[str, ...], host_root: str) -> str:
     # one reload for every copy that changed or is not loaded yet
     reload = (
         'if [ -n "$RELOAD" ] && ! $HOST_NS systemctl daemon-reload; then '
-        "BOOT_FAILED=1; echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
+        "echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
     )
     return (
-        f"{_systemd_docker(host_root)}RELOAD=; BOOT_FAILED=; {installs}; "
-        f'if [ -z "$BOOT_FAILED" ]; then {compatibility}; fi; {reload}; fi'
+        f"{_systemd_docker(host_root)}RELOAD=; FORWARD_WRITTEN=; {installs}; "
+        f'if [ -n "$FORWARD_WRITTEN" ]; then {compatibility}; fi; {reload}; fi'
     )
 
 
@@ -603,6 +603,9 @@ def _boot_install(boot: str | None, host_root: str, i: int) -> str:
     else:
         path, unit_path, dropin_path, what = BOOT_COPIES[i]
         write = boot
+    # Both FORWARD scripts restore the same chains. Refresh the older reader whenever
+    # its source was replaced, even if another script or systemd file failed to install.
+    mark_written = " && FORWARD_WRITTEN=1" if path == BOOT_FORWARD_SCRIPT else ""
     # Bind repeated paths once to keep the 32-bridge helper within the kernel argument limit.
     paths = f"BS={shlex.quote(host_root + path)} BD={shlex.quote(host_root + dropin_path)} BU={shlex.quote(host_root + unit_path)}"
     script, dropin, own = '"$BS"', '"$BD"', '"$BU"'
@@ -627,11 +630,11 @@ def _boot_install(boot: str | None, host_root: str, i: int) -> str:
     # reported here; a pod start refuses on it (apply_rules with a required network), so no pod Docker would
     # restart at boot is started without the boot copy
     return (
-        f"{paths}; if ! mkdir -p {dirs}; then BOOT_FAILED=1; echo 'boot restore not installed: directories not created{what}'; "
-        f"elif ! {{ {write} > {staged} && mv -f {staged} {script}; }}; then "
-        f"BOOT_FAILED=1; echo 'boot restore not installed: boot rules not written{what}'; "
+        f"{paths}; if ! mkdir -p {dirs}; then echo 'boot restore not installed: directories not created{what}'; "
+        f"elif ! {{ {write} > {staged} && mv -f {staged} {script}{mark_written}; }}; then "
+        f"echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif ! {{ printf {unit} > {own}.tmp && printf {hook} > {dropin}.tmp; }}; then "
-        f"BOOT_FAILED=1; echo 'boot restore not installed: drop-in not written{what}'; "
+        f"echo 'boot restore not installed: drop-in not written{what}'; "
         # same bytes: still reloaded while systemd has not loaded them (an earlier run's reload failed); skipped only
         # when both queries succeed and answer exactly "no", so a query that failed never passes for loaded
         f"elif cmp {own}.tmp {own} >/dev/null 2>&1 && cmp {dropin}.tmp {dropin} >/dev/null 2>&1 && "
@@ -639,7 +642,7 @@ def _boot_install(boot: str | None, host_root: str, i: int) -> str:
         f'R=$({need} docker.service 2>/dev/null) && [ "$R" = no ]; then :; '
         f"elif ! {{ {{ [ ! -e {own}.tmp ] || mv -f {own}.tmp {own}; }} && {{ [ ! -e {dropin}.tmp ] || "
         f"mv -f {dropin}.tmp {dropin}; }}; }}; then "
-        f"BOOT_FAILED=1; echo 'boot restore not installed: docker.service drop-in not loaded{what}'; else RELOAD=1; fi"
+        f"echo 'boot restore not installed: docker.service drop-in not loaded{what}'; else RELOAD=1; fi"
     )
 
 

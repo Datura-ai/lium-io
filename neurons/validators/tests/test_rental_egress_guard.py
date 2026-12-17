@@ -3422,3 +3422,27 @@ def test_old_reader_sees_current_drops_and_stale_boot_is_replaced(tmp_path):
     ahead = (state / "FORWARD").read_text().split("ACCEPT")[0].splitlines()
     previous = next(chain for chain in ahead if chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
     assert set(_drops(bridge)) <= set((state / previous).read_text().splitlines())
+
+
+def test_forward_boot_copies_stay_current_when_primary_write_fails(tmp_path):
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    template, pod = "br-0123456789ab", "br-bbbbbbbbbbbb"
+    subprocess.run(["sh", "-c", link_local_drop_script(template, [], str(root))], env=env, check=True)
+    (root / (rental_egress.BOOT_SCRIPT.lstrip("/") + ".tmp")).mkdir()
+    result = subprocess.run(
+        ["sh", "-c", link_local_drop_script(template, [pod], str(root))], env=env, capture_output=True, text=True, check=True
+    )
+    assert "boot restore not installed: boot rules not written" in result.stdout
+    forward = root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")
+    previous = root / "etc/lium/rental-egress-forward-boot.sh"
+    assert previous.read_bytes() == forward.read_bytes()
+    for chain in state.glob("LIUM-*"):
+        chain.unlink()
+    (state / "FORWARD").write_text("DOCKER-USER\n")
+    (state / "DOCKER-USER").write_text("RETURN\n")
+    for path in (forward, previous):
+        subprocess.run(["sh", str(path)], env=env, check=True)
+        assert _verdict(state, pod) == "DROP"
+        first = (state / "FORWARD").read_text().split()[0]
+        assert first in rental_egress.FORWARD_CHAINS
+        assert set(_drops(pod)) <= set((state / first).read_text().splitlines())
