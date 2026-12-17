@@ -15239,6 +15239,7 @@ class DockerService:
         default_extra: dict[str, Any],
         miner_hotkey: str,
         expected_id: str | None = None,
+        record_reset_start: bool = False,
     ) -> None:
         # start a container that already exists and restore the two things a bare `docker start`
         # drops: the gocryptfs plaintext mount of an encrypted rental volume, and the sshd the
@@ -15308,6 +15309,14 @@ class DockerService:
                 except (RentalEgressGuardRefused, _RentalEgressRulesMissing) as refused:
                     refused.pod_running = running_before
                     raise
+                if stopped_before and record_reset_start:
+                    # A precheck start can be interrupted before there is any stop receipt.
+                    # Persist the immutable id under the start lock until remount succeeds.
+                    await self._mark_half_started_stop_pending(
+                        executor_info, pod_id,
+                        (container_name, container_id, datetime.now(timezone.utc).isoformat(), local_volume_path or ""),
+                        default_extra, required=True,
+                    )
                 stale_mount_error: Exception | None = None
                 try:
                     # inside the cleanup: the SDK call runs in a thread, so a cancel can land after Docker started the pod
@@ -15480,6 +15489,8 @@ class DockerService:
         pod_id: str,
         recorded: tuple[str, str, str, str],
         default_extra: dict[str, Any],
+        *,
+        required: bool = False,
     ) -> None:
         container_name, identity, recorded_at, plaintext_path = recorded
         slot = _half_started_stop_slot(executor_info, pod_id)
@@ -15501,6 +15512,8 @@ class DockerService:
                 timeout=_STOPPED_BY_RECOVERY_MARK_TIMEOUT_SEC,
             )
         except Exception as exc:  # noqa: BLE001 — the background retry still runs; only a restart loses it
+            if required:
+                raise
             logger.error(
                 _m(
                     "POD_HALF_STARTED_STOP_MARK_FAILED",
@@ -18126,6 +18139,7 @@ class DockerService:
             async def start_container() -> None:
                 try:
                     await self.start_existing_container(
+                        record_reset_start=bool(payload.answer_until_receipt and payload.command_id),
                         executor_info=executor_info,
                         private_key=private_key,
                         known_hosts_policy=known_hosts_policy,
@@ -18222,19 +18236,25 @@ class DockerService:
                 stopped = progress is not None or await ResetStopReceipt.for_reset(
                     payload.container_name, payload.pod_id, payload.request_id, payload.command_id
                 ).confirmed(runner)
-            # A pending mark alone does not establish that this reset stopped
-            # the container. Only a matching stop can own a partial restart.
             # a run cut off between its start and its remount leaves the pod up without its encrypted mount: never
             # answered as restarted; the start's pending half-started stop puts it down and the next check reads that
             if running:
                 path = payload.local_volume_path or ""
                 mount = await self._holds_its_encrypted_mount(executor_info, private_key, payload.container_name, path)
-                if mount == 1 and stopped:
+                if mount == 1 and payload.command_id:
                     async with self.rental_docker_client_factory.connect(
                         executor_info=executor_info, private_key=private_key
                     ) as client:
                         identity = await client.container_identity(container_name=payload.container_name)
-                    if identity:
+                    if not stopped:
+                        # Reconcile only a recorded start, by id under the pod lock. Re-read
+                        # after cleanup without attributing the stop to this reset.
+                        if not identity or await self.retry_half_started_stop(
+                            executor_info=executor_info, private_key=private_key, pod_id=payload.pod_id,
+                            default_extra=default_extra, container_id=identity.partition("@")[0],
+                        ) is not None:
+                            return GpuResetReport(ok=False, detail="checking the interrupted container start")
+                    elif identity:
                         recorded = (payload.container_name, identity, datetime.now(timezone.utc).isoformat(), path)
                         await self._mark_half_started_stop_pending(executor_info, payload.pod_id, recorded, default_extra)
                         self._stop_half_started_container_later(

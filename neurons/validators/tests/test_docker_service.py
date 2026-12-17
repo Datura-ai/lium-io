@@ -3849,8 +3849,22 @@ async def test_a_start_cancelled_during_the_remount_stops_the_container(docker_s
     assert docker_service.rental_docker_client_factory.client.stopped_containers == ["cid"]
 
 
-def _start_existing(docker_service, executor_uuid="exec-1"):
+@pytest.mark.asyncio
+async def test_reset_start_requires_durable_identity_before_start(docker_service, monkeypatch):
+    monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock(return_value="pkey"))
+    client = docker_service.rental_docker_client_factory.client
+    client.running = False
+    mark = docker_service.redis_service.mark_half_started_stop = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        await _start_existing(docker_service, record_reset_start=True)
+    mark.assert_awaited_once()
+    assert mark.await_args.args[1].startswith("pod-id:")
+    assert not client.started_containers
+
+
+def _start_existing(docker_service, executor_uuid="exec-1", record_reset_start=False):
     return docker_service.start_existing_container(
+        record_reset_start=record_reset_start,
         executor_info=ExecutorSSHInfo(
             uuid=executor_uuid,
             address="127.0.0.1",

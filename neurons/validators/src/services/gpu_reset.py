@@ -942,6 +942,17 @@ class ResetStopReceipt:
         token = hashlib.sha256(json.dumps([container, pod_id, request_id, command_id]).encode()).hexdigest()
         return cls(f"/run/lium-reset-stop-{slot}", token)
 
+    @staticmethod
+    def stop_request(container: str) -> str:
+        # Docker CLI reports success for both 204 (stopped) and 304 (already down).
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container):
+            raise ValueError("Invalid container name")
+        return (
+            "curl -q --silent --show-error --noproxy '*' --unix-socket /var/run/docker.sock "
+            "--request POST --output /dev/null --write-out '%{http_code}' "
+            f"'http://localhost/containers/{container}/stop?t={STOP_GRACE_SECONDS}'"
+        )
+
     def stop(self, command: str) -> str:
         # Install a full-sized slot before stopping, preserving the last confirmed token.
         # The shell keeps the descriptor at offset zero across the rename and SSH hangup.
@@ -1078,6 +1089,8 @@ async def reset_pod_gpus(
     report.stopped_during_reset = True if report.stopped_during_reset else None
     try:
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
+        if stop_receipt:
+            command = f'(code=$({stop_receipt.stop_request(container_name)}) && [ "$code" = 204 ])'
         if before_stop:
             preparation_failed = True
             await before_stop()
@@ -1277,6 +1290,7 @@ def run_steps_pattern(container_name: str, gpu_uuids: list[str]) -> str:
     gpu = "(" + "|".join(re.escape(uuid) for uuid in gpu_uuids) + ")"
     return (
         f"[d]ocker (stop|start|wait|kill) .*{re.escape(container_name)}"
+        f"|[c]url .*localhost/containers/{re.escape(container_name)}/stop[?]"
         f"|[n]vidia-smi -r($| -i ([^, ]+,)*{gpu}(,| |$))"
         f"|[c]uCtxCreate.* {gpu}$"
     )

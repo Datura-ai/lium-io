@@ -2341,6 +2341,7 @@ async def test_an_interrupted_reset_reads_nothing_while_the_container_restarts()
         (["nvidia-smi", "-r", "-i", U[0]], 0),
         (["nvidia-smi", "-r", "-i", ",".join([U[2], U[1], U[3]])], 0),
         (["nvidia-smi", "-r", "-i", ",".join(U[2:])], 1),
+        (shlex.split(gpu_reset.ResetStopReceipt.stop_request(NAME)), 0),
         (["nvidia-smi", "-r", "-i", U[0] + "1"], 1),
         (shlex.split(gpu_wedge.build_cuda_context_cycle_command(U[0]))[1:], 0),
         (shlex.split(gpu_wedge.build_cuda_context_cycle_command(U[2]))[1:], 1),
@@ -2382,8 +2383,8 @@ async def test_stop_and_gpu_outcomes_are_saved_before_start():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rename_ok", [True, False])
-async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, rename_ok):
+@pytest.mark.parametrize("rename_ok, status", [(True, 204), (False, 204), (True, 304)])
+async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, rename_ok, status):
     from dataclasses import replace
 
     def receipt(request):
@@ -2392,10 +2393,10 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
 
     class Host(FakeHost):
         async def run(self, cmd, **kwargs):
-            stop = f"/usr/bin/docker stop -t 10 {NAME}"
+            stop = gpu_reset.ResetStopReceipt.stop_request(NAME)
             if stop in cmd or cmd.startswith("if [ -f "):
                 # Execute only the receipt logic locally, substituting the daemon's result.
-                shell = cmd.replace(stop, f"touch {tmp_path / 'stopped'}")
+                shell = cmd.replace(stop, f"touch {tmp_path / 'stopped'}; printf {status}")
                 if not rename_ok:
                     shell = shell.replace("mv -f", "false")
                 result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
@@ -2406,27 +2407,28 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
     marker = receipt("first")
     assert not await marker.confirmed(host)
     progress = AsyncMock(side_effect=gpu_reset.asyncio.CancelledError)
-    if rename_ok:
+    credited = rename_ok and status == 204
+    if credited:
         with pytest.raises(gpu_reset.asyncio.CancelledError):
             await _reset(host, stop_receipt=marker, save_progress=progress)
     else:
         report, start = await _reset(host, stop_receipt=marker, save_progress=progress)
-        start.assert_not_awaited()
+        assert start.await_count == int(rename_ok)
         assert not report.ok and not report.pod_stopped
         progress.assert_not_awaited()
     assert (tmp_path / "stopped").exists() is rename_ok
-    assert await receipt("first").confirmed(host) is rename_ok
+    assert await receipt("first").confirmed(host) is credited
     assert not await receipt("second").confirmed(host)
     assert subprocess.run(["sh", "-c", receipt("second").stop("false")]).returncode != 0
     assert not await receipt("second").confirmed(host)
-    assert await receipt("first").confirmed(host) is rename_ok
+    assert await receipt("first").confirmed(host) is credited
 
 
 @pytest.mark.asyncio
 async def test_receipt_write_failure_preserves_progress_and_restarts():
     class Host(FakeHost):
         async def run(self, cmd, **kwargs):
-            if "docker stop -t" in cmd:
+            if "/stop?t=" in cmd:
                 return make_command_result(False, exit_code=126)
             return await super().run(cmd, **kwargs)
 
@@ -2445,7 +2447,7 @@ async def test_reconcile_stop_receipt_after_transport_error(matches):
 
     class Host(FakeHost):
         async def run(self, cmd, **kwargs):
-            if "docker stop -t" in cmd:
+            if "/stop?t=" in cmd:
                 return make_command_result(False, exit_code=-1)
             if marker.path in cmd:
                 return make_command_result(True, marker.token if matches else "different")

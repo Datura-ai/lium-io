@@ -876,7 +876,7 @@ async def _check_interrupted(state, mount=0, service=None, docker=None, gpu_uuid
         command_id=command_id,
         miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=gpu_uuids or ["GPU-1"], request_id=request_id
     )
-    executor_info = MagicMock(address="203.0.113.5", ssh_port=22, tdx_quote=None)
+    executor_info = MagicMock(uuid=EXECUTOR, address="203.0.113.5", ssh_port=22, tdx_quote=None)
     reset = AsyncMock()
     with patch("services.docker_service.asyncssh.import_private_key"), \
             patch("services.docker_service.require_rental_docker_ssh_host_key"), \
@@ -1911,8 +1911,8 @@ async def test_interrupted_reset_needs_a_host_receipt_only_without_matching_prog
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmed", [False, True])
-async def test_pending_stop_needs_matching_evidence_before_recovery_cleanup(confirmed):
+@pytest.mark.parametrize("confirmed, started", [(False, False), (True, False), (False, True)])
+async def test_pending_stop_needs_matching_evidence_before_recovery_cleanup(confirmed, started):
     service = _redis_service()
     await _reset_in_progress(service)
     await service.set("reset_stop_pending:reset", "1")
@@ -1921,6 +1921,11 @@ async def test_pending_stop_needs_matching_evidence_before_recovery_cleanup(conf
     docker.rental_docker_client_factory = MagicMock()
     client = docker.rental_docker_client_factory.connect.return_value.__aenter__.return_value
     client.container_identity = AsyncMock(return_value="id@started")
+    docker._stop_if_still_the_run_read = AsyncMock(return_value=True)
+    if started:
+        await docker._mark_half_started_stop_pending(
+            MagicMock(uuid=EXECUTOR), POD_ID, ("c", "id", "now", "/workspace"), {}, required=True
+        )
     docker._mark_half_started_stop_pending = AsyncMock()
     docker._stop_half_started_container_later = MagicMock()
     connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
@@ -1930,7 +1935,10 @@ async def test_pending_stop_needs_matching_evidence_before_recovery_cleanup(conf
         )
     assert docker._mark_half_started_stop_pending.await_count == int(confirmed)
     assert docker._stop_half_started_container_later.call_count == int(confirmed)
-    if confirmed:
+    assert docker._stop_if_still_the_run_read.await_count == int(started)
+    if started:
+        assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+    if confirmed or started:
         assert result is None
     else:
         assert result is not None and result.mount_missing and result.container_running and not result.stopped_by_reset
