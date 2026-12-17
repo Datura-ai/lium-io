@@ -115,9 +115,9 @@ def test_cycle_verdict_is_published_for_the_platform(services):
         assert key in body, f"{key} missing from the published verdict"
     assert body["batch_total"] == 1
     if not lib.GPU:
-        from tests.cycle.listing_checks import check_no_idle_slots_or_fabric
+        from tests.cycle.listing_checks import check_failed_validation_reason
 
-        check_no_idle_slots_or_fabric(job)
+        check_failed_validation_reason(job)
         assert body["score"] == 0 and "SCRAPE_FAILED_" in body["log_text"]
 
 

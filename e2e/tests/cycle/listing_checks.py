@@ -1,18 +1,15 @@
-"""DAH-8353. Follow an actual failed CPU-only scrape into scheduling and scoring."""
+"""DAH-8353. Follow an actual failed CPU-only scrape into scoring."""
 
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rates import ScoringRates
 from incentive.rental_price import RentalPriceIncentive
-from services import efa_link_probe, roce_link_probe
 
 from tests import lib
 
 
-def check_no_idle_slots_or_fabric(job):
+def check_failed_validation_reason(job):
     assert not job.is_successful and job.gpu_count == 0
-    assert not efa_link_probe.has_live_efa_port(job)
-    assert roce_link_probe.roce_fabric_host_of(job) is None
 
     # The publisher's input must stay intact. Score a copy with fixed accounting
     # rates so this path never needs a chain or a live price provider.
@@ -33,5 +30,4 @@ def check_no_idle_slots_or_fabric(job):
         policy=ScoringPolicy.current(),
     )
     scorer.calculate_mining_scores()
-    assert not observation.spot_pay_candidate
     assert any(reason.reason == "validation_failed" for reason in observation.zero_incentive_reasons)

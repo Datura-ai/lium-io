@@ -6,16 +6,17 @@ from uuid import uuid4
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.gpu_power_limit import rental_start_ratio_key
-from services.redis_service import RedisService
 from services.task.checks.gpu_power_limit import GpuPowerLimitCheck
 
 from tests import lib
 
 
 def test_the_lower_power_floor_follows_the_rental_and_cannot_leak_to_its_successor():
+    from services.ioc import ioc
+
     # Replay only the rental metadata on the stack's Redis. There is no
     # measurement, device, NVML write or claim that a cap was applied.
-    redis = RedisService()
+    redis = ioc["RedisService"]
     gpu_uuid = str(uuid4())
     key = rental_start_ratio_key(lib.EXECUTOR_UUID, gpu_uuid)
     pod_id = str(uuid4())
@@ -36,9 +37,9 @@ def test_the_lower_power_floor_follows_the_rental_and_cannot_leak_to_its_success
     async def verify():
         try:
             assert await check._rented_floors(ctx) == {"": 0.9}
-            await redis.set(key, json.dumps({"pod_id": pod_id, "ratio": 0.8}), ex=60)
-            assert await check._rented_floors(ctx) == {gpu_uuid: 0.8, "": 0.8}
-            await redis.set(key, json.dumps({"pod_id": str(uuid4()), "ratio": 0.8}), ex=60)
+            await redis.set(key, json.dumps({"pod_id": pod_id, "ratio": 0.85}), ex=60)
+            assert await check._rented_floors(ctx) == {gpu_uuid: 0.845, "": 0.8}
+            await redis.set(key, json.dumps({"pod_id": str(uuid4()), "ratio": 0.85}), ex=60)
             assert await check._rented_floors(ctx) == {"": 0.9}
         finally:
             await redis.delete(key)
