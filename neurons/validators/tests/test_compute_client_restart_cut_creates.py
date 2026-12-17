@@ -2346,3 +2346,17 @@ async def test_terminal_failure_retires_only_matching_accepted_create():
     finally:
         sender.cancel()
         await asyncio.gather(sender, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [True, False])
+async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherwise(pending):
+    service = _redis_service()
+    request = _create_request().model_copy(update={
+        "resume_on_restart": pending, "local_volume": "moved" if pending else None,
+    })
+    assert await _client(service)._accept_create_dispatch(request, time.time_ns())
+    restarted = _client(service)
+    await restarted.fail_creates_cut_off_by_restart()
+    assert restarted.resumed_creates_report.pod_ids == (["pod-1"] if pending else [])
+    assert bool(restarted.message_queue) is not pending

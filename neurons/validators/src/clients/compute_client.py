@@ -1207,6 +1207,12 @@ class ComputeClient:
             live, _ = self.accepted_command_ids[command_id]
             self.accepted_command_ids[command_id] = (live - 1, time.monotonic())
 
+    async def _can_resume_create(self, request: ContainerCreateRequest) -> bool:
+        if request.resume_on_restart is not None:
+            return request.resume_on_restart
+        # Older backends did not send the locked pod's dispatch intent.
+        return not request.local_volume and request.pod_id not in await self.container_service.redis_service.rented_pod_ids()
+
     async def _unstarted_after_lead_loss(self, request: BaseServerRequest, claim: str) -> None:
         # The backend resends a pending create, but never a reboot/edit of an existing pod.
         # A previous claim attempt may have landed before its reply was lost. Release only our
@@ -1219,10 +1225,10 @@ class ComputeClient:
         )
         if not isinstance(request, (ContainerCreateRequest, AddSshPublicKeyRequest)):
             return
-        if isinstance(request, ContainerCreateRequest) and not request.local_volume:
-            rented = await self._until_stored("identify an unstarted reboot", service.rented_pod_ids)
-            if request.pod_id not in rented:
-                return
+        if isinstance(request, ContainerCreateRequest) and await self._until_stored(
+            "identify an unstarted create", lambda: self._can_resume_create(request)
+        ):
+            return
         existing = await self._until_stored(
             f"check superseded command {command_id}", lambda: service.get_backend_command(command_id)
         )
@@ -1384,33 +1390,38 @@ class ComputeClient:
         task.add_done_callback(lambda _: self.interrupted_reset_checks.pop(command_id, None))
 
     async def _answer_interrupted_reset(self, command_id: str, request: ResetPodGpuRequest) -> None:
-        """Answers a kept reset a connector start cut off, once its host shows no step of that run still active: failed
-        with the container state the host then shows, stored for every resend to replay, and sent."""
+        """Store and send one replayable failure with the settled host state or an unknown outcome on timeout."""
         redis_service = self.container_service.redis_service
         check = InterruptedResetCheck.model_validate(request.model_dump())
         extra = get_extra_info({**self.logging_extra, "command_id": command_id, "pod_id": request.pod_id})
-        while True:
-            held = await self._until_stored(
-                f"read interrupted reset {command_id}", lambda: redis_service.get_backend_command(command_id)
-            )
-            if held is None or held.owner != CUT_OFF_OWNER or held.responses:
-                return  # answered, or dropped by its receipt or the pod's delete
-            try:
-                miner = await self.get_miner_axon_info(check.miner_hotkey)
-                check.miner_address, check.miner_port = miner.ip, miner.port
-                result = await self.container_service.handle_container(check)
-            except Exception:
-                logger.exception(_m("Interrupted GPU reset check failed", extra=extra))
-                result = None
-            if isinstance(result, ResetRunCheck):
-                break
-            logger.info(_m("Interrupted GPU reset not confirmed ended on the host: checked again", extra=extra))
-            await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+        # Bound host I/O and retries by one normal answer lifetime. The kept answer
+        # itself still has no expiry and is replayed until receipt or deletion.
+        try:
+            async with asyncio.timeout(settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS):
+                while True:
+                    held = await self._until_stored(
+                        f"read interrupted reset {command_id}", lambda: redis_service.get_backend_command(command_id)
+                    )
+                    if held is None or held.owner != CUT_OFF_OWNER or held.responses:
+                        return  # answered, or dropped by its receipt or the pod's delete
+                    try:
+                        miner = await self.get_miner_axon_info(check.miner_hotkey)
+                        check.miner_address, check.miner_port = miner.ip, miner.port
+                        result = await self.container_service.handle_container(check)
+                    except Exception:
+                        logger.exception(_m("Interrupted GPU reset check failed", extra=extra))
+                        result = None
+                    if isinstance(result, ResetRunCheck):
+                        break
+                    logger.info(_m("Interrupted GPU reset not confirmed ended on the host: checked again", extra=extra))
+                    await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+        except TimeoutError:
+            result = None
         # Only a confirmed stop writes progress. A running host alone cannot prove a restart.
         progress = await self._until_stored(
             f"read reset progress {command_id}", lambda: redis_service.get(f"reset_progress:{command_id}")
         )
-        stopped = progress is not None or result.stopped_by_reset
+        stopped = progress is not None or (result is not None and result.stopped_by_reset)
         answer = PodGpuResetResult(
             miner_hotkey=request.miner_hotkey,
             executor_id=request.executor_id,
@@ -1421,9 +1432,11 @@ class ComputeClient:
             # the code an old validator and the backend already read as "the reset's effect on the pod is not known"
             error_code=GpuResetErrorCode.ExecutorUnreachable,
             # A confirmed stop followed by a running host proves a restart.
-            container_restarted=stopped and result.container_running,
-            detail="interrupted by a validator restart and not run again; the container is now "
-            + ("running" if result.container_running else "stopped"),
+            container_restarted=stopped and result is not None and result.container_running,
+            detail="interrupted by a validator restart and not run again; " + (
+                "the outcome is unknown because the host check timed out"
+                if result is None else "the container is now " + ("running" if result.container_running else "stopped")
+            ),
             pod_stopped=True if stopped else None,
             stopped_by_reset=stopped,
             gpus=json.loads(progress) if progress is not None else [],
@@ -1606,7 +1619,7 @@ class ComputeClient:
         on its way to its mark can neither drop nor overwrite a newer one's saved success. False when Redis failed."""
         try:
             service = self.container_service.redis_service
-            reboot = job_request.local_volume or job_request.pod_id in await service.rented_pod_ids()
+            reboot = not await self._can_resume_create(job_request)
             # Register before claiming the command. A resumed create already has a counted record.
             create = None
             if reboot or job_request.pod_id not in self.resume_by_pod_id:
@@ -2086,9 +2099,8 @@ class ComputeClient:
     async def _hand_back_during_drain(self, job_request: BaseServerRequest) -> None:
         """A command received after the rollout SIGTERM is never started here. No backend command claim is taken, so
         the backend's resend runs on the new leader. A create of a new pod goes to the in-flight create record, which
-        the new leader's restart sweep asks the backend to send again. A reboot or edit (its request names the pod's
-        kept volume, or the pod's container is listed) is answered as not started: the backend resends only a
-        PENDING create from the sweep's report, so a recorded reboot would never be answered. A delete is left
+        the new leader's restart sweep asks the backend to send again. A reboot or edit is answered as not started:
+        the backend resends only a PENDING create from the sweep's report. A delete is left
         unanswered: the backend re-sends an unanswered delete without counting it as a retry. A key add is refused with
         NoSshKeys, the code that settles only that unstarted add, so a later removal is not held. Anything else is
         answered as not started."""
@@ -2105,9 +2117,7 @@ class ComputeClient:
             # a resent resumed create keeps its count, so restarts never resume it forever
             resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
             try:
-                # a reboot is told by its request, the cache only backs it up: a stale cache must not record one
-                redis_service = self.container_service.redis_service
-                if not job_request.local_volume and pod_id not in await redis_service.rented_pod_ids():
+                if await self._can_resume_create(job_request):
                     await self.container_service.redis_service.add_inflight_backend_create(
                         pod_id,
                         job_request.miner_hotkey,
