@@ -91,7 +91,7 @@ class CheckRunner:
                 what={"measured_at": datetime.fromtimestamp(saved.measured_at, UTC).isoformat()},
             )
             return CheckResult(passed=True, event=event, updates=updates)
-        except Exception as exc:  # noqa: BLE001 — the schedule's own code never fails the live check
+        except Exception as exc:  # the schedule's own code never fails the live check
             self._log_failure(ctx, check.check_id, "result_from_measurement", exc)
             return None
 
@@ -101,7 +101,7 @@ class CheckRunner:
         # the live result is already at hand: a comparison that fails costs only its log fields
         try:
             return _compare_reused_with_live(ctx, reused, live)
-        except Exception as exc:  # noqa: BLE001 — the schedule's own code never fails the live check
+        except Exception as exc:  # the schedule's own code never fails the live check
             self._log_failure(ctx, check_id, "comparison_with_live", exc)
             return {}
 
