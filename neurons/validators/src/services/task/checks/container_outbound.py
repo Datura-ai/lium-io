@@ -168,9 +168,6 @@ class ContainerOutboundCheck:
             pods = {p.pod_id: p.status for p in rental.pods}
             return self._result(ctx, Msg.UNMEASURED, {"no_verdict": f"the rental's pods run on no network yet: {pods}"})
         timeout = command_timeout_seconds(len(networks))
-        if task_seconds_left(ctx) < timeout + _RESERVE_SECONDS:
-            return self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
-
         key = f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         state = await self._load(ctx, key)
         now = time.time()
@@ -182,6 +179,10 @@ class ContainerOutboundCheck:
             for name, n in (state.get("networks") or {}).items()
             if not (now - seen.get(name, at) > STREAK_GAP_SECONDS and int(n) < READINGS_BEFORE_VERDICT)
         }
+
+        if task_seconds_left(ctx) < timeout + _RESERVE_SECONDS:
+            skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
+            return self._keep_hold(ctx, skipped, networks, before)
 
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
@@ -242,9 +243,24 @@ class ContainerOutboundCheck:
 
         if failing:
             return self._failed(ctx, what)
-        if counted == "no_egress":
-            return self._result(ctx, Msg.NO_OUTBOUND_ONCE, what)
-        return self._result(ctx, Msg.OK if counted == "ok" else Msg.UNMEASURED, what)
+        message = Msg.NO_OUTBOUND_ONCE if counted == "no_egress" else Msg.OK if counted == "ok" else Msg.UNMEASURED
+        return self._keep_hold(ctx, self._result(ctx, message, what), networks, failures)
+
+    def _keep_hold(self, ctx: Context, result: CheckResult, networks: list[str], failures: dict[str, int]) -> CheckResult:
+        # A pass removed its own count above. Keep only current networks with a confirmed outage.
+        # Publish availability separately so a missing reading never changes the score or fails an idle run.
+        held = [name for name in networks if failures.get(name, 0) >= READINGS_BEFORE_VERDICT]
+        if held:
+            result.extra_events.append(render_message(
+                OutboundInternetMessages.NO_OUTBOUND_INTERNET,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={"held_networks": held, "reach_source": str(ReachSource.CONTAINER),
+                      "reach_target": str(ReachTarget.INTERNET)},
+                category=AVAILABILITY_CATEGORY,
+                impact="New rentals remain paused until the affected network passes an outbound check",
+            ))
+        return result
 
     def _failed(self, ctx: Context, what: dict[str, Any]) -> CheckResult:
         # the rental probe's egress failure: one reason code and one fix for providers, whichever check found it. Here
@@ -262,11 +278,10 @@ class ContainerOutboundCheck:
         )
         if rented:
             # exactly RentedThroughputCheck's failure: score 0 in calculate_scores, the rental keeps running
-            detail = "network: no outbound internet from a container on the pod's network"
             return CheckResult(
                 passed=False,
                 event=event,
-                updates={"rented_throughput_passed": False, "rented_throughput_slow_detail": detail},
+                updates={"rented_throughput_passed": False, "rented_outbound_failed": True},
             )
         return CheckResult(passed=False, event=event, fatal=True)
 
