@@ -9,6 +9,7 @@ import bittensor
 import pydantic
 from datura.requests.base import BaseRequest
 from incentive.miner_incentive_log import IncentiveReason
+from liumd_reports.telemetry import TelemetrySample
 from payload_models.payloads import DeliveryStamps
 
 
@@ -29,6 +30,7 @@ class RequestType(enum.Enum):
     PodStatesReport = "PodStatesReport"
     ResumedCreatesReport = "ResumedCreatesReport"
     CreateDriverHeartbeat = "CreateDriverHeartbeat"
+    TelemetryBatch = "TelemetryBatch"
 
 
 class BaseValidatorRequest(BaseRequest, DeliveryStamps):
@@ -378,3 +380,16 @@ class EstimateResponse(BaseValidatorRequest):
     message_type: RequestType = RequestType.EstimateResponse
     request_id: str = ""
     estimate: dict
+
+
+class TelemetryBatch(BaseValidatorRequest):
+    model_config = pydantic.ConfigDict(extra="forbid")
+    message_type: RequestType = RequestType.TelemetryBatch
+    version: int = pydantic.Field(strict=True, ge=1, le=1)
+    samples: list[TelemetrySample] = pydantic.Field(min_length=1, max_length=100)
+
+    @pydantic.model_validator(mode="after")
+    def unique_samples(self):
+        if len({(s.miner_hotkey, s.executor_uuid, s.measured_at_ms) for s in self.samples}) != len(self.samples):
+            raise ValueError("duplicate sample in batch")
+        return self

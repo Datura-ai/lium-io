@@ -177,6 +177,7 @@ class Settings(BaseSettings):
     MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS: float = Field(default=60, gt=0)
     # DAH-5592: how long a host-fault create failure is sent again on each new backend socket (redis_service)
     HOST_FAULT_FAILURE_RESEND_SECONDS: int = Field(default=2 * 3600, gt=0)
+    LIUMD_HISTORY_REDIS: str = ""
     COMPUTE_APP_URI: str = Field(env="COMPUTE_APP_URI", default="wss://lium.io/api")
     CONFIGURED_MINER_ORIGINS: str = Field(
         default="",

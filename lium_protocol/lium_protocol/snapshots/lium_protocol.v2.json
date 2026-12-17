@@ -3820,6 +3820,119 @@
       "title": "GpuPowerLimit",
       "type": "object"
     },
+    "GpuReading": {
+      "additionalProperties": false,
+      "properties": {
+        "clock_mhz": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Clock Mhz",
+          "type": "integer"
+        },
+        "compute_process_count": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Compute Process Count"
+        },
+        "gpu_uuid": {
+          "pattern": "^GPU-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+          "title": "Gpu Uuid",
+          "type": "string"
+        },
+        "memory_utilization_pct": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Memory Utilization Pct",
+          "type": "number"
+        },
+        "power_limit_w": {
+          "anyOf": [
+            {
+              "maximum": 1e+30,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Power Limit W"
+        },
+        "power_mw": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Power Mw"
+        },
+        "temperature_c": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": -273,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Temperature C"
+        },
+        "utilization_pct": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Utilization Pct",
+          "type": "number"
+        },
+        "vram_total_mib": {
+          "maximum": 1e+30,
+          "minimum": 0,
+          "title": "Vram Total Mib",
+          "type": "number"
+        },
+        "vram_used_mib": {
+          "anyOf": [
+            {
+              "maximum": 1e+30,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Vram Used Mib"
+        }
+      },
+      "required": [
+        "gpu_uuid",
+        "utilization_pct",
+        "memory_utilization_pct",
+        "vram_total_mib",
+        "vram_used_mib",
+        "temperature_c",
+        "power_mw",
+        "power_limit_w",
+        "clock_mhz",
+        "compute_process_count"
+      ],
+      "title": "GpuReading",
+      "type": "object"
+    },
     "GpuResetErrorCode": {
       "description": "1.16.0: why a pod GPU reset did not run, or did not finish.",
       "enum": [
@@ -6894,6 +7007,491 @@
       "title": "SshPubKeyRemoved",
       "type": "object"
     },
+    "TelemetryBatch": {
+      "additionalProperties": false,
+      "properties": {
+        "forwarded_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Forwarded At"
+        },
+        "message_type": {
+          "$ref": "#/$defs/ValidatorMessageType",
+          "default": "TelemetryBatch"
+        },
+        "queue_depth": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Queue Depth"
+        },
+        "samples": {
+          "items": {
+            "$ref": "#/$defs/TelemetrySample"
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "title": "Samples",
+          "type": "array"
+        },
+        "sent_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sent At"
+        },
+        "version": {
+          "maximum": 1,
+          "minimum": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "samples"
+      ],
+      "title": "TelemetryBatch",
+      "type": "object"
+    },
+    "TelemetrySample": {
+      "additionalProperties": false,
+      "properties": {
+        "boot_id": {
+          "format": "uuid",
+          "title": "Boot Id",
+          "type": "string"
+        },
+        "collection_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Collection Ms",
+          "type": "integer"
+        },
+        "container_count": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Count"
+        },
+        "cpu_busy_pct": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Cpu Busy Pct"
+        },
+        "docker_free_bytes": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Docker Free Bytes"
+        },
+        "docker_used_bytes": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Docker Used Bytes"
+        },
+        "executor_uuid": {
+          "format": "uuid",
+          "title": "Executor Uuid",
+          "type": "string"
+        },
+        "gpu_count": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Count"
+        },
+        "gpu_incomplete": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Incomplete"
+        },
+        "gpus": {
+          "items": {
+            "$ref": "#/$defs/GpuReading"
+          },
+          "maxItems": 16,
+          "title": "Gpus",
+          "type": "array"
+        },
+        "io_interval_ms": {
+          "maximum": 1e+30,
+          "minimum": 0,
+          "title": "Io Interval Ms",
+          "type": "number"
+        },
+        "load_1m": {
+          "anyOf": [
+            {
+              "maximum": 1e+30,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Load 1M"
+        },
+        "max_busy_pct": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Busy Pct"
+        },
+        "measured_at_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Measured At Ms",
+          "type": "integer"
+        },
+        "miner_hotkey": {
+          "pattern": "^[A-Za-z0-9_-]{1,128}$",
+          "title": "Miner Hotkey",
+          "type": "string"
+        },
+        "process_count": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Process Count"
+        },
+        "ram_available_bytes": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ram Available Bytes"
+        },
+        "ram_total_bytes": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ram Total Bytes"
+        },
+        "read_bytes_s": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Read Bytes S"
+        },
+        "read_iops": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Read Iops"
+        },
+        "received_at_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Received At Ms",
+          "type": "integer"
+        },
+        "root_free_bytes": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Root Free Bytes"
+        },
+        "root_used_bytes": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Root Used Bytes"
+        },
+        "running_container_count": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Running Container Count"
+        },
+        "running_process_count": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Running Process Count"
+        },
+        "rx_bytes_s": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rx Bytes S"
+        },
+        "rx_drops": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rx Drops"
+        },
+        "rx_errors": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rx Errors"
+        },
+        "tx_bytes_s": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tx Bytes S"
+        },
+        "tx_drops": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tx Drops"
+        },
+        "tx_errors": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tx Errors"
+        },
+        "uptime_s": {
+          "maximum": 1e+30,
+          "minimum": 0,
+          "title": "Uptime S",
+          "type": "number"
+        },
+        "write_bytes_s": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Write Bytes S"
+        },
+        "write_iops": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Write Iops"
+        }
+      },
+      "required": [
+        "miner_hotkey",
+        "executor_uuid",
+        "measured_at_ms",
+        "received_at_ms",
+        "boot_id",
+        "collection_ms",
+        "uptime_s",
+        "io_interval_ms",
+        "cpu_busy_pct",
+        "load_1m",
+        "gpus"
+      ],
+      "title": "TelemetrySample",
+      "type": "object"
+    },
     "ValidationEvent": {
       "additionalProperties": true,
       "description": "The validator's structured event for the check that decided the cycle's outcome (or where the\npipeline halted). `reason_code` is a plain string: new codes appear on the validator first, and a\nreceiver that does not know one still reads the event. Both peers keep extra keys.",
@@ -7044,7 +7642,8 @@
         "PodGpuResetResult",
         "PodGpuClocksResult",
         "ResumedCreatesReport",
-        "CreateDriverHeartbeat"
+        "CreateDriverHeartbeat",
+        "TelemetryBatch"
       ],
       "title": "ValidatorMessageType",
       "type": "string"
@@ -7274,6 +7873,9 @@
     },
     "SshPubKeyRemoved": {
       "$ref": "#/$defs/SshPubKeyRemoved"
+    },
+    "TelemetryBatch": {
+      "$ref": "#/$defs/TelemetryBatch"
     }
   }
 }

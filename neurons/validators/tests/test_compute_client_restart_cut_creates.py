@@ -2163,3 +2163,39 @@ async def test_the_drain_waits_for_a_delayed_hand_back_write() -> None:
 
     assert "pod-1" in await redis_service.inflight_backend_creates()  # written before the exit
     await receiving
+
+
+@pytest.mark.asyncio
+async def test_telemetry_reader_belongs_to_one_authenticated_lead_socket(monkeypatch):
+    client = _client(_redis_service())
+    client.keypair = None
+    client.draining = False
+    client._lead_lock = None
+    sessions = []
+    entered = asyncio.Event()
+
+    async def forward(socket):
+        sessions.append(socket)
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            sessions.remove(socket)
+
+    class ConnectedSocket(_FakeSocket):
+        async def __anext__(self):
+            await asyncio.wait_for(entered.wait(), 2)
+            assert sessions == [self]
+            raise StopAsyncIteration
+
+    monkeypatch.setattr("clients.compute_client.settings.LIUMD_HISTORY_REDIS", "redis://localhost")
+    monkeypatch.setattr("clients.compute_client.AuthenticateRequest.from_keypair", lambda _: Response(status="success"))
+    monkeypatch.setattr(client, "_forward_telemetry", forward)
+    await client.handle_connection(_FakeSocket())
+    assert not entered.is_set()
+
+    client._lead_lock = MagicMock()
+    for _ in range(3):
+        entered.clear()
+        await client.handle_connection(ConnectedSocket())
+        assert not sessions
