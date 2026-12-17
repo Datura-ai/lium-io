@@ -454,7 +454,10 @@ async def test_time_for_the_primary_but_not_the_cards_fails_only_under_allcards_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enforced, remaining", [(True, 200), (True, 90), (False, 200)])
+@pytest.mark.parametrize(
+    "enforced, remaining",
+    [(True, 200), (True, 90), (True, 89.5), (True, 54), (True, 24), (False, 200), (False, 54)],
+)
 async def test_cards_timeout_preserves_primary_and_reports_unanswered_cards(monkeypatch, enforced, remaining):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
     monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
@@ -475,6 +478,12 @@ async def test_cards_timeout_preserves_primary_and_reports_unanswered_cards(monk
     check = LiumdVerifyCheck(factory, mode="enforce")
     ctx = _context(validation=validation, redis=FakeRedis())
     result = await check.run(ctx)
+    if remaining < 90:
+        assert not result.passed
+        assert result.event.what_we_saw["reason"] == "no_task_time"
+        assert len(budgets) == len(client.intents) == 1
+        validation.judge_primary.assert_not_called()
+        return
     assert result.passed, result.event
     assert len(budgets) == 2
     assert budgets[1] == min(remaining - 30, check._primary_cap_seconds())

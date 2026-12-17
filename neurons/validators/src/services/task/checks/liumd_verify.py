@@ -280,11 +280,13 @@ class LiumdVerifyCheck:
                     cards.close()
                     cards = None
                     matmul_step = primary_wire
-                    # Reclaim unused time on an early miss, keeping the primary and VerifyX caps.
+                    # Cancellation may have consumed the time originally reserved for the primary.
                     budget = min(
                         self._cap_seconds(want_matmul, want_verifyx),
-                        max(budget - cards_budget, task_seconds_left(ctx) - margin),
+                        task_seconds_left(ctx) - margin,
                     )
+                    if budget < rest_floor:
+                        return self._miss(ctx, "no_task_time", f"{budget:.1f}s left below the {rest_floor}s floor")
                 else:
                     cards_elapsed_s = time.perf_counter() - started
             if card_answer is not None:
