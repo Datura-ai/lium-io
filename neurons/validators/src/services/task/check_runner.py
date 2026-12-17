@@ -17,7 +17,6 @@ from .check_schedule import (
     Decision,
     DecisionInput,
     Measurement,
-    Reason,
     Snapshot,
     SnapshotStore,
 )
@@ -54,12 +53,7 @@ class CheckRunner:
         check_id = check.check_id
         # one snapshot per node and check; a skip keeps it untouched until its window expires
         key = f"{_node_key(ctx)}:{check_id}"
-        # no await from here to reserve: two runs of one key must not both pass this test
-        if self.store.is_measuring(key):
-            self._log(ctx, check_id, Decision(Action.RUN, Reason.IN_PROGRESS))
-            return await check.run(ctx)
-
-        with self.store.reserve(key) as previous:
+        with self.store.last_snapshot(key) as previous:
             now = time.time()
             reused = _result_from_measurement(check, ctx, previous) if previous else None
             decision = check.schedule.decide(DecisionInput(previous, now, reusable=reused is not None))

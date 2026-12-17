@@ -118,7 +118,7 @@ async def test_failed_ports_are_measured_again_every_cycle(caplog):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_probe_releases_ownership():
+async def test_cancelled_probe_leaves_no_snapshot():
     store = SnapshotStore()
     pipeline = ports(store)
     pipeline.checks[0].run = AsyncMock(side_effect=asyncio.CancelledError())
@@ -126,7 +126,7 @@ async def test_cancelled_probe_releases_ownership():
     with pytest.raises(asyncio.CancelledError):
         await run_pipeline(pipeline, port_context())
 
-    assert not store.snapshots and not store.held
+    assert not store.snapshots
 
 
 def test_a_pass_stands_until_its_interval_ends_or_the_check_cannot_publish_it():
@@ -348,7 +348,7 @@ async def test_parallel_lanes_keep_their_own_observations(caplog):
 
 
 @pytest.mark.asyncio
-async def test_failed_probe_releases_the_snapshot_before_retry():
+async def test_failed_probe_drops_the_snapshot_before_retry():
     store = SnapshotStore()
     runner = CheckRunner(store)
     probe = PortConnectivityCheck()
@@ -358,7 +358,7 @@ async def test_failed_probe_releases_the_snapshot_before_retry():
     with pytest.raises(ConnectionError):
         await runner.run(probe, ctx)
 
-    assert not store.snapshots and not store.held
+    assert not store.snapshots
     await runner.run(PortConnectivityCheck(), ctx)
     assert isinstance(stored_snapshot(store).measurement, PortsMeasurement)
 
@@ -367,23 +367,12 @@ def test_store_drops_snapshots_measured_before_the_ttl(monkeypatch):
     store = SnapshotStore(ttl=timedelta(hours=1))
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 3700)
 
-    with store.reserve("old"):
+    with store.last_snapshot("old"):
         store.save("old", saved_pass(0))
-    with store.reserve("recent"):
+    with store.last_snapshot("recent"):
         store.save("recent", saved_pass(3600))
 
     assert list(store.snapshots) == ["recent"]
-
-
-def test_reserved_key_reads_as_measuring_until_released():
-    store = SnapshotStore()
-
-    with store.reserve("key"):
-        assert store.is_measuring("key")
-
-    assert not store.is_measuring("key")
-
-
 
 
 @pytest.mark.asyncio
@@ -400,8 +389,8 @@ def test_snapshot_past_the_ttl_reads_as_never_measured(monkeypatch):
     store = SnapshotStore(ttl=timedelta(hours=1))
     clock = iter([0, 3700])
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: next(clock))
-    with store.reserve("key"):
+    with store.last_snapshot("key"):
         store.save("key", saved_pass(0))
 
-    with store.reserve("key") as expired:
+    with store.last_snapshot("key") as expired:
         assert expired is None

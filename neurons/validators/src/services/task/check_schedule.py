@@ -23,7 +23,6 @@ class Reason(StrEnum):
     NOT_REUSABLE_THIS_CYCLE = "not_reusable_this_cycle"
     INTERVAL_EXPIRED = "interval_expired"
     FRESH_SUCCESS = "fresh_success"
-    IN_PROGRESS = "in_progress"
 
 
 @dataclass(frozen=True)
@@ -74,15 +73,10 @@ class SnapshotStore:
     def __init__(self, ttl: timedelta = SNAPSHOT_TTL):
         self.ttl_seconds = ttl.total_seconds()
         self.snapshots: dict[str, Snapshot] = {}
-        self.held: set[str] = set()
-
-    def is_measuring(self, key: str) -> bool:
-        return key in self.held
 
     @contextmanager
-    def reserve(self, key: str) -> Iterator[Snapshot | None]:
-        # Holds the key while it is measured and yields its last snapshot. A run that raises drops it.
-        self.held.add(key)
+    def last_snapshot(self, key: str) -> Iterator[Snapshot | None]:
+        # Yields the key's last snapshot. A run that raises inside drops it.
         snapshot = self.snapshots.get(key)
         if snapshot and snapshot.measured_at < time.time() - self.ttl_seconds:
             snapshot = None
@@ -91,8 +85,6 @@ class SnapshotStore:
         except BaseException:
             self.snapshots.pop(key, None)
             raise
-        finally:
-            self.held.discard(key)
 
     def drop(self, key: str) -> None:
         self.snapshots.pop(key, None)
