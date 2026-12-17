@@ -11543,6 +11543,9 @@ class DockerService:
                 '{ echo "DOCKER-USER chain not found" >&2; exit 3; }'
             )
             lines.append(purge_tagged)
+            # Every insert must succeed. The existence check is the left side of
+            # an OR list, so a missing rule still falls through to its insert.
+            lines.append("set -e")
             for c in cidrs:
                 lines.append(
                     f"$IPT -C DOCKER-USER -s {dind_ip} -d {c} -j DROP 2>/dev/null || "

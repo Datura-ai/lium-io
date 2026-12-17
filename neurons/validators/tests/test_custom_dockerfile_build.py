@@ -553,6 +553,28 @@ def test_the_build_block_list_always_holds_every_cloud_metadata_range(raw):
     assert ("10.0.0.0/8" in cidrs) == ("10.0.0.0/8" in raw)
 
 
+@pytest.mark.parametrize("failed_insert", [0, 1, 2, 3, 4, 5])
+def test_build_setup_stops_at_the_first_failed_insert(tmp_path, failed_insert):
+    rules = DockerService._parse_egress_block_cidrs("")
+    script = DockerService._egress_filter_script("192.0.2.5", rules, True, ["192.0.2.1"])
+    # Only the fixture is on PATH. Every check misses, so each rule needs an insert.
+    stub = tmp_path / "iptables-nft"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '  -C) exit 1 ;;\n'
+        '  -I) echo inserted >> calls; [ "$(wc -l < calls)" != "$FAIL" ] ;;\n'
+        'esac\n'
+    )
+    stub.chmod(0o700)
+    (tmp_path / "wc").symlink_to("/usr/bin/wc")
+    result = subprocess.run(
+        ["/bin/sh", "-c", script], cwd=tmp_path, env={"PATH": str(tmp_path), "FAIL": str(failed_insert)},
+    )
+    assert (result.returncode != 0) == bool(failed_insert)
+    assert len((tmp_path / "calls").read_text().splitlines()) == (failed_insert or len(rules) + 2)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pod_cpus, expected", [(1, "--cpus=1 "), (2, "--cpus=2 "), (16, "--cpus=4 "), (None, "--cpus=4 ")])
 async def test_the_build_container_never_asks_for_more_cpus_than_the_pod_has(svc, monkeypatch, pod_cpus, expected):
