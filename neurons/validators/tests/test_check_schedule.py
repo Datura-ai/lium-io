@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import time
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -130,15 +129,14 @@ async def test_cancelled_probe_releases_ownership():
     assert not store.snapshots and not store.held
 
 
-def test_a_pass_stands_until_its_interval_ends_or_a_rental_starts():
+def test_a_pass_stands_until_its_interval_ends_or_the_check_cannot_publish_it():
     previous = saved_pass(100)
-    fresh = DecisionInput(previous, 100 + 60, 0, reusable=True)
-    expired = DecisionInput(previous, 100 + 7200, 0, reusable=True)
+    fresh = DecisionInput(previous, 100 + 60, reusable=True)
+    expired = DecisionInput(previous, 100 + 7200, reusable=True)
 
     for check in (PortConnectivityCheck, VerifyXCheck, CapabilityCheck):
         assert check.schedule.decide(fresh).action == Action.SKIP
         assert check.schedule.decide(expired).reason == Reason.INTERVAL_EXPIRED
-        assert check.schedule.decide(replace(fresh, invalidated_at=101)).reason == Reason.INVALIDATED
         assert check.schedule.decide(replace(fresh, reusable=False)).reason == Reason.NOT_REUSABLE_THIS_CYCLE
 
 
@@ -274,20 +272,6 @@ async def test_enabled_skip_publishes_the_saved_ports_without_probing(monkeypatc
     assert decisions(caplog)[-1]["skipped"] is True
 
 
-@pytest.mark.asyncio
-async def test_rental_invalidates_a_previous_idle_measurement(caplog):
-    caplog.set_level(logging.INFO)
-    store = SnapshotStore()
-    ctx = port_context()
-
-    await run_pipeline(ports(store), ctx)
-    await run_pipeline(ports(store), ctx.model_copy(update={"rented": True}))
-    await run_pipeline(ports(store), ctx)
-
-    assert [line["reason"] for line in decisions(caplog)] == [
-        Reason.NOTHING_TO_REUSE, Reason.BUSY, Reason.INVALIDATED,
-    ]
-
 
 def schedule_factory(monkeypatch, ctx):
     monkeypatch.setattr(settings, "DRY_RUN", False)
@@ -400,27 +384,6 @@ def test_reserved_key_reads_as_measuring_until_released():
     assert not store.is_measuring("key")
 
 
-@pytest.mark.asyncio
-async def test_pod_created_after_the_measurement_invalidates_it(caplog):
-    caplog.set_level(logging.INFO)
-    store = SnapshotStore()
-    ctx = port_context()
-    await run_pipeline(ports(store), ctx)
-
-    ctx.services.redis.get = AsyncMock(return_value=str(time.time() + 1).encode())
-    await run_pipeline(ports(store), ctx)
-
-    assert decisions(caplog)[-1]["reason"] == Reason.INVALIDATED
-
-
-@pytest.mark.asyncio
-async def test_unreadable_pod_create_mark_counts_as_none(caplog):
-    caplog.set_level(logging.INFO)
-    ctx = port_context()
-    ctx.services.redis.get = AsyncMock(return_value=b"not-a-number")
-
-    assert (await run_pipeline(ports(SnapshotStore()), ctx))[0]
-    assert decisions(caplog)[-1]["reason"] == Reason.NOTHING_TO_REUSE
 
 
 @pytest.mark.asyncio

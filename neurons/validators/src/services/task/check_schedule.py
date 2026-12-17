@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
-from typing import Any
 
 # A node nobody validated for a week is gone; its snapshot is not kept.
 SNAPSHOT_TTL = timedelta(days=7)
@@ -22,10 +21,8 @@ class Action(StrEnum):
 class Reason(StrEnum):
     NOTHING_TO_REUSE = "nothing_to_reuse"
     NOT_REUSABLE_THIS_CYCLE = "not_reusable_this_cycle"
-    INVALIDATED = "invalidated"
     INTERVAL_EXPIRED = "interval_expired"
     FRESH_SUCCESS = "fresh_success"
-    BUSY = "busy"
     IN_PROGRESS = "in_progress"
 
 
@@ -44,7 +41,6 @@ class Snapshot:
 class DecisionInput:
     snapshot: Snapshot | None
     now: float
-    invalidated_at: float
     # the check can publish the snapshot's measurement on this cycle's context
     reusable: bool
 
@@ -61,12 +57,10 @@ class CheckSchedule:
     interval: timedelta
 
     def decide(self, decision_input: DecisionInput) -> Decision:
-        # only a fresh measurement, with nothing rented since, may stand for this run
+        # only a fresh measurement the check can publish now may stand for this run
         previous = decision_input.snapshot
         if previous is None:
             return Decision(Action.RUN, Reason.NOTHING_TO_REUSE)
-        if decision_input.invalidated_at > previous.measured_at:
-            return Decision(Action.RUN, Reason.INVALIDATED)
         if decision_input.now - previous.measured_at >= self.interval.total_seconds():
             return Decision(Action.RUN, Reason.INTERVAL_EXPIRED)
         if not decision_input.reusable:
@@ -80,15 +74,7 @@ class SnapshotStore:
     def __init__(self, ttl: timedelta = SNAPSHOT_TTL):
         self.ttl_seconds = ttl.total_seconds()
         self.snapshots: dict[str, Snapshot] = {}
-        self.invalidations: dict[str, float] = {}
         self.held: set[str] = set()
-
-    def invalidate(self, node: str) -> None:
-        self.invalidations.pop(node, None)
-        self.invalidations[node] = time.time()
-
-    def invalidated_at(self, node: str) -> float:
-        return self.invalidations.get(node, 0.0)
 
     def is_measuring(self, key: str) -> bool:
         return key in self.held
@@ -115,13 +101,8 @@ class SnapshotStore:
         self.snapshots.pop(key, None)
         self.snapshots[key] = snapshot
         expired_before = time.time() - self.ttl_seconds
-        _drop_front_older_than(self.snapshots, expired_before, lambda saved: saved.measured_at)
-        _drop_front_older_than(self.invalidations, expired_before, lambda invalidated_at: invalidated_at)
-
-
-def _drop_front_older_than(entries: dict, cutoff: float, timestamp: Callable[[Any], float]) -> None:
-    while entries:
-        oldest = next(iter(entries))
-        if timestamp(entries[oldest]) >= cutoff:
-            return
-        del entries[oldest]
+        while self.snapshots:
+            oldest = next(iter(self.snapshots))
+            if self.snapshots[oldest].measured_at >= expired_before:
+                return
+            del self.snapshots[oldest]
