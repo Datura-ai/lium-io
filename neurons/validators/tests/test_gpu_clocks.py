@@ -379,7 +379,7 @@ async def test_a_stalled_reset_is_killed_on_the_host_and_every_other_line_still_
     would touch the marker 3 s in), and none is alive when the call returns. Prod 25 Nov: a hung -rgc is bounded too."""
     marker, pids = tmp_path / "still-running", tmp_path / "pids"
     trap = 'trap "" TERM\n' if ignores_term else ""
-    env = _fake_nvidia_smi(tmp_path, f'[ "$3" = {stalls} ] || exit 0\necho $$ >> {pids}\n{trap}sleep 3\ntouch {marker}\n')
+    env = _fake_nvidia_smi(tmp_path, f'[ "$3" = {stalls} ] || exit 0\necho $$ >> {pids}\n{trap}sleep 3\nexec touch {marker}\n')
     if child_only_timeout:
         (tmp_path / "timeout").write_text(_CHILD_ONLY_TIMEOUT)
         (tmp_path / "timeout").chmod(0o755)
@@ -403,7 +403,7 @@ async def test_a_stalled_reset_is_killed_on_the_host_and_every_other_line_still_
     started = [int(pid) for pid in pids.read_text().split()]
     assert len(started) == 2  # the stalled reset on both GPUs
     assert [pid for pid in started if _alive(pid)] == [], "an nvidia-smi was still running when the call returned"
-    await asyncio.sleep(4 - elapsed)
+    # exec keeps touch on the recorded PID. An orphaned sleep cannot create the marker on its own.
     assert not marker.exists(), "an nvidia-smi outlived the call"
 
 

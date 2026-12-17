@@ -492,17 +492,19 @@ class MinerLogLine(BaseModel):
         )
 
     @staticmethod
-    def no_payout_because_nvidia_driver_below_minimum(result: JobResult) -> MinerLogLine:
+    def no_payout_because_nvidia_driver_below_minimum(result: JobResult, required: str | None) -> MinerLogLine:
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.NVIDIA_DRIVER_BELOW_MINIMUM,
             message=(
                 f"No unrented incentive: NVIDIA driver {result.nvidia_driver_version} is below "
-                "the minimum version required by the network. Upgrade the NVIDIA driver on this "
-                "executor to earn the unrented incentive."
+                f"{required or 'the minimum version'}, the version the network requires for its branch. Upgrade the "
+                "NVIDIA driver on this executor to earn the unrented incentive."
             ),
             extra_fields={
                 "nvidia_driver_version": result.nvidia_driver_version,
+                # the portal and the CLI show this instead of their own copy of the rule
+                "required_nvidia_driver_version": required,
                 # recorded only at multiplier 0; a node blocked before pricing never gets it set
                 "driver_multiplier": 0.0,
             },

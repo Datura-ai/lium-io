@@ -87,9 +87,13 @@ def _ssh_recording(*, container_present: bool = True, stop_exit: int = 0, rename
     client.parked_present = False
     # names of kept_unmounted_<pod id>_* containers on the host
     client.kept: list[str] = []
+    # the pre-stop volume check's answer: a pod without an encrypted volume unless a test says otherwise
+    client.volume_files = _ssh_result(stdout="plain\n")
 
     def _side(cmd, *args, **kwargs):
         client.commands.append(cmd)
+        if "gocryptfs.diriv" in cmd:
+            return client.volume_files
         if "docker ps -a" in cmd and "--filter name=" in cmd:
             names = [part.split()[0].rstrip("$").strip("'") for part in cmd.split("--filter name=^")[1:]]
             kept = [k for n in names if n.startswith("kept_unmounted_") for k in client.kept if k.startswith(n)]
@@ -1813,6 +1817,193 @@ async def test_an_edit_whose_parked_record_cannot_be_written_leaves_the_pod_as_i
     assert swap.parked_name is None
 
 
+def _mounted_pod(volume_files, **host):
+    """A host whose pod runs with its plaintext path mounted; ``volume_files`` answers the pre-stop volume check."""
+    ssh = _ssh_recording(**host)
+    ssh.volume_files = volume_files
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/proc/$p/mountinfo" in cmd and "docker diff" not in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout="mounted\n")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    return ssh
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "named", "recovered"),
+    [
+        ("missing: gocryptfs.conf\n", "gocryptfs.conf", None),
+        ("missing: gocryptfs.diriv\n", "gocryptfs.diriv", None),
+        # a crashed edit left only its kept copy, running again with the volume mounted: its stop drops that mount too
+        ("missing: gocryptfs.conf\n", "gocryptfs.conf", "kept_unmounted_abc_1700000000"),
+    ],
+    ids=["conf_missing", "diriv_missing", "recovered_kept_copy"],
+)
+async def test_an_edit_or_reboot_never_stops_a_mounted_pod_whose_encrypted_volume_could_not_be_mounted_again(
+    answer, named, recovered
+):
+    # an edit and a reboot both re-create the pod through this park. gocryptfs reads these files only at mount: the
+    # running pod works without them, and the stop would leave neither the replacement nor the undo able to mount it
+    from services.docker_service import EncryptedVolumeNotRemountable, _EditSwap
+
+    ssh = _mounted_pod(_ssh_result(stdout=answer), container_present=recovered is None)
+    ssh.kept = [recovered] if recovered else []
+    swap = _EditSwap(ssh, "pod_abc", {})
+    swap.plaintext_path = "/root"
+
+    with pytest.raises(EncryptedVolumeNotRemountable) as refused:
+        await swap.park()
+
+    assert named in refused.value.renter_sentence
+    assert "your running pod was left untouched" in refused.value.renter_sentence
+    assert any("gocryptfs.diriv" in c and (recovered or "pod_abc") in c for c in ssh.commands)
+    assert _docker(ssh.commands, "rename") == []
+    assert _docker(ssh.commands, "stop") == []
+    assert swap.parked_name is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["missing:\n", "plain\n"], ids=["both_present", "not_encrypted"])
+async def test_a_mounted_pod_whose_volume_can_be_mounted_again_is_parked(answer):
+    from services.docker_service import _EditSwap
+
+    ssh = _mounted_pod(_ssh_result(stdout=answer))
+    swap = _EditSwap(ssh, "pod_abc", {})
+    swap.plaintext_path = "/root"
+
+    assert await swap.park()
+    assert _docker(ssh.commands, "stop")
+
+
+@pytest.mark.asyncio
+async def test_a_volume_check_that_cannot_be_read_leaves_the_pod_as_it_was():
+    from services.docker_service import EncryptedVolumeNotRemountable, _EditSwap
+
+    ssh = _mounted_pod(_ssh_result(exit_status=124))
+    swap = _EditSwap(ssh, "pod_abc", {})
+    swap.plaintext_path = "/root"
+
+    with pytest.raises(EncryptedVolumeNotRemountable) as refused:
+        await swap.park()
+
+    assert "gocryptfs.conf and gocryptfs.diriv could not be checked" in refused.value.renter_sentence
+    assert "your running pod was left untouched" in refused.value.renter_sentence
+    assert _docker(ssh.commands, "stop") == []
+
+
+@pytest.mark.asyncio
+async def test_the_refused_edit_tells_the_renter_which_file_is_missing(svc, monkeypatch):
+    payload = _edit_payload()
+    ssh = _mounted_pod(_ssh_result(stdout="missing: gocryptfs.conf\n"))
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "park_current_container"
+    assert result.msg.startswith("This pod's encrypted volume is missing gocryptfs.conf")
+    assert _docker(ssh.commands, "stop") == []
+
+
+_BOTH = {"gocryptfs.conf": "file", "gocryptfs.diriv": "file"}
+
+
+@pytest.mark.parametrize(
+    ("cipher_dir", "pid", "expected"),
+    [
+        # a sysbox pod with a volume at /var/lib/docker, as on a real host: every `docker cp` from it fails
+        (_BOTH, "4242", (0, "missing:")),
+        ({"gocryptfs.diriv": "file"}, "4242", (0, "missing: gocryptfs.conf")),
+        ({"gocryptfs.conf": "file"}, "4242", (0, "missing: gocryptfs.diriv")),
+        # gocryptfs cannot read a directory as its file
+        ({**_BOTH, "gocryptfs.conf": "dir"}, "4242", (0, "missing: gocryptfs.conf")),
+        # a link would resolve against the host's root, not the pod's: no answer, the park refuses as unchecked
+        ({**_BOTH, "gocryptfs.conf": "dangling"}, "4242", (4, "")),
+        ({**_BOTH, "gocryptfs.diriv": "dir_link"}, "4242", (4, "")),
+        # a stopped pod has no root to read
+        (_BOTH, "0", (4, "")),
+        # present but its read fails: gocryptfs could not read it at mount either, so the park refuses as unchecked
+        ({**_BOTH, "gocryptfs.conf": "unreadable"}, "4242", (4, "")),
+        ({**_BOTH, "gocryptfs.diriv": "unreadable"}, "4242", (4, "")),
+    ],
+    ids=[
+        "both_present",
+        "conf_missing",
+        "diriv_missing",
+        "conf_is_directory",
+        "dangling_conf_link",
+        "diriv_is_link_to_directory",
+        "stopped",
+        "conf_unreadable",
+        "diriv_unreadable",
+    ],
+)
+def test_the_volume_check_reads_the_files_from_the_host_without_starting_anything_in_the_pod(
+    tmp_path, cipher_dir, pid, expected
+):
+    # run against a docker stand-in that answers like dockerd 29 for a sysbox pod with a /var/lib/docker volume, over a
+    # real ciphertext dir at the pod's /proc/<pid>/root; `docker exec` fails the way it does on a paused pod
+    import os
+    import subprocess
+
+    from services.docker_service import _encrypted_volume_files_check
+
+    if "unreadable" in cipher_dir.values() and os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 file, so no read error can be made here")
+    root = tmp_path / "proc" / pid / "root" / "lium-cipher"
+    root.mkdir(parents=True)
+    for name, kind in cipher_dir.items():
+        if kind == "file":
+            (root / name).write_bytes(b"x")
+        elif kind == "unreadable":
+            (root / name).write_bytes(b"x")
+            (root / name).chmod(0)
+        elif kind == "dir":
+            (root / name).mkdir()
+        elif kind == "dir_link":
+            (tmp_path / "elsewhere").mkdir()
+            (root / name).symlink_to(tmp_path / "elsewhere")
+        else:
+            (root / name).symlink_to(root / "nowhere")
+    fake = tmp_path / "docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        f'  inspect) case "$3" in *Pid*) echo {pid} ;; *) echo /lium-cipher ;; esac ;;\n'
+        '  cp) echo "Error response from daemon: mkdirat var/lib/docker: file exists" >&2; exit 1 ;;\n'
+        '  exec) echo "cannot exec in a paused container" >&2; exit 1 ;;\n'
+        "esac\n"
+    )
+    fake.chmod(0o755)
+    cmd = _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", str(fake))
+
+    done = subprocess.run(
+        ["sh", "-c", cmd.replace("/proc/$p/root", f"{tmp_path}/proc/$p/root")],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert (done.returncode, done.stdout.strip()) == expected
+
+
+def test_the_volume_check_reads_both_files_only_on_a_pod_with_the_cipher_mount():
+    from services.docker_service import _encrypted_volume_files_check
+
+    cmd = _encrypted_volume_files_check("pod_abc")
+
+    assert "grep -qxF /lium-cipher || { echo plain; exit 0; }" in cmd
+    assert "docker exec" not in cmd
+    assert "docker cp" not in cmd
+    assert "d=/proc/$p/root/lium-cipher" in cmd
+    assert "gocryptfs.conf gocryptfs.diriv" in cmd
+
+
 @pytest.mark.asyncio
 async def test_the_undo_removes_the_replacement_by_its_id_so_a_sibling_retry_under_the_pod_name_survives():
     from services.docker_service import _EditSwap
@@ -1824,7 +2015,7 @@ async def test_the_undo_removes_the_replacement_by_its_id_so_a_sibling_retry_und
 
     await swap.restore()
 
-    assert _docker(ssh.commands, "rm -fv") == [f"/usr/bin/docker rm -fv {'a' * 64} 2>/dev/null || true"]
+    assert _docker(ssh.commands, "rm -fv") == [f"/usr/bin/docker rm -fv {'a' * 64}"]
     assert "/usr/bin/docker rm -fv pod_abc 2>/dev/null || true" not in ssh.commands
 
 
@@ -3024,6 +3215,45 @@ def test_the_mount_read_runs_in_a_real_shell(pid, path, out):
     assert (done.stdout.strip() if done.returncode == 0 else None) == out
 
 
+@pytest.mark.parametrize(
+    ("mountinfo", "out"),
+    [
+        # the workspace path is a link inside the pod: the kernel lists the encrypted mount at the link's target
+        ("40 30 0:50 / /data/ws rw,nosuid shared:9 - fuse.gocryptfs /lium-cipher rw,user_id=0\n", "mounted"),
+        ("40 30 0:50 / /workspace rw - fuse.gocryptfs /lium-cipher rw,user_id=0\n", "mounted"),
+        # a renter's own gocryptfs mount of another dir is not the pod's encrypted volume
+        ("40 30 0:50 / /data/mine rw - fuse.gocryptfs /home/me/cipher rw\n", "unmounted"),
+        ("40 30 0:50 / /data rw - ext4 /dev/sda1 rw\n", "unmounted"),
+    ],
+    ids=["linked_workspace", "workspace", "renters_own_gocryptfs", "no_encrypted_mount"],
+)
+def test_the_mount_read_finds_the_encrypted_mount_wherever_the_workspace_resolves(tmp_path, mountinfo, out):
+    import subprocess
+
+    from services.docker_service import _EditSwap
+
+    (tmp_path / "proc" / "4242").mkdir(parents=True)
+    (tmp_path / "proc" / "4242" / "mountinfo").write_text(mountinfo)
+    swap = _EditSwap(Mock(), "pod_x", {})
+    swap.plaintext_path = "/workspace"
+    commands = []
+
+    async def _record(cmd):
+        commands.append(cmd)
+        return _ssh_result(exit_status=1)
+
+    swap._run = _record
+    asyncio.run(swap._plaintext_mounted("pod_x"))
+    command = (
+        commands[0]
+        .replace("/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x", "echo 4242")
+        .replace("/proc/$p/mountinfo", f"{tmp_path}/proc/$p/mountinfo")
+    )
+    done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+
+    assert (done.returncode, done.stdout.strip()) == (0, out)
+
+
 @pytest.mark.asyncio
 async def test_a_probe_that_may_still_hold_the_session_stops_the_edit_before_it_parks(svc, monkeypatch):
     """The prerun probe runs before the park: a probe whose channel close is not confirmed (it may still hold the
@@ -3108,3 +3338,38 @@ def _restore_whose_start_fails(failing_start):
         await real(self, start=start)
 
     return _restore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("occupied", [False, True])
+async def test_failed_edit_retries_only_its_replacement_before_rename(occupied, monkeypatch):
+    from services.docker_service import _EditSwap
+
+    swap = _EditSwap(_ssh_recording(), "pod_abc", {})
+    swap.parked_name = "pod_abc" + EDIT_PARKED_SUFFIX
+    swap.replacement_id = "a" * 64
+    removed = f"/usr/bin/docker rm -fv {swap.replacement_id}"
+    attempts = []
+
+    async def run(command):
+        attempts.append(command)
+        if command.startswith("/usr/bin/docker rm"):
+            return _ssh_result(exit_status=int(len(attempts) == 1 or occupied), stderr=f"refusal {len(attempts)}")
+        if command.startswith("/usr/bin/docker rename"):
+            return _ssh_result(exit_status=int(occupied), stderr="name in use" if occupied else "")
+        return _ssh_result()
+
+    swap._run = run
+    warning = Mock()
+    monkeypatch.setattr("services.docker_service.logger.warning", warning)
+    await swap.restore()
+
+    if occupied:
+        assert warning.call_args.args[0].extra["first_error"] == "refusal 1"
+        assert warning.call_args.args[0].extra["error"] == "refusal 2"
+    else:
+        assert all("first_error" not in call.args[0].extra for call in warning.call_args_list)
+    assert attempts[:3] == [removed, removed, f"/usr/bin/docker rename {swap.parked_name} pod_abc"]
+    assert [cmd for cmd in attempts if "docker rm" in cmd] == [removed, removed]
+    assert bool(swap.undo_error) == occupied
+    assert ("/usr/bin/docker start pod_abc" in attempts) == (not occupied)

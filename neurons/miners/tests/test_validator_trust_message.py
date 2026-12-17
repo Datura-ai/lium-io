@@ -93,9 +93,8 @@ def _signs_in(validator: str) -> bool:
 
 
 async def _nodes(engine, validator: str) -> set[str]:
-    service = ExecutorService.__new__(ExecutorService)
     with Session(engine) as session:
-        service.executor_dao = ExecutorDao(session=session)
+        service = ExecutorService(ExecutorDao(session=session), ssh_service=None)
         return {e.address for e in await service.get_executors_for_validator(validator, "miner")}
 
 

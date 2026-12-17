@@ -28,6 +28,7 @@ class RequestType(enum.Enum):
     EstimateResponse = "EstimateResponse"
     PodStatesReport = "PodStatesReport"
     ResumedCreatesReport = "ResumedCreatesReport"
+    CreateDriverHeartbeat = "CreateDriverHeartbeat"
 
 
 class BaseValidatorRequest(BaseRequest, DeliveryStamps):
@@ -104,6 +105,7 @@ class PodContainerState(pydantic.BaseModel):
     pod_id: str
     container_state: ContainerState
     observed_at: datetime
+    cleanup_rental_id: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PodSshResult(str, enum.Enum):
@@ -173,6 +175,15 @@ class ResumedCreatesReport(BaseValidatorRequest):
 
     message_type: RequestType = RequestType.ResumedCreatesReport
     pod_ids: list[str] = pydantic.Field(default_factory=list)
+
+
+class CreateDriverHeartbeat(BaseValidatorRequest):
+    """Sent every command heartbeat while this connector still drives the create `command_id` for `pod_id`, the
+    hand-back drain included, so the backend holds a restart sweep's resend of it until the beats stop."""
+
+    message_type: RequestType = RequestType.CreateDriverHeartbeat
+    pod_id: str
+    command_id: str
 
 
 class ExecutorSpecRequest(BaseValidatorRequest):

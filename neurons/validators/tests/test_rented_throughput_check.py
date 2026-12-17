@@ -1559,6 +1559,8 @@ def test_a_standing_disk_verdict_names_only_a_write_this_reading_judged_failing(
             ["pypi 1.5 Mbps", "cf_up 3.0 Mbps"],
             "network: pypi 1.5 Mbps, cf_up 3.0 Mbps measured, 10 Mbps download, 5 Mbps upload required",
         ),
+        # an upload that did not finish names no rate (ticket 1623)
+        (["cf_up did not finish in 30 s"], "network: cf_up did not finish in 30 s, 5 Mbps required"),
     ],
 )
 def test_a_failed_upload_is_shown_against_the_upload_minimum(failed, detail):

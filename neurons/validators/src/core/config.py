@@ -225,15 +225,22 @@ class Settings(BaseSettings):
     # ships CUDA 13.0. Non-compliant unrented executors are fully gated (multiplier 0).
     # Currently-rented executors are always exempt.
     MIN_NVIDIA_DRIVER_VERSION: str = Field(env="MIN_NVIDIA_DRIVER_VERSION", default="580.65.06")
-    # A second floor per driver branch (the major version): a driver is compared with the floor of the highest listed
-    # branch at or below its own; one older than the lowest listed branch is below. off = not checked; log (default) =
-    # the NVML check event records the floor a driver is below, nothing else changes; on = below it counts as below
-    # MIN_NVIDIA_DRIVER_VERSION (the incentive gate and the rental probe). Set on only with the security owner.
+    # A second floor per driver branch (the major version): a driver is compared with the floor of the lowest listed
+    # branch at or above its own, so an unlisted branch between two listed ones is below. off = not checked; log =
+    # the NVML check event records the floor a driver is below, nothing else changes; on (default) = below it counts
+    # as below MIN_NVIDIA_DRIVER_VERSION: the incentive gate at once (a free node earns no idle incentive), and from
+    # NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM (unix seconds, UTC) the rental probe also holds a free node (hidden, no
+    # new rentals). Changed only with the security owner.
     NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE: Literal["off", "log", "on"] = Field(
-        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", default="log"
+        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", default="on"
+    )
+    NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM: int = Field(
+        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", default=1_797_595_200  # 2026-12-18T12:00:00Z
     )
     NVIDIA_DRIVER_BRANCH_FLOORS: str = Field(
-        env="NVIDIA_DRIVER_BRANCH_FLOORS", default="580.159.03,595.71.05", pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$"
+        env="NVIDIA_DRIVER_BRANCH_FLOORS",
+        default="580.178.04,595.91.07,610.57.04,615.71.09",
+        pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$",
     )
 
     TIME_DELTA_FOR_EMISSION: float = 0.01
@@ -460,13 +467,12 @@ class Settings(BaseSettings):
     # The scrape mounts a size-limited vloopback volume the way a rental does and reports the verdict in
     # its SCRAPE_OK event. Kill switch: off, the scrape skips the test (baked in by FileEncryptService).
     VLOOPBACK_SCRAPE_CHECK_ENABLED: bool = Field(env="VLOOPBACK_SCRAPE_CHECK_ENABLED", default=True)
-    # Item 3 — run the GPU work-proof on every claimed card concurrently (own challenge per card,
-    # sized from the registry SKU) and time the aggregate on the validator, so a count lie either
-    # fails device selection or serialises past a wide wall-clock threshold.
-    # Off by default until enforcement is on in prod: a validator on the public image pulls each release at once,
-    # so a true default would enforce there before the shadow step. It never runs beside a renter. Details: DAH-6576.
-    MATMUL_ALLCARDS_CHECK_ENABLED: bool = Field(env="MATMUL_ALLCARDS_CHECK_ENABLED", default=False)
+    # The all-cards GPU work-proof always runs; off, it runs in shadow (logs its verdict, fails no node). Kept until
+    # the shadow readout of this build. Details: DAH-6978.
     MATMUL_ALLCARDS_ENFORCEMENT_ENABLED: bool = Field(env="MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", default=False)
+    # A scheduled check publishes its last measurement instead of running; off, it runs and logs what a skip would
+    # have published. Details: DAH-8344.
+    CHECK_SCHEDULE_SKIP_ENABLED: bool = Field(env="CHECK_SCHEDULE_SKIP_ENABLED", default=False)
     # Item 2b — send the advertised CPU-core count in the rental-verification health check so the
     # host's Docker daemon creates the probe with `--cpus=<advertised>` and rejects a count that
     # exceeds the machine's physical cores (a signal the lscpu wrapper cannot forge, since dockerd
@@ -512,6 +518,15 @@ class Settings(BaseSettings):
     # pinned or throttled the renter below 95% of its advertised cores, and zero its score. A raised
     # oom_score_adj is recorded only, never scored.
     RENTED_POD_RESOURCES_CHECK_ENABLED: bool = Field(env="RENTED_POD_RESOURCES_CHECK_ENABLED", default=True)
+    # DAH-8197 — a rented pod created without swap whose cgroup allows swap. Off: recorded as a warning only,
+    # until prod data shows how many nodes it hits. On: the check fails and the score is 0.
+    RENTED_POD_SWAP_SCORE_ENABLED: bool = Field(env="RENTED_POD_SWAP_SCORE_ENABLED", default=False)
+    # DAH-8179 — a rented pod whose memory the host cut below 95% of what it was created with. Off: recorded as
+    # a warning only, until prod data shows how many nodes it hits. On: the check fails and the score is 0.
+    RENTED_POD_MEMORY_SCORE_ENABLED: bool = Field(env="RENTED_POD_MEMORY_SCORE_ENABLED", default=False)
+    # Zero a rented node's score when host memory outside Lium's containers exceeds the host RAM the rented
+    # pods' limits leave. Off: the reading is only logged in the check's what_we_saw, to count nodes before it scores.
+    HOST_RAM_TAKEN_SCORE_ENABLED: bool = Field(env="HOST_RAM_TAKEN_SCORE_ENABLED", default=False)
     # a rented image without sshd gets the pinned static OpenSSH (services/static_sshd.py) instead of an
     # apt install from public mirrors; with CRITICAL=1 in its versions.env, running pods on it get the new build too.
     # On by default so a critical pin reaches pods without a per-deployment step; set false only to roll back.
@@ -579,8 +594,7 @@ class Settings(BaseSettings):
     # A node whose containers cannot reach the internet passed every check. CHECK runs the rental probe's
     # `egress` step, which resolves and fetches pypi.org inside its renter container, and fails the
     # probe on it with NO_OUTBOUND_INTERNET (score 0). Slow still passes. Decider: taiberium; backup jam6099.
-    # The same flag gates ContainerOutboundCheck, which runs that probe every cycle on the node's container networks
-    # in shadow only (logged and reported, never scored; no setting turns it live).
+    # The same flag gates ContainerOutboundCheck, which runs that probe every cycle on the node's container networks.
     NO_OUTBOUND_INTERNET_CHECK_ENABLED: bool = Field(env="NO_OUTBOUND_INTERNET_CHECK_ENABLED", default=True)
     # ticket-0361: a node failed 16 rents in 24 h, every one a template it did not have cached; its
     # dockerd pulls through the mirror docker.m.daocloud.io, whose DNS lookup times out, while cached

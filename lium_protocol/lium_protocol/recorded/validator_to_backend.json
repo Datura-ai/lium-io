@@ -99,6 +99,12 @@
             "pod_id": "9a8b7c6d-5e4f-4302-b1a0-f9e8d7c6b5a4",
             "container_state": "reaped",
             "observed_at": "2026-09-08T20:31:05Z"
+          },
+          {
+            "pod_id": "1c73b68d-82be-4875-9dd2-15f9aabe4294",
+            "container_state": "absent",
+            "cleanup_rental_id": "65a3e619-ecd8-4162-b868-c300e9759264",
+            "observed_at": "2026-09-08T20:32:42Z"
           }
         ]
       }
@@ -394,6 +400,12 @@
             "pod_id": "9a8b7c6d-5e4f-4302-b1a0-f9e8d7c6b5a4",
             "container_state": "reaped",
             "observed_at": "2026-09-08T20:31:05Z"
+          },
+          {
+            "pod_id": "1c73b68d-82be-4875-9dd2-15f9aabe4294",
+            "container_state": "absent",
+            "cleanup_rental_id": "65a3e619-ecd8-4162-b868-c300e9759264",
+            "observed_at": "2026-09-08T20:32:42Z"
           }
         ]
       }
@@ -713,6 +725,17 @@
         "pod_ids": [
           "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"
         ]
+      }
+    },
+    {
+      "expect": "CreateDriverHeartbeat",
+      "message": {
+        "message_type": "CreateDriverHeartbeat",
+        "sent_at": null,
+        "forwarded_at": null,
+        "queue_depth": null,
+        "pod_id": "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9",
+        "command_id": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
       }
     }
   ]
