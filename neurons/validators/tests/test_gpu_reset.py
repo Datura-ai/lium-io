@@ -2373,3 +2373,33 @@ async def test_stop_and_gpu_outcomes_are_saved_before_start():
 
     report, _ = await _reset(FakeHost(), start=start, save_progress=save)
     assert report.container_restarted
+
+
+@pytest.mark.asyncio
+async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path):
+    from dataclasses import replace
+
+    def receipt(request):
+        marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", request, "cmd")
+        return replace(marker, path=str(tmp_path / "receipt"))
+
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            stop = f"/usr/bin/docker stop -t 10 {NAME}"
+            if stop in cmd or cmd.startswith("if [ -f "):
+                # Execute only the receipt logic locally, substituting the daemon's result.
+                shell = cmd.replace(stop, "true")
+                result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
+                return make_command_result(result.returncode == 0, result.stdout, exit_code=result.returncode)
+            return await super().run(cmd, **kwargs)
+
+    host = Host()
+    marker = receipt("first")
+    assert not await marker.confirmed(host)
+    with pytest.raises(gpu_reset.asyncio.CancelledError):
+        await _reset(host, stop_receipt=marker, save_progress=AsyncMock(side_effect=gpu_reset.asyncio.CancelledError))
+    assert await receipt("first").confirmed(host)
+    assert not await receipt("second").confirmed(host)
+    assert subprocess.run(["sh", "-c", receipt("second").stop("false")]).returncode != 0
+    assert not await receipt("second").confirmed(host)
+    assert await receipt("first").confirmed(host)

@@ -173,6 +173,7 @@ from services.gpu_reset import (
     GpuResetRefused,
     GpuResetReport,
     ResetRunCheck,
+    ResetStopReceipt,
     container_gpu_uuids,
     interrupted_reset_state,
     reset_pod_gpus,
@@ -18105,6 +18106,9 @@ class DockerService:
 
             return await reset_pod_gpus(
                 runner,
+                stop_receipt=ResetStopReceipt.for_reset(
+                    payload.container_name, payload.pod_id, payload.request_id, payload.command_id
+                ) if payload.answer_until_receipt and payload.command_id else None,
                 save_progress=save_progress if payload.answer_until_receipt and payload.command_id else None,
                 container_name=payload.container_name,
                 pod_gpu_uuids=payload.gpu_uuids,
@@ -18180,6 +18184,12 @@ class DockerService:
                         )
                 if mount not in (0, 2):
                     return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
+            stopped = False
+            if payload.command_id:
+                receipt = ResetStopReceipt.for_reset(
+                    payload.container_name, payload.pod_id, payload.request_id, payload.command_id
+                )
+                stopped = await receipt.confirmed(runner)
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
             # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
             try:
@@ -18203,7 +18213,7 @@ class DockerService:
                     _m("Interrupted GPU reset mark handoff failed", extra=get_extra_info({**default_extra, "error": str(exc)}))
                 )
                 return GpuResetReport(ok=False, detail="the interrupted reset mark handoff failed")
-            return GpuResetReport(ok=True, container_restarted=running)
+            return GpuResetReport(ok=True, container_restarted=running, pod_stopped=stopped)
 
         report: GpuResetReport = await self._pod_gpu_operation(
             payload,
@@ -18217,7 +18227,9 @@ class DockerService:
             failed=lambda detail: GpuResetReport(ok=False, detail=detail),
             gpu_uuids=payload.gpu_uuids,
         )
-        return ResetRunCheck(container_running=report.container_restarted) if report.ok else None
+        if not report.ok:
+            return None
+        return ResetRunCheck(container_running=report.container_restarted, stopped_by_reset=report.pod_stopped)
 
     async def lock_pod_gpu_clocks(
         self,

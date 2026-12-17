@@ -1393,6 +1393,7 @@ class ComputeClient:
         progress = await self._until_stored(
             f"read reset progress {command_id}", lambda: redis_service.get(f"reset_progress:{command_id}")
         )
+        stopped = progress is not None or result.stopped_by_reset
         answer = PodGpuResetResult(
             miner_hotkey=request.miner_hotkey,
             executor_id=request.executor_id,
@@ -1403,11 +1404,11 @@ class ComputeClient:
             # the code an old validator and the backend already read as "the reset's effect on the pod is not known"
             error_code=GpuResetErrorCode.ExecutorUnreachable,
             # A confirmed stop followed by a running host proves a restart.
-            container_restarted=progress is not None and result.container_running,
+            container_restarted=stopped and result.container_running,
             detail="interrupted by a validator restart and not run again; the container is now "
             + ("running" if result.container_running else "stopped"),
-            pod_stopped=True if progress is not None else None,
-            stopped_by_reset=progress is not None,
+            pod_stopped=True if stopped else None,
+            stopped_by_reset=stopped,
             gpus=json.loads(progress) if progress is not None else [],
         ).model_dump_json()
         stored = await self._until_stored(

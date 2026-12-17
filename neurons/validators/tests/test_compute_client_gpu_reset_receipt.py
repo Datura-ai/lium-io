@@ -576,3 +576,18 @@ async def test_interrupted_stopped_pod_replays_recorded_outcome(client, outcome)
     assert answer.gpus[0].result == outcome
     await client.miner_driver(GpuResetResultReceipt(**POD, reset_command_id="reset"))
     assert await service.get("reset_progress:reset") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [False, True])
+async def test_host_receipt_before_redis_progress_answers_without_inventing_gpu_outcomes(client, running):
+    await cut_off(client, reset().model_dump_json())
+    client.container_service.handle_container.return_value = ResetRunCheck(
+        container_running=running, stopped_by_reset=True
+    )
+    await client.check_interrupted_resets()
+    await checks_done(client)
+    [answer] = client.message_queue
+    assert answer.pod_stopped and answer.stopped_by_reset
+    assert answer.container_restarted is running
+    assert not answer.gpus

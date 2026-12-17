@@ -871,8 +871,9 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
     )
 
 
-async def _check_interrupted(state, mount=0, service=None, docker=None, gpu_uuids=None, request_id="r1", **connect):
+async def _check_interrupted(state, mount=0, service=None, docker=None, gpu_uuids=None, request_id="r1", command_id="", **connect):
     payload = ResetPodGpuRequest(
+        command_id=command_id,
         miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=gpu_uuids or ["GPU-1"], request_id=request_id
     )
     executor_info = MagicMock(address="203.0.113.5", ssh_port=22, tdx_quote=None)
@@ -1854,3 +1855,20 @@ async def test_reset_progress_lasts_until_delete_and_cannot_be_recreated_by_a_la
     await service.drop_kept_reset_answers_of_pod("pod")
     await service.save_reset_progress("op", "[]")
     assert await service.get("reset_progress:op") is None
+
+@pytest.mark.asyncio
+async def test_interrupted_reset_keeps_the_mark_until_the_stop_receipt_can_be_read():
+    service = _redis_service()
+    await _reset_in_progress(service)
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    async def check():
+        return await _check_interrupted(
+            AsyncMock(return_value=False), service=service, command_id="reset", return_value=connection
+        )
+
+    with patch("services.docker_service.ResetStopReceipt.confirmed", AsyncMock(side_effect=[TimeoutError, True])):
+        assert await check() is None
+        assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+        assert await check() == ResetRunCheck(container_running=False, stopped_by_reset=True)
+        assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)

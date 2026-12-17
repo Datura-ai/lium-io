@@ -33,6 +33,7 @@ Safety invariants, each pinned by a test:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -927,6 +928,36 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
     return [f"{name} (pid {pid})" for pid, name in sorted(held.items())]
 
 
+@dataclass(frozen=True)
+class ResetStopReceipt:
+    """One replaceable receipt per container on the executor, independent of connector lifetime."""
+
+    path: str
+    token: str
+
+    @classmethod
+    def for_reset(cls, container: str, pod_id: str, request_id: str, command_id: str) -> ResetStopReceipt:
+        slot = hashlib.sha256(container.encode()).hexdigest()
+        token = hashlib.sha256(json.dumps([container, pod_id, request_id, command_id]).encode()).hexdigest()
+        return cls(f"/run/lium-reset-stop-{slot}", token)
+
+    def stop(self, command: str) -> str:
+        # Prepare before stopping. Publish only on success, in the same remote shell, even if SSH hangs up.
+        path = shlex.quote(self.path)
+        return (
+            f"trap '' HUP; umask 077; tmp={path}.$$.tmp; "
+            """trap 'rm -f "$tmp"' EXIT; """
+            f'printf %s {self.token} > "$tmp" && {command} >/dev/null && mv -f "$tmp" {path}'
+        )
+
+    async def confirmed(self, runner: SSHCommandRunner) -> bool:
+        path = shlex.quote(self.path)
+        result = await _run(runner, f"if [ -f {path} ]; then cat {path}; fi")
+        if result.exit_code != 0:
+            raise RuntimeError("Could not read reset stop receipt")
+        return (result.stdout or "").strip() == self.token
+
+
 async def reset_pod_gpus(
     runner: SSHCommandRunner,
     *,
@@ -939,6 +970,7 @@ async def reset_pod_gpus(
     local_volume_path: str | None = None,
     settle_seconds: float = 2.0,
     keep_waiting: Callable[[], bool] = lambda: False,
+    stop_receipt: ResetStopReceipt | None = None,
     save_progress: Callable[[GpuResetReport], Awaitable[None]] | None = None,
 ) -> GpuResetReport:
     """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
@@ -1038,9 +1070,8 @@ async def reset_pod_gpus(
     # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
     report.stopped_during_reset = True if report.stopped_during_reset else None
     try:
-        stopped = await _run(
-            runner, f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}", timeout=60
-        )
+        command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
+        stopped = await _run(runner, stop_receipt.stop(command) if stop_receipt else command, timeout=60)
         if stopped.exit_code >= 0:  # docker ran the stop, even one that then failed
             report.stopped_during_reset = True
         if stopped.exit_code != 0:
@@ -1228,6 +1259,7 @@ class ResetRunCheck:
     """The host showed no step of an interrupted reset run still active; the container's state it then showed."""
 
     container_running: bool
+    stopped_by_reset: bool = False
 
 
 # a stop dockerd accepted before the run was cut off ends within its grace plus the kill: a read past it must agree
