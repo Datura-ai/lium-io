@@ -568,9 +568,17 @@ async def test_delete_during_first_commit_removes_the_late_image(svc, monkeypatc
     creates = docker_service_module.inflight_creates
     key = docker_service_module.executor_key(payload)
 
+    images = set()
+
     def cancel_during_commit(cmd, *args, **kwargs):
         if "/usr/bin/docker commit" in cmd:
             assert creates.cancel(payload.pod_id, key)
+            images.add("sha256:late")
+        if cmd.startswith("/usr/bin/docker image ls ") and f"label=lium.pod-layer={payload.pod_id}" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout="\n".join(images))
+        if cmd == "/usr/bin/docker image rm sha256:late":
+            images.remove("sha256:late")
         return answer(cmd, *args, **kwargs)
 
     ssh.run.side_effect = cancel_during_commit
@@ -580,6 +588,5 @@ async def test_delete_during_first_commit_removes_the_late_image(svc, monkeypatc
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "cancelled_by_delete"
-    cleanup = [c for c in _docker(ssh.commands, "image rm") if f"label=lium.pod-layer={payload.pod_id}" in c]
-    assert len(cleanup) == 1
-    assert ssh.commands.index(cleanup[0]) > ssh.commands.index(_docker(ssh.commands, "commit")[0])
+    assert not images
+    assert ssh.commands.index("/usr/bin/docker image rm sha256:late") > ssh.commands.index(_docker(ssh.commands, "commit")[0])

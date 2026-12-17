@@ -3146,8 +3146,13 @@ class _EditSwap:
                                 extra=get_extra_info({**self.default_extra, "parked": self.parked_name, "error": (removed.stderr or "").strip()}),
                             )
                         )
-                if exc is None or isinstance(exc, _CreateCancelledByDelete):
-                    # A delete can list images before the first commit lands. Sweep again after removing the park.
+                if isinstance(exc, _CreateCancelledByDelete):
+                    # A delete can list images before the commit lands. Use its verified cleanup after removing the park.
+                    pod_id = self.container_name.removeprefix(POD_CONTAINER_PREFIX)
+                    await _remove_kept_layer_images(
+                        self.ssh_client, pod_id, lambda: inflight_creates.runs_uncancelled(pod_id)
+                    )
+                elif exc is None:
                     # the pod's commits no container runs from (a fresh start, the renter's own reboot, a commit that
                     # landed after its timeout) sit outside every quota; Docker refuses to remove one still in use
                     await self._run(
