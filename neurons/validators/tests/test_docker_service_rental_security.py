@@ -4,29 +4,26 @@ import re
 import shlex
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-
-from ssh_channel_double import create_process_answering_through
 from uuid import uuid4
 
 import pytest
-
+import services.docker_service as docker_service_module
 from datura.requests.miner_requests import ExecutorSSHInfo
+from helpers import no_host_start_lock, shared_pod_start_stop_lock
 from payload_models.payloads import (
     AddSshPublicKeyRequest,
     ContainerCreateRequest,
     ContainerDeleteRequest,
-    FailedContainerRequest,
     ContainerStartRequest,
     ContainerStopRequest,
     ContainerWarningCode,
     CustomOptions,
     ExternalVolumeInfo,
+    FailedContainerRequest,
     PayloadPortMapping,
     RemoveSshPublicKeysRequest,
     WorkloadKind,
 )
-import services.docker_service as docker_service_module
-from helpers import no_host_start_lock, shared_pod_start_stop_lock
 from services.docker_service import (
     IMAGE_ACCESS_UNCONFIRMED_SENTENCE,
     IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
@@ -47,7 +44,7 @@ from services.rental_docker_sdk import (
     build_gpu_docker_config,
 )
 from services.static_sshd import ENVIRONMENT_SCRIPT
-
+from ssh_channel_double import create_process_answering_through
 
 HOSTILE_USERNAME = "user'; rm -rf / #"
 HOSTILE_PASSWORD = (
@@ -90,8 +87,10 @@ class RecordingSSHClient:
         )
 
     async def create_process(self, command, *args, **kwargs):
-        # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
-        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
+        cleanup = command.startswith("timeout -k 5 ") and (
+            "sh -c '/usr/bin/docker image rm " in command or "sh -c '/usr/bin/rm -rf " in command
+        )
+        if not cleanup and not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
 
@@ -775,7 +774,7 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
     assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
     # and the image it built, before the reply rather than at the orphan sweep
     image_rm = f"/usr/bin/docker image rm {DockerService._custom_build_image_tag(payload.pod_id)} 2>/dev/null || true"
-    assert (image_rm in ssh_client.commands) is custom_dockerfile
+    assert any(image_rm in command for command in ssh_client.commands) is custom_dockerfile
 
 
 @pytest.mark.asyncio
