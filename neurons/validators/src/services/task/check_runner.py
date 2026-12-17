@@ -55,7 +55,7 @@ class CheckRunner:
         key = f"{_node_key(ctx)}:{check_id}"
         with self.store.last_snapshot(key) as previous:
             now = time.time()
-            reused = _result_from_measurement(check, ctx, previous) if previous else None
+            reused = self._result_from_measurement(check, ctx, previous) if previous else None
             decision = check.schedule.decide(DecisionInput(previous, now, reusable=reused is not None))
 
             # a skip is decided only with both at hand; naming them narrows their types
@@ -66,7 +66,7 @@ class CheckRunner:
                     return reused
                 # observation: the live result is returned and the saved measurement keeps its window
                 actual = await check.run(ctx)
-                comparison = _compare_reused_with_live(ctx, reused, actual)
+                comparison = self._comparison_with_live(ctx, check_id, reused, actual)
                 self._log(ctx, check_id, decision, age_seconds=age_seconds, skipped=False, **comparison)
                 return actual
 
@@ -77,6 +77,37 @@ class CheckRunner:
                 self.store.save(key, Snapshot(now, actual.measurement))
             self._log(ctx, check_id, decision, passed=actual.passed, measured=actual.measurement is not None)
             return actual
+
+    def _result_from_measurement(self, check: ScheduledCheck, ctx: Context, saved: Snapshot) -> CheckResult | None:
+        # the schedule's own code never fails the check it wraps: a measurement that cannot be published runs live
+        try:
+            return _result_from_measurement(check, ctx, saved)
+        except Exception as exc:  # noqa: BLE001
+            self._log_failure(ctx, check.check_id, "result_from_measurement", exc)
+            return None
+
+    def _comparison_with_live(
+        self, ctx: Context, check_id: str, reused: CheckResult, live: CheckResult
+    ) -> dict[str, object]:
+        # the live result is already at hand: a comparison that fails costs only its log fields
+        try:
+            return _compare_reused_with_live(ctx, reused, live)
+        except Exception as exc:  # noqa: BLE001
+            self._log_failure(ctx, check_id, "comparison_with_live", exc)
+            return {}
+
+    def _log_failure(self, ctx: Context, check_id: str, step: str, exc: Exception) -> None:
+        self.log.error(
+            "Check schedule failed",
+            exc_info=True,
+            **{
+                **ctx.default_extra,
+                "pipeline_id": ctx.pipeline_id,
+                "check_id": check_id,
+                "step": step,
+                "error": repr(exc)[:300],
+            },
+        )
 
     def _log(self, ctx: Context, check_id: str, decision: Decision, **fields: Any) -> None:
         # merged, not passed as keywords: a key the run context already carries must not raise

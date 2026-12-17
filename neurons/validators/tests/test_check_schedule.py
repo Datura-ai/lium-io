@@ -394,3 +394,37 @@ def test_snapshot_past_the_ttl_reads_as_never_measured(monkeypatch):
 
     with store.last_snapshot("key") as expired:
         assert expired is None
+
+
+@pytest.mark.asyncio
+async def test_measurement_that_fails_to_publish_runs_the_check_live(caplog):
+    caplog.set_level(logging.INFO)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    pipeline = ports(store)
+    pipeline.checks[0].updates_from_measurement = MagicMock(side_effect=KeyError("broken"))
+
+    passed = (await run_pipeline(pipeline, ctx))[0]
+
+    assert passed
+    assert decisions(caplog)[-1]["reason"] == Reason.NOT_REUSABLE_THIS_CYCLE
+    assert any(record.getMessage() == "Check schedule failed" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_comparison_that_fails_still_returns_the_live_result(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    monkeypatch.setattr(
+        "neurons.validators.src.services.task.check_runner._compare_reused_with_live",
+        MagicMock(side_effect=TypeError("broken")),
+    )
+
+    passed = (await run_pipeline(ports(store), ctx))[0]
+
+    assert passed
+    assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
+    assert any(record.getMessage() == "Check schedule failed" for record in caplog.records)
