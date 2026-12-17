@@ -2411,3 +2411,29 @@ async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherw
     await restarted.fail_creates_cut_off_by_restart()
     assert restarted.resumed_creates_report.pod_ids == (["pod-1"] if pending else [])
     assert bool(restarted.message_queue) is not pending
+
+
+@pytest.mark.asyncio
+async def test_restart_settlement_stops_if_lead_changes_before_exec():
+    service = _redis_service()
+    client = _client(service)
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    assert await client._accept_create_dispatch(reboot, 1)
+    await service.add_pending_pod("miner-hk", "exec-1", "pod-1", command_id=reboot.command_id)
+    client._lead_lock.local.token = LEAD_TOKEN.encode()
+    client._hand_back_lead = MagicMock()
+    pipe = service.redis.pipeline()
+    execute = pipe.execute
+
+    async def change_lead():
+        await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "next-connector")
+        return await execute()
+
+    with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, "execute", change_lead):
+        with pytest.raises(redis_service_module.ConnectorLeadLost):
+            await client.fail_creates_cut_off_by_restart_until_done()
+
+    client._hand_back_lead.assert_called_once()
+    assert await service.get_pending_pods("miner-hk", "exec-1")
+    assert not client.message_queue
+    assert client.resumed_creates_report is None

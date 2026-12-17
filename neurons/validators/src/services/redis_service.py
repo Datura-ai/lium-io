@@ -1409,13 +1409,15 @@ class RedisService:
             await self.remove_unacked_container_created(pod_id, superseded)
 
     async def clear_failed_reboot_marker(
-        self, miner_hotkey: str, executor_id: str, pod_id: str, command_id: str
+        self, miner_hotkey: str, executor_id: str, pod_id: str, command_id: str, lead_key: str, lead_token: bytes | str
     ) -> None:
         # No rent receipt here. Leave other dispatches, port reservations and reset marks alone.
         def keep(item: dict) -> bool:
             return item.get("pod_id") != pod_id or item.get("command_id") != command_id or bool(item.get("kind"))
 
-        await self._update_pending_pods(miner_hotkey, executor_id, lambda items: [i for i in items if keep(i)])
+        await self._update_pending_pods(
+            miner_hotkey, executor_id, lambda items: [i for i in items if keep(i)], lead=(lead_key, lead_token)
+        )
 
     async def remove_pending_pod(
         self,
@@ -1491,6 +1493,8 @@ class RedisService:
         executor_id: str,
         change: Callable[[list[dict]], list[dict]],
         also: Callable[[], RedisWrites] | None = None,
+        *,
+        lead: tuple[str, bytes | str] | None = None,
     ) -> None:
         """Read, change and write one executor's pending list as one WATCH/MULTI transaction: a concurrent add or
         remove makes EXEC fail and the change rerun on the new list, so neither write is lost (lium-io#1952).
@@ -1500,6 +1504,13 @@ class RedisService:
             while True:
                 try:
                     await pipe.watch(PENDING_PODS_PREFIX)
+                    if lead is not None:
+                        key, token = lead
+                        await pipe.watch(key)
+                        current = await pipe.get(key)
+                        encode = self.redis.get_encoder().encode
+                        if not token or current is None or encode(current) != encode(token):
+                            raise ConnectorLeadLost(key)
                     pending_pods = change(_parse_pending_pods(await pipe.hget(PENDING_PODS_PREFIX, field)))
                     pipe.multi()
                     if pending_pods:

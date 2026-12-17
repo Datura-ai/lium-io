@@ -1959,6 +1959,9 @@ class ComputeClient:
             try:
                 await self.fail_creates_cut_off_by_restart()
                 return
+            except ConnectorLeadLost as exc:
+                self._hand_back_lead("lost the lead during restart settlement", exc)
+                raise
             except Exception as exc:
                 logger.error(
                     _m(
@@ -2076,7 +2079,8 @@ class ComputeClient:
         for report, create in reports:
             if create.reboot_command and isinstance(report, FailedContainerRequest):
                 await redis_service.clear_failed_reboot_marker(
-                    create.miner_hotkey, create.executor_id, report.pod_id, create.reboot_command
+                    create.miner_hotkey, create.executor_id, report.pod_id, create.reboot_command,
+                    CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token,
                 )
         # pod id -> the interrupted creates' ids, retired once the pod's report is sent
         self._restart_reported_create_ids = reported_create_ids
