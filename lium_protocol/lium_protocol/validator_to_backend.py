@@ -23,6 +23,7 @@ from typing import Any, Literal
 import pydantic
 
 from .base import DeliveryStamps, Message, Registry, WorkloadKind
+from .telemetry import TelemetrySample
 
 
 class ValidatorMessageType(enum.Enum):
@@ -64,6 +65,7 @@ class ValidatorMessageType(enum.Enum):
     ResumedCreatesReport = "ResumedCreatesReport"
     # unreleased: while a connector drives a create, the beat that says so
     CreateDriverHeartbeat = "CreateDriverHeartbeat"
+    TelemetryBatch = "TelemetryBatch"
 
 
 VALIDATOR_MESSAGES: Registry[ValidatorMessage] = Registry(ValidatorMessageType)
@@ -675,3 +677,17 @@ class PodGpuClocksResult(PodContainerResponse):
     error_code: GpuResetErrorCode | None = None
     gpus: list[GpuClockOutcome] = []
     detail: str | None = None
+
+
+@VALIDATOR_MESSAGES.register
+class TelemetryBatch(ValidatorMessage):
+    model_config = pydantic.ConfigDict(extra="forbid")
+    message_type: ValidatorMessageType = ValidatorMessageType.TelemetryBatch
+    version: int = pydantic.Field(strict=True, ge=1, le=1)
+    samples: list[TelemetrySample] = pydantic.Field(min_length=1, max_length=100)
+
+    @pydantic.model_validator(mode="after")
+    def unique_samples(self):
+        if len({(s.miner_hotkey, s.executor_uuid, s.measured_at_ms) for s in self.samples}) != len(self.samples):
+            raise ValueError("duplicate sample in batch")
+        return self

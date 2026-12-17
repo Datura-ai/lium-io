@@ -91,6 +91,7 @@ from protocol.vc_protocol.validator_requests import (
 from websockets.asyncio.client import ClientConnection
 
 from core.config import settings
+from liumd_reports.forwarder import TelemetryForwarder
 from core.utils import _m, get_extra_info
 from clients.subtensor_client import SubtensorClient
 from incentive.estimates import estimate_executor
@@ -462,10 +463,30 @@ class ComputeClient:
             await self.resend_unacked_container_created()
         await self._resend_host_fault_failures()
 
-        async for raw_msg in ws:
-            await self.handle_message(raw_msg)
-            if self.resumed_creates_report is not None and self._answers_a_replayed_success(raw_msg):
-                await self._send_resumed_creates_report_once_answered(ws)
+        forwarder = None
+        if settings.LIUMD_HISTORY_REDIS and self._lead_lock is not None and not self.draining:
+            forwarder = asyncio.create_task(self._forward_telemetry(ws))
+        try:
+            async for raw_msg in ws:
+                await self.handle_message(raw_msg)
+                if self.resumed_creates_report is not None and self._answers_a_replayed_success(raw_msg):
+                    await self._send_resumed_creates_report_once_answered(ws)
+        finally:
+            if forwarder is not None:
+                forwarder.cancel()
+                await asyncio.gather(forwarder, return_exceptions=True)
+
+    async def _forward_telemetry(self, ws: ClientConnection) -> None:
+        def active() -> bool:
+            return self.ws is ws and not self.draining and self._lead_lock is not None
+
+        def ready() -> bool:
+            return active() and not self.is_reply_being_sent and not self.message_queue
+
+        async with aioredis.Redis.from_url(
+            settings.LIUMD_HISTORY_REDIS, socket_timeout=1, socket_connect_timeout=1
+        ) as redis:
+            await TelemetryForwarder(redis, ws, ready, active).run()
 
     def _answers_a_replayed_success(self, raw_msg: str | bytes) -> bool:
         """pops the success a rent-finished answers; one naming another dispatch of the pod answers nothing"""

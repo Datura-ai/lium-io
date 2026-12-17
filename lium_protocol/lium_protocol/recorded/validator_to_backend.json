@@ -737,6 +737,71 @@
         "pod_id": "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9",
         "command_id": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
       }
+    },
+    {
+      "expect": "TelemetryBatch",
+      "message": {
+        "sent_at": null,
+        "forwarded_at": null,
+        "queue_depth": null,
+        "message_type": "TelemetryBatch",
+        "version": 1,
+        "samples": [
+          {
+            "miner_hotkey": "test-miner",
+            "executor_uuid": "3740bafa-5be7-4ad5-b802-468572ae8529",
+            "measured_at_ms": 1700000000000,
+            "received_at_ms": 1700000000300,
+            "boot_id": "fb5238ee-b12d-484d-b22d-9f335cf40aa6",
+            "collection_ms": 301,
+            "uptime_s": 498.07,
+            "io_interval_ms": 152.08956600000002,
+            "cpu_busy_pct": 57.6271186440678,
+            "load_1m": 1.37,
+            "ram_total_bytes": 16109793280,
+            "ram_available_bytes": 14104203264,
+            "root_used_bytes": 79048654848,
+            "root_free_bytes": 75828756480,
+            "docker_used_bytes": 79048654848,
+            "docker_free_bytes": 75828756480,
+            "read_bytes_s": 26931,
+            "write_bytes_s": 73549924,
+            "read_iops": 7,
+            "write_iops": 2499,
+            "max_busy_pct": 40.76545264124167,
+            "read_await_ms": 0.5,
+            "write_await_ms": 4.5,
+            "avg_queue_depth": 1.5,
+            "disk_latency_interval_ms": 30000,
+            "rx_bytes_s": 1499,
+            "tx_bytes_s": 2512,
+            "rx_errors": 0,
+            "tx_errors": 0,
+            "rx_drops": 0,
+            "tx_drops": 0,
+            "process_count": 465,
+            "running_process_count": 2,
+            "container_count": 6,
+            "running_container_count": 6,
+            "gpu_count": 1,
+            "gpu_incomplete": false,
+            "gpus": [
+              {
+                "gpu_uuid": "GPU-9ab50727-76a3-411d-8444-ecb7e9b2c679",
+                "utilization_pct": 98.0,
+                "memory_utilization_pct": 0.0,
+                "vram_total_mib": 23034.0,
+                "vram_used_mib": 615.8125,
+                "temperature_c": 54,
+                "power_mw": 71719,
+                "power_limit_w": 72.0,
+                "clock_mhz": 1575,
+                "compute_process_count": 1
+              }
+            ]
+          }
+        ]
+      }
     }
   ]
 }

@@ -92,6 +92,12 @@ jobs:
         run: python3 scripts/check_public_figures.py
 
   validators:
+    services:
+      telemetry-redis:
+        image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
+        ports: ["16379:6379"]
+    env:
+      TEST_TELEMETRY_REDIS: redis://127.0.0.1:16379/14
     name: Validators Tests
     needs: route
     if: ${{ !cancelled() && needs.route.outputs.validators == 'true' && needs.route.outputs.approved == 'true' && (github.event_name == 'merge_group' || vars.MERGE_QUEUE_ENABLED != 'true') }}
@@ -137,6 +143,24 @@ jobs:
           ASYNC_SQLALCHEMY_DATABASE_URI: sqlite+aiosqlite:///test.db
           TDX_VERIFIER_URL: http://localhost:8000/verify
         run: pdm run pytest tests/test_loopback_plugin_setup.py tests/test_sshd_bootstrap_script.py -v --tb=short --strict-markers
+      - name: Verify signed delivery over HTTPS
+        env:
+          LIUMD_REPORT_REDIS: redis://127.0.0.1:16379/15
+          LIUMD_REPORT_ORIGIN: https://127.0.0.1:18408
+          TEST_LIUMD_RECEIVER: "1"
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/../../datura:$PWD/../executor/src:$PWD/src"
+          export SSL_CERT_FILE="$RUNNER_TEMP/receiver.crt"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=IP:127.0.0.1 -keyout "$RUNNER_TEMP/receiver.key" -out "$SSL_CERT_FILE"
+          pdm run uvicorn liumd_reports.receiver:create_app --factory --host 127.0.0.1 --port 18408 \
+            --ssl-certfile "$SSL_CERT_FILE" --ssl-keyfile "$RUNNER_TEMP/receiver.key" &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --retry 10 --retry-connrefused --cacert "$SSL_CERT_FILE" "$LIUMD_REPORT_ORIGIN/"
+          pdm run pytest ../../tests/reports/test_delivery.py -q -k 'not real_report_schedule_and_expiry'
+
 
   executor:
     name: Executor Tests
