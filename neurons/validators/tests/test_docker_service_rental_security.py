@@ -773,7 +773,7 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
     # the refused fresh create takes back the workspace volume it made
     assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
     # and the image it built, before the reply rather than at the orphan sweep
-    image_rm = f"/usr/bin/docker image rm {DockerService._custom_build_image_tag(payload.pod_id)} 2>/dev/null || true"
+    image_rm = f"/usr/bin/docker image rm {DockerService._custom_build_image_tag(payload.pod_id)}"
     assert any(image_rm in command for command in ssh_client.commands) is custom_dockerfile
 
 

@@ -530,3 +530,25 @@ async def test_delete_reaps_only_created_seeds_for_the_workspace(svc):  # noqa: 
         text=True,
     )
     assert result.stdout.split() == ["rm", "-v", "expected_seed"]
+
+
+@pytest.mark.parametrize("has_files", [True, False])
+def test_probe_removal_retries_without_masking_refusal(monkeypatch, caplog, has_files):
+    api = _ArchiveApi({})
+    client = RentalDockerSdkClient(api)
+    monkeypatch.setattr(client, "_image_has_files_at_sync", lambda *_: has_files)
+
+    def remove(container, *, v):
+        api.removed.append(container)
+        if has_files or len(api.removed) == 1:
+            raise RuntimeError("cannot remove probe")
+
+    monkeypatch.setattr(api, "remove_container", remove)
+    spec = ContainerRunSpec(image="sha256:abc", name="pod_a", tmpfs=("/root/cache",))
+    if has_files:
+        with pytest.raises(ImageFilesUnderTmpfs):
+            client._check_image_tmpfs_sync(spec)
+    else:
+        client._check_image_tmpfs_sync(spec)
+    assert api.removed == ["probe", "probe"]
+    assert "probe" in caplog.text

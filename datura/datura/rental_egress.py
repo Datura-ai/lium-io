@@ -415,17 +415,21 @@ def _bridge_drops(iface: str, forward_only: bool) -> str:
     ) + " || fail"
 
 
-def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
+def _drop_steps(
+    bridge: str | None, legacy_bridges: list[str], forward_only: bool = False, *,
+    forward_chains: tuple[str, str] = FORWARD_CHAINS,
+) -> list[tuple[str, str]]:
     """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
     its own drops only. It never jumps to DOCKER-USER, whose rules ahead of ours a provider may set to accept, nor to
     CHAINS: a release that knows only CHAINS deletes them in its cleanup, and iptables refuses to delete a chain another
     one still jumps to."""
     a, b = CHAINS
-    fa, fb = FORWARD_CHAINS
+    fa, fb = forward_chains
+    forward_ours = _first_ours("FWD", forward_chains)
     # a FORWARD that cannot be listed still answers whether each chain is jumped to: the rebuilt one is the chain
     # nothing jumps to, never a guess that could be the one in force; an unanswered check rebuilds neither
     pick_forward = (
-        f'{_READ_FORWARD}; if [ -n "$FWD" ]; then FACTIVE=$({_FORWARD_OURS}); else '
+        f'{_READ_FORWARD}; if [ -n "$FWD" ]; then FACTIVE=$({forward_ours}); else '
         f"$IPT -C FORWARD -j {fa} 2>/dev/null; RA=$?; $IPT -C FORWARD -j {fb} 2>/dev/null; RB=$?; "
         f'case "$RA$RB" in 01) FACTIVE={fa} ;; 10) FACTIVE={fb} ;; 11) FACTIVE= ;; '
         f'*) fail "FORWARD not readable: chain in force unknown" ;; esac; fi; '
@@ -459,8 +463,12 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
     if bridges:
         steps.append(("rule", f"for BR in {shlex.join(bridges)}; do {_bridge_drops('$BR', forward_only)}; done"))
     if forward_only:
+        # The compatibility jump follows the independent guard installed immediately above it.
+        jump = _FORWARD_JUMP
+        if forward_chains == _PREVIOUS_FORWARD_CHAINS:
+            jump = f'{_FORWARD_AT}; $IPT -I FORWARD "$((AT + 1))" -j $FNEW || fail "compatibility jump not inserted"'
         return steps + [
-            ("forward-jump", _FORWARD_JUMP),
+            ("forward-jump", jump),
             ("unhook-old", "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done"),
             ("flush-old", "$IPT -F $FOLD || fail"),
         ]
@@ -530,8 +538,13 @@ def link_local_drop_script(
             *lines,
             f"step boot-late; if [ -f {mark} ]; then echo '{BOOT_LATE_LINE}'; rm -f {mark}; fi",
             f"step boot-restore; {_boot_restore(boots, host_root)}",
-            # Networks may outlive the last rental. Replace the live rules before retiring the old pair.
-            *(f"step {name}; {cmd}" for name, cmd in _remove_chain_steps(_PREVIOUS_FORWARD_CHAINS)),
+            # Older validators only inspect the original pair. Reconcile it with current
+            # bridges after the independent v2 guard is live, including removal of stale drops.
+            *(
+                f"step {name}; {cmd}"
+                for name, cmd in _drop_steps(bridge, legacy_bridges, True, forward_chains=_PREVIOUS_FORWARD_CHAINS)
+                if name not in ("probe", "docker-user")
+            ),
             # after the boot copy, and not in it: counters need no restore before dockerd, the next apply adds them
             *([f"step ssh-count; {ssh_count_step(counted)}"] if counted is not None else []),
             "exit 0",
@@ -593,6 +606,8 @@ def _boot_install(boot: str | None, host_root: str, i: int) -> str:
     # Bind repeated paths once to keep the 32-bridge helper within the kernel argument limit.
     paths = f"BS={shlex.quote(host_root + path)} BD={shlex.quote(host_root + dropin_path)} BU={shlex.quote(host_root + unit_path)}"
     script, dropin, own = '"$BS"', '"$BD"', '"$BU"'
+    # A previous installer can leave a directory at the old script's .tmp path.
+    staged = f"{script}.tmp" if boot is not None else f"{script}.tmp.$$"
     dirs = " ".join(shlex.quote(host_root + p.rsplit("/", 1)[0]) for p in (path, dropin_path))
     name = unit_path.rsplit("/", 1)[1]
     after = "".join(f" {BOOT_COPIES[j][1].rsplit('/', 1)[1]}" for j in range(i))
@@ -613,7 +628,7 @@ def _boot_install(boot: str | None, host_root: str, i: int) -> str:
     # restart at boot is started without the boot copy
     return (
         f"{paths}; if ! mkdir -p {dirs}; then BOOT_FAILED=1; echo 'boot restore not installed: directories not created{what}'; "
-        f"elif ! {{ {write} > {script}.tmp && mv -f {script}.tmp {script}; }}; then "
+        f"elif ! {{ {write} > {staged} && mv -f {staged} {script}; }}; then "
         f"BOOT_FAILED=1; echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif ! {{ printf {unit} > {own}.tmp && printf {hook} > {dropin}.tmp; }}; then "
         f"BOOT_FAILED=1; echo 'boot restore not installed: drop-in not written{what}'; "

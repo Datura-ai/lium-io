@@ -12458,28 +12458,26 @@ class DockerService:
         scratch_dir = self._custom_build_scratch_dir(pod_id)
         # bounded as the build's own teardown is: a failed create or edit waits on it before its rollback
         setup_timeout_s = int(settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS)
-        try:
-            if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
-                return
-            await _run_with_host_timeout(
-                ssh_client,
-                f"/usr/bin/docker image rm {shlex.quote(image_tag)} 2>/dev/null || true",
-                setup_timeout_s,
-            )
-            if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
-                return
-            await _run_with_host_timeout(
-                ssh_client,
-                f"/usr/bin/rm -rf {shlex.quote(scratch_dir)}",
-                setup_timeout_s,
-            )
-        except Exception as exc:  # noqa: BLE001 — best-effort
-            logger.warning(
-                _m(
-                    "Custom build artifact cleanup failed (non-fatal)",
-                    extra=get_extra_info({**default_extra, "error": str(exc), "image_tag": image_tag}),
+        for operation, command in (
+            ("image", f"/usr/bin/docker image rm {shlex.quote(image_tag)}"),
+            ("scratch", f"/usr/bin/rm -rf {shlex.quote(scratch_dir)}"),
+        ):
+            for attempt in range(2):
+                if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
+                    return
+                try:
+                    result = await _run_with_host_timeout(ssh_client, command, setup_timeout_s)
+                    if result.exit_status == 0 or (
+                        operation == "image" and "No such image" in (result.stderr or "")
+                    ):
+                        break
+                    failure = f"exit {result.exit_status}"
+                except Exception as exc:
+                    failure = type(exc).__name__
+                logger.warning(
+                    "Custom build %s cleanup failed for %s (attempt %d): %s",
+                    operation, image_tag, attempt + 1, failure,
                 )
-            )
 
     async def _abort_if_cancelled_by_delete(
         self,

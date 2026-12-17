@@ -1826,3 +1826,13 @@ async def test_busy_retry_does_not_remove_the_active_builds_artifacts(svc, monke
 
     assert result.failure_step == "build_node_busy"
     cleanup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_artifact_cleanup_retries_host_timeouts(svc, monkeypatch, caplog):
+    run = AsyncMock(return_value=Mock(exit_status=124, stderr=""))
+    monkeypatch.setattr(docker_service, "_run_with_host_timeout", run)
+    await svc._cleanup_custom_build_artifacts(None, "test", {})
+    for cmd in ("image rm", "rm -rf"):
+        assert sum(cmd in call.args[1] for call in run.await_args_list) == 2
+    assert "124" in caplog.text

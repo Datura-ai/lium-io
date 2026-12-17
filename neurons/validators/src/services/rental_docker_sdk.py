@@ -1461,11 +1461,23 @@ class RentalDockerSdkClient:
             command=["/bin/true"],
             host_config=self._api_client.create_host_config(tmpfs=tmpfs),
         )["Id"]
+        inspected = False
         try:
             if any(self._image_has_files_at_sync(probe, target) for target in spec.tmpfs):
                 raise ImageFilesUnderTmpfs()
+            inspected = True
         finally:
-            self._api_client.remove_container(probe, v=True)
+            for attempt in range(2):
+                try:
+                    self._api_client.remove_container(probe, v=True)
+                    break
+                except Exception as exc:
+                    if _is_docker_not_found_error(exc):
+                        break
+                    logger.warning("Cannot remove image probe %s (attempt %d)", probe, attempt + 1)
+                    # Fail closed on a leaked probe, preserving an earlier inspection refusal.
+                    if attempt and inspected:
+                        raise
 
     def _image_has_files_at_sync(self, container: str, target: str) -> bool:
         """Check the image tree through the never-started probe.

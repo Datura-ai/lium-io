@@ -1721,11 +1721,12 @@ def test_the_apply_puts_a_jump_to_our_chain_above_a_rule_that_lets_a_bridge_thro
     apply()
     ours = (state / "FORWARD").read_text().splitlines()[0]
     assert ours in rental_egress.FORWARD_CHAINS
-    assert (state / "FORWARD").read_text().splitlines() == [ours, "ACCEPT -i br-0123456789ab", "DOCKER-USER"]
+    assert (state / "FORWARD").read_text().splitlines() == [ours, "LIUM-EGRESS-FWD-A", "ACCEPT -i br-0123456789ab", "DOCKER-USER"]
     assert read() == {}
     apply()  # the swap: one jump to the other chain, in the same place
     assert (state / "FORWARD").read_text().splitlines() == [
         next(chain for chain in rental_egress.FORWARD_CHAINS if chain != ours),
+        "LIUM-EGRESS-FWD-B",
         "ACCEPT -i br-0123456789ab",
         "DOCKER-USER",
     ]
@@ -1880,7 +1881,9 @@ def test_the_forward_jump_goes_just_ahead_of_the_first_rule_that_can_let_traffic
     subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
 
     ours = rental_egress.FORWARD_CHAINS[0]
-    assert (state / "FORWARD").read_text().splitlines() == [ours if rule == "OURS" else rule for rule in after]
+    assert (state / "FORWARD").read_text().splitlines() == [
+        target for rule in after for target in ([ours, "LIUM-EGRESS-FWD-A"] if rule == "OURS" else [rule])
+    ]
     assert (state / "DOCKER-USER").read_text().splitlines()[1:] == ["ACCEPT -d 10.0.0.0/8", "RETURN"]
 
 
@@ -1892,7 +1895,7 @@ def test_a_forward_without_a_jump_to_docker_user_gets_one_behind_the_hosts_drops
     subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
 
     ours = rental_egress.FORWARD_CHAINS[0]
-    assert (state / "FORWARD").read_text().splitlines() == ["DROP -d 10.0.0.0/8", ours, "DOCKER-USER", "ACCEPT -i eth0"]
+    assert (state / "FORWARD").read_text().splitlines() == ["DROP -d 10.0.0.0/8", ours, "LIUM-EGRESS-FWD-A", "DOCKER-USER", "ACCEPT -i eth0"]
 
 
 _FORWARD_UNLISTABLE = (
@@ -1921,6 +1924,8 @@ def test_a_forward_its_iptables_cannot_list_still_gets_the_drops(tmp_path, docke
     assert done.stdout.splitlines().count(rental_egress.FORWARD_UNLISTED) == 1
     ours = rental_egress.FORWARD_CHAINS[0]
     expected = [ours, "DOCKER-USER", "ACCEPT"] if docker_jump else [ours, "ACCEPT", "-j DOCKER-USER"]  # -A: the stub keeps the rule as written
+    if copy == "apply":
+        expected.insert(1, "LIUM-EGRESS-FWD-A")
     assert (state / "FORWARD").read_text().splitlines() == expected
     bridges = ("br-0123456789ab", "docker0")
     assert [_verdict(state, bridge) for bridge in bridges] == ["DROP", "DROP"]
@@ -2001,7 +2006,7 @@ def test_a_repeat_apply_on_an_unlistable_forward_never_rebuilds_the_chain_in_for
         assert (state / first).read_text() == in_force
         return
     assert done.returncode == 0, done.stderr
-    assert (state / "FORWARD").read_text().splitlines() == [second, "DOCKER-USER", "ACCEPT"]
+    assert (state / "FORWARD").read_text().splitlines() == [second, "LIUM-EGRESS-FWD-B", "DOCKER-USER", "ACCEPT"]
     assert _verdict(state, "br-0123456789ab") == "DROP"
 
 
@@ -2801,7 +2806,9 @@ def test_forward_always_jumps_to_our_chain_whoever_made_docker_user(tmp_path, do
         done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
     [(_, rules)] = _jumps_and_rules(state)
-    [ours, docker_user] = (state / "FORWARD").read_text().split()  # stand 2678-04: DOCKER-USER's own rules see traffic
+    [ours, previous, docker_user] = (state / "FORWARD").read_text().split()
+    assert previous in rental_egress._PREVIOUS_FORWARD_CHAINS
+    assert (state / previous).read_text().splitlines() == rules
     assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
     assert (state / ours).read_text().splitlines() == rules
     assert rules == _drops("br-0123456789ab")
@@ -3400,3 +3407,18 @@ def test_upgrade_keeps_previous_boot_copy_when_install_fails(tmp_path):
     assert "boot restore not installed" in result.stdout
     assert old_boot.read_text() == "exit 42\n"
     assert _verdict(state, "br-0123456789ab") == "DROP"
+
+
+def test_old_reader_sees_current_drops_and_stale_boot_is_replaced(tmp_path):
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    old_boot = root / "etc/lium/rental-egress-forward-boot.sh"
+    old_boot.parent.mkdir(parents=True, exist_ok=True)
+    old_boot.write_text("exit 42\n")
+    old_boot.with_suffix(".sh.tmp").mkdir()
+    bridge = "br-0123456789ab"
+    (state / "FORWARD").write_text(f"ACCEPT -i {bridge}\nDOCKER-USER\n")
+    subprocess.run(["sh", "-c", link_local_drop_script(bridge, [], str(root))], env=env, check=True)
+    assert old_boot.read_bytes() == (root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")).read_bytes()
+    ahead = (state / "FORWARD").read_text().split("ACCEPT")[0].splitlines()
+    previous = next(chain for chain in ahead if chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
+    assert set(_drops(bridge)) <= set((state / previous).read_text().splitlines())
