@@ -71,7 +71,7 @@ class _NothingToSend(Exception):
 class LiumdVerifyCheck:
     """One signed `liumd run` for the selected steps.
 
-    `mode="enforce"` is fatal and fail-closed: any refusal, timeout, missing step, failed
+    `mode="enforce"` is fatal and fail-closed: a primary refusal, timeout, missing step, failed
     judgement or broken chain fails the node, and the SSH step is not run. `mode="shadow"` is
     log-only: the SSH step has already decided, this run only records the comparison.
     """
@@ -239,8 +239,6 @@ class LiumdVerifyCheck:
                     short = f"{budget:.0f}s left below the {floor}s floor"
                 elif cards_asked:
                     cards_budget = min(self._cards_cap_seconds(cards_count), budget - rest_floor)
-                    if cards_budget < _MIN_MATMUL_SECONDS:
-                        short = f"{cards_budget:.0f}s left for the cards"
                 if short is None:
                     break
                 if not cards_asked or self._allcards_decides(ctx, "no_task_time", short):
@@ -255,6 +253,7 @@ class LiumdVerifyCheck:
             cards_elapsed_s: float | None = None
             problem = specs_problem = None
             card_problem = card_specs_problem = None
+            timed_out_cards = None
             if split:
                 # The all-cards verdict fails a node whose cards serialise, so its wall clock is
                 # timed here: the executor's own timing is the one thing this check cannot trust.
@@ -265,17 +264,32 @@ class LiumdVerifyCheck:
                 try:
                     card_answer = await self._call(ctx, cards_budget, cards_wire, None)
                 except _NothingToSend as exc:
-                    if self._allcards_decides(ctx, exc.reason, exc.detail):
+                    # A timeout leaves every card unanswered. CapabilityCheck decides whether
+                    # the current workload covers them. A timeout alone is not a lost connection.
+                    if exc.reason == "timeout" and allcards_enforced():
+                        timed_out_cards = ctx.services.validation.judge_all_cards(
+                            cards,
+                            [
+                                {"card_index": index, "ok": False, "reason": "timeout"}
+                                for index in range(cards_count)
+                            ],
+                            time.perf_counter() - started,
+                        )
+                    elif self._allcards_decides(ctx, exc.reason, exc.detail):
                         return self._miss(ctx, exc.reason, exc.detail)
                     cards.close()
                     cards = None
                     matmul_step = primary_wire
-                    budget -= cards_budget
+                    # Reclaim unused time on an early miss, keeping the primary and VerifyX caps.
+                    budget = min(
+                        self._cap_seconds(want_matmul, want_verifyx),
+                        max(budget - cards_budget, task_seconds_left(ctx) - margin),
+                    )
                 else:
                     cards_elapsed_s = time.perf_counter() - started
             if card_answer is not None:
-                # a broken chain or specs mismatch is the answer's integrity, not an all-cards
-                # outcome, so it fails the node whatever the all-cards setting
+                # Parse-level nonce, executor and schema errors above are call misses.
+                # A parsed answer must pass chain and specs checks even in all-cards shadow.
                 if self.mode == "enforce":
                     failure = self._enforced_answer(ctx, card_answer)
                     if failure is not None:
@@ -331,6 +345,9 @@ class LiumdVerifyCheck:
                     cards_elapsed_s=cards_elapsed_s,
                     combined=card_answer is None,
                 )
+                # Never defer a missing, malformed or failed primary proof.
+                if timed_out_cards is not None and matmul_result is not None and matmul_result.success:
+                    matmul_result = ctx.services.validation.all_cards_failure(timed_out_cards)
             if verifyx_step is not None and verifyx_challenge is not None:
                 verifyx_response = self._consume_verifyx(
                     ctx, answer, verifyx_challenge, fallbacks
@@ -616,11 +633,19 @@ class LiumdVerifyCheck:
 
         all_cards = None
         if cards_asked:
-            evidence = {int(card.get("card_index")): card for card in (data.get("per_card") or [])}
-            if not evidence and self._allcards_decides(
-                ctx, f"cards_{cards_step.status}", "no per-card evidence"
-            ):
-                fallbacks["matmul"] = f"cards_{cards_step.status}"
+            evidence = {}
+            per_card = data.get("per_card")
+            if not isinstance(per_card, list):
+                per_card = []
+            for card in per_card:
+                index = card.get("card_index") if isinstance(card, dict) else None
+                if type(index) is not int or not 0 <= index < len(cards.challenges) or index in evidence:
+                    evidence.clear()
+                    break
+                evidence[index] = card
+            reason = "malformed_card_index" if per_card and not evidence else f"cards_{cards_step.status}"
+            if not evidence and self._allcards_decides(ctx, reason, "no usable per-card evidence"):
+                fallbacks["matmul"] = reason
                 self._metric(
                     ctx, "fallback", "matmul", fallbacks["matmul"], step_ms=cards_step.ms
                 )
