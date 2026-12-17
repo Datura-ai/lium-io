@@ -119,9 +119,10 @@ def _in_helper(command: str, helper: str) -> bool:
 def test_script_rebuilds_the_rules_in_a_fresh_chain_and_swaps_it_in():
     full = link_local_drop_script("br-0123456789ab", ["docker0"])
     script = full[: full.index("if [ ! -d ")]  # the rules; the boot copy after them is the same text again
-    for bridge in ("br-0123456789ab", "docker0"):
-        for rule in _drops(bridge):
-            assert f"$IPT -A $NEW {rule}" in script
+    assert "for BR in br-0123456789ab docker0; do" in script
+    for rule in _drops("$BR"):
+        for chain in ("$NEW", "$FNEW"):
+            assert f"$IPT -A {chain} {rule}" in script
     # the new chain is flushed and filled before its jump goes in; then every jump to the old one is removed
     order = [
         "$IPT -F $NEW",
@@ -139,7 +140,7 @@ def test_script_rebuilds_the_rules_in_a_fresh_chain_and_swaps_it_in():
     # only the metadata ranges are dropped (Azure's wire server and Alibaba's metadata besides link-local, each
     # with DNS open as link-local is): private ranges stay reachable
     assert set(METADATA_CIDRS) == {LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32"}
-    assert script.count(" -d ") == 24 and all(script.count(f"-d {c} ") == 8 for c in METADATA_CIDRS)
+    assert script.count(" -d ") == 12 and all(script.count(f"-d {c} ") == 4 for c in METADATA_CIDRS)
     assert "-A $FNEW" not in script.replace("-A $FNEW -i ", "")
 
 
@@ -147,7 +148,7 @@ def test_an_ended_legacy_pod_or_a_recreated_network_leaves_no_rule():
     before = link_local_drop_script("br-aaaaaaaaaaaa", ["docker0"])
     after = link_local_drop_script("br-bbbbbbbbbbbb", [])
     assert "br-aaaaaaaaaaaa" not in after and "docker0" not in after
-    assert "-i br-aaaaaaaaaaaa" in before
+    assert "for BR in br-aaaaaaaaaaaa docker0;" in before
 
 
 def test_bridge_name_and_legacy_sources_are_parsed_safely():
@@ -2428,7 +2429,7 @@ async def test_a_pod_bridge_whose_pod_is_stopped_or_not_started_yet_is_guarded()
 
     assert error is None and guarded["legacy_bridges"] == [f"br-{LEGACY_NET_ID[:12]}"]
     [helper] = _helper_calls(ssh)
-    assert f"-i br-{LEGACY_NET_ID[:12]} " in helper
+    assert f"br-{LEGACY_NET_ID[:12]}; do" in helper
 
 
 @pytest.mark.asyncio
@@ -2527,7 +2528,7 @@ def test_a_root_executor_runs_no_container(tmp_path, monkeypatch):
     assert (tmp_path / "ran").exists()
 
 
-@pytest.mark.parametrize("pod_count", [32, 36])
+@pytest.mark.parametrize("pod_count", [32, 36, 128])
 def test_apply_and_read_commands_for_pod_bridges_still_start(pod_count):
     """Stand 2678-02: the shell gets the whole command as one argument, and the kernel refuses one over 128 KiB
     (E2BIG), so nothing applies. The executor inventories every labelled pod bridge, stopped pods' too."""
@@ -3093,7 +3094,7 @@ async def test_the_pre_start_guard_requires_the_pods_own_bridge_in_the_applied_r
     if on_host:
         assert error is None and guarded["legacy_bridges"] == [f"br-{LEGACY_NET_ID[:12]}"]
         [helper] = _helper_calls(ssh)
-        assert f"-i br-{LEGACY_NET_ID[:12]} " in helper
+        assert f"br-{LEGACY_NET_ID[:12]}; do" in helper
     else:
         assert error == f"the pod's bridge {LEGACY_NET_ID[:12]} is not in the applied rules"
 

@@ -37,7 +37,6 @@ import logging
 import re
 import shlex
 from collections.abc import Awaitable, Callable
-from itertools import groupby
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -242,14 +241,8 @@ _STEP_FUNCS = (
 
 
 def _steps(steps: list[tuple[str, str]]) -> list[str]:
-    lines = [_STEP_FUNCS]
-    for name, group in groupby(steps, key=lambda step: step[0]):
-        if name == "rule":
-            # One fail-fast block keeps the helper and both boot copies under the shell argument limit.
-            lines.append("step rule; " + " && ".join(command.removesuffix(" || fail") for _, command in group) + " || fail")
-        else:
-            lines.extend(f"step {name}; {command}" for _, command in group)
-    return lines
+    return [_STEP_FUNCS, *(f"step {name}; {command}" for name, command in steps)]
+
 
 
 # Detach the old releases' jumps (never read or flush their chains: another iptables build may have written them). One
@@ -412,6 +405,16 @@ def ssh_count_step(bridges: list[str]) -> str:
     )
 
 
+def _bridge_drops(iface: str, forward_only: bool) -> str:
+    chains = ("$FNEW",) if forward_only else ("$NEW", "$FNEW")
+    return " && ".join(
+        f"$IPT -A {chain} {drop_rule(iface, proto, cidr)}"
+        for cidr in METADATA_CIDRS
+        for proto in PROTOCOLS
+        for chain in chains
+    ) + " || fail"
+
+
 def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
     """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
     its own drops only. It never jumps to DOCKER-USER, whose rules ahead of ours a provider may set to accept, nor to
@@ -452,12 +455,9 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
             ("unhook-new", f"{_unhook('DOCKER-USER', '$NEW')}; {_unhook('FORWARD', '$FNEW')}"),
             ("flush-new", "$IPT -F $NEW || fail; $IPT -F $FNEW || fail"),
         ]
-    chains = ("$FNEW",) if forward_only else ("$NEW", "$FNEW")
-    for match in dict.fromkeys(([bridge] if bridge else []) + legacy_bridges):
-        for cidr in METADATA_CIDRS:
-            for proto in PROTOCOLS:
-                for chain in chains:
-                    steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto, cidr)} || fail"))
+    bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy_bridges))
+    if bridges:
+        steps.append(("rule", f"for BR in {shlex.join(bridges)}; do {_bridge_drops('$BR', forward_only)}; done"))
     if forward_only:
         return steps + [
             ("forward-jump", _FORWARD_JUMP),
@@ -497,16 +497,33 @@ def link_local_drop_script(
     # host. The mark next to the script stays from the start until they apply, so a late or timed-out copy is reported
     late = '"${0%/*}/' + BOOT_LATE.rsplit("/", 1)[1] + '"'
 
-    def boot(boot_lines: list[str]) -> str:
-        return (
+    def boot(forward_only: bool) -> str:
+        # Write literal per-bridge rules for existing boot readers. Expand on the host so
+        # neither copy puts the whole inventory times the rule set into one argument.
+        steps = _drop_steps(bridge, legacy_bridges, forward_only)
+        boot_lines = _steps([(name, "@DROPS@" if name == "rule" else cmd) for name, cmd in steps])
+        script = (
             f"{{ : > {late}; }} 2>/dev/null; E=$(( $(date +%s) + ${{LIUM_EGRESS_BOOT_WAIT:-{BOOT_WAIT_SECONDS}}} )); "
             "until ( " + "; ".join(["HOST_NS=", *boot_lines, "exit 0"]) + ' ); do [ "$(date +%s)" -lt "$E" ] || '
             f"exit 1; sleep 1; done; rm -f {late}; exit 0"
         )
 
+        before, marker, after = script.partition("@DROPS@; ")
+        if not marker:
+            return f"printf '%s\\n' {shlex.quote(script)}"
+        bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy_bridges))
+        template = shlex.quote(_bridge_drops("%s", forward_only) + "; ")
+        # One argument per placeholder, for each bridge in the inventory.
+        args = " ".join(['"$BR"'] * template.count("%s"))
+        return (
+            f"( printf '%s' {shlex.quote(before)} && "
+            f"for BR in {shlex.join(bridges)}; do printf {template} {args} || exit 1; done && "
+            f"printf '%s\\n' {shlex.quote(after)} )"
+        )
+
     # the FORWARD copy rebuilds FORWARD's pair only: a release that knows only CHAINS may rewrite the first copy with
     # newer bridges since, which this copy must never replace with its own older set
-    boots = (boot(lines), boot(_steps(_drop_steps(bridge, legacy_bridges, forward_only=True))))
+    boots = (boot(False), boot(True))
     mark = shlex.quote(host_root + BOOT_LATE)
     return "; ".join(
         [
@@ -572,7 +589,7 @@ def _boot_install(boot: str | None, host_root: str, i: int) -> str:
         write = f"cat {shlex.quote(host_root + BOOT_FORWARD_SCRIPT)}"
     else:
         path, unit_path, dropin_path, what = BOOT_COPIES[i]
-        write = f"printf '%s\\n' {shlex.quote(boot)}"
+        write = boot
     # Bind repeated paths once to keep the 32-bridge helper within the kernel argument limit.
     paths = f"BS={shlex.quote(host_root + path)} BD={shlex.quote(host_root + dropin_path)} BU={shlex.quote(host_root + unit_path)}"
     script, dropin, own = '"$BS"', '"$BD"', '"$BU"'

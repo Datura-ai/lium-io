@@ -766,7 +766,7 @@ async def remove_finished_helpers_mounting(
     volume = shlex.quote(volume_name)
     seeds = (
         f"/usr/bin/docker ps -aq --filter label={WORKSPACE_SEED_LABEL}={volume}"
-        f" --filter status=created --filter volume={volume} --filter 'name=_seed$'"
+        " --filter status=created"
     )
     await ssh_client.run(
         f'ids=$({seeds}); test -z "$ids" || /usr/bin/docker rm -v $ids >/dev/null 2>&1 || true',
