@@ -169,6 +169,7 @@ class Settings(BaseSettings):
     REDIS_PASSWORD: str | None = Field(env="REDIS_PASSWORD", default=None)
     BACKEND_COMMAND_HEARTBEAT_SECONDS: float = Field(default=20, gt=0)
     BACKEND_COMMAND_ANSWER_TTL_SECONDS: int = Field(default=900, gt=0)
+    INTERRUPTED_RESET_CHECK_TIMEOUT_SECONDS: float = Field(default=900, gt=0)
     # the chain read in one backend request's miner address lookup on a cold cache, which can hang, and separately
     # the wait behind another caller's first load; the portal read and its cached-snapshot fallback keep their own
     # bounds (the portal's is 60 s), so 60 + 60 + 60 s leaves the request its failure answer inside the backend's

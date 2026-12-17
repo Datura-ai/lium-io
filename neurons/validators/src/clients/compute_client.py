@@ -1407,7 +1407,7 @@ class ComputeClient:
         # host read can complete recovery. A receipt or delete ends the wait.
         while True:
             try:
-                async with asyncio.timeout(settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS):
+                async with asyncio.timeout(settings.INTERRUPTED_RESET_CHECK_TIMEOUT_SECONDS):
                     while True:
                         held = await self._until_stored(
                             f"read interrupted reset {command_id}", lambda: redis_service.get_backend_command(command_id)
@@ -1984,6 +1984,7 @@ class ComputeClient:
         unacked = await redis_service.unacked_container_created() if creates else {}
         rented_pod_ids = await redis_service.rented_pod_ids() if creates else frozenset()
         resumed: list[str] = []
+        to_resume: list[tuple[str, InflightBackendCreate]] = []
         reports: list[tuple[FailedContainerRequest | ContainerCreated, InflightBackendCreate]] = []
         reported_create_ids: dict[str, list[str]] = {}
         for pod_id, pod_creates in creates.items():
@@ -2023,27 +2024,11 @@ class ComputeClient:
             for cut_off in pod_creates:  # whichever of the pod's cut-off creates held it
                 await redis_service.release_cut_off_create_lock(cut_off.executor_id, pod_id, cut_off.create_id)
             if not command_id and create.resumes < MAX_CREATE_RESUMES:
-                # the count survives another restart before the backend's re-send arrives; the re-sent create
-                # takes over this record (its create id), so the pod keeps one
-                await redis_service.add_inflight_backend_create(
-                    pod_id,
-                    create.miner_hotkey,
-                    create.executor_id,
-                    create.workload_kind,
-                    create.create_id,
-                    resumes=create.resumes + 1,
-                )
                 for other in pod_creates:
                     if other.create_id != create.create_id:
                         await self._retire_backend_create_record(pod_id, other.create_id)
-                self.resume_by_pod_id[pod_id] = (create.resumes + 1, create.create_id)
+                to_resume.append((pod_id, create))
                 resumed.append(pod_id)
-                logger.warning(
-                    _m(
-                        "Create cut off by a connector restart, asking the backend to send it again",
-                        extra=get_extra_info({**self.logging_extra, "pod_id": pod_id, "resumes": create.resumes + 1}),
-                    )
-                )
                 continue
             if command_id:
                 for other in pod_creates:
@@ -2082,6 +2067,26 @@ class ComputeClient:
                     create.miner_hotkey, create.executor_id, report.pod_id, create.reboot_command,
                     CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token,
                 )
+        # A failed reboot cleanup can hand the sweep to another connector.
+        # Only count resumes after that cleanup succeeds.
+        for pod_id, create in to_resume:
+            # the count survives another restart before the backend's re-send arrives; the re-sent create
+            # takes over this record (its create id), so the pod keeps one
+            await redis_service.add_inflight_backend_create(
+                pod_id,
+                create.miner_hotkey,
+                create.executor_id,
+                create.workload_kind,
+                create.create_id,
+                resumes=create.resumes + 1,
+            )
+            self.resume_by_pod_id[pod_id] = (create.resumes + 1, create.create_id)
+            logger.warning(
+                _m(
+                    "Create cut off by a connector restart, asking the backend to send it again",
+                    extra=get_extra_info({**self.logging_extra, "pod_id": pod_id, "resumes": create.resumes + 1}),
+                )
+            )
         # pod id -> the interrupted creates' ids, retired once the pod's report is sent
         self._restart_reported_create_ids = reported_create_ids
         for report, create in reports:

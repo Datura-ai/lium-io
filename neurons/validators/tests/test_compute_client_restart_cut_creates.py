@@ -2420,6 +2420,7 @@ async def test_restart_settlement_stops_if_lead_changes_before_exec():
     reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
     assert await client._accept_create_dispatch(reboot, 1)
     await service.add_pending_pod("miner-hk", "exec-1", "pod-1", command_id=reboot.command_id)
+    await service.add_inflight_backend_create("other", "miner-hk", "exec-2", WorkloadKind.FILLER)
     client._lead_lock.local.token = LEAD_TOKEN.encode()
     client._hand_back_lead = MagicMock()
     pipe = service.redis.pipeline()
@@ -2437,3 +2438,6 @@ async def test_restart_settlement_stops_if_lead_changes_before_exec():
     assert await service.get_pending_pods("miner-hk", "exec-1")
     assert not client.message_queue
     assert client.resumed_creates_report is None
+    [other] = (await service.inflight_backend_creates())["other"]
+    assert other.resumes == 0
+    assert "other" not in client.resume_by_pod_id

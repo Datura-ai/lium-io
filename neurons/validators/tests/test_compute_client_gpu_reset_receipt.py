@@ -615,7 +615,7 @@ async def test_unreachable_reset_times_out_and_replays_unknown_without_rerunning
     from clients.compute_client import settings
 
     await cut_off(client, reset().model_dump_json())
-    monkeypatch.setattr(settings, "BACKEND_COMMAND_ANSWER_TTL_SECONDS", 0.05)
+    monkeypatch.setattr(settings, "INTERRUPTED_RESET_CHECK_TIMEOUT_SECONDS", 0.05)
 
     async def unreachable(_check):
         await asyncio.Event().wait()
@@ -642,7 +642,7 @@ async def test_recovery_rechecks_after_timeout_when_stop_possible(client, monkey
     await service.set("reset_stop_pending:reset", "1")
     if progress:
         await service.set("reset_progress:reset", "[]")
-    monkeypatch.setattr(settings, "BACKEND_COMMAND_ANSWER_TTL_SECONDS", 0.05)
+    monkeypatch.setattr(settings, "INTERRUPTED_RESET_CHECK_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
 
     async def check(job):
@@ -680,3 +680,20 @@ async def test_retirement_after_takeover_fences_queued_resend(client, delete):
     assert await kept_answer(client)
     service.redis.now += 901
     assert await kept_answer(client) is None
+
+
+@pytest.mark.asyncio
+async def test_recovery_can_outlast_the_answer_cache(client, monkeypatch):
+    await cut_off(client, reset().model_dump_json())
+    await client.container_service.redis_service.set("reset_stop_pending:reset", "1")
+    monkeypatch.setattr("clients.compute_client.settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS", 0.01)
+
+    async def reachable(_check):
+        await asyncio.sleep(0.03)
+        return ResetRunCheck(container_running=False, stopped_by_reset=True)
+
+    client.container_service.handle_container.side_effect = reachable
+    await client.check_interrupted_resets()
+    await asyncio.wait_for(checks_done(client), 1)
+    [answer] = client.message_queue
+    assert answer.stopped_by_reset and not answer.container_restarted
