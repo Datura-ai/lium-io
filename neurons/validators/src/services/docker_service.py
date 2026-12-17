@@ -298,6 +298,7 @@ from services.ssh_connect_timing import connect_with_phase_timing
 from services import static_sshd
 from services.storage_operations import (
     REMOTE_OPERATION_DIRECTORY,
+    WORKSPACE_SEED_LABEL,
     StorageOperationLaunchError,
     forget_storage_helper,
     new_wipe_token,
@@ -6402,9 +6403,17 @@ class DockerService:
         )
         command = (
             f"timeout -k 5 {_IMAGE_VOLUME_DIRS_TIMEOUT_SEC} /usr/bin/docker create --name {seed} --network none "
+            f"--label {WORKSPACE_SEED_LABEL}={volume} "
             f"-v {volume}:{shlex.quote(workspace)}{nocopy} --entrypoint true {shlex.quote(image)}"
         )
-        cleanup = f"/usr/bin/docker rm -fv {seed}"
+
+        async def remove_seed() -> None:
+            for _ in range(2):
+                removed = await ssh_client.run(f"/usr/bin/docker rm -fv {seed}", check=False, timeout=60)
+                if removed.exit_status == 0 or "no such container" in (removed.stderr or "").lower():
+                    return
+            raise RuntimeError("the workspace seed container could not be removed")
+
         try:
             result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
             # On restart this seed can be the first mount of a reused workspace.
@@ -6413,10 +6422,10 @@ class DockerService:
                 and _is_stale_vloopback_mountpoint_error(str(result.stderr or ""))
                 and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra)
             ):
-                await ssh_client.run(cleanup, check=False, timeout=60)
+                await remove_seed()
                 result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
         finally:
-            await ssh_client.run(cleanup, check=False, timeout=60)
+            await remove_seed()
         if result.exit_status != 0:
             logger.error(
                 _m(

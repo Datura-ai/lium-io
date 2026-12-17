@@ -430,3 +430,41 @@ def test_the_requested_image_name_rides_on_a_label_for_the_guards_that_read_it(s
     assert _spec(svc, []).labels[LIUM_IMAGE_LABEL] == "img"  # the create itself runs the inspected image ID
     # the guard sees an Engy container created by its image ID through that label
     assert "{{json .Config.Labels}}" in PRECHECK_COMMAND and f"grep -q {ENGY_IMAGE}" in PRECHECK_COMMAND
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_seed_removal_retries_and_refuses_to_continue_if_still_held(svc, persistent):  # noqa: F811
+    attempts = []
+
+    class _Ssh:
+        async def run(self, command, **kwargs):
+            if "docker create" in command:
+                return SimpleNamespace(exit_status=0)
+            assert "docker rm -fv pod_x_seed" in command
+            attempts.append(command)
+            return SimpleNamespace(exit_status=int(persistent or len(attempts) == 1), stderr="busy")
+
+    seed = svc._seed_fresh_workspace(_Ssh(), "volume_pod", "/root", "sha256:abc", ("/data",), "pod_x", {})
+    if persistent:
+        with pytest.raises(RuntimeError, match="seed"):
+            await seed
+    else:
+        await seed
+    assert len(attempts) == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_reaps_only_created_seeds_for_the_workspace(svc):  # noqa: F811
+    from services.storage_operations import remove_finished_helpers_mounting
+
+    ssh = AsyncMock()
+    ssh.run.return_value = SimpleNamespace(exit_status=0)
+    await svc._seed_fresh_workspace(ssh, "volume_pod", "/root", "sha256:abc", ("/data",), "pod_x", {})
+    assert "--label lium.workspace-seed=volume_pod" in ssh.run.await_args_list[0].args[0]
+    await remove_finished_helpers_mounting(ssh, "volume_pod")
+    command = ssh.run.await_args.args[0]
+    assert "--filter label=lium.workspace-seed=volume_pod" in command
+    assert "--filter status=created" in command
+    assert "--filter volume=volume_pod" in command
+    assert "docker rm -v " in command
