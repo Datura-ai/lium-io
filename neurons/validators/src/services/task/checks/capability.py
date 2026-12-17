@@ -19,7 +19,7 @@ from services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND, NV
 from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
 from ..availability import ReachSource, ReachTarget
-from ..check_schedule import CheckSchedule
+from ..check_schedule import CheckSchedule, Measurement
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .gpu_model_truth import (
@@ -72,7 +72,7 @@ ALLCARDS_DEFERRED_KEY = "allcards_deferred:{miner_hotkey}:{executor_uuid}"
 
 
 @dataclass(frozen=True)
-class CapabilityMeasurement:
+class CapabilityMeasurement(Measurement):
     gpu_metrics: dict | None
 
 

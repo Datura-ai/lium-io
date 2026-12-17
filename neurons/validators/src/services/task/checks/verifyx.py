@@ -29,7 +29,7 @@ from services.verifyx_validation_service import (
     _is_speed_reading,
 )
 
-from ..check_schedule import CheckSchedule
+from ..check_schedule import CheckSchedule, Measurement
 from ..messages import VerifyXMessages as Msg, render_message, shown
 from ..pipeline import CheckResult, Context
 from .disk_space import DiskSpaceCheck
@@ -239,7 +239,7 @@ class ColdRetryPending:
 
 
 @dataclass(frozen=True)
-class VerifyxMeasurement:
+class VerifyxMeasurement(Measurement):
     # holds nothing: the speed EMA the backend keeps is what a later cycle publishes
     pass
 

@@ -30,10 +30,14 @@ class Reason(StrEnum):
 
 
 @dataclass(frozen=True)
+class Measurement:
+    """What a check's pass keeps for a later cycle to publish in place of a live run; each check declares its own."""
+
+
+@dataclass(frozen=True)
 class Snapshot:
     measured_at: float
-    # what the check's last pass kept for a later cycle to publish (CheckResult.measurement)
-    measurement: object
+    measurement: Measurement
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,8 @@ class DecisionInput:
     snapshot: Snapshot | None
     now: float
     invalidated_at: float
+    # the check can publish the snapshot's measurement on this cycle's context
+    reusable: bool
 
 
 @dataclass(frozen=True)
@@ -63,6 +69,8 @@ class CheckSchedule:
             return Decision(Action.RUN, Reason.INVALIDATED)
         if decision_input.now - previous.measured_at >= self.interval.total_seconds():
             return Decision(Action.RUN, Reason.INTERVAL_EXPIRED)
+        if not decision_input.reusable:
+            return Decision(Action.RUN, Reason.NOT_REUSABLE_THIS_CYCLE)
         return Decision(Action.SKIP, Reason.FRESH_SUCCESS)
 
 

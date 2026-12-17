@@ -20,6 +20,7 @@ from .check_schedule import (
     CheckSchedule,
     Decision,
     DecisionInput,
+    Measurement,
     Reason,
     Snapshot,
     SnapshotStore,
@@ -48,7 +49,7 @@ class ScheduledCheck(Protocol):
 
     async def run(self, ctx: Context) -> CheckResult: ...
 
-    def updates_from_measurement(self, ctx: Context, measurement: Any) -> dict[str, Any] | None:
+    def updates_from_measurement(self, ctx: Context, measurement: Measurement) -> dict[str, Any] | None:
         """The updates a pass with this measurement makes to this cycle's context; None when it cannot stand now."""
         ...
 
@@ -110,14 +111,11 @@ class CheckRunner:
 
         with self.store.reserve(key) as previous:
             now = time.time()
-            decision = check.schedule.decide(DecisionInput(previous, now, invalidated_at))
-            reused = None
-            if previous and decision.action == Action.SKIP:
-                reused = _result_from_measurement(check, ctx, previous)
-                if reused is None:
-                    decision = Decision(Action.RUN, Reason.NOT_REUSABLE_THIS_CYCLE)
+            reused = _result_from_measurement(check, ctx, previous) if previous else None
+            decision = check.schedule.decide(DecisionInput(previous, now, invalidated_at, reusable=reused is not None))
 
-            if previous and reused:
+            # a skip is decided only with both at hand; naming them narrows their types
+            if decision.action == Action.SKIP and previous and reused:
                 age_seconds = int(now - previous.measured_at)
                 if settings.CHECK_SCHEDULE_SKIP_ENABLED:
                     self._log(ctx, check_id, decision, age_seconds=age_seconds, skipped=True)

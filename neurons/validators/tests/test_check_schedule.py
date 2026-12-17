@@ -10,6 +10,7 @@ from neurons.validators.src.services.task.check_runner import CheckRunner
 from neurons.validators.src.services.task.check_schedule import (
     Action,
     DecisionInput,
+    Measurement,
     Reason,
     Snapshot,
     SnapshotStore,
@@ -67,7 +68,7 @@ def decisions(caplog):
 
 
 def saved_pass(measured_at):
-    return Snapshot(measured_at, object())
+    return Snapshot(measured_at, Measurement())
 
 
 def stored_snapshot(store):
@@ -131,13 +132,14 @@ async def test_cancelled_probe_releases_ownership():
 
 def test_a_pass_stands_until_its_interval_ends_or_a_rental_starts():
     previous = saved_pass(100)
-    fresh = DecisionInput(previous, 100 + 60, 0)
-    expired = DecisionInput(previous, 100 + 7200, 0)
+    fresh = DecisionInput(previous, 100 + 60, 0, reusable=True)
+    expired = DecisionInput(previous, 100 + 7200, 0, reusable=True)
 
     for check in (PortConnectivityCheck, VerifyXCheck, CapabilityCheck):
         assert check.schedule.decide(fresh).action == Action.SKIP
         assert check.schedule.decide(expired).reason == Reason.INTERVAL_EXPIRED
         assert check.schedule.decide(replace(fresh, invalidated_at=101)).reason == Reason.INVALIDATED
+        assert check.schedule.decide(replace(fresh, reusable=False)).reason == Reason.NOT_REUSABLE_THIS_CYCLE
 
 
 def verifyx_context(network_ema):

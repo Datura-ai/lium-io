@@ -29,6 +29,7 @@ from services.container_cleanup import ContainerCleanup
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
 from .availability import REASONS_THAT_HIDE_AT_ONCE, REASONS_THAT_KEEP_STORED, AvailabilityErrorCode
+from .check_schedule import Measurement
 from .messages import (
     LoginUserMessages,
     NodeAccountMessages,
@@ -310,7 +311,7 @@ class ContextState:
 
 class CheckResult(BaseModel):
     # what a pass measured that a later cycle may publish in place of a live run (CheckRunner); None: nothing to reuse
-    measurement: object | None = Field(default=None, exclude=True)
+    measurement: Measurement | None = Field(default=None, exclude=True)
     passed: bool
     event: ValidationEvent
     updates: dict[str, Any] = {}

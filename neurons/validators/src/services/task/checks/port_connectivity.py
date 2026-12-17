@@ -22,7 +22,7 @@ from ..host_disk import (
     disk_pressure_command,
     parse_disk_pressure,
 )
-from ..check_schedule import CheckSchedule
+from ..check_schedule import CheckSchedule, Measurement
 from ..messages import PortConnectivityMessages as Msg
 from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context, ContextState
@@ -155,7 +155,7 @@ def _ssh_session_closed(ssh: object) -> bool:
 
 
 @dataclass(frozen=True)
-class PortsMeasurement:
+class PortsMeasurement(Measurement):
     verified_port_pairs: tuple[tuple[int, int], ...]
     probed_port_count: int | None
     declared_port_count: int | None
