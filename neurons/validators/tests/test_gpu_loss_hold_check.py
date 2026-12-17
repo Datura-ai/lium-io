@@ -295,9 +295,10 @@ async def test_a_node_back_from_a_dropout_is_not_listed_until_the_load_test_has_
     probe = "not json" if case == "probe_error" else probe_stdout("ok")
     ctx, _, pipeline = _hold_then_load_test_pipeline(context_factory, redis, all_cards=all_cards, probe=probe)
 
-    filler = {"id": "filler"} if case == "filler" else None
-    with patch.object(post_rental_gpu_recheck, "get_filler_only_container", return_value=filler):
-        ok, events, _ = await pipeline.run(ctx)
+    if case == "filler":
+        # the snapshot lists a filler the fake host cannot remove, so it keeps holding VRAM
+        ctx.state.rented_data.filler_containers_by_executor[ctx.executor.uuid] = "filler"
+    ok, events, _ = await pipeline.run(ctx)
 
     assert not ok
     assert events[-1].reason_code == RecheckMsg.WAITING_AFTER_GPU_LOSS.reason
@@ -510,6 +511,7 @@ async def test_a_card_missing_while_the_renter_resets_it_holds_the_cycle_without
 
 
 OTHER_CARDS = [f"GPU-b0b{i}-0000-0000-0000-00000000000{i}" for i in range(4)]
+MOVED_TO_OTHER_CARDS = {"gpu_reanchor": True, "gpu_set_moved": {"previous": UUIDS, "current": OTHER_CARDS}}
 
 
 @pytest.mark.asyncio
@@ -526,7 +528,8 @@ async def test_a_full_set_of_other_cards_is_no_hold_and_verifies_the_same_cycle(
     assert result.passed and result.event.reason_code == Msg.OK.reason and not _hidden(result)
     assert gpu_loss_hold._key(ctx) not in redis.store
     fingerprint = await GpuFingerprintCheck().run(ctx)
-    assert fingerprint.passed and fingerprint.updates == {"gpu_reanchor": True}
+    assert fingerprint.passed
+    assert fingerprint.updates == (MOVED_TO_OTHER_CARDS if listed == OTHER_CARDS else {"gpu_reanchor": True})
 
 
 @pytest.mark.asyncio
@@ -698,7 +701,7 @@ async def test_a_dropout_hold_ends_when_the_node_is_back_with_a_full_set_of_othe
 
     assert result.passed and not _hidden(result) and gpu_loss_hold._key(ctx) not in redis.store
     fingerprint = await GpuFingerprintCheck().run(ctx)
-    assert fingerprint.passed and fingerprint.updates == {"gpu_reanchor": True}
+    assert fingerprint.passed and fingerprint.updates == MOVED_TO_OTHER_CARDS
 
 
 PARTLY_SWAPPED = UUIDS[:3] + OTHER_CARDS[:1]
@@ -739,7 +742,7 @@ async def test_a_pod_on_the_old_cards_keeps_the_node_back_and_drops_the_dropout_
     # the pod recreated on the new cards: the next cycle passes and re-anchors
     cured = _ctx(context_factory, redis, listed=OTHER_CARDS, pods=(4,))
     assert (await GpuLossHoldCheck().run(cured)).passed
-    assert (await GpuFingerprintCheck().run(cured)).updates == {"gpu_reanchor": True}
+    assert (await GpuFingerprintCheck().run(cured)).updates == MOVED_TO_OTHER_CARDS
 
 
 @pytest.mark.asyncio
@@ -785,7 +788,7 @@ async def test_a_container_docker_no_longer_has_does_not_pin_the_node_at_zero(co
         (_pod(1, 4).pod_id, ContainerState.ABSENT)
     ]
     assert redis.recheck_requests == []
-    assert (await GpuFingerprintCheck().run(ctx)).updates == {"gpu_reanchor": True}
+    assert (await GpuFingerprintCheck().run(ctx)).updates == MOVED_TO_OTHER_CARDS
 
 
 @pytest.mark.asyncio

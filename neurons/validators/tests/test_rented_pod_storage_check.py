@@ -153,6 +153,11 @@ def test_a_pod_that_hangs_or_floods_cannot_stall_or_fill_the_read(tmp_path, pod_
     )
     docker.chmod(0o755)
     script = _READ_SCRIPT.format(names="pod_1 pod_2").replace("/usr/bin/docker", str(docker))
+    if pod_exec == "exec sleep 60":
+        # Check both production deadlines before shortening the wait for each sleeping pod.
+        timed_exec = f'timeout -k 5 5 {docker} exec "${{n#/}}"'
+        assert script.count(timed_exec) == 1
+        script = script.replace(timed_exec, timed_exec.replace("-k 5 5", "-k 5 0.25"))
     out = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, check=False, timeout=30)
     lines = out.stdout.splitlines()
     assert [line.split("|")[0] for line in lines] == ["/pod_1", "/pod_2"]

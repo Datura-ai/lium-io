@@ -104,6 +104,7 @@ class PodContainerState(pydantic.BaseModel):
     pod_id: str
     container_state: ContainerState
     observed_at: datetime
+    cleanup_rental_id: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
     # DAH-7429: a running pod whose start command ended (the container stays up); an older backend ignores it
     start_command_exit_code: int | None = None
     # the container and run (Docker's StartedAt) the code was read from: the backend applies it only to the pod's
@@ -240,6 +241,9 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     # DAH-5651: this cycle's DinD test container on the host never answered. None from an older validator;
     # the backend reads it with a silent rented pod as a down host.
     host_runtime_fault: bool | None = None
+    # A rented node whose scrape saw sysbox-fs or sysbox-mgr down; `sysbox_runtime` keeps the last verified value.
+    # None from an older validator; an older backend ignores the key.
+    sysbox_daemon_down: bool | None = None
     # lium_protocol 2.17.0: the rented pods this cycle's pod checks judged, each with its host-side fault codes
     # ([] = clean).
     rented_pod_faults: dict[str, list[str]] | None = None

@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import Literal, TypedDict
+from datetime import timedelta
+from typing import Any, Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT, PORT_VERIFY_FIRST_MISS_TTL_SECONDS
@@ -21,9 +22,10 @@ from ..host_disk import (
     disk_pressure_command,
     parse_disk_pressure,
 )
+from ..check_schedule import CheckSchedule, Measurement
 from ..messages import PortConnectivityMessages as Msg
 from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
-from ..pipeline import CheckResult, Context
+from ..pipeline import CheckResult, Context, ContextState
 from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
 
@@ -32,6 +34,15 @@ logger = logging.getLogger(__name__)
 # machine_scrape.py check_sysbox_gpu_compatibility's message when its 30 s `docker run --runtime=sysbox-runc` timed
 # out: a busy host, not a verdict on Sysbox
 SYSBOX_TEST_TIMED_OUT = "Test command timed out."
+# docker's stderr in that message when Sysbox's own daemons refused the create ("failed to get config from sysbox-fs:
+# ... connection refused"): the test ran and measured Sysbox down, unlike a timeout or a refused DinD probe
+SYSBOX_DAEMON_DOWN_MARKERS = ("sysbox-fs", "sysbox-mgr")
+
+
+def scrape_measured_sysbox_down(specs: dict | None) -> bool:
+    error = (specs or {}).get("sysbox_runtime_scrape_error")
+    return isinstance(error, str) and any(marker in error for marker in SYSBOX_DAEMON_DOWN_MARKERS)
+
 
 VERIFIED_PORTS_MEMORY_TTL_SECONDS = 24 * 3600
 # cycle time the DinD create leaves for the checks after it (a rented node's reads take up to ~4 min), so a slow
@@ -143,6 +154,31 @@ def _ssh_session_closed(ssh: object) -> bool:
     return callable(is_closed) and is_closed() is True
 
 
+@dataclass(frozen=True)
+class PortsMeasurement(Measurement):
+    verified_port_pairs: tuple[tuple[int, int], ...]
+    probed_port_count: int | None
+    declared_port_count: int | None
+    sysbox_runtime: bool
+
+    @classmethod
+    def of_clean_pass(cls, state: ContextState) -> PortsMeasurement | None:
+        # a pass that left a fault, a grace marker or no verified port measured nothing a later cycle may publish
+        if (
+            not state.verified_port_pairs
+            or state.dind_probe_error
+            or state.host_runtime_fault
+            or state.external_probe_blocked
+            or state.port_probe_connection_lost
+            or state.sysbox_daemon_down
+            or "port_verify_first_miss" in state.specs
+        ):
+            return None
+        return cls(
+            tuple(state.verified_port_pairs), state.probed_port_count, state.declared_port_count, state.sysbox_runtime
+        )
+
+
 class PortConnectivityCheck:
     """Verify Docker port mappings by running the batch verifier exactly like before.
 
@@ -154,6 +190,28 @@ class PortConnectivityCheck:
     # starts named containers / recovers the pod on the host: never replayed after a dropped session
     replays_after_session_drop = False
     fatal = False
+    schedule = CheckSchedule(interval=timedelta(hours=2))
+
+    def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any]:
+        # the ports and Sysbox of the last clean pass, on this cycle's state
+        pairs = list(measurement.verified_port_pairs)
+        published: dict[str, Any] = {
+            "sysbox_runtime": measurement.sysbox_runtime,
+            "verified_port_count": len(pairs),
+            "probed_port_count": measurement.probed_port_count,
+            "declared_port_count": measurement.declared_port_count,
+        }
+        state = replace(
+            ctx.state,
+            specs={
+                **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
+                "sysbox_runtime": measurement.sysbox_runtime,
+                "verified_ports": [external for _, external in pairs],
+            },
+            verified_port_pairs=pairs,
+            **published,
+        )
+        return {"default_extra": {**ctx.default_extra, **published}, "state": state}
 
     async def run(self, ctx: Context) -> CheckResult:
         extra = {**ctx.default_extra}
@@ -328,6 +386,11 @@ class PortConnectivityCheck:
                 specs={**updated_state.specs, "sysbox_runtime": True},
                 sysbox_runtime=True,
             )
+        if rented_executor is not None and scrape_measured_sysbox_down(ctx.state.specs):
+            # a measured Sysbox failure on a rented node gets its own field, so the backend can refuse a renter's reboot
+            # into the same refusal; not host_runtime_fault, which stops billing. Nothing measured sets none.
+            extra_info["sysbox_daemon_down"] = True
+            updated_state = replace(updated_state, sysbox_daemon_down=True)
         if ports_saved and sysbox_memory.is_saved:
             _record_completed_check_save_time(readiness_key)
 
@@ -439,6 +502,7 @@ class PortConnectivityCheck:
                 "default_extra": {**extra, **extra_info},
                 "state": updated_state,
             },
+            measurement=PortsMeasurement.of_clean_pass(updated_state),
         )
 
     @staticmethod
@@ -802,6 +866,12 @@ class PortConnectivityCheck:
                     # without sysbox forgets it - the next deferral may not pass SysboxRequired on it
                     await redis.clear_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
                 return _SysboxMemoryUpdate(is_saved=True)
+            if not sysbox_now and scrape_measured_sysbox_down(ctx.state.specs):
+                # the scrape saw Sysbox's daemon refuse it: the node keeps its last verified value whatever this probe
+                # (run without sysbox-runc) did, as a false would start the backend's next rental on it under runc;
+                # the failure goes out as the report's host runtime fault instead (run)
+                use_last_verified = await redis.is_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
+                return _SysboxMemoryUpdate(is_saved=True, use_last_verified=use_last_verified)
             # a probe that reached its container with sysbox-runc but whose Sysbox test timed out measured nothing too
             if sysbox_now or (result.dind_ok and not (sysbox_probed and result.sysbox_measured is None)):
                 return _SysboxMemoryUpdate(is_saved=True)

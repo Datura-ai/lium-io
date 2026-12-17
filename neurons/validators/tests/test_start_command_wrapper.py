@@ -567,26 +567,31 @@ async def test_a_pod_whose_command_ended_is_running_with_its_exit_code_and_run(c
 class _SlowExitCodeHost:
     """A healthy pod whose exit-code read hangs (review lio#2768, scenario 3)."""
 
+    read_attempted = False
+
     async def run(self, command, *args, **kwargs):
         if "docker ps" in command:
             return SimpleNamespace(stdout="cid\n", stderr="", exit_status=0)
         if START_COMMAND_EXIT_CODE_FILE in command:
+            self.read_attempted = True
             await asyncio.sleep(3)
         return SimpleNamespace(stdout="", stderr="", exit_status=0)
 
 
 @pytest.mark.asyncio
 async def test_a_hanging_exit_code_read_does_not_make_a_healthy_pod_unreachable(context_factory):
+    host = _SlowExitCodeHost()
     ctx = _scored_ctx(
-        lambda **kw: context_factory(ssh=_SlowExitCodeHost(), **kw),
+        lambda **kw: context_factory(ssh=host, **kw),
         rented_data=_snapshot_with_pod(last_verifyx_download_speed=800.0),
     )
-    # the pod reads' budget starts near 1.5 s, as in the review's run
+    # Leave room for the authorized_keys deadline margin so the optional read actually runs.
     with (
-        patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=31.5),
+        patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=45.0),
         patch(f"{RENTED_MACHINE}._restore_missing_volume_mount", AsyncMock(return_value=True)),
     ):
         result = await TenantEnforcementCheck().run(ctx)
+    assert host.read_attempted
     (state,) = result.updates["state"].pod_states
     assert (state.container_state.value, result.updates["rented"]) == ("running", True)
 
@@ -616,7 +621,7 @@ async def test_a_slow_exit_code_read_on_one_pod_keeps_both_pods_rented_and_reads
     executor.pods.append(first.model_copy(update={"pod_id": SECOND_POD_ID, "container_name": f"pod_{SECOND_POD_ID}"}))
     ctx = _scored_ctx(lambda **kw: context_factory(ssh=_TwoPodHost(), **kw), rented_data=snapshot)
     with (
-        patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=31.5),
+        patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=45.0),
         patch(f"{RENTED_MACHINE}._restore_missing_volume_mount", AsyncMock(return_value=True)),
     ):
         result = await TenantEnforcementCheck().run(ctx)

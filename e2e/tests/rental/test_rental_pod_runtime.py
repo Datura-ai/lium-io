@@ -48,7 +48,7 @@ def test_an_image_whose_default_command_is_a_bare_shell_stays_up(services):
             f" && docker image inspect -f '{{{{json .Config.Cmd}}}}' {BARE_SHELL_IMAGE}"
         )
         assert rc == 0 and out.strip() == '["/bin/bash"]', (rc, out)
-        created = lib.run(services["MinerService"].handle_container(req))
+        created = lib.run(services["ContainerService"].handle_container(req))
         assert isinstance(created, ContainerCreated), created
         try:
             _renter_can_ssh(created, renter_priv)
@@ -61,7 +61,7 @@ def test_an_image_whose_default_command_is_a_bare_shell_stays_up(services):
     finally:
         # a refused create leaves the pending flag (no ContainerCreated to release): clear it for the next case
         lib.run(
-            services["MinerService"].redis_service.remove_pending_pod(
+            services["RedisService"].remove_pending_pod(
                 lib.MINER_HOTKEY, lib.EXECUTOR_UUID, pod_id
             )
         )
@@ -106,7 +106,7 @@ def test_the_rented_pod_ssh_probe_reports_a_pod_whose_ssh_stopped_answering(serv
     renter_priv, renter_pub = lib.ssh_keypair()
     pod_id = str(uuid.uuid4())
     created = lib.run(
-        services["MinerService"].handle_container(_create_request(pod_id, renter_pub))
+        services["ContainerService"].handle_container(_create_request(pod_id, renter_pub))
     )
     assert isinstance(created, ContainerCreated), created
     try:

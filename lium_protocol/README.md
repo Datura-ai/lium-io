@@ -6,7 +6,7 @@ The validator↔backend wire, once. Pydantic v2 models for:
 - `lium_protocol.backend_to_validator` — every message the backend sends down that socket (`BackendMessageType`, 20 types: container lifecycle (with the identity-checked delete on a node a moved pod left), ssh keys, backups, Jupyter, the estimate request, the staging-only forced cycle, the one-node recheck), plus the three typeless replies it sends there (`SOCKET_REPLIES`: `Response`, `RentedMachineResponse`, `RevenuePerGpuTypeResponse` — no `message_type`, told apart by the request the validator is waiting for).
 - `lium_protocol.http` — the bodies of the backend HTTP API the validator reads between cycles (`HTTP_MODELS`, 10 bodies).
 
-No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.21.0`) is semver over the wire.
+No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.23.0`) is semver over the wire.
 
 ## Using it
 
@@ -45,9 +45,9 @@ Consumers pin a tag `lium-protocol-v<PROTOCOL_VERSION>` of this repository.
 
 ## Changing the wire, and releasing
 
-A pull request that changes the wire never touches the version. It adds a fragment `lium_protocol/changes/<short-name>.md`: the first line `minor` or `major` (the rules above), then the one-line entry for the version list below. Do not write the coming version number anywhere; nobody knows it until the release.
+A pull request that changes the wire never touches the version. It adds a fragment `lium_protocol/changes/<short-name>.md`: the first line `minor` or `major` (the rules above), then the one-line entry for the version list below. Do not write the coming version number anywhere; nobody knows it until the release. Add the fragment's file name as a line of `neurons/validators/unreleased_protocol_changes` too (the validator tests hold that file equal to `changes/`): the validator image build sees only `neurons/validators`, and its prod build refuses while the file lists a change, because no backend reads an unreleased change yet.
 
-A release is its own pull request: run `python lium_protocol/scripts/release.py`, commit what it changed and open the PR. It takes the highest bump among the fragments, writes the new version to `__init__.py`, `pyproject.toml`, `uv.lock`, this README and the snapshot, adds one line to the version list and deletes the fragments. When that PR merges, tag its merge commit:
+A release is its own pull request: run `python lium_protocol/scripts/release.py`, commit what it changed and open the PR. It takes the highest bump among the fragments, writes the new version to `__init__.py`, `pyproject.toml`, `uv.lock`, this README and the snapshot, adds one line to the version list, deletes the fragments and empties `neurons/validators/unreleased_protocol_changes`. When that PR merges, tag its merge commit:
 
 ```bash
 git tag lium-protocol-v<version> <merge commit> && git push origin lium-protocol-v<version>
@@ -55,7 +55,7 @@ git tag lium-protocol-v<version> <merge commit> && git push origin lium-protocol
 
 CI (`scripts/check_version.py`, job `protocol`) fails a PR that changes `PROTOCOL_VERSION` without deleting a fragment (deleting fragments is what marks a release PR); a release PR that does not set exactly the version its base's fragments call for, that leaves one of them, or that changes the wire; a PR that edits a fragment already on main, adds one `release.py` cannot read, or puts one in a subfolder of `changes/` (only `changes/*.md` is read); and a PR that changes the wire without adding a fragment. The wire is the committed schema snapshot under `lium_protocol/lium_protocol/snapshots/` apart from its `protocol_version` line; CI holds the snapshot equal to the models, so a change that does not alter the snapshot (a comment, a docstring, a refactor) needs no fragment. Locally: `python lium_protocol/scripts/check_version.py $(git merge-base origin/main HEAD)`.
 
-To undo a wire change that is not released yet, `git revert` alone is not enough: it deletes the change's fragment, and CI reads a deleted fragment as a release. Put the fragment back (`git checkout origin/main -- lium_protocol/changes/<name>.md`) and add a new fragment for the revert itself, with the bump its own wire change calls for. The next release then lists both lines.
+To undo a wire change that is not released yet, `git revert` alone is not enough: it deletes the change's fragment, and CI reads a deleted fragment as a release. Put the fragment back (`git checkout origin/main -- lium_protocol/changes/<name>.md`) and add a new fragment for the revert itself, with the bump its own wire change calls for; `unreleased_protocol_changes` lists both. The next release then lists both lines.
 
 ## Versions
 
@@ -103,6 +103,8 @@ To undo a wire change that is not released yet, `git revert` alone is not enough
 - `2.19.0` — `RentedPod.gpu_uuids` (optional) and `RentedExecutorsResponse.filler_gpu_uuids_by_executor` (optional, default empty): the GPU UUIDs the backend assigned to each pod, and per executor the GPU UUIDs its active fillers hold (a whole-node filler lists every card). An older backend sends neither.
 - `2.20.0` — `ResetPodGpuRequest.answer_until_receipt` (optional, default false) and `GpuResetResultReceipt` (backend → validator; `reset_command_id`): a backend that sets the flag sends the receipt once it has handled the reset's `PodGpuResetResult`, a replay or a late one included. The validator then keeps that reset's finished answer until the receipt or the pod's delete (a node-left delete included) instead of for 900 s, so a resend of the same `command_id` after any outage or validator restart replays the result and never resets the GPUs twice. A flagged request requires a nonempty `command_id` (the answer is kept under it). Without the flag (an older backend): as before. `AwaitedGpuResets` (backend → validator; `reset_command_ids`), sent once on every connect before any resend: the validator drops every answer kept until a receipt whose id is not listed (a reset still running is left to finish), so the answer of a pod now served by another validator does not stay forever. A backend that sends no list changes nothing; an older validator ignores the message.
 - `2.21.0` — PodGpuResetResult.stopped_by_reset: true when this reset's own docker stop succeeded, including a reset refused after the stop and before any GPU was reset; false for a container found already stopped.
+- `2.22.0` — `ExecutorSpecRequest.sysbox_daemon_down` (optional): the machine scrape of a rented node saw its Sysbox daemons down (the sysbox-runc test refused by sysbox-fs or sysbox-mgr), while `sysbox_runtime` keeps the node's last verified value and the report can still pass. Separate from `host_runtime_fault`, so no billing, refund or penalty read sees it. An older backend ignores the key; an older validator never sends it.
+- `2.23.0` — Add optional cleanup targets to RentedExecutorsResponse, cleanup permissions to PodRentalActiveResponse and cleanup_rental_id to PodContainerState.
 - `1.0.0` — first release.
 
 ## Tests

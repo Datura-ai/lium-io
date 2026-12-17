@@ -33,6 +33,7 @@ from .container_download_speed import (
     _FETCH_SCRIPT,
     _TIMEOUT_EXITS,
     _UPLOAD_NAMES,
+    FETCH_TIMEOUT_SECONDS,
     UPLOAD_HTTP_ERROR_READINGS_HELD,
     ContainerDownloadSpeedCheck,
     _is_slow,
@@ -416,13 +417,15 @@ def slow_detail(state: _State) -> str:
         # each failed endpoint against its own minimum: an upload is judged by the upload one (lio#2411)
         mins = {"download": reading.get("min_mbps"), "upload": reading.get("min_upload_mbps", reading.get("min_mbps"))}
         kinds = sorted({"upload" if entry.split(" ", 1)[0] in _UPLOAD_NAMES else "download" for entry in slow})
+        # "measured" only over rates: an unfinished upload names no rate
+        said = " measured" if all(entry.endswith(" Mbps") for entry in slow) else ""
         if not slow or not all(mins[kind] for kind in kinds):
             parts.append("network")
         elif len({mins[kind] for kind in kinds}) == 1:
-            parts.append(f"network: {', '.join(slow)} measured, {mins[kinds[0]]:g} Mbps required")
+            parts.append(f"network: {', '.join(slow)}{said}, {mins[kinds[0]]:g} Mbps required")
         else:
             need = ", ".join(f"{mins[kind]:g} Mbps {kind}" for kind in kinds)
-            parts.append(f"network: {', '.join(slow)} measured, {need} required")
+            parts.append(f"network: {', '.join(slow)}{said}, {need} required")
     if state.disk_failures >= READINGS_BEFORE_VERDICT:
         mb, need = (reading.get("disk") or {}).get("mb_per_s"), reading.get("disk_min_mb_per_s")
         # a standing verdict can carry a later passing, excused or unjudged write; only a write this reading judged
@@ -702,7 +705,7 @@ class RentedThroughputCheck:
             # the validator cannot reach that endpoint either, or it answered with an HTTP error: not the node's doing
             net = "none"
             upload_refused = not net_unsure and all(
-                r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in endpoints if r.mbps is None
+                r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in endpoints if r.judged_mbps is None
             )
         else:
             net = "none" if net_unsure else "pass"
@@ -721,7 +724,7 @@ class RentedThroughputCheck:
             # renter load excuses a failed endpoint only when it and the probe together reached that endpoint's floor:
             # the link carried the floor, so the shortfall is the shared link; a collapsed link with a trickle is judged
             return net_load(during) and all(
-                during[0] + (r.mbps or 0.0)
+                during[0] + (r.judged_mbps or 0.0)
                 >= (
                     settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
                     if r.endpoint in _UPLOAD_NAMES
@@ -763,7 +766,11 @@ class RentedThroughputCheck:
         if net == "fail":
             # what _judge confirmed, reused: no second control request to any endpoint
             reading["net_failed"] = [
-                f"{r.endpoint} {r.mbps:.1f} Mbps" if r.mbps is not None else f"{r.endpoint} {r.error}"
+                f"{r.endpoint} {r.mbps:.1f} Mbps"
+                if r.mbps is not None
+                else f"{r.endpoint} did not finish in {FETCH_TIMEOUT_SECONDS} s"
+                if r.unfinished
+                else f"{r.endpoint} {r.error}"
                 for r in judged.failed
             ]
         if pressure is not None:

@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from core.config import settings
 from core.utils import _m
 from incentive.config import BASE_GPU_MAP
+from incentive.estimates import score_added_result
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.executor_image_policy import normalize_sha256_digest
 from services.redis_service import (
@@ -44,7 +45,6 @@ from services.task.checks.executor_image import observed_executor_digest
 from services.task.messages import (
     CYCLE_END_READ_REASONS,
     ExecutorImageMessages,
-    FinalizeMessages,
     GpuPowerLimitMessages,
     GpuUsageMessages,
     MachineSpecMessages,
@@ -117,15 +117,6 @@ ROLLOUT_FAILURE_REASONS = frozenset(
 ROLLOUT_RESET_CAUSES = ROLLOUT_FAILURE_REASONS | {AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value}
 _OUTDATED = ExecutorImageMessages.OUTDATED.reason
 _NODE_ACCOUNT_UNVERIFIED = AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value
-# The ways a run ends with score 0 and the OUTDATED report attached instead of failing at the
-# image check: a rented executor's image check passes and the tenant-enforcement halt ends the run
-# (RENTED); a run that reaches finalize ends on VALIDATION_COMPLETED.
-RUN_ENDED_WITHOUT_FAILING = frozenset(
-    {
-        FinalizeMessages.COMPLETED.reason,
-        TenantEnforcementMessages.ALREADY_RENTED.reason,
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -1134,8 +1125,6 @@ async def log_would_credit(
     """DAH-7118, flag off: log each row the credit would add with the reward it would earn, scored as the enabled run
     scores it (same pipeline, this cycle's snapshot plus the row). No snapshot (not the rental-price incentive): the
     log carries no reward."""
-    from incentive.rental_price import score_added_result
-
     for miner_hotkey, credited, extra in would_credit:
         reward = None
         if snapshot is not None:
@@ -1308,8 +1297,7 @@ async def remember_rented_scored_results(
             writes.delete(key)
             writes.delete(vouch)
             if result.is_successful:
-                # a copy as it stands now, as the rented pass's Redis copy is: scoring later sets flags on `result`
-                idle_passes[(miner_hotkey, result.executor_info.uuid)] = (result.model_copy(deep=True), job_block)
+                idle_passes[(miner_hotkey, result.executor_info.uuid)] = (result.copy_for_scoring(), job_block)
     _idle_passes.clear()
     _idle_passes.update(idle_passes)
     _passed_last_cycle.clear()

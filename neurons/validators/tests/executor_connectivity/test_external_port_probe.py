@@ -3,6 +3,7 @@ import importlib.util
 import json
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -115,6 +116,11 @@ async def test_a_host_that_answers_only_published_ports_still_reaches_the_semi_b
     semi, fallback = mocker.Mock(), mocker.Mock()
     semi.verify = mocker.AsyncMock(return_value=(PORTS, []))
 
+    mocker.patch.object(BatchVerifier, "REPROBE_DELAY_SEC", 0)
+    # Yield between simulated attempts without waiting for the two-second retry delay.
+    verifier_asyncio = SimpleNamespace(**vars(asyncio))
+    verifier_asyncio.sleep = lambda delay: asyncio.sleep(0 if delay == 2 else delay)
+    mocker.patch("services.executor_connectivity.port_verifiers.asyncio", verifier_asyncio)
     result = await PortProbe(BatchVerifier(port_tester, runner, external), semi, fallback).probe(
         PORTS, ssh_client=mocker.Mock(), host="1.2.3.4"
     )
