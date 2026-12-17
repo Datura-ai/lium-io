@@ -6404,10 +6404,19 @@ class DockerService:
             f"timeout -k 5 {_IMAGE_VOLUME_DIRS_TIMEOUT_SEC} /usr/bin/docker create --name {seed} --network none "
             f"-v {volume}:{shlex.quote(workspace)}{nocopy} --entrypoint true {shlex.quote(image)}"
         )
+        cleanup = f"/usr/bin/docker rm -fv {seed}"
         try:
             result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
+            # On restart this seed can be the first mount of a reused workspace.
+            if (
+                result.exit_status != 0
+                and _is_stale_vloopback_mountpoint_error(str(result.stderr or ""))
+                and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra)
+            ):
+                await ssh_client.run(cleanup, check=False, timeout=60)
+                result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
         finally:
-            await ssh_client.run(f"/usr/bin/docker rm -fv {seed}", check=False, timeout=60)
+            await ssh_client.run(cleanup, check=False, timeout=60)
         if result.exit_status != 0:
             logger.error(
                 _m(

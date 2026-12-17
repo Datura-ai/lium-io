@@ -248,14 +248,18 @@ async def test_the_create_runs_the_image_whose_volumes_were_read():
 
 
 @pytest.mark.asyncio
-async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc):  # noqa: F811
+@pytest.mark.parametrize("helper", ["mkdir", "seed"])
+async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc, helper):  # noqa: F811
     events = []
     stale = " ".join(docker_service_module._VLOOPBACK_MOUNT_ERROR_PHRASES)
 
     class _Ssh:
         async def run(self, command, **kwargs):
+            if "docker rm -fv" in command:
+                events.append("cleanup")
+                return SimpleNamespace(exit_status=0)
             ok = "repair" in events
-            events.append("mkdir:ok" if ok else "mkdir:stale")
+            events.append("ok" if ok else "stale")
             return SimpleNamespace(exit_status=0 if ok else 1, stdout="", stderr="" if ok else stale)
 
     async def repair(ssh_client, volume, extra):
@@ -263,8 +267,12 @@ async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc
         return True
 
     svc.repair_stale_vloopback_mountpoint = repair
-    await svc._make_image_volume_dirs(_Ssh(), "volume_pod", (image_volume_subpath("/data"),), {})
-    assert events == ["mkdir:stale", "repair", "mkdir:ok"]
+    if helper == "mkdir":
+        await svc._make_image_volume_dirs(_Ssh(), "volume_pod", (image_volume_subpath("/data"),), {})
+        assert events == ["stale", "repair", "ok"]
+    else:
+        await svc._seed_fresh_workspace(_Ssh(), "volume_pod", "/root", "sha256:abc", ("/data",), "pod_x", {})
+        assert events == ["stale", "repair", "cleanup", "ok", "cleanup"]
 
 
 @pytest.mark.asyncio
