@@ -1364,14 +1364,30 @@ class ComputeClient:
             async def finish() -> None:
                 # a claim left running holds its command for good, so the end is stored before the command counts as
                 # done
+                # Reuse the interrupted-run path for an indeterminate stop.
+                # It opens a fresh trusted connection and never repeats the reset.
+                pending = (
+                    held and isinstance(held[-1], PodGpuResetResult)
+                    and not held[-1].ok and held[-1].pod_stopped is None
+                    and await self._until_stored(
+                        f"check pending stop {command_id}", lambda: redis_service.get(f"reset_stop_pending:{command_id}")
+                    )
+                )
+                final = value
+                if pending:
+                    final = BackendCommand(
+                        state="finished", owner=CUT_OFF_OWNER, kept=True, request=job_request.model_dump_json()
+                    ).model_dump_json()
                 stored = await self._until_stored(
                     f"finish backend command {command_id}",
                     lambda: redis_service.update_backend_command(
-                        command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+                        command_id, claim, final, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
                     ),
                 )
                 # a claim taken from this run (a connector start cut it off) has its answer from the new leader only
-                if held and stored:
+                if pending and stored:
+                    self._check_interrupted_reset(command_id, job_request)
+                elif held and stored:
                     async with self.lock:
                         for message in held:
                             self.message_queue.append(message)
@@ -1451,7 +1467,7 @@ class ComputeClient:
             error_code=GpuResetErrorCode.ExecutorUnreachable,
             # A confirmed stop followed by a running host proves a restart.
             container_restarted=stopped and result is not None and result.container_running,
-            detail="interrupted by a validator restart and not run again; " + (
+            detail="reset interrupted and not run again; " + (
                 "the outcome is unknown because the host check timed out"
                 if result is None else "the container is now " + ("running" if result.container_running else "stopped")
             ),

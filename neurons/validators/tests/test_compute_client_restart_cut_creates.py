@@ -2470,3 +2470,24 @@ async def test_resume_cannot_restore_a_completed_create_or_write_after_handoff(h
         assert not await service.inflight_backend_creates()
         assert not client.resumed_creates_report.pod_ids
     assert not client.resume_by_pod_id
+
+
+@pytest.mark.asyncio
+async def test_resume_recognizes_committed_exec_after_reply_loss():
+    service = _redis_service()
+    client = _client(service)
+    await service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER)
+    client.container_service.redis_service.remove_pending_pod = AsyncMock()
+    service.release_cut_off_create_lock = AsyncMock()
+    pipe = service.redis.pipeline()
+    execute = pipe.execute
+
+    async def lose_reply():
+        await execute()
+        raise redis.exceptions.WatchError("lost EXEC reply")
+
+    with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, "execute", lose_reply):
+        await client.fail_creates_cut_off_by_restart()
+    assert client.resumed_creates_report.pod_ids == ["pod-1"]
+    [record] = (await service.inflight_backend_creates())["pod-1"]
+    assert record.resumes == 1

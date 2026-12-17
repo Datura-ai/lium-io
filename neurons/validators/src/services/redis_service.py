@@ -1784,19 +1784,28 @@ class RedisService:
         self, pod_id: str, create: InflightBackendCreate, lead_key: str, lead_token: bytes | str
     ) -> bool:
         field = _inflight_create_field(pod_id, create.create_id)
+        attempted = None
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
                     await self._watch_connector_lead(pipe, lead_key, lead_token)
                     await pipe.watch(INFLIGHT_BACKEND_CREATES_KEY)
                     raw = await pipe.hget(INFLIGHT_BACKEND_CREATES_KEY, field)
-                    if not raw or InflightBackendCreate.model_validate_json(raw) != create:
+                    if not raw:
                         return False
-                    resumed = create.model_copy(update={
-                        "resumes": create.resumes + 1, "started_at_unix_seconds": int(time.time())
-                    })
+                    current = InflightBackendCreate.model_validate_json(raw)
+                    # EXEC can commit and lose its reply. Recheck the lead above
+                    # and recognize precisely the record this retry attempted.
+                    if current == attempted:
+                        return True
+                    if current != create:
+                        return False
+                    if attempted is None:
+                        attempted = create.model_copy(update={
+                            "resumes": create.resumes + 1, "started_at_unix_seconds": int(time.time())
+                        })
                     pipe.multi()
-                    pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, field, resumed.model_dump_json())
+                    pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, field, attempted.model_dump_json())
                     await pipe.execute()
                     return True
                 except redis.exceptions.WatchError:
