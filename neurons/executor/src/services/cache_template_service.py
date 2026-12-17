@@ -32,6 +32,7 @@ import pynvml
 from core.config import settings
 from core.logger import get_logger
 from services.cache_prefetch_state import STATE_PATH, CachePrefetchState, Outcome
+from services.disk_space import HOST_ROOT, FreeDiskForAnImage, free_disk_for_an_image
 from services.pre_pull_service import STREAM_READ_TIMEOUT_SECONDS, PrePuller, _remove_ref, rental_activity
 from services.pull_lock import cache_pull_lock
 from services.dial import trusted_session
@@ -184,6 +185,88 @@ async def _cleanup_old_tags(
     return error
 
 
+def _free_disk_for_an_image(client: "docker.DockerClient") -> FreeDiskForAnImage:
+    try:
+        docker_root = client.info().get("DockerRootDir")
+    except Exception as e:
+        logger.warning(f"Could not read Docker's data root: {e}")
+        docker_root = None
+    return free_disk_for_an_image(docker_root)
+
+
+def _old_tags(images: list[dict], repository: str, keep: frozenset[str]) -> tuple[list[str], int]:
+    """The repository's tags outside ``keep`` in a ``docker system df`` image list, and the bytes their removal frees.
+
+    Nothing for an image that keeps another tag or a container. One image frees its size less its
+    shared layers. Several images, or an unknown shared size, count in full: the layers they share
+    with each other go too, and a count too low would keep them, and the node without the new
+    default, for good.
+    """
+    tags: list[str] = []
+    removable: list[dict] = []
+    for image in images:
+        repo_tags = image.get("RepoTags") or []
+        old = [tag for tag in repo_tags if (parts := tag.rpartition(":"))[0] == repository and parts[2] not in keep]
+        tags += old
+        if old and len(old) == len(repo_tags) and not image.get("Containers"):
+            removable.append(image)
+    freed = sum(image.get("Size", 0) for image in removable)
+    if len(removable) == 1:
+        freed -= max(removable[0].get("SharedSize", -1), 0)
+    return tags, freed
+
+
+async def _images_with_sizes(client: "docker.DockerClient", repository: str) -> list[dict]:
+    """The ``docker system df`` image list; the repository's images with their sizes alone when df gives none."""
+    try:
+        # ponytail: df sizes every image, container and volume; only reached when the disk is short
+        images = (await asyncio.to_thread(client.df)).get("Images")
+    except Exception as e:
+        logger.warning(f"docker system df failed: {e}")
+        images = None
+    if images:
+        return images
+    listed = await asyncio.to_thread(client.images.list, repository)
+    return [{"RepoTags": image.tags, "Size": image.attrs.get("Size", 0)} for image in listed]
+
+
+async def _make_room(
+    client: "docker.DockerClient",
+    repository: str,
+    keep_tag: str,
+    keep_tags: frozenset[str],
+    state: CachePrefetchState,
+    shortfall: int,
+) -> bool:
+    """Remove the repository's other tags when that frees ``shortfall`` bytes; True when it removed any.
+
+    When it would not free that much they stay: the pull could not fit either way, and the node
+    would hold neither image. Idle only, rechecked before each removal as the prune does: a
+    rental being created may have just found one of them locally.
+    """
+    images = await _images_with_sizes(client, repository)
+    tags, freed = _old_tags(images, repository, keep_tags | {keep_tag})
+    if freed < shortfall:
+        logger.info(f"Old tags of {repository} free {freed} of the {shortfall} bytes short; kept")
+        return False
+    error: str | None = None
+    removed = False
+    for tag in tags:
+        busy = await asyncio.to_thread(rental_activity, client)
+        if busy:
+            logger.info(f"Disk short for {repository}:{keep_tag} but node busy ({busy}); old tags kept")
+            break
+        try:
+            await asyncio.to_thread(client.images.remove, tag)
+            logger.info(f"Removed {tag} to make room for {repository}:{keep_tag}")
+            removed = True
+        except Exception as e:
+            logger.warning(f"Failed to remove image {tag}: {e}")
+            error = str(e)
+    state.note_cleanup_error(f"{repository}:{keep_tag}", error)
+    return removed
+
+
 async def _ensure_template(
     client: "docker.DockerClient",
     data: dict,
@@ -247,7 +330,15 @@ async def _ensure_template(
     # Ensure enough disk headroom before pulling.
     if docker_image_size:
         required_space = int(docker_image_size * MIN_DISK_SPACE_MULTIPLIER)
-        available_space = psutil.disk_usage("/").free
+        free = await asyncio.to_thread(_free_disk_for_an_image, client)
+        if free.lowest_bytes < required_space:
+            # The previous default normally goes only after the new one is pulled (below), so a
+            # switch back finds it still here; it goes first only when the new one cannot fit beside it.
+            shortfall = required_space - free.lowest_bytes
+            if await _make_room(client, docker_image, docker_image_tag, keep_tags, state, shortfall):
+                free = await asyncio.to_thread(_free_disk_for_an_image, client)
+        # only "/" skips the pull, as before: a short data root is tried, and its out-of-space is handled below
+        available_space = free.root_bytes
         state.note_disk(image_ref, required_space, available_space)
         if available_space < required_space:
             logger.warning(
@@ -287,15 +378,19 @@ async def _ensure_template(
             # off, and DAH-2470 must not change that.
             state.note_pull_error(image_ref, e)
             state.record_image_outcome(image_ref, Outcome.PULL_FAILED, error=e)
+            if docker_image_size and "no space left on device" in str(e).lower():
+                # the free-space read missed the disk the pull fills: free it for the next try,
+                # when the old tags hold at least the new image's size
+                try:
+                    await _make_room(client, docker_image, docker_image_tag, keep_tags, state, docker_image_size)
+                except Exception as room_error:  # the pull error is the one to raise
+                    logger.warning(f"Could not make room for {image_ref}: {room_error}")
             raise
         state.note_pull_ok(image_ref)
         state.record_image_outcome(image_ref, Outcome.PULL_OK)
 
     cleanup_error = await _cleanup_old_tags(client, docker_image, docker_image_tag, keep_tags)
     state.note_cleanup_error(image_ref, cleanup_error)
-
-
-HOST_ROOT = "/proc/1/root"
 
 
 def _containerd_roots() -> list[str]:
@@ -330,11 +425,16 @@ def _containerd_roots() -> list[str]:
     return roots
 
 
-def _prune_unused_images_when_disk_low(client: "docker.DockerClient", keep_refs: set[str]) -> int:
+def _prune_unused_images_when_disk_low(
+    client: "docker.DockerClient", keep_refs: set[str], mandatory_refs: set[str] = frozenset()
+) -> int:
     """Remove every image no container uses, once the disk is under the listing floor.
 
     Blocking; run in a thread. Kept: an image any container uses, running or stopped (this
-    executor's own image included), and the templates this loop keeps warm (``keep_refs``).
+    executor's own image included), the templates this loop keeps warm (``keep_refs``), and,
+    while a default image (``mandatory_refs``) is not here yet, every image of its repository:
+    the previous default goes only after the new one is pulled (``_ensure_template``), since the
+    new one often shares its layers and a switch back must not find the node without either.
     Only while the node is idle, as the pre-pull is: a rental being created pulls its image
     before its container exists. Removal is never forced, so docker itself refuses an image a
     container still holds. Returns how many images were removed.
@@ -361,9 +461,14 @@ def _prune_unused_images_when_disk_low(client: "docker.DockerClient", keep_refs:
     if not low:
         return 0
     in_use = {container.attrs.get("Image") for container in client.containers.list(all=True)}
+    images = client.images.list()
+    present = {tag for image in images for tag in image.tags}
+    waiting_repos = {ref.rpartition(":")[0] for ref in mandatory_refs if ref not in present}
     removed = 0
-    for image in client.images.list():
+    for image in images:
         if image.id in in_use or keep_refs.intersection(image.tags):
+            continue
+        if any(tag.rpartition(":")[0] in waiting_repos for tag in image.tags):
             continue
         # by tag, so an image with several tags goes; an untagged one only has its id
         ok = True
@@ -545,6 +650,7 @@ async def run_cache_template_prefetch(state_path: str | None = STATE_PATH) -> No
                             _prune_unused_images_when_disk_low,
                             client,
                             {f"{d.get('docker_image')}:{d.get('docker_image_tag')}" for d in templates},
+                            {f"{repo}:{tag}" for repo, tag in mandatory_refs if repo and tag},
                         )
                     except Exception as e:
                         # best-effort: a failed prune must not hold the default image's refresh.
