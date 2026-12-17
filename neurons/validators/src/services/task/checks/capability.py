@@ -8,8 +8,8 @@ import time
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -19,6 +19,7 @@ from services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND, NV
 from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
 from ..availability import ReachSource, ReachTarget
+from ..check_schedule import CheckSchedule, Measurement
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .gpu_model_truth import (
@@ -70,6 +71,11 @@ ALLCARDS_PASS_VALID_SECONDS = 24 * 60 * 60
 ALLCARDS_DEFERRED_KEY = "allcards_deferred:{miner_hotkey}:{executor_uuid}"
 
 
+@dataclass(frozen=True)
+class CapabilityMeasurement(Measurement):
+    gpu_metrics: dict | None
+
+
 class CapabilityCheck:
     """Run the containerised GPU capability probe (nvidia-smi in Docker).
 
@@ -80,6 +86,12 @@ class CapabilityCheck:
 
     check_id = "gpu.validate.capability"
     fatal = True
+    schedule = CheckSchedule(interval=timedelta(hours=2))
+
+    def updates_from_measurement(self, ctx: Context, measurement: CapabilityMeasurement) -> dict[str, Any]:
+        if measurement.gpu_metrics is None:
+            return {}
+        return {"state": replace(ctx.state, gpu_metrics=measurement.gpu_metrics)}
 
     async def _filler_sample(
         self, ctx: Context, specs: dict, filler_container: str, seen: bool, mismatches: list[GpuModelMismatch]
@@ -266,6 +278,8 @@ class CapabilityCheck:
             except Exception as exc:
                 failure_reason = str(exc)
         allcards = await judge_all_cards(ctx, specs, result, allcards_skip, removed_fillers=stop.fillers)
+        # a node of several cards is measured only by the proof of them all
+        all_cards_proven = allcards is None or allcards.outcome == ALLCARDS_PASSED
         if allcards is not None and not allcards_enforced():
             # shadow: the verdict is logged, never acted on
             logger.info(_m("All-cards verdict (shadow)", extra=get_extra_info({**ctx.default_extra, **allcards.as_dict()})))
@@ -328,7 +342,12 @@ class CapabilityCheck:
             if allcards is not None and not allcards.listed:
                 state_changes["allcards_not_proven"] = True
             updates: dict = {"state": replace(ctx.state, **state_changes)} if state_changes else {}
-            return CheckResult(passed=True, event=event, updates=updates)
+            return CheckResult(
+                passed=True,
+                event=event,
+                updates=updates,
+                measurement=CapabilityMeasurement(result.metrics) if all_cards_proven else None,
+            )
 
         # Build detailed failure information
         failure_details = {}
