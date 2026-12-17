@@ -1879,6 +1879,65 @@
       "title": "ContainerWarningCode",
       "type": "string"
     },
+    "CreateDriverHeartbeat": {
+      "description": "Sent on this socket while this connector still drives the create `command_id` for `pod_id`, every command\nheartbeat, including during the drain after it hands back the lead. The backend keeps the create's resend held\nwhile the beats come from the socket that sent it and resends it only once they stop. An older backend does not\nknow the type and drops it.",
+      "properties": {
+        "command_id": {
+          "title": "Command Id",
+          "type": "string"
+        },
+        "forwarded_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Forwarded At"
+        },
+        "message_type": {
+          "$ref": "#/$defs/ValidatorMessageType",
+          "default": "CreateDriverHeartbeat"
+        },
+        "pod_id": {
+          "title": "Pod Id",
+          "type": "string"
+        },
+        "queue_depth": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Queue Depth"
+        },
+        "sent_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sent At"
+        }
+      },
+      "required": [
+        "pod_id",
+        "command_id"
+      ],
+      "title": "CreateDriverHeartbeat",
+      "type": "object"
+    },
     "CustomOptions": {
       "properties": {
         "entrypoint": {
@@ -6984,7 +7043,8 @@
         "JupyterInstallationFailed",
         "PodGpuResetResult",
         "PodGpuClocksResult",
-        "ResumedCreatesReport"
+        "ResumedCreatesReport",
+        "CreateDriverHeartbeat"
       ],
       "title": "ValidatorMessageType",
       "type": "string"
@@ -7136,6 +7196,9 @@
     },
     "ContainerStopped": {
       "$ref": "#/$defs/ContainerStopped"
+    },
+    "CreateDriverHeartbeat": {
+      "$ref": "#/$defs/CreateDriverHeartbeat"
     },
     "DebugSshKeyAdded": {
       "$ref": "#/$defs/DebugSshKeyAdded"
