@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -8,15 +9,13 @@ import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-
-from services import image_flatten
 from services.image_flatten import (
     FLATTEN_DISK_MARGIN_BYTES,
     FLATTEN_LEASE_DIR,
     FLATTEN_LOCK_PATH,
-    FLATTEN_USE_LOCK_PATH,
     FLATTEN_NO_DISK_EXIT,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
+    FLATTEN_USE_LOCK_PATH,
     IMAGE_VOLUME_PATH_RENTER_SENTENCE,
     ImageFlattenNoDisk,
     ImageFlattenRefused,
@@ -25,6 +24,8 @@ from services.image_flatten import (
     image_flatten_changes,
     image_volume_paths,
 )
+
+from services import image_flatten
 
 _IMAGE_ID = "sha256:" + "ab" * 32
 _TAG = f"lium-flattened:{'ab' * 32}"
@@ -347,6 +348,20 @@ def test_containerd_root_comes_from_the_config_or_the_check_refuses(tmp_path, co
         config = config.format(same=tmp_path / "ctrd", other="/proc")
     rc = _same_disk_rc(tmp_path, driver_status=_STORE, config=config)
     assert (rc == 0) is expected
+
+
+@pytest.mark.parametrize("second_status, accepted", [("NSpid: 22 3", True), ("NSpid: 22", False), ("", False)])
+def test_containerd_count_excludes_only_known_nested_daemons(tmp_path, second_status, accepted):
+    # Run the helper's actual shell against a host daemon and a second daemon such as the DinD builder's.
+    for pid, status in [(11, "NSpid: 11"), (22, second_status)]:
+        proc = tmp_path / str(pid)
+        proc.mkdir()
+        (proc / "comm").write_text("containerd\n")
+        (proc / "status").write_text(status + "\n")
+        (proc / "cmdline").write_bytes(b"/usr/bin/containerd\x00")
+    script = shlex.split(image_flatten.containerd_daemons_command())[-1].replace("/proc/", "./")
+    result = subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True)
+    assert (result.returncode == 0 and image_flatten.containerd_daemon_reads_etc_config(result.stdout)) is accepted
 
 
 @pytest.mark.parametrize(

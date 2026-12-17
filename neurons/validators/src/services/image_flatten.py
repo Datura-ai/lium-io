@@ -17,7 +17,6 @@ import shlex
 import tomllib
 
 import asyncssh
-
 from core.docker_utils import ALPINE_HELPER_IMAGE, df_command, parse_df_available_bytes
 
 FLATTENED_IMAGE_REPO = "lium-flattened"
@@ -453,9 +452,18 @@ def containerd_root(config: str | None) -> str | None:
 
 
 def containerd_daemons_command() -> str:
-    """Prints the arguments of every process named containerd on the node, one process per line."""
-    each = 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue; ' \
-        'tr "\\0" " " < "$p/cmdline" && echo; done'
+    """List host PID namespace daemons only. The DinD builder runs its own nested containerd."""
+    # With --pid=host, NSpid lists one ID for a host process and more for a nested process.
+    # Refuse the check if a candidate's namespace depth or arguments cannot be read.
+    each = r"""
+for p in /proc/[0-9]*; do
+    [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue
+    depth=$(awk '/^NSpid:/ {print NF - 1}' "$p/status") || exit 1
+    [ "$depth" -ge 1 ] || exit 1
+    [ "$depth" -eq 1 ] || continue
+    tr "\0" " " < "$p/cmdline" || exit 1
+    echo
+done"""
     return f"/usr/bin/docker run --rm --pid=host {ALPINE_HELPER_IMAGE} sh -c {shlex.quote(each)}"
 
 
@@ -515,7 +523,7 @@ _CONTAINERD_CONFIG_ARGS = ([], ["--config", "/etc/containerd/config.toml"], ["-c
 
 
 def containerd_daemon_reads_etc_config(daemons: str) -> bool:
-    """The node runs exactly one containerd and it takes its root from /etc/containerd/config.toml: no
+    """The host PID namespace has exactly one containerd and it takes its root from /etc/containerd/config.toml: no
     --root, no other --config. A second containerd (e.g. one dockerd started itself) or any other flag
     leaves the daemon serving Docker or its root unknown."""
     lines = [line.split() for line in daemons.splitlines() if line.strip()]
