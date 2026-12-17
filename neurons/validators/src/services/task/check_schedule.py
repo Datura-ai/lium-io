@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
@@ -37,14 +35,6 @@ class Snapshot:
 
 
 @dataclass(frozen=True)
-class DecisionInput:
-    snapshot: Snapshot | None
-    now: float
-    # the check can publish the snapshot's measurement on this cycle's context
-    reusable: bool
-
-
-@dataclass(frozen=True)
 class Decision:
     action: Action
     reason: Reason
@@ -55,14 +45,13 @@ class CheckSchedule:
     # how long a measured pass stands for the check
     interval: timedelta
 
-    def decide(self, decision_input: DecisionInput) -> Decision:
-        # only a fresh measurement the check can publish now may stand for this run
-        previous = decision_input.snapshot
+    def decide(self, previous: Snapshot | None, now: float, reusable: bool) -> Decision:
+        # only a fresh measurement the check can publish on this cycle's context may stand for this run
         if previous is None:
             return Decision(Action.RUN, Reason.NOTHING_TO_REUSE)
-        if decision_input.now - previous.measured_at >= self.interval.total_seconds():
+        if now - previous.measured_at >= self.interval.total_seconds():
             return Decision(Action.RUN, Reason.INTERVAL_EXPIRED)
-        if not decision_input.reusable:
+        if not reusable:
             return Decision(Action.RUN, Reason.NOT_REUSABLE_THIS_CYCLE)
         return Decision(Action.SKIP, Reason.FRESH_SUCCESS)
 
@@ -74,17 +63,8 @@ class SnapshotStore:
         self.ttl_seconds = ttl.total_seconds()
         self.snapshots: dict[str, Snapshot] = {}
 
-    @contextmanager
-    def last_snapshot(self, key: str) -> Iterator[Snapshot | None]:
-        # Yields the key's last snapshot. A run that raises inside drops it.
-        snapshot = self.snapshots.get(key)
-        if snapshot and snapshot.measured_at < time.time() - self.ttl_seconds:
-            snapshot = None
-        try:
-            yield snapshot
-        except BaseException:
-            self.snapshots.pop(key, None)
-            raise
+    def last_snapshot(self, key: str) -> Snapshot | None:
+        return self.snapshots.get(key)
 
     def drop(self, key: str) -> None:
         self.snapshots.pop(key, None)

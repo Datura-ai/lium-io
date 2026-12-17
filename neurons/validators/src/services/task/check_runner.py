@@ -15,7 +15,6 @@ from .check_schedule import (
     Action,
     CheckSchedule,
     Decision,
-    DecisionInput,
     Measurement,
     Snapshot,
     SnapshotStore,
@@ -53,30 +52,30 @@ class CheckRunner:
         check_id = check.check_id
         # one snapshot per node and check; a skip keeps it untouched until its window expires
         key = f"{_node_key(ctx)}:{check_id}"
-        with self.store.last_snapshot(key) as previous:
-            now = time.time()
-            reused = self._result_from_measurement(check, ctx, previous) if previous else None
-            decision = check.schedule.decide(DecisionInput(previous, now, reusable=reused is not None))
+        previous = self.store.last_snapshot(key)
+        now = time.time()
+        reused = self._result_from_measurement(check, ctx, previous) if previous else None
+        decision = check.schedule.decide(previous, now, reusable=reused is not None)
 
-            # a skip is decided only with both at hand; naming them narrows their types
-            if decision.action == Action.SKIP and previous and reused:
-                age_seconds = int(now - previous.measured_at)
-                if settings.CHECK_SCHEDULE_SKIP_ENABLED:
-                    self._log(ctx, check_id, decision, age_seconds=age_seconds, skipped=True)
-                    return reused
-                # observation: the live result is returned and the saved measurement keeps its window
-                actual = await check.run(ctx)
-                comparison = self._comparison_with_live(ctx, check_id, reused, actual)
-                self._log(ctx, check_id, decision, age_seconds=age_seconds, skipped=False, **comparison)
-                return actual
-
+        # a skip is decided only with both at hand; naming them narrows their types
+        if decision.action == Action.SKIP and previous and reused:
+            age_seconds = int(now - previous.measured_at)
+            if settings.CHECK_SCHEDULE_SKIP_ENABLED:
+                self._log(ctx, check_id, decision, age_seconds=age_seconds, skipped=True)
+                return reused
+            # observation: the live result is returned and the saved measurement keeps its window
             actual = await check.run(ctx)
-            if actual.measurement is None:
-                self.store.drop(key)
-            else:
-                self.store.save(key, Snapshot(now, actual.measurement))
-            self._log(ctx, check_id, decision, passed=actual.passed, measured=actual.measurement is not None)
+            comparison = self._comparison_with_live(ctx, check_id, reused, actual)
+            self._log(ctx, check_id, decision, age_seconds=age_seconds, skipped=False, **comparison)
             return actual
+
+        # dropped first: a live run that raises or measures nothing leaves no measurement to stand for it
+        self.store.drop(key)
+        actual = await check.run(ctx)
+        if actual.measurement is not None:
+            self.store.save(key, Snapshot(now, actual.measurement))
+        self._log(ctx, check_id, decision, passed=actual.passed, measured=actual.measurement is not None)
+        return actual
 
     def _result_from_measurement(self, check: ScheduledCheck, ctx: Context, saved: Snapshot) -> CheckResult | None:
         # the schedule's own code never fails the check it wraps: a measurement that cannot be published runs live

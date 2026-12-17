@@ -8,7 +8,6 @@ import pytest
 from neurons.validators.src.services.task.check_runner import CheckRunner
 from neurons.validators.src.services.task.check_schedule import (
     Action,
-    DecisionInput,
     Measurement,
     Reason,
     Snapshot,
@@ -131,13 +130,11 @@ async def test_cancelled_probe_leaves_no_snapshot():
 
 def test_a_pass_stands_until_its_interval_ends_or_the_check_cannot_publish_it():
     previous = saved_pass(100)
-    fresh = DecisionInput(previous, 100 + 60, reusable=True)
-    expired = DecisionInput(previous, 100 + 7200, reusable=True)
 
     for check in (PortConnectivityCheck, VerifyXCheck, CapabilityCheck):
-        assert check.schedule.decide(fresh).action == Action.SKIP
-        assert check.schedule.decide(expired).reason == Reason.INTERVAL_EXPIRED
-        assert check.schedule.decide(replace(fresh, reusable=False)).reason == Reason.NOT_REUSABLE_THIS_CYCLE
+        assert check.schedule.decide(previous, 100 + 60, reusable=True).action == Action.SKIP
+        assert check.schedule.decide(previous, 100 + 7200, reusable=True).reason == Reason.INTERVAL_EXPIRED
+        assert check.schedule.decide(previous, 100 + 60, reusable=False).reason == Reason.NOT_REUSABLE_THIS_CYCLE
 
 
 def verifyx_context(network_ema):
@@ -367,10 +364,8 @@ def test_store_drops_snapshots_measured_before_the_ttl(monkeypatch):
     store = SnapshotStore(ttl=timedelta(hours=1))
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 3700)
 
-    with store.last_snapshot("old"):
-        store.save("old", saved_pass(0))
-    with store.last_snapshot("recent"):
-        store.save("recent", saved_pass(3600))
+    store.save("old", saved_pass(0))
+    store.save("recent", saved_pass(3600))
 
     assert list(store.snapshots) == ["recent"]
 
@@ -384,16 +379,6 @@ async def test_run_context_carrying_a_decision_field_still_runs_and_logs(caplog)
     assert (await run_pipeline(ports(SnapshotStore()), ctx))[0]
     assert decisions(caplog)[-1]["pipeline_id"] == ctx.pipeline_id
 
-
-def test_snapshot_past_the_ttl_reads_as_never_measured(monkeypatch):
-    store = SnapshotStore(ttl=timedelta(hours=1))
-    clock = iter([0, 3700])
-    monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: next(clock))
-    with store.last_snapshot("key"):
-        store.save("key", saved_pass(0))
-
-    with store.last_snapshot("key") as expired:
-        assert expired is None
 
 
 @pytest.mark.asyncio
