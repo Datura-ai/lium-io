@@ -942,13 +942,16 @@ class ResetStopReceipt:
         return cls(f"/run/lium-reset-stop-{slot}", token)
 
     def stop(self, command: str) -> str:
-        # Prepare before stopping. Publish only on success, in the same remote shell, even if SSH hangs up.
+        # Install a full-sized slot before stopping, preserving the last confirmed token.
+        # The shell keeps the descriptor at offset zero across the rename and SSH hangup.
         path = shlex.quote(self.path)
         return (
-            f"trap '' HUP; umask 077; tmp={path}.$$.tmp; "
+            f"trap '' HUP; umask 077; tmp=$(mktemp {path}.XXXXXXXX) || exit 125; "
             """trap 'rm -f "$tmp"' EXIT; """
-            # A failed rename must not turn a confirmed stop into a failed stop. Redis still needs the result.
-            f'printf %s {self.token} > "$tmp" && {command} >/dev/null && {{ mv -f "$tmp" {path} || :; }}'
+            f'old=""; if [ -f {path} ]; then old=$(head -c 64 {path}) || exit 125; fi; '
+            f'printf "%64s" "$old" > "$tmp" || exit 125; '
+            f'{{ mv -fT "$tmp" {path} || exit 125; '
+            f'{command} >/dev/null 3>&- || exit 1; printf %s {self.token} >&3 || exit 126; }} 3<>"$tmp" || exit 125'
         )
 
     async def confirmed(self, runner: SSHCommandRunner) -> bool:
@@ -1068,19 +1071,27 @@ async def reset_pod_gpus(
             )
             return report
     stop_failed = False
+    preparation_failed = False
     # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
     report.stopped_during_reset = True if report.stopped_during_reset else None
     try:
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
         stopped = await _run(runner, stop_receipt.stop(command) if stop_receipt else command, timeout=60)
+        if stop_receipt and stopped.exit_code == 125:
+            preparation_failed = True
+            report.stopped_during_reset = bool(report.stopped_during_reset)
+            raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not prepare stop receipt")
         if stopped.exit_code >= 0:  # docker ran the stop, even one that then failed
             report.stopped_during_reset = True
-        if stopped.exit_code != 0:
+        receipt_failed = stop_receipt is not None and stopped.exit_code == 126
+        if stopped.exit_code != 0 and not receipt_failed:
             stop_failed = True
             raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, f"docker stop failed: {_tail(stopped.stderr)}")
         report.pod_stopped = True
         if save_progress:
             await save_progress(report)
+        if receipt_failed:
+            raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not save stop receipt")
         # docker stop killed every process of the pod: anything still on the targets is someone else's,
         # except a probe of the validator's own session (as in the precheck)
         own_cgroup = await _own_cgroup(runner)
@@ -1202,7 +1213,9 @@ async def reset_pod_gpus(
         report.error_code = GpuResetErrorCode.ExecutorUnreachable
         notes.append(f"reset failed: {exc}")
     finally:
-        if reset_still_running:
+        if preparation_failed:
+            notes.append("the stop was not attempted")
+        elif reset_still_running:
             # never start the pod on GPUs a reset may still be resetting; the host unit starts the fabric itself
             notes.append("the container was not started again while the GPU reset still runs")
         elif pod_left_to_its_delete:

@@ -2389,7 +2389,7 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
             stop = f"/usr/bin/docker stop -t 10 {NAME}"
             if stop in cmd or cmd.startswith("if [ -f "):
                 # Execute only the receipt logic locally, substituting the daemon's result.
-                shell = cmd.replace(stop, "true")
+                shell = cmd.replace(stop, f"touch {tmp_path / 'stopped'}")
                 if not rename_ok:
                     shell = shell.replace("mv -f", "false")
                 result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
@@ -2399,10 +2399,34 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
     host = Host()
     marker = receipt("first")
     assert not await marker.confirmed(host)
-    with pytest.raises(gpu_reset.asyncio.CancelledError):
-        await _reset(host, stop_receipt=marker, save_progress=AsyncMock(side_effect=gpu_reset.asyncio.CancelledError))
+    progress = AsyncMock(side_effect=gpu_reset.asyncio.CancelledError)
+    if rename_ok:
+        with pytest.raises(gpu_reset.asyncio.CancelledError):
+            await _reset(host, stop_receipt=marker, save_progress=progress)
+    else:
+        report, start = await _reset(host, stop_receipt=marker, save_progress=progress)
+        start.assert_not_awaited()
+        assert not report.ok and not report.pod_stopped
+        progress.assert_not_awaited()
+    assert (tmp_path / "stopped").exists() is rename_ok
     assert await receipt("first").confirmed(host) is rename_ok
     assert not await receipt("second").confirmed(host)
     assert subprocess.run(["sh", "-c", receipt("second").stop("false")]).returncode != 0
     assert not await receipt("second").confirmed(host)
     assert await receipt("first").confirmed(host) is rename_ok
+
+
+@pytest.mark.asyncio
+async def test_receipt_write_failure_preserves_progress_and_restarts():
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            if "docker stop -t" in cmd:
+                return make_command_result(False, exit_code=126)
+            return await super().run(cmd, **kwargs)
+
+    progress = AsyncMock()
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+    report, start = await _reset(Host(), stop_receipt=marker, save_progress=progress)
+    assert not report.ok and report.pod_stopped and not report.gpus
+    progress.assert_awaited_once()
+    start.assert_awaited_once()
