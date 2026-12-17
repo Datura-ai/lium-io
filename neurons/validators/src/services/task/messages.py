@@ -479,7 +479,8 @@ class StorageLimitMessages:
         impact="Proceed; score not changed while the requirement is not enforced (see enforced). A renter who "
         "fills their disk fills the host's Docker storage and takes the host and every pod on it down",
         remediation="Set up Docker storage that enforces a per-container limit (overlay2 on xfs mounted with "
-        "pquota): https://docs.lium.io/providers/nodes/docker-storage . " + STORAGE_LIMIT_CHECK_SENTENCE,
+        "pquota): https://docs.lium.io/providers/nodes/docker-storage . "
+        + STORAGE_LIMIT_CHECK_SENTENCE,
     )
     REQUIRED = MessageTemplate(
         event="Node rejected: Docker cannot limit a container's disk",
@@ -1252,6 +1253,23 @@ class SysboxLayerResetMessages:
     )
 
 
+class HostKtlsBlockMessages:
+    OFF = MessageTemplate(
+        event="Host TLS module check disabled",
+        reason="HOST_KTLS_BLOCK_OFF",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    STATE = MessageTemplate(
+        event="Host TLS module state",
+        reason="HOST_KTLS_BLOCK_STATE",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+
+
 class SysboxRuntimeWrapperMessages:
     OUTDATED = MessageTemplate(
         event="Host Sysbox runtime wrapper missing or old",
@@ -1341,6 +1359,7 @@ class SysboxRuntimeWrapperMessages:
         category="env",
         impact="Proceed",
     )
+
 
 class PidHostRequiredMessages:
     MISSING = MessageTemplate(
@@ -1455,7 +1474,7 @@ class HostIpForwardMessages:
         "again on the first cycle that reads it on (a running rental is kept)",
         remediation=(
             "Every rental on this node fails: net.ipv4.ip_forward is 0, so containers cannot reach the network "
-            "(Docker warns \"IPv4 forwarding is disabled. Networking will not work.\"). Enable it with "
+            '(Docker warns "IPv4 forwarding is disabled. Networking will not work."). Enable it with '
             "`sysctl -w net.ipv4.ip_forward=1` and keep it across reboots with `net.ipv4.ip_forward = 1` in "
             "/etc/sysctl.d/99-ip-forward.conf, and check that no other sysctl file or firewall tool sets it back to 0."
         ),
@@ -1508,6 +1527,7 @@ class DuplicateExecutorMessages:
         impact="Score set to 0 for this cycle; the other executor keeps it",
         remediation="Each physical GPU earns under one executor. Register every machine once.",
     )
+
 
 class ProviderMaintenanceMessages:
     IN_WINDOW = MessageTemplate(
@@ -2256,9 +2276,7 @@ class PortCountMessages:
     )
 
 
-NO_OUTBOUND_INTERNET_REMEDIATION = (
-    "containers on this host cannot reach the internet; check the docker bridge / FORWARD chain and DNS"
-)
+NO_OUTBOUND_INTERNET_REMEDIATION = "containers on this host cannot reach the internet; check the docker bridge / FORWARD chain and DNS"
 
 
 class OutboundInternetMessages:
@@ -2346,8 +2364,16 @@ _CONTAINER_NETWORK_FIX = (
 
 def container_network_remediation(*, upload: bool = False, download: bool = True) -> str:
     """The provider instructions for the side that failed: downloads, the upload, or both."""
-    sides = [s for s, on in (("downloads from PyPI or Hugging Face", download), ("uploads", upload)) if on]
-    uses = [u for u, on in (("`pip install` or model download", download), ("upload of results", upload)) if on]
+    sides = [
+        s
+        for s, on in (("downloads from PyPI or Hugging Face", download), ("uploads", upload))
+        if on
+    ]
+    uses = [
+        u
+        for u, on in (("`pip install` or model download", download), ("upload of results", upload))
+        if on
+    ]
     return (
         f"a container on this node {' and '.join(sides)} too slowly or cannot connect, so a renter's "
         f"{' and '.join(uses)} crawls; {_CONTAINER_NETWORK_FIX}"
@@ -3975,7 +4001,7 @@ class RentedPodOwnershipMessages:
         category="runtime",
         impact="Proceed; pods running across a sysbox or NVIDIA fabric manager restart can lose /proc paths or NVLink",
         remediation="A runtime service listed in runtime_restarted_under_pods started after the listed pods, at the "
-        "time in runtime_started_at (which can be days before this report; \"unknown\" when the host's boot time "
+        'time in runtime_started_at (which can be days before this report; "unknown" when the host\'s boot time '
         "could not be read). "
         "Contact support before changing anything on the host; restarting the pod alone does not repair it.",
     )
@@ -4055,7 +4081,7 @@ class GpuAttestationIdentityMessages:
 SSHD_BOOTSTRAP_REMEDIATION = (
     "sshd does not start inside containers on this node, so renters cannot SSH in. Common cause: the host's "
     "container runtime leaves /run/sshd not owned by root or group/world-writable (sshd refuses to start: "
-    "\"/run/sshd must be owned by root and not group or world-writable\"). Fix the runtime/image setup so "
+    '"/run/sshd must be owned by root and not group or world-writable"). Fix the runtime/image setup so '
     "a fresh container gets a root-owned /run/sshd with mode 755, then check that `docker run --rm ubuntu sh -c "
     "'apt-get update -qq && apt-get install -y -qq openssh-server && mkdir -p /run/sshd && /usr/sbin/sshd -t'` "
     "succeeds. Each validation cycle starts sshd in a fresh container on the node again; the node is validated again the "
@@ -4143,7 +4169,10 @@ class StaticSshdPushMessages:
 
 # DAH-5933: the run left the backend's rental probe, or VerifyX, too little time; the validator's budget, not the
 # node, decides that, so it is no failed check: an idle node carries its last scored result too
-NO_TASK_TIME_REASONS = (RentalVerificationMessages.NO_TASK_TIME.reason, VerifyXMessages.NO_TASK_TIME.reason)
+NO_TASK_TIME_REASONS = (
+    RentalVerificationMessages.NO_TASK_TIME.reason,
+    VerifyXMessages.NO_TASK_TIME.reason,
+)
 # results the cycle's snapshot cannot score, held for the cycle-end rented read: a budget stop (above), or a node the
 # backend found rented after the snapshot listed it idle (its GPU count and pool come from that read, never the snapshot)
 # a rental that started after the cycle-start snapshot: one the backend found during the check, or a renter's create
