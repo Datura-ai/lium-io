@@ -594,11 +594,15 @@ async def test_host_receipt_before_redis_progress_answers_without_inventing_gpu_
 
 
 @pytest.mark.asyncio
-async def test_unreachable_reset_times_out_and_replays_unknown_without_rerunning(client, monkeypatch):
+@pytest.mark.parametrize("saved_progress", [False, True])
+async def test_unreachable_reset_times_out_and_replays_unknown_without_rerunning(client, monkeypatch, saved_progress):
     from clients.compute_client import settings
 
     await cut_off(client, reset().model_dump_json())
     monkeypatch.setattr(settings, "BACKEND_COMMAND_ANSWER_TTL_SECONDS", 0.05)
+
+    if saved_progress:
+        await client.container_service.redis_service.set("reset_progress:reset", "[]")
 
     async def unreachable(_check):
         await asyncio.Event().wait()
@@ -610,4 +614,5 @@ async def test_unreachable_reset_times_out_and_replays_unknown_without_rerunning
     first, replay = client.message_queue
     assert first == replay and not first.ok and "unknown" in first.detail
     assert first.pod_stopped is None and not first.container_restarted
+    assert first.stopped_by_reset is saved_progress
     client.container_service.handle_container.assert_awaited_once()

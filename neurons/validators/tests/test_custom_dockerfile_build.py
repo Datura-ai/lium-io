@@ -25,6 +25,7 @@ import asyncio
 import logging
 import re
 import subprocess
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock
 
 from ssh_channel_double import create_process_answering_through
@@ -548,13 +549,16 @@ async def test_A27_a_resumed_build_replaces_the_build_container_its_cut_off_atte
     payload = _base_payload(dockerfile_content="FROM alpine\n")
     dind = svc._dind_container_name(payload.pod_id)
 
-    with inflight_creates.track(payload.pod_id, executor_key(payload)):
-        if not only_create:
-            inflight_creates._creates[payload.pod_id, executor_key(payload)].running += 1  # a second live create
-        await svc._custom_build_image(
-            ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
-        )
-        inflight_creates._creates[payload.pod_id, executor_key(payload)].running = 1
+    async def build():
+        with inflight_creates.track(payload.pod_id, executor_key(payload)):
+            await svc._custom_build_image(
+                ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+            )
+
+    # Start a separate task before registering the other attempt so it has its own tracking context.
+    task = asyncio.create_task(build())
+    with nullcontext() if only_create else inflight_creates.track(payload.pod_id, executor_key(payload)):
+        await task
 
     run_at = next(i for i, c in enumerate(ssh_client.calls) if "run -d --runtime=sysbox-runc" in c)
     before = ssh_client.calls[:run_at]

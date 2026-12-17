@@ -1437,7 +1437,8 @@ class ComputeClient:
                 "the outcome is unknown because the host check timed out"
                 if result is None else "the container is now " + ("running" if result.container_running else "stopped")
             ),
-            pod_stopped=True if stopped else None,
+            # Saved progress proves a stop, but a timeout cannot establish whether the pod stayed down.
+            pod_stopped=True if stopped and result is not None else None,
             stopped_by_reset=stopped,
             gpus=json.loads(progress) if progress is not None else [],
         ).model_dump_json()
