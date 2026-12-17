@@ -1220,6 +1220,18 @@ def _cgroup_kill(tmp_path, cid, dirs, pid=None, files=None, init_cgroup=f"0::/sy
         script = (script.replace(pid_lookup, str(init.pid) if pid is None else pid).replace(id_lookup, f"'{cid}'")
                   .replace(host, "").replace("/sys/fs/cgroup", str(tmp_path))
                   .replace("/proc/{pid}/cgroup", str(tmp_path / "init.cgroup")))
+        # A pidfd reports exit without reaping the zombie that the script must still inspect.
+        wait_for_exit = """
+import os, select, sys
+try:
+    pidfd = os.pidfd_open(int(sys.argv[1]))
+except ProcessLookupError:
+    sys.exit(0)
+exits = select.poll()
+exits.register(pidfd, select.POLLIN)
+exits.poll(3000)
+"""
+        script = script.replace("sleep 3; now=", f'python3 -c {shlex.quote(wait_for_exit)} "$pid" || exit 1; now=')
         log = tmp_path / "kills"
         script = f'kill() {{ echo "$*" >> {log}; command kill "$@"; }}; ' + script
         ran = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)

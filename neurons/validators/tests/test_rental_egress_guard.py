@@ -2015,7 +2015,7 @@ async def test_a_read_during_a_chain_swap_never_reports_rules_that_stayed_in_for
     # the executor's own shell (the route to the host is decided elsewhere): the read runs here like the swap
     monkeypatch.setattr(rental_egress, "_helper", lambda script, generation=None: helper_command(script, generation))
     # the read's listing of our chain is slow, so the swap starts while the read is between its two calls
-    env, _ = _stub_host(tmp_path, '[ "$1" = -S ] && [ "$2" != DOCKER-USER ] && sleep 0.5')
+    env, _ = _stub_host(tmp_path, f'case "$1 $2" in "-S {CHAINS[0]}"|"-S {CHAINS[1]}") sleep 0.5 ;; esac')
     bridges = ["br-0123456789ab", "docker0"]
     run = _local_runner(env)
     swap = helper_command(link_local_drop_script(*bridges[:1], bridges[1:]))
