@@ -542,7 +542,8 @@ def an_earlier_validators_start_up_clear(redis):
 
 
 @pytest.mark.asyncio
-async def test_a_rollback_after_a_takeover_never_runs_the_cut_off_reset_again(client):
+@pytest.mark.parametrize("rollback_first", [True, False])
+async def test_a_rollback_after_a_takeover_never_runs_the_cut_off_reset_again(client, rollback_first):
     # the takeover marker must survive an older connector's start, which runs before its socket takes the resend
     started, finish = asyncio.Event(), asyncio.Event()
     runs = []
@@ -558,6 +559,8 @@ async def test_a_rollback_after_a_takeover_never_runs_the_cut_off_reset_again(cl
     client.container_service.handle_container.side_effect = handle_container
     task = asyncio.create_task(client.miner_driver(reset()))
     await asyncio.wait_for(started.wait(), 1)
+    if rollback_first:
+        an_earlier_validators_start_up_clear(client.container_service.redis_service.redis)
     await client.container_service.redis_service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
     an_earlier_validators_start_up_clear(client.container_service.redis_service.redis)  # the rollback's start
     resend = asyncio.create_task(client.miner_driver(reset()))

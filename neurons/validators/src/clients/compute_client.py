@@ -1268,7 +1268,8 @@ class ComputeClient:
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
         claim = BackendCommand(
             # kept so that a run a connector start cuts off can still be checked on its host and answered
-            state="running", owner=uuid4().hex, kept=kept, request=job_request.model_dump_json() if kept else None
+            state="finished" if kept else "running", owner=uuid4().hex, kept=kept, active_reset=kept,
+            request=job_request.model_dump_json() if kept else None,
         ).model_dump_json()
         while True:
             try:
@@ -1481,7 +1482,7 @@ class ComputeClient:
             if isinstance(job_request, ResetPodGpuRequest):
                 self._check_interrupted_reset(command_id, job_request)
             return
-        if existing.state == "finished":
+        if not existing.running:
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
             except Exception:
@@ -2028,7 +2029,6 @@ class ComputeClient:
                     if other.create_id != create.create_id:
                         await self._retire_backend_create_record(pod_id, other.create_id)
                 to_resume.append((pod_id, create))
-                resumed.append(pod_id)
                 continue
             if command_id:
                 for other in pod_creates:
@@ -2072,14 +2072,11 @@ class ComputeClient:
         for pod_id, create in to_resume:
             # the count survives another restart before the backend's re-send arrives; the re-sent create
             # takes over this record (its create id), so the pod keeps one
-            await redis_service.add_inflight_backend_create(
-                pod_id,
-                create.miner_hotkey,
-                create.executor_id,
-                create.workload_kind,
-                create.create_id,
-                resumes=create.resumes + 1,
-            )
+            if not await redis_service.resume_backend_create(
+                pod_id, create, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+            ):
+                continue
+            resumed.append(pod_id)
             self.resume_by_pod_id[pod_id] = (create.resumes + 1, create.create_id)
             logger.warning(
                 _m(

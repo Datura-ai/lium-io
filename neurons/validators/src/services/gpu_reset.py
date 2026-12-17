@@ -1246,6 +1246,13 @@ async def reset_pod_gpus(
                         if isinstance(exc, GpuResetRefused):
                             report.error_code = exc.code
                         notes.append(f"the container did not start again: {exc}")
+    if stop_failed and stop_receipt and stopped.exit_code < 0:
+        # Let recovery start the container first, even if the receipt read fails.
+        try:
+            if await stop_receipt.confirmed(runner):
+                report.pod_stopped = report.stopped_during_reset = True
+        except Exception:
+            notes.append("could not confirm the stop receipt")
     if fabric_manager_problem:
         report.ok = False
         report.error_code = report.error_code or GpuResetErrorCode.ResetNotSupported

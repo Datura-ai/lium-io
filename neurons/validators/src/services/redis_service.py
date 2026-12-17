@@ -372,8 +372,16 @@ class BackendCommand(BaseModel):
     owner: str = ""
     responses: list[str] = []
     kept: bool = False  # a reset whose answer is kept until the backend's receipt
+    # Older connectors discard every "running" record at startup. They must
+    # see an empty finished answer until the current connector settles the run.
+    active_reset: bool = False
+
     # a kept reset's request JSON: what an interrupted run's host check needs to reach the pod
     request: str | None = None
+
+    @property
+    def running(self) -> bool:
+        return self.state == "running" or self.active_reset
 
 
 # A kept reset's run a connector start found running: its result is unknown, so it is never run again. Stored as a
@@ -1487,6 +1495,13 @@ class RedisService:
         """The command id of the pod's create the backend sent last; "" when none was recorded."""
         return _current_dispatch(_dispatch_order(await self.get(f"{CREATE_DISPATCH_ORDER_PREFIX}{pod_id}")))
 
+    async def _watch_connector_lead(self, pipe, key: str, token: bytes | str) -> None:
+        await pipe.watch(key)
+        current = await pipe.get(key)
+        encode = self.redis.get_encoder().encode
+        if not token or current is None or encode(current) != encode(token):
+            raise ConnectorLeadLost(key)
+
     async def _update_pending_pods(
         self,
         miner_hotkey: str,
@@ -1505,12 +1520,7 @@ class RedisService:
                 try:
                     await pipe.watch(PENDING_PODS_PREFIX)
                     if lead is not None:
-                        key, token = lead
-                        await pipe.watch(key)
-                        current = await pipe.get(key)
-                        encode = self.redis.get_encoder().encode
-                        if not token or current is None or encode(current) != encode(token):
-                            raise ConnectorLeadLost(key)
+                        await self._watch_connector_lead(pipe, *lead)
                     pending_pods = change(_parse_pending_pods(await pipe.hget(PENDING_PODS_PREFIX, field)))
                     pipe.multi()
                     if pending_pods:
@@ -1630,7 +1640,7 @@ class RedisService:
                         if outcomes is None:
                             raise RuntimeError("Reset no longer pending")
                         return
-                    if outcomes is None and command.state != "running":
+                    if outcomes is None and not command.running:
                         raise RuntimeError("Reset no longer running")
                     pipe.multi()
                     if outcomes is None:
@@ -1651,7 +1661,7 @@ class RedisService:
         """Keep a replay window for queued resends. A delete or an abandoned check needs only an empty answer."""
         while (value := await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")) is not None:
             command = BackendCommand.model_validate_json(value)
-            if not deleted and command.state == "running":
+            if not deleted and command.running:
                 return
             retired = value
             if deleted or (command.owner == CUT_OFF_OWNER and not command.responses):
@@ -1693,7 +1703,7 @@ class RedisService:
                 continue
             command = BackendCommand.model_validate_json(value)
             command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
-            if command.state != "running":
+            if not command.running:
                 if command.owner == CUT_OFF_OWNER and not command.responses and command.request:
                     interrupted[command_id] = command.request
                 continue
@@ -1769,6 +1779,28 @@ class RedisService:
             resumes=resumes,
         )
         await self.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create_id), create.model_dump_json())
+
+    async def resume_backend_create(
+        self, pod_id: str, create: InflightBackendCreate, lead_key: str, lead_token: bytes | str
+    ) -> bool:
+        field = _inflight_create_field(pod_id, create.create_id)
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await self._watch_connector_lead(pipe, lead_key, lead_token)
+                    await pipe.watch(INFLIGHT_BACKEND_CREATES_KEY)
+                    raw = await pipe.hget(INFLIGHT_BACKEND_CREATES_KEY, field)
+                    if not raw or InflightBackendCreate.model_validate_json(raw) != create:
+                        return False
+                    resumed = create.model_copy(update={
+                        "resumes": create.resumes + 1, "started_at_unix_seconds": int(time.time())
+                    })
+                    pipe.multi()
+                    pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, field, resumed.model_dump_json())
+                    await pipe.execute()
+                    return True
+                except redis.exceptions.WatchError:
+                    continue
 
     async def remove_inflight_backend_create(self, pod_id: str, create_id: str = "") -> None:
         """Remove one execution's record; the pod's other executions keep theirs."""

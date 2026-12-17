@@ -1545,6 +1545,7 @@ async def test_create_accepted_before_losing_lead_is_reported_for_resume():
     request = _create_request()
     await redis_service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "new-leader")
     new = _client(redis_service)
+    new._lead_lock.local.token = "new-leader"
     new.keypair = None
     new.startup_create_scan_pending = True
 
@@ -1705,7 +1706,9 @@ def _fakeredis_service() -> RedisService:
     from fakeredis.aioredis import FakeRedis
 
     service = RedisService.__new__(RedisService)
-    service.redis = FakeRedis()
+    server = FakeServer()
+    SyncFakeRedis(server=server).set(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN, ex=3600)
+    service.redis = FakeRedis(server=server)
     service.lock = asyncio.Lock()
     return service
 
@@ -2441,3 +2444,29 @@ async def test_restart_settlement_stops_if_lead_changes_before_exec():
     [other] = (await service.inflight_backend_creates())["other"]
     assert other.resumes == 0
     assert "other" not in client.resume_by_pod_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_resume_cannot_restore_a_completed_create_or_write_after_handoff(handoff):
+    service = _redis_service()
+    client = _client(service)
+    await service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER)
+
+    async def after_read(*args):
+        if handoff:
+            await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "successor")
+        else:
+            await service.remove_inflight_backend_create("pod-1")
+
+    service.release_cut_off_create_lock = after_read
+    if handoff:
+        with pytest.raises(redis_service_module.ConnectorLeadLost):
+            await client.fail_creates_cut_off_by_restart()
+        [record] = (await service.inflight_backend_creates())["pod-1"]
+        assert record.resumes == 0
+    else:
+        await client.fail_creates_cut_off_by_restart()
+        assert not await service.inflight_backend_creates()
+        assert not client.resumed_creates_report.pod_ids
+    assert not client.resume_by_pod_id

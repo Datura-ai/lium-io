@@ -2436,3 +2436,23 @@ async def test_receipt_write_failure_preserves_progress_and_restarts():
     assert not report.ok and report.pod_stopped and not report.gpus
     progress.assert_awaited_once()
     start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matches", [True, False])
+async def test_reconcile_stop_receipt_after_transport_error(matches):
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            if "docker stop -t" in cmd:
+                return make_command_result(False, exit_code=-1)
+            if marker.path in cmd:
+                return make_command_result(True, marker.token if matches else "different")
+            return await super().run(cmd, **kwargs)
+
+    start = AsyncMock(side_effect=RuntimeError("start failed"))
+    report, _ = await _reset(Host(), stop_receipt=marker, start=start)
+    assert not report.ok and not report.container_restarted and start.await_count == 2
+    assert report.pod_stopped is matches
+    assert report.stopped_during_reset is (True if matches else None)
