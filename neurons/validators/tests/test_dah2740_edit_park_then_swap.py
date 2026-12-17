@@ -360,6 +360,28 @@ async def test_a_second_edit_cancelled_by_a_delete_while_it_waits_never_parks(sv
 
 
 @pytest.mark.asyncio
+async def test_failed_run_with_incomplete_cleanup_retries_by_created_id_before_rename(svc, monkeypatch):
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    error = RuntimeError("start failed")
+    error.container_id = "a" * 64
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=error))
+    cleanup = AsyncMock(return_value=False)
+    monkeypatch.setattr(svc, "cleanup_failed_container_creation", cleanup)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert cleanup.await_args.kwargs["container_id"] == error.container_id
+    assert ssh.commands[-2:] == [
+        f"/usr/bin/docker rm -fv {error.container_id}",
+        f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
     payload = _edit_payload()
     ssh = _ssh_recording()

@@ -14723,19 +14723,22 @@ class DockerService:
 
                         raise Exception("Run docker run command but container is not running")
                 except Exception as docker_run_error:
+                    # A guard refusal or a retained sibling gives this attempt no replacement to remove.
+                    keep_container = isinstance(
+                        docker_run_error, (_SameNameContainerKept, RentalEgressGuardRefused, _RentalEgressRulesMissing)
+                    )
+                    if not keep_container:
+                        # A failed start can still leave a created container. Rollback may need to retry cleanup.
+                        edit_swap.replacement_id = container_id or created_container_id(docker_run_error)
                     container_missing = await self.cleanup_failed_container_creation(
                         ssh_client=ssh_client,
                         default_extra=default_extra,
                         container_name=container_name,
                         volume_name=local_volume,
                         remove_volume=created_local_volume,
-                        container_id=container_id or created_container_id(docker_run_error),
+                        container_id=edit_swap.replacement_id,
                         pod_id=payload.pod_id,
-                        # a pre-start guard refusal comes before this create made any container: one by the pod's
-                        # name is a re-sent create's running pod, never removed
-                        keep_container=isinstance(
-                            docker_run_error, (_SameNameContainerKept, RentalEgressGuardRefused, _RentalEgressRulesMissing)
-                        ),
+                        keep_container=keep_container,
                     )
                     container_vanished = container_created and container_missing
                     # DAH-2211: inline cleanup of custom-build artifacts on docker_run failure; named by pod, so
