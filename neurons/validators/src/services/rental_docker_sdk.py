@@ -743,7 +743,7 @@ class RentalDockerSdkClient:
         image_id = image_attrs.get("Id")
         if not isinstance(image_id, str) or not image_id:
             raise RentalDockerOperationError("Docker SDK inspect image returned no Id")
-        return image_id, tuple((image_attrs.get("Config") or {}).get("Volumes") or ())
+        return image_id, _image_volume_destinations(image_attrs.get("Config") or {})
 
     def supports_volume_subpath(self) -> bool:
         """The daemon mounts a volume subpath (API 1.45, Docker 26): the client speaks the daemon's own version."""
@@ -1455,7 +1455,7 @@ class RentalDockerSdkClient:
         # image separately so the rental's DinD and workspace mounts are never opened here.
         # Suppress anonymous volumes for every image VOLUME. A tmpfs only mounts at start.
         config = self._api_client.inspect_image(spec.image)["Config"]
-        tmpfs = {path: "" for path in config.get("Volumes") or ()}
+        tmpfs = dict.fromkeys(_image_volume_destinations(config), "")
         probe = self._api_client.create_container(
             image=spec.image,
             command=["/bin/true"],
@@ -2486,6 +2486,15 @@ def _mounts(volumes: tuple[VolumeMount, ...], driver_volumes: tuple[DriverVolume
         for volume in driver_volumes
     )
     return mounts
+
+
+def _image_volume_destinations(config: dict) -> tuple[str, ...]:
+    # Docker cleans destinations before matching mounts. Unlike Go's filepath.Clean,
+    # posixpath.normpath preserves exactly two leading slashes.
+    paths = config.get("Volumes") or ()
+    if any(not posixpath.isabs(path) for path in paths):
+        raise RentalDockerOperationError("Image volume destination must be absolute")
+    return tuple(dict.fromkeys(posixpath.normpath("/" + path.lstrip("/")) for path in paths))
 
 
 def unplanned_volume_targets(spec: ContainerRunSpec, container_info: dict) -> list[str]:

@@ -238,7 +238,7 @@ async def test_the_create_runs_the_image_whose_volumes_were_read():
     # one inspection gives the Id and the paths; a tag moved after it cannot change what the create runs
     inspected_image_id = "sha256:" + "2" * 64
     api = _Api([{"Type": "volume", "Name": "volume_pod", "Destination": "/root"}],
-               image={"Id": inspected_image_id, "Config": {"Volumes": {"/lium-fill": {}}}})
+               image={"Id": inspected_image_id, "Config": {"Volumes": {"//lium-fill/": {}, "/lium-fill": {}}}})
     client = RentalDockerSdkClient(api)
     image_id, targets = await client.image_volume_targets(image="repo:tag")
     assert (image_id, targets) == (inspected_image_id, ("/lium-fill",))
@@ -387,7 +387,10 @@ class _ArchiveApi(_Api):
     def __init__(self, archives):
         super().__init__([{"Type": "tmpfs", "Destination": "/root/cache"}])
         self.archives = archives
-        self.image = {"Config": {"Volumes": {"/root/cache": {}, "/var/lib/docker": {}}}}
+        # Docker cleans image destinations before matching the probe's tmpfs keys.
+        self.image = {"Config": {"Volumes": {
+            "//root/./cache/": {}, "/root/cache": {}, "/var//tmp/../lib/docker/": {},
+        }}}
         self.removed = []
 
     def create_container(self, **kwargs):
@@ -439,6 +442,15 @@ def test_an_encrypted_pod_never_starts_over_image_files_its_tmpfs_would_hide(arc
             RentalDockerSdkClient(api)._run_container_sync(spec)
         assert api.started == [] and refused.value.container_id == "cid"
     assert api.removed == ["probe"]
+
+
+def test_invalid_relative_volume_never_creates_a_probe():
+    api = _ArchiveApi({})
+    api.image["Config"]["Volumes"] = {"relative/cache": {}}
+    spec = ContainerRunSpec(image="sha256:abc", name="pod_a", tmpfs=("/root/cache",))
+    with pytest.raises(RentalDockerOperationError, match="must be absolute"):
+        RentalDockerSdkClient(api)._check_image_tmpfs_sync(spec)
+    assert not api.create_calls
 
 
 def test_archive_error_removes_probe_and_leaves_rental_unstarted(monkeypatch):
