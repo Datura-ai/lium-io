@@ -12,10 +12,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from datura.telemetry import REPORT_PATH, Observation, Report, key_id, signing_bytes
 from liumd_reports.store import ObservationStore, Registration
 from redis.asyncio import Redis
-
-from services import telemetry_sender
 from services.dial import trusted_session
 from services.telemetry_sender import send_report
+
+from services import telemetry_sender
 
 ORIGIN = os.environ.get("LIUMD_REPORT_ORIGIN")
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(
@@ -114,6 +114,12 @@ async def test_real_report_schedule_and_expiry(monkeypatch):
                         await asyncio.sleep(0.2)
                         latest = await store.latest(registration)
                     assert 29_000 <= latest.report.measured_at_ms - first.report.measured_at_ms < 32_000
+                    first_disk = first.report.observation.disk_io
+                    latest_disk = latest.report.observation.disk_io
+                    if first_disk and latest_disk:
+                        assert first_disk.disk_latency_interval_ms is None
+                        assert 29_000 <= latest_disk.disk_latency_interval_ms < 32_000
+                        assert latest_disk.avg_queue_depth >= 0
             finally:
                 sender.cancel()
                 with suppress(asyncio.CancelledError):

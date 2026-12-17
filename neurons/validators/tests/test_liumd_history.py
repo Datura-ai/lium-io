@@ -12,13 +12,12 @@ import pytest
 import pytest_asyncio
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from datura.telemetry import Observation, Report, key_id, signing_bytes
-from pydantic import ValidationError
-from redis.asyncio import Redis
-
 from liumd_reports.forwarder import TelemetryForwarder
 from liumd_reports.projection import COUNTERS, STREAM, project
 from liumd_reports.store import ObservationStore, Registration
 from protocol.vc_protocol.validator_requests import TelemetryBatch
+from pydantic import ValidationError
+from redis.asyncio import Redis
 
 pytestmark = pytest.mark.asyncio
 
@@ -136,6 +135,28 @@ async def test_lead_loss_keeps_inflight_ids_for_next_leader(history):
     assert await history.redis.xlen(STREAM) == 1
     assert await TelemetryForwarder(history.redis, AsyncMock(), lambda: True).send_oldest() == 1
     assert await history.redis.xlen(STREAM) == 0
+
+
+async def test_projection_keeps_disk_latency_in_the_connector_batch(history):
+    report = sample()
+    raw = report.observation.model_dump()
+    raw["disk_io"] = dict(
+        devices=1, read_bytes_s=0, write_bytes_s=0, read_iops=0, write_iops=0, max_busy_pct=0,
+        read_await_ms=0, write_await_ms=None, avg_queue_depth=1.5, disk_latency_interval_ms=30000,
+    )
+    report.observation = Observation.model_validate(raw)
+    key = Ed25519PrivateKey.generate()
+    await history.pin(Registration("pilot", uuid4()), key.public_key())
+    body = report.model_dump_json().encode()
+    signature = key.sign(signing_bytes("https://trial", body))
+    socket = AsyncMock()
+
+    assert await history.accept(key_id(key.public_key()), signature, "https://trial", body) == 204
+    assert await TelemetryForwarder(history.redis, socket, lambda: True).send_oldest() == 1
+
+    [host] = TelemetryBatch.model_validate_json(socket.send.call_args.args[0]).samples
+    assert (host.read_await_ms, host.write_await_ms) == (0, None)
+    assert (host.avg_queue_depth, host.disk_latency_interval_ms) == (1.5, 30000)
 
 
 async def test_projection_keeps_gpu_measurements_without_tenant_fields():

@@ -48,6 +48,8 @@ pdm run python -m liumd_reports.register revoke "$MINER_HOTKEY" "$EXECUTOR_UUID"
 
 ## Test image
 
+The sender keeps one local disk counter snapshot in memory. It sends read_await_ms and write_await_ms (queueing plus service time per completed operation) and avg_queue_depth (waiting and active requests) across whole devices over disk_latency_interval_ms, normally 30 seconds. It divides summed time by summed completions separately for reads and writes. No completion means unknown latency for that direction. On startup, a boot or device change or a counter reset, the interval and derived fields are null. Device names and cumulative counters stay local. Use matching collector and sender builds. Apply backend migrations 026 and 027 and upgrade the receiver and backend before enabling new reports.
+
 Use the two matching Linux test builds from the liumd change in an isolated build context. Verify their checksums locally. Keep the release manifest and installed production executables unchanged. The opt-in sender needs a binary that implements telemetry.
 
 ```bash
@@ -65,4 +67,4 @@ Each event is limited to 16 KiB. Allow at least that many bytes times the entry 
 
 The authenticated connector sends at most 100 observations or 256 KiB in one frame. A local send retires the included IDs. There is no backend reply. A disconnect during retirement can repeat a batch. A downstream failure after send can lose one. No rental operation depends on history.
 
-The allowlist in projection.py includes the registered identity, measurement and receipt times, boot ID, collection duration, uptime, CPU busy percentage and load, available and total RAM, disk capacity, byte and operation rates, busiest disk percentage, network rates and counters, process and container counts and GPU readings by UUID. Units are encoded in the field names. The disk, network and CPU deltas cover the short io_interval_ms in one collection, not the reporting interval. Missing values stay null. No process details, labels, container names or images enter history.
+The allowlist in projection.py includes the registered identity, measurement and receipt times, boot ID, collection duration, uptime, CPU busy percentage and load, available and total RAM, disk capacity, byte and operation rates, busiest disk percentage, network rates and counters, process and container counts and GPU readings by UUID. Units are encoded in the field names. Disk rates, busy percentage, network and CPU deltas cover the short io_interval_ms in one collection. Missing values stay null. No process details, labels, container names or images enter history.

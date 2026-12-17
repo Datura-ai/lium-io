@@ -49,6 +49,10 @@ class TelemetrySample(BaseModel):
     read_iops: Count | None = None
     write_iops: Count | None = None
     max_busy_pct: Percent | None = None
+    read_await_ms: Reading | None = None
+    write_await_ms: Reading | None = None
+    avg_queue_depth: Reading | None = None
+    disk_latency_interval_ms: Reading | None = None
     rx_bytes_s: Count | None = None
     tx_bytes_s: Count | None = None
     rx_errors: Count | None = None

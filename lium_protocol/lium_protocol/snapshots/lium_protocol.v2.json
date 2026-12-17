@@ -7076,6 +7076,20 @@
     "TelemetrySample": {
       "additionalProperties": false,
       "properties": {
+        "avg_queue_depth": {
+          "anyOf": [
+            {
+              "maximum": 1e+30,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Avg Queue Depth"
+        },
         "boot_id": {
           "format": "uuid",
           "title": "Boot Id",
@@ -7113,6 +7127,20 @@
             }
           ],
           "title": "Cpu Busy Pct"
+        },
+        "disk_latency_interval_ms": {
+          "anyOf": [
+            {
+              "maximum": 1e+30,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Disk Latency Interval Ms"
         },
         "docker_free_bytes": {
           "anyOf": [
@@ -7266,6 +7294,20 @@
           ],
           "default": null,
           "title": "Ram Total Bytes"
+        },
+        "read_await_ms": {
+          "anyOf": [
+            {
+              "maximum": 1e+30,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Read Await Ms"
         },
         "read_bytes_s": {
           "anyOf": [
@@ -7446,6 +7488,20 @@
           "minimum": 0,
           "title": "Uptime S",
           "type": "number"
+        },
+        "write_await_ms": {
+          "anyOf": [
+            {
+              "maximum": 1e+30,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Write Await Ms"
         },
         "write_bytes_s": {
           "anyOf": [

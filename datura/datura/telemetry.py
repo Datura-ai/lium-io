@@ -45,6 +45,10 @@ class DiskIO(Reading):
     read_iops: Count
     write_iops: Count
     max_busy_pct: Percent
+    read_await_ms: Number | None = None
+    write_await_ms: Number | None = None
+    avg_queue_depth: Number | None = None
+    disk_latency_interval_ms: Number | None = None
 
 
 class Network(Reading):

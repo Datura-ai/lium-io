@@ -30,3 +30,12 @@ def test_invalid_telemetry_is_rejected(fault):
 
     with pytest.raises(ProtocolError):
         VALIDATOR_MESSAGES.parse_obj(message)
+
+
+@pytest.mark.parametrize("field", ["read_await_ms", "write_await_ms", "avg_queue_depth", "disk_latency_interval_ms"])
+def test_invalid_disk_latency_is_rejected(field):
+    message = deepcopy(next(e["message"] for e in recorded("validator_to_backend") if e["expect"] == "TelemetryBatch"))
+    message["samples"][0][field] = -1
+
+    with pytest.raises(ProtocolError):
+        VALIDATOR_MESSAGES.parse_obj(message)

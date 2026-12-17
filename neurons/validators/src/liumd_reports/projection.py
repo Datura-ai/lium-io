@@ -39,6 +39,7 @@ def project(report: Report, registration: str) -> bytes:
     if obs.disk_io:
         sample.update(obs.disk_io.model_dump(include={
             "read_bytes_s", "write_bytes_s", "read_iops", "write_iops", "max_busy_pct",
+            "read_await_ms", "write_await_ms", "avg_queue_depth", "disk_latency_interval_ms",
         }))
     if obs.network:
         sample.update(obs.network.model_dump(include={
