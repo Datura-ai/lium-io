@@ -26,6 +26,7 @@ from incentive.utils import cycle_monitor
 from services.attestation_service import AttestationService
 from services.default_docker_image_digest_service import (
     fetch_default_image_digests,
+    shared_config_image_refs,
 )
 from services.docker_service import DockerService
 from services.executor_image_policy import (
@@ -486,6 +487,7 @@ class Validator:
         job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
         default_image_digests = await self.fetch_default_image_digests_or_empty()
+        await self.note_default_image_refs_or_warn()
         executor_digest = await self.rollout.fetch_executor_digest_or_none()
         executor_image_snapshot = build_expected_image_snapshot(executor_digest)
 
@@ -566,6 +568,16 @@ class Validator:
                 error=str(exc),
             )
             return {}
+
+    async def note_default_image_refs_or_warn(self) -> None:
+        # a default image that left the list and came back gets a new pre-pull window
+        try:
+            await self.redis_service.note_default_image_refs(shared_config_image_refs())
+        except Exception as exc:
+            self.log.warning(
+                "[sync] default image refs not recorded; a returning default keeps its old window",
+                error=str(exc),
+            )
 
     async def open_wave(self, start: WaveStart, first_cycle: bool) -> None:
         # The express lane and miner wave share the inputs published here.

@@ -7,7 +7,7 @@ import logging
 import secrets
 import time
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from protocol.vc_protocol.compute_requests import NetworkEMA
@@ -29,6 +29,7 @@ from services.verifyx_validation_service import (
     _is_speed_reading,
 )
 
+from ..check_schedule import CheckSchedule, Measurement
 from ..messages import VerifyXMessages as Msg, render_message, shown
 from ..pipeline import CheckResult, Context
 from .disk_space import DiskSpaceCheck
@@ -237,6 +238,12 @@ class ColdRetryPending:
     base_specs: dict
 
 
+@dataclass(frozen=True)
+class VerifyxMeasurement(Measurement):
+    # holds nothing: the speed EMA the backend keeps is what a later cycle publishes
+    pass
+
+
 class VerifyXCheck:
     """Run the VerifyX hardware probe and update specs with its findings.
 
@@ -250,6 +257,14 @@ class VerifyXCheck:
     # a replay would advance this cycle's counters a second time
     replays_after_session_drop = False
     fatal = True
+    schedule = CheckSchedule(interval=timedelta(hours=2))
+
+    def updates_from_measurement(self, ctx: Context, measurement: VerifyxMeasurement) -> dict[str, Any] | None:
+        # without an EMA at the backend the node would be scored as never measured: only a live run seeds one
+        stored_ema = _stored_network_ema(ctx)
+        if stored_ema is None or stored_ema.ema_verifyx_download_speed is None:
+            return None
+        return {"state": replace(ctx.state, specs=specs_with_last_known_verifyx_ema(ctx, stored_ema))}
 
     def _no_task_time(self, ctx: Context, what: dict) -> CheckResult:
         return CheckResult(
@@ -641,6 +656,7 @@ class VerifyXCheck:
                 updates={
                     "state": updated_state,
                 },
+                measurement=None if unavailable_readings else VerifyxMeasurement(),
             )
 
         tally.record_probe_failed()

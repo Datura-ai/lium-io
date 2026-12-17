@@ -14,7 +14,7 @@ import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from payload_models.payloads import ContainerCreated, FailedContainerRequest
+from payload_models.payloads import ContainerCreated, FailedContainerErrorCodes, FailedContainerRequest
 from test_dah2740_edit_park_then_swap import (  # noqa: F401 — _parked_at is the autouse fixed park time
     _docker,
     _edit_payload,
@@ -349,13 +349,14 @@ def _commit_times_out(ssh):
 
 
 @pytest.mark.parametrize("refusal", ["disk_too_small", "commit_timed_out"])
+@pytest.mark.parametrize("after_undo", ["down", "running", "paused", "unreadable"])
 @pytest.mark.asyncio
 async def test_a_refused_commit_on_a_card_move_fails_the_recreate_and_keeps_the_parked_container_stopped(
-    svc, monkeypatch, refusal
+    svc, monkeypatch, refusal, after_undo
 ):
     # review (scenario 2): a clean start on the new cards came back without the renter's files
     payload = _edit_payload(keep_container_layer=True)
-    ssh = _ssh_recording()
+    ssh = _ssh_recording(after_undo=after_undo)
     _keep_layer_host(ssh, payload, free=GIB if refusal == "disk_too_small" else 100 * GIB, cards="GPU-old,")
     if refusal == "commit_timed_out":
         _commit_times_out(ssh)
@@ -367,6 +368,8 @@ async def test_a_refused_commit_on_a_card_move_fails_the_recreate_and_keeps_the_
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "keep_container_layer"
+    expected = FailedContainerErrorCodes.PodDownNotHostFault if after_undo == "down" else FailedContainerErrorCodes.UnknownError
+    assert result.error_code == expected
     # no clean replacement; the parked container gets the pod's name back with its layer, stopped (its cards are gone)
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
     assert _docker(ssh.commands, "rm -fv id-") == []
@@ -554,3 +557,29 @@ async def test_custom_build_recreate_checks_build_inputs_not_just_the_pod_tag(sv
     spec = svc._run_rental_docker_create_with_port_retry.await_args.kwargs["run_spec"]
     assert spec.labels["io.lium.request_image"] == old
     assert old != payload.docker_image and "FROM scratch" not in old
+
+
+@pytest.mark.asyncio
+async def test_delete_during_first_commit_removes_the_late_image(svc, monkeypatch):
+    payload = _edit_payload(keep_container_layer=True)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload)
+    answer = ssh.run.side_effect
+    creates = docker_service_module.inflight_creates
+    key = docker_service_module.executor_key(payload)
+
+    def cancel_during_commit(cmd, *args, **kwargs):
+        if "/usr/bin/docker commit" in cmd:
+            assert creates.cancel(payload.pod_id, key)
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = cancel_during_commit
+    _patch_happy(svc, monkeypatch, ssh)
+    with creates.track(payload.pod_id, key):
+        result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "cancelled_by_delete"
+    cleanup = [c for c in _docker(ssh.commands, "image rm") if f"label=lium.pod-layer={payload.pod_id}" in c]
+    assert len(cleanup) == 1
+    assert ssh.commands.index(cleanup[0]) > ssh.commands.index(_docker(ssh.commands, "commit")[0])

@@ -31,6 +31,17 @@
             ]
           }
         },
+        "cleanup_pending_by_executor": {
+          "6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c": [
+            {
+              "rental_id": "65a3e619-ecd8-4162-b868-c300e9759264",
+              "pod_id": "1c73b68d-82be-4875-9dd2-15f9aabe4294",
+              "container_name": "pod_1c73b68d-82be-4875-9dd2-15f9aabe4294",
+              "container_id": "",
+              "miner_hotkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+            }
+          ]
+        },
         "banned_guids": [],
         "banned_hotkeys": [
           "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
@@ -106,6 +117,8 @@
         "status": "BROKEN",
         "executor_id": "6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c",
         "rental_closed_at": "2026-09-08T21:00:00Z",
+        "cleanup_allowed": true,
+        "balance_cleanup_allowed": false,
         "local_volume_path": null
       }
     },
