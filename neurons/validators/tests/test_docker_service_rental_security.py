@@ -92,6 +92,7 @@ class RecordingSSHClient:
         cleanup = command.startswith("timeout -k 5 ") and (
             "sh -c '/usr/bin/docker image rm " in command
             or "sh -c '/usr/bin/rm -rf " in command
+            or "docker volume rm " in command
             or ("docker rm -fv " in command and "_seed" in command)
         )
         if not cleanup and not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
@@ -832,8 +833,8 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
     assert result.msg == IMAGE_VOLUME_UNSUPPORTED_SENTENCE
     assert "/lium-fill" not in result.detail  # the backend classifies host faults on the detail
     # the refused fresh create takes back the workspace volume it made
-    volume_rm = "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true"
-    assert (volume_rm in ssh_client.commands) is (not overlap)
+    volume_rm = f"/usr/bin/docker volume rm volume_{payload.pod_id}"
+    assert any(volume_rm in cmd for cmd in ssh_client.commands) is (not overlap)
     # and the image it built, before the reply rather than at the orphan sweep
     image_rm = f"/usr/bin/docker image rm {DockerService._custom_build_image_tag(payload.pod_id)}"
     assert any(image_rm in command for command in ssh_client.commands) is (custom_dockerfile and not overlap)
@@ -911,7 +912,7 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     assert result.failure_step == "external_volume_sysbox_owner"
     assert "rent another node" in result.msg
     assert docker_service.rental_docker_client_factory.client.run_specs == []
-    assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
+    assert any(f"docker volume rm volume_{payload.pod_id}" in cmd for cmd in ssh_client.commands)
     plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
 
 
@@ -1933,3 +1934,24 @@ async def test_a_node_that_reports_no_host_key_keeps_its_policy(docker_service, 
     executor = executor_info.model_copy(update={"ssh_host_key": None})
 
     assert await docker_service._prepare_known_hosts_policy(executor, None, {}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_owned", [True, False])
+async def test_refused_volume_removal_rechecks_ownership_before_retry(docker_service, still_owned):
+    ssh = RecordingSSHClient()
+    attempts = []
+
+    async def run(command, **kwargs):
+        if "docker volume rm" in command:
+            attempts.append(command)
+            if len(attempts) == 1:
+                raise docker_service_module.asyncssh.ConnectionLost("lost")
+        return SimpleNamespace(exit_status=0, stdout="", stderr="")
+
+    ssh.run = run
+    ssh.create_process = create_process_answering_through(run)
+    await docker_service._remove_host_volumes_of_refused_create(
+        ssh, {}, "volume_test", None, still_owned=lambda: not attempts or still_owned
+    )
+    assert len(attempts) == (2 if still_owned else 1)

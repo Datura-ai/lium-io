@@ -10157,17 +10157,30 @@ async def test_create_container_encrypted_setup_failure_cleans_up(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("local_volume", "removed"), [(None, True), ("volume_kept", False)], ids=["fresh", "edit"])
+@pytest.mark.parametrize("local_volume,removed,failure,filler", [
+    (None, True, "clock", False), ("volume_kept", False, "clock", False),
+    (None, True, "clock", True), (None, True, "seed", True), (None, True, "mkdir", True),
+])
 async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cleanup(
-    docker_service, monkeypatch, local_volume, removed
+    docker_service, monkeypatch, local_volume, removed, failure, filler
 ):
     # DAH-4663 (review): refused after the volume was made; the cleanup removes a fresh create's volume only
     ssh_client = _patch_create_container_happy_path(docker_service, monkeypatch)
-    monkeypatch.setattr(
-        docker_service,
-        "_reset_leftover_clock_locks_before_create",
-        AsyncMock(side_effect=RuntimeError("GPU clocks a previous rental locked could not be reset: GPU-test")),
-    )
+    monkeypatch.setattr(docker_service, "_driver_of_reused_volume", AsyncMock(return_value="local"))
+    monkeypatch.setattr(docker_service, "_reused_volume_is_capped", AsyncMock(return_value=True))
+    restore = AsyncMock()
+    monkeypatch.setattr(docker_service_module, "restore_filler_pod_gpu_power_limits", restore)
+    monkeypatch.setattr(docker_service_module.customer_creates, "ran_since_filler_started", lambda payload: True)
+    client = docker_service.rental_docker_client_factory.client
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=("sha256:" + "4" * 64, ("/data",))))
+    monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
+    steps = {
+        "clock": "_reset_leftover_clock_locks_before_create",
+        "seed": "_seed_fresh_workspace",
+        "mkdir": "_make_image_volume_dirs",
+    }
+    for step, method in steps.items():
+        monkeypatch.setattr(docker_service, method, AsyncMock(side_effect=RuntimeError(step) if step == failure else None))
     cleanup_spy = AsyncMock()
     monkeypatch.setattr(docker_service, "_remove_host_volumes_of_refused_create", cleanup_spy)
     docker_run = AsyncMock()
@@ -10177,7 +10190,7 @@ async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cle
         miner_hotkey="miner",
         executor_id=str(uuid4()),
         pod_id=pod_id,
-        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        workload_kind=WorkloadKind.FILLER if filler else WorkloadKind.CUSTOMER_RENTAL,
         docker_image="custom/with-label:1",
         user_public_keys=["ssh-ed25519 test-key"],
         gpu_uuids=["GPU-test"],
@@ -10211,6 +10224,12 @@ async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cle
         )
 
     assert isinstance(result, FailedContainerRequest)
+    getattr(docker_service, steps[failure]).assert_awaited_once()
+    if filler:
+        restore.assert_awaited_once()
+        assert result.failure_step == "customer_create_in_flight"
+    else:
+        restore.assert_not_awaited()
     if removed:
         cleanup_spy.assert_awaited_once()
         assert cleanup_spy.await_args.args[0] is ssh_client
