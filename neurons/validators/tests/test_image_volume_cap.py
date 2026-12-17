@@ -5,10 +5,11 @@ volume."""
 import posixpath
 import subprocess
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import services.docker_service as docker_service_module
+from ssh_channel_double import create_process_answering_through
 from payload_models.payloads import ContainerCreateRequest, CustomOptions
 from services.docker_service import (
     IMAGE_VOLUME_ENCRYPTED_SENTENCE,
@@ -254,6 +255,9 @@ async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc
     stale = " ".join(docker_service_module._VLOOPBACK_MOUNT_ERROR_PHRASES)
 
     class _Ssh:
+        def __init__(self):
+            self.create_process = create_process_answering_through(self.run)
+
         async def run(self, command, **kwargs):
             if "docker rm -fv" in command:
                 events.append("cleanup")
@@ -477,11 +481,30 @@ def test_the_requested_image_name_rides_on_a_label_for_the_guards_that_read_it(s
 
 
 @pytest.mark.asyncio
+async def test_seed_removal_timeout_releases_the_channel(svc):  # noqa: F811
+    ssh = AsyncMock()
+    ssh.run.return_value = SimpleNamespace(exit_status=0)
+    process = Mock(wait=AsyncMock(side_effect=TimeoutError), wait_closed=AsyncMock())
+    ssh.create_process.return_value = process
+
+    with pytest.raises(TimeoutError):
+        await svc._seed_fresh_workspace(ssh, "volume_pod", "/root", "sha256:abc", ("/data",), "pod_x", {})
+
+    command = ssh.create_process.await_args.args[0]
+    assert command.startswith("timeout -k 5 ") and "docker rm -fv pod_x_seed" in command
+    process.close.assert_called_once()
+    process.wait_closed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("persistent", [False, True])
 async def test_seed_removal_retries_and_refuses_to_continue_if_still_held(svc, persistent):  # noqa: F811
     attempts = []
 
     class _Ssh:
+        def __init__(self):
+            self.create_process = create_process_answering_through(self.run)
+
         async def run(self, command, **kwargs):
             if "docker create" in command:
                 return SimpleNamespace(exit_status=0)
@@ -504,6 +527,7 @@ async def test_delete_reaps_only_created_seeds_for_the_workspace(svc):  # noqa: 
 
     ssh = AsyncMock()
     ssh.run.return_value = SimpleNamespace(exit_status=0)
+    ssh.create_process = create_process_answering_through(ssh.run)
     await svc._seed_fresh_workspace(ssh, "volume_pod", "/root", "sha256:abc", ("/data",), "pod_x", {})
     assert "--label lium.workspace-seed=volume_pod" in ssh.run.await_args_list[0].args[0]
     await remove_finished_helpers_mounting(ssh, "volume_pod")

@@ -90,7 +90,9 @@ class RecordingSSHClient:
 
     async def create_process(self, command, *args, **kwargs):
         cleanup = command.startswith("timeout -k 5 ") and (
-            "sh -c '/usr/bin/docker image rm " in command or "sh -c '/usr/bin/rm -rf " in command
+            "sh -c '/usr/bin/docker image rm " in command
+            or "sh -c '/usr/bin/rm -rf " in command
+            or ("docker rm -fv " in command and "_seed" in command)
         )
         if not cleanup and not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
             raise AttributeError("create_process")

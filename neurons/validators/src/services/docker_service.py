@@ -2664,8 +2664,6 @@ class _EditSwap:
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
         # a concurrent retry may hold the pod name by then, and removing by name would delete it.
         self.replacement_id: str | None = None
-        # the run kept a same-name container this edit did not make (_SameNameContainerKept): the undo never removes by name
-        self.name_held_by_other = False
         # set when `docker kill` got no exit event and killing the processes directly did not stop it either
         self.unkillable = False
         # the pod's plaintext volume path, set with bring_up: the keep check reads the layer under it
@@ -3175,8 +3173,6 @@ class _EditSwap:
                             }),
                         )
                     )
-        elif not self.name_held_by_other:
-            await self._run(f"/usr/bin/docker rm -fv {q_name} 2>/dev/null || true")
         error: str | None = None
         if self.keep_parked and start:
             # a kept one comes back mounted or not as it was parked, and keeps its kept name until it runs:
@@ -6419,7 +6415,7 @@ class DockerService:
 
         async def remove_seed() -> None:
             for _ in range(2):
-                removed = await ssh_client.run(f"/usr/bin/docker rm -fv {seed}", check=False, timeout=60)
+                removed = await _run_with_host_timeout(ssh_client, f"/usr/bin/docker rm -fv {seed}", 60)
                 if removed.exit_status == 0 or "no such container" in (removed.stderr or "").lower():
                     return
             raise RuntimeError("the workspace seed container could not be removed")
@@ -14727,7 +14723,6 @@ class DockerService:
 
                         raise Exception("Run docker run command but container is not running")
                 except Exception as docker_run_error:
-                    edit_swap.name_held_by_other = isinstance(docker_run_error, _SameNameContainerKept)
                     container_missing = await self.cleanup_failed_container_creation(
                         ssh_client=ssh_client,
                         default_extra=default_extra,
