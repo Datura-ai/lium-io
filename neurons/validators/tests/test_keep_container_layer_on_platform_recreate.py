@@ -288,14 +288,15 @@ def test_the_pods_parked_container_and_kept_copies_are_not_counted_as_neighbours
 
 
 @pytest.mark.asyncio
-async def test_a_container_gone_between_the_listing_and_the_inspect_does_not_fail_the_read():
+@pytest.mark.parametrize("missing", ["Error: No such object: 0123abcd", "error: no such object: 0123abcd"])
+async def test_a_container_gone_between_the_listing_and_the_inspect_does_not_fail_the_read(missing):
     # review: `ps -aq | xargs inspect` exited 123 when the park's own background rm removed a container meanwhile
     ssh = _ssh_recording()
     answer = ssh.run.side_effect
 
     def _side(cmd, *args, **kwargs):
         if cmd.startswith("ids=$(/usr/bin/docker ps -aq)"):
-            return _ssh_result(stdout="/pod_b 100G 5 \n", exit_status=1, stderr="Error: No such object: 0123abcd\n")
+            return _ssh_result(stdout="/pod_b 100G 5 \n", exit_status=1, stderr=missing + "\n")
         return answer(cmd, *args, **kwargs)
 
     ssh.run.side_effect = _side

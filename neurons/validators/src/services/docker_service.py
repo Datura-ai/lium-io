@@ -1562,7 +1562,7 @@ _WRITABLE_LAYERS_COMMAND = (
 )
 # `docker inspect --size` of every container on a busy node; the same bound the flatten sizing uses
 _WRITABLE_LAYERS_TIMEOUT_SECONDS = 120
-_VANISHED_CONTAINER_RE = re.compile(r"^Error(: No such object| response from daemon: No such container):")
+_VANISHED_CONTAINER_RE = re.compile(r"^Error(: No such object| response from daemon: No such container):", re.IGNORECASE)
 
 
 async def _read_writable_layers(ssh_client: asyncssh.SSHClientConnection) -> str:
