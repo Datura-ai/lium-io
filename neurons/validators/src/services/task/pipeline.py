@@ -5,7 +5,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
-from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import asyncssh
 import redis.exceptions
@@ -29,6 +29,7 @@ from services.container_cleanup import ContainerCleanup
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
 from .availability import REASONS_THAT_HIDE_AT_ONCE, REASONS_THAT_KEEP_STORED, AvailabilityErrorCode
+from .check_schedule import Measurement
 from .messages import (
     LoginUserMessages,
     NodeAccountMessages,
@@ -38,6 +39,9 @@ from .messages import (
 )
 from .models import ValidationEvent
 from .runner import SSHCommandResult, SSHCommandRunner
+
+if TYPE_CHECKING:
+    from .check_runner import CheckRunner
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +310,8 @@ class ContextState:
 
 
 class CheckResult(BaseModel):
+    # what a pass measured that a later cycle may publish in place of a live run (CheckRunner); None: nothing to reuse
+    measurement: Measurement | None = Field(default=None, exclude=True)
     passed: bool
     event: ValidationEvent
     updates: dict[str, Any] = {}
@@ -790,12 +796,14 @@ class Pipeline:
         checks: List[Check],
         sink: EventSink,
         reconnect: Callable[[], Awaitable[asyncssh.SSHClientConnection]] | None = None,
+        check_runner: "CheckRunner | None" = None,
     ):
         """`reconnect` opens a fresh session to the same node; without it a dropped session ends the run as before."""
         # DAH-6442: a check with `on_completion` runs once the run has ended, however it ended (passed, a fatal
         # failure or a halt), so a fatal check before it can never leave its host-side cleanup undone
         self.checks = [chk for chk in checks if not getattr(chk, "on_completion", False)]
         self.on_completion = [chk for chk in checks if getattr(chk, "on_completion", False)]
+        self.check_runner = check_runner
         self.sink = sink
         self.reconnect = reconnect
         # one reconnect per run: a session that drops again stands as the transport failure it is
@@ -803,7 +811,7 @@ class Pipeline:
 
     async def _run_check(self, chk: Check, ctx: Context) -> _RanCheck:
         started = time.perf_counter()
-        res = await chk.run(ctx)
+        res = await self.check_runner.run(chk, ctx) if self.check_runner else await chk.run(ctx)
         finished = time.perf_counter()
         return _RanCheck(check=chk, result=res, before_state=ctx.state, started=started, finished=finished)
 
