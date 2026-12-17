@@ -18498,8 +18498,9 @@ class DockerService:
         if content is None:
             logger.warning(_m("SSH key add outcome unread", extra=get_extra_info({**log_extra, "reason": "not_whole"})))
             return None
-        present = {line.strip() for line in content.decode("utf-8", "replace").splitlines()}
-        return all(key.strip() in present for key in public_keys)
+        # Removal uses grep -vxF, so only acknowledge the same literal lines it can remove.
+        present = set(content.split(b"\n"))
+        return all(key.encode("utf-8") in present for key in public_keys)
 
     def _get_preferred_ports(self, initial_port_count: int | None) -> list[int]:
         """Calculate preferred ports based on initial_port_count.

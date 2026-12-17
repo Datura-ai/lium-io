@@ -854,7 +854,9 @@ class RentalDockerSdkClient:
                     params={"path": path},
                     headers=api._general_configs.get("HttpHeaders"),
                 )
-                response = api._custom_adapter.send(api.prepare_request(request), stream=True, timeout=api.timeout)
+                prepared = api.prepare_request(request)
+                prepared.headers.update({"Accept-Encoding": "identity"})
+                response = api._custom_adapter.send(prepared, stream=True, timeout=api.timeout)
                 # The SDK status helper reads the entire error body. Close it unread instead.
                 if response.status_code == 404:
                     return b""
@@ -866,6 +868,9 @@ class RentalDockerSdkClient:
                 if _is_docker_not_found_error(exc):
                     return b""
                 raise
+            # iter_content would decode a compressed body before the archive size check.
+            if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                return None
             encoded_stat = response.headers.get("X-Docker-Container-Path-Stat")
             if not encoded_stat:
                 return None

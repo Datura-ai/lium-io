@@ -2209,6 +2209,16 @@ def _archive_api(chunks, stat, sock=None):
 _KEY = b"ssh-ed25519 AAAAKEY renter\n"
 
 
+def test_read_container_file_rejects_http_compression_before_streaming():
+    api = _archive_api([_file_archive(_KEY)], {"mode": 0o600, "size": len(_KEY)})
+    response = api._custom_adapter.send.return_value
+    response.headers["Content-Encoding"] = "gzip"
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+    response.iter_content.assert_not_called()
+    response.close.assert_called_once()
+
+
 def _endless():
     while True:
         yield b"\0" * 4096

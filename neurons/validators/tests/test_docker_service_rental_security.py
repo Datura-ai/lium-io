@@ -1480,7 +1480,8 @@ async def test_add_ssh_key_that_never_connected_ends_the_add(docker_service, exe
 
 @pytest.mark.asyncio
 async def test_add_ssh_key_whose_exec_exited_reads_the_keys_at_once(docker_service, executor_info, keypair, monkeypatch):
-    client = AddThenReadClient(ContainerExecResult(exit_status=75), b"other\n", in_container="other\n")
+    # A whitespace variant is not the literal line that key removal would delete.
+    client = AddThenReadClient(ContainerExecResult(exit_status=75), b" ssh-ed25519 AAAAKEY renter\n", in_container="other\n")
 
     result, sleep = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
 
