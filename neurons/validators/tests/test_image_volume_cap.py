@@ -387,8 +387,24 @@ class _ArchiveApi(_Api):
     def __init__(self, archives):
         super().__init__([{"Type": "tmpfs", "Destination": "/root/cache"}])
         self.archives = archives
+        self.image = {"Config": {"Volumes": {"/root/cache": {}, "/var/lib/docker": {}}}}
+        self.removed = []
+
+    def create_container(self, **kwargs):
+        result = super().create_container(**kwargs)
+        if kwargs.get("name") == "pod_a":
+            return result
+        assert kwargs["image"] == "sha256:abc"
+        assert kwargs["host_config"] == {"tmpfs": {"/root/cache": "", "/var/lib/docker": ""}}
+        assert not kwargs.get("volumes")
+        return {"Id": "probe"}
+
+    def remove_container(self, container, *, v):
+        assert v and not self.started
+        self.removed.append(container)
 
     def get_archive(self, container, path):
+        assert container == "probe"  # inspecting the rental would open its DinD mount
         found = self.archives.get(path)
         if found is None:
             raise type("NotFound", (Exception,), {})()
@@ -413,14 +429,30 @@ class _ArchiveApi(_Api):
     ],
 )
 def test_an_encrypted_pod_never_starts_over_image_files_its_tmpfs_would_hide(archive, started):
-    spec = ContainerRunSpec(image="img", name="pod_a", tmpfs=("/root/cache",), refuse_unplanned_volumes=True)
+    spec = ContainerRunSpec(image="sha256:abc", name="pod_a", tmpfs=("/root/cache",),
+                            volumes=(VolumeMount("dind", "/var/lib/docker"),), refuse_unplanned_volumes=True)
     api = _ArchiveApi({} if archive is None else {"/root/cache": archive})
     if started:
         assert RentalDockerSdkClient(api)._run_container_sync(spec) == "cid" and api.started == ["cid"]
-        return
-    with pytest.raises(ImageFilesUnderTmpfs) as refused:
+    else:
+        with pytest.raises(ImageFilesUnderTmpfs) as refused:
+            RentalDockerSdkClient(api)._run_container_sync(spec)
+        assert api.started == [] and refused.value.container_id == "cid"
+    assert api.removed == ["probe"]
+
+
+def test_archive_error_removes_probe_and_leaves_rental_unstarted(monkeypatch):
+    api = _ArchiveApi({})
+
+    def unavailable(container, path):
+        raise RuntimeError("archive unavailable")
+
+    monkeypatch.setattr(api, "get_archive", unavailable)
+    spec = ContainerRunSpec(image="sha256:abc", name="pod_a", tmpfs=("/root/cache",))
+    with pytest.raises(RuntimeError, match="archive unavailable") as failed:
         RentalDockerSdkClient(api)._run_container_sync(spec)
-    assert api.started == [] and refused.value.container_id == "cid"
+    assert api.removed == ["probe"]
+    assert not api.started and failed.value.container_id == "cid"
 
 
 def test_the_requested_image_name_rides_on_a_label_for_the_guards_that_read_it(svc):  # noqa: F811

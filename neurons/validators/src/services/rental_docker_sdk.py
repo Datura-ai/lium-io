@@ -1426,8 +1426,8 @@ class RentalDockerSdkClient:
                 spec, self._api_client.inspect_container(container_id or spec.name)
             ):
                 raise UnplannedContainerVolume()
-            if any(self._image_has_files_at_sync(container_id or spec.name, target) for target in spec.tmpfs):
-                raise ImageFilesUnderTmpfs()
+            if spec.tmpfs:
+                self._check_image_tmpfs_sync(spec)
             if spec.before_start is not None:
                 spec.before_start(
                     [
@@ -1450,9 +1450,25 @@ class RentalDockerSdkClient:
             raise
         return container_id
 
+    def _check_image_tmpfs_sync(self, spec: ContainerRunSpec) -> None:
+        # Docker opens volume mounts for get_archive even before start. Inspect the pinned
+        # image separately so the rental's DinD and workspace mounts are never opened here.
+        # Suppress anonymous volumes for every image VOLUME. A tmpfs only mounts at start.
+        config = self._api_client.inspect_image(spec.image)["Config"]
+        tmpfs = {path: "" for path in config.get("Volumes") or ()}
+        probe = self._api_client.create_container(
+            image=spec.image,
+            command=["/bin/true"],
+            host_config=self._api_client.create_host_config(tmpfs=tmpfs),
+        )["Id"]
+        try:
+            if any(self._image_has_files_at_sync(probe, target) for target in spec.tmpfs):
+                raise ImageFilesUnderTmpfs()
+        finally:
+            self._api_client.remove_container(probe, v=True)
+
     def _image_has_files_at_sync(self, container: str, target: str) -> bool:
-        """Whether the image holds anything at `target`, read from the created, unstarted container (no mount is up
-        yet, so the archive is the image's own tree): its first entry is the path itself, a second one is a file.
+        """Check the image tree through the never-started probe.
         Only a missing path or an empty directory is free to mount over: a symlink's archive holds just the link, so
         its target's files never show as a second entry, and a file at the path is content too."""
         try:
