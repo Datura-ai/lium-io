@@ -518,6 +518,9 @@ class Settings(BaseSettings):
     # pinned or throttled the renter below 95% of its advertised cores, and zero its score. A raised
     # oom_score_adj is recorded only, never scored.
     RENTED_POD_RESOURCES_CHECK_ENABLED: bool = Field(env="RENTED_POD_RESOURCES_CHECK_ENABLED", default=True)
+    # DAH-8197 — a rented pod created without swap whose cgroup allows swap. Off: recorded as a warning only,
+    # until prod data shows how many nodes it hits. On: the check fails and the score is 0.
+    RENTED_POD_SWAP_SCORE_ENABLED: bool = Field(env="RENTED_POD_SWAP_SCORE_ENABLED", default=False)
     # DAH-8179 — a rented pod whose memory the host cut below 95% of what it was created with. Off: recorded as
     # a warning only, until prod data shows how many nodes it hits. On: the check fails and the score is 0.
     RENTED_POD_MEMORY_SCORE_ENABLED: bool = Field(env="RENTED_POD_MEMORY_SCORE_ENABLED", default=False)
@@ -591,8 +594,7 @@ class Settings(BaseSettings):
     # A node whose containers cannot reach the internet passed every check. CHECK runs the rental probe's
     # `egress` step, which resolves and fetches pypi.org inside its renter container, and fails the
     # probe on it with NO_OUTBOUND_INTERNET (score 0). Slow still passes. Decider: taiberium; backup jam6099.
-    # The same flag gates ContainerOutboundCheck, which runs that probe every cycle on the node's container networks
-    # in shadow only (logged and reported, never scored; no setting turns it live).
+    # The same flag gates ContainerOutboundCheck, which runs that probe every cycle on the node's container networks.
     NO_OUTBOUND_INTERNET_CHECK_ENABLED: bool = Field(env="NO_OUTBOUND_INTERNET_CHECK_ENABLED", default=True)
     # ticket-0361: a node failed 16 rents in 24 h, every one a template it did not have cached; its
     # dockerd pulls through the mirror docker.m.daocloud.io, whose DNS lookup times out, while cached
