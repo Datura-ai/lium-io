@@ -1475,7 +1475,13 @@ class RedisService:
                     pipe.multi()
                     if first and create:
                         pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create.create_id), create.model_dump_json())
-                    pipe.set(key, json.dumps(order[-CREATE_DISPATCH_ORDER_KEPT:]), ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
+                    order = order[-CREATE_DISPATCH_ORDER_KEPT:]
+                    pipe.set(key, json.dumps(order), ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
+                    # Only declined reboots have a field expiry. Keep it aligned when the pod's order is renewed.
+                    pipe.hexpire(
+                        INFLIGHT_BACKEND_CREATES_KEY, CREATE_DISPATCH_ORDER_TTL_SECONDS,
+                        *(_inflight_create_field(pod_id, f"reboot:{cid}") for cid, _ in order), xx=True,
+                    )
                     await pipe.execute()
                     return
                 except redis.exceptions.WatchError:
@@ -1717,6 +1723,12 @@ class RedisService:
             if written and command.kept and command.request:
                 interrupted[command_id] = command.request
         return interrupted
+
+    async def expire_declined_reboot(self, pod_id: str, command_id: str) -> None:
+        await self.redis.hexpire(
+            INFLIGHT_BACKEND_CREATES_KEY, CREATE_DISPATCH_ORDER_TTL_SECONDS,
+            _inflight_create_field(pod_id, f"reboot:{command_id}"),
+        )
 
     async def accepted_reboot(self, pod_id: str, command_id: str) -> bool:
         return bool(await self.redis.hexists(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, f"reboot:{command_id}")))

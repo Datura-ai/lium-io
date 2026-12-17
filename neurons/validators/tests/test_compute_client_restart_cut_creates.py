@@ -103,6 +103,39 @@ async def test_a_create_cut_off_by_a_restart_is_reported_failed_and_its_pending_
 
 
 @pytest.mark.asyncio
+async def test_progress_reboot_expires_with_renewed_dispatch_order_only():
+    service = _redis_service()
+    client = _client(service)
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    assert await client._accept_create_dispatch(reboot, 1)
+    client.message_queue = OutgoingMessages()
+    client.lock = asyncio.Lock()
+    client.ws = object()
+    client.send_model = AsyncMock()
+    client.message_queue.append(FailedContainerRequest(
+        pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", command_id=reboot.command_id,
+        msg="in progress", error_code=FailedContainerErrorCodes.RentingInProgress,
+    ))
+    with patch.object(client.message_queue.appended, "wait", side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await client.handle_send_messages()
+    client.send_model.assert_awaited_once()
+
+    now = time.time()
+    ttl = redis_service_module.CREATE_DISPATCH_ORDER_TTL_SECONDS
+    with patch("time.time", return_value=now + ttl - 10):
+        assert await service.accepted_reboot("pod-1", reboot.command_id)
+        assert await client._accept_create_dispatch(reboot, 2)
+        assert await client._accept_create_dispatch(reboot.model_copy(update={"command_id": "other"}), 3)
+    with patch("time.time", return_value=now + ttl + 1):
+        assert await service.accepted_reboot("pod-1", reboot.command_id)
+    with patch("time.time", return_value=now + 2 * ttl):
+        assert not await service.current_create_dispatch("pod-1")
+        assert not await service.accepted_reboot("pod-1", reboot.command_id)
+        assert await service.accepted_reboot("pod-1", "other")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["create", "accepted", "claimed", "before_send", "answered", "progress", "saved_success", "superseded"])
 async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
     redis_service = _redis_service()

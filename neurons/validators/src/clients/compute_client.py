@@ -785,6 +785,15 @@ class ComputeClient:
                                 # A failure before dispatch never entered _run_create_job's cleanup.
                                 await self._retire_backend_create_record(log_to_send.pod_id, f"create:{log_to_send.command_id}")
                             await self._retire_backend_create_record(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
+                        elif isinstance(log_to_send, FailedContainerRequest) and log_to_send.command_id:
+                            # RentingInProgress still needs restart recovery while the dispatch order lives.
+                            await self._write_backend_create_record(
+                                log_to_send.pod_id,
+                                functools.partial(
+                                    self.container_service.redis_service.expire_declined_reboot,
+                                    log_to_send.pod_id, log_to_send.command_id,
+                                ),
+                            )
                         elif getattr(log_to_send, "failure_step", None) == CREATE_CUT_OFF_BY_RESTART_STEP:
                             for create_id in self._restart_reported_create_ids.pop(log_to_send.pod_id, ()):
                                 await self._retire_backend_create_record(log_to_send.pod_id, create_id)
