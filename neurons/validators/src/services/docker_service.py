@@ -18172,7 +18172,7 @@ class DockerService:
         gpu_reset mark."""
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
-            running = await interrupted_reset_state(runner, payload.container_name)
+            running = await interrupted_reset_state(runner, payload.container_name, payload.gpu_uuids)
             if running is None:
                 return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
             # a run cut off between its start and its remount leaves the pod up without its encrypted mount: never

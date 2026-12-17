@@ -26,7 +26,7 @@ from services.gpu_reset import (
 )
 from services.redis_service import RedisService
 
-from services import gpu_reset
+from services import gpu_reset, gpu_wedge
 from tests.helpers import FakeRedis, build_services, build_state
 from tests.test_machine_spec_scrape_check import make_command_result
 
@@ -2287,7 +2287,7 @@ class InterruptedRunHost:
 
 async def _interrupted_state(host):
     with patch.object(gpu_reset.asyncio, "sleep", AsyncMock()) as sleep:
-        return await gpu_reset.interrupted_reset_state(host, NAME), sleep
+        return await gpu_reset.interrupted_reset_state(host, NAME, U[:2]), sleep
 
 
 @pytest.mark.asyncio
@@ -2332,22 +2332,27 @@ async def test_an_interrupted_reset_reads_nothing_while_the_container_restarts()
 
 @pytest.mark.skipif(not shutil_which("pgrep"), reason="no pgrep")
 @pytest.mark.parametrize(
-    "step",
+    "step, expected",
     [
-        ["docker", "stop", "-t", "10", NAME],
-        ["timeout", "90", "/usr/bin/docker", "wait", NAME],
-        ["nvidia-smi", "-r", "-i", U[0]],
-        ["python3", "-c", "lib.cuCtxCreate_v2"],
+        (["docker", "stop", "-t", "10", NAME], 0),
+        (["timeout", "90", "/usr/bin/docker", "wait", NAME], 0),
+        (["nvidia-smi", "-r"], 0),
+        (["nvidia-smi", "-r", "-i", U[0]], 0),
+        (["nvidia-smi", "-r", "-i", ",".join([U[2], U[1], U[3]])], 0),
+        (["nvidia-smi", "-r", "-i", ",".join(U[2:])], 1),
+        (["nvidia-smi", "-r", "-i", U[0] + "1"], 1),
+        (shlex.split(gpu_wedge.build_cuda_context_cycle_command(U[0]))[1:], 0),
+        (shlex.split(gpu_wedge.build_cuda_context_cycle_command(U[2]))[1:], 1),
     ],
 )
-def test_the_step_probe_finds_a_running_step_and_never_itself(step):
-    probe = f"pgrep -f -- {shlex.quote(gpu_reset.run_steps_pattern(NAME))}"
+def test_the_step_probe_finds_only_its_own_steps_and_never_itself(step, expected):
+    probe = f"pgrep -f -- {shlex.quote(gpu_reset.run_steps_pattern(NAME, U[:2]))}"
     assert subprocess.run(["sh", "-c", probe]).returncode == 1  # nothing running: the probe did not match itself
     # a process whose command line is the step's
     process = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)", *step])
     try:
         time.sleep(0.3)
-        assert subprocess.run(["sh", "-c", probe], capture_output=True).returncode == 0
+        assert subprocess.run(["sh", "-c", probe], capture_output=True).returncode == expected
     finally:
         process.kill()
         process.wait()

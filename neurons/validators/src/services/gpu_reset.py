@@ -1264,12 +1264,13 @@ async def _wait_exited(runner: SSHCommandRunner, container_name: str) -> None:
         pass
 
 
-def run_steps_pattern(container_name: str) -> str:
-    """pgrep -f pattern of any host step a reset run of this container takes outside the host unit: a docker stop,
-    start, wait or kill of it, an `nvidia-smi -r`, a latch cure. The brackets keep the probe's own shell from matching."""
+def run_steps_pattern(container_name: str, gpu_uuids: list[str]) -> str:
+    """Match this container, a whole-fabric reset, or a GPU shared with the interrupted command."""
+    gpu = "(" + "|".join(re.escape(uuid) for uuid in gpu_uuids) + ")"
     return (
         f"[d]ocker (stop|start|wait|kill) .*{re.escape(container_name)}"
-        "|[n]vidia-smi -r|[c]uCtxCreate"
+        f"|[n]vidia-smi -r($| -i ([^, ]+,)*{gpu}(,| |$))"
+        f"|[c]uCtxCreate.* {gpu}$"
     )
 
 
@@ -1286,23 +1287,28 @@ INTERRUPTED_RESET_SETTLE_SECONDS = STOP_GRACE_SECONDS + 20
 
 
 async def interrupted_reset_state(
-    runner: SSHCommandRunner, container_name: str, settle_seconds: float = INTERRUPTED_RESET_SETTLE_SECONDS
+    runner: SSHCommandRunner, container_name: str, gpu_uuids: list[str],
+    settle_seconds: float = INTERRUPTED_RESET_SETTLE_SECONDS,
 ) -> bool | None:
     """Whether the container runs, once two host reads settle_seconds apart agree and each shows no step of a reset run
     of it still active; None while one may be, or when the host could not be read."""
-    first = await _interrupted_reset_read(runner, container_name)
+    if not gpu_uuids:
+        return None
+    first = await _interrupted_reset_read(runner, container_name, gpu_uuids)
     if first is None:
         return None
     await asyncio.sleep(settle_seconds)
-    return first if await _interrupted_reset_read(runner, container_name) == first else None
+    return first if await _interrupted_reset_read(runner, container_name, gpu_uuids) == first else None
 
 
-async def _interrupted_reset_read(runner: SSHCommandRunner, container_name: str) -> bool | None:
+async def _interrupted_reset_read(
+    runner: SSHCommandRunner, container_name: str, gpu_uuids: list[str]
+) -> bool | None:
     """Whether the container runs, read once the host shows no step of a reset run of it still active (no host unit,
     no step process, no container mid-transition); None while one may be, or when the host could not be read."""
     if await _reset_unit_pending(runner):
         return None
-    steps = await _run(runner, f"pgrep -f -- {shlex.quote(run_steps_pattern(container_name))}")
+    steps = await _run(runner, f"pgrep -f -- {shlex.quote(run_steps_pattern(container_name, gpu_uuids))}")
     if steps.exit_code != 1:  # 0: a step still runs; any other exit: unknown
         return None
     state = await _run(runner, f"{DOCKER} inspect -f '{{{{.State.Status}}}}' {shlex.quote(container_name)}")
