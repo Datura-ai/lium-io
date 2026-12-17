@@ -745,17 +745,6 @@
           "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"
         ]
       }
-    },
-    {
-      "expect": "CreateDriverHeartbeat",
-      "message": {
-        "message_type": "CreateDriverHeartbeat",
-        "sent_at": null,
-        "forwarded_at": null,
-        "queue_depth": null,
-        "pod_id": "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9",
-        "command_id": "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
-      }
     }
   ]
 }
