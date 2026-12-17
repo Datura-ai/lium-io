@@ -466,6 +466,23 @@ async def test_delete_reaps_only_created_seeds_for_the_workspace(svc):  # noqa: 
     command = ssh.run.await_args.args[0]
     assert "--filter label=lium.workspace-seed=volume_pod" in command
     assert "--filter status=created" in command
-    assert "--filter volume=volume_pod" in command
-    assert "--filter 'name=_seed$'" in command
     assert "docker rm -v " in command
+
+    # All three created containers inherited the label. Simulate Docker's selection
+    # and capture the actual rm arguments, including when cleanup redirects output.
+    docker = """
+    exec 3>&1
+    docker() {
+        if [ "$1" = rm ]; then echo "$@" >&3; return; fi
+        echo expected_seed
+        case " $* " in *" name=_seed$ "*) ;; *) echo unrelated_container ;; esac
+        case " $* " in *" volume=volume_pod "*) ;; *) echo other_workspace_seed ;; esac
+    }
+    """
+    result = subprocess.run(
+        ["sh", "-c", docker + command.replace("/usr/bin/docker", "docker")],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.split() == ["rm", "-v", "expected_seed"]
