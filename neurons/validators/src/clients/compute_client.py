@@ -72,7 +72,6 @@ from protocol.vc_protocol.compute_requests import (
 )
 from protocol.vc_protocol.validator_requests import (
     AuthenticateRequest,
-    CreateDriverHeartbeat,
     DuplicateExecutorsRequest,
     EstimateResponse,
     ExecutorSpecRequest,
@@ -190,11 +189,6 @@ class OutgoingMessages(list[DeliveryStamps]):
         if (held := _held_kept_answers.get()) is not None:
             held.append(message)
             return
-        super().append(message)
-        self.appended.set()
-
-    def append_beat(self, message: DeliveryStamps) -> None:
-        # not an answer to the command it beats for: never kept or replayed as one
         super().append(message)
         self.appended.set()
 
@@ -1209,14 +1203,7 @@ class ComputeClient:
                 "Backend command dedup failed open",
                 extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
             ))
-            # no claim to keep, but a create driven here still beats to the backend
-            heartbeat = asyncio.create_task(self._refresh_backend_command(command_id, None, job_request))
-            try:
-                return await self._run_miner_job(job_request)
-            finally:
-                heartbeat.cancel()
-                with suppress(asyncio.CancelledError):
-                    await heartbeat
+            return await self._run_miner_job(job_request)
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
         if kept:
@@ -1233,7 +1220,7 @@ class ComputeClient:
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
-        heartbeat = asyncio.create_task(self._refresh_backend_command(command_id, claim, job_request))
+        heartbeat = asyncio.create_task(self._refresh_backend_command(command_id, claim))
         succeeded = False
         try:
             result = await self._run_miner_job(job_request)
@@ -1324,28 +1311,15 @@ class ComputeClient:
                 )
             )
 
-    async def _refresh_backend_command(
-        self, command_id: str, claim: str | None, job_request: BaseServerRequest
-    ) -> None:
-        """Every tick while the command runs, the hand-back drain included: a create's beat to the backend, which
-        holds a restart sweep's resend of the create while it beats, then the dedup claim's refresh (none when the
-        dedup failed open). The beat goes first and whatever Redis does."""
+    async def _refresh_backend_command(self, command_id: str, claim: str) -> None:
         ttl = settings.BACKEND_COMMAND_CLAIM_TTL_SECONDS
         interval = min(settings.BACKEND_COMMAND_HEARTBEAT_SECONDS, ttl / 3)
         while True:
             await asyncio.sleep(interval)
-            if isinstance(job_request, ContainerCreateRequest):
-                async with self.lock:
-                    self.message_queue.append_beat(
-                        CreateDriverHeartbeat(pod_id=job_request.pod_id, command_id=command_id)
-                    )
-            if claim is None:
-                continue
             try:
-                # bounded to one beat: a hung Redis call must not hold the next beat past the backend's lease;
-                # asyncio.timeout, not wait_for, which on 3.11 can swallow the driver's cancel and never end this loop
-                async with asyncio.timeout(interval):
-                    await self.container_service.redis_service.update_backend_command(command_id, claim, claim, ttl)
+                await self.container_service.redis_service.update_backend_command(
+                    command_id, claim, claim, ttl
+                )
             except Exception:
                 logger.exception("Failed to refresh backend command claim: %s", command_id)
 

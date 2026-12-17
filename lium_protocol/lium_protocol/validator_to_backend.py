@@ -62,8 +62,6 @@ class ValidatorMessageType(enum.Enum):
     PodGpuClocksResult = "PodGpuClocksResult"
     # 2.5.0: after its start sweep, the creates a new connector runs again (DAH-5437)
     ResumedCreatesReport = "ResumedCreatesReport"
-    # unreleased: while a connector drives a create, the beat that says so
-    CreateDriverHeartbeat = "CreateDriverHeartbeat"
 
 
 VALIDATOR_MESSAGES: Registry[ValidatorMessage] = Registry(ValidatorMessageType)
@@ -282,18 +280,6 @@ class ResumedCreatesReport(ValidatorMessage):
 
     message_type: ValidatorMessageType = ValidatorMessageType.ResumedCreatesReport
     pod_ids: list[str] = pydantic.Field(default_factory=list)
-
-
-@VALIDATOR_MESSAGES.register
-class CreateDriverHeartbeat(ValidatorMessage):
-    """Sent on this socket while this connector still drives the create `command_id` for `pod_id`, every command
-    heartbeat, including during the drain after it hands back the lead. The backend keeps the create's resend held
-    while the beats come from the socket that sent it and resends it only once they stop. An older backend does not
-    know the type and drops it."""
-
-    message_type: ValidatorMessageType = ValidatorMessageType.CreateDriverHeartbeat
-    pod_id: str
-    command_id: str
 
 
 @VALIDATOR_MESSAGES.register

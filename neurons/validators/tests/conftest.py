@@ -213,6 +213,19 @@ def pod_ssh_answers_on_create_path(request):
 
 
 @pytest.fixture(autouse=True)
+def host_docker_answers_on_stuck_filler_removal(request):
+    """A filler rm that times out asks the host's dockerd for its version; the fake hosts answer no `docker version`.
+    test_host_docker_liveness.py covers the read itself (marker real_docker_liveness)."""
+    if request.node.get_closest_marker("real_docker_liveness"):
+        yield None
+        return
+    with patch(
+        "services.docker_service.DockerService._require_host_docker_answers", AsyncMock(return_value=None)
+    ) as check:
+        yield check
+
+
+@pytest.fixture(autouse=True)
 def pod_bridge_guarded_on_fake_hosts(request):
     """A pod starts only once its bridge has the host's egress drop (DAH-6737); fake hosts have no iptables.
     test_docker_service.py covers the guard itself (marker real_egress_guard)."""
