@@ -2,6 +2,8 @@ import json
 import logging
 import re
 import shlex
+from contextlib import ExitStack
+from contextvars import Context
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -740,12 +742,14 @@ async def test_only_a_sized_loopback_workspace_counts_as_capped(docker_service, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom_dockerfile", [False, True])
+@pytest.mark.parametrize("overlap", [False, True])
 async def test_create_container_refuses_an_image_volume_on_a_docker_without_subpaths(
     docker_service,
     executor_info,
     keypair,
     monkeypatch,
     custom_dockerfile,
+    overlap,
 ):
     ssh_client = RecordingSSHClient()
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
@@ -759,7 +763,15 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
         monkeypatch.setattr(docker_service, "_custom_build_image", AsyncMock(return_value=CustomBuildOutcome(True, None, None)))
 
     # registered as miner_service registers a create: the cleanup leaves the pod's build to another live create
-    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+    creates = docker_service_module.inflight_creates
+    key = docker_service_module.executor_key(payload)
+    with creates.track(payload.pod_id, key), ExitStack() as stack:
+        if overlap:
+            # A retry runs in a separate task. Nested registrations in one task count once.
+            context = Context()
+            retry = creates.track(payload.pod_id, key)
+            context.run(retry.__enter__)
+            stack.callback(context.run, retry.__exit__, None, None, None)
         result = await docker_service.create_container(
             payload=payload,
             executor_info=executor_info,
@@ -771,10 +783,11 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
     assert result.msg == IMAGE_VOLUME_UNSUPPORTED_SENTENCE
     assert "/lium-fill" not in result.detail  # the backend classifies host faults on the detail
     # the refused fresh create takes back the workspace volume it made
-    assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
+    volume_rm = "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true"
+    assert (volume_rm in ssh_client.commands) is (not overlap)
     # and the image it built, before the reply rather than at the orphan sweep
     image_rm = f"/usr/bin/docker image rm {DockerService._custom_build_image_tag(payload.pod_id)}"
-    assert any(image_rm in command for command in ssh_client.commands) is custom_dockerfile
+    assert any(image_rm in command for command in ssh_client.commands) is (custom_dockerfile and not overlap)
 
 
 @pytest.mark.asyncio

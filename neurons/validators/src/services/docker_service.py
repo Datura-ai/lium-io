@@ -12458,6 +12458,8 @@ class DockerService:
         scratch_dir = self._custom_build_scratch_dir(pod_id)
         # bounded as the build's own teardown is: a failed create or edit waits on it before its rollback
         setup_timeout_s = int(settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS)
+        # Share the original per-operation budget across both attempts, including the extra SSH margin.
+        attempt_timeout_s = max(1, (setup_timeout_s - _HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS) // 2)
         for operation, command in (
             ("image", f"/usr/bin/docker image rm {shlex.quote(image_tag)}"),
             ("scratch", f"/usr/bin/rm -rf {shlex.quote(scratch_dir)}"),
@@ -12466,7 +12468,7 @@ class DockerService:
                 if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
                     return
                 try:
-                    result = await _run_with_host_timeout(ssh_client, command, setup_timeout_s)
+                    result = await _run_with_host_timeout(ssh_client, command, attempt_timeout_s)
                     if result.exit_status == 0 or (
                         operation == "image" and "No such image" in (result.stderr or "")
                     ):
@@ -12475,8 +12477,10 @@ class DockerService:
                 except Exception as exc:
                     failure = type(exc).__name__
                 logger.warning(
-                    "Custom build %s cleanup failed for %s (attempt %d): %s",
-                    operation, image_tag, attempt + 1, failure,
+                    _m(
+                        f"Custom build {operation} cleanup failed (attempt {attempt + 1}): {failure}",
+                        extra=get_extra_info({**default_extra, "image_tag": image_tag}),
+                    )
                 )
 
     async def _abort_if_cancelled_by_delete(
@@ -14479,8 +14483,8 @@ class DockerService:
                         if not await self._reused_volume_is_capped(ssh_client, local_volume):
                             raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
                 except Exception:
-                    # a create refused before docker run takes back the volumes it made (a reused one is kept)
-                    if is_fresh_create:
+                    # A concurrent retry may already be restoring the same pod's workspace.
+                    if is_fresh_create and inflight_creates.is_only_create(payload.pod_id):
                         await self._remove_host_volumes_of_refused_create(
                             ssh_client,
                             default_extra,

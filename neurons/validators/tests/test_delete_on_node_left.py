@@ -288,7 +288,7 @@ async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_ke
     async def finish():
         if registers_after == 1 and len(ran) == 1:
             tracked.__enter__()
-        return _make_ssh_command_result(exit_status=124)
+        return _make_ssh_command_result(exit_status=0)
 
     async def open_channel(command: str):
         ran.append(command)
@@ -310,14 +310,15 @@ async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_ke
     )
     assert len(ran) == registers_after + 2  # no create: both go
     bound = int(settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS)
-    assert all(cmd.startswith(f"timeout -k 5 {bound} sh -c ") for cmd in ran)
+    assert all(0 < int(cmd.split()[3]) <= bound // 2 for cmd in ran)
     assert "docker image rm" in ran[-2] and "/usr/bin/rm -rf" in ran[-1]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stalled", [0, 1])
 async def test_build_cleanup_closes_timed_out_channel_before_returning(docker_service, stalled):
-    processes = [MagicMock(wait=AsyncMock(), wait_closed=AsyncMock()) for _ in range(2)]
+    success = _make_ssh_command_result(exit_status=0)
+    processes = [MagicMock(wait=AsyncMock(return_value=success), wait_closed=AsyncMock()) for _ in range(3)]
     processes[stalled].wait.side_effect = TimeoutError
     ssh = MagicMock(create_process=AsyncMock(side_effect=processes))
     await docker_service._cleanup_custom_build_artifacts(ssh, "pod-1", {})
@@ -333,7 +334,7 @@ async def test_a_create_the_delete_cancelled_never_keeps_the_build_artifacts(doc
 
     async def open_channel(command: str):
         ran.append(command)
-        return MagicMock(wait=AsyncMock())
+        return MagicMock(wait=AsyncMock(return_value=_make_ssh_command_result(exit_status=0)))
 
     with inflight_creates.track("pod-1", executor):
         assert inflight_creates.cancel("pod-1", executor)
