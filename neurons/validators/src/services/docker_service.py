@@ -3291,11 +3291,11 @@ class _InflightCreateRegistry:
             "inflight_create_held_pods", default={}
         )
         # per registration, one list per open `watch_starts`: each create that registers there appends to all
-        self._start_watches: dict[tuple[str, ExecutorKey], list[list[bool]]] = {}
+        self._start_watches: dict[tuple[str, ExecutorKey | None], list[list[bool]]] = {}
 
     @contextlib.contextmanager
-    def watch_starts(self, pod_id: str, executor: ExecutorKey) -> Iterator[list[bool]]:
-        """Non-empty once a create of the pod registered on this executor inside the block, even if it already left:
+    def watch_starts(self, pod_id: str, executor: ExecutorKey | None) -> Iterator[list[bool]]:
+        """Non-empty once a create of the pod registered on this executor (None watches all) inside the block, even if it already left:
         `is_running` after the block misses a create that started and ended within it."""
         key = (pod_id, executor)
         started: list[bool] = []
@@ -3317,8 +3317,9 @@ class _InflightCreateRegistry:
             return
         token = self._held.set({**held, pod_id: executor})
         key = (pod_id, executor)
-        for started in self._start_watches.get(key, ()):
-            started.append(True)
+        for watched in (key, (pod_id, None)):
+            for started in self._start_watches.get(watched, ()):
+                started.append(True)
         create = self._creates.setdefault(key, _InflightCreate())
         create.running += 1
         create.settle()
@@ -10540,6 +10541,7 @@ class DockerService:
         default_extra: dict,
         local_volume: str | None,
         external_volume_name: str | None,
+        still_owned: Callable[[], bool] | None = None,
     ) -> None:
         """Remove what a create made before refusing itself: the local volume it created and
         the external volume with its plugin instance. Best effort; the refusal goes out anyway."""
@@ -10555,13 +10557,18 @@ class DockerService:
                     "drop_refused_create_volumes",
                     max_attempts=1,
                 )
+                if still_owned and not still_owned():
+                    return
                 await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
-            if local_volume:
+            if local_volume and (still_owned is None or still_owned()):
                 await remove_finished_helpers_mounting(ssh_client, local_volume)
+                if still_owned and not still_owned():
+                    return
                 await retry_ssh_command(
                     ssh_client,
                     f"/usr/bin/docker volume rm {shlex.quote(local_volume)} 2>/dev/null || true",
                     "drop_refused_create_volumes",
+                    max_attempts=1 if still_owned else 5,
                 )
         except asyncio.CancelledError:
             raise
@@ -14492,20 +14499,23 @@ class DockerService:
                         if not await self._reused_volume_is_capped(ssh_client, local_volume):
                             raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
                 except Exception:
-                    # A concurrent retry may already be restoring the same pod's workspace.
-                    if is_fresh_create and inflight_creates.owns_shared_artifacts(payload.pod_id):
-                        await self._remove_host_volumes_of_refused_create(
-                            ssh_client,
-                            default_extra,
-                            local_volume=local_volume if created_local_volume else None,
-                            external_volume_name=external_volume_name,
-                        )
-                    # and the image it built, as a failed docker run does; named by pod, so left to another live
-                    # create of the same pod (F-78)
-                    if is_custom_build and inflight_creates.owns_shared_artifacts(payload.pod_id):
-                        await self._cleanup_custom_build_artifacts(
-                            ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra
-                        )
+                    # A retry on another registration can start and finish while we sweep helpers.
+                    with inflight_creates.watch_starts(payload.pod_id, None) as started:
+                        def still_owned() -> bool:
+                            return not started and inflight_creates.owns_shared_artifacts(payload.pod_id)
+
+                        if is_fresh_create and still_owned():
+                            await self._remove_host_volumes_of_refused_create(
+                                ssh_client,
+                                default_extra,
+                                local_volume=local_volume if created_local_volume else None,
+                                external_volume_name=external_volume_name,
+                                still_owned=still_owned,
+                            )
+                        if is_custom_build and still_owned():
+                            await self._cleanup_custom_build_artifacts(
+                                ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra
+                            )
                     raise
 
                 logger.info(
