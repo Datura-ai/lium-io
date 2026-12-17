@@ -1869,9 +1869,15 @@ async def test_reset_progress_lasts_until_delete_and_cannot_be_recreated_by_a_la
     service = _redis_service()
     await service.set(BACKEND_COMMAND_PREFIX + "op", BackendCommand(state="running", kept=True).model_dump_json())
     await service.redis.sadd("kept_reset_answers:pod", "op")
+    await service.save_reset_progress("op", None)
+    assert await service.get("reset_stop_pending:op")
+    assert await service.get("reset_progress:op") is None
     await service.save_reset_progress("op", "[]")
     assert await service.redis.ttl("reset_progress:op") == -1
     await service.drop_kept_reset_answers_of_pod("pod")
+    assert await service.get("reset_stop_pending:op") is None
+    with pytest.raises(RuntimeError, match="no longer pending"):
+        await service.save_reset_progress("op", None)
     await service.save_reset_progress("op", "[]")
     assert await service.get("reset_progress:op") is None
 

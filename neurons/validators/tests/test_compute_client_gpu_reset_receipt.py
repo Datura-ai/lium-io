@@ -125,6 +125,10 @@ async def test_the_pods_delete_drops_the_kept_answer(client, delete):
 
     await client.miner_driver(delete)
 
+    await client.miner_driver(reset())
+    client.container_service.handle_container.assert_awaited_once()
+    assert not (await client.container_service.redis_service.get_backend_command("reset")).responses
+    client.container_service.redis_service.redis.now += 901
     assert await kept_answer(client) is None
 
 
@@ -143,8 +147,9 @@ async def test_a_delete_during_the_reset_leaves_no_answer_kept(client):
     await client.container_service.redis_service.drop_kept_reset_answers_of_pod("pod")
     finish.set()
     await task
-
-    assert await kept_answer(client) is None
+    await client.miner_driver(reset())
+    client.container_service.handle_container.assert_awaited_once()
+    assert not (await client.container_service.redis_service.get_backend_command("reset")).responses
 
 
 @pytest.mark.asyncio
@@ -594,15 +599,11 @@ async def test_host_receipt_before_redis_progress_answers_without_inventing_gpu_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved_progress", [False, True])
-async def test_unreachable_reset_times_out_and_replays_unknown_without_rerunning(client, monkeypatch, saved_progress):
+async def test_unreachable_reset_times_out_and_replays_unknown_without_rerunning(client, monkeypatch):
     from clients.compute_client import settings
 
     await cut_off(client, reset().model_dump_json())
     monkeypatch.setattr(settings, "BACKEND_COMMAND_ANSWER_TTL_SECONDS", 0.05)
-
-    if saved_progress:
-        await client.container_service.redis_service.set("reset_progress:reset", "[]")
 
     async def unreachable(_check):
         await asyncio.Event().wait()
@@ -614,5 +615,56 @@ async def test_unreachable_reset_times_out_and_replays_unknown_without_rerunning
     first, replay = client.message_queue
     assert first == replay and not first.ok and "unknown" in first.detail
     assert first.pod_stopped is None and not first.container_restarted
-    assert first.stopped_by_reset is saved_progress
+    assert not first.stopped_by_reset
     client.container_service.handle_container.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress", [False, True])
+@pytest.mark.parametrize("running", [False, True])
+async def test_recovery_rechecks_after_timeout_when_stop_possible(client, monkeypatch, progress, running):
+    from clients.compute_client import settings
+
+    await cut_off(client, reset().model_dump_json())
+    service = client.container_service.redis_service
+    await service.set("reset_stop_pending:reset", "1")
+    if progress:
+        await service.set("reset_progress:reset", "[]")
+    monkeypatch.setattr(settings, "BACKEND_COMMAND_ANSWER_TTL_SECONDS", 0.05)
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+
+    async def check(job):
+        assert isinstance(job, InterruptedResetCheck)
+        if client.container_service.handle_container.await_count == 1:
+            await asyncio.Event().wait()
+        assert not client.message_queue
+        assert not (await service.get_backend_command("reset")).responses
+        return ResetRunCheck(container_running=running, stopped_by_reset=not progress)
+
+    client.container_service.handle_container.side_effect = check
+    await client.check_interrupted_resets()
+    await asyncio.wait_for(checks_done(client), 2)
+    await client.miner_driver(reset())
+    answer, replay = client.message_queue
+    assert answer == replay and answer.pod_stopped and answer.stopped_by_reset
+    assert answer.container_restarted is running
+    assert client.container_service.handle_container.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [True, False])
+async def test_retirement_after_takeover_fences_queued_resend(client, delete):
+    service = client.container_service.redis_service
+    await cut_off(client, reset().model_dump_json())
+    await service.redis.sadd("kept_reset_answers:pod", "reset")
+    if delete:
+        await service.drop_kept_reset_answers_of_pod("pod")
+    else:
+        await service.keep_only_awaited_reset_answers(frozenset())
+    await client.miner_driver(reset())
+    await checks_done(client)
+    client.container_service.handle_container.assert_not_awaited()
+    assert not client.message_queue
+    assert await kept_answer(client)
+    service.redis.now += 901
+    assert await kept_answer(client) is None

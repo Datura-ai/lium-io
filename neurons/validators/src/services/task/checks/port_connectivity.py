@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import Literal, TypedDict
+from datetime import timedelta
+from typing import Any, Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT, PORT_VERIFY_FIRST_MISS_TTL_SECONDS
@@ -21,9 +22,10 @@ from ..host_disk import (
     disk_pressure_command,
     parse_disk_pressure,
 )
+from ..check_schedule import CheckSchedule, Measurement
 from ..messages import PortConnectivityMessages as Msg
 from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
-from ..pipeline import CheckResult, Context
+from ..pipeline import CheckResult, Context, ContextState
 from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
 
@@ -152,6 +154,31 @@ def _ssh_session_closed(ssh: object) -> bool:
     return callable(is_closed) and is_closed() is True
 
 
+@dataclass(frozen=True)
+class PortsMeasurement(Measurement):
+    verified_port_pairs: tuple[tuple[int, int], ...]
+    probed_port_count: int | None
+    declared_port_count: int | None
+    sysbox_runtime: bool
+
+    @classmethod
+    def of_clean_pass(cls, state: ContextState) -> PortsMeasurement | None:
+        # a pass that left a fault, a grace marker or no verified port measured nothing a later cycle may publish
+        if (
+            not state.verified_port_pairs
+            or state.dind_probe_error
+            or state.host_runtime_fault
+            or state.external_probe_blocked
+            or state.port_probe_connection_lost
+            or state.sysbox_daemon_down
+            or "port_verify_first_miss" in state.specs
+        ):
+            return None
+        return cls(
+            tuple(state.verified_port_pairs), state.probed_port_count, state.declared_port_count, state.sysbox_runtime
+        )
+
+
 class PortConnectivityCheck:
     """Verify Docker port mappings by running the batch verifier exactly like before.
 
@@ -163,6 +190,28 @@ class PortConnectivityCheck:
     # starts named containers / recovers the pod on the host: never replayed after a dropped session
     replays_after_session_drop = False
     fatal = False
+    schedule = CheckSchedule(interval=timedelta(hours=2))
+
+    def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any]:
+        # the ports and Sysbox of the last clean pass, on this cycle's state
+        pairs = list(measurement.verified_port_pairs)
+        published: dict[str, Any] = {
+            "sysbox_runtime": measurement.sysbox_runtime,
+            "verified_port_count": len(pairs),
+            "probed_port_count": measurement.probed_port_count,
+            "declared_port_count": measurement.declared_port_count,
+        }
+        state = replace(
+            ctx.state,
+            specs={
+                **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
+                "sysbox_runtime": measurement.sysbox_runtime,
+                "verified_ports": [external for _, external in pairs],
+            },
+            verified_port_pairs=pairs,
+            **published,
+        )
+        return {"default_extra": {**ctx.default_extra, **published}, "state": state}
 
     async def run(self, ctx: Context) -> CheckResult:
         extra = {**ctx.default_extra}
@@ -453,6 +502,7 @@ class PortConnectivityCheck:
                 "default_extra": {**extra, **extra_info},
                 "state": updated_state,
             },
+            measurement=PortsMeasurement.of_clean_pass(updated_state),
         )
 
     @staticmethod

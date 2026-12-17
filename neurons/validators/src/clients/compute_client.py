@@ -73,6 +73,7 @@ from protocol.vc_protocol.compute_requests import (
 )
 from protocol.vc_protocol.validator_requests import (
     AuthenticateRequest,
+    CreateDriverHeartbeat,
     DuplicateExecutorsRequest,
     EstimateResponse,
     ExecutorSpecRequest,
@@ -200,6 +201,11 @@ class OutgoingMessages(list[DeliveryStamps]):
         if (held := _held_kept_answers.get()) is not None:
             held.append(message)
             return
+        super().append(message)
+        self.appended.set()
+
+    def append_beat(self, message: DeliveryStamps) -> None:
+        # not an answer to the command it beats for: never kept or replayed as one
         super().append(message)
         self.appended.set()
 
@@ -1252,6 +1258,15 @@ class ComputeClient:
                     if inflight_creates.is_only_create(pod_id, executor):
                         self.deleted_pod_ids.discard((pod_id, executor))
 
+    async def _beat_create(self, request: ContainerCreateRequest) -> None:
+        # The backend needs a liveness signal even though the local claim no longer expires.
+        while True:
+            await asyncio.sleep(settings.BACKEND_COMMAND_HEARTBEAT_SECONDS)
+            async with self.lock:
+                self.message_queue.append_beat(
+                    CreateDriverHeartbeat(pod_id=request.pod_id, command_id=request.command_id)
+                )
+
     async def _run_backend_command(self, job_request: BaseServerRequest):
         command_id = job_request.command_id
         redis_service = self.container_service.redis_service
@@ -1327,6 +1342,7 @@ class ComputeClient:
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
+        heartbeat = None
         succeeded = False
         try:
             if isinstance(job_request, ContainerCreateRequest) and inflight_creates.is_cancelled(
@@ -1338,10 +1354,16 @@ class ComputeClient:
                 )
                 succeeded = True
                 return None
+            if isinstance(job_request, ContainerCreateRequest):
+                heartbeat = asyncio.create_task(self._beat_create(job_request))
             result = await self._run_miner_job(job_request, reboot=reboot)
             succeeded = True
             return result
         finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
             _held_kept_answers.reset(held_token)
             command_responses.reset(token)
             # A failure without any answer releases the claim so a retry can run.
@@ -1394,33 +1416,41 @@ class ComputeClient:
         redis_service = self.container_service.redis_service
         check = InterruptedResetCheck.model_validate(request.model_dump())
         extra = get_extra_info({**self.logging_extra, "command_id": command_id, "pod_id": request.pod_id})
-        # Bound host I/O and retries by one normal answer lifetime. The kept answer
-        # itself still has no expiry and is replayed until receipt or deletion.
-        try:
-            async with asyncio.timeout(settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS):
-                while True:
-                    held = await self._until_stored(
-                        f"read interrupted reset {command_id}", lambda: redis_service.get_backend_command(command_id)
-                    )
-                    if held is None or held.owner != CUT_OFF_OWNER or held.responses:
-                        return  # answered, or dropped by its receipt or the pod's delete
-                    try:
-                        miner = await self.get_miner_axon_info(check.miner_hotkey)
-                        check.miner_address, check.miner_port = miner.ip, miner.port
-                        result = await self.container_service.handle_container(check)
-                    except Exception:
-                        logger.exception(_m("Interrupted GPU reset check failed", extra=extra))
-                        result = None
-                    if isinstance(result, ResetRunCheck):
-                        break
-                    logger.info(_m("Interrupted GPU reset not confirmed ended on the host: checked again", extra=extra))
-                    await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
-        except TimeoutError:
-            result = None
-        # Only a confirmed stop writes progress. A running host alone cannot prove a restart.
-        progress = await self._until_stored(
-            f"read reset progress {command_id}", lambda: redis_service.get(f"reset_progress:{command_id}")
-        )
+        # Bound each host check. Once a stop may have been sent, only a settled
+        # host read can complete recovery. A receipt or delete ends the wait.
+        while True:
+            try:
+                async with asyncio.timeout(settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS):
+                    while True:
+                        held = await self._until_stored(
+                            f"read interrupted reset {command_id}", lambda: redis_service.get_backend_command(command_id)
+                        )
+                        if held is None or held.owner != CUT_OFF_OWNER or held.responses:
+                            return  # answered, or dropped by its receipt or the pod's delete
+                        try:
+                            miner = await self.get_miner_axon_info(check.miner_hotkey)
+                            check.miner_address, check.miner_port = miner.ip, miner.port
+                            result = await self.container_service.handle_container(check)
+                        except Exception:
+                            logger.exception(_m("Interrupted GPU reset check failed", extra=extra))
+                            result = None
+                        if isinstance(result, ResetRunCheck):
+                            break
+                        logger.info(_m("Interrupted GPU reset not confirmed ended on the host: checked again", extra=extra))
+                        await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+            except TimeoutError:
+                result = None
+            # Only a confirmed stop writes progress. A running host alone cannot prove a restart.
+            progress = await self._until_stored(
+                f"read reset progress {command_id}", lambda: redis_service.get(f"reset_progress:{command_id}")
+            )
+            if result is not None:
+                break
+            if progress is None and not await self._until_stored(
+                f"check pending stop {command_id}", lambda: redis_service.get(f"reset_stop_pending:{command_id}")
+            ):
+                break
+            await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         stopped = progress is not None or (result is not None and result.stopped_by_reset)
         answer = PodGpuResetResult(
             miner_hotkey=request.miner_hotkey,

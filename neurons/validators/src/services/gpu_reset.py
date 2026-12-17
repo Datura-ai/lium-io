@@ -975,6 +975,7 @@ async def reset_pod_gpus(
     settle_seconds: float = 2.0,
     keep_waiting: Callable[[], bool] = lambda: False,
     stop_receipt: ResetStopReceipt | None = None,
+    before_stop: Callable[[], Awaitable[None]] | None = None,
     save_progress: Callable[[GpuResetReport], Awaitable[None]] | None = None,
 ) -> GpuResetReport:
     """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
@@ -1076,6 +1077,10 @@ async def reset_pod_gpus(
     report.stopped_during_reset = True if report.stopped_during_reset else None
     try:
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
+        if before_stop:
+            preparation_failed = True
+            await before_stop()
+            preparation_failed = False
         stopped = await _run(runner, stop_receipt.stop(command) if stop_receipt else command, timeout=60)
         if stop_receipt and stopped.exit_code == 125:
             preparation_failed = True

@@ -18116,6 +18116,8 @@ class DockerService:
                 stop_receipt=ResetStopReceipt.for_reset(
                     payload.container_name, payload.pod_id, payload.request_id, payload.command_id
                 ) if payload.answer_until_receipt and payload.command_id else None,
+                before_stop=(lambda: self.redis_service.save_reset_progress(payload.command_id, None))
+                if payload.answer_until_receipt and payload.command_id else None,
                 save_progress=save_progress if payload.answer_until_receipt and payload.command_id else None,
                 container_name=payload.container_name,
                 pod_gpu_uuids=payload.gpu_uuids,

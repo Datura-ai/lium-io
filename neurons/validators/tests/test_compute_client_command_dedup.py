@@ -21,6 +21,7 @@ from payload_models.payloads import (
     SshPubKeyAdded,
     SshPubKeyRemoved,
 )
+from protocol.vc_protocol.validator_requests import CreateDriverHeartbeat
 from services.container_service import ContainerService
 from services.redis_service import (
     BACKEND_COMMAND_PREFIX,
@@ -135,6 +136,10 @@ def client():
     return client
 
 
+def _replies(client) -> list:
+    return [m for m in client.message_queue if not isinstance(m, CreateDriverHeartbeat)]
+
+
 def request(command_id="command"):
     return ContainerCreateRequest(
         command_id=command_id,
@@ -167,13 +172,13 @@ async def test_create_duplicates_during_and_after_long_job(client, caplog):
         assert client.message_queue == []
         redis.now += 10 * 3600  # a job running for hours still holds its claim
         await client.miner_driver(request())
-        assert client.message_queue == []
+        assert _replies(client) == []
     finally:
         finish.set()
         await task
     await client.miner_driver(request())
     assert client.container_service.handle_container.await_count == 1
-    assert client.message_queue == [response, response]
+    assert _replies(client) == [response, response]
     assert redis.values[BACKEND_COMMAND_PREFIX + "command"][1] == redis.now + 900
     redis.now += 901
     await client.miner_driver(request())
@@ -390,6 +395,128 @@ async def test_a_repeated_claim_runs_the_command_once(client, monkeypatch):
     await client.miner_driver(request())
     assert client.container_service.handle_container.await_count == 1
     assert len(client.message_queue) == 1
+
+
+def _beats(client) -> list[tuple[str, str]]:
+    return [(m.pod_id, m.command_id) for m in client.message_queue if isinstance(m, CreateDriverHeartbeat)]
+
+
+def _long_create(client) -> tuple[asyncio.Event, asyncio.Event]:
+    started, finish = asyncio.Event(), asyncio.Event()
+    response = client.container_service.handle_container.return_value
+
+    async def handle_container(job):
+        started.set()
+        await finish.wait()
+        return response
+
+    client.container_service.handle_container.side_effect = handle_container
+    return started, finish
+
+
+async def _until_beat(client) -> None:
+    async def beat() -> None:
+        while not _beats(client):
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(beat(), 1)
+
+
+@pytest.mark.asyncio
+async def test_a_driven_create_beats_to_the_backend_and_the_beat_is_never_kept_as_its_answer(client, monkeypatch):
+    monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
+    started, finish = _long_create(client)
+    task = asyncio.create_task(client.miner_driver(request()))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await _until_beat(client)
+        assert set(_beats(client)) == {("pod", "command")}
+    finally:
+        finish.set()
+        await task
+    client.message_queue.clear()
+    await asyncio.sleep(0.01)
+    assert _beats(client) == []  # the beat stops with the driver
+    await client.miner_driver(request())  # a resend replays the kept answer: the reply alone, no beat
+    assert client.message_queue == [client.container_service.handle_container.return_value]
+
+
+@pytest.mark.asyncio
+async def test_a_create_still_driven_in_the_drain_keeps_beating_until_it_ends(client, monkeypatch):
+    """The drain after the lead is handed back lets a running create finish; the new leader's restart sweep lists it as
+    cut off meanwhile, so the backend must keep hearing that this connector still drives it."""
+    monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
+    client.in_flight_drivers = set()
+    client.is_reply_being_sent = False
+    started, finish = _long_create(client)
+    client.track_in_flight_driver(asyncio.create_task(client.miner_driver(request())))
+    await asyncio.wait_for(started.wait(), 1)
+    client.draining = True
+    draining = asyncio.create_task(client._finish_in_flight_work(asyncio.get_running_loop().time() + 3))
+    await asyncio.sleep(0.01)
+    client.message_queue.clear()  # beats sent before the drain began
+    await _until_beat(client)
+    assert not draining.done() and set(_beats(client)) == {("pod", "command")}
+    finish.set()
+    client.message_queue.clear()
+    while client.message_queue or client.in_flight_drivers:  # the send loop takes the reply
+        client.message_queue.clear()
+        await asyncio.sleep(0.001)
+    await asyncio.wait_for(draining, 1)
+
+
+@pytest.mark.asyncio
+async def test_beats_continue_without_refreshing_the_claim(client, monkeypatch):
+    """A create sends repeated beats without relying on Redis for a refresh."""
+    monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
+    service = client.container_service.redis_service
+    update = service.update_backend_command
+
+    async def hang_refresh(command_id, claim, value, ttl):
+        if value == claim:
+            await asyncio.Event().wait()
+        return await update(command_id, claim, value, ttl)
+
+    monkeypatch.setattr(service, "update_backend_command", hang_refresh)
+    started, finish = _long_create(client)
+    task = asyncio.create_task(client.miner_driver(request()))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await _until_beat(client)
+        client.message_queue.clear()
+        await _until_beat(client)
+    finally:
+        finish.set()
+        await task
+
+
+@pytest.mark.asyncio
+async def test_only_a_create_beats(client, monkeypatch):
+    monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    answer = SshPubKeyAdded(miner_hotkey="miner", executor_id="executor", pod_id="pod", user_public_keys=["k"])
+
+    async def handle_container(job):
+        started.set()
+        await finish.wait()
+        return answer
+
+    client.container_service.handle_container.side_effect = handle_container
+    add = AddSshPublicKeyRequest(
+        command_id="add",
+        miner_hotkey="miner",
+        executor_id="executor",
+        pod_id="pod",
+        container_name="container",
+        user_public_keys=["k"],
+    )
+    task = asyncio.create_task(client.miner_driver(add))
+    await asyncio.wait_for(started.wait(), 1)
+    await asyncio.sleep(0.01)  # multiple heartbeat intervals
+    assert _beats(client) == []
+    finish.set()
+    await task
 
 
 @pytest.mark.asyncio

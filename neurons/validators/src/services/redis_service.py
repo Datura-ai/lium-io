@@ -5,7 +5,7 @@ import math
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Callable, Literal, NamedTuple
+from typing import Callable, Iterable, Literal, NamedTuple
 
 import redis.asyncio as aioredis
 import redis.exceptions
@@ -225,6 +225,8 @@ CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
 # One key per recommended image ref: the target judged against (ref, plus digest when known) and when it
 # became current. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
 CACHED_TEMPLATE_TARGET_SINCE_PREFIX = "cached_template_target_since"
+# The default image refs of the last job cycle: a ref that leaves the list loses its target_since key.
+CACHED_TEMPLATE_DEFAULT_REFS_KEY = "cached_template_default_refs"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
 # One scheduled window is 75 blocks, about 15 minutes. A request older than a couple of sync
@@ -1049,6 +1051,22 @@ class RedisService:
             await self.redis.set(key, f"{since!r} {target}", ex=ttl_seconds)
         return since
 
+    async def note_default_image_refs(self, refs: Iterable[str]) -> None:
+        """Record this cycle's default image refs; a ref no longer among them loses its target_since key, so
+        when the default moves back to it, it is current again from its return and gets a new window."""
+        current = set(refs)
+        if not current:
+            return
+        async with self.lock:
+            previous = {r.decode() if isinstance(r, bytes) else r for r in await self.redis.smembers(CACHED_TEMPLATE_DEFAULT_REFS_KEY)}
+            async with self.redis.pipeline(transaction=True) as pipe:
+                # a ref that joins a recorded list was away too: its key can be from before the list was kept
+                for ref in (previous ^ current) if previous else ():
+                    pipe.delete(f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{ref}")
+                pipe.delete(CACHED_TEMPLATE_DEFAULT_REFS_KEY)
+                pipe.sadd(CACHED_TEMPLATE_DEFAULT_REFS_KEY, *current)
+                await pipe.execute()
+
     async def _first_seen(self, key: str, now: float, ttl_seconds: int) -> float:
         # SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         async with self.lock:
@@ -1588,7 +1606,7 @@ class RedisService:
         )
         return written is not None  # no match returns nil; a DEL or SET returns its reply
 
-    async def save_reset_progress(self, command_id: str, outcomes: str) -> None:
+    async def save_reset_progress(self, command_id: str, outcomes: str | None) -> None:
         """Keep evidence for exactly the lifetime of the unanswered command, including a lead change."""
         key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
         async with self.redis.pipeline(transaction=True) as pipe:
@@ -1596,10 +1614,19 @@ class RedisService:
                 try:
                     await pipe.watch(key)
                     raw = await pipe.get(key)
-                    if not raw or BackendCommand.model_validate_json(raw).responses:
+                    command = BackendCommand.model_validate_json(raw) if raw else None
+                    if not command or not command.kept or command.responses:
+                        if outcomes is None:
+                            raise RuntimeError("Reset no longer pending")
                         return
+                    if outcomes is None and command.state != "running":
+                        raise RuntimeError("Reset no longer running")
                     pipe.multi()
-                    pipe.set(f"reset_progress:{command_id}", outcomes)
+                    if outcomes is None:
+                        # The host may be the only witness if the connector exits before saving progress.
+                        pipe.set(f"reset_stop_pending:{command_id}", "1")
+                    else:
+                        pipe.set(f"reset_progress:{command_id}", outcomes)
                     await pipe.execute()
                     return
                 except redis.exceptions.WatchError:
@@ -1607,30 +1634,29 @@ class RedisService:
 
     async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
         """A receipt: the backend has the result, a resend would only replay it."""
-        await self._drop_finished_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+        await self._retire_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
 
-    async def _drop_finished_reset_answer(self, index_key: str, command_id: str) -> None:
-        """Only a finished answer goes, compared and written in one step: a reset still running keeps its claim, so a
-        resend of it can never start a second run. A finished one keeps the answer window of any other command: a
-        resend already on its way (another socket's, or one handled beside the receipt) replays it, never runs again."""
-        value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
-        if value is not None:
+    async def _retire_reset_answer(self, index_key: str, command_id: str, *, deleted: bool = False) -> None:
+        """Keep a replay window for queued resends. A delete or an abandoned check needs only an empty answer."""
+        while (value := await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")) is not None:
             command = BackendCommand.model_validate_json(value)
-            if command.state == "running":
+            if not deleted and command.state == "running":
                 return
-            await self.update_backend_command(command_id, value, value, settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS)
+            retired = value
+            if deleted or (command.owner == CUT_OFF_OWNER and not command.responses):
+                retired = BackendCommand(state="finished").model_dump_json()
+            if await self.update_backend_command(command_id, value, retired, settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS):
+                break
         await self.redis.delete(f"reset_progress:{command_id}")
+        await self.redis.delete(f"reset_stop_pending:{command_id}")
         await self.redis.srem(index_key, command_id)
 
     async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:
-        """The pod's delete: no reset of it is resent any more."""
         key = f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}"
         for command_id in await self.redis.smembers(key):
             if isinstance(command_id, bytes):
                 command_id = command_id.decode()
-            await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
-            await self.redis.delete(f"reset_progress:{command_id}")
-        await self.redis.delete(key)
+            await self._retire_reset_answer(key, command_id, deleted=True)
 
     async def keep_only_awaited_reset_answers(self, awaited: frozenset[str]) -> None:
         """The backend's list on connect: an answer it no longer awaits is never resent, so it goes."""
@@ -1639,7 +1665,7 @@ class RedisService:
                 if isinstance(command_id, bytes):
                     command_id = command_id.decode()
                 if command_id not in awaited:
-                    await self._drop_finished_reset_answer(key, command_id)
+                    await self._retire_reset_answer(key, command_id)
 
     async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> dict[str, str]:
         """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be
