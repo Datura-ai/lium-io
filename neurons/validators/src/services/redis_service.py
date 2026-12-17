@@ -996,11 +996,16 @@ class RedisService:
 
         A tag moved away and back is current again from its return, not from its first sighting. Each read renews
         the key, so a target stays current for as long as it is judged against.
+        A target with or without a digest (the registry did not answer) is the same image as the held one of the same tag.
         """
         key = f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"
         async with self.lock:
             raw = await self.redis.get(key)
             since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
+            if "@" not in target and held.startswith(f"{image_ref}@"):
+                target = held  # no registry digest this cycle is not a new image
+            elif held == image_ref and target.startswith(f"{image_ref}@"):
+                held = target  # nor is the digest of a tag first judged without one
             try:
                 since = float(since_text) if held == target else now
             except ValueError:

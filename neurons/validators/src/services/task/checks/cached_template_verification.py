@@ -134,6 +134,10 @@ class UpdateGrace:
     redis_error: str | None = None
 
 
+def _switch_target(image_ref: str, digest: str | None) -> str:
+    return f"{image_ref}@{digest}" if digest else image_ref
+
+
 def _executor_attempted(
     state: dict | None, image_ref: str, digest: str | None, since: float | None = None
 ) -> bool | None:
@@ -430,19 +434,19 @@ class CachedTemplateVerificationCheck:
     async def _apply_update_grace(
         self, ctx: Context, image_ref: str, digest: str | None, prefetch_state: dict, what: dict
     ) -> bool:
-        """True while the executor has not had its pre-pull opportunity for this recommended image.
+        """True while a node without a new recommended image is inside the switch window.
 
         A new recommended image (a new tag, or new content pushed under the same tag) reaches every
         executor on its own pre-pull refresh, so no node is judged against it from the first check
         after it is published. The window opens when this validator first judges against the image since it
-        last became current (kept in Redis, so the executor cannot move it; a tag moved back opens a new one) and lasts CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS;
-        the executor's record can only close it early, once it shows the executor was told this image
-        and finished a pull attempt at it since the window opened. A Redis error means no window, the verdict before it existed.
+        last became current (kept in Redis, so the executor cannot move it; a tag moved back opens a new one) and lasts
+        CACHED_TEMPLATE_UPDATE_GRACE_SECONDS. A failed pull does not close it early (DAH-7596): the window is the time
+        to roll a bad switch back. A Redis error means no window, the verdict before it existed.
         """
-        grace_seconds = settings.CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS
+        grace_seconds = settings.CACHED_TEMPLATE_UPDATE_GRACE_SECONDS
         if grace_seconds <= 0:
             return False
-        target = f"{image_ref}@{digest}" if digest else image_ref
+        target = _switch_target(image_ref, digest)
         now = time.time()
         try:
             first_seen = await ctx.services.redis.target_current_since(
@@ -456,7 +460,7 @@ class CachedTemplateVerificationCheck:
             attempted = _executor_attempted(prefetch_state, image_ref, digest, since=first_seen)
             elapsed = max(0.0, now - first_seen)
             grace = UpdateGrace(
-                pending=elapsed < grace_seconds and attempted is not True,
+                pending=elapsed < grace_seconds,
                 target=target,
                 first_seen_at=datetime.fromtimestamp(first_seen, UTC).isoformat(),
                 seconds_since_first_seen=round(elapsed),
@@ -465,6 +469,15 @@ class CachedTemplateVerificationCheck:
             )
         what["update_grace"] = asdict(grace)
         return grace.pending
+
+    async def _mark_image_current(self, ctx: Context, image_ref: str, digest: str | None) -> None:
+        """A node holds the image: it is current, so a later miss on any node opens no switch window."""
+        try:
+            await ctx.services.redis.target_current_since(
+                image_ref, _switch_target(image_ref, digest), time.time(), _FIRST_UNCACHED_TTL_SECONDS
+            )
+        except Exception:
+            pass  # a later miss then judges with the window it finds
 
     async def run(self, ctx: Context) -> CheckResult:
         gpu_model = ctx.state.gpu_model
@@ -656,6 +669,9 @@ class CachedTemplateVerificationCheck:
                 )
                 if remediation is None and template == Msg.NOT_CACHED:
                     remediation = _NOT_CACHED_NEXT_STEP.format(ref=pull_ref)
+
+        if cached and digest_match is not False:
+            await self._mark_image_current(ctx, image_ref, backend_digest)
 
         event = render_message(
             template,
