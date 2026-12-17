@@ -696,9 +696,9 @@ def _remove_chain_steps(chains: tuple[str, ...]) -> list[tuple[str, str]]:
             f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; "
             f"if $IPT -C $C -j {chain} 2>/dev/null; then echo 'jump to {chain} not removed' >&2; exit 4; fi; done; "
             f"$IPT -F {chain} || fail; $IPT -X {chain} || fail; "
-            f'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; '
+            'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; '
             f'*) if $IPT -N {chain} 2>/dev/null; then $IPT -X {chain} || fail; '
-            f'else echo "$ERR" >&2; exit 4; fi;; esac; fi'
+            'else echo "$ERR" >&2; exit 4; fi;; esac; fi'
         ))
     return steps
 

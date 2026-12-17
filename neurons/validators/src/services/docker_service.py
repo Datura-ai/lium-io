@@ -11840,7 +11840,7 @@ class DockerService:
                 f"{pids_opt}"
                 # the log options are json-file's: named here, as the pod's own create does, so a node whose default log
                 # driver is another (journald) still starts the build container
-                f"--log-driver json-file "
+                "--log-driver json-file "
                 f"--log-opt max-size={shlex.quote(settings.RENTAL_LOG_MAX_SIZE)} "
                 f"--log-opt max-file={shlex.quote(str(settings.RENTAL_LOG_MAX_FILE))} "
                 f"{build_storage}"
