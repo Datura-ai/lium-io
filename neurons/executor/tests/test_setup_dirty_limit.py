@@ -1,0 +1,224 @@
+"""setup_dirty_limit.sh (DAH-7683): limit the host's dirty page cache by the write speed of the Docker-root disk.
+
+The script runs against a fixture /proc and /sys tree under DIRTY_LIMIT_SYS_ROOT. The facts that a fixture
+cannot fake (kernel, filesystem, device, disk speed, miner hotkey) come from environment overrides."""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "setup_dirty_limit.sh"
+MB = 1_000_000
+GB = 1000 * MB
+CANARY_HOTKEY = "5EXMpFaHVLEWgtvEN8Lonk5UsvCitMxwGNqyvx2iikSNxVg2"
+DISK = "259:0"
+PARTITION = "259:1"
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    vm = tmp_path / "proc" / "sys" / "vm"
+    vm.mkdir(parents=True)
+    for name, value in (
+        ("dirty_bytes", 0),
+        ("dirty_background_bytes", 0),
+        ("dirty_ratio", 20),
+        ("dirty_background_ratio", 10),
+    ):
+        (vm / name).write_text(f"{value}\n")
+    set_ram_gb(tmp_path, 2048)
+    (tmp_path / "proc" / "1" / "root" / "run").mkdir(parents=True)
+
+    disk = tmp_path / "sys" / "block" / "nvme0n1"
+    (disk / "nvme0n1p1").mkdir(parents=True)
+    (disk / "dev").write_text(f"{DISK}\n")
+    (disk / "nvme0n1p1" / "dev").write_text(f"{PARTITION}\n")
+    (disk / "nvme0n1p1" / "partition").write_text("1\n")
+    dev_block = tmp_path / "sys" / "dev" / "block"
+    dev_block.mkdir(parents=True)
+    (dev_block / DISK).symlink_to(disk)
+    (dev_block / PARTITION).symlink_to(disk / "nvme0n1p1")
+    bdi = tmp_path / "sys" / "class" / "bdi" / DISK
+    bdi.mkdir(parents=True)
+    (bdi / "strict_limit").write_text("0\n")
+    (bdi / "max_bytes").write_text(f"{300 * GB}\n")
+    return tmp_path
+
+
+def set_ram_gb(root: Path, gb: int) -> None:
+    (root / "proc" / "meminfo").write_text(f"MemTotal:       {gb * GB // 1024} kB\nMemFree: 1 kB\n")
+
+
+def read(root: Path, path: str) -> int:
+    return int((root / path).read_text())
+
+
+def node_limit(root: Path) -> tuple[int, int]:
+    return read(root, "proc/sys/vm/dirty_bytes"), read(root, "proc/sys/vm/dirty_background_bytes")
+
+
+def disk_limit(root: Path) -> tuple[int, int]:
+    return read(root, f"sys/class/bdi/{DISK}/strict_limit"), read(
+        root, f"sys/class/bdi/{DISK}/max_bytes"
+    )
+
+
+def run(
+    root: Path,
+    *,
+    fs: str = "ext2/ext3",
+    kernel: str = "6.8.0-155-generic",
+    mb_per_s: int = 1000,
+    dev: str = PARTITION,
+    hotkey: str = CANARY_HOTKEY,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPT)],
+        env={
+            **os.environ,
+            "DIRTY_LIMIT_SYS_ROOT": str(root),
+            "DIRTY_LIMIT_DOCKER_ROOT": "/var/lib/docker",
+            "DIRTY_LIMIT_FS": fs,
+            "DIRTY_LIMIT_KERNEL": kernel,
+            "DIRTY_LIMIT_MB_S": str(mb_per_s),
+            "DIRTY_LIMIT_DEV": dev,
+            "MINER_HOTKEY_SS58_ADDRESS": hotkey,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def test_ext4_gets_the_node_and_the_disk_limit_from_the_disk_speed(root: Path) -> None:
+    completed = run(root, mb_per_s=1000)
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert node_limit(root) == (10 * GB, 5 * GB)
+    assert disk_limit(root) == (1, 2 * GB)
+    assert "[dirty-limit] set" in completed.stdout
+
+
+def test_xfs_on_kernel_6_16_or_newer_gets_both_limits(root: Path) -> None:
+    run(root, fs="xfs", kernel="7.0.0-1021-aws")
+
+    assert disk_limit(root) == (1, 2 * GB)
+
+
+def test_xfs_on_an_older_kernel_gets_the_node_limit_only(root: Path) -> None:
+    # the strict per-disk limit stops writes on Ubuntu 6.8 + XFS
+    completed = run(root, fs="xfs", kernel="6.8.0-155-generic")
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert node_limit(root) == (10 * GB, 5 * GB)
+    assert disk_limit(root) == (0, 300 * GB)
+
+
+def test_another_filesystem_gets_the_node_limit_only(root: Path) -> None:
+    run(root, fs="btrfs", kernel="7.0.0-1021-aws")
+
+    assert node_limit(root) == (10 * GB, 5 * GB)
+    assert disk_limit(root)[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("ram_gb", "mb_per_s", "node", "disk"),
+    [
+        (2048, 50, 1 * GB, 256 * MB),  # slow disk: the floors
+        (2048, 5000, 32 * GB, 2 * GB),  # fast disk, much RAM: the ceilings
+        (64, 5000, 6400 * MB, 2 * GB),  # node limit at most 10 % of RAM
+        (
+            8,
+            5000,
+            1 * GB,
+            500 * MB,
+        ),  # small RAM: the 1 GB floor wins, disk limit at most half of it
+        (2048, 0, 1 * GB, 256 * MB),  # speed not measured
+    ],
+)
+def test_limits_are_kept_between_their_floors_and_ceilings(
+    root: Path, ram_gb: int, mb_per_s: int, node: int, disk: int
+) -> None:
+    set_ram_gb(root, ram_gb)
+
+    run(root, mb_per_s=mb_per_s)
+
+    assert node_limit(root)[0] == node
+    assert disk_limit(root)[1] == disk
+
+
+def test_a_lower_limit_that_the_provider_set_is_kept(root: Path) -> None:
+    (root / "proc/sys/vm/dirty_bytes").write_text(f"{4 * GB}\n")
+    (root / "proc/sys/vm/dirty_background_bytes").write_text(f"{1 * GB}\n")
+    (root / f"sys/class/bdi/{DISK}/strict_limit").write_text("1\n")
+    (root / f"sys/class/bdi/{DISK}/max_bytes").write_text(f"{512 * MB}\n")
+
+    run(root, mb_per_s=1000)
+
+    assert node_limit(root) == (4 * GB, 1 * GB)
+    assert disk_limit(root) == (1, 512 * MB)
+
+
+def test_a_higher_limit_that_the_provider_set_is_lowered(root: Path) -> None:
+    (root / "proc/sys/vm/dirty_bytes").write_text(f"{100 * GB}\n")
+
+    run(root, mb_per_s=1000)
+
+    assert node_limit(root) == (10 * GB, 5 * GB)
+
+
+def test_a_low_ratio_that_the_provider_set_is_kept(root: Path) -> None:
+    set_ram_gb(root, 64)
+    (root / "proc/sys/vm/dirty_ratio").write_text(
+        "2\n"
+    )  # 2 % of 64 GB is less than the 6.4 GB target
+
+    run(root, mb_per_s=1000)
+
+    assert node_limit(root) == (0, 0)
+
+
+def test_our_own_limit_from_an_earlier_start_is_replaced(root: Path) -> None:
+    run(root, mb_per_s=100)
+    assert node_limit(root)[0] == 1 * GB
+
+    run(root, mb_per_s=1000)
+
+    assert node_limit(root) == (10 * GB, 5 * GB)
+    assert disk_limit(root) == (1, 2 * GB)
+
+
+def test_a_device_without_a_bdi_gets_the_node_limit_only(root: Path) -> None:
+    completed = run(root, dev="0:42")  # btrfs, zfs, overlay: an anonymous device
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert node_limit(root)[0] == 10 * GB
+    assert disk_limit(root)[0] == 0
+
+
+def test_a_miner_outside_the_rollout_is_not_touched(root: Path) -> None:
+    completed = run(root, hotkey="5SomeOtherMinerHotkey")
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert node_limit(root) == (0, 0)
+    assert disk_limit(root) == (0, 300 * GB)
+    assert "not in the rollout" in completed.stdout
+
+
+def test_an_unreadable_proc_fails_open_with_a_warning(tmp_path: Path) -> None:
+    completed = run(tmp_path)
+
+    assert completed.returncode == 1
+    assert "[dirty-limit] cannot read" in completed.stdout
+
+
+def test_a_kept_provider_limit_stays_kept_on_the_next_start(root: Path) -> None:
+    set_ram_gb(root, 64)
+    (root / "proc/sys/vm/dirty_ratio").write_text("2\n")
+
+    run(root, mb_per_s=1000)
+    run(root, mb_per_s=1000)
+
+    assert node_limit(root) == (0, 0)

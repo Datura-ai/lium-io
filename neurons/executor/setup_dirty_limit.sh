@@ -1,0 +1,122 @@
+#!/bin/bash
+# Limit the host's dirty page cache by the write speed of the Docker-root disk (DAH-7683).
+#
+# A tenant that writes faster than the disk fills the kernel's write queue in RAM. By default the queue
+# can grow to 20 % of RAM (hundreds of GB on a 2-4 TB node), and each container start or removal on the
+# node waits until that queue is on disk. Tests on 1-1.5 TB hosts: queue 101-180 GB -> 1.4 GB, Docker
+# wait 92-131 s -> 10-13 s, same write speed. Two limits, both sized by the measured disk speed:
+#   node:     vm.dirty_bytes = 10 s of disk speed, 1 GB .. min(10 % of RAM, 32 GB); background = half
+#   per-disk: strict_limit + max_bytes on the Docker-root disk = 2 s of disk speed, 256 MB .. min(2 GB, node / 2)
+# The per-disk limit is set only on ext4, or on XFS with kernel 6.16+: on Ubuntu 6.8 + XFS it stops writes.
+# A lower limit that the provider set is kept. The values reset at reboot; the executor sets them again at start.
+#
+# Fail-open: a failure logs a warning and the host keeps its current setting.
+
+SYS_ROOT=${DIRTY_LIMIT_SYS_ROOT:-}   # test-only prefix for /proc and /sys
+VM="$SYS_ROOT/proc/sys/vm"
+HOST="$SYS_ROOT/proc/1/root"         # the host's filesystem, seen from this pid-host container
+MARK="$HOST/run/lium-dirty-limit"    # the values we wrote ("-" for none); /run is cleared at reboot, as the limits are
+MB=1000000
+# Release in steps: the canary miners first, then "all".
+ROLLOUT_HOTKEYS="
+5EXMpFaHVLEWgtvEN8Lonk5UsvCitMxwGNqyvx2iikSNxVg2
+5EZLWe4NkPiKUFgaCDNqCVZTYscHBBPRFQQctJsfBF4ZkDzW
+5EniwT4sb4oPYXPET28FSvVbX8ch9phieWFXY5v9Fo73PLxu
+5DiR2MnRaUxBna6f383P2UNNcpZkSrNUYYMAiXaVJLHVMrK8
+5HYKyVUb6dprbN7NzfhgXRpB9Wgm7Vc7GZhQTYoVivVhVCKD
+"
+
+log() { echo "[dirty-limit] $*"; }
+clamp() { local value=$1 floor=$2 ceiling=$3; [ "$value" -gt "$ceiling" ] && value=$ceiling; [ "$value" -lt "$floor" ] && value=$floor; echo "$value"; }
+min() { [ "$1" -lt "$2" ] && echo "$1" || echo "$2"; }
+
+kernel_at_least_6_16() {
+    local major minor
+    IFS=.- read -r major minor _ <<< "$1"
+    [ "$major" -gt 6 ] || { [ "$major" -eq 6 ] && [ "$minor" -ge 16 ]; }
+}
+
+device_of() {
+    # major:minor of the filesystem that holds $1 (the kernel's new_encode_dev layout of st_dev)
+    local dev
+    dev=$(stat -c %d "$1") || return 1
+    echo "$(( (dev >> 8) & 0xfff )):$(( (dev & 0xff) | ((dev >> 12) & 0xfff00) ))"
+}
+
+bdi_of() {
+    # the writeback device of a disk or partition; a partition writes back through its whole disk
+    local dir
+    dir=$(readlink -f "$SYS_ROOT/sys/dev/block/$1" 2>/dev/null) || return 1
+    [ -e "$dir/partition" ] && dir=$(dirname "$dir")
+    dir="$SYS_ROOT/sys/class/bdi/$(cat "$dir/dev" 2>/dev/null)"
+    [ -w "$dir/strict_limit" ] && [ -w "$dir/max_bytes" ] && echo "$dir"
+}
+
+measure_mb_per_s() {
+    # 512 MiB written past the page cache onto the Docker-root disk
+    local probe="$1/.lium-dirty-limit-probe" start end
+    start=$(date +%s%N)
+    dd if=/dev/zero of="$probe" bs=1M count=512 oflag=direct 2>/dev/null || { rm -f "$probe"; echo 0; return; }
+    end=$(date +%s%N)
+    rm -f "$probe"
+    echo $(( 512 * 1048576 * 1000 / (end - start) ))
+}
+
+if ! grep -qxF -e all -e "${MINER_HOTKEY_SS58_ADDRESS:-none}" <<< "$ROLLOUT_HOTKEYS"; then
+    log "miner not in the rollout yet; host setting kept"
+    exit 0
+fi
+
+node_now=$(cat "$VM/dirty_bytes" 2>/dev/null) && ratio=$(cat "$VM/dirty_ratio" 2>/dev/null) \
+    && ram_kb=$(awk '/^MemTotal:/ {print $2}' "$SYS_ROOT/proc/meminfo" 2>/dev/null) && [ -n "$ram_kb" ] \
+    || { log "cannot read $VM or meminfo"; exit 1; }
+ram_bytes=$((ram_kb * 1024))
+
+docker_root=${DIRTY_LIMIT_DOCKER_ROOT:-$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)}
+fs=${DIRTY_LIMIT_FS:-$(stat -f -c %T "$HOST$docker_root" 2>/dev/null)}
+dev=${DIRTY_LIMIT_DEV:-$(device_of "$HOST$docker_root" 2>/dev/null)}
+kernel=${DIRTY_LIMIT_KERNEL:-$(uname -r)}
+mb_per_s=${DIRTY_LIMIT_MB_S:-$(measure_mb_per_s "$HOST$docker_root")}
+
+node_mb=$(clamp $((mb_per_s * 10)) 1000 "$(min $((ram_bytes / MB / 10)) 32000)")
+disk_mb=$(clamp $((mb_per_s * 2)) 256 "$(min 2000 $((node_mb / 2)))")
+read -r node_ours disk_ours 2>/dev/null < "$MARK"
+
+# node limit: keep the provider's own limit when it is lower (dirty_bytes 0 means the ratio of RAM is in force)
+node_target=$((node_mb * MB)) node_written=- disk_written=-
+node_effective=$node_now
+[ "$node_now" -eq 0 ] && node_effective=$((ratio * ram_bytes / 100))
+if [ "$node_now" != "${node_ours:-}" ] && [ "$node_effective" -le "$node_target" ]; then
+    log "the host's own node limit ${node_effective} B is lower; kept"
+    node_target=$node_now
+elif echo "$node_target" > "$VM/dirty_bytes" && echo $((node_target / 2)) > "$VM/dirty_background_bytes"; then
+    node_written=$(cat "$VM/dirty_bytes")
+else
+    log "write to $VM failed"
+    exit 1
+fi
+
+# per-disk limit: only where it is safe, and not over a stricter one the provider set
+disk_target=0
+bdi=$(bdi_of "$dev")
+case "$fs" in
+    ext2/ext3|ext4) safe=1 ;;
+    xfs) kernel_at_least_6_16 "$kernel" && safe=1 || safe=0 ;;
+    *) safe=0 ;;
+esac
+if [ "$safe" = 1 ] && [ -n "$bdi" ]; then
+    disk_target=$((disk_mb * MB))
+    strict_now=$(cat "$bdi/strict_limit") max_now=$(cat "$bdi/max_bytes")
+    if [ "$strict_now" = 1 ] && [ "$max_now" != "${disk_ours:-}" ] && [ "$max_now" -le "$disk_target" ]; then
+        log "the host's own disk limit ${max_now} B is lower; kept"
+        disk_target=$max_now
+    elif echo 1 > "$bdi/strict_limit" && echo "$disk_target" > "$bdi/max_bytes"; then
+        disk_written=$(cat "$bdi/max_bytes")  # the kernel rounds it to its own units; mark what it kept
+    else
+        log "write to $bdi failed"
+        disk_target=0
+    fi
+fi
+
+echo "$node_written $disk_written" > "$MARK" 2>/dev/null || log "cannot write $MARK"
+log "set fs=$fs kernel=$kernel device=$dev disk_mb_per_s=$mb_per_s dirty_bytes=$node_target disk_max_bytes=$disk_target"
