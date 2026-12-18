@@ -7927,6 +7927,7 @@ class DockerService:
     async def _cache_rented_pod_best_effort(
         self,
         executor_info: ExecutorSSHInfo,
+        miner_hotkey: str,
         pod_id: str,
         container_name: str,
         default_extra: dict,
@@ -7943,7 +7944,7 @@ class DockerService:
         the container's.
         """
         try:
-            await self.redis_service.add_rented_pod(executor_info, pod_id, container_name)
+            await self.redis_service.add_rented_pod(executor_info, pod_id, container_name, miner_hotkey)
         except Exception as exc:
             logger.warning(
                 _m(
@@ -14465,6 +14466,7 @@ class DockerService:
 
                     current_step = "finalize"
                     await self._cache_rented_pod_best_effort(
+                        miner_hotkey=payload.miner_hotkey,
                         executor_info=executor_info,
                         pod_id=payload.pod_id,
                         container_name=container_name,

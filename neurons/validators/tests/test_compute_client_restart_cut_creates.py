@@ -2410,12 +2410,20 @@ async def test_terminal_failure_retires_only_matching_accepted_create():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [True, False])
-@pytest.mark.parametrize("cached", [None, "exec-1", "old-executor"])
-async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherwise(pending, cached):
+@pytest.mark.parametrize("cached, resume", [
+    (None, True),
+    ({}, False),
+    ({"executor_id": "exec-1"}, False),
+    ({"executor_id": "old-executor"}, True),
+    ({"miner_hotkey": "other", "executor_id": "exec-1"}, True),
+    ({"miner_hotkey": "miner-hk", "executor_id": "exec-1"}, False),
+])
+async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherwise(pending, cached, resume):
     service = _redis_service()
-    if cached:
+    if cached is not None:
         await service.hset(
-            "rented_machines_prefix", "1.2.3.4:22", json.dumps({"executor_id": cached, "containers": [{"name": "pod_pod-1", "pod_id": "pod-1"}]})
+            "rented_machines_prefix", "1.2.3.4:22",
+            json.dumps({**cached, "containers": [{"name": "pod_pod-1", "pod_id": "pod-1"}]}),
         )
     request = _create_request().model_copy(update={
         "resume_on_restart": pending, "local_volume": "moved" if pending else None,
@@ -2423,7 +2431,7 @@ async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherw
     assert await _client(service)._accept_create_dispatch(request, time.time_ns())
     restarted = _client(service)
     await restarted.fail_creates_cut_off_by_restart()
-    assert restarted.resumed_creates_report.pod_ids == (["pod-1"] if pending and cached != "exec-1" else [])
+    assert restarted.resumed_creates_report.pod_ids == (["pod-1"] if pending and resume else [])
     assert bool(restarted.message_queue) is not pending
 
 
@@ -2584,3 +2592,13 @@ async def test_renewal_during_release_rechecks_the_lock():
     with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, "execute", renew_once):
         await service.release_cut_off_create_lock("exec-1", "pod-1", "cmd", CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
     assert calls == 2 and await service.redis.get(key) is None
+
+
+@pytest.mark.asyncio
+async def test_removing_a_sibling_keeps_the_rented_executor_key():
+    service = _redis_service()
+    executor = MagicMock(address="1.2.3.4", port=22, uuid="exec-1")
+    await service.add_rented_pod(executor, "one", "pod_one", "miner-hk")
+    await service.add_rented_pod(executor, "two", "pod_two", "miner-hk")
+    await service.remove_rented_machine(executor, "pod_one")
+    assert await service.rented_pod_executors() == {"two": {("miner-hk", "exec-1")}}

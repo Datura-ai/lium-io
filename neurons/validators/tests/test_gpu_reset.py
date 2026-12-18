@@ -2470,6 +2470,7 @@ async def test_reset_bookkeeping_errors_stay_private(step, caplog):
     assert not report.ok and "internal-endpoint" not in report.detail
     assert "internal-endpoint" in caplog.text
     assert start.await_count == int(step == "save_progress")
+    assert report.stopped_during_reset is (step == "save_progress")
 
 
 @pytest.mark.asyncio
@@ -2482,6 +2483,7 @@ async def test_stop_receipt_survives_executor_recreation(tmp_path):
         async def run(self, cmd, **kwargs):
             shell = cmd.replace(marker.path, str(persistent)).replace("/run/" + marker.path.split("/")[-1], str(transient))
             result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
+            assert not result.stderr
             return make_command_result(result.returncode == 0, result.stdout, exit_code=result.returncode)
 
     # Older executor without the reserve volume.

@@ -2078,8 +2078,13 @@ class ComputeClient:
                     await self._retire_backend_create_record(pod_id, stale.create_id)
                 continue
             if not command_id and (
-                # The old node can still be cached as rented after a move.
-                (pod_id in rented and (create.resume_on_restart is not True or create.executor_id in rented[pod_id]))
+                # Only a known mismatch proves a cached rental is on the old node.
+                # Legacy records can lack either half of the executor key.
+                any(
+                    create.resume_on_restart is not True
+                    or ((not miner or miner == create.miner_hotkey) and (not executor or executor == create.executor_id))
+                    for miner, executor in rented.get(pod_id, ())
+                )
                 or time.time() - create.started_at_unix_seconds > INFLIGHT_CREATE_MAX_AGE_SECONDS
             ):
                 # DAH-5437: a create that ended but whose record removal failed; its container runs (or may, past

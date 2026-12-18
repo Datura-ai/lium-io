@@ -961,7 +961,7 @@ class ResetStopReceipt:
         legacy = shlex.quote(self.path.replace("/var/lium-reserve/", "/run/", 1))
         return (
             f"trap '' HUP; umask 077; slot={path}; "
-            'tmp=$(mktemp "$slot.XXXXXXXX") || { '
+            'tmp=$(mktemp "$slot.XXXXXXXX" 2>/dev/null) || { '
             f'slot={legacy}; tmp=$(mktemp "$slot.XXXXXXXX") || exit 125; }}; '
             """trap 'rm -f "$tmp"' EXIT; """
             'old=""; if [ -f "$slot" ]; then old=$(head -c 64 "$slot") || exit 125; fi; '
@@ -1094,8 +1094,6 @@ async def reset_pod_gpus(
             return report
     stop_failed = False
     preparation_failed = False
-    # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
-    report.stopped_during_reset = True if report.stopped_during_reset else None
     try:
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
         if stop_receipt:
@@ -1104,6 +1102,8 @@ async def reset_pod_gpus(
             preparation_failed = True
             await before_stop()
             preparation_failed = False
+        # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
+        report.stopped_during_reset = True if report.stopped_during_reset else None
         stopped = await _run(runner, stop_receipt.stop(command) if stop_receipt else command, timeout=60)
         if stop_receipt and stopped.exit_code == 125:
             preparation_failed = True

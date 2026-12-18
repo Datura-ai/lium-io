@@ -1287,7 +1287,7 @@ class RedisService:
                 kept.append(entry)
         return [response for entry in sorted(kept, key=lambda e: e["at"]) for response in entry["responses"]]
 
-    async def add_rented_pod(self, executor: ExecutorSSHInfo, pod_id: str, container_name: str):
+    async def add_rented_pod(self, executor: ExecutorSSHInfo, pod_id: str, container_name: str, miner_hotkey: str = ""):
         rented_machine = await self.get_rented_machine(executor)
         if not rented_machine:
             rented_machine = {"owner_flag": False, "containers": [{"name": container_name, "pod_id": pod_id}]}
@@ -1295,6 +1295,8 @@ class RedisService:
             rented_machine["containers"].append({"name": container_name, "pod_id": pod_id})
         
         rented_machine["executor_id"] = str(executor.uuid)
+        if miner_hotkey:
+            rented_machine["miner_hotkey"] = miner_hotkey
         await self.hset(RENTED_MACHINE_PREFIX, f"{executor.address}:{executor.port}", json.dumps(rented_machine))
 
     async def remove_rented_machine(self, executor: ExecutorSSHInfo, container_name: str | None = None):
@@ -1335,7 +1337,7 @@ class RedisService:
             containers = [container for container in containers if container.get("name", "").strip()]
             if not containers:
                 return None
-            return {"owner_flag": data.get("owner_flag", False), "containers": containers}
+            return {**data, "owner_flag": data.get("owner_flag", False), "containers": containers}
         
         # check if the data is old structure
         container_name: str = data.get("container_name", "")
@@ -1348,8 +1350,8 @@ class RedisService:
         """pods whose container the rented-machine cache lists, i.e. a create that finished"""
         return frozenset(await self.rented_pod_executors())
 
-    async def rented_pod_executors(self) -> "dict[str, set[str]]":
-        locations: dict[str, set[str]] = {}
+    async def rented_pod_executors(self) -> "dict[str, set[tuple[str, str]]]":
+        locations: dict[str, set[tuple[str, str]]] = {}
         for raw in (await self.hgetall(RENTED_MACHINE_PREFIX)).values():
             try:
                 machine = json.loads(raw)
@@ -1360,7 +1362,9 @@ class RedisService:
                 if not isinstance(container, dict):
                     continue
                 if container.get("pod_id") and str(container.get("name", "")).strip():
-                    locations.setdefault(container["pod_id"], set()).add(str(machine.get("executor_id") or ""))
+                    locations.setdefault(container["pod_id"], set()).add(
+                        (str(machine.get("miner_hotkey") or ""), str(machine.get("executor_id") or ""))
+                    )
         return locations
 
     async def add_executor_uptime(self, machine: ExecutorUptimeResponse):
