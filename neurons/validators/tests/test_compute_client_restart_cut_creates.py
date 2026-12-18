@@ -235,6 +235,10 @@ async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
     await client.fail_creates_cut_off_by_restart()
 
     assert client.resumed_creates_report.pod_ids == []
+    if phase in ("accepted", "claimed", "before_send", "progress"):
+        assert not client.message_queue
+        assert await redis_service.accepted_reboot("pod-1", reboot.command_id)
+        return
     if phase in ("saved_success", "superseded"):
         assert not client.message_queue
         assert bool(await redis_service.inflight_backend_creates()) == (phase == "saved_success")
@@ -245,8 +249,6 @@ async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
         assert reply.command_id == reboot.command_id
         if phase == "answered":
             assert reply.msg == "original failure"
-        if phase == "progress":
-            assert reply.failure_step == CREATE_CUT_OFF_BY_RESTART_STEP
         assert await redis_service.inflight_backend_creates()
 
     sender = asyncio.create_task(client.handle_send_messages())
@@ -2458,7 +2460,9 @@ async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherw
     restarted = _client(service)
     await restarted.fail_creates_cut_off_by_restart()
     assert restarted.resumed_creates_report.pod_ids == (["pod-1"] if pending and resume else [])
-    assert bool(restarted.message_queue) is not pending
+    assert not restarted.message_queue
+    if not pending:
+        assert await service.accepted_reboot(request.pod_id, request.command_id)
 
 
 @pytest.mark.asyncio
@@ -2658,11 +2662,12 @@ async def test_reboot_success_after_startup_wipes_pending_mark(saved_command):
         assert not await service.accepted_reboot("pod-1", saved_command)
         assert not await client.resend_unacked_container_created(ws)
     else:
-        assert not sent and isinstance(client.message_queue[0], FailedContainerRequest)
+        assert not sent and not client.message_queue
 
 
 @pytest.mark.asyncio
-async def test_reboot_recovers_saved_failure_before_claim_completion():
+@pytest.mark.parametrize("late", [False, True])
+async def test_reboot_recovers_saved_failure_before_claim_completion(late):
     service = _redis_service()
     client = _client(service)
     client.lock = asyncio.Lock()
@@ -2672,9 +2677,13 @@ async def test_reboot_recovers_saved_failure_before_claim_completion():
         pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", command_id=reboot.command_id,
         msg="original", error_code=FailedContainerErrorCodes.ExecutorUnreachable,
     )
+    if late:
+        await client.fail_creates_cut_off_by_restart()
+        assert not client.message_queue
     await service.keep_host_fault_failure(reboot.command_id, [failure.model_dump_json()])
-    await client.fail_creates_cut_off_by_restart()
-    assert client.message_queue == [failure]
+    if not late:
+        await client.fail_creates_cut_off_by_restart()
+        assert client.message_queue == [failure]
     await client._resend_host_fault_failures()
     assert client.message_queue == [failure]
 
@@ -2713,6 +2722,10 @@ async def test_completed_reboot_replays_after_marker_expiry_without_blocking_rep
         "miner-hk", "exec-1", "pod-1", reboot.command_id, saved
     )
     assert not await service.backend_create_inflight("pod-1")
+    live = {"pod_id": "pod-1", "command_id": reboot.command_id, "time": int(time.time()) - 1700}
+    await service.hset("pending_pods_prefix", "miner-hk:exec-1", json.dumps([live]))
+    await client.fail_creates_cut_off_by_restart()
+    assert await service.get_pending_pods("miner-hk", "exec-1") == [live]
     expired = {"pod_id": "pod-1", "command_id": reboot.command_id, "time": int(time.time()) - 1800}
     await service.hset("pending_pods_prefix", "miner-hk:exec-1", json.dumps([expired]))
     await client.fail_creates_cut_off_by_restart()
@@ -2722,3 +2735,34 @@ async def test_completed_reboot_replays_after_marker_expiry_without_blocking_rep
     assert await service.accepted_reboot("pod-1", reboot.command_id)
     await service.add_unacked_container_created("pod-1", _success("later").model_dump_json())
     assert not await service.backend_create_inflight("pod-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_reboot_restore_checks_lead_at_commit_without_retrying_renewal(handoff):
+    service = _redis_service()
+    client = _client(service)
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    assert await client._accept_create_dispatch(reboot, 1)
+    saved = _success(reboot.command_id).model_dump_json()
+    await service.add_unacked_container_created("pod-1", saved)
+    pipe = service.redis.pipeline()
+    execute = pipe.execute
+
+    async def renew():
+        if handoff:
+            await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "next")
+        else:
+            await service.redis.pexpire(CONNECTOR_LEAD_LOCK_KEY, 30000)
+        return await execute()
+
+    with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, "execute", side_effect=renew) as commit:
+        if handoff:
+            with pytest.raises(redis_service_module.ConnectorLeadLost):
+                await client.fail_creates_cut_off_by_restart()
+            assert not await service.get_pending_pods("miner-hk", "exec-1")
+            assert await service.backend_create_inflight("pod-1")
+        else:
+            await client.fail_creates_cut_off_by_restart()
+            assert await service.get_pending_pods("miner-hk", "exec-1")
+        commit.assert_awaited_once()

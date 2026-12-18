@@ -1985,7 +1985,8 @@ class RedisService:
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
-                    await self._watch_connector_lead(pipe, *lead)
+                    if not lead[1]:
+                        raise ConnectorLeadLost(lead[0])
                     await pipe.watch(order, PENDING_PODS_PREFIX, UNACKED_CONTAINER_CREATED_KEY)
                     raw = await pipe.hget(UNACKED_CONTAINER_CREATED_KEY, pod)
                     if isinstance(raw, bytes):
@@ -1995,16 +1996,27 @@ class RedisService:
                     marks = _parse_pending_pods(await pipe.hget(PENDING_PODS_PREFIX, field))
                     for mark in marks:
                         if mark.get("pod_id") == pod and mark.get("command_id") == command and not mark.get("kind"):
-                            mark["time"] = int(time.time())
+                            now = int(time.time())
+                            if now - mark.get("time", 0) >= 30 * 60:
+                                mark["time"] = now
                             break
                     else:
                         marks.append({"pod_id": pod, "command_id": command, "time": int(time.time())})
                     completed = await self._completed_reboot(pipe, pod, command)
                     pipe.multi()
-                    if completed:
-                        pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, *completed)
-                    pipe.hset(PENDING_PODS_PREFIX, field, json.dumps(marks))
-                    await pipe.execute()
+                    # Compare ownership at commit without watching routine lease extensions.
+                    pipe.eval(
+                        """
+                        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+                        if ARGV[4] ~= '' then redis.call('HSET', KEYS[3], ARGV[4], ARGV[5]) end
+                        redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+                        return 1
+                        """,
+                        3, lead[0], PENDING_PODS_PREFIX, INFLIGHT_BACKEND_CREATES_KEY,
+                        lead[1], field, json.dumps(marks), *(completed or ("", "")),
+                    )
+                    if not (await pipe.execute())[0]:
+                        raise ConnectorLeadLost(lead[0])
                     return True
                 except redis.exceptions.WatchError:
                     continue

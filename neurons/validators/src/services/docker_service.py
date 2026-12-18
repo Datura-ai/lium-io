@@ -18194,6 +18194,14 @@ class DockerService:
         and no verified-job reset it can cause is sent: a renter's reset is never a provider fault. A short
         recent-reset mark then covers the scrape that ends just after it."""
 
+        recent_targets = payload.gpu_uuids
+
+        async def before_stop(targets: list[str]) -> None:
+            nonlocal recent_targets
+            recent_targets = list(targets)
+            if payload.answer_until_receipt and payload.command_id:
+                await self.redis_service.save_reset_progress(payload.command_id, None, targets)
+
         async def mark_recent(report: GpuResetReport | None, default_extra: dict) -> None:
             # a scrape that ends just after the reset can still miss cards: keep a short mark past the pending one;
             # a reset refused before the pod stopped never took the cards out (None: cancelled mid-reset)
@@ -18203,7 +18211,7 @@ class DockerService:
                         payload.miner_hotkey,
                         payload.executor_id,
                         payload.pod_id,
-                        payload.gpu_uuids,
+                        recent_targets,
                         RECENT_RENTER_GPU_RESET_SECONDS,
                     )
             except Exception as exc:
@@ -18276,8 +18284,7 @@ class DockerService:
             return await reset_pod_gpus(
                 runner,
                 stop_receipt=receipt,
-                before_stop=(lambda targets: self.redis_service.save_reset_progress(payload.command_id, None, targets))
-                if payload.answer_until_receipt and payload.command_id else None,
+                before_stop=before_stop,
                 save_progress=save_progress if payload.answer_until_receipt and payload.command_id else None,
                 container_name=payload.container_name,
                 pod_gpu_uuids=payload.gpu_uuids,

@@ -843,10 +843,10 @@ def _reset_service(service, backend=None) -> DockerService:
     return docker_service
 
 
-async def _run_reset(service, backend=None, request_id="r1", command_id="", **connect):
+async def _run_reset(service, backend=None, request_id="r1", command_id="", gpu_uuids=None, **connect):
     payload = ResetPodGpuRequest(
         command_id=command_id, answer_until_receipt=bool(command_id),
-        miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=["GPU-1"], request_id=request_id
+        miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=gpu_uuids or ["GPU-1"], request_id=request_id
     )
     executor_info = MagicMock(address="203.0.113.5", ssh_port=22, tdx_quote=None)
     with patch("services.docker_service.asyncssh.import_private_key"), \
@@ -2086,4 +2086,21 @@ async def test_recovered_reset_uses_only_resolved_targets():
         AsyncMock(return_value=False), service=service, command_id="confirmed",
         gpu_uuids=["GPU-1", "GPU-2"], return_value=connection,
     )
+    assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)).gpu_uuids == ["GPU-2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["", "live"])
+async def test_live_reset_holds_only_resolved_targets(command):
+    service = _redis_service()
+    if command:
+        await service.set(BACKEND_COMMAND_PREFIX + command, BackendCommand(state="running", kept=True).model_dump_json())
+
+    async def operate(*args, **kwargs):
+        await kwargs["before_stop"](["GPU-2"])
+        return GpuResetReport(ok=True, pod_stopped=True, container_restarted=True)
+
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    with patch("services.docker_service.reset_pod_gpus", operate):
+        await _run_reset(service, command_id=command, gpu_uuids=["GPU-1", "GPU-2"], return_value=connection)
     assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)).gpu_uuids == ["GPU-2"]

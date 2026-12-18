@@ -2172,9 +2172,12 @@ class ComputeClient:
                         reports.append((failure, create))
                         break
                 else:
-                    failure = None
-                if failure is not None:
-                    continue
+                    # The previous connector may still be draining. Keep the dispatch
+                    # replayable and let the backend time out a truly unanswered reboot.
+                    self._retire_create_in_background(
+                        pod_id, functools.partial(redis_service.expire_declined_reboot, pod_id, command_id)
+                    )
+                continue
             else:
                 reported_create_ids[pod_id] = [c.create_id for c in pod_creates]
             reports.append((
@@ -2186,8 +2189,7 @@ class ComputeClient:
                     error_type=FailedContainerErrorTypes.ContainerCreationFailed,
                     error_code=FailedContainerErrorCodes.UnknownError,
                     command_id=command_id,
-                    msg="The validator restarted before confirming the reboot. Please check the pod before retrying."
-                    if command_id else "The create was interrupted by a validator restart. Please try again.",
+                    msg="The create was interrupted by a validator restart. Please try again.",
                     detail=f"validator connector restarted during the create (started {create.started_at_unix_seconds})",
                     failure_step=CREATE_CUT_OFF_BY_RESTART_STEP,
                 ),
