@@ -843,8 +843,9 @@ def _reset_service(service, backend=None) -> DockerService:
     return docker_service
 
 
-async def _run_reset(service, backend=None, request_id="r1", **connect):
+async def _run_reset(service, backend=None, request_id="r1", command_id="", **connect):
     payload = ResetPodGpuRequest(
+        command_id=command_id, answer_until_receipt=bool(command_id),
         miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=["GPU-1"], request_id=request_id
     )
     executor_info = MagicMock(address="203.0.113.5", ssh_port=22, tdx_quote=None)
@@ -1943,3 +1944,30 @@ async def test_pending_stop_needs_matching_evidence_before_recovery_cleanup(conf
     else:
         assert result is not None and result.mount_missing and result.container_running and not result.stopped_by_reset
         assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first, second", [(ConnectionError(), True), (RuntimeError(), False), (False, None)])
+async def test_reset_receipt_reconnects_only_on_read_failure(first, second):
+    original, fresh = MagicMock(), MagicMock()
+    check = AsyncMock(side_effect=[first, second])
+    results = []
+
+    async def start(self, **kwargs):
+        results.append(await kwargs["confirm_reset_stop"]())
+
+    async def reset(runner, **kwargs):
+        await kwargs["start_container"]()
+        return GpuResetReport(ok=False)
+
+    with patch("services.docker_service.reset_pod_gpus", reset), patch.object(
+        DockerService, "start_existing_container", start
+    ), patch("services.docker_service.ResetStopReceipt.confirmed", check), patch(
+        "services.docker_service._connect_own_ssh", return_value=fresh
+    ) as reconnect:
+        await _run_reset(_redis_service(), command_id="cmd", return_value=original)
+    assert results == [bool(second)]
+    assert check.await_args_list[0].args[0].ssh is original.__aenter__.return_value
+    assert reconnect.call_count == int(second is not None)
+    if second is not None:
+        assert check.await_args.args[0].ssh is fresh.__aenter__.return_value

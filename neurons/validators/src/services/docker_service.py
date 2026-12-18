@@ -18148,10 +18148,22 @@ class DockerService:
                 payload.container_name, payload.pod_id, payload.request_id, payload.command_id
             ) if payload.answer_until_receipt and payload.command_id else None
 
+            async def confirm_reset_stop() -> bool:
+                assert receipt is not None
+                try:
+                    return await receipt.confirmed(runner)
+                except Exception:
+                    # A long reset can outlive the original SSH session. Retry only the read.
+                    async with _connect_own_ssh(
+                        executor_info, asyncssh.import_private_key(private_key), known_hosts_policy,
+                        connect_timeout=POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS,
+                    ) as fresh:
+                        return await receipt.confirmed(SSHCommandRunner(fresh, max_retries=0))
+
             async def start_container() -> None:
                 try:
                     await self.start_existing_container(
-                        confirm_reset_stop=(lambda: receipt.confirmed(runner)) if receipt else None,
+                        confirm_reset_stop=confirm_reset_stop if receipt else None,
                         executor_info=executor_info,
                         private_key=private_key,
                         known_hosts_policy=known_hosts_policy,
