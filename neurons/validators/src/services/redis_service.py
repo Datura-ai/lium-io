@@ -758,18 +758,22 @@ class RedisService:
         key = _executor_create_lock_key(executor_id)
         try:
             async with self.redis.pipeline(transaction=True) as pipe:
-                await self._watch_connector_lead(pipe, lead_key, lead_token)
-                await pipe.watch(key)
-                token = _renter_create_lock_token(pod_id, create_id)
-                if await pipe.get(key) not in (token, token.encode()):
-                    return
-                pipe.multi()
-                pipe.delete(key)
-                await pipe.execute()
+                while True:
+                    try:
+                        await self._watch_connector_lead(pipe, lead_key, lead_token)
+                        await pipe.watch(key)
+                        token = _renter_create_lock_token(pod_id, create_id)
+                        if await pipe.get(key) not in (token, token.encode()):
+                            return
+                        pipe.multi()
+                        pipe.delete(key)
+                        await pipe.execute()
+                        return
+                    except redis.exceptions.WatchError:
+                        # Renewal changes the lead key too. Recheck both owners.
+                        continue
         except ConnectorLeadLost:
             raise
-        except redis.exceptions.WatchError:
-            pass  # released or taken by someone else meanwhile: no longer the cut-off create's
         except Exception as e:
             # the lock lapses at its TTL as before; the re-send only waits longer
             logger.warning(_m("Could not release a cut-off create's lock", extra={"pod_id": pod_id, "error": str(e)}))
@@ -1290,6 +1294,7 @@ class RedisService:
         else:
             rented_machine["containers"].append({"name": container_name, "pod_id": pod_id})
         
+        rented_machine["executor_id"] = str(executor.uuid)
         await self.hset(RENTED_MACHINE_PREFIX, f"{executor.address}:{executor.port}", json.dumps(rented_machine))
 
     async def remove_rented_machine(self, executor: ExecutorSSHInfo, container_name: str | None = None):
@@ -1341,18 +1346,22 @@ class RedisService:
 
     async def rented_pod_ids(self) -> frozenset[str]:
         """pods whose container the rented-machine cache lists, i.e. a create that finished"""
-        pod_ids: set[str] = set()
+        return frozenset(await self.rented_pod_executors())
+
+    async def rented_pod_executors(self) -> "dict[str, set[str]]":
+        locations: dict[str, set[str]] = {}
         for raw in (await self.hgetall(RENTED_MACHINE_PREFIX)).values():
             try:
-                containers = json.loads(raw).get("containers") or []
+                machine = json.loads(raw)
+                containers = machine.get("containers") or []
             except (ValueError, AttributeError):
                 continue
             for container in containers:
                 if not isinstance(container, dict):
                     continue
                 if container.get("pod_id") and str(container.get("name", "")).strip():
-                    pod_ids.add(container["pod_id"])
-        return frozenset(pod_ids)
+                    locations.setdefault(container["pod_id"], set()).add(str(machine.get("executor_id") or ""))
+        return locations
 
     async def add_executor_uptime(self, machine: ExecutorUptimeResponse):
         await self.hset(EXECUTORS_UPTIME_PREFIX, f"{machine.executor_ip_address}:{machine.executor_ip_port}", str(machine.uptime_in_minutes))

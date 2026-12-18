@@ -958,12 +958,15 @@ class ResetStopReceipt:
         # Install a full-sized slot before stopping, preserving the last confirmed token.
         # The shell keeps the descriptor at offset zero across the rename and SSH hangup.
         path = shlex.quote(self.path)
+        legacy = shlex.quote(self.path.replace("/var/lium-reserve/", "/run/", 1))
         return (
-            f"trap '' HUP; umask 077; tmp=$(mktemp {path}.XXXXXXXX) || exit 125; "
+            f"trap '' HUP; umask 077; slot={path}; "
+            'tmp=$(mktemp "$slot.XXXXXXXX") || { '
+            f'slot={legacy}; tmp=$(mktemp "$slot.XXXXXXXX") || exit 125; }}; '
             """trap 'rm -f "$tmp"' EXIT; """
-            f'old=""; if [ -f {path} ]; then old=$(head -c 64 {path}) || exit 125; fi; '
+            'old=""; if [ -f "$slot" ]; then old=$(head -c 64 "$slot") || exit 125; fi; '
             f'printf "%64s" "$old" > "$tmp" || exit 125; '
-            f'{{ mv -fT "$tmp" {path} || exit 125; '
+            '{ mv -fT "$tmp" "$slot" || exit 125; '
             f'{command} >/dev/null 3>&- || exit 1; printf %s {self.token} >&3 || exit 126; }} 3<>"$tmp" || exit 125'
         )
 
@@ -971,10 +974,12 @@ class ResetStopReceipt:
         path = shlex.quote(self.path)
         # An interrupted command may have stopped under the previous validator.
         legacy = shlex.quote(self.path.replace("/var/lium-reserve/", "/run/", 1))
-        result = await _run(runner, f"if [ -f {path} ]; then cat {path}; elif [ -f {legacy} ]; then cat {legacy}; fi")
+        result = await _run(
+            runner, f'for slot in {path} {legacy}; do if [ -f "$slot" ]; then cat "$slot" || exit 1; echo; fi; done'
+        )
         if result.exit_code != 0:
             raise RuntimeError("Could not read reset stop receipt")
-        return (result.stdout or "").strip() == self.token
+        return self.token in (result.stdout or "").splitlines()
 
 
 async def reset_pod_gpus(

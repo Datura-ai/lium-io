@@ -800,3 +800,18 @@ async def test_recovery_cannot_answer_under_another_leader(client, already_lost)
     assert client.container_service.handle_container.await_count == int(not already_lost)
     assert not client.message_queue
     assert not (await service.get_backend_command("reset")).responses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_leads", [True, False])
+async def test_delayed_publication_check_rechecks_without_repeating_recovery(client, still_leads):
+    await cut_off(client, reset().model_dump_json())
+    service = client.container_service.redis_service
+    client.container_service.handle_container.return_value = ResetRunCheck(container_running=False, stopped_by_reset=True)
+    service.holds_backend_command = AsyncMock(side_effect=[float("inf"), 0, float("inf") if still_leads else None])
+    await client._answer_interrupted_reset("reset", reset())
+    client.container_service.handle_container.assert_awaited_once()
+    assert service.holds_backend_command.await_count == 3
+    assert len(client.message_queue) == int(still_leads)
+    if still_leads:
+        assert client.message_queue[0].stopped_by_reset and client.message_queue.appended.is_set()

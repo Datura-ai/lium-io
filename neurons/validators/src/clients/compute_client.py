@@ -1507,16 +1507,20 @@ class ComputeClient:
         )
         if stored is None:
             return  # dropped or superseded during the check
-        until = await self._until_stored(
-            "check recovery publication",
-            lambda: redis_service.holds_backend_command(command_id, stored.model_dump_json(), *lead),
-        )
-        if until is None or time.monotonic() >= until:
-            return
         replies = [BaseValidatorResponse.parse(raw) for raw in stored.responses]
-        async with self.lock:
-            for reply in replies:
-                self.message_queue.append(reply)
+        while True:
+            until = await self._until_stored(
+                "check recovery publication",
+                lambda: redis_service.holds_backend_command(command_id, stored.model_dump_json(), *lead),
+            )
+            if until is None:
+                return
+            async with self.lock:
+                # A renewal can outlast the lease observed before a slow reply or lock wait.
+                if time.monotonic() < until:
+                    for reply in replies:
+                        self.message_queue.append(reply)
+                    return
 
     async def _handle_backend_command_duplicate(
         self, job_request: BaseServerRequest, existing: BackendCommand
@@ -2045,7 +2049,7 @@ class ComputeClient:
         redis_service = self.container_service.redis_service
         creates = await redis_service.inflight_backend_creates()
         unacked = await redis_service.unacked_container_created() if creates else {}
-        rented_pod_ids = await redis_service.rented_pod_ids() if creates else frozenset()
+        rented = await redis_service.rented_pod_executors() if creates else {}
         resumed: list[str] = []
         to_resume: list[tuple[str, InflightBackendCreate]] = []
         reports: list[tuple[FailedContainerRequest | ContainerCreated, InflightBackendCreate]] = []
@@ -2075,7 +2079,7 @@ class ComputeClient:
                 continue
             if not command_id and (
                 # The old node can still be cached as rented after a move.
-                (create.resume_on_restart is not True and pod_id in rented_pod_ids)
+                (pod_id in rented and (create.resume_on_restart is not True or create.executor_id in rented[pod_id]))
                 or time.time() - create.started_at_unix_seconds > INFLIGHT_CREATE_MAX_AGE_SECONDS
             ):
                 # DAH-5437: a create that ended but whose record removal failed; its container runs (or may, past

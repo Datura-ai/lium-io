@@ -2396,7 +2396,7 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
     class Host(FakeHost):
         async def run(self, cmd, **kwargs):
             stop = gpu_reset.ResetStopReceipt.stop_request(NAME)
-            if stop in cmd or cmd.startswith("if [ -f "):
+            if stop in cmd or cmd.startswith("for slot in "):
                 # Execute only the receipt logic locally, substituting the daemon's result.
                 shell = cmd.replace(stop, f"touch {tmp_path / 'stopped'}; printf {status}")
                 if not rename_ok:
@@ -2476,7 +2476,7 @@ async def test_reset_bookkeeping_errors_stay_private(step, caplog):
 async def test_stop_receipt_survives_executor_recreation(tmp_path):
     marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
     assert marker.path.startswith("/var/lium-reserve/")
-    persistent, transient = tmp_path / "volume", tmp_path / "run"
+    persistent, transient = tmp_path / "volume" / "slot", tmp_path / "run"
 
     class Host:
         async def run(self, cmd, **kwargs):
@@ -2484,9 +2484,13 @@ async def test_stop_receipt_survives_executor_recreation(tmp_path):
             result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
             return make_command_result(result.returncode == 0, result.stdout, exit_code=result.returncode)
 
-    transient.write_text(marker.token)
-    assert await marker.confirmed(Host())
+    # Older executor without the reserve volume.
+    assert (await Host().run(marker.stop("true"))).exit_code == 0
+    assert transient.read_text() == marker.token
+    persistent.parent.mkdir()
     persistent.write_text("other")
+    assert await marker.confirmed(Host())
+    transient.write_text("other")
     assert not await marker.confirmed(Host())
     await Host().run(marker.stop("true"))
     transient.unlink()

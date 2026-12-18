@@ -2410,12 +2410,12 @@ async def test_terminal_failure_retires_only_matching_accepted_create():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [True, False])
-@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("cached", [None, "exec-1", "old-executor"])
 async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherwise(pending, cached):
     service = _redis_service()
     if cached:
         await service.hset(
-            "rented_machines_prefix", "1.2.3.4:22", json.dumps({"containers": [{"name": "pod_pod-1", "pod_id": "pod-1"}]})
+            "rented_machines_prefix", "1.2.3.4:22", json.dumps({"executor_id": cached, "containers": [{"name": "pod_pod-1", "pod_id": "pod-1"}]})
         )
     request = _create_request().model_copy(update={
         "resume_on_restart": pending, "local_volume": "moved" if pending else None,
@@ -2423,7 +2423,7 @@ async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherw
     assert await _client(service)._accept_create_dispatch(request, time.time_ns())
     restarted = _client(service)
     await restarted.fail_creates_cut_off_by_restart()
-    assert restarted.resumed_creates_report.pod_ids == (["pod-1"] if pending else [])
+    assert restarted.resumed_creates_report.pod_ids == (["pod-1"] if pending and cached != "exec-1" else [])
     assert bool(restarted.message_queue) is not pending
 
 
@@ -2563,3 +2563,24 @@ async def test_lost_lead_preserves_reboot_lock():
     with pytest.raises(redis_service_module.ConnectorLeadLost):
         await service.release_cut_off_create_lock("exec-1", "pod-1", "reboot:cmd", CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
     assert await service.redis.get(key) == b"create:pod-1:reboot:cmd"
+
+
+@pytest.mark.asyncio
+async def test_renewal_during_release_rechecks_the_lock():
+    service = _fakeredis_service()
+    key = "lock:executor-create:exec-1"
+    await service.redis.set(key, "create:pod-1:cmd")
+    pipe = service.redis.pipeline()
+    execute = pipe.execute
+    calls = 0
+
+    async def renew_once():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN, ex=6)
+        return await execute()
+
+    with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, "execute", renew_once):
+        await service.release_cut_off_create_lock("exec-1", "pod-1", "cmd", CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
+    assert calls == 2 and await service.redis.get(key) is None
