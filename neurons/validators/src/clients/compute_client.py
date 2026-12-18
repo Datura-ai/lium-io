@@ -1796,6 +1796,14 @@ class ComputeClient:
                 continue
             try:
                 if not await redis_service.renting_in_progress(created.miner_hotkey, created.executor_id, pod_id):
+                    # The restart sweep queues a saved reboot answer even after a full
+                    # startup wipe. Keep its evidence until delivery retires the reboot.
+                    if (
+                        created.command_id and created.pod_id == pod_id
+                        and await redis_service.accepted_reboot(pod_id, created.command_id)
+                        and await redis_service.current_create_dispatch(pod_id) == created.command_id
+                    ):
+                        continue
                     # the pending flag expired or was wiped: the backend no longer waits on this create
                     await redis_service.remove_unacked_container_created(pod_id, message_json)
                     continue
@@ -2117,6 +2125,19 @@ class ComputeClient:
                 for other in pod_creates:
                     if other.create_id != create.create_id:
                         await self._retire_backend_create_record(pod_id, other.create_id)
+                if pod_id in unacked:
+                    try:
+                        saved = ContainerCreated.model_validate_json(unacked[pod_id])
+                    except pydantic.ValidationError:
+                        pass
+                    else:
+                        if (
+                            saved.command_id == command_id and saved.pod_id == pod_id
+                            and saved.executor_id == create.executor_id and saved.miner_hotkey == create.miner_hotkey
+                            and await redis_service.current_create_dispatch(pod_id) == command_id
+                        ):
+                            reports.append((saved, create))
+                            continue
                 cached = await redis_service.get_backend_command(command_id)
                 if cached and cached.responses:
                     try:

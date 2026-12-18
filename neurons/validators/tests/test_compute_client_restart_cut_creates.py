@@ -2627,3 +2627,22 @@ async def test_removing_a_sibling_keeps_the_rented_executor_key():
     await service.add_rented_pod(executor, "two", "pod_two", "miner-hk")
     await service.remove_rented_machine(executor, "pod_one")
     assert await service.rented_pod_executors() == {"two": {("miner-hk", "exec-1")}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_command", ["cmd-1", "older"])
+async def test_reboot_success_after_startup_wipes_pending_mark(saved_command):
+    service = _redis_service()
+    client = _client(service)
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    assert await client._accept_create_dispatch(reboot, 1)
+    saved = _success(saved_command)
+    await service.add_unacked_container_created("pod-1", saved.model_dump_json())
+    await client.fail_creates_cut_off_by_restart()
+    await client.resend_unacked_container_created()
+    [reply] = client.message_queue
+    if saved_command == reboot.command_id:
+        assert reply == saved
+        assert "pod-1" in await service.unacked_container_created()
+    else:
+        assert isinstance(reply, FailedContainerRequest)

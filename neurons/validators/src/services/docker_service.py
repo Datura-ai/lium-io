@@ -18218,6 +18218,15 @@ class DockerService:
 
             async def confirm_reset_stop() -> bool:
                 assert receipt is not None
+                # Even an empty outcome list records a confirmed stop of this command.
+                try:
+                    if await asyncio.wait_for(
+                        self.redis_service.get(f"reset_progress:{payload.command_id}"),
+                        timeout=_STOPPED_BY_RECOVERY_MARK_TIMEOUT_SEC,
+                    ) is not None:
+                        return True
+                except Exception:
+                    logger.warning("Reset progress unavailable, checking the host receipt")
                 try:
                     return await receipt.confirmed(runner)
                 except Exception:
@@ -18371,8 +18380,8 @@ class DockerService:
                     None,
                 )
                 # The original run may have removed its mark before stop confirmation.
-                recent_gpus = (pending or {}).get("gpu_uuids") or (payload.gpu_uuids if stopped else None)
-                if recent_gpus:
+                recent_gpus = (pending or {}).get("gpu_uuids") or payload.gpu_uuids
+                if stopped and recent_gpus:
                     await self.redis_service.mark_gpu_reset_recent(
                         payload.miner_hotkey, payload.executor_id, payload.pod_id, recent_gpus,
                         RECENT_RENTER_GPU_RESET_SECONDS,
