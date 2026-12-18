@@ -1284,7 +1284,7 @@ async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_f
 
 
 @pytest.mark.asyncio
-async def test_the_store_is_read_once_per_node_per_process_after_a_read_that_answers(context_factory, monkeypatch):
+async def test_the_store_is_read_on_every_check_and_an_unread_one_never_drops_a_held_miss(context_factory, monkeypatch):
     import redis.exceptions
 
     from helpers import FakeRedis, build_services
@@ -1311,8 +1311,15 @@ async def test_the_store_is_read_once_per_node_per_process_after_a_read_that_ans
     for _ in range(3):
         assert _reported(await check.run(context_factory(ssh=_ssh(helper_rc=4), services=services))) == []
 
-    # the failed read is retried by the next check; once one answers, memory is the store's copy
-    assert redis_.gets == 2
+    # DAH-8207: every check reads the store (a miss another process stored is seen on the node's next check)
+    assert redis_.gets == 4
+
+    # a miss held here stands when the store cannot be read
+    ctx = context_factory(ssh=_ssh(helper_rc=4), services=services)
+    key = (ctx.miner_hotkey, ctx.executor.uuid, ctx.executor.address, ctx.executor.ssh_port)
+    check._missing[key] = {"bridge": "br-0123456789ab", "legacy_bridges": [], "missing": ["br-0123456789ab"]}
+    redis_.fail_next = True
+    assert _reported(await check.run(ctx)) == _missing_codes()
 
 
 
@@ -2292,8 +2299,10 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)  # the "write" events prove it is used
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
     if outcome == "refused":
-        with pytest.raises(docker_service._RentalEgressRulesMissing):
+        with pytest.raises(docker_service._RentalEgressRulesMissing) as refused:
             await asyncio.wait_for(call, 5)
+        # DAH-8207: a confirmed read is attached for the node's hold
+        assert refused.value.read is not None
     elif outcome == "unread":
         with pytest.raises(docker_service.RentalEgressGuardRefused) as refused:
             await asyncio.wait_for(call, 5)
@@ -3339,3 +3348,37 @@ async def test_the_pre_start_read_back_passes_only_a_full_read_naming_the_pods_b
     _, error = await rental_egress_guard.read_back_rental_egress(SimpleNamespace(), "pod-network-id")
     assert error == expected
     assert seen["required"] == "pod-network-id"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capable", [True, False], ids=["executor-applies", "older-executor"])
+async def test_a_create_refused_on_a_confirmed_miss_keeps_the_node_off_the_rent_list_until_the_rules_read_back(
+    context_factory, monkeypatch, capable
+):
+    # DAH-8207: the create's confirmed miss is held as the guard's own, so the node's next cycle reports it (no probe
+    # hold, no score penalty), whichever process refused the create and after this guard already read the node; the
+    # guard's own write and read right after it never clear it, a clean read does
+    from helpers import build_services
+
+    if capable:
+        _capable(monkeypatch)
+    services = build_services()
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    check = RentalEgressGuardCheck(on_completion=False)
+    first = await check.run(context_factory(ssh=_ssh(helper_stdout=present), services=services))
+    ctx = context_factory(ssh=_ssh(), services=services)
+    key = (ctx.miner_hotkey, ctx.executor.uuid, ctx.executor.address, ctx.executor.ssh_port)
+    read = {"bridge": "br-0123456789ab", "legacy_bridges": [], "missing": ["br-0123456789ab"]}
+    await rental_egress_guard.hold_create_miss(services.redis, key, read)  # the create's process, not this guard's
+
+    # the executor's rules still missing; the guard's own repair (an older executor's write) would read clean after it
+    stdout = ["", "", present] if capable else ["", ""]
+    still_ssh = _ssh(helper_stdout=stdout)
+    still = await check.run(context_factory(ssh=still_ssh, services=services))
+    back = await check.run(context_factory(ssh=_ssh(helper_stdout=present), services=services))
+
+    assert [_reported(r) for r in (first, still, back)] == [[], _missing_codes(), []]
+    # the running rentals still get the validator's write while the node stays held
+    assert any("$IPT -F $NEW" in c for c in _helper_calls(still_ssh))
+    assert check._missing == {}
+    assert await services.redis.get(rental_egress_guard._missing_redis_key(key)) is None
