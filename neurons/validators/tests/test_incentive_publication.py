@@ -119,7 +119,7 @@ async def _publish_examples(service):
     await service.publish_machine_specs(unpriced[MINER], MINER, COLDKEY)
     early_unreachable_node = _machine(13, score=0, job_score=0, availability_errors=[{"reason_code": "EXECUTOR_UNREACHABLE_BY_MINER"}])
     ssh_only_node = _node(str(UUID(int=14)), score=0, job_score=0, gpu_count=0, gpu_model=None,
-                pod_ssh=[PodSshObservation(pod_id=str(UUID(int=15)), result="timeout")])
+                pod_ssh=[PodSshObservation(pod_id=str(UUID(int=15)), result="timeout", observed_at=SCORED_AT.replace(minute=1))])
     placeholder = _node(FAILED_MINER_EXECUTOR_UUID, score=0, job_score=0, gpu_count=0, gpu_model=None)
     await service.publish_machine_specs([early_unreachable_node], MINER, COLDKEY, is_whole_miner_batch=False, published_early=True)
     await service.publish_machine_specs([ssh_only_node], MINER, COLDKEY, is_whole_miner_batch=False)
@@ -255,3 +255,21 @@ async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeyp
             else:
                 assert "cleanup_rental_id" not in wire["pod_states"][0]
         assert service.cycle_published_availability == ({key: []} if receivers else {})
+
+
+@pytest.mark.asyncio
+async def test_the_spec_and_every_pod_states_chunk_of_one_check_carry_the_same_check_start(monkeypatch):
+    service = _publisher(monkeypatch)
+    started = datetime(2026, 9, 28, 0, 3, 17, tzinfo=UTC)
+    states = [
+        PodContainerState(pod_id=str(UUID(int=30 + index)), container_state="running", observed_at=SCORED_AT)
+        for index in range(3)
+    ]
+    node = _machine(1, pod_states=states, check_started_at=started)
+
+    await service.publish_machine_specs([node], MINER, COLDKEY)
+
+    sent = [call.args for call in service.redis_service.publish.await_args_list]
+    assert [channel for channel, _ in sent][0] == MACHINE_SPEC_CHANNEL
+    assert POD_STATES_CHANNEL in [channel for channel, _ in sent]
+    assert {data["check_started_at"] for _, data in sent} == {started.isoformat()}

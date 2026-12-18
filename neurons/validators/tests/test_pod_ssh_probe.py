@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import socket
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -42,6 +43,7 @@ from services import pod_ssh_probe
 
 SSH2 = b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13\r\n"
 JOB_BATCH_ID = "2026-09-25 10:15:00"
+OBSERVED_AT = datetime(2026, 9, 25, 10, 16, tzinfo=UTC)
 
 
 async def _serve(handler):
@@ -214,7 +216,8 @@ async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_whatever_its_
     fake, calls = _probe_with(
         {("198.51.100.2", 40200): ConnectOutcome(PodSshResult.REFUSED, errno.ECONNREFUSED)}
     )
-    with fake:
+    with fake, patch.object(pod_ssh_probe, "datetime") as clock:
+        clock.now.return_value = OBSERVED_AT
         observations = await probe_rented_pods(
             rented, timeout=1, concurrency=4, job_batch_id=JOB_BATCH_ID
         )
@@ -222,11 +225,11 @@ async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_whatever_its_
     assert sorted(calls) == [("198.51.100.1", 40100), ("198.51.100.1", 40101), ("198.51.100.2", 40200)]
     assert observations == {
         "e1": [
-            PodSshObservation(pod_id="p1", result=PodSshResult.BANNER, errno=None, fleet_ok=True),
-            PodSshObservation(pod_id="p2", result=PodSshResult.BANNER, errno=None, fleet_ok=True),
+            PodSshObservation(pod_id="p1", result=PodSshResult.BANNER, observed_at=OBSERVED_AT),
+            PodSshObservation(pod_id="p2", result=PodSshResult.BANNER, observed_at=OBSERVED_AT),
         ],
         "e2": [
-            PodSshObservation(pod_id="p4", result=PodSshResult.REFUSED, errno=111, fleet_ok=True)
+            PodSshObservation(pod_id="p4", result=PodSshResult.REFUSED, errno=111, observed_at=OBSERVED_AT)
         ],
     }
 
@@ -379,6 +382,34 @@ def test_a_node_that_left_the_rented_list_gets_nothing():
 
 
 @pytest.mark.asyncio
+async def test_a_later_node_check_preserves_each_pods_ssh_observation_time():
+    rented = _rented({"E1": [_pod("p1"), _pod("p2", ssh_port=40101)]})
+    result = _result("e1")
+    result.check_started_at = OBSERVED_AT.replace(minute=19)
+    result.host_runtime_fault = True
+    service = MachineSpecPublisher(AsyncMock())
+
+    async def answer(host, port, timeout):
+        clock.now.return_value = OBSERVED_AT if port == 40100 else OBSERVED_AT.replace(minute=18)
+        return ConnectOutcome(PodSshResult.BANNER)
+
+    with patch.object(pod_ssh_probe, "datetime") as clock, patch.object(
+        pod_ssh_probe, "tcp_connect_fault", new=answer
+    ):
+        observations = await probe_rented_pods(rented, timeout=1, concurrency=1, job_batch_id=JOB_BATCH_ID)
+    attach_pod_ssh({"hk": [result]}, observations)
+    with patch("services.machine_spec_publisher.settings.DRY_RUN", False):
+        await service.publish_machine_specs([result], "hk", "ck")
+
+    payload = service.redis_service.publish.call_args.args[1]
+    assert payload["check_started_at"] == result.check_started_at.isoformat()
+    assert [obs["observed_at"] for obs in payload["pod_ssh"]] == [
+        "2026-09-25T10:16:00Z",
+        "2026-09-25T10:18:00Z",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_the_published_spec_carries_the_observations_and_the_backend_reads_them():
 
     result = pod_ssh_only_results(
@@ -403,7 +434,7 @@ async def test_the_published_spec_carries_the_observations_and_the_backend_reads
 
     (_channel, payload), _ = service.redis_service.publish.call_args
     assert payload["pod_ssh"] == [
-        {"pod_id": "p2", "result": "refused", "errno": 111, "fleet_ok": False}
+        {"pod_id": "p2", "result": "refused", "errno": 111, "fleet_ok": False, "observed_at": None}
     ]
     assert payload["batch_total"] is None and payload["scored_at"] is None
     spec = ExecutorSpecRequest(

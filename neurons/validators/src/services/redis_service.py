@@ -225,7 +225,35 @@ CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
 # One key per recommended image ref: the target judged against (ref, plus digest when known) and when it
 # became current. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
 CACHED_TEMPLATE_TARGET_SINCE_PREFIX = "cached_template_target_since"
-# The default image refs of the last job cycle: a ref that leaves the list loses its target_since key.
+# kept while the image is a default: cycle setup renews it every cycle
+CACHED_TEMPLATE_TARGET_TTL_SECONDS = 30 * 24 * 3600
+
+
+class TargetSince(NamedTuple):
+    since: float
+    target: str
+    # when the registry was read for `target`: a write from an older read never replaces it
+    observed_at: float
+
+
+def _parse_target_since(raw: bytes | str | None) -> TargetSince | None:
+    parts = (raw.decode() if isinstance(raw, bytes) else raw or "").split(" ")
+    try:
+        if len(parts) == 2:  # written before observed_at was kept
+            return TargetSince(float(parts[0]), parts[1], 0.0)
+        if len(parts) == 3:
+            return TargetSince(float(parts[0]), parts[1], float(parts[2]))
+    except ValueError:
+        pass
+    return None
+
+
+def is_same_switch_target(image_ref: str, held: str, target: str) -> bool:
+    """One image: equal targets, or the same tag judged once without a digest (the registry did not answer)."""
+    return held == target or image_ref in (held, target) and held.startswith(image_ref) and target.startswith(image_ref)
+
+
+# The default image refs of the last job cycle: a change of the list resets every target_since key.
 CACHED_TEMPLATE_DEFAULT_REFS_KEY = "cached_template_default_refs"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
@@ -991,34 +1019,55 @@ class RedisService:
         """
         return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}", now, ttl_seconds)
 
-    async def target_current_since(self, image_ref: str, target: str, now: float, ttl_seconds: int) -> float:
-        """When `target` last became the recommended image this validator judges `image_ref` against (epoch s).
+    async def target_current_since(
+        self, image_ref: str, target: str, now: float, ttl_seconds: int, observed_at: float | None = None
+    ) -> float:
+        """When `target` became the recommended image this validator judges `image_ref` against (epoch s).
 
-        A tag moved away and back is current again from its return, not from its first sighting. Each read renews
-        the key, so a target stays current for as long as it is judged against.
+        Cycle setup calls it once per image with the cycle's registry snapshot (`observed_at` = when that was
+        read); a check calls it only for a missing key or a change it read from the registry mid-cycle. A tag
+        moved away and back is current again from its return. A target read before the held one never replaces
+        it: that caller gets `now`, so a check judged on older data is pending, never zeroed. WATCH makes the
+        read and the write one step; no network call runs inside it.
         """
+        observed_at = now if observed_at is None else observed_at
         key = f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"
-        async with self.lock:
-            raw = await self.redis.get(key)
-            since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
-            try:
-                since = float(since_text) if held == target else now
-            except ValueError:
-                since = now
-            await self.redis.set(key, f"{since!r} {target}", ex=ttl_seconds)
-        return since
+        while True:
+            async with self.redis.pipeline(transaction=True) as pipe:
+                await pipe.watch(key)
+                held = _parse_target_since(await pipe.get(key))
+                if held is not None and is_same_switch_target(image_ref, held.target, target):
+                    since = held.since
+                    stored = held.target if "@" in held.target else target
+                    if stored == held.target and observed_at <= held.observed_at:
+                        return since
+                    observed_at = max(observed_at, held.observed_at)
+                elif held is not None and held.observed_at > observed_at:
+                    return now
+                else:
+                    since, stored = now, target
+                pipe.multi()
+                pipe.set(key, f"{since!r} {stored} {observed_at!r}", ex=ttl_seconds)
+                try:
+                    await pipe.execute()
+                except redis.exceptions.WatchError:
+                    continue
+                return since
+
+    async def held_target_since(self, image_ref: str) -> TargetSince | None:
+        """The target the switch window of `image_ref` runs for, and when it started; a plain read."""
+        return _parse_target_since(await self.redis.get(f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"))
 
     async def note_default_image_refs(self, refs: Iterable[str]) -> None:
-        """Record this cycle's default image refs; a ref no longer among them loses its target_since key, so
-        when the default moves back to it, it is current again from its return and gets a new window."""
+        """Record this cycle's default image refs. When the list changes, every ref loses its target_since key and
+        gets a new window: a ref that left can return, and nodes that recommended it now get another default."""
         current = set(refs)
         if not current:
             return
         async with self.lock:
             previous = {r.decode() if isinstance(r, bytes) else r for r in await self.redis.smembers(CACHED_TEMPLATE_DEFAULT_REFS_KEY)}
             async with self.redis.pipeline(transaction=True) as pipe:
-                # a ref that joins a recorded list was away too: its key can be from before the list was kept
-                for ref in (previous ^ current) if previous else ():
+                for ref in (previous | current) if previous and previous != current else ():
                     pipe.delete(f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{ref}")
                 pipe.delete(CACHED_TEMPLATE_DEFAULT_REFS_KEY)
                 pipe.sadd(CACHED_TEMPLATE_DEFAULT_REFS_KEY, *current)

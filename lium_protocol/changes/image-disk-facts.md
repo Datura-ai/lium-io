@@ -1,0 +1,2 @@
+minor
+`ContainerCreated.image_layers` and `ContainerCreated.image_size_bytes` (optional), the same two on `FailedContainerRequest`: the pulled image's layer count and its size on the node's image store, as the validator read them sizing a flatten on a Sysbox full-node rental (sent on a refused create too). None when not read and from older validators. The backend keeps them per image reference so placement leaves room for the one-layer copy a many-layer image needs.

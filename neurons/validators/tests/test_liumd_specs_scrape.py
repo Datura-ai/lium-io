@@ -210,31 +210,26 @@ async def test_the_raw_a10_name_survives_for_the_native_challenge(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_provider_reported_port_grace_marker_is_dropped(monkeypatch):
-    # DAH-3698: the marker is PortConnectivityCheck's; a provider-sent one would bypass the split-remainder port gate
+@pytest.mark.parametrize(
+    "forged",
+    [
+        # DAH-3698: PortConnectivityCheck's marker; a provider-sent one would bypass the split-remainder port gate
+        {"port_verify_first_miss": True},
+        # the validator's own kernel read: a document that carries it would stand in when that read fails or is skipped
+        {"kernel_gpu_uuids": ["GPU-forged"], "kernel_gpu_uuids_last_seen": ["GPU-forged"]},
+        # the disk check's split sizing must not reach the listing from the provider
+        {"split_disk": {"listable_split_count": 8}},
+    ],
+)
+async def test_a_provider_reported_validator_owned_key_is_dropped(monkeypatch, forged):
     _liumd_on(monkeypatch)
-    specs = {**copy.deepcopy(LIUMD_SPECS), "port_verify_first_miss": True}
-    _start_reading(monkeypatch, _answer(specs))
+    _start_reading(monkeypatch, _answer({**copy.deepcopy(LIUMD_SPECS), **forged}))
     runner = DummySSHCommandRunner(result=make_command_result(success=False))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 
     assert result.passed is True
-    assert "port_verify_first_miss" not in result.updates["state"].specs
-
-
-@pytest.mark.asyncio
-async def test_a_provider_reported_split_disk_is_dropped(monkeypatch):
-    # the split disk sizing is the disk check's; a provider-sent one must not reach the listing
-    _liumd_on(monkeypatch)
-    specs = {**copy.deepcopy(LIUMD_SPECS), "split_disk": {"listable_split_count": 8}}
-    _start_reading(monkeypatch, _answer(specs))
-    runner = DummySSHCommandRunner(result=make_command_result(success=False))
-
-    result = await MachineSpecScrapeCheck().run(_ctx(runner))
-
-    assert result.passed is True
-    assert "split_disk" not in result.updates["state"].specs
+    assert not forged.keys() & result.updates["state"].specs.keys()
 
 
 @pytest.mark.asyncio
@@ -477,6 +472,11 @@ def test_normalization_keeps_the_cache_bytes_liumd_counted_as_free():
     normalized = normalize_liumd_specs(raw)
 
     assert normalized["hard_disk"] == {"engy_cache_released_gb": 1561, "dphn_cache_released_gb": 590}
+
+
+def test_the_storage_driver_reaches_the_backend_under_its_model_name():
+    # the backend sizes a many-layer image's one-layer copy by it: twice the image on the containerd store
+    assert normalize_liumd_specs({"data_store_driver": "overlayfs"}) == {"docker_storage_driver": "overlayfs"}
 
 
 def test_normalization_keeps_what_each_volume_stores_beside_its_host_held_size():
