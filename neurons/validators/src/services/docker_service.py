@@ -188,6 +188,7 @@ from services.host_pid_max import (
     pid_max_refused,
 )
 from services.image_flatten import (
+    FLATTENED_IMAGE_REPO,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
     FLATTEN_SIZING_SLACK_BYTES,
     FlattenLockTimedOut,
@@ -2801,6 +2802,21 @@ class _EditSwap:
                 )
             )
 
+    async def _legacy_image_matches(self, pod_id: str, run_image: str, request_image: str) -> bool:
+        """Before request labels, a build reused its pod tag and a flatten named its source image ID."""
+        tag, _, build_hash = request_image.partition("#build-sha256:")
+        flattened = run_image.startswith(f"{FLATTENED_IMAGE_REPO}:")
+        if not flattened and not (build_hash and run_image == tag == DockerService._custom_build_image_tag(pod_id)):
+            return False
+        current = await self._run("/usr/bin/docker image inspect -f '{{.Id}}' -- " + shlex.quote(tag))
+        image_id = (current.stdout or "").strip()
+        if current.exit_status != 0 or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            return False
+        if flattened:
+            return run_image == f"{FLATTENED_IMAGE_REPO}:{image_id.removeprefix('sha256:')}"
+        original = await self._run("/usr/bin/docker container inspect -f '{{.Image}}' -- " + shlex.quote(self.parked_id))
+        return original.exit_status == 0 and (original.stdout or "").strip() == image_id
+
     async def commit_parked(
         self, pod_id: str, request_image: str, docker_root_dir: str, pod_gpu_uuids: Iterable[str] = (),
         *, storage_limit_gb: int | None
@@ -2854,9 +2870,14 @@ class _EditSwap:
             free = await df_available_bytes(self.ssh_client, docker_root_dir)
         except Exception as exc:
             raise refused(f"the pod's container could not be checked: {exc!r}") from exc
-        # a container from before the label ran from the requested tag itself; a flattened or committed one never does
         started_from = labelled or run_image
-        if started_from != request_image:
+        try:
+            matches = started_from == request_image or (
+                not labelled and await self._legacy_image_matches(pod_id, run_image, request_image)
+            )
+        except Exception as exc:
+            raise refused("the original image identity could not be checked") from exc
+        if not matches:
             raise refused(f"the pod's container was started from another image than the one requested ({started_from!r})")
         if free < needed:
             raise refused(f"the node has {free} bytes free, the commit and the neighbours' grants need {needed}")

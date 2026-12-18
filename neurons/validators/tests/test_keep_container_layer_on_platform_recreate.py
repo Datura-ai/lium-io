@@ -536,6 +536,41 @@ async def test_commit_times_only_the_size_reads_it_runs(svc, monkeypatch, limit)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("custom", [True, False], ids=["custom", "flattened"])
+@pytest.mark.parametrize("same", [True, False], ids=["same", "changed"])
+async def test_unlabelled_recreate_requires_the_original_image_id(svc, monkeypatch, custom, same):
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
+    old_id = "a" * 64
+    run_image = f"lium-flattened:{old_id}"
+    if custom:
+        payload.dockerfile_content = "FROM scratch"
+        payload.docker_image = run_image = svc._custom_build_image_tag(payload.pod_id)
+        monkeypatch.setattr(svc, "_custom_build_image", AsyncMock(return_value=(True, None, None)))
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, labelled="", run_image=run_image, cards="GPU-old,")
+    answer = ssh.run.side_effect
+
+    def inspect(cmd, *args, **kwargs):
+        if cmd.startswith("/usr/bin/docker image inspect -f '{{.Id}}' -- "):
+            assert cmd.endswith(payload.docker_image)
+            return _ssh_result(stdout="sha256:" + (old_id if same else "b" * 64))
+        if cmd.startswith("/usr/bin/docker container inspect -f '{{.Image}}' -- "):
+            return _ssh_result(stdout="sha256:" + old_id)
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = inspect
+    if not same:
+        result = await _refused(svc, monkeypatch, payload, ssh)
+        assert "another image" in result.detail
+        return
+    _patch_happy(svc, monkeypatch, ssh)
+    assert isinstance(await _run(svc, payload), ContainerCreated)
+    assert len(_docker(ssh.commands, "commit")) == 1
+    spec = svc._run_rental_docker_create_with_port_retry.await_args.kwargs["run_spec"]
+    assert spec.labels["io.lium.request_image"] == docker_service_module._request_image_label(payload)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["dockerfile", "context", "legacy", "same"])
 async def test_custom_build_recreate_checks_build_inputs_not_just_the_pod_tag(svc, monkeypatch, change):
     payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20, dockerfile_content="FROM scratch", build_context_sha256="a" * 64)
