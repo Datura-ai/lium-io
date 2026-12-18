@@ -6,7 +6,7 @@ The validator↔backend wire, once. Pydantic v2 models for:
 - `lium_protocol.backend_to_validator` — every message the backend sends down that socket (`BackendMessageType`, 20 types: container lifecycle (with the identity-checked delete on a node a moved pod left), ssh keys, backups, Jupyter, the estimate request, the staging-only forced cycle, the one-node recheck), plus the three typeless replies it sends there (`SOCKET_REPLIES`: `Response`, `RentedMachineResponse`, `RevenuePerGpuTypeResponse` — no `message_type`, told apart by the request the validator is waiting for).
 - `lium_protocol.http` — the bodies of the backend HTTP API the validator reads between cycles (`HTTP_MODELS`, 10 bodies).
 
-No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.23.0`) is semver over the wire.
+No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.24.0`) is semver over the wire.
 
 ## Using it
 
@@ -105,6 +105,7 @@ To undo every unreleased wire change at once, `git revert` is enough: a PR that 
 - `2.21.0` — PodGpuResetResult.stopped_by_reset: true when this reset's own docker stop succeeded, including a reset refused after the stop and before any GPU was reset; false for a container found already stopped.
 - `2.22.0` — `ExecutorSpecRequest.sysbox_daemon_down` (optional): the machine scrape of a rented node saw its Sysbox daemons down (the sysbox-runc test refused by sysbox-fs or sysbox-mgr), while `sysbox_runtime` keeps the node's last verified value and the report can still pass. Separate from `host_runtime_fault`, so no billing, refund or penalty read sees it. An older backend ignores the key; an older validator never sends it.
 - `2.23.0` — Add optional cleanup targets to RentedExecutorsResponse, cleanup permissions to PodRentalActiveResponse and cleanup_rental_id to PodContainerState.
+- `2.24.0` — `ContainerCreated.image_layers` and `ContainerCreated.image_size_bytes` (optional), the same two on `FailedContainerRequest`: the pulled image's layer count and its size on the node's image store, as the validator read them sizing a flatten on a Sysbox full-node rental (sent on a refused create too). None when not read and from older validators. The backend keeps them per image reference so placement leaves room for the one-layer copy a many-layer image needs. `ExecutorSpecRequest.kernel_gpu_uuids_read` (optional): the GPU UUIDs the validator's own kernel read (/proc/driver/nvidia) found for the node this cycle, set only from that read and never copied from `specs`. None when no read was made or it failed, or from an older validator. `PodSshObservation.observed_at` (optional) records when the validator finished each pod's SSH probe in UTC. Older validators omit it. `PodStatesReport.check_started_at` (optional): the same node check start the cycle's `ExecutorSpecRequest.check_started_at` carries, so both reports of one check date the pods the same. None from an older validator.
 - `1.0.0` — first release.
 
 ## Tests
