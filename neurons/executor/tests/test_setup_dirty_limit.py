@@ -66,6 +66,10 @@ def disk_limit(root: Path) -> tuple[int, int]:
     )
 
 
+# the one place the node limit is set: XFS with a kernel older than 6.16, from the second release step
+OLD_XFS = {"fs": "xfs", "kernel": "6.8.0-155-generic", "release_step": 2}
+
+
 def run(
     root: Path,
     *,
@@ -77,6 +81,7 @@ def run(
     volume_mounts: str | None = "",
     docker_root: str = "/var/lib/docker",
     path: str | None = None,
+    release_step: int = 1,
 ) -> subprocess.CompletedProcess[str]:
     env = {
             **os.environ,
@@ -87,6 +92,7 @@ def run(
             "DIRTY_LIMIT_MB_S": str(mb_per_s),
             "DIRTY_LIMIT_DEV": dev,
             "DIRTY_LIMIT_HOST_ID": host_id,
+            "DIRTY_LIMIT_RELEASE_STEP": str(release_step),
     }
     if volume_mounts is not None:
         env["DIRTY_LIMIT_VOLUME_MOUNTS"] = volume_mounts
@@ -128,11 +134,24 @@ def test_a_kernel_older_than_6_16_is_not_touched_in_the_first_step(root: Path, f
     assert "older than 6.16" in completed.stdout
 
 
-def test_another_filesystem_gets_the_node_limit_only(root: Path) -> None:
-    run(root, fs="btrfs", kernel="7.0.0-1021-aws")
+@pytest.mark.parametrize("fs", ["btrfs", "zfs"])
+def test_another_filesystem_keeps_the_host_setting(root: Path, fs: str) -> None:
+    # on btrfs the node limit did not shorten the Docker wait (AWS 18 Dec 2026: 113 s with and without it)
+    completed = run(root, fs=fs)
 
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert node_limit(root) == (0, 0)
+    assert disk_limit(root) == (0, 300 * GB)
+    assert f"file system {fs}: no limit here" in completed.stdout
+
+
+def test_the_second_step_gives_an_older_kernel_the_disk_limit_on_ext4_and_the_node_limit_on_xfs(root: Path) -> None:
+    run(root, kernel="6.8.0-155-generic", release_step=2)
+    assert disk_limit(root) == (1, 2 * GB)
+    assert node_limit(root) == (0, 0)
+
+    run(root, **OLD_XFS)
     assert node_limit(root) == (10 * GB, 5 * GB)
-    assert disk_limit(root)[0] == 0
 
 
 @pytest.mark.parametrize(
@@ -158,7 +177,7 @@ def test_limits_are_kept_between_their_floors_and_ceilings(
     run(root, mb_per_s=mb_per_s)
     assert disk_limit(root)[1] == disk
 
-    run(root, mb_per_s=mb_per_s, fs="btrfs")
+    run(root, mb_per_s=mb_per_s, **OLD_XFS)
     assert node_limit(root)[0] == node
 
 
@@ -171,14 +190,14 @@ def test_a_lower_limit_that_the_provider_set_is_kept(root: Path) -> None:
     run(root, mb_per_s=1000)
     assert disk_limit(root) == (1, 512 * MB)
 
-    run(root, mb_per_s=1000, fs="btrfs")
+    run(root, mb_per_s=1000, **OLD_XFS)
     assert node_limit(root) == (4 * GB, 1 * GB)
 
 
 def test_a_higher_limit_that_the_provider_set_is_lowered(root: Path) -> None:
     (root / "proc/sys/vm/dirty_bytes").write_text(f"{100 * GB}\n")
 
-    run(root, mb_per_s=1000, fs="btrfs")
+    run(root, mb_per_s=1000, **OLD_XFS)
 
     assert node_limit(root) == (10 * GB, 5 * GB)
 
@@ -189,30 +208,31 @@ def test_a_low_ratio_that_the_provider_set_is_kept(root: Path) -> None:
         "2\n"
     )  # 2 % of 64 GB is less than the 6.4 GB target
 
-    run(root, mb_per_s=1000, fs="btrfs")
+    run(root, mb_per_s=1000, **OLD_XFS)
 
     assert node_limit(root) == (0, 0)
 
 
 def test_our_own_limit_from_an_earlier_start_is_replaced(root: Path) -> None:
     run(root, mb_per_s=100)
-    run(root, mb_per_s=100, fs="btrfs")
+    run(root, mb_per_s=100, **OLD_XFS)
     assert disk_limit(root) == (1, 256 * MB)
     assert node_limit(root)[0] == 1 * GB
 
     run(root, mb_per_s=1000)
-    run(root, mb_per_s=1000, fs="btrfs")
+    run(root, mb_per_s=1000, **OLD_XFS)
 
     assert node_limit(root) == (10 * GB, 5 * GB)
     assert disk_limit(root) == (1, 2 * GB)
 
 
-def test_a_device_without_a_bdi_gets_the_node_limit_only(root: Path) -> None:
+def test_a_device_without_a_bdi_keeps_the_host_setting(root: Path) -> None:
     completed = run(root, dev="0:42")  # btrfs, zfs, overlay: an anonymous device
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert node_limit(root)[0] == 10 * GB
-    assert disk_limit(root)[0] == 0
+    assert node_limit(root) == (0, 0)
+    assert disk_limit(root) == (0, 300 * GB)
+    assert "no writeback setting" in completed.stdout
 
 
 def test_a_host_in_a_later_group_is_not_touched(root: Path) -> None:
@@ -235,8 +255,8 @@ def test_a_kept_provider_limit_stays_kept_on_the_next_start(root: Path) -> None:
     set_ram_gb(root, 64)
     (root / "proc/sys/vm/dirty_ratio").write_text("2\n")
 
-    run(root, mb_per_s=1000, fs="btrfs")
-    run(root, mb_per_s=1000, fs="btrfs")
+    run(root, mb_per_s=1000, **OLD_XFS)
+    run(root, mb_per_s=1000, **OLD_XFS)
 
     assert node_limit(root) == (0, 0)
 

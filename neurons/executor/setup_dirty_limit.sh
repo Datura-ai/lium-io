@@ -8,8 +8,11 @@
 #   per-disk: strict_limit + max_bytes on the Docker-root disk = 2 s of disk speed, 256 MB .. min(2 GB, node / 2).
 #             Only on ext4, or on XFS with kernel 6.16+: on Ubuntu 6.8 + XFS it stops writes.
 #   node:     vm.dirty_bytes = 10 s of disk speed, 1 GB .. min(10 % of RAM, 32 GB); background = half.
-#             Only where the per-disk limit cannot be set: it also slows pod volume writes 3x,
-#             and Docker does not wait for those (direct-I/O loop volumes).
+#             Only on XFS with a kernel older than 6.16 (second step of the release), or when the per-disk
+#             write fails: it also slows pod volume writes 3x, and Docker does not wait for those
+#             (direct-I/O loop volumes).
+# Other file systems (btrfs, ZFS) and devices without a writeback setting keep the host setting: on btrfs
+# the node limit did not shorten the Docker wait (113 s with and without it).
 # A node with a rental on a folder volume is skipped until that rental ends: its saves go to the Docker disk.
 # A lower limit that the provider set is kept. The values reset at reboot; the executor sets them again at start.
 #
@@ -23,6 +26,8 @@ MB=1000000
 # Release in steps: each host is in one of 8 groups by its machine id; groups 0..ALLOWED_GROUP get the limit
 # (the same sha256 split as the validator's Sysbox upgrade). -1 = no host, 7 = each host.
 ALLOWED_GROUP=0
+# 1 = only kernel 6.16+, where the limit removes the Docker wait in full; 2 = the older kernels too.
+RELEASE_STEP=${DIRTY_LIMIT_RELEASE_STEP:-1}
 
 log() { echo "[dirty-limit] $*"; }
 clamp() { local value=$1 floor=$2 ceiling=$3; [ "$value" -gt "$ceiling" ] && value=$ceiling; [ "$value" -lt "$floor" ] && value=$floor; echo "$value"; }
@@ -69,10 +74,8 @@ if [ "$group" -gt "$ALLOWED_GROUP" ]; then
     log "host group $group is not in the release yet (groups 0..$ALLOWED_GROUP); host setting kept"
     exit 0
 fi
-# First step of the release: only kernel 6.16+, where the limit removes the Docker wait in full.
-# The second step removes this check; the rules for the older kernels below are ready for it.
 kernel=${DIRTY_LIMIT_KERNEL:-$(uname -r)}
-if ! kernel_at_least_6_16 "$kernel"; then
+if [ "$RELEASE_STEP" = 1 ] && ! kernel_at_least_6_16 "$kernel"; then
     log "kernel $kernel is older than 6.16: not in the first step of the release; host setting kept"
     exit 0
 fi
@@ -96,6 +99,9 @@ docker_root=${DIRTY_LIMIT_DOCKER_ROOT:-$(docker info --format '{{.DockerRootDir}
 [ -n "$docker_root" ] || { log "cannot read the Docker root; host setting kept"; exit 1; }
 fs=${DIRTY_LIMIT_FS:-$(stat -f -c %T "$HOST$docker_root" 2>/dev/null)}
 dev=${DIRTY_LIMIT_DEV:-$(device_of "$HOST$docker_root" 2>/dev/null)}
+bdi=$(bdi_of "$dev")
+case "$fs" in ext2/ext3|ext4|xfs) ;; *) log "file system $fs: no limit here; host setting kept"; exit 0 ;; esac
+[ -n "$bdi" ] || { log "device $dev has no writeback setting: no limit here; host setting kept"; exit 0; }
 mb_per_s=${DIRTY_LIMIT_MB_S:-$(measure_mb_per_s "$HOST$docker_root")}
 
 node_mb=$(clamp $((mb_per_s * 10)) 1000 "$(min $((ram_bytes / MB / 10)) 32000)")
@@ -104,15 +110,9 @@ read -r node_ours disk_ours 2>/dev/null < "$MARK"
 
 node_written=${node_ours:--} disk_written=${disk_ours:--}
 
-# per-disk limit: only where it is safe, and not over a stricter one the provider set
+# per-disk limit: not on XFS with an older kernel (it stops writes there), and not over a stricter one the provider set
 disk_target=0
-bdi=$(bdi_of "$dev")
-case "$fs" in
-    ext2/ext3|ext4) safe=1 ;;
-    xfs) kernel_at_least_6_16 "$kernel" && safe=1 || safe=0 ;;
-    *) safe=0 ;;
-esac
-if [ "$safe" = 1 ] && [ -n "$bdi" ]; then
+if [ "$fs" != xfs ] || kernel_at_least_6_16 "$kernel"; then
     disk_target=$((disk_mb * MB))
     strict_now=$(cat "$bdi/strict_limit") max_now=$(cat "$bdi/max_bytes")
     if [ "$strict_now" = 1 ] && ! near_ours "$max_now" "${disk_ours:-}" && [ "$max_now" -le "$disk_target" ]; then
