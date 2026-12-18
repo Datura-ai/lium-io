@@ -621,6 +621,7 @@ class RestoreContainerRequest(ContainerBaseRequest):
     repository_password: str | None = Field(default=None, repr=False)
     snapshot_id: str | None = None
     legacy_object_size_bytes: int | None = None
+    restore_needed_bytes: int | None = None  # DAH-7716: the executor checks the volume's free space against it
     failure_timeout_seconds: int = Field(default=600, gt=0)
     recovery: bool = False  # reconnect re-dispatch: the restore may already be running, so never report it failed
 

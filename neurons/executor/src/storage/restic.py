@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -80,6 +81,8 @@ _WRITE_HELPER_SPEC = (
 # does for encrypted pods, restic gets a private mount namespace where tmpfs covers /proc and the spec directory, so no
 # path in its view reaches a secret; CAP_SYS_ADMIN leaves the bounding set first, so restic cannot unmount them.
 HELPER_HIDDEN_PATHS = ("/proc", HELPER_SPEC_DIR)
+# DAH-7716: the free bytes of the path in argv[1], printed for the restore's size check
+_FREE_BYTES_SOURCE = "import os, sys; s = os.statvfs(sys.argv[1]); print(s.f_bavail * s.f_frsize)"
 _HIDE_HELPER_SECRETS = r"""
 import ctypes, os, sys
 CLONE_NEWNS, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 0x00020000, 2, 4, 8, 16384, 1 << 18
@@ -623,6 +626,7 @@ class ResticStorageRunner:
         snapshot_id = self._operation.snapshot_id
         if not snapshot_id:
             raise ResticOperationError("restore requires a snapshot ID")
+        self._refuse_restore_larger_than_free_space()
         command, cwd = self._restore_execution_command(snapshot_id)
         exit_code, summary = self._stream_command(command, cwd)
         if exit_code == SIGKILL_EXIT:
@@ -647,6 +651,37 @@ class ResticStorageRunner:
             raise ResticOperationError(f"restic restore failed with exit {exit_code}")
         self._events.stage("FINALIZING")
         return ResticResult("COMPLETED", OperationResultQuality.FULL, snapshot_id, exit_code)
+
+    def _refuse_restore_larger_than_free_space(self) -> None:
+        """DAH-7716: an online restore writes a full copy into a new or empty folder, so it fails up front when the
+        volume's free space, read here at restore time, is below what the backend says it needs. Otherwise it would
+        fill the volume partway and stop with only restic's exit code."""
+        needed = self._operation.restore_needed_bytes
+        if not needed:
+            return
+        if isinstance(self._workspace, LocalWorkspace):
+            try:
+                stats = os.statvfs(self._volume_root())
+            except OSError:
+                return  # unreadable: restic's own error stays the report, as before
+            free = stats.f_bavail * stats.f_frsize
+        else:
+            # the gocryptfs mount answers only the rental's user namespace, so it is read from there, as restic is
+            volume_path = self._operation.workspace.volume_path.relative_to("/")
+            mount = str(PurePosixPath("/proc", str(self._workspace.pid), "root") / volume_path)
+            command = ["/usr/local/bin/python3", "-I", "-S", "-c", _FREE_BYTES_SOURCE, mount]
+            try:
+                read = subprocess.run(self._nsenter_command(command), capture_output=True, text=True, timeout=60)
+                free = int(read.stdout) if read.returncode == 0 else None
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                free = None
+            if free is None:
+                return
+        if needed > free:
+            raise ResticOperationError(
+                f"the restore needs {math.ceil(needed / 1024**3)} GB but the volume has "
+                f"{free // 1024**3} GB free; free space on the volume or restore into a larger one"
+            )
 
     def _restore_legacy_archive(self) -> ResticResult:
         object_key = self._operation.legacy_object_key

@@ -6542,6 +6542,18 @@
           "title": "Restore Log Id",
           "type": "string"
         },
+        "restore_needed_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Restore Needed Bytes"
+        },
         "restore_path": {
           "title": "Restore Path",
           "type": "string"
