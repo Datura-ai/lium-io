@@ -8,7 +8,7 @@ import math
 import re
 import shlex
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal, NamedTuple
 
 import aiohttp
@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 # into a fleet-wide manifest_unknown. Unqualified `docker.io`, so dockerd sends it through
 # the registry-mirrors in daemon.json first, the way it sends a renter's template image.
 REGISTRY_PULL_IMAGE = "docker.io/library/hello-world@sha256:5e23090353324d887c48ad5e5c56d294eab81588df9605b07d1afe895f9cc8f8"
+# Renters pull from GitHub's registry too, and a host whose DNS or proxy intercepts ghcr.io (answering it with another
+# site's certificate) still pulls from Docker Hub. containerd's busybox 1.36 index, pinned by digest (linux/amd64:
+# one 2.6 MB layer)
+GHCR_PULL_IMAGE = "ghcr.io/containerd/busybox@sha256:7b3ccabffc97de872a30dfd234fd972a66d247c8cfc69b0550f276481852627c"
 # a healthy pull of this image takes 1-4 s. Behind a mirror whose DNS lookups time out, dockerd waits out
 # the lookup before each registry request and then falls back to Docker Hub: measured 51 s and over 60 s
 # on two runs of the same setup, so a 60 s bound would pass the broken mirror about half the time
@@ -43,19 +47,33 @@ _REDIS_PREFIX = "registry_pull_probe"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
 _TAIL_CHARS = 600
 
-# the validator's own reading of Docker Hub, taken before a failed pull counts: if the validator cannot reach
-# it either, the node's failure says nothing about the node. One fetch per window, shared by every node
-DOCKER_HUB_CONTROL_URL = "https://registry-1.docker.io/v2/"
-# /v2/ answers 401 to an anonymous client and 200 to an authenticated one; anything else is not a working hub
-_HUB_REACHABLE_STATUSES = frozenset({200, 401})
+
+# Cache by manifest URL, so neither a registry root nor an older image can vouch for a new digest.
+def _manifest_url(image: str, registry: str) -> str:
+    repository, digest = image.split("/", 1)[1].split("@")
+    return f"https://{registry}/v2/{repository}/manifests/{digest}"
+
+
+DOCKER_HUB_CONTROL_URL = _manifest_url(REGISTRY_PULL_IMAGE, "registry-1.docker.io")
+GHCR_CONTROL_URL = _manifest_url(GHCR_PULL_IMAGE, "ghcr.io")
+REGISTRY_PULL_CONTROLS = {
+    REGISTRY_PULL_IMAGE: DOCKER_HUB_CONTROL_URL,
+    GHCR_PULL_IMAGE: GHCR_CONTROL_URL,
+}
+_PUBLIC_REGISTRIES = {
+    DOCKER_HUB_CONTROL_URL: ("https://auth.docker.io/token", "registry.docker.io"),
+    GHCR_CONTROL_URL: ("https://ghcr.io/token", "ghcr.io"),
+}
+_INDEX_ACCEPT = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 _HUB_CONTROL_TIMEOUT_SECONDS = 10
 _HUB_CONTROL_KEY = "registry_pull_hub_control"
 HUB_CONTROL_TTL_SECONDS = 5 * 60
 # the control's Redis read, fetch and write run under this lock, so one fetch comes out per window
 _HUB_CONTROL_LOCK = asyncio.Lock()
 
-# why a failed pull did not count
-NoVerdict = Literal["docker_hub_down"]
+# why a failed pull did not count: the validator cannot reach that registry either
+NoVerdict = Literal["registry_down"]
+
 
 # POSIX sh, run by the executor container's docker CLI against the host's dockerd, so the pull takes the
 # node's configured registry path (registry-mirrors, then registry-1.docker.io) exactly as a rental's pull
@@ -65,28 +83,33 @@ NoVerdict = Literal["docker_hub_down"]
 # The first line carries the image store next to the mirrors: `.Driver` is overlayfs on the containerd store
 # (Docker 29's default for a new install) and overlay2 on the classic store a host upgraded from 28 keeps.
 # The two pay a mirror's DNS wait differently (see REGISTRY_PULL_TIMEOUT_SECONDS and _IMAGE_STORE_BY_DRIVER).
-REGISTRY_PULL_SCRIPT = (
-    f"img={REGISTRY_PULL_IMAGE}; d=/usr/bin/docker; "
-    'bounded() { s=$1; shift; if command -v timeout >/dev/null 2>&1; then timeout -k 5 "$s" "$@"; '
-    'else "$@"; fi; }; '
-    "info=$(bounded 10 $d info --format 'driver={{.Driver}} mirrors={{json .RegistryConfig.Mirrors}}' "
-    "2>/dev/null | head -c 500); "
-    f'echo "{REGISTRY_PULL_MARKER} ${{info:-mirrors=unknown}}"; '
-    'if bounded 10 $d image inspect "$img" >/dev/null 2>&1; then cached=yes; else cached=no; fi; '
-    'bounded 20 $d rmi -f "$img" >/dev/null 2>&1; '
-    'if bounded 10 $d image inspect "$img" >/dev/null 2>&1; then '
-    f'echo "{REGISTRY_PULL_MARKER} cached=$cached cache=still_present"; exit 0; fi; '
-    f'echo "{REGISTRY_PULL_MARKER} cached=$cached cache=removed"; '
-    "start=$(date +%s); "
-    f'out=$(bounded {REGISTRY_PULL_TIMEOUT_SECONDS} $d pull -q "$img" 2>&1); rc=$?; '
-    f'echo "{REGISTRY_PULL_MARKER} exit=$rc seconds=$(( $(date +%s) - start ))"; '
-    f"printf '%s\\n' \"$out\" | tail -c {_TAIL_CHARS}; "
-    'bounded 20 $d rmi -f "$img" >/dev/null 2>&1; exit 0'
-)
+def registry_pull_script(image: str) -> str:
+    return (
+        f"img={image}; d=/usr/bin/docker; "
+        'bounded() { s=$1; shift; if command -v timeout >/dev/null 2>&1; then timeout -k 5 "$s" "$@"; '
+        'else "$@"; fi; }; '
+        "info=$(bounded 10 $d info --format 'driver={{.Driver}} mirrors={{json .RegistryConfig.Mirrors}}' "
+        "2>/dev/null | head -c 500); "
+        f'echo "{REGISTRY_PULL_MARKER} ${{info:-mirrors=unknown}}"; '
+        'if bounded 10 $d image inspect "$img" >/dev/null 2>&1; then cached=yes; else cached=no; fi; '
+        'bounded 20 $d rmi -f "$img" >/dev/null 2>&1; '
+        'if bounded 10 $d image inspect "$img" >/dev/null 2>&1; then '
+        f'echo "{REGISTRY_PULL_MARKER} cached=$cached cache=still_present"; exit 0; fi; '
+        f'echo "{REGISTRY_PULL_MARKER} cached=$cached cache=removed"; '
+        "start=$(date +%s); "
+        f'out=$(bounded {REGISTRY_PULL_TIMEOUT_SECONDS} $d pull -q "$img" 2>&1); rc=$?; '
+        f'echo "{REGISTRY_PULL_MARKER} exit=$rc seconds=$(( $(date +%s) - start ))"; '
+        f"printf '%s\\n' \"$out\" | tail -c {_TAIL_CHARS}; "
+        'bounded 20 $d rmi -f "$img" >/dev/null 2>&1; exit 0'
+    )
+
+
+REGISTRY_PULL_SCRIPT = registry_pull_script(REGISTRY_PULL_IMAGE)
 
 Outcome = Literal[
     "ok",
     "timeout",
+    "tls_error",
     "dns_error",
     "unreachable",
     "manifest_unknown",
@@ -98,7 +121,11 @@ Outcome = Literal[
 # what fails a node (twice in a row): the registry path is broken, the way it broke the ticket-0361 node's rents.
 # `unreachable` is a firewall or proxy that rejects or resets the connection rather than dropping it; a
 # renter's uncached pull fails on it just the same
-FAILING_OUTCOMES = frozenset({"timeout", "dns_error", "unreachable", "manifest_unknown"})
+# `tls_error` is a certificate the daemon cannot verify for the registry's name: DNS or a proxy on the host's path
+# answers for it, and a renter's login and pull fail the same way
+FAILING_OUTCOMES = frozenset(
+    {"timeout", "tls_error", "dns_error", "unreachable", "manifest_unknown"}
+)
 # no verdict either way: a Docker Hub 429 says the IP's anonymous quota is spent, not that the path is
 # broken, and an auth or unclassified error, or a probe that did not run, measured nothing about it
 UNMEASURED_OUTCOMES = frozenset({"rate_limited", "auth_error", "other", "not_run"})
@@ -116,6 +143,7 @@ _DNS_MARKERS = (
     "dial udp",
 )
 _MANIFEST_MARKERS = ("manifest unknown", "manifest_unknown")
+_TLS_MARKERS = ("x509:", "failed to verify certificate")
 # the containerd image store's wording (Docker 29): `failed to resolve reference "<ref>": <ref>: not found`
 _NOT_FOUND_RX = re.compile(r"(failed to resolve reference|manifest for) .*not found")
 _AUTH_MARKERS = ("unauthorized", "authentication required", "is denied", "access denied")
@@ -155,6 +183,7 @@ class PullReading:
     cached_before: bool | None = None
     detail: str | None = None
     driver: str | None = None
+    image: str = REGISTRY_PULL_IMAGE
 
     @property
     def failed(self) -> bool:
@@ -165,7 +194,7 @@ class PullReading:
         return _IMAGE_STORE_BY_DRIVER.get(self.driver or "")
 
     def as_record(self) -> dict[str, Any]:
-        record: dict[str, Any] = {"outcome": self.outcome, "image": REGISTRY_PULL_IMAGE}
+        record: dict[str, Any] = {"outcome": self.outcome, "image": self.image}
         record["mirrors"] = self.mirrors
         if self.exit_code is not None:
             record["exit_code"] = self.exit_code
@@ -191,6 +220,8 @@ def classify_pull_error(exit_code: int, output: str) -> Outcome:
     text = (output or "").lower()
     if any(marker in text for marker in _RATE_LIMIT_MARKERS) or _HTTP_429_RX.search(text):
         return "rate_limited"
+    if any(marker in text for marker in _TLS_MARKERS):
+        return "tls_error"
     if "lookup " in text or any(marker in text for marker in _DNS_MARKERS):
         return "dns_error"
     if any(marker in text for marker in _MANIFEST_MARKERS) or _NOT_FOUND_RX.search(text):
@@ -267,8 +298,8 @@ def parse_pull_probe(stdout: str) -> PullReading:
     )
 
 
-def registry_pull_command() -> str:
-    return f"/bin/sh -c {shlex.quote(REGISTRY_PULL_SCRIPT)}"
+def registry_pull_command(image: str = REGISTRY_PULL_IMAGE) -> str:
+    return f"/bin/sh -c {shlex.quote(registry_pull_script(image))}"
 
 
 # the state of a node first seen, before its first pull: the pull waits for the node's phase
@@ -319,6 +350,7 @@ class _ProbeState:
     at: float
     outcome: str
     failures_in_a_row: int = 0
+    failures_by_image: dict[str, int] = field(default_factory=dict)
     reading: dict[str, Any] = field(default_factory=dict)
     no_verdict: str | None = None
     hub_control: DockerHubControl | None = None
@@ -346,6 +378,7 @@ class _ProbeState:
                 "at": self.at,
                 "outcome": self.outcome,
                 "failures_in_a_row": self.failures_in_a_row,
+                "failures_by_image": self.failures_by_image,
                 "reading": self.reading,
                 "no_verdict": self.no_verdict,
                 "hub_control": asdict(self.hub_control) if self.hub_control else None,
@@ -361,6 +394,7 @@ class _ProbeState:
                 at=float(data["at"]),
                 outcome=str(data["outcome"]),
                 failures_in_a_row=int(data.get("failures_in_a_row", 0)),
+                failures_by_image={k: int(v) for k, v in (data.get("failures_by_image") or {}).items()},
                 reading=dict(data.get("reading") or {}),
                 no_verdict=data.get("no_verdict"),
                 hub_control=DockerHubControl(**hub_control) if hub_control else None,
@@ -377,17 +411,29 @@ def _decode(raw: Any) -> str:
     return raw.decode() if isinstance(raw, bytes) else str(raw)
 
 
-async def probe_docker_hub() -> DockerHubAnswer:
-    """The validator's own GET of Docker Hub's registry root."""
+async def probe_docker_hub(url: str = DOCKER_HUB_CONTROL_URL) -> DockerHubAnswer:
+    """Confirm the exact public index independently, within one total time budget."""
+    token_url, service = _PUBLIC_REGISTRIES[url]
+    repository, digest = url.split("/v2/", 1)[1].split("/manifests/")
+    params = {"service": service, "scope": f"repository:{repository}:pull"}
     try:
-        timeout = aiohttp.ClientTimeout(total=_HUB_CONTROL_TIMEOUT_SECONDS)
-        async with trusted_session(timeout=timeout) as session:
-            async with session.get(DOCKER_HUB_CONTROL_URL, allow_redirects=False) as response:
-                return DockerHubAnswer(
-                    response.status in _HUB_REACHABLE_STATUSES, f"HTTP {response.status}"
-                )
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-        return DockerHubAnswer(False, f"{type(exc).__name__}: {exc}"[:200])
+        async with asyncio.timeout(_HUB_CONTROL_TIMEOUT_SECONDS), trusted_session() as session:
+            async with session.get(token_url, params=params, allow_redirects=False) as response:
+                if response.status != 200:
+                    return DockerHubAnswer(False, f"registry authorization HTTP {response.status}")
+                data = await response.json()
+                token = data.get("token") if isinstance(data, dict) else None
+                if not isinstance(token, str) or not token:
+                    return DockerHubAnswer(False, "no public pull token")
+            headers = {"Accept": _INDEX_ACCEPT, "Authorization": f"Bearer {token}"}
+            async with session.head(url, headers=headers, allow_redirects=False) as response:
+                if response.status != 200:
+                    return DockerHubAnswer(False, f"manifest HTTP {response.status}")
+                if response.headers.get("Docker-Content-Digest") != digest:
+                    return DockerHubAnswer(False, "unconfirmed manifest digest")
+                return DockerHubAnswer(True, "manifest HTTP 200")
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
+        return DockerHubAnswer(False, type(exc).__name__)
 
 
 class RegistryPullCheck:
@@ -397,16 +443,18 @@ class RegistryPullCheck:
     have cached: its dockerd pulls through the registry mirror docker.m.daocloud.io, whose DNS lookup times
     out, while cached templates started fine. The speed tests and the other checks never pull, so they
     passed it. This check runs a real `docker pull` of a tiny digest-pinned image (REGISTRY_PULL_IMAGE)
-    after removing it, under a 30 s bound, and records the outcome and the daemon's registry mirrors.
+    after removing it, under a 30 s bound, and records the outcome and the daemon's registry mirrors. It pulls
+    GHCR_PULL_IMAGE from ghcr.io the same way: a host whose DNS or proxy answered ghcr.io with another site's
+    certificate pulled from Docker Hub fine while every renter's ghcr.io login and pull failed (`tls_error`).
 
     Bounded: only on idle nodes, at most once per REGISTRY_PULL_PROBE_INTERVAL_HOURS while no failure is
     open, and once per REGISTRY_PULL_PROBE_RETRY_MINUTES while one is (so the second reading, or a fixed
     node's recovery, comes soon). A Docker Hub 429 (anonymous pulls are counted
     per IP, and a provider's nodes can share one) is no verdict, never a failure. Between pulls the last
-    reading stands. A node fails once REGISTRY_PULL_FAILURES_BEFORE_VERDICT measured pulls in a row
+    reading stands. A node fails once REGISTRY_PULL_FAILURES_BEFORE_VERDICT measured pulls of the same image in a row
     failed (timeout, DNS error, unreachable, manifest unknown): REGISTRY_PULL_FAILED, score 0.
 
-    A failed pull counts only if the validator's own GET of DOCKER_HUB_CONTROL_URL answers 200 or 401
+    A failed pull counts only if the validator independently confirms the pinned manifest digest
     (cached for HUB_CONTROL_TTL_SECONDS; a cached answer counts only if read after the pull began); else it is REGISTRY_PULL_NO_VERDICT_HUB_DOWN, neither counting nor
     resetting the streak. An outage the validator cannot see (Docker Hub's CDN in one region, a mirror many
     providers share) is not guarded here.
@@ -435,25 +483,38 @@ class RegistryPullCheck:
         if now < last_state.next_due_at(ctx.executor.uuid):
             return self._verdict(ctx, last_state, probed=False)
 
-        reading = await self._pull(ctx)
-        failures = last_state.failures_in_a_row
-        no_verdict: NoVerdict | None = None
-        hub_control: DockerHubControl | None = None
-        if reading.failed:
-            async with _HUB_CONTROL_LOCK:
-                hub_control = await self._read_docker_hub_control(
-                    ctx, time.time(), pull_started=now
-                )
-            if hub_control.reachable:
-                failures += 1
-            else:
-                no_verdict = "docker_hub_down"
-        elif reading.outcome == "ok":
-            failures = 0
+        readings = [await self._pull(ctx, image) for image in REGISTRY_PULL_CONTROLS]
+        streaks = {image: last_state.failures_by_image.get(image, 0) for image in REGISTRY_PULL_CONTROLS}
+        # Before per-image counters, the deployed probe measured Docker Hub alone.
+        if not last_state.failures_by_image and last_state.failures_in_a_row:
+            legacy_image = last_state.reading.get("image", REGISTRY_PULL_IMAGE)
+            if legacy_image in streaks:
+                streaks[legacy_image] = last_state.failures_in_a_row
+        controls: dict[str, DockerHubControl] = {}
+        for pull in readings:
+            if pull.outcome == "ok":
+                streaks[pull.image] = 0
+            elif pull.failed:
+                async with _HUB_CONTROL_LOCK:
+                    control = await self._read_docker_hub_control(
+                        ctx, time.time(), pull_started=now, url=REGISTRY_PULL_CONTROLS[pull.image]
+                    )
+                controls[pull.image] = control
+                if control.reachable:
+                    streaks[pull.image] += 1
+
+        # Show the image responsible for the verdict, preferring a measured failure on ties.
+        reading = max(
+            readings,
+            key=lambda r: (streaks[r.image], r.failed, r.outcome != "ok"),
+        )
+        hub_control = controls.get(reading.image)
+        no_verdict: NoVerdict | None = "registry_down" if hub_control and not hub_control.reachable else None
         state = _ProbeState(
             at=now,
             outcome=reading.outcome,
-            failures_in_a_row=failures,
+            failures_in_a_row=streaks[reading.image],
+            failures_by_image=streaks,
             reading=reading.as_record(),
             no_verdict=no_verdict,
             hub_control=hub_control,
@@ -462,16 +523,17 @@ class RegistryPullCheck:
         return self._verdict(ctx, state, probed=True)
 
     async def _read_docker_hub_control(
-        self, ctx: Context, now: float, *, pull_started: float
+        self, ctx: Context, now: float, *, pull_started: float, url: str = DOCKER_HUB_CONTROL_URL
     ) -> DockerHubControl:
-        """The validator's cached reading of Docker Hub, fetched again once stale. Runs under _HUB_CONTROL_LOCK.
+        """The validator's cached reading of this manifest, fetched again once stale. Runs under _HUB_CONTROL_LOCK.
 
         A pull can take REGISTRY_PULL_COMMAND_TIMEOUT_SECONDS, so a cached "reachable" counts the failure only if
-        it was read after the pull began; else Docker Hub may have gone down under the pull, and it is read again.
+        it was read after the pull began; else the image may have disappeared during the pull, and it is read again.
         A cached "unreachable" stands for the whole window, so an outage costs one fetch per window."""
         redis = ctx.services.redis
+        key = f"{_HUB_CONTROL_KEY}:{url}"
         try:
-            raw = await redis.get(_HUB_CONTROL_KEY)
+            raw = await redis.get(key)
             cached = DockerHubControl.from_json(raw) if raw is not None else None
             if (
                 cached is not None
@@ -481,25 +543,21 @@ class RegistryPullCheck:
                 return cached
         except Exception:
             logger.warning(
-                _m("Registry pull: the cached Docker Hub control is unreadable; fetching it again"),
+                _m("Registry pull: the cached registry control is unreadable; fetching it again"),
                 exc_info=True,
             )
-        answer = await probe_docker_hub()
+        answer = await probe_docker_hub(url)
         control = DockerHubControl(at=now, reachable=answer.reachable, seen=answer.seen)
         try:
-            await redis.set(
-                _HUB_CONTROL_KEY, json.dumps(asdict(control)), ex=HUB_CONTROL_TTL_SECONDS
-            )
+            await redis.set(key, json.dumps(asdict(control)), ex=HUB_CONTROL_TTL_SECONDS)
         except Exception:
-            logger.warning(
-                _m("Registry pull: could not cache the Docker Hub control"), exc_info=True
-            )
+            logger.warning(_m("Registry pull: could not cache the registry control"), exc_info=True)
         if not control.reachable:
             logger.warning(
                 _m(
-                    "REGISTRY_PULL_NO_VERDICT_HUB_DOWN: the validator cannot reach Docker Hub either; "
-                    f"failed pulls are no verdict for the next {HUB_CONTROL_TTL_SECONDS // 60} minutes",
-                    extra=get_extra_info({"url": DOCKER_HUB_CONTROL_URL, "seen": control.seen}),
+                    "REGISTRY_PULL_NO_VERDICT_HUB_DOWN: the validator could not confirm this manifest; "
+                    f"its failed pulls are no verdict for the next {HUB_CONTROL_TTL_SECONDS // 60} minutes",
+                    extra=get_extra_info({"url": url, "seen": control.seen}),
                 )
             )
         return control
@@ -516,13 +574,13 @@ class RegistryPullCheck:
         if state.no_verdict is not None:
             what["no_verdict"] = state.no_verdict
         if state.hub_control is not None:
-            what["docker_hub_control"] = asdict(state.hub_control)
+            what["registry_control"] = asdict(state.hub_control)
         if state.standing_failure:
             event = render_message(Msg.REGISTRY_PULL_FAILED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=False, event=event)
         if not probed:
             return self._skipped(ctx, "not due", last=what)
-        if state.no_verdict == "docker_hub_down":
+        if state.no_verdict == "registry_down":
             template = Msg.REGISTRY_PULL_NO_VERDICT_HUB_DOWN
         elif state.outcome in FAILING_OUTCOMES:
             template = Msg.REGISTRY_PULL_FAILED_ONCE
@@ -533,15 +591,17 @@ class RegistryPullCheck:
         event = render_message(template, ctx=ctx, check_id=self.check_id, what=what)
         return CheckResult(passed=True, event=event)
 
-    async def _pull(self, ctx: Context) -> PullReading:
+    async def _pull(self, ctx: Context, image: str) -> PullReading:
         result = await ctx.runner.run(
-            registry_pull_command(),
+            registry_pull_command(image),
             timeout=REGISTRY_PULL_COMMAND_TIMEOUT_SECONDS,
             retryable=False,
         )
         if result.error_type is not None:
-            return PullReading("not_run", detail=f"{result.error_type}: {result.error_message}")
-        reading = parse_pull_probe(result.stdout)
+            return PullReading(
+                "not_run", detail=f"{result.error_type}: {result.error_message}", image=image
+            )
+        reading = replace(parse_pull_probe(result.stdout), image=image)
         if reading.outcome in UNMEASURED_OUTCOMES:
             logger.info(
                 _m(
