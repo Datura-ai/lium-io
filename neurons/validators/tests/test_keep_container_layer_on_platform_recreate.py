@@ -635,3 +635,23 @@ async def test_card_move_run_failure_after_commit_reports_observed_state(svc, mo
     assert isinstance(result, FailedContainerRequest)
     expected = FailedContainerErrorCodes.PodDownNotHostFault if after_undo == "down" else FailedContainerErrorCodes.UnknownError
     assert result.error_code == expected
+
+
+@pytest.mark.asyncio
+async def test_missing_replacement_gpu_after_commit_still_holds_host(svc, monkeypatch):
+    from services.nvidia_devices import MissingRentedGpuError
+
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
+    ssh = _ssh_recording(after_undo="down")
+    _keep_layer_host(ssh, payload, cards="GPU-old,")
+    _patch_happy(svc, monkeypatch, ssh)
+    error = MissingRentedGpuError(requested_uuids=payload.gpu_uuids, visible_uuids=[], missing_uuids=payload.gpu_uuids)
+    monkeypatch.setattr(docker_service_module, "build_gpu_docker_config_for_executor", AsyncMock(side_effect=error))
+
+    result = await _run(svc, payload)
+
+    assert _docker(ssh.commands, "commit")
+    assert result.failure_step == "gpu_flags"
+    assert result.error_code == FailedContainerErrorCodes.UnknownError
+    key = f"{redis_service_module.RENTAL_PROBE_FAILED_PREFIX}:{payload.executor_id}"
+    assert sum(c.args[0] == key for c in svc.redis_service.set.await_args_list) == 1

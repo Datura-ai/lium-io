@@ -15037,7 +15037,12 @@ class DockerService:
                 last_exc,
                 container_vanished=container_vanished,
                 filler_refused=isinstance(e, _FillerRefusedForCustomerCreate),
-                parked_cards_moved=edit_swap is not None and edit_swap.parked_cards_moved,
+                # Skipping restore on moved cards must not mask a host failure during replacement.
+                parked_cards_moved=(
+                    edit_swap is not None
+                    and edit_swap.parked_cards_moved
+                    and not is_host_fault_create_failure(current_step, last_exc)
+                ),
                 undo_guard_refused=edit_swap is not None and edit_swap.undo_guard_refused,
                 undo_bridge_lost=edit_swap is not None and edit_swap.undo_bridge_lost is not None,
                 pod_left_down=(
