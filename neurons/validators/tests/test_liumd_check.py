@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import services.task.checks.liumd_verify as liumd
 from core.config import settings
 from services.executor_api_client import LiumdAnswer, LiumdUnavailable, StepEvidence
 from services.liumd_exec_client import LiumdRefusal
-from services.matrix_validation_service import AllCardsPlan, _not_probed
+from services.matrix_validation_service import AllCardsPlan, ValidationService, _not_probed
+from services.task.checks import capability
 from services.task.checks.liumd_verify import LiumdVerifyCheck
 
-from tests.helpers import build_context_config, build_services, build_state, make_context
+from tests.helpers import FakeRedis, build_context_config, build_services, build_state, make_context
 
 SPECS = {"gpu": {"count": 1, "details": [{"uuid": "GPU-1", "name": "H100", "capacity": 81559}]}}
 CHAIN_OK = {"version": "lium-chain/1"}
@@ -393,6 +394,10 @@ def _cards_timeout(intent):
     raise LiumdUnavailable("timeout", "no exit status within 300s")
 
 
+def _cards_malformed(intent):
+    raise LiumdUnavailable("malformed", "invalid schema")
+
+
 def _cards_no_evidence(intent) -> LiumdAnswer:
     return _answer(intent, {"matmul": _step(status="failed", stdout="", data={})})
 
@@ -401,8 +406,8 @@ def _cards_no_evidence(intent) -> LiumdAnswer:
 @pytest.mark.parametrize("enforced", [False, True])
 @pytest.mark.parametrize(
     "cards_call, reason",
-    [(_cards_timeout, "timeout"), (_cards_no_evidence, "matmul_cards_failed")],
-    ids=["cards_timeout", "cards_no_evidence"],
+    [(_cards_malformed, "malformed"), (_cards_no_evidence, "matmul_cards_failed")],
+    ids=["cards_malformed", "cards_no_evidence"],
 )
 async def test_a_cards_call_miss_fails_the_node_only_under_allcards_enforcement(
     monkeypatch, cards_call, reason, enforced
@@ -446,3 +451,87 @@ async def test_time_for_the_primary_but_not_the_cards_fails_only_under_allcards_
     else:
         assert len(client.intents) == 1
         assert "devices" not in client.intents[0]["steps"]["matmul"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "enforced, remaining",
+    [(True, 200), (True, 90), (True, 89.5), (True, 54), (True, 24), (False, 200), (False, 54)],
+)
+async def test_cards_timeout_preserves_primary_and_reports_unanswered_cards(monkeypatch, enforced, remaining):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip)
+    times = iter([200, remaining])
+    monkeypatch.setattr(liumd, "task_seconds_left", lambda ctx: next(times))
+    validation = _matmul_validation(_two_cards())
+    service = object.__new__(ValidationService)
+    validation.judge_all_cards = service.judge_all_cards
+    validation.all_cards_failure = service.all_cards_failure
+    client = _StubClient([_cards_timeout, _primary_answer])
+    budgets = []
+
+    def factory(ctx, budget):
+        budgets.append(budget)
+        return client
+
+    check = LiumdVerifyCheck(factory, mode="enforce")
+    ctx = _context(validation=validation, redis=FakeRedis())
+    result = await check.run(ctx)
+    if remaining < 90:
+        assert not result.passed
+        assert result.event.what_we_saw["reason"] == "no_task_time"
+        assert len(budgets) == len(client.intents) == 1
+        validation.judge_primary.assert_not_called()
+        return
+    assert result.passed, result.event
+    assert len(budgets) == 2
+    assert budgets[1] == min(remaining - 30, check._primary_cap_seconds())
+    validation.judge_primary.assert_called_once()
+    local = result.updates["state"].liumd_matmul
+    if enforced:
+        assert not local.success
+        assert local.all_cards.unanswered_cards == [0, 1]
+        assert not local.all_cards.connection_lost
+        specs = {"gpu": {"count": 2, "details": [{"uuid": "GPU-1"}, {"uuid": "GPU-2"}]}}
+        lookup = AsyncMock(return_value=({"gpu-1", "gpu-2"}, None))
+        monkeypatch.setattr(capability, "_lium_workload_gpu_uuids", lookup)
+        verdict = await capability.judge_all_cards(ctx, specs, local, None)
+        assert verdict.outcome == "deferred" and verdict.reason == "lium_workload"
+        assert not verdict.listed
+        lookup.return_value = ({"gpu-1"}, None)
+        assert (await capability.judge_all_cards(ctx, specs, local, None)).outcome == "failed"
+    else:
+        assert local.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_index", [None, "x", True, 1, -1])
+async def test_invalid_or_duplicate_card_index_is_not_a_proof(monkeypatch, bad_index):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip)
+
+    def malformed(intent):
+        answer = _cards_answer(intent)
+        answer.step("matmul").data["per_card"][0]["card_index"] = bad_index
+        return answer
+
+    client = _StubClient([malformed, _primary_answer])
+    check = LiumdVerifyCheck(lambda *_: client, mode="enforce")
+    result = await check.run(_context(validation=_matmul_validation(_two_cards())))
+    assert not result.passed
+    assert result.event.what_we_saw["reason"] == "matmul_malformed_card_index"
+
+
+@pytest.mark.asyncio
+async def test_cards_timeout_cannot_waive_a_bad_primary_chain(monkeypatch):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip)
+    monkeypatch.setattr(liumd, "chain_problem", lambda **_: "bad_chain")
+    client = _StubClient([_cards_timeout, _primary_answer])
+    check = LiumdVerifyCheck(lambda *_: client, mode="enforce")
+    result = await check.run(_context(validation=_matmul_validation(_two_cards())))
+    assert not result.passed
+    assert result.event.what_we_saw["reason"] == "bad_chain"
