@@ -2417,7 +2417,8 @@ async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherw
 
 
 @pytest.mark.asyncio
-async def test_restart_settlement_stops_if_lead_changes_before_exec():
+@pytest.mark.parametrize("step", ["hget", "execute"])
+async def test_restart_settlement_stops_if_lead_changes_before_exec(step):
     service = _redis_service()
     client = _client(service)
     reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
@@ -2427,13 +2428,13 @@ async def test_restart_settlement_stops_if_lead_changes_before_exec():
     client._lead_lock.local.token = LEAD_TOKEN.encode()
     client._hand_back_lead = MagicMock()
     pipe = service.redis.pipeline()
-    execute = pipe.execute
+    original = getattr(pipe, step)
 
-    async def change_lead():
+    async def change_lead(*args, **kwargs):
         await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "next-connector")
-        return await execute()
+        return await original(*args, **kwargs)
 
-    with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, "execute", change_lead):
+    with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, step, change_lead):
         with pytest.raises(redis_service_module.ConnectorLeadLost):
             await client.fail_creates_cut_off_by_restart_until_done()
 

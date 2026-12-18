@@ -15309,7 +15309,9 @@ class DockerService:
                 except (RentalEgressGuardRefused, _RentalEgressRulesMissing) as refused:
                     refused.pod_running = running_before
                     raise
-                if stopped_before and record_reset_start:
+                if stopped_before and record_reset_start and await self._encrypted_local_volume_name(
+                    docker_client, container_id
+                ):
                     # A precheck start can be interrupted before there is any stop receipt.
                     # Persist the immutable id under the start lock until remount succeeds.
                     await self._mark_half_started_stop_pending(

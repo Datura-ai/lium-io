@@ -3850,19 +3850,30 @@ async def test_a_start_cancelled_during_the_remount_stops_the_container(docker_s
 
 
 @pytest.mark.asyncio
-async def test_reset_start_requires_durable_identity_before_start(docker_service, monkeypatch):
+@pytest.mark.parametrize("encrypted", [True, False])
+@pytest.mark.parametrize("path", ["/workspace", None])
+async def test_reset_start_requires_durable_identity_before_start(docker_service, monkeypatch, encrypted, path):
     monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock(return_value="pkey"))
     client = docker_service.rental_docker_client_factory.client
     client.running = False
     mark = docker_service.redis_service.mark_half_started_stop = AsyncMock(side_effect=TimeoutError)
-    with pytest.raises(TimeoutError):
-        await _start_existing(docker_service, record_reset_start=True)
-    mark.assert_awaited_once()
-    assert mark.await_args.args[1].startswith("pod-id:")
-    assert not client.started_containers
+    client.mount_source_for_destination = AsyncMock(return_value="cipher" if encrypted else None)
+    monkeypatch.setattr("services.docker_service.node_ssh_connect", MagicMock())
+    docker_service._restore_mount_and_sshd_after_start = AsyncMock()
+    start = _start_existing(docker_service, record_reset_start=True, path=path)
+    if encrypted:
+        with pytest.raises(TimeoutError):
+            await start
+        mark.assert_awaited_once()
+        assert mark.await_args.args[1].startswith("pod-id:")
+        assert not client.started_containers
+    else:
+        await start
+        mark.assert_not_awaited()
+        assert client.started_containers == ["cid"]
 
 
-def _start_existing(docker_service, executor_uuid="exec-1", record_reset_start=False):
+def _start_existing(docker_service, executor_uuid="exec-1", record_reset_start=False, path="/workspace"):
     return docker_service.start_existing_container(
         record_reset_start=record_reset_start,
         executor_info=ExecutorSSHInfo(
@@ -3878,7 +3889,7 @@ def _start_existing(docker_service, executor_uuid="exec-1", record_reset_start=F
         private_key="private-key",
         known_hosts_policy=None,
         container_name="pod_test",
-        local_volume_path="/workspace",
+        local_volume_path=path,
         pod_id="pod-id",
         default_extra={},
         miner_hotkey="miner-hotkey",
