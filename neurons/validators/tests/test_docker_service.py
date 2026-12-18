@@ -1393,6 +1393,7 @@ async def test_delete_container_stops_gracefully_before_forced_removal(
         ssh_host_key=FAKE_SSH_HOST_KEY,
     )
 
+    docker_service.redis_service.release_pending_pod_ports = AsyncMock()
     # Act
     result = await docker_service.delete_container(
         payload=payload,
@@ -1403,6 +1404,7 @@ async def test_delete_container_stops_gracefully_before_forced_removal(
 
     # Assert: graceful stop with the grace window happened, then the forced removal
     assert isinstance(result, ContainerDeleted)
+    docker_service.redis_service.release_pending_pod_ports.assert_awaited_once_with(str(payload.executor_id), str(payload.pod_id))
     client = docker_service.rental_docker_client_factory.client
     assert client.container_call_order == [
         ("stop", payload.container_name),
@@ -3454,6 +3456,7 @@ async def test_start_container_restarts_ssh_after_docker_start(docker_service, m
             "executor_ssh_username": "root",
             "executor_ssh_port": 2200,
         },
+        ssh_client=ssh_client,  # the static sshd is handed over from the host
     )
 
 
@@ -6199,6 +6202,42 @@ async def test_create_container_reports_docker_login_failure_step_when_pull_also
     assert "pull without login then failed: blocked" in result.detail
     # the wire msg the backend shows the renter: the reason only, no registry or executor text
     assert result.msg == "Docker login refused by the image registry: check the template's registry credentials"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("login_fails", [False, True])
+async def test_a_stalled_pull_fails_the_create_with_the_renter_sentence(docker_service, monkeypatch, login_fails):
+    """A pull that stopped making progress fails at once with a sentence the renter sees, never as a login fault."""
+    from services.docker_service import PULL_STALLED_SENTENCE
+    from services.rental_docker_sdk import RentalDockerPullStalled
+
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    docker_client = docker_service.rental_docker_client_factory.client
+    if login_fails:
+        docker_client.login_error = Exception("Docker SDK login for registry.digitalocean.com failed: 401")
+    docker_client.pull_error = RentalDockerPullStalled("Docker image pull stalled: under 64 MB moved in 600 s")
+    payload = _private_registry_create_payload()
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "docker_pull"
+    assert result.msg == PULL_STALLED_SENTENCE
 
 
 @pytest.mark.asyncio
@@ -9583,6 +9622,155 @@ async def test_create_container_uses_plain_volume_when_encrypted_label_missing(
     setup_spy.assert_not_awaited()
     assert not any(p.name == ProfilerStepName.ENCRYPTED_VOLUME_SETUP for p in result.profilers)
     assert result.volume_encryption_status == VolumeEncryptionStatus.UNSUPPORTED_IMAGE
+
+
+@pytest.mark.parametrize(
+    "is_sysbox, label, step",
+    [
+        (True, False, "encrypted_volume_image_unsupported"),
+        (False, True, "encrypted_volume_node_unsupported"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_recreate_that_cannot_open_its_encrypted_volume_is_refused_never_mounted_plain(
+    docker_service, monkeypatch, is_sysbox, label, step
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=label))
+    monkeypatch.setattr(docker_service, "_volume_holds_gocryptfs", AsyncMock(return_value=True))
+    payload = _create_payload(str(uuid4()), encrypted=True).model_copy(
+        update={"bootstrap_restore": None, "local_volume": "volume_reused", "is_sysbox": is_sysbox}
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == step
+    assert docker_service.rental_docker_client_factory.client.run_specs == []
+
+
+@pytest.mark.asyncio
+async def test_a_recreate_of_a_plain_kept_volume_still_falls_back_to_plain_on_an_unlabelled_image(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=False))
+    monkeypatch.setattr(docker_service, "_volume_holds_gocryptfs", AsyncMock(return_value=False))
+    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
+    payload = _create_payload(str(uuid4()), encrypted=True).model_copy(
+        update={"bootstrap_restore": None, "local_volume": "volume_reused"}
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
+    assert result.volume_encryption_status == VolumeEncryptionStatus.UNSUPPORTED_IMAGE
+
+
+@pytest.mark.asyncio
+async def test_volume_holds_gocryptfs_reads_the_helper_exit_and_never_guesses_plain(docker_service):
+    ssh_client = AsyncMock()
+
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=0))
+    assert await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=1))
+    assert not await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result(exit_status=125, stderr="plugin timed out"))
+    with pytest.raises(RuntimeError, match="could not read whether"):
+        await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+
+@pytest.mark.asyncio
+async def test_volume_holds_gocryptfs_reports_a_kept_volume_docker_no_longer_has_as_missing(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        return_value=_make_ssh_command_result(
+            exit_status=3, stderr="Error response from daemon: get volume_reused: no such volume"
+        )
+    )
+
+    with pytest.raises(docker_service_module.WorkspaceVolumeMissingError):
+        await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_volume_holds_gocryptfs_repairs_a_stale_vloopback_mountpoint_and_reads_again(
+    docker_service, monkeypatch, encrypted
+):
+    # a kept vloopback volume whose empty plugin mountpoint dir was left behind: the helper's mount
+    # fails with "file exists" exactly as the pod's own launch would, so the same repair runs first
+    stale = _make_ssh_command_result(
+        exit_status=125,
+        stderr="docker: Error response from daemon: VolumeDriver.Mount: cannot create mount point dir: file exists",
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=[stale, _make_ssh_command_result(exit_status=0 if encrypted else 1)])
+    repair = AsyncMock(return_value=True)
+    monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", repair)
+
+    assert await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused") is encrypted
+    repair.assert_awaited_once()
+    assert ssh_client.run.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_volume_holds_gocryptfs_still_refuses_when_the_stale_mountpoint_cannot_be_repaired(
+    docker_service, monkeypatch
+):
+    stale = _make_ssh_command_result(
+        exit_status=125,
+        stderr="docker: Error response from daemon: VolumeDriver.Mount: cannot create mount point dir: file exists",
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(return_value=stale)
+    monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", AsyncMock(return_value=False))
+
+    with pytest.raises(RuntimeError, match="could not read whether"):
+        await docker_service._volume_holds_gocryptfs(ssh_client, "volume_reused")
+    assert ssh_client.run.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_recreate_whose_kept_encrypted_volume_is_gone_fails_as_workspace_volume_missing(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        docker_service,
+        "_volume_holds_gocryptfs",
+        AsyncMock(side_effect=docker_service_module.WorkspaceVolumeMissingError("volume_reused gone")),
+    )
+    payload = _create_payload(str(uuid4()), encrypted=True).model_copy(
+        update={"bootstrap_restore": None, "local_volume": "volume_reused"}
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "workspace_volume_missing"
+    assert docker_service.rental_docker_client_factory.client.run_specs == []
 
 
 @pytest.mark.asyncio
@@ -13077,6 +13265,9 @@ def _failure_error_field(result: FailedContainerRequest) -> str:
 async def test_a_key_injection_that_fails_on_an_exiting_image_names_the_image(
     docker_service, monkeypatch, state, expected_backend_marker
 ):
+    delays = docker_service_module.FILLER_LOG_TAIL_REREAD_DELAYS_S
+    monkeypatch.setattr(docker_service_module, "FILLER_LOG_TAIL_REREAD_DELAYS_S", (0,) * len(delays))
+
     result = await _create_failing_at_add_public_keys(
         docker_service, monkeypatch, state=state, exec_error=_EXEC_KILLED_BY_EXIT
     )
@@ -13440,8 +13631,16 @@ class _SysboxFailingRentalClient:
         self.events.append(f"rm {container_name}")
 
 
-def _node_ssh(writable_layers=""):
-    return Mock(run=AsyncMock(return_value=Mock(stdout=writable_layers)))
+def _node_ssh(writable_layers="", states=None):
+    # cases are written "name size written [inner]"; the listing adds the full ID ("id_" + the name), whether it runs
+    # and its restart policy (`states` by name, else a running unless-stopped container)
+    states = states or {}
+    stdout = "".join(
+        f"{name} id_{name.lstrip('/')} {states.get(name, 'true unless-stopped')} {rest}" if rest else line
+        for line in writable_layers.splitlines(keepends=True)
+        for name, _, rest in [line.partition(" ")]
+    )
+    return Mock(run=AsyncMock(return_value=Mock(stdout=stdout)))
 
 
 async def _create_with_flatten(
@@ -13578,6 +13777,53 @@ async def test_the_flatten_keeps_every_granted_allowance_free(
             await create
         flatten.assert_not_awaited()
     assert client.events == ["run sglang"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "killed, state, outcome",
+    [
+        (True, "false no", "flattened"),
+        (False, "false no", "sysbox_error"),
+        # running again (a restart policy or a start brought it back): it writes without bound, so it still counts
+        (True, "true unless-stopped", "sysbox_error"),
+        # stopped, but a policy Docker could restart it by is still set: not kept down through the copy
+        (True, "false unless-stopped", "sysbox_error"),
+    ],
+    ids=["killed", "live", "killed_restarted", "killed_restart_policy_left"],
+)
+async def test_a_filler_this_create_killed_does_not_stop_the_flatten(docker_service, killed, state, outcome):
+    # prod 13 Dec: the create's rm of an unsized filler timed out, every process of it was killed and exiting, and
+    # the create went on (DAH-5012); the flatten then counted it as a neighbour that writes without bound
+    client = _SysboxFailingRentalClient({"sglang"})
+    flatten = _flatten_on_disk(1000 * _GIB, 24 * _GIB)
+    exiting = {"id_filler_old"} if killed else set()
+    ssh = _node_ssh("/filler_old  0\n/pod_x 26g 0\n", states={"/filler_old": state})
+    with patch.object(docker_service_module, "fillers_exiting_after_kill", exiting):
+        create = _create_with_flatten(
+            docker_service,
+            client,
+            flatten,
+            reserved_bytes=docker_service_module._flatten_reserved_bytes(26, 53, 1.0),
+            ssh=ssh,
+        )
+        if outcome == "flattened":
+            assert await create == "cid"
+            assert client.events[-1] == "run lium-flattened:abc"
+        else:
+            with pytest.raises(Exception, match="ID-mapped mount"):
+                await create
+            flatten.assert_not_awaited()
+    # the listing first turns off the killed filler's restart policy, so nothing brings it back during the copy
+    listing = next(call.args[0] for call in ssh.run.await_args_list if "inspect --size" in call.args[0])
+    assert listing.startswith("/usr/bin/docker update --restart=no id_filler_old ") == killed
+
+
+def test_the_writable_layers_listing_uses_only_typed_container_fields():
+    # the CLI runs an inspect template on its typed container first; a JSON-only key such as `.Id` sends the whole
+    # template to the raw-JSON fallback, where `index` of a null StorageOpt fails and SizeRw prints as a float
+    fields = set(re.findall(r"\{\{(?:index )?\.(\w+)", docker_service_module._WRITABLE_LAYERS_COMMAND))
+    assert fields == {"Name", "ID", "State", "HostConfig", "SizeRw"}
 
 
 _COPY = 24 * _GIB + image_flatten_module.FLATTEN_DISK_MARGIN_BYTES
@@ -14011,6 +14257,80 @@ async def test_generate_portMappings_skips_ports_a_port_check_holds_and_records_
     recorded_executor, recorded_ports = docker_service.redis_service.record_pending_pod_ports.await_args.args[:2]
     assert recorded_executor == test_executor_id
     assert sorted(recorded_ports) == sorted(external_ports)
+
+
+@pytest.mark.asyncio
+async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_port(
+    docker_service, test_executor_id, test_miner_hotkey
+):
+    """Prod 14 Dec 2026: two renters' creates on one split node 6 s apart got the same backend offer (a pod's ports
+    are listed busy only once its create reports), so both were given the same SSH host port and the second failed."""
+    from fakeredis.aioredis import FakeRedis
+
+    from services.redis_service import RedisService
+
+    store = RedisService.__new__(RedisService)
+    store.redis = FakeRedis()
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
+    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20008)]
+
+    first_id = uuid4()
+    first, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, first_id, None, 2, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+    import time
+
+    queued = uuid4()
+    # Rent finished reaches the validator while the sibling still holds its original offer.
+    store._update_pending_pods = AsyncMock()
+    store._remove_unacked_container_created_unless = AsyncMock()
+    await store.remove_pending_pod(test_miner_hotkey, test_executor_id, str(first_id), command_id="first", created=True)
+    # The stale offer arrives after the receipt.
+    await store.accept_create_dispatch(str(queued), "queued", time.time_ns())
+    second, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, queued, None, 2, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+
+    assert first and second
+    assert not {m[2] for m in first} & {m[2] for m in second}
+    assert not {m[1] for m in first} & {m[1] for m in second}
+
+    # On deletion the backend can offer the first three ports again, with no others left.
+    await store.release_pending_pod_ports(test_executor_id, str(first_id))
+    fresh = uuid4()
+    await store.accept_create_dispatch(str(fresh), "fresh", time.time_ns())
+    offered = [p for p in offer if p.external_port in {m[2] for m in first}]
+    reused, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, fresh, None, 2, available_ports_raw=offered, pod_mapping_raw=[]
+    )
+    assert {m[2] for m in reused} == {m[2] for m in first}
+
+
+@pytest.mark.asyncio
+async def test_a_reboot_keeps_its_own_pending_ports(docker_service, test_executor_id, test_miner_hotkey):
+    from fakeredis.aioredis import FakeRedis
+
+    from services.redis_service import RedisService
+
+    store = RedisService.__new__(RedisService)
+    store.redis = FakeRedis()
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
+    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    pod_id = uuid4()
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20004)]
+
+    first, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, pod_id, None, 1, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+    own = [PayloadPortMapping(internal_port=m[1], external_port=m[2], docker_port=m[0]) for m in first]
+    again, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, pod_id, None, 1, available_ports_raw=list(offer), pod_mapping_raw=own
+    )
+
+    assert {m[2] for m in again} == {m[2] for m in first}
 
 
 @pytest.mark.asyncio

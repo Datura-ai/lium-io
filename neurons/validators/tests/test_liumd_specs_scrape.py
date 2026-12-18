@@ -452,6 +452,24 @@ def test_normalization_maps_the_liumd_contract_without_mutating_the_snapshot():
     assert raw == snapshot
 
 
+def test_normalization_maps_every_infiniband_port_key_liumd_emits():
+    """The backend pairs InfiniBand nodes by sm_guid (DAH-6480); an unmapped key would reach it as ib_sm_guid."""
+    port = {
+        key: ""
+        for key in (
+            "ib_device", "ib_port", "ib_node_guid", "ib_link_layer", "ib_state", "ib_phys_state", "ib_rate",
+            "ib_lid", "ib_sm_lid", "ib_sm_guid", "ib_sys_image_guid", "ib_pkey", "ib_gids", "ib_driver",
+        )
+    }
+    port["ib_sm_guid"] = "0x0002c90300a1b2c3"
+
+    normalized = normalize_liumd_specs({"data_infiniband_ports": [port]})
+
+    (mapped,) = normalized["infiniband_ports"]
+    assert mapped["sm_guid"] == "0x0002c90300a1b2c3"
+    assert not [key for key in mapped if key.startswith("ib_")]
+
+
 def test_normalization_keeps_the_cache_bytes_liumd_counted_as_free():
     # the backend takes them back off a fit check; a key that is not mapped never reaches it
     raw = {"data_hard_disk": {"hard_disk_engy_cache_released_gb": 1561, "hard_disk_dphn_cache_released_gb": 590}}
@@ -459,6 +477,15 @@ def test_normalization_keeps_the_cache_bytes_liumd_counted_as_free():
     normalized = normalize_liumd_specs(raw)
 
     assert normalized["hard_disk"] == {"engy_cache_released_gb": 1561, "dphn_cache_released_gb": 590}
+
+
+def test_normalization_keeps_what_each_volume_stores_beside_its_host_held_size():
+    # DAH-8014: a preallocated /root volume's host-held size is its whole allotment; the pod page reads the stored bytes
+    raw = {"data_hard_disk": {"hard_disk_by_volume": {"volume_a": 372}, "hard_disk_stored_by_volume": {"volume_a": 2}}}
+
+    normalized = normalize_liumd_specs(raw)
+
+    assert normalized["hard_disk"] == {"by_volume": {"volume_a": 372}, "stored_by_volume": {"volume_a": 2}}
 
 
 LIUMD_ONLY_HOST_MEMORY = {

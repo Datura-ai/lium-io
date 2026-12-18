@@ -145,6 +145,8 @@ ORIGINAL_KEYS = {
     # DAH-5059: kB per container name (writable layer + its anonymous volumes) and per volume name
     'hard_disk_by_container': "by_container",
     'hard_disk_by_volume': "by_volume",
+    # DAH-8014: kB each mounted volume's own filesystem stores (liumd); by_volume is the host-held size
+    'hard_disk_stored_by_volume': "stored_by_volume",
     # DAH-6981: containers with a volume no read could size this scrape (their size is unknown, not partial)
     'hard_disk_unsized_containers': "unsized_containers",
     'data_os': "os",
@@ -206,6 +208,7 @@ ORIGINAL_KEYS = {
     'ib_rate': "rate",
     'ib_lid': "lid",
     'ib_sm_lid': "sm_lid",
+    'ib_sm_guid': "sm_guid",
     'ib_sys_image_guid': "sys_image_guid",
     'ib_pkey': "pkey",
     'ib_gids': "gids",
@@ -407,6 +410,7 @@ class FileEncryptService:
             'hard_disk_data_root_free': "",
             'hard_disk_by_container': "",
             'hard_disk_by_volume': "",
+            'hard_disk_stored_by_volume': "",
             'hard_disk_unsized_containers': "",
             'data_os': "",
             'data_kernel': "",
@@ -470,6 +474,7 @@ class FileEncryptService:
             'ib_rate': "",
             'ib_lid': "",
             'ib_sm_lid': "",
+            'ib_sm_guid': "",
             'ib_sys_image_guid': "",
             'ib_pkey': "",
             'ib_gids': "",

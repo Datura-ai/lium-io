@@ -134,11 +134,15 @@ class UpdateGrace:
     redis_error: str | None = None
 
 
-def _executor_attempted(state: dict | None, image_ref: str, digest: str | None) -> bool | None:
+def _executor_attempted(
+    state: dict | None, image_ref: str, digest: str | None, since: float | None = None
+) -> bool | None:
     """Whether the executor's own record shows it was told this image (and digest) and finished a pull
     attempt at it; None when its document can't say.
 
-    A held pull lock is no attempt: the executor retries on its next refresh.
+    A held pull lock is no attempt: the executor retries on its next refresh. With ``since`` (the
+    epoch the image last became current), an attempt finished before it is no attempt at this
+    window: a tag moved back to an image the executor handled earlier keeps that old record.
     """
     if not isinstance(state, dict) or "unavailable" in state:
         return None
@@ -151,7 +155,18 @@ def _executor_attempted(state: dict | None, image_ref: str, digest: str | None) 
     outcome = record.get("last_outcome")
     if not outcome or outcome == "lock_held":
         return False
+    if since is not None and _executor_stamp_epoch_seconds(record.get("last_outcome_at")) < since:
+        return False
     return digest is None or record.get("expected_digest") == digest
+
+
+def _executor_stamp_epoch_seconds(stamp: object) -> float:
+    """The executor's ``%Y-%m-%dT%H:%M:%SZ`` stamp as epoch seconds; +inf when absent or unreadable,
+    so a record that cannot be dated still counts as an attempt, as it did before records were dated."""
+    try:
+        return datetime.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC).timestamp()
+    except ValueError:
+        return float("inf")
 
 
 _PULL_DONE = ("pull_ok", "up_to_date")
@@ -422,7 +437,7 @@ class CachedTemplateVerificationCheck:
         after it is published. The window opens when this validator first judges against the image since it
         last became current (kept in Redis, so the executor cannot move it; a tag moved back opens a new one) and lasts CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS;
         the executor's record can only close it early, once it shows the executor was told this image
-        and finished a pull attempt at it. A Redis error means no window, the verdict before it existed.
+        and finished a pull attempt at it since the window opened. A Redis error means no window, the verdict before it existed.
         """
         grace_seconds = settings.CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS
         if grace_seconds <= 0:
@@ -438,7 +453,7 @@ class CachedTemplateVerificationCheck:
                 pending=False, target=target, redis_error=str(exc)[:_PREFETCH_ERROR_CHARS]
             )
         else:
-            attempted = _executor_attempted(prefetch_state, image_ref, digest)
+            attempted = _executor_attempted(prefetch_state, image_ref, digest, since=first_seen)
             elapsed = max(0.0, now - first_seen)
             grace = UpdateGrace(
                 pending=elapsed < grace_seconds and attempted is not True,

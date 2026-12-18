@@ -3,7 +3,9 @@ SplitDiskCheck lists (`specs.split_disk`: none while the host is under the free-
 per-split port rule (DAH-3698)."""
 
 import pytest
+from incentive import rental_limits
 from incentive.miner_incentive_log import ZeroIncentiveReason
+from incentive.split_portions import expand_split_portions
 from services.task.checks.disk_space import SplitDiskCheck
 from tests.test_disk_space_check import _split_state
 from tests.test_split_remainder_port_floor import MINER_HOTKEY, _build_incentive, _make_job, _reason_codes, _score_split
@@ -20,11 +22,10 @@ def _sizing(listable: int, free_splits: int = 8) -> dict:
     return {"split_disk": sizing}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("listable", "paid_gpus"), [(8, 8), (5, 5), (0, 0)])
-async def test_remainder_is_paid_one_split_per_split_with_disk_room(listable, paid_gpus):
+def test_remainder_is_paid_one_split_per_split_with_disk_room(listable, paid_gpus):
     # 9 GPUs in 1-GPU splits, 1 rented, a free port for every split: only the disk limits the pay
-    job, incentive = await _score_split(8, gpu_count=9, rented=1, spec_extra=_sizing(listable))
+    job, incentive = _score_split(8, gpu_count=9, rented=1, spec_extra=_sizing(listable))
 
     assert incentive.unrented_count_by_bucket.get(("H200", 1)) == (paid_gpus or None)
     assert job.gpu_count == 9  # the merged row still reports the whole node
@@ -37,19 +38,17 @@ async def test_remainder_is_paid_one_split_per_split_with_disk_room(listable, pa
         assert job.zero_incentive_reasons[0].context["gpu_count"] == 8 - paid_gpus
 
 
-@pytest.mark.asyncio
-async def test_no_sizing_keeps_the_idle_pay():
+def test_no_sizing_keeps_the_idle_pay():
     # an unsplit node or an older validator publishes no split_disk: no change
-    job, incentive = await _score_split(8, gpu_count=9, rented=1)
+    job, incentive = _score_split(8, gpu_count=9, rented=1)
 
     assert incentive.unrented_count_by_bucket.get(("H200", 1)) == 8
     assert DISK not in _reason_codes(job)
 
 
-@pytest.mark.asyncio
-async def test_a_gpu_both_rules_leave_unpaid_is_counted_once():
+def test_a_gpu_both_rules_leave_unpaid_is_counted_once():
     # 7 free ports pay 7 splits, disk room for 5: 5 paid, 3 unpaid, and the merged row keeps 9 GPUs
-    job, incentive = await _score_split(7, gpu_count=9, rented=1, spec_extra=_sizing(5))
+    job, incentive = _score_split(7, gpu_count=9, rented=1, spec_extra=_sizing(5))
 
     assert incentive.unrented_count_by_bucket.get(("H200", 1)) == 5
     assert job.gpu_count == 9
@@ -66,9 +65,9 @@ async def test_scoring_pays_exactly_the_gpus_the_listing_offers(context_factory,
     job = _make_job(available_port_count=8, gpu_count=8, rented_gpu_count=1, min_count=2)
     job.spec["split_disk"] = sizing
     incentive = _build_incentive(job)
-    incentive._expand_partially_rented_split_results()
+    expand_split_portions(incentive.job_results)
     _, remainder = incentive.job_results[MINER_HOTKEY]
-    limited = incentive._disk_limited_remainder(remainder)
+    limited = rental_limits.disk_limited_remainder(remainder)
 
     assert sizing["listable_gpu_count"] == listed
     assert remainder.gpu_count - (limited.unpaid_gpu_count if limited else 0) == sizing["listable_gpu_count"]

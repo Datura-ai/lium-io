@@ -116,6 +116,97 @@ async def test_get_filler_run_active_flags_missing_container(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("boot_id", "path"),
+    [
+        (
+            "0f3a85d0-b861-4fca-a353-dc374fffa971",
+            "/internal/filler-runs/run-1/active?container_missing=true&boot_id=0f3a85d0-b861-4fca-a353-dc374fffa971",
+        ),
+        ("not-a-boot-id&x=1", "/internal/filler-runs/run-1/active?container_missing=true"),
+        (None, "/internal/filler-runs/run-1/active?container_missing=true"),
+    ],
+    ids=["boot_id", "malformed_dropped", "none"],
+)
+async def test_get_filler_run_active_sends_only_a_well_formed_boot_id_with_the_missing_report(client, boot_id, path):
+    with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
+        await client.get_filler_run_active("run-1", container_missing=True, boot_id=boot_id)
+
+    mock_get.assert_awaited_once_with("GET", path, FillerRunActiveResponse, timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_get_filler_run_active_sends_the_gpu_set_move_and_the_check_start(client):
+    with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
+        await client.get_filler_run_active(
+            "run-1",
+            container_missing=True,
+            gpu_set_moved=True,
+            check_started_at=datetime(2026, 12, 7, 12, 0, tzinfo=UTC),
+        )
+
+    mock_get.assert_awaited_once_with(
+        "GET",
+        "/internal/filler-runs/run-1/active"
+        "?container_missing=true&gpu_set_moved=true&check_started_at=2026-12-07T12:00:00%2B00:00",
+        FillerRunActiveResponse,
+        timeout=10,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_check_start_without_the_move_flag_is_not_sent(client):
+    with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
+        await client.get_filler_run_active(
+            "run-1", container_missing=True, check_started_at=datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+        )
+
+    mock_get.assert_awaited_once_with(
+        "GET", "/internal/filler-runs/run-1/active?container_missing=true", FillerRunActiveResponse, timeout=10
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_re_check_reaches_the_server_with_the_query_it_signed(reset_session):
+    # aiohttp normalises the query before sending, so the signature has to cover the target as it arrives
+    from aiohttp import web
+
+    keypair = bittensor.Keypair.create_from_uri("//recheck")
+    received = {}
+
+    async def handler(request: web.Request) -> web.Response:
+        received["target"] = request.raw_path
+        received["headers"] = dict(request.headers)
+        return web.json_response({"active": True})
+
+    app = web.Application()
+    app.router.add_get("/api/internal/filler-runs/run-1/active", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        client = BackendClient(base_url=f"http://127.0.0.1:{port}/api", keypair=keypair)
+        await client.get_filler_run_active(
+            "run-1",
+            container_missing=True,
+            gpu_set_moved=True,
+            check_started_at=datetime(2026, 12, 7, 12, 0, 5, 123456, tzinfo=UTC),
+        )
+    finally:
+        await BackendClient.close_session()
+        await runner.cleanup()
+
+    target = received["target"].removeprefix("/api")
+    assert "check_started_at=" in target
+    headers = received["headers"]
+    message = BackendClient.signed_request_message("GET", target, b"", headers["timestamp"])
+    assert keypair.verify(message, bytes.fromhex(headers["signature"].removeprefix("0x")))
+
+
+@pytest.mark.asyncio
 async def test_get_filler_run_active_without_flag_keeps_plain_path(client):
     with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
         await client.get_filler_run_active("run-1")
@@ -354,8 +445,13 @@ async def test_per_request_timeout_still_enforced(reset_session, mock_keypair):
     """Per-request timeout is honoured (returns None on timeout)."""
     from aiohttp import web
 
+    assertion_complete = asyncio.Event()
+
     async def slow_handler(_request: web.Request) -> web.Response:
-        await asyncio.sleep(2.0)
+        try:
+            await asyncio.wait_for(assertion_complete.wait(), timeout=2.0)
+        except TimeoutError:
+            pass
         return web.json_response({"data": "ok", "count": 1})
 
     app = web.Application()
@@ -371,6 +467,7 @@ async def test_per_request_timeout_still_enforced(reset_session, mock_keypair):
         client = BackendClient(base_url=f"http://127.0.0.1:{port}", keypair=mock_keypair)
         result = await client.post("/slow", SampleResponse, timeout=1)
         assert result is None
+        assertion_complete.set()
     finally:
         await BackendClient.close_session()
         await runner.cleanup()

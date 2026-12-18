@@ -8,6 +8,7 @@ plain retry/classification cases were cut as low-signal in DAH-4027.
 import asyncio
 import socket
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,6 +24,7 @@ from services.rental_docker_sdk import (
     RentalDockerSdkClient,
     RentalDockerSdkClientFactory,
     RentalDockerTransportNotReopened,
+    is_rental_docker_transport_drop,
 )
 
 # The three error texts of the cluster, as the validator logged them.
@@ -366,6 +368,66 @@ async def test_pull_refused_by_the_registry_is_not_retried():
         await client.pull(image="nope/nope:1")
 
     assert len(pulls) == 1 and adapter.reopen_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# registry digest: a dropped session is no registry answer
+# ---------------------------------------------------------------------------
+
+_RENT_AUTH = {"username": "renter", "password": "pw"}
+
+
+class _SilentReopenAdapter(_FakeAdapter):
+    """A node gone silent: the re-open's connect only gives up after the registry deadline."""
+
+    def reopen_transport(self):
+        self.reopen_calls += 1
+        time.sleep(0.4)
+        raise TimeoutError("timed out")
+
+
+def _distribution_api(drops: int, adapter: _FakeAdapter | None = None) -> tuple[_FakeApiClient, _FakeAdapter, list]:
+    adapter = adapter or _FakeAdapter()
+    api = _FakeApiClient(adapter=adapter)
+    asks: list = []
+
+    def inspect_distribution(image, auth_config=None):
+        asks.append(auth_config)
+        if len(asks) <= drops:
+            raise EOFError()
+        return {"Descriptor": {"digest": "sha256:remote"}}
+
+    api.inspect_distribution = inspect_distribution
+    return api, adapter, asks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drops, adapter, asked",
+    [
+        # one drop: retried once with the rent's credentials, never anonymously
+        (1, None, [_RENT_AUTH, _RENT_AUTH]),
+        # dropped twice: a transport failure, not a registry answer
+        (2, None, [_RENT_AUTH, _RENT_AUTH]),
+        # the re-open outlasts the registry deadline: still a transport failure, never a registry timeout
+        (1, _SilentReopenAdapter(), [_RENT_AUTH]),
+    ],
+    ids=["dropped-once", "dropped-twice", "reopen-outlasts-the-deadline"],
+)
+async def test_a_dropped_registry_digest_ask_is_never_a_registry_answer(monkeypatch, drops, adapter, asked):
+    import services.rental_docker_sdk as sdk
+
+    monkeypatch.setattr(sdk, "_REGISTRY_DIGEST_TIMEOUT_SECONDS", 0.2)
+    api, adapter, asks = _distribution_api(drops=drops, adapter=adapter)
+    ask = _client(api).registry_digest(image="ghcr.io/org/app:prod", auth_config=_RENT_AUTH)
+
+    if drops == 1 and not isinstance(adapter, _SilentReopenAdapter):
+        assert await ask == "sha256:remote"
+    else:
+        with pytest.raises(RentalDockerOperationError) as raised:
+            await ask
+        assert is_rental_docker_transport_drop(raised.value)
+    assert asks == asked and adapter.reopen_calls == 1
 
 
 # ---------------------------------------------------------------------------

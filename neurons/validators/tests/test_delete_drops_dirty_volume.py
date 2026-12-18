@@ -641,7 +641,7 @@ async def test_delete_kills_a_kept_container_whose_exit_event_was_lost_and_remov
     async def answer(command: str):
         if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
             return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
-        if "kill -9" in command and "idkept" in command:
+        if 'echo "killed pid=' in command and "idkept" in command:
             killed.append(command)
             return _make_ssh_command_result(stdout="killed pid=7 shim=8 init=gone\n")
         if "docker rm -fv" in command and not killed:
@@ -667,7 +667,7 @@ async def test_delete_answers_in_progress_when_the_rm_after_the_direct_kill_does
     async def answer(command: str):
         if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
             return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
-        if "kill -9" in command and "idkept" in command:
+        if 'echo "killed pid=' in command and "idkept" in command:
             killed.append(command)
             return _make_ssh_command_result(stdout="killed pid=7 shim=8 init=gone\n")
         if "docker rm -fv" in command:
@@ -683,3 +683,41 @@ async def test_delete_answers_in_progress_when_the_rm_after_the_direct_kill_does
     assert isinstance(result, FailedContainerRequest)
     assert result.error_code == FailedContainerErrorCodes.DeletionInProgress
     assert len(killed) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_never_removes_a_kept_container_whose_processes_outlived_the_direct_kill(docker_service, monkeypatch):
+    # processes left after the direct kill (others=failed): an rm now would confirm a delete while they still run
+    killed, removes = [], []
+
+    async def answer(command: str):
+        if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
+            return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
+        if 'echo "killed pid=' in command and "idkept" in command:
+            killed.append(command)
+            return _make_ssh_command_result(stdout="killed pid=7 shim=8 others=failed init=gone\n")
+        if "docker rm -fv" in command and "idkept" in command:
+            removes.append(command)
+            return _make_ssh_command_result(exit_status=1, stderr="did not receive an exit event")
+        return await _host_answers()(command)
+
+    _wire_delete(docker_service, monkeypatch, answer)
+
+    result = await _delete(docker_service, _delete_payload())
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.error_code == FailedContainerErrorCodes.DeletionInProgress
+    assert len(killed) == 1 and len(removes) == 1
+
+
+@pytest.mark.asyncio
+async def test_force_remove_never_removes_a_container_whose_processes_outlived_the_direct_kill(docker_service):
+    # dockerd could not kill it, the direct kill left processes (others=failed): no second rm may confirm the delete
+    remove = AsyncMock(side_effect=[Exception("could not kill container: tried to kill container, but did not receive an exit event"), object()])
+    docker_service._force_remove_container = remove
+    ssh = Mock(run=AsyncMock(return_value=_make_ssh_command_result(stdout="killed pid=7 shim=8 others=failed init=gone\n")))
+
+    with pytest.raises(Exception, match="outlived the direct kill"):
+        await docker_service._force_remove_or_kill(Mock(), _delete_payload(), ssh, Mock())
+
+    assert remove.await_count == 1 and ssh.run.await_count == 1
