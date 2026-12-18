@@ -94,7 +94,7 @@ def test_provider_side_load_clamps_negative_to_zero():
         4,
         {"pod_a"},
     )
-    assert load == ProviderSideLoad(cpu_cores=0.0, disk_kb=0)
+    assert load == ProviderSideLoad(cpu_cores=0.0, disk_kb=0, cpu_cores_limit=2.0)
 
 
 def test_provider_side_load_skips_parts_with_missing_or_bad_inputs():
@@ -316,6 +316,44 @@ async def test_load_below_the_limits_passes(context_factory):
 
     assert result.passed is True
     assert result.event.reason_code == Msg.LOAD_OK.reason
+
+
+@pytest.mark.asyncio
+async def test_a_big_servers_own_housekeeping_is_below_its_limit(context_factory):
+    # A 240-thread server holds ~4 cores for its OS alone: the limit grows with the machine.
+    specs = {
+        "cpu": {"count": 240},
+        "docker": {
+            "host_cpu_percent": 4.4 / 240 * 100,
+            "containers": [{"name": "nginx", "cpu_percent": 0.0}],
+        },
+    }
+    ctx = context_factory(state=build_state(specs=specs, rented_data=_no_rentals()))
+
+    with provider_load_gate(enforce=True):
+        result = await ProviderSideLoadCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.LOAD_OK.reason
+    assert result.event.what_we_saw["cpu_cores_limit"] == 48.0
+
+
+@pytest.mark.asyncio
+async def test_a_small_machine_keeps_the_two_core_floor(context_factory):
+    specs = {
+        "cpu": {"count": 8},
+        "docker": {"host_cpu_percent": 25.0, "containers": [{"name": "nginx", "cpu_percent": 0.0}]},
+    }
+    ctx = context_factory(
+        state=build_state(specs=specs, rented_data=_no_rentals()),
+        runner=confirming_runner(2.0, 8, [("c1", "nginx", 0.0)]),
+    )
+
+    with provider_load_gate(enforce=True):
+        result = await ProviderSideLoadCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.what_we_saw["cpu_cores_limit"] == 2.0
 
 
 @pytest.mark.asyncio
