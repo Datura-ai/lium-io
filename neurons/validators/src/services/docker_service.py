@@ -3907,7 +3907,7 @@ def _fenced_stop_command(
     and remount holds it shared from before its `docker start` until its remount or its own stop is done, whether or
     not it got the Redis pod lock, so a start in progress fails the fence. The container is then paused (a frozen
     container takes no `docker start` or `docker exec`), its StartedAt and mount table re-read, and it is killed only
-    when both still match. Only a pause taken here is undone on failure.
+    when both still match. Before kill, only a pause taken here is undone on failure.
     Exit 0: stopped (or not running); 4: a start is in progress or landed since the read; 10: now holds its encrypted
     mount; anything else: not proven, nothing stopped."""
     paused_run = (
@@ -3920,7 +3920,7 @@ def _fenced_stop_command(
         'command -v flock >/dev/null 2>&1 && touch "$l" 2>/dev/null || exit 3; '
         'exec 9>>"$l"; flock -n -x 9 || exit 4; '
         f"d=/usr/bin/docker; id={shlex.quote(container_id)}; "
-        # Never thaw a pause owned by someone else, even on timeout or a failed mount check.
+        # Preserve a pre-existing pause unless the kill succeeds.
         'if $d pause "$id" >/dev/null 2>&1; then '
         "trap '$d unpause \"$id\" >/dev/null 2>&1' EXIT; "
         'else '
@@ -3934,8 +3934,16 @@ def _fenced_stop_command(
         f'[ "$c" = {expected_mount} ] || exit 3; '
         f"{paused_run}"
         '$d kill "$id" >/dev/null || exit 3; '
-        # Only report success once Docker confirms the stop.
-        f'for i in 1 2 3 4 5 6 7 8 9 10; do [ "$($d inspect -f {running} "$id")" = false ] && {{ trap - EXIT; exit 0; }}; '
+        # A pending SIGKILL may need a thaw. Never thaw a replacement run.
+        'trap - EXIT; '
+        'for i in 1 2 3 4 5 6 7 8 9 10; do '
+        'state=$($d inspect -f "{{.State.Running}} {{.State.Paused}} {{.State.StartedAt}}" "$id") || exit 3; '
+        f'[ "${{state#* * }}" = {shlex.quote(started_at)} ] || exit 4; '
+        'case "$state" in '
+        '"false "*) exit 0 ;; '
+        '"true true "*) $d unpause "$id" >/dev/null 2>&1 || : ;; '
+        '"true false "*) : ;; '
+        '*) exit 3 ;; esac; '
         "sleep 1; done; exit 3"
     )
 
