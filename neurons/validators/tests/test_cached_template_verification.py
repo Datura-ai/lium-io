@@ -1243,7 +1243,19 @@ async def test_a_default_tag_moved_away_and_back_opens_a_new_window(context_fact
     await redis.note_default_image_refs([lium1, other])
 
     assert await redis.target_current_since(lium1, f"{lium1}@sha256:aaa", 3_000.0, 3600) == 3_000.0
-    assert await redis.target_current_since(other, f"{other}@sha256:bbb", 3_000.0, 3600) == 1_000.0
+
+
+@pytest.mark.asyncio
+async def test_a_change_of_the_default_list_opens_a_new_window_for_every_default(context_factory):
+    # A tag leaves the list: nodes that recommended it now get another default, which is a switch for them too.
+    redis = _fake_redis_service()
+    removed, fallback = "daturaai/pytorch:cuda13", "daturaai/pytorch:cuda12"
+
+    await redis.note_default_image_refs([removed, fallback])
+    await redis.target_current_since(fallback, f"{fallback}@sha256:bbb", 1_000.0, 3600)
+    await redis.note_default_image_refs([fallback])
+
+    assert await redis.target_current_since(fallback, f"{fallback}@sha256:bbb", 3_000.0, 3600) == 3_000.0
 
 
 @pytest.mark.asyncio
@@ -1680,3 +1692,64 @@ async def test_a_change_rolled_back_mid_cycle_moves_the_window_back(context_fact
     assert result.passed is True
     assert result.event.reason_code == Msg.UPDATE_PENDING.reason
     assert (await redis.held_target_since(_IMAGE_REF)).target == f"{_IMAGE_REF}@{_IMAGE_DIGEST}"
+
+
+@pytest.mark.asyncio
+async def test_a_registry_read_that_agrees_with_the_window_still_outranks_an_older_read(
+    context_factory, monkeypatch, live_digest
+):
+    # Snapshot aaa; this check reads aaa from the registry; a check that read ccc before it finishes later and loses.
+    redis = _fake_redis_service()
+    held = f"{_IMAGE_REF}@{_IMAGE_DIGEST}"
+    await redis.target_current_since(_IMAGE_REF, held, 100.0, 3600, observed_at=90.0)
+    read_before_this_check = time.time()
+
+    await CachedTemplateVerificationCheck().run(_republish_ctx(context_factory, redis, _prefetch_doc(**_ESTABLISHED)))
+    late = await redis.target_current_since(
+        _IMAGE_REF, f"{_IMAGE_REF}@sha256:ccc", time.time(), 3600, observed_at=read_before_this_check
+    )
+
+    assert late > 100.0  # the late check is pending, never zeroed
+    assert (await redis.held_target_since(_IMAGE_REF))[:2] == (100.0, held)
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_window_is_not_written_again(context_factory, monkeypatch):
+    redis = _fake_redis_service()
+    target = f"{_IMAGE_REF}@{_IMAGE_DIGEST}"
+    await redis.target_current_since(_IMAGE_REF, target, 100.0, 3600, observed_at=90.0)
+    real_pipeline = redis.redis.pipeline
+    executed: list[bool] = []
+
+    def counting_pipeline(*args, **kwargs):
+        pipe = real_pipeline(*args, **kwargs)
+        real_execute = pipe.execute
+
+        async def execute(*a, **kw):
+            executed.append(True)
+            return await real_execute(*a, **kw)
+
+        pipe.execute = execute
+        return pipe
+
+    monkeypatch.setattr(redis.redis, "pipeline", counting_pipeline)
+    since = await redis.target_current_since(_IMAGE_REF, target, 200.0, 3600, observed_at=90.0)
+
+    assert since == 100.0
+    assert executed == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pull_of_a_newer_digest_reads_the_registry_and_gets_the_window(context_factory, live_digest):
+    # Snapshot aaa; the tag moved to ccc mid-cycle; the executor was told ccc and its pull failed.
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    live_digest["digest"] = "sha256:ccc"
+    doc = _prefetch_doc(first_sweep_ok_at="2026-09-20T10:00:00Z", expected_digest="sha256:ccc")
+    ctx = _uncached_ctx(context_factory, None, redis, doc, digests={_IMAGE_REF: _IMAGE_DIGEST})
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.UPDATE_PENDING.reason
+    assert result.event.what_we_saw["backend_digest"] == "sha256:ccc"

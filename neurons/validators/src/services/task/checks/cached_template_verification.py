@@ -480,11 +480,13 @@ class CachedTemplateVerificationCheck:
         self, ctx: Context, image_ref: str, target: str, registry_read_at: float | None, now: float
     ) -> float:
         """When the switch window for `target` started. Cycle setup writes the window once per image, so the
-        common case is a plain read; a check writes only for a missing key or a change it read mid-cycle."""
+        common case is a plain read; a check writes only for a missing key or a newer registry read mid-cycle."""
         redis = ctx.services.redis
         held = await redis.held_target_since(image_ref)
         if held is not None and is_same_switch_target(image_ref, held.target, target):
-            return held.since
+            if registry_read_at is None or registry_read_at <= held.observed_at:
+                return held.since
+            # a newer read of the same image is recorded, so a slower check with an older read loses to it
         if held is None or registry_read_at is not None:
             observed_at = 0.0 if registry_read_at is None else registry_read_at  # 0.0: age unknown, any read wins
             return await redis.target_current_since(
@@ -648,8 +650,8 @@ class CachedTemplateVerificationCheck:
                 prefetch_state = await self._read_prefetch_state(ctx)
             what["prefetch_state"] = prefetch_state
             pulled = _image_record(prefetch_state, image_ref).get("expected_digest")
-            if backend_digest and pulled and pulled != backend_digest and _pull_completed(prefetch_state, image_ref, pulled):
-                # The record names a digest other than the one resolved above: resolve the tag again.
+            if backend_digest and pulled and pulled != backend_digest:
+                # The executor was told another digest than the one resolved above: resolve the tag again.
                 read_at = time.time()
                 live_digest = await fetch_docker_hub_digest(image_ref)
                 if live_digest and live_digest != backend_digest:

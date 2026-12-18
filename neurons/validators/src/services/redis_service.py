@@ -253,7 +253,7 @@ def is_same_switch_target(image_ref: str, held: str, target: str) -> bool:
     return held == target or image_ref in (held, target) and held.startswith(image_ref) and target.startswith(image_ref)
 
 
-# The default image refs of the last job cycle: a ref that leaves the list loses its target_since key.
+# The default image refs of the last job cycle: a change of the list resets every target_since key.
 CACHED_TEMPLATE_DEFAULT_REFS_KEY = "cached_template_default_refs"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
@@ -1039,6 +1039,8 @@ class RedisService:
                 if held is not None and is_same_switch_target(image_ref, held.target, target):
                     since = held.since
                     stored = held.target if "@" in held.target else target
+                    if stored == held.target and observed_at <= held.observed_at:
+                        return since
                     observed_at = max(observed_at, held.observed_at)
                 elif held is not None and held.observed_at > observed_at:
                     return now
@@ -1057,16 +1059,15 @@ class RedisService:
         return _parse_target_since(await self.redis.get(f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"))
 
     async def note_default_image_refs(self, refs: Iterable[str]) -> None:
-        """Record this cycle's default image refs; a ref no longer among them loses its target_since key, so
-        when the default moves back to it, it is current again from its return and gets a new window."""
+        """Record this cycle's default image refs. When the list changes, every ref loses its target_since key and
+        gets a new window: a ref that left can return, and nodes that recommended it now get another default."""
         current = set(refs)
         if not current:
             return
         async with self.lock:
             previous = {r.decode() if isinstance(r, bytes) else r for r in await self.redis.smembers(CACHED_TEMPLATE_DEFAULT_REFS_KEY)}
             async with self.redis.pipeline(transaction=True) as pipe:
-                # a ref that joins a recorded list was away too: its key can be from before the list was kept
-                for ref in (previous ^ current) if previous else ():
+                for ref in (previous | current) if previous and previous != current else ():
                     pipe.delete(f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{ref}")
                 pipe.delete(CACHED_TEMPLATE_DEFAULT_REFS_KEY)
                 pipe.sadd(CACHED_TEMPLATE_DEFAULT_REFS_KEY, *current)
