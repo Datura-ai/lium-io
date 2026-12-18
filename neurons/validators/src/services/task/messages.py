@@ -3660,18 +3660,17 @@ class CachedTemplateMessages:
         ),
     )
     UPDATE_PENDING = MessageTemplate(
-        event="Recommended default image changed and the executor has not had its pre-pull yet",
+        event="Recommended default image changed and the node does not hold it yet",
         reason="RECOMMENDED_IMAGE_UPDATE_PENDING",
         severity="info",
         category="runtime",
         impact=(
             "None this cycle — a node is not failed against a newly published recommended image "
-            "until its executor has been told about it and finished one pull attempt, or the "
-            "grace window ends"
+            "until the switch window ends"
         ),
         remediation=(
             "No action needed yet: the executor's pre-pull fetches the new image on its next "
-            "refresh. If the image is still missing or stale when the grace ends, this check "
+            "refresh. If the image is still missing or stale when the window ends, this check "
             "fails and quotes the executor's pull error when it reported one."
         ),
     )

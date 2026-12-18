@@ -221,6 +221,11 @@ class Settings(BaseSettings):
     CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS: int = Field(
         env="CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS", default=30 * 60, ge=0
     )
+    # After the recommended image changes (new tag or new content), a node without it stays pending this long,
+    # even after a failed pull: the time to see a bad switch and roll it back before providers lose score.
+    CACHED_TEMPLATE_UPDATE_GRACE_SECONDS: int = Field(
+        env="CACHED_TEMPLATE_UPDATE_GRACE_SECONDS", default=3 * 3600, ge=0
+    )
 
     # Minimum NVIDIA driver requirement. Compared as a dotted version tuple against the
     # executor's reported gpu.driver (e.g. "580.95.05"). 580.65.06 is the r580 floor that
