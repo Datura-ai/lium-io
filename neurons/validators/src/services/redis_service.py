@@ -1381,6 +1381,17 @@ class RedisService:
             logger.error(_m("Error getting executor uptime: {e}", extra={"error": e}), exc_info=True)
             return 0
 
+    async def hold_reset_recovery(
+        self, miner_hotkey: str, executor_id: str, pod_id: str, recovery_id: str, gpu_uuids: list[str]
+    ) -> None:
+        """Refresh one delete guard across retries without replacing the original reset's mark."""
+        def refresh(marks: list[dict]) -> list[dict]:
+            guard = {"pod_id": pod_id, "kind": GPU_RESET_PENDING_KIND, "request_id": recovery_id}
+            others = [mark for mark in marks if not guard.items() <= mark.items()]
+            return [*others, {**guard, "time": int(time.time()), "gpu_uuids": gpu_uuids}]
+
+        await self._update_pending_pods(miner_hotkey, executor_id, refresh)
+
     async def add_pending_pod(
         self,
         miner_hotkey: str,

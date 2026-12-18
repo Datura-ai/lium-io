@@ -1850,7 +1850,7 @@ async def test_two_recent_resets_cover_their_own_missing_cards(context_factory, 
 @pytest.mark.parametrize("mount", [1, None])
 async def test_only_confirmed_missing_mount_queues_fenced_stop(mount):
     service = _redis_service()
-    await service.set("reset_progress:reset", "[]")
+    await _reset_in_progress(service)
     docker = _reset_service(service)
     docker.rental_docker_client_factory = MagicMock()
     client = docker.rental_docker_client_factory.connect.return_value.__aenter__.return_value
@@ -1858,12 +1858,29 @@ async def test_only_confirmed_missing_mount_queues_fenced_stop(mount):
     docker._mark_half_started_stop_pending = AsyncMock()
     docker._stop_half_started_container_later = MagicMock()
     connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    # Handoff can release the original mark before the old leader publishes its stop.
+    with patch("services.docker_service.ResetStopReceipt.confirmed", AsyncMock(return_value=False)):
+        first = await _check_interrupted(
+            AsyncMock(return_value=True), mount=1, docker=docker, command_id="reset", return_value=connection
+        )
+    assert first.mount_missing
+    assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+    await service.set("reset_progress:reset", "[]")
     assert await _check_interrupted(
         AsyncMock(return_value=True), mount=mount, docker=docker, command_id="reset", return_value=connection
     ) is None
     if mount == 1:
         assert docker._mark_half_started_stop_pending.await_args.args[2][1] == "id@started"
         docker._stop_half_started_container_later.assert_called_once()
+        assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+        await _check_interrupted(
+            AsyncMock(return_value=True), mount=1, docker=docker, command_id="reset", return_value=connection
+        )
+        assert len(await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)) == 1
+        assert await _check_interrupted(
+            AsyncMock(return_value=False), docker=docker, command_id="reset", return_value=connection
+        )
+        assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
     else:
         docker._mark_half_started_stop_pending.assert_not_awaited()
         docker._stop_half_started_container_later.assert_not_called()

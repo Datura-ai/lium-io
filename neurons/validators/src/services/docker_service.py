@@ -18261,6 +18261,8 @@ class DockerService:
         active, else None. Reads only, under the same pod lock as a reset; only a conclusive check removes the run's
         gpu_reset mark."""
 
+        # The original reset's finally can still clear its own request during handoff.
+        recovery_id = f"recovery:{payload.command_id}"
         mount_missing = False
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
@@ -18295,6 +18297,10 @@ class DockerService:
                             return GpuResetReport(ok=False, detail="checking the interrupted container start")
                     elif identity:
                         recorded = (payload.container_name, identity, datetime.now(timezone.utc).isoformat(), path)
+                        # Protect the renter delete guard before publishing either retry.
+                        await self.redis_service.hold_reset_recovery(
+                            payload.miner_hotkey, payload.executor_id, payload.pod_id, recovery_id, payload.gpu_uuids
+                        )
                         await self._mark_half_started_stop_pending(executor_info, payload.pod_id, recorded, default_extra)
                         self._stop_half_started_container_later(
                             executor_info, private_key, recorded, payload.pod_id, default_extra
@@ -18324,6 +18330,11 @@ class DockerService:
                     payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND,
                     request_id=payload.request_id,
                 )
+                if payload.command_id:
+                    await self.redis_service.remove_pending_pod(
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND,
+                        request_id=recovery_id,
+                    )
             except Exception as exc:
                 logger.warning(
                     _m("Interrupted GPU reset mark handoff failed", extra=get_extra_info({**default_extra, "error": str(exc)}))
@@ -18337,7 +18348,7 @@ class DockerService:
             keypair,
             private_key,
             label="Check interrupted pod GPU reset",
-            # writes no mark; an inconclusive check leaves the run's mark to a reset that may still be running elsewhere
+            # Recovery manages its own mark until the host check settles.
             kind=None,
             operate=operate,
             failed=lambda detail: GpuResetReport(ok=False, detail=detail),
