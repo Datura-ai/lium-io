@@ -12,10 +12,10 @@ from protocol.vc_protocol.validator_requests import ContainerState, PodContainer
 
 from core.config import settings
 from core.docker_utils import (
-    ContainerDeathDiagnostics,
     DockerCommand,
     collect_container_death_diagnostics,
     reports_missing_container,
+    stopped_on_the_host,
 )
 from protocol.vc_protocol.compute_requests import (
     CPU_QUOTA_EXCEEDS_HOST_REASON,
@@ -23,7 +23,11 @@ from protocol.vc_protocol.compute_requests import (
     GPU_RUNTIME_NVML_MISMATCH_REASON,
     FillerRunActiveResponse,
 )
-from services.redis_service import FILLER_REMOVED_BY_VALIDATOR_PREFIX
+from services.redis_service import (
+    FILLER_REMOVED_BY_VALIDATOR_PREFIX,
+    FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL,
+    filler_removed_by_validator_key,
+)
 from services.upload_nonce import upload_nonce_for_miner
 
 from ...const import (
@@ -60,27 +64,30 @@ _GPU_RUNTIME_QUARANTINE: dict[str, GpuRuntimeQuarantine] = {
     ),
 }
 
-async def _deleting_pod_states(ctx: Context, deleting_pods: list[dict]) -> list[PodContainerState]:
-    """DAH-7816: the container state of the pods the backend is still deleting (its skipped_rented answer names them;
-    the rented list leaves them out, so no other check reads them). A delete whose docker rm outlived its reply finishes
-    on the host later; an absent reading here is what lets the backend close that rental. The host's docker record
-    only, as gpu_loss_hold reads it; a pod this read did not observe is left out, never reported unknown."""
-    names = {str(pod.get("container_name")): str(pod.get("pod_id")) for pod in deleting_pods if pod.get("container_name")}
-    # It runs after the backend's answer, which may come late in the task: the read gets only the task time left
-    # past the probe cleanup's and the result's reserve, so it can never make the task cancel drop the cycle result.
+
+async def inspect_deleting_containers(ctx: Context, names: list[str]) -> asyncssh.SSHCompletedProcess | None:
+    # A late read must leave time for probe cleanup and publication.
     seconds = min(_DELETING_READ_TIMEOUT_SECONDS, task_seconds_left(ctx) - _CLEANUP_RESERVE_SECONDS)
     if not names or seconds < 1:
-        return []
+        return None
     try:
-        res = await asyncio.wait_for(
+        return await asyncio.wait_for(
             ctx.ssh.run(
-                "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' "
+                "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' --type container -- "
                 + " ".join(shlex.quote(name) for name in names),
                 timeout=seconds,
             ),
             timeout=seconds,
         )
     except (asyncssh.Error, OSError, TimeoutError):
+        return None
+
+
+async def _deleting_pod_states(ctx: Context, deleting_pods: list[dict]) -> list[PodContainerState]:
+    # A delete may finish on the host after its reply times out. Only report pods Docker identified.
+    names = {str(pod.get("container_name")): str(pod.get("pod_id")) for pod in deleting_pods if pod.get("container_name")}
+    res = await inspect_deleting_containers(ctx, list(names))
+    if res is None:
         return []
     status: dict[str, str] = {}
     for line in (getattr(res, "stdout", "") or "").splitlines():
@@ -136,26 +143,6 @@ _DOCKER_STATUS_REMOVING = "removing"
 _DOCKER_STATUS_EXITED = "exited"
 _DOCKER_STATES_PROVING_NO_DEATH = frozenset({"running", "created", "restarting", "paused", "dead"})
 
-# Docker reports 128 + signal number when something outside the container terminated its PID 1:
-# `docker stop` sends SIGTERM (143), `docker kill` sends SIGKILL (137). A job that died on its own
-# exits with the code its own process chose, never with these.
-_EXIT_CODES_FROM_AN_EXTERNAL_SIGNAL = frozenset({137, 143})
-
-
-def _was_deliberately_stopped_on_the_host(diagnostics: ContainerDeathDiagnostics) -> bool:
-    """Whether someone on the host terminated the filler rather than the job dying by itself.
-
-    Fillers run with `restart: unless-stopped`, so anything that merely killed the process would be
-    back up by the next probe; a container still sitting in `exited` after an external signal was
-    stopped on purpose. An out-of-memory kill carries the same exit code but is the kernel
-    reclaiming memory, not a choice the host made, so it is excluded. So is a container docker tried to
-    restart and could not (State.Error set, e.g. a GPU device gone after a VM reboot): docker never
-    restarts one stopped on purpose.
-    """
-    if diagnostics.exit_code not in _EXIT_CODES_FROM_AN_EXTERNAL_SIGNAL or diagnostics.error:
-        return False
-    return not diagnostics.oom_killed
-
 _FILLER_VERDICT_SEVERITY: dict[str, int] = {
     Msg.FILLER_KILLED.reason: 3,
     # Removed or stopped, the node took the job down either way — same rank, same penalty.
@@ -169,13 +156,19 @@ _FILLER_VERDICT_SEVERITY: dict[str, int] = {
 }
 
 
-async def _removed_by_validator(ctx: Context, filler_container: str) -> bool:
-    """We removed this filler ourselves (GPU recheck, failed sshd) and the backend has not closed its run yet."""
-    key = f"{FILLER_REMOVED_BY_VALIDATOR_PREFIX}{filler_container}"
+async def _removal_mark(ctx: Context, filler_container: str) -> str | None:
+    """The mark of our own removal of this filler (GPU recheck, failed sshd) while the backend has not closed its run:
+    "1", or FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL when the host had stopped it first; None when we did not remove it."""
+    key = filler_removed_by_validator_key(ctx.executor.uuid, filler_container)
     try:
-        return await ctx.services.redis.get(key) is not None
+        mark = await ctx.services.redis.get(key)
+        if mark is None:
+            # review 4829060503: a removal by the previous release left only the unscoped mark; honour it for its TTL.
+            # shortcut: drop this read one release after this rollout, once every unscoped mark (2 h TTL) has lapsed
+            mark = await ctx.services.redis.get(f"{FILLER_REMOVED_BY_VALIDATOR_PREFIX}{filler_container}")
     except Exception:  # noqa: BLE001 — no mark readable: probe the container as before
-        return False
+        return None
+    return mark.decode() if isinstance(mark, bytes) else mark
 
 
 class RentalVerificationCheck:
@@ -647,19 +640,19 @@ class RentalVerificationCheck:
         # which is what the backend needs to close zombie RUNNING runs (DAH-2471). It is NOT the
         # removal verdict: whether the host removed it or it exited on its own is decided below,
         # from the death diagnostics (DAH-2730).
+        # The host's boot id lets the backend end a run whose host restarted or is another machine
+        # since the run was seen on it.
         filler_run: FillerRunActiveResponse | None = await ctx.services.backend.get_filler_run_active(
-            filler_run_id, container_missing=True
+            filler_run_id,
+            container_missing=True,
+            boot_id=(ctx.state.specs or {}).get("boot_id"),
+            gpu_set_moved=ctx.gpu_set_moved is not None,
+            check_started_at=ctx.check_started_at,
         )
 
         if filler_run is None:
             return self._filler_state_unknown_result(
                 ctx, filler_container, reason="filler-run re-check API unavailable"
-            )
-
-        if await _removed_by_validator(ctx, filler_container):
-            # the report above still feeds the backend's close of the run
-            return self._filler_state_unknown_result(
-                ctx, filler_container, reason="the validator removed this filler itself"
             )
 
         if not filler_run.active:
@@ -737,7 +730,7 @@ class RentalVerificationCheck:
                     ),
                     details=diagnostics.to_log_fields(),
                 )
-            if _was_deliberately_stopped_on_the_host(diagnostics):
+            if stopped_on_the_host(diagnostics):
                 event = render_message(
                     Msg.FILLER_STOPPED_BY_HOST,
                     ctx=ctx,
@@ -752,6 +745,23 @@ class RentalVerificationCheck:
                 what={**what_we_saw, "enforced": False},
             )
             return CheckResult(passed=True, event=event, updates={})
+
+        mark = await _removal_mark(ctx, filler_container)
+        if mark == FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL:
+            # the host stopped it before our removal took it away: the stop is the host's, as if seen above
+            event = render_message(
+                Msg.FILLER_STOPPED_BY_HOST,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={**what_we_saw, "stopped_before_validator_removal": True, "enforced": True},
+            )
+            return CheckResult(passed=False, event=event, updates={})
+        if mark is not None:
+            # only this removal, of this node's container, is ours: a stop judged above or another filler still books.
+            # The missing report sent before this still feeds the backend's close of the run
+            return self._filler_state_unknown_result(
+                ctx, filler_container, reason="the validator removed this filler itself"
+            )
 
         event = render_message(
             Msg.FILLER_KILLED,

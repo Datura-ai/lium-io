@@ -17,10 +17,12 @@ import uuid
 
 import pytest
 import redis
+from clients.miner_rest import REST_SSH_SUBMIT_TIMEOUT
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.ioc import ioc  # constructs the validator's services from the tester's env (tests/conftest.py stubs the chain first)
-from services.miner_service import REST_SSH_SUBMIT_TIMEOUT
+from services.ioc import (
+    ioc,  # constructs the validator's services from the tester's env (tests/conftest.py stubs the chain first)
+)
 from services.redis_service import MACHINE_SPEC_CHANNEL
 from services.task.checks import SysboxRequiredCheck
 from services.task.pipeline_factory import PipelineFactory
@@ -35,7 +37,7 @@ def services():
     return ioc
 
 
-async def _one_cycle(svc, miner_address=lib.MINER_IP, miner_port=lib.MINER_PORT):
+async def _one_cycle(svc, miner_address=lib.MINER_IP, miner_port=lib.MINER_PORT, *, rented_data=None):
     payload = MinerJobRequestPayload(
         job_batch_id=f"e2e-{uuid.uuid4()}",
         miner_hotkey=lib.MINER_HOTKEY,
@@ -49,7 +51,7 @@ async def _one_cycle(svc, miner_address=lib.MINER_IP, miner_port=lib.MINER_PORT)
     result = await svc["MinerService"].request_job_to_miner(
         payload=payload,
         encrypted_files=encrypted_files,
-        rented_data=RentedExecutorsResponse(executors={}),
+        rented_data=rented_data or RentedExecutorsResponse(executors={}),
         default_docker_image_digests={},
         executor_image_snapshot=None,
     )
@@ -87,12 +89,25 @@ def test_cycle_verdict_is_published_for_the_platform(services):
     sub.subscribe(MACHINE_SPEC_CHANNEL)
     time.sleep(0.5)
 
-    payload, result, _ = lib.run(_one_cycle(services))
-    lib.run(services["MinerService"].publish_machine_specs(result["results"], payload.miner_hotkey, payload.miner_coldkey))
+    # Reuse this cycle to carry a provider's Spot listing from the platform feed
+    # through the real validator. No filler runs on this stack.
+    listing = RentedExecutorsResponse(
+        executors={}, spot_executor_ids=[lib.EXECUTOR_UUID], provider_spot_executor_ids=[lib.EXECUTOR_UUID]
+    )
+    payload, result, _ = lib.run(_one_cycle(services, rented_data=listing))
+    job, = result["results"]
+    assert job.is_spot and job.is_on_spot_pay_list
+    assert not job.has_lium_filler
+    lib.run(
+        services["MinerService"].spec_publisher.publish_machine_specs(
+            result["results"], payload.miner_hotkey, payload.miner_coldkey
+        )
+    )
 
     msg = lib.wait_for(lambda: sub.get_message(timeout=1.0), timeout=30, interval=0.2, what="MACHINE_SPEC_CHANNEL message")
     body = json.loads(msg["data"])
     lib.write_artifact("machine-spec-message.json", body)
+    assert body["specs"]["is_spot"] is True
     assert body["executor_uuid"] == lib.EXECUTOR_UUID
     assert body["miner_hotkey"] == lib.MINER_HOTKEY and body["job_batch_id"] == payload.job_batch_id
     assert body["executor_ip"] == lib.EXECUTOR_IP and body["executor_ssh_port"] == lib.EXECUTOR_SSH_PORT
@@ -100,6 +115,9 @@ def test_cycle_verdict_is_published_for_the_platform(services):
         assert key in body, f"{key} missing from the published verdict"
     assert body["batch_total"] == 1
     if not lib.GPU:
+        from tests.cycle.listing_checks import check_failed_validation_reason
+
+        check_failed_validation_reason(job)
         assert body["score"] == 0 and "SCRAPE_FAILED_" in body["log_text"]
 
 

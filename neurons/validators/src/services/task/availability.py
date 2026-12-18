@@ -37,6 +37,8 @@ class ReachTarget(StrEnum):
     EXECUTOR_PORTS = "executor_ports"
     # The node as a whole: a fatal check failed (failed_check_event).
     NODE = "node"
+    # The internet, from a container on the node (ContainerOutboundCheck).
+    INTERNET = "internet"
 
 
 # The longest peer-supplied text a reading may keep: the node writes it, the portal shows it.
@@ -87,6 +89,8 @@ class AvailabilityErrorCode(StrEnum):
     HOST_IP_FORWARD_DISABLED = "HOST_IP_FORWARD_DISABLED"
     # a rented host whose Sysbox is below SYSBOX_MIN_VERSION, with the switch on (SysboxRequiredCheck)
     SYSBOX_BELOW_MINIMUM_VERSION = "SYSBOX_BELOW_MINIMUM_VERSION"
+    # a confirmed outbound outage from a container on the node's own rental network (ContainerOutboundCheck)
+    NO_OUTBOUND_INTERNET = "NO_OUTBOUND_INTERNET"
 
 
 # Faults the node itself proved: never a sign of our own outage, and never silenced with one.
@@ -489,6 +493,7 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
         "GPU_UUID_CHANGED",
         "LOGIN_USER_NOT_ROOT",
         "NVLINK_FAULT",
+        "NVIDIA_DRIVER_BELOW_MINIMUM",
         "RENTAL_PROBE_NOT_YET_PROVEN",
     }
 )

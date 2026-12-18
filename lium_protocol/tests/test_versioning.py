@@ -23,6 +23,7 @@ FILES = [
     "lium_protocol/http.py",
 ]
 VALIDATOR_PROTOCOL = "neurons/validators/validator_protocol"
+UNRELEASED = "neurons/validators/unreleased_protocol_changes"
 
 
 def run(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -41,6 +42,7 @@ def repo(tmp_path: Path) -> Path:
         shutil.copy(PACKAGE / name, tmp_path / "lium_protocol" / name)
     (tmp_path / VALIDATOR_PROTOCOL).parent.mkdir(parents=True)
     shutil.copy(PACKAGE.parent / VALIDATOR_PROTOCOL, tmp_path / VALIDATOR_PROTOCOL)
+    shutil.copy(PACKAGE.parent / UNRELEASED, tmp_path / UNRELEASED)
     run(tmp_path, "git", "init", "-q")
     commit(tmp_path, "base")
     return tmp_path
@@ -67,6 +69,11 @@ def change_wire(repo: Path) -> None:
     path.write_text(path.read_text().replace('  "$defs": {\n', '  "$defs": {\n    "NewField": {},\n', 1))
 
 
+def tag_released(repo: Path) -> None:
+    # the fixture's base commit is the released protocol, as lium-protocol-v<version> is on the real repo
+    run(repo, "git", "tag", f"lium-protocol-v{PROTOCOL_VERSION}")
+
+
 def next_minor() -> str:
     major, minor, _ = PROTOCOL_VERSION.split(".")
     return f"{major}.{int(minor) + 1}.0"
@@ -75,6 +82,7 @@ def next_minor() -> str:
 def test_release_takes_the_highest_bump_writes_every_file_and_removes_fragments(repo: Path) -> None:
     fragment(repo, "a", "minor", "`X.a` (optional).")
     fragment(repo, "b", "major", "`Y` removed.")
+    (repo / UNRELEASED).write_text("a.md\nb.md\n")
     result = release(repo)
     assert result.returncode == 0, result.stderr
     new = f"{MAJOR + 1}.0.0"
@@ -91,6 +99,8 @@ def test_release_takes_the_highest_bump_writes_every_file_and_removes_fragments(
     assert not (repo / SNAPSHOT.format(MAJOR)).exists()
     assert f'"protocol_version": "{new}"' in (repo / SNAPSHOT.format(MAJOR + 1)).read_text()
     assert list((root / "changes").iterdir()) == []
+    # and the validator image's list of unreleased changes empties, so its prod build waits only on the version
+    assert (repo / UNRELEASED).read_text() == ""
     assert f"lium-protocol-v{new}" in result.stdout
 
 
@@ -153,13 +163,15 @@ def test_release_pr_passes(repo: Path, bump: str) -> None:
 
 
 def test_a_release_that_keeps_the_base_version_fails(repo: Path) -> None:
-    """a release rebased onto another release and resolved to the base's version deletes fragments but names no new wire"""
+    """a release rebased onto another release and resolved to the base's version deletes fragments but names no new
+    wire: it reads as a withdrawal that leaves the wire changed"""
+    tag_released(repo)
     change_wire(repo)
     fragment(repo, "new-field", "minor")
     commit(repo, "feature")
     (repo / "lium_protocol/changes/new-field.md").unlink()
     result = check(repo)
-    assert result.returncode == 1 and "must set PROTOCOL_VERSION" in result.stdout
+    assert result.returncode == 1 and "must bring the wire back to" in result.stdout
 
 
 def test_a_release_that_lowers_the_version_fails(repo: Path) -> None:
@@ -262,9 +274,44 @@ def test_the_readme_revert_path_for_an_unreleased_wire_change_passes(repo: Path)
     reverted = run(repo, "git", "-c", "user.name=t", "-c", "user.email=t@t", "revert", "--no-edit", "HEAD")
     assert reverted.returncode == 0, reverted.stderr
     alone = run(repo / "lium_protocol", sys.executable, str(SCRIPTS / "check_version.py"), "HEAD^")
-    assert alone.returncode == 1   # a bare revert deletes the fragment, which reads as a release
+    assert alone.returncode == 1 and "is not fetched" in alone.stdout   # no released tag to hold the revert against
     run(repo, "git", "checkout", "HEAD^", "--", "lium_protocol/changes/new-field.md")
     fragment(repo, "revert-new-field", "major", "`NewField` removed again.")
     commit(repo, "keep the fragment, add one for the revert")
     result = run(repo / "lium_protocol", sys.executable, str(SCRIPTS / "check_version.py"), "HEAD~2")
     assert result.returncode == 0, result.stdout
+
+
+def test_a_bare_revert_back_to_the_released_wire_passes(repo: Path) -> None:
+    """lium-io#2821: reverting an unreleased wire change with its fragment, so the wire is the released tag's again"""
+    tag_released(repo)
+    change_wire(repo)
+    fragment(repo, "new-field", "minor")
+    (repo / UNRELEASED).write_text("new-field.md\n")
+    commit(repo, "a wire change, not released")
+    reverted = run(repo, "git", "-c", "user.name=t", "-c", "user.email=t@t", "revert", "--no-edit", "HEAD")
+    assert reverted.returncode == 0, reverted.stderr
+    result = run(repo / "lium_protocol", sys.executable, str(SCRIPTS / "check_version.py"), "HEAD^")
+    assert result.returncode == 0, result.stdout
+
+
+def test_a_withdrawal_that_leaves_another_fragment_of_its_base_fails(repo: Path) -> None:
+    tag_released(repo)
+    fragment(repo, "kept", "minor")
+    change_wire(repo)
+    fragment(repo, "new-field", "minor")
+    commit(repo, "two unreleased changes")
+    (repo / "lium_protocol/changes/new-field.md").unlink()
+    result = check(repo)
+    assert result.returncode == 1 and "must take every fragment on its base" in result.stdout
+    assert "kept.md" in result.stdout
+
+
+def test_a_withdrawal_that_adds_a_fragment_fails(repo: Path) -> None:
+    tag_released(repo)
+    fragment(repo, "old", "minor")
+    commit(repo, "an unreleased change")
+    (repo / "lium_protocol/changes/old.md").unlink()
+    fragment(repo, "other", "minor")
+    result = check(repo)
+    assert result.returncode == 1 and "must take every fragment on its base and add none" in result.stdout
