@@ -211,6 +211,7 @@ class PodSshObservation(pydantic.BaseModel):
     result: PodSshResult
     errno: int | None = None
     fleet_ok: bool = True
+    observed_at: datetime | None = None
 
 
 class CouldNotLookCode(enum.StrEnum):
@@ -263,6 +264,9 @@ class PodStatesReport(ValidatorMessage):
     chunk_index: int = pydantic.Field(ge=0)
     chunk_total: int = pydantic.Field(ge=1)
     pod_states: list[PodContainerState] = pydantic.Field(min_length=1, max_length=POD_STATES_MAX_ITEMS)
+    # The same check start as the cycle's `ExecutorSpecRequest.check_started_at`, so the states are dated by the
+    # check that saw them, not by the batch. None from a publisher that predates the field.
+    check_started_at: datetime | None = None
 
 
 @VALIDATOR_MESSAGES.register
@@ -335,6 +339,9 @@ class ExecutorSpecRequest(ValidatorMessage):
     # This cycle's DinD test container started on the host and its sshd never answered (a failing container
     # runtime). None from a publisher that predates the field.
     host_runtime_fault: bool | None = None
+    # The GPU UUIDs this cycle's own kernel read (/proc/driver/nvidia) found for the node, set only from that read,
+    # never copied from `specs`. None when no read was made or it failed, or from a publisher that predates the field.
+    kernel_gpu_uuids_read: list[str] | None = None
     # A rented node whose machine scrape saw the Sysbox daemons down (its sysbox-runc test refused by sysbox-fs or
     # sysbox-mgr). `sysbox_runtime` still carries the node's last verified value. Separate from `host_runtime_fault`:
     # it is not a reason to stop billing. None from a publisher that predates the field.
@@ -352,8 +359,8 @@ class ExecutorSpecRequest(ValidatorMessage):
     # cycle ran in full on the node and passed; a skipped run, or a pass reached without that check's own probe, is not
     # listed. [] when none did; None from a validator that does not send it.
     idle_checks_passed: list[str] | None = None
-    # When an express recheck outside the cycle started; its `job_batch_id` is still the cycle's. None for a cycle's
-    # own report and from a publisher that predates the field.
+    # When this node check started (a wave check, a rerun or an express recheck); its `job_batch_id` is still the
+    # cycle's. None from a publisher that predates the field, or that stamped only express rechecks.
     check_started_at: datetime | None = None
 
 

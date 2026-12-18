@@ -2678,6 +2678,21 @@
           "title": "Job Batch Id",
           "type": "string"
         },
+        "kernel_gpu_uuids_read": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kernel Gpu Uuids Read"
+        },
         "log_status": {
           "anyOf": [
             {
@@ -5363,6 +5378,19 @@
           "title": "Fleet Ok",
           "type": "boolean"
         },
+        "observed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observed At"
+        },
         "pod_id": {
           "title": "Pod Id",
           "type": "string"
@@ -5418,6 +5446,19 @@
     "PodStatesReport": {
       "description": "DAH-3338: one chunk of the container states one cycle saw on one node, sent after that cycle's\n`ExecutorSpecRequest`. The backend writes the\nstates onto the rental rows and nothing else (no cycle row, no validation report); the write is\nidempotent. `job_batch_id` is the cycle; `chunk_index` counts from 0 up to `chunk_total - 1`.",
       "properties": {
+        "check_started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Check Started At"
+        },
         "chunk_index": {
           "minimum": 0,
           "title": "Chunk Index",
