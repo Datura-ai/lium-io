@@ -93,3 +93,19 @@ Code: `src/services/task/checks/container_download_speed.py`.
 A rented node gets the same downloads plus a disk write, from a throwaway container beside the renter's pod, once every `RENTED_THROUGHPUT_INTERVAL_HOURS` (3). The container writes 256 MiB with fsync (O_DIRECT where the filesystem takes it) and reads the two pinned files. Each run logs `RENTED_THROUGHPUT`. A reading fails when the downloads fail the test above, or the write runs under `RENTED_THROUGHPUT_DISK_MIN_MB_PER_S` (50). The renter's own traffic is not an excuse below those floors. When the 2 s before the probe already moved `RENTED_THROUGHPUT_BUSY_MBPS` (200) in either direction on the host's network cards or `RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S` (200) on a disk under the docker root, a slow side is inconclusive (see below), since the host can make that load itself. A slow side is also inconclusive when the host's network counters cannot be read, when the disk under the docker root cannot be identified, or when the download fell back to the default bridge instead of `lium-rentals`. A download container that never reports and a disk write that fails or reports nothing are inconclusive too. Only an HTTP error or an endpoint the validator cannot reach either stays no verdict without a limit, since neither is the node's doing. When, while the probe measured a failing side, the rented pods themselves moved 5 Mbps on their own network interfaces, or 2 MB/s or 20 requests/s in their own container cgroup, that is renter load. Only the pods' own counters count, so traffic the host makes outside the pods cannot excuse a slow node. The validator also checks every process in the pod's cgroup and network namespace. If all of them belong to the container (started by its init), the side is no verdict, however often it happens: a renter keeping the disk or link busy is never slow. If a process from outside the container was attached there, the pod's load does not count and the side fails. If the processes cannot be read, the side is inconclusive. A failing side is also inconclusive when any rented pod's counters cannot be read at both the start and the end of that side (the pod stopped, restarted or was never readable). Inconclusive means no strike and no pass, however many in a row, and the node is measured again 30 min later: load that cannot be attributed never fails a node. Two failing readings among one side's last three set the score to 0 (`RENTED_THROUGHPUT_SLOW`), even with a pass between them, until that side passes a reading. A side that failed is read again 30 min later. Its message names the failed side (network, with the source, or disk) and the measured value against the required one. A due reading is skipped when the earlier checks left too little of the cycle; three such skips in a row set the score to 0 (`RENTED_THROUGHPUT_NOT_RUN`) until a reading completes. The rental keeps running.
 
 Code: `src/services/task/checks/rented_throughput.py`.
+
+## RoCE bandwidth on bonded links
+
+The validator first measures each eligible pair with one queue pair. After the
+RoCE and EFA checks, it uses the remaining probe budget to repeat successful
+RoCE measurements with four queue pairs. A bond may distribute those flows over
+more than one physical link. The rates alone cannot prove which links were used.
+
+To compare rates, find the validator's `RoCE link comparison` log entry for
+the two executors. It reports the baseline in `gigabits_per_second` and the
+diagnostic rate in `four_qp_gigabits_per_second`. A null diagnostic rate means
+the second run returned no usable result.
+
+The portal stores only the baseline rate and its timestamp for the pair.
+It drops the four-queue-pair field when parsing the validator report. The
+diagnostic does not affect scoring or establish connectivity.
