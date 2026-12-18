@@ -56,16 +56,19 @@ def insn(code, dst, src, off, imm):
     return struct.pack("<BBhi", code, dst | src << 4, off, imm)
 
 
-if mode == "all" and not os.path.exists(pin):
+# log loads the program and drops it: a host that would refuse the filter reports why before all is switched on
+if mode != "remove" and not os.path.exists(pin):
     # level == SOL_TCP and optname == TCP_ULP: return -EPERM, anything else: 0 (run the hook as usual)
     code = insn(0x79, 2, 1, 8, 0) + insn(0x56, 2, 0, 4, 6) + insn(0x79, 2, 1, 16, 0) + insn(0x56, 2, 0, 2, 31)
     code += insn(0xB7, 0, 0, 0, -1) + insn(0x95, 0, 0, 0, 0) + insn(0xB7, 0, 0, 0, 0) + insn(0x95, 0, 0, 0, 0)
     insns = ctypes.create_string_buffer(code, len(code))
     gpl = ctypes.create_string_buffer(b"GPL")
     load = struct.pack("<IIQQ24x16sII36xI", 26, 8, ctypes.addressof(insns), ctypes.addressof(gpl), b"lium_no_ktls", 0, 26, hook_id())
-    link = bpf(17, struct.pack("<QI", 0, bpf(5, load)))
-    path = ctypes.create_string_buffer(pin.encode())
-    bpf(6, struct.pack("<QI", ctypes.addressof(path), link))
+    prog = bpf(5, load)
+    if mode == "all":
+        link = bpf(17, struct.pack("<QI", 0, prog))
+        path = ctypes.create_string_buffer(pin.encode())
+        bpf(6, struct.pack("<QI", ctypes.addressof(path), link))
 if mode == "remove" and os.path.exists(pin):
     os.unlink(pin)
 loaded = any(line.startswith("tls ") for line in open("/proc/modules"))

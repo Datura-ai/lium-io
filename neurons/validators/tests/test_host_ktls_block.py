@@ -118,7 +118,8 @@ async def test_read_only_modes_change_nothing_on_the_host(host, tmp_path, mode, 
 
     assert result.event.what_we_saw["mode"] == "log"
     assert result.event.what_we_saw["state"] == "not_filtered"
-    assert not (tmp_path / PIN).exists() and not (tmp_path / "calls").exists()
+    assert not (tmp_path / PIN).exists()
+    assert (tmp_path / "calls").read_text() == "321 5 3\n"
 
 
 async def test_log_reports_whether_tls_is_loaded_and_which_modules_hold_it(host, tmp_path):
@@ -163,11 +164,13 @@ async def test_remove_takes_the_filter_off(host, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "arch,refused,btf,reason",
+    "mode,arch,refused,btf,reason",
     [
-        ("x86_64", True, BTF, "bpf 5: Operation not permitted"),
-        ("riscv64", False, BTF, "unsupported arch"),
+        ("all", "x86_64", True, BTF, "bpf 5: Operation not permitted"),
+        ("log", "x86_64", True, BTF, "bpf 5: Operation not permitted"),
+        ("all", "riscv64", False, BTF, "unsupported arch"),
         (
+            "all",
             "x86_64",
             False,
             BTF.replace(b"security_socket_setsockopt", b"security_socket_setsockopx"),
@@ -176,13 +179,13 @@ async def test_remove_takes_the_filter_off(host, tmp_path):
     ],
 )
 async def test_a_host_that_cannot_take_the_filter_is_unknown_and_unchanged(
-    host, tmp_path, arch, refused, btf, reason
+    host, tmp_path, mode, arch, refused, btf, reason
 ):
     (tmp_path / "sys/kernel/btf/vmlinux").write_bytes(btf)
     if refused:
         (tmp_path / "error").touch()
 
-    result = await host("all", arch=arch)
+    result = await host(mode, arch=arch)
 
     what = result.event.what_we_saw
     assert (result.passed, result.updates, what["state"], what["reason"]) == (
