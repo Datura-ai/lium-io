@@ -202,7 +202,7 @@ def rounds_to_measure(results: list[JobResult]) -> list[list[tuple[JobResult, Jo
 
 
 def _names_peer(result: JobResult, peer: JobResult) -> bool:
-    # Specs are fresh each job, so an entry here was written by this job's early sweep.
+    # The result handler drops entries a host reports, so an entry here is this job's early sweep.
     return any(
         entry.get("peer_executor_uuid") == peer.executor_info.uuid
         for entry in (result.spec or {}).get(SPEC_KEY) or []
@@ -422,7 +422,7 @@ async def measure_and_attach(
 
 async def gather_with_early_sweep(
     tasks: list[asyncio.Task], decrypted_private_key: str, log_extra: dict, job_started_at: float
-) -> list:
+) -> list[JobResult | BaseException | None]:
     """`asyncio.gather(*tasks, return_exceptions=True)` that sweeps the hosts already done while a
     few slow tasks still run.
 
