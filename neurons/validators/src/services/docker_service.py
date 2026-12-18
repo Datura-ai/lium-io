@@ -218,6 +218,7 @@ from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networkin
 from services.redis_service import (
     GPU_CLOCKS_PENDING_KIND,
     GPU_RESET_PENDING_KIND,
+    GPU_RESET_RECOVERY_PREFIX,
     HALF_STARTED_STOP_INDEX_PREFIX,
     EDIT_PARKED_CONTAINER_AFTER_EDIT_SECONDS,
     EDIT_PARKED_CONTAINER_PREFIX,
@@ -3926,9 +3927,13 @@ def _fenced_stop_command(
         '[ "$started" = "$expected" ] || exit 4; '
         'restore_pause() { '
         'state=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || return 0; '
-        '[ "$state" = "true $expected" ] && $d unpause "$id" >/dev/null 2>&1 || :; }; '
+        '[ "$state" = "$acquired" ] && $d unpause "$id" >/dev/null 2>&1 || :; }; '
         'if $d pause "$id" >/dev/null 2>&1; then '
-        "trap restore_pause EXIT; "
+        # A restart can land between the initial inspect and pause. Undo our
+        # pause on that run only, even when it is not the requested stop target.
+        'acquired=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || exit 3; '
+        'case "$acquired" in "true "?*) trap restore_pause EXIT ;; *) exit 4 ;; esac; '
+        '[ "$acquired" = "true $expected" ] || exit 4; '
         'else '
         f'r=$($d inspect -f {running} "$id") || exit 3; '
         '[ "$r" = false ] && exit 0; '
@@ -18268,7 +18273,7 @@ class DockerService:
         gpu_reset mark."""
 
         # The original reset's finally can still clear its own request during handoff.
-        recovery_id = f"recovery:{payload.command_id}"
+        recovery_id = f"{GPU_RESET_RECOVERY_PREFIX}{payload.command_id}"
         mount_missing = False
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):

@@ -1847,6 +1847,19 @@ async def test_two_recent_resets_cover_their_own_missing_cards(context_factory, 
 
 
 @pytest.mark.asyncio
+async def test_recovery_guard_blocks_delete_without_preserving_score(context_factory):
+    service = _redis_service()
+    await _scored_on_all_eight(context_factory, service)
+    await service.hold_reset_recovery(RENTAL_OWNER, EXECUTOR, POD_ID, "recovery:reset", H200_UUIDS)
+    assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
+    _, event, ctx, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
+    assert event.reason_code == Msg.SCRAPE_FAILED_NO_GPU.reason
+    assert ctx.clear_verified_job_info
+    await _reset_in_progress(service)
+    assert [m["request_id"] for m in await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)] == ["r1"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mount", [1, None])
 async def test_only_confirmed_missing_mount_queues_fenced_stop(mount):
     service = _redis_service()
@@ -1876,7 +1889,8 @@ async def test_only_confirmed_missing_mount_queues_fenced_stop(mount):
         await _check_interrupted(
             AsyncMock(return_value=True), mount=1, docker=docker, command_id="reset", return_value=connection
         )
-        assert len(await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)) == 1
+        assert len(await service.get_pending_pods(RENTAL_OWNER, EXECUTOR)) == 1
+        assert not await service.gpu_reset_marks(RENTAL_OWNER, EXECUTOR)
         assert await _check_interrupted(
             AsyncMock(return_value=False), docker=docker, command_id="reset", return_value=connection
         )

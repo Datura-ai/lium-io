@@ -15037,7 +15037,8 @@ _FAKE_DOCKER = """#!/bin/sh
 s={state}
 echo "$*" >> "$s/calls"
 case "$1" in
-  pause) [ "$(cat "$s/running")" = true ] && [ "$(cat "$s/paused")" = false ] || exit 1; echo true > "$s/paused" ;;
+  pause) if [ "{kill_mode}" = restart_before_pause ]; then echo T2 > "$s/started_at"; fi
+    [ "$(cat "$s/running")" = true ] && [ "$(cat "$s/paused")" = false ] || exit 1; echo true > "$s/paused" ;;
   unpause) echo false > "$s/paused"; if [ -f "$s/pending" ]; then echo false > "$s/running"; fi ;;
   kill) case "{kill_mode}" in
     delayed) touch "$s/pending" ;;
@@ -15098,6 +15099,12 @@ def test_fenced_stop_thaws_only_a_killed_run(tmp_path, monkeypatch, mode, expect
         assert running == "false"
     else:
         assert "unpause cid" not in calls and paused == "true" and running == "true"
+
+
+def test_fenced_stop_undoes_pause_acquired_on_restarted_run(tmp_path):
+    code, calls, paused, running = _run_fence(tmp_path, expected_mount=1, kill_mode="restart_before_pause")
+    assert code == 4 and running == "true" and paused == "false"
+    assert "kill cid" not in calls and calls.count("unpause cid") == 1
 
 
 def test_fenced_stop_leaves_replacement_paused_on_exit(tmp_path, monkeypatch):

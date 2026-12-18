@@ -42,6 +42,7 @@ CREATE_STARTED_AT_TTL_SECONDS = 900
 # set on the pending-pod entry of a renter's create (not a filler's, a probe's or a GPU operation's)
 PENDING_RENTER_CREATE = "renter"
 GPU_RESET_PENDING_KIND = "gpu_reset"
+GPU_RESET_RECOVERY_PREFIX = "recovery:"
 # DAH-4663: a renter's own GPU clock lock in progress (a second lock, reset or create is declined meanwhile)
 GPU_CLOCKS_PENDING_KIND = "gpu_clocks"
 # DAH-4658: the pod of a renter GPU reset that ended a moment ago, per node, for a short TTL
@@ -1979,7 +1980,12 @@ class RedisService:
 
     async def gpu_reset_marks(self, miner_hotkey: str, executor_id: str) -> list[dict]:
         pending_pods: list[dict] = await self.get_pending_pods(miner_hotkey, executor_id)
-        return [item for item in pending_pods if item.get("kind") == GPU_RESET_PENDING_KIND]
+        # A cleanup guard blocks deletes but is not evidence of an active GPU reset.
+        return [
+            item for item in pending_pods
+            if item.get("kind") == GPU_RESET_PENDING_KIND
+            and not str(item.get("request_id")).startswith(GPU_RESET_RECOVERY_PREFIX)
+        ]
 
     async def mark_gpu_reset_recent(
         self, miner_hotkey: str, executor_id: str, pod_id: str, gpu_uuids: list[str], seconds: int
