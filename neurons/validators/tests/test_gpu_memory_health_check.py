@@ -155,6 +155,16 @@ def test_nvml_only_runs_no_cuda_and_always_prints_a_report():
 
 
 FLAGS = ["gpu 2 (GPU-2): 1 uncorrected ECC error(s) since the driver loaded"]
+CARDS8 = [{**BROKEN, "index": i, "uuid": f"GPU-{i}"} for i in range(8)]
+
+
+def _flags8(faulty) -> list[str]:
+    # three standing faults per card, as nvml_health names them
+    return [
+        f"gpu {i} (GPU-{i}): {what}"
+        for i in faulty
+        for what in ("1 uncorrected ECC error(s) since the driver loaded", "row remap failed", "recovery action 4")
+    ]
 
 
 def _live_rental() -> RentedExecutorsResponse:
@@ -209,6 +219,40 @@ async def test_a_broken_card_under_a_live_rental_fails_without_stopping_verifica
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert (entry.reach_source, entry.reach_target) == ("validator", "gpu")
     assert entry.what_we_saw["flags"] == FLAGS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rented, gpus, flags, reset",
+    [
+        # a working card under a rental: no reset (it would set the node inactive and stop the rental's billing)
+        (True, [HEALTHY, BROKEN], FLAGS, False),
+        # every listed card broken: the whole workload stopped, so the reset stands
+        (True, [BROKEN], FLAGS, True),
+        # a failure that names no card proves no card works
+        (True, [HEALTHY, BROKEN], ["1 uncorrected ECC error(s) since the driver loaded"], True),
+        # an idle node is reset as before
+        (False, [HEALTHY, BROKEN], FLAGS, True),
+        # 8 cards all faulty, 3 flag lines each (24 lines, past the 16-line display cap): no card works, so the reset
+        # stands; the decision reads the full flags, not the capped evidence
+        (True, CARDS8, _flags8(range(8)), True),
+        # 7 of 8 faulty (21 lines, past the cap): card 7 still works, so no reset
+        (True, CARDS8, _flags8(range(7)), False),
+    ],
+)
+async def test_under_a_live_rental_a_broken_card_resets_only_when_no_card_works(
+    context_factory, rented, gpus, flags, reset
+):
+    stdout = _report("flagged", flags=flags, nvml={"available": True, "gpus": gpus})
+    ctx = make_ctx(context_factory, FakeRunner(stdout), **({"rented_data": _live_rental()} if rented else {}))
+
+    result = await GpuMemoryHealthCheck().run(ctx)
+
+    assert (result.passed, result.fatal) == (False, not rented)
+    assert result.updates == ({"clear_verified_job_info": True} if reset else {})
+    # the node stays hidden from new rentals either way; the renter pays for the working cards (share credit)
+    [entry] = availability_errors([result.event])
+    assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
 
 
 def test_broken_gpu_memory_entries_do_not_count_toward_our_own_outage():
@@ -301,6 +345,39 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
     remap = _report("ok", flags=[], warnings=["gpu 1 (GPU-1): row remap pending"])
     for _ in range(limit + 1):
         assert (await check.run(ctx(remap))).event.reason_code == Msg.RESET_ADVISED.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action, reset",
+    [
+        # a CARD_RECOVERY_ACTIONS run is credited by the share credit (reset_required_uuids): the working card keeps
+        # the rental running, so no reset
+        ("GPU_RESET", False),
+        # review on lio#2765: any other action is never credited, so the reset stands or the renter pays for the card
+        ("BUS_RESET", True),
+        ("DRAIN_P2P", True),
+    ],
+)
+async def test_under_a_live_rental_a_reset_required_card_the_share_credit_skips_keeps_the_reset(
+    context_factory, action, reset
+):
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
+    gpus = [HEALTHY, {"index": 4, "uuid": "GPU-4", "recovery_action": 1}]
+    stdout = _report(
+        "ok", flags=[], warnings=[f"gpu 4 (GPU-4): NVML recovery action {action} required"],
+        nvml={"available": True, "gpus": gpus},
+    )
+    check = GpuMemoryHealthCheck()
+    for _ in range(gpu_memory_health.RESET_REQUIRED_STREAK_LIMIT - 1):
+        await check.run(make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental()))
+    result = await check.run(make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental()))
+
+    assert (result.passed, result.fatal) == (False, False)
+    assert result.updates == ({"clear_verified_job_info": True} if reset else {})
 
 
 @pytest.mark.asyncio
