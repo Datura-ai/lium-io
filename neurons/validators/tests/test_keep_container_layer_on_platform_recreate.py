@@ -617,3 +617,21 @@ async def test_size_timeout_restores_only_still_assigned_cards(svc, monkeypatch,
     assert f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}" in ssh.commands
     assert not _docker(ssh.commands, "rm -fv id-")
     assert svc._bring_up_existing_container.await_count == int(assigned == "GPU-old")
+
+
+@pytest.mark.parametrize("after_undo", ["down", "running", "paused", "unreadable"])
+@pytest.mark.asyncio
+async def test_card_move_run_failure_after_commit_reports_observed_state(svc, monkeypatch, after_undo):
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
+    ssh = _ssh_recording(after_undo=after_undo)
+    _keep_layer_host(ssh, payload, cards="GPU-old,")
+    _patch_happy(svc, monkeypatch, ssh)
+    svc._run_rental_docker_create_with_port_retry.side_effect = RuntimeError("replacement run failed")
+
+    result = await _run(svc, payload)
+
+    assert _docker(ssh.commands, "commit")
+    svc._run_rental_docker_create_with_port_retry.assert_awaited()
+    assert isinstance(result, FailedContainerRequest)
+    expected = FailedContainerErrorCodes.PodDownNotHostFault if after_undo == "down" else FailedContainerErrorCodes.UnknownError
+    assert result.error_code == expected

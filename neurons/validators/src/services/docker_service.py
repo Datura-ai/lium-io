@@ -1484,6 +1484,7 @@ def failed_create_error_code(
     undo_guard_refused: bool,
     pod_left_down: bool,
     undo_bridge_lost: bool = False,
+    parked_cards_moved: bool = False,
 ) -> FailedContainerErrorCodes:
     """The error code of a failed create, edit or reboot (DAH-6737). `pod_left_down`: Docker reported no container of
     the pod running afterwards (nothing was there to restore counts as down); a running or unread pod stays billed.
@@ -1500,6 +1501,9 @@ def failed_create_error_code(
     # rules read back missing: no host fault was proven, so the undo's own refusal above decides first
     if pod_left_down and isinstance(last_exc, _RentalEgressRulesMissing):
         return FailedContainerErrorCodes.ExecutorUnreachable
+    # Undo deliberately keeps the original stopped when its assigned cards have changed.
+    if pod_left_down and parked_cards_moved:
+        return FailedContainerErrorCodes.PodDownNotHostFault
     if container_vanished:
         return FailedContainerErrorCodes.ContainerVanished
     if filler_refused:
@@ -3097,13 +3101,14 @@ class _EditSwap:
         finally:
             # after the parked container is gone or renamed back, never before
             await self._record_parked(False)
-            # A refused layer commit can leave the restored container stopped when its cards moved.
+            # A card move or refused layer commit can leave the restored container stopped when its cards moved.
             # Read Docker before assigning a down code, just as for a guard refusal or lost bridge.
             ours_may_leave_it_down = (
                 isinstance(
                     _last_attempt_exception(exc),
                     (RentalEgressGuardRefused, _RentalEgressRulesMissing, _KeepLayerRefused, *_BRIDGE_LOST),
                 )
+                or self.parked_cards_moved
                 or self.undo_guard_refused
                 or self.undo_bridge_lost is not None
             )
@@ -15032,6 +15037,7 @@ class DockerService:
                 last_exc,
                 container_vanished=container_vanished,
                 filler_refused=isinstance(e, _FillerRefusedForCustomerCreate),
+                parked_cards_moved=edit_swap is not None and edit_swap.parked_cards_moved,
                 undo_guard_refused=edit_swap is not None and edit_swap.undo_guard_refused,
                 undo_bridge_lost=edit_swap is not None and edit_swap.undo_bridge_lost is not None,
                 pod_left_down=(
