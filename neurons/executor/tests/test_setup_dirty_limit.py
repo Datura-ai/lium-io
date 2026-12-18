@@ -73,21 +73,27 @@ def run(
     mb_per_s: int = 1000,
     dev: str = PARTITION,
     hotkey: str = CANARY_HOTKEY,
-    volume_mounts: str = "",
+    volume_mounts: str | None = "",
+    docker_root: str = "/var/lib/docker",
+    path: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["bash", str(SCRIPT)],
-        env={
+    env = {
             **os.environ,
             "DIRTY_LIMIT_SYS_ROOT": str(root),
-            "DIRTY_LIMIT_DOCKER_ROOT": "/var/lib/docker",
+            "DIRTY_LIMIT_DOCKER_ROOT": docker_root,
             "DIRTY_LIMIT_FS": fs,
             "DIRTY_LIMIT_KERNEL": kernel,
             "DIRTY_LIMIT_MB_S": str(mb_per_s),
             "DIRTY_LIMIT_DEV": dev,
-            "DIRTY_LIMIT_VOLUME_MOUNTS": volume_mounts,
             "MINER_HOTKEY_SS58_ADDRESS": hotkey,
-        },
+    }
+    if volume_mounts is not None:
+        env["DIRTY_LIMIT_VOLUME_MOUNTS"] = volume_mounts
+    if path is not None:
+        env["PATH"] = f"{path}:{env['PATH']}"
+    return subprocess.run(
+        ["bash", str(SCRIPT)],
+        env=env,
         capture_output=True,
         text=True,
         timeout=10,
@@ -258,3 +264,31 @@ def test_a_rental_with_a_sized_volume_gets_the_limit(root: Path) -> None:
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert disk_limit(root) == (1, 2 * GB)
+
+
+@pytest.fixture
+def failing_docker(tmp_path: Path) -> str:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text("#!/bin/sh\nexit 1\n")
+    docker.chmod(0o755)
+    return str(bin_dir)
+
+
+def test_a_docker_that_cannot_list_containers_keeps_the_host_setting(root: Path, failing_docker: str) -> None:
+    # a folder-volume rental can run there, and we cannot see it
+    completed = run(root, volume_mounts=None, path=failing_docker)
+
+    assert completed.returncode == 1
+    assert disk_limit(root) == (0, 300 * GB)
+    assert "cannot list the volume mounts" in completed.stdout
+
+
+def test_an_unknown_docker_root_keeps_the_host_setting(root: Path, failing_docker: str) -> None:
+    # an empty root would measure and limit the host's root disk
+    completed = run(root, docker_root="", path=failing_docker)
+
+    assert completed.returncode == 1
+    assert disk_limit(root) == (0, 300 * GB)
+    assert "cannot read the Docker root" in completed.stdout

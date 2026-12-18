@@ -72,10 +72,11 @@ if ! grep -qxF -e all -e "${MINER_HOTKEY_SS58_ADDRESS:-none}" <<< "$ROLLOUT_HOTK
     exit 0
 fi
 
-# "<driver> <name>" of each volume that a running container mounts; a pod volume is volume_<pod id>,
+# "<driver> <name>" of each volume that a container mounts (a stopped pod starts again); a pod volume is volume_<pod id>,
 # and the local driver makes it a folder on the Docker disk
-volume_mounts=${DIRTY_LIMIT_VOLUME_MOUNTS-$(docker ps -q 2>/dev/null | xargs -r docker inspect \
-    --format '{{range .Mounts}}{{.Driver}} {{.Name}}{{"\n"}}{{end}}' 2>/dev/null)}
+volume_mounts=${DIRTY_LIMIT_VOLUME_MOUNTS-$(set -o pipefail; docker ps -aq | xargs -r docker inspect \
+    --format '{{range .Mounts}}{{.Driver}} {{.Name}}{{"\n"}}{{end}}')} \
+    || { log "cannot list the volume mounts; host setting kept"; exit 1; }
 if grep -q '^local volume_' <<< "$volume_mounts"; then
     log "a rental with a folder volume runs: the limit would slow its saves; host setting kept until the next start"
     exit 0
@@ -87,6 +88,7 @@ node_now=$(cat "$VM/dirty_bytes" 2>/dev/null) && ratio=$(cat "$VM/dirty_ratio" 2
 ram_bytes=$((ram_kb * 1024))
 
 docker_root=${DIRTY_LIMIT_DOCKER_ROOT:-$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)}
+[ -n "$docker_root" ] || { log "cannot read the Docker root; host setting kept"; exit 1; }
 fs=${DIRTY_LIMIT_FS:-$(stat -f -c %T "$HOST$docker_root" 2>/dev/null)}
 dev=${DIRTY_LIMIT_DEV:-$(device_of "$HOST$docker_root" 2>/dev/null)}
 kernel=${DIRTY_LIMIT_KERNEL:-$(uname -r)}
@@ -116,6 +118,7 @@ if [ "$safe" = 1 ] && [ -n "$bdi" ]; then
         disk_written=$(cat "$bdi/max_bytes")  # the kernel rounds it to its own units; mark what it kept
     else
         log "write to $bdi failed"
+        echo "$strict_now" > "$bdi/strict_limit"
         disk_target=0
     fi
 fi
