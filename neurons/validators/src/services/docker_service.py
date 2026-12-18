@@ -10088,6 +10088,13 @@ class DockerService:
         mount_options: str = "allow_other,umask=0000"
         if sysbox_subuid_base is not None:
             mount_options = f"allow_other,umask=0000,uid={sysbox_subuid_base},gid={sysbox_subuid_base}"
+        if volume_info.endpoint:
+            # an S3-compatible store (Hippius) instead of AWS. s3fs calls the signing region `endpoint`. The last two
+            # make large files several times faster there (1 GiB from a US pod: 32 to 90-130 MB/s cold read)
+            mount_options += f",url={volume_info.endpoint},use_path_request_style,sigv4"
+            if volume_info.region:
+                mount_options += f",endpoint={volume_info.region}"
+            mount_options += ",parallel_count=32,multipart_size=64"
 
         stale = await self._remove_s3fs_plugin_of_another_build(ssh_client, plugin_alias, volume_info.name)
         if stale is not None:
