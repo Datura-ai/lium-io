@@ -82,7 +82,11 @@ seed:
 ifeq ($(E2E_GPU),)
 	docker save $(E2E_POD_IMAGE) | $(EXECUTOR_DOCKER) load -q
 endif
-	@echo "seeded: 2 executor rows for $(E2E_VALIDATOR_HOTKEY); $(E2E_POD_IMAGE) on the executor host"
+	# a registry on the executor daemon's loopback (plain HTTP is allowed there) that answers for the pod image
+	$(EXECUTOR_DOCKER) start e2e-registry >/dev/null 2>&1 || \
+	  $(EXECUTOR_DOCKER) run -d --name e2e-registry -p $(E2E_POD_REGISTRY):5000 registry:2 >/dev/null
+	n=0; until $(EXECUTOR_DOCKER) push -q $(E2E_POD_IMAGE); do (( ++n < 30 )) || exit 1; sleep 1; done
+	@echo "seeded: 2 executor rows for $(E2E_VALIDATOR_HOTKEY); $(E2E_POD_IMAGE) on the executor host and its registry"
 
 test: test-protocol test-cycle test-rental
 
@@ -98,4 +102,5 @@ logs:
 	$(EXECUTOR_DOCKER) ps -a > $(ARTIFACTS)/executor-docker-ps.txt 2>&1 || true
 
 down:
+	$(EXECUTOR_DOCKER) rm -f e2e-registry >/dev/null 2>&1 || true
 	$(COMPOSE) --profile tools down -v --remove-orphans

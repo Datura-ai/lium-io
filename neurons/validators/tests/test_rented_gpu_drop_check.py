@@ -28,7 +28,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedPod,
 )
 
-from services.local_verify_client import LocalVerifyAnswer
+from services.executor_api_client import LiumdAnswer
 from tests.helpers import (
     FakeRedis,
     build_context_config,
@@ -142,7 +142,7 @@ BR, DS, AM, NV = FAULT_BELOW_RENTED, FAULT_DETAILS_SHORT, FAULT_ANCHORED_MISSING
 
 
 def _start_liumd_with_specs(specs: dict):
-    answer = LocalVerifyAnswer(
+    answer = LiumdAnswer(
         nonce="nonce",
         executor_uuid="executor-123",
         executor_version="liumd/0.1.0",

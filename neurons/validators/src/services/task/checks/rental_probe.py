@@ -7,12 +7,12 @@ import shlex
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
 import asyncssh
-from core.docker_utils import DockerCommand
+from core.docker_utils import DockerCommand, reports_missing_container
 from datura.rental_egress import RULES_MISSING_STEP_DETAIL
 from payload_models.payloads import (
     ContainerCreated,
@@ -24,24 +24,31 @@ from payload_models.payloads import (
 )
 
 from core.config import settings
-from core.nvidia_driver import driver_below_minimum, parse_driver_version
+from core.nvidia_driver import (
+    branch_floor_hold_started,
+    driver_below_listing_minimum,
+    driver_below_minimum,
+    parse_driver_version,
+)
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
 from services.redis_service import (
     RENTAL_PROBE_FAILED_PREFIX,
     RENTAL_PROBE_OK_PREFIX,
+    RENTAL_PROBE_PODS_PREFIX,
 )
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
 from ...node_host import node_ssh_connect, open_public_connection
 from ..availability import failed_check_event
-from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, OutboundInternetMessages
+from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, NO_TASK_TIME_REASONS, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
 from ..messages import render_message
-from ..pipeline import CheckResult, Context
+from ..pipeline import CheckResult, Context, updates_with_clear_verified_job_evidence
 from .outbound_internet import EGRESS_PROBE_SCRIPT, parse_egress_probe
 from .rental_owner import rental_of_this_node
+from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .ssh_identification import SSH_ID_LINE_MAX, is_ssh2_identification, read_ssh_identification
 from .task_time import task_seconds_left
 
@@ -77,6 +84,10 @@ _CREATE_STEPS_BEFORE_THE_HOST = frozenset(
         "ssh_connect",
     }
 )
+# docker_service.REGISTRY_ACCESS_UNCONFIRMED_STEP (a literal: docker_service imports this package). The image
+# registry did not answer the digest ask (rate limit, outage, refusal): a third party's outcome, never the node's.
+_REGISTRY_ACCESS_UNCONFIRMED_STEP = "registry_access_unconfirmed"
+
 # create_container refusals whose verdict on the node is another check's, by (failure_step, step_detail): rules
 # read back missing only stop new rentals until a later cycle reads them back, so the probe reaches no verdict.
 # Any other failure at the same step (the rental network itself refused) stays the node's.
@@ -316,6 +327,7 @@ class _ProbeOutcome:
     inconclusive_reason: str | None = None
     # A passed probe's teardown, left for RentalProbeCheck.run to start once the verdict is recorded
     teardown: Callable[[], Awaitable[None]] | None = None
+    pod_id: str | None = None
 
 
 @dataclass
@@ -393,6 +405,14 @@ class RentalProbeCheck:
 
     async def run(self, ctx: Context) -> CheckResult:
         result = await self._probe_and_judge(ctx)
+        # a skip or an inconclusive run also passes; only a probe that ran and passed carries the idle-check mark
+        probe_passed = result.passed and result.updates.get("idle_check_passed") is True
+        if probe_passed and _cycle_skipped_a_work_proof(ctx):
+            # DAH-7730: the proofs the standing failure deferred run now, in the time the probe left, so a node whose
+            # pass was dropped (a restart onto new GPUs) is listed this cycle instead of the next
+            deferred = await _run_the_deferred_proofs(ctx, result)
+            if deferred is not None:
+                return deferred
         if result.passed and ctx.state.verifyx_skipped_for_standing_probe_failure:
             # VerifyX did not judge the node this cycle: it relists after the next cycle runs it
             return CheckResult(
@@ -402,8 +422,8 @@ class RentalProbeCheck:
                 ),
                 updates={"score": 0.0, "job_score": 0.0},
             )
-        if result.passed and ctx.state.allcards_skipped_for_standing_probe_failure:
-            # the all-cards work proof did not judge the node this cycle: it relists after the next cycle runs it
+        if result.passed and ctx.state.allcards_not_proven:
+            # the all-cards work proof did not prove every card this cycle: it relists after a cycle that does
             return CheckResult(
                 passed=False,
                 event=render_message(
@@ -530,6 +550,16 @@ class RentalProbeCheck:
         skip_reason, skip_what = await _skip_reason(ctx, standing)
         if skip_reason == "rented":
             return self._skipped(ctx, skip_reason, skip_what)
+        driver = _node_driver(ctx)
+        minimum = await _driver_hold(ctx)
+        if minimum == _IDLENESS_UNREAD:
+            # a node hidden for its driver must not be listed again because one read failed: no score, the stored
+            # listing stays (REASONS_THAT_KEEP_STORED)
+            return self._not_run_on_validator(ctx, "could not confirm the node is idle for the driver hold")
+        if minimum:
+            # the node's own driver, the provider's to upgrade: a free node is held before any other skip, whatever
+            # pass it has on record (a rented one was skipped above); the first cycle that finds it upgraded lists it
+            return self._driver_below_minimum(ctx, driver, minimum)
         if skip_reason == _NETWORK_UNUSABLE and (standing is _NEVER_PASSED or standing is _PROOF_UNREADABLE):
             # RentalNetworkCheck already hides the node; no probe failed, so its score stays as it was
             return self._skipped(ctx, skip_reason, skip_what)
@@ -546,10 +576,9 @@ class RentalProbeCheck:
                 ctx, f"validator has no {missing} for this executor", steps=[], standing=standing, validator_side=True
             )
 
-        driver = _node_driver(ctx)
-        if minimum := driver_below_minimum(driver):
-            # the node's own driver, the provider's to upgrade: no default renter image runs below the minimum, and
-            # the image lookup's empty answer would read as the validator's side ("nothing to do on the node")
+        if minimum := driver_below_listing_minimum(driver):
+            # before the hold of the floors starts: no default renter image runs below the minimum, and the image lookup's
+            # empty answer would read as the validator's side ("nothing to do on the node")
             return self._skipped(
                 ctx, f"NVIDIA driver {driver} is below the network minimum {minimum}", standing=standing
             )
@@ -692,13 +721,7 @@ class RentalProbeCheck:
             # GPU and driver, no input, no create lock, the node's image list unreadable, too little cycle time):
             # that says nothing about the node, so it is not hidden as
             # unproven; like an unreadable record, no score and the stored listing stays (review of lio#2442)
-            event = render_message(
-                Msg.NOT_RUN_ON_VALIDATOR,
-                ctx=ctx,
-                check_id=self.check_id,
-                what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
-            )
-            return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
+            return self._not_run_on_validator(ctx, no_verdict)
         unproven = standing is _NEVER_PASSED or standing is _PASS_REVOKED
         if unproven or standing is _PROOF_UNREADABLE:
             # nothing failed, so nothing is recorded or cleared. Never passed: the reason hides the node
@@ -729,6 +752,25 @@ class RentalProbeCheck:
         if standing.create_step:
             what["create_step"] = standing.create_step
         return self._failed(ctx, standing, what=what, ssh_port=None)
+
+    def _not_run_on_validator(self, ctx: Context, no_verdict: str) -> CheckResult:
+        event = render_message(
+            Msg.NOT_RUN_ON_VALIDATOR,
+            ctx=ctx,
+            check_id=self.check_id,
+            what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
+        )
+        return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
+
+    def _driver_below_minimum(self, ctx: Context, driver: str, minimum: str) -> CheckResult:
+        event = _driver_below_minimum_event(ctx, driver, minimum)
+        # nothing failed on the probe, so its record is kept: the hold travels with this result
+        return CheckResult(
+            passed=False,
+            event=event,
+            updates={"score": 0.0, "job_score": 0.0},
+            extra_events=[failed_check_event(False, [event])],
+        )
 
     def _skipped(
         self,
@@ -777,6 +819,41 @@ class RentalProbeCheck:
         return CheckResult(passed=True, event=event)
 
 
+# _driver_hold's answer for a node below the minimum whose idleness could not be read: neither held nor listed
+_IDLENESS_UNREAD = "idleness unread"
+
+
+async def _driver_hold(ctx: Context) -> str | None:
+    """The version a node below the minimum NVIDIA driver must reach, when the hold of the floors has started and the
+    node is idle right now; _IDLENESS_UNREAD when that cannot be read; else None. The cycle's rental snapshot is minutes old,
+    so idleness is re-read fresh: a node rented since, or being rented, is never held, which would score its rental
+    zero."""
+    if not branch_floor_hold_started() or not (minimum := driver_below_minimum(_node_driver(ctx))):
+        return None
+    busy = (await _busy_now(ctx)).busy
+    if busy is None:
+        return _IDLENESS_UNREAD
+    # a renter's create that started and finished between the backend read and the pending-pod read leaves only its
+    # durable create stamp (review of lio#2745); an unreadable stamp may hide one, so it is not "no rent"
+    if busy:
+        return None
+    created = await renter_pod_created_since_cycle_start(ctx, unread=_IDLENESS_UNREAD)
+    if created == _IDLENESS_UNREAD:
+        return _IDLENESS_UNREAD
+    return None if created else minimum
+
+
+def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
+    """The hold of a free node whose NVIDIA driver is below the minimum; the remediation names the version needed."""
+    return render_message(
+        Msg.DRIVER_BELOW_MINIMUM,
+        ctx=ctx,
+        check_id=RentalProbeCheck.check_id,
+        what={"executor_uuid": ctx.executor.uuid, "driver": driver, "required": minimum},
+        remediation=f"Upgrade the NVIDIA driver from {driver} to {minimum} or a newer release of the {minimum.split('.')[0]} branch.",
+    )
+
+
 def _create_deadline_seconds(ctx: Context) -> float:
     """The create's deadline: the full one, or what is left after a usual teardown when the cycle is late."""
     return min(_CREATE_DEADLINE_SECONDS, task_seconds_left(ctx) - _USUAL_TEARDOWN_SECONDS)
@@ -792,8 +869,11 @@ async def _skip_reason(ctx: Context, standing: _Failure | None = None) -> tuple[
         return _NETWORK_UNUSABLE, {}
     if ctx.state.port_check_deferred:
         # DAH-5244: the port check republished its memory instead of starting a container on a Docker root
-        # whose sync stalls; the probe's create would wait in that same sync and fail the filler node at
-        # container_start. Bounded by the port check's own deferral streak, which ends in a real check.
+        # whose sync stalls (or, DAH-7833, whose batch start launched no test container); the probe's create
+        # would stall the same way and fail the filler node at container_start. Bounded by the port check's own
+        # deferral streak, which ends in a real check.
+        if ctx.state.port_check_deferred_cause == "no_test_container":
+            return "port check deferred: Docker started no port test container", {}
         return "port check deferred for disk pressure", {}
     if ctx.state.recommended_image_update_pending:
         # the node still holds the previous recommended image inside its pre-pull window: a probe of it is no verdict
@@ -974,10 +1054,130 @@ async def _log_if_long_unprobed(ctx: Context, reason: str) -> None:
 
 
 def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
-    """VerifyX or the all-cards proof skipped this cycle for a standing probe failure: run() never passes it"""
-    return bool(
-        ctx.state.verifyx_skipped_for_standing_probe_failure or ctx.state.allcards_skipped_for_standing_probe_failure
+    """VerifyX skipped this cycle for a standing probe failure, or the all-cards proof left a card unproven: run()
+    never passes it"""
+    return bool(ctx.state.verifyx_skipped_for_standing_probe_failure or ctx.state.allcards_not_proven)
+
+
+def _seconds_beyond(ctx: Context, check) -> float:
+    """Task time left beyond what a deferred proof needs to finish before the task is cancelled: VerifyX's own minimum
+    (it ends on its own budget, with NO_TASK_TIME), or the all-cards run's worst case (sized from the specs VerifyX
+    left): two capped runs per wave of cards and the kill between them, since a timed-out or slow run is retried,
+    then the single-card matmul CapabilityCheck runs after it, and its kill."""
+    from services.matrix_validation_service import (
+        MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS,
+        MATMUL_KILL_TIMEOUT_SECONDS,
+        MATRIX_VERIFY_TIMEOUT_SECONDS,
     )
+
+    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS, VerifyXCheck  # these import this module
+
+    if isinstance(check, VerifyXCheck):
+        needed = MIN_COLD_RETRY_SECONDS
+    else:
+        cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
+        waves = -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        all_cards = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS * waves + MATMUL_KILL_TIMEOUT_SECONDS
+        # CapabilityCheck then runs the single-card matmul too, killed when it times out
+        needed = all_cards + MATRIX_VERIFY_TIMEOUT_SECONDS + MATMUL_KILL_TIMEOUT_SECONDS
+    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - needed
+
+
+async def _probe_container_removed(ctx: Context, first) -> bool:
+    """Wait for this node's probe teardown (started in the background at the verdict) so the deferred proofs never
+    run beside the probe's container. The wait spends only the time beyond what the first proof needs; False when the
+    teardown is not done by then or did not remove the container."""
+    task = _TEARDOWN_OF_EXECUTOR.pop(ctx.executor.uuid, None)
+    if task is None:
+        return False
+    if not task.done():
+        await asyncio.wait({task}, timeout=max(0.0, _seconds_beyond(ctx, first)))
+    return task.done() and not task.cancelled() and task.exception() is None and task.result() is True
+
+
+async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckResult | None:
+    """VerifyX and the all-cards proof, whichever the standing failure deferred, run after the passed probe as the
+    pipeline would run them: each on the context the checks before it left, each after a RentedMidCycleCheck (a
+    renter's create since cycle start ends the run with that result). The first failure is the cycle's verdict;
+    when every one passes the probe's pass is kept and stamped like any other. Today's CYCLE_WITHOUT_* result when
+    the probe's container is not removed in time, too little time is left for the next proof to finish before
+    the task is cancelled, a proof ran out of task time (NO_TASK_TIME_REASONS: the validator's budget, not the node),
+    or a proof deferred again (the proof write failed, so the standing failure still reads): None while VerifyX has
+    not run, CYCLE_WITHOUT_ALLCARDS once it ran and passed."""
+    from .capability import CapabilityCheck  # these import this module
+    from .rented_mid_cycle import RentedMidCycleCheck
+    from .verifyx import VerifyXCheck
+
+    owed = []
+    if ctx.state.verifyx_skipped_for_standing_probe_failure:
+        owed.append(VerifyXCheck())
+    if ctx.state.allcards_not_proven:
+        owed.append(CapabilityCheck())
+    if not await _probe_container_removed(ctx, owed[0]):
+        return None
+    state = replace(ctx.state, verifyx_skipped_for_standing_probe_failure=False, allcards_not_proven=False)
+    current = ctx.model_copy(
+        update={
+            **updates_with_clear_verified_job_evidence(probe, RentalProbeCheck.check_id, ctx.idle_checks_passed),
+            "state": state,
+        }
+    )
+    events = []
+    verifyx_ran = False
+
+    def ended(result: CheckResult, check_id: str) -> CheckResult:
+        # the pipeline applies every finished check's updates before it stops, so what the run so far changed (the
+        # probe's pass, VerifyX's fresh specs) is published with the result that ends it, as on the ordinary path
+        so_far = {
+            name: getattr(current, name)
+            for name in type(ctx).model_fields
+            if getattr(current, name) != getattr(ctx, name)
+        }
+        own = updates_with_clear_verified_job_evidence(result, check_id, current.idle_checks_passed)
+        return result.model_copy(
+            update={"extra_events": [probe.event, *events, *result.extra_events], "updates": {**so_far, **own}}
+        )
+
+    def todays_result() -> CheckResult | None:
+        if not verifyx_ran:
+            return None  # run() reports the cycle without VerifyX
+        without = CheckResult(
+            passed=False,
+            event=render_message(
+                Msg.CYCLE_WITHOUT_ALLCARDS, ctx=ctx, check_id=RentalProbeCheck.check_id, what=probe.event.what_we_saw
+            ),
+            updates={"score": 0.0, "job_score": 0.0},
+        )
+        return ended(without, RentalProbeCheck.check_id)
+
+    for check in owed:
+        if _seconds_beyond(current, check) < 0:
+            # a proof cut off by the task's cancel leaves the wave with no result at all; today's result is better
+            return todays_result()
+        rented = await RentedMidCycleCheck().run(current)
+        if not rented.passed:
+            return ended(rented, RentedMidCycleCheck.check_id)
+        result = await check.run(current)
+        if not result.passed and result.event.reason_code in NO_TASK_TIME_REASONS:
+            return todays_result()
+        if not result.passed:
+            return ended(result, check.check_id)
+        events += [result.event, *result.extra_events]
+        if result.updates:
+            current = current.model_copy(
+                update=updates_with_clear_verified_job_evidence(result, check.check_id, current.idle_checks_passed)
+            )
+        if isinstance(check, VerifyXCheck) and not current.state.verifyx_skipped_for_standing_probe_failure:
+            verifyx_ran = True
+        if _cycle_skipped_a_work_proof(current):
+            return todays_result()
+    await _stamp_last_ok(ctx)
+    changed = {
+        name: getattr(current, name) for name in type(ctx).model_fields if getattr(current, name) != getattr(ctx, name)
+    }
+    # the pipeline emits extra events before the main one: the probe's first, so the run reads in the order it ran
+    events = [probe.event, *events]
+    return CheckResult(passed=True, event=events[-1], extra_events=events[:-1], updates=changed)
 
 
 async def _last_ok_at(ctx: Context) -> float | None:
@@ -1138,7 +1338,7 @@ async def _held_unproven(ctx: Context) -> bool:
     standing = await _unproven_standing(ctx)
     if standing is _PASS_REVOKED:
         # below the minimum driver no image is listed, but the provider can upgrade it: still held
-        if driver_below_minimum(_node_driver(ctx)):
+        if driver_below_listing_minimum(_node_driver(ctx)):
             return True
         return not (await _default_renter_image(ctx)).none_listed
     return standing is _NEVER_PASSED
@@ -1147,8 +1347,9 @@ async def _held_unproven(ctx: Context) -> bool:
 async def with_the_unproven_hold(
     ctx: Context, checks: list, events: list, errors: list[dict] | None
 ) -> list[dict] | None:
-    """A run's availability errors, with the listing hold of a node no probe has passed on when the run ended before
-    the probe (an earlier check failed): its list would otherwise be [], which lifts the hold with no pass. Unchanged
+    """A run's availability errors, with the listing hold of a node no probe has passed on, or of a free node below the
+    minimum NVIDIA driver, when the run ended before the probe (an earlier check failed): its list would otherwise be
+    [], which lifts the hold. Unchanged
     for any other node, a rented one, an unreadable record, a pipeline without the probe, or None (the stored
     listing, and the hold the last run left, are kept)."""
     if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
@@ -1158,6 +1359,15 @@ async def with_the_unproven_hold(
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return errors
+    minimum = await _driver_hold(ctx)
+    if minimum == _IDLENESS_UNREAD:
+        # neither held nor listed again on a failed read: the run's own errors still go, and with none the
+        # backend keeps the stored listing
+        return errors or None
+    if minimum:
+        # a free node below the minimum driver stays held however early the run ended
+        hold = failed_check_event(False, [_driver_below_minimum_event(ctx, _node_driver(ctx), minimum)])
+        return [*errors, hold.model_dump(mode="json")]
     if not await _held_unproven(ctx):
         return errors
     event = render_message(
@@ -1405,11 +1615,14 @@ async def _probe(
     passed hands its teardown to `run` instead (`outcome.teardown`): it runs after the verdict, off the
     node's first listing (p50 35 s, 5 Nov), see `_teardown_after_verdict`.
     """
-    outcome = _ProbeOutcome()
     pod_id = str(uuid.uuid4())
+    outcome = _ProbeOutcome(pod_id=pod_id)
     private_key, public_key = ctx.services.ssh.generate_keypair()
     log_extra = {**ctx.default_extra, "probe_pod_id": pod_id, "image": image_ref}
     created: ContainerCreated | None = None
+    # recorded before the create, so a teardown this process never finishes leaves the stale sweep a record
+    _PROBES_IN_FLIGHT[pod_id] = asyncio.current_task()
+    await ctx.services.redis.hset(_probe_pods_key(ctx), pod_id, ctx.miner_hotkey)
 
     try:
         created = await _step_container_start(
@@ -1526,6 +1739,8 @@ async def _step_container_start(
             outcome.inconclusive_reason = "create returned a result without a failure step"
         elif create_step in _CREATE_STEPS_BEFORE_THE_HOST:
             outcome.inconclusive_reason = f"create failed on the validator's side at {create_step}"
+        elif create_step == _REGISTRY_ACCESS_UNCONFIRMED_STEP:
+            outcome.inconclusive_reason = "the image registry did not answer for the probe image"
         elif (create_step, result.step_detail) in _CREATE_REFUSALS_JUDGED_ELSEWHERE:
             outcome.inconclusive_reason = f"create refused at {create_step}"
         else:
@@ -1698,6 +1913,48 @@ async def _step_teardown(
 # Passed probes' teardowns still running: the loop keeps only a weak reference to a task.
 _TEARDOWNS_AFTER_VERDICT: set[asyncio.Task] = set()
 _TEARDOWN_TASK_PREFIX = "rental-probe-teardown:"
+# executor uuid -> the teardown of a probe that passed in a cycle with deferred proofs (True once the container is
+# removed); the deferred proofs wait on it (DAH-7730)
+_TEARDOWN_OF_EXECUTOR: dict[str, asyncio.Task[bool]] = {}
+# probe pod id -> the task in this process that still owns its container (the probe's run, then a passed
+# probe's teardown); the stale sweep leaves a probe container alone while that task is live
+_PROBES_IN_FLIGHT: dict[str, asyncio.Task | None] = {}
+
+
+def _probe_pods_key(ctx: Context) -> str:
+    return f"{RENTAL_PROBE_PODS_PREFIX}{ctx.executor.uuid}"
+
+
+async def remove_leftover_probe_containers(ctx: Context) -> list[str]:
+    """Remove the probe containers this validator recorded on the node and no live task here owns.
+
+    The decision comes only from the validator's own Redis record (written before the create), never from
+    the host: a pod_ container without a record is a renter's and is not looked at. A teardown killed with
+    its process (a restart) leaves the record, so the container goes on the next sweep. The record is
+    cleared once the container and its volume are gone; a record whose container never reached the host
+    is cleared the same way (`docker rm` of a missing name leaves nothing).
+    """
+    key = _probe_pods_key(ctx)
+    removed: list[str] = []
+    for raw in await ctx.services.redis.hgetall(key) or {}:
+        pod_id = raw.decode() if isinstance(raw, bytes) else str(raw)
+        owner = _PROBES_IN_FLIGHT.get(pod_id)
+        if owner is not None and not owner.done():
+            continue
+        container_name = f"{POD_CONTAINER_PREFIX}{pod_id}"
+        leftover = await _remove_over_shell(ctx, container_name=container_name, volume_name=f"volume_{pod_id}")
+        if leftover is not None:
+            logger.warning(
+                _m(
+                    "Leftover rental probe container could not be removed; retried next sweep",
+                    extra=get_extra_info({**ctx.default_extra, "probe_pod_id": pod_id, "error": leftover}),
+                )
+            )
+            continue
+        await ctx.services.redis.hdel(key, pod_id)
+        _PROBES_IN_FLIGHT.pop(pod_id, None)
+        removed.append(container_name)
+    return removed
 
 
 def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
@@ -1710,6 +1967,10 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
     task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=f"{_TEARDOWN_TASK_PREFIX}{ctx.miner_hotkey}")
     _TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(_TEARDOWNS_AFTER_VERDICT.discard)
+    _PROBES_IN_FLIGHT[outcome.pod_id] = task
+    if _cycle_skipped_a_work_proof(ctx):
+        # read (and dropped) at once by run(): a done task holds its context, so nothing else is kept
+        _TEARDOWN_OF_EXECUTOR[ctx.executor.uuid] = task
 
 
 async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float) -> None:
@@ -1724,7 +1985,8 @@ async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float
         await asyncio.wait(pending, timeout=min(_teardown_deadline_seconds(), max_seconds))
 
 
-async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
+async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> bool:
+    """True once the probe's container is removed."""
     try:
         await outcome.teardown()
         step = next((s for s in outcome.steps if s.name == STEP_TEARDOWN), None)
@@ -1737,8 +1999,9 @@ async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
                     extra=get_extra_info(extra),
                 )
             )
-        else:
-            logger.info(_m("Rental probe torn down after its verdict", extra=get_extra_info(extra)))
+            return False
+        logger.info(_m("Rental probe torn down after its verdict", extra=get_extra_info(extra)))
+        return True
     except Exception:
         logger.error(
             _m(
@@ -1747,6 +2010,7 @@ async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
             ),
             exc_info=True,
         )
+        return False
 
 
 async def _settle(
@@ -1774,6 +2038,7 @@ async def _settle(
     """
     try:
         if created is None and outcome.create_step in _CREATE_STEPS_BEFORE_THE_HOST:
+            await _clear_probe_record(ctx, pod_id)
             return  # the create failed before the validator's SSH session to the host
         started = time.perf_counter()
         teardown_error: str | None = None
@@ -1816,6 +2081,8 @@ async def _settle(
                     extra=get_extra_info({**log_extra, "error": detail}),
                 ),
             )
+        else:
+            await _clear_probe_record(ctx, pod_id)
         if (
             teardown_error is not None
             and outcome.failed_step is None
@@ -1823,7 +2090,23 @@ async def _settle(
         ):
             outcome.inconclusive_reason = "teardown did not finish"
     finally:
+        # from here the stale sweep may remove what is left, using the record
+        _PROBES_IN_FLIGHT.pop(pod_id, None)
         await _remove_pending_pod(ctx, pod_id)
+
+
+async def _clear_probe_record(ctx: Context, pod_id: str) -> None:
+    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then
+    try:
+        await ctx.services.redis.hdel(_probe_pods_key(ctx), pod_id)
+    except Exception:
+        logger.warning(
+            _m(
+                "Rental probe could not clear its probe record",
+                extra=get_extra_info({**ctx.default_extra, "probe_pod_id": pod_id}),
+            ),
+            exc_info=True,
+        )
 
 
 async def _remove_over_shell(ctx: Context, *, container_name: str, volume_name: str) -> str | None:
@@ -1855,7 +2138,7 @@ async def _remove_over_shell(ctx: Context, *, container_name: str, volume_name: 
         )
     # `docker rm -f` of a name that does not exist exits 1 with "No such container": nothing left behind.
     # Any other non-zero exit (dockerd down also exits 1) means the container's state is unknown.
-    if removed.exit_status != 0 and "No such container" not in (removed.stderr or ""):
+    if removed.exit_status != 0 and not reports_missing_container(removed.stderr or "", container_name):
         return f"docker rm exited {removed.exit_status}: {(removed.stderr or '')[-_TAIL_CHARS:]}"
     # the same for the named volume: "no such volume" (either spelling the CLI has used) is nothing
     # left behind, anything else is unknown

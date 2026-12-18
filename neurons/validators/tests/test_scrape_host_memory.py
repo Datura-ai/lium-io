@@ -475,10 +475,24 @@ def test_host_memory_keys_are_wired_through_both_obfuscation_tables() -> None:
     original_keys = dict_literal_keys(service, "ORIGINAL_KEYS")
     all_keys = dict_literal_keys(service, "all_keys")
     used = {k for k in original_keys if k.startswith(("hm_", "data_host_memory"))}
+    # liumd reports these; the deprecated python scrape never gets new readings
+    liumd_only = {
+        "hm_kreclaimable_kb",
+        "hm_sunreclaim_kb",
+        "hm_anon_pages_kb",
+        "hm_page_tables_kb",
+        "hm_kernel_stack_kb",
+        "hm_zfs_arc_kb",
+        "hm_zfs_arc_evictable_kb",
+        "hm_outside_workloads_unreclaimable_kb",
+        "hm_last_oom_constraint",
+        "hm_last_oom_victim_cgroup",
+        "hm_last_oom_victim_in_workload",
+    }
 
-    assert len(used) == 20
+    assert len(used) == 31
     for key in used:
-        assert f'"{key}"' in scrape
+        assert (f'"{key}"' in scrape) != (key in liumd_only)
         assert key in all_keys
 
 

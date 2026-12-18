@@ -1,6 +1,7 @@
 import enum
 import json
 import re
+import uuid as uuid_lib
 
 import pydantic
 from datura.requests.base import BaseRequest
@@ -73,6 +74,15 @@ def _require(pattern: re.Pattern, value: str, field: str) -> str:
     return value
 
 
+def canonical_executor_id(value: str) -> str:
+    """One machine has one id: case or brace/dash variants of a UUID would otherwise key a second pipeline and
+    score. Every executor id in a miner's answer goes through this, so the lists compared against each other agree."""
+    try:
+        return str(uuid_lib.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return value
+
+
 class ExecutorSSHInfo(pydantic.BaseModel):
     uuid: str
     address: str
@@ -103,6 +113,11 @@ class ExecutorSSHInfo(pydantic.BaseModel):
     # bad_signature, mismatch), as it answered the upload. Not enforced; the validator only logs it. None from an older
     # executor or miner.
     ssh_key_miner_binding: str | None = None
+
+    @pydantic.field_validator("uuid")
+    @classmethod
+    def _canonical_uuid(cls, value: str) -> str:
+        return canonical_executor_id(value)
 
     @pydantic.field_validator("ssh_key_miner_binding", mode="before")
     @classmethod
@@ -181,6 +196,16 @@ class AcceptSSHKeyRequest(BaseMinerRequest):
     # (its `detail`, cut short). Such a node is reachable: the validator names the refusal instead of "could not
     # reach". None from an older miner.
     refused_executors: dict[str, str] | None = None
+
+    @pydantic.field_validator("known_executor_ids")
+    @classmethod
+    def _canonical_known_ids(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else [canonical_executor_id(v) for v in value]
+
+    @pydantic.field_validator("refused_executors")
+    @classmethod
+    def _canonical_refused_ids(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        return None if value is None else {canonical_executor_id(k): v for k, v in value.items()}
 
 
 class SSHKeyRemoved(BaseMinerRequest):

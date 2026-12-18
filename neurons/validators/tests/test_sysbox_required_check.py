@@ -23,6 +23,7 @@ from protocol.vc_protocol.compute_requests import (
 
 from core.config import settings
 from services.executor_connectivity.models import DindLogCause
+from services.task.availability import NODE_GPU_FAULT_CODES, AvailabilityErrorCode
 from tests.helpers import build_state
 
 
@@ -174,6 +175,45 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
     assert result.event.reason_code == Msg.SYSBOX_MISSING.reason
     assert result.event.what_we_saw["sysbox_scrape_error"] == error
     assert error in result.event.remediation and Msg.SYSBOX_MISSING.remediation in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_unreadable_spec_in_the_nodes_own_sysbox_test_gets_its_own_code_not_sysbox_missing(context_factory):
+    """The node's own sysbox GPU test was refused by the NVIDIA hook because it cannot read config.json: sysbox
+    and the GPUs are there, so the event names the spec read, not "install sysbox" nor "make nvidia-smi work"."""
+    error = (
+        "Sysbox runtime does not support GPU access. docker: Error response from daemon: failed to create task for "
+        "container: failed to create shim task: OCI runtime create failed: container_linux.go:439: starting container "
+        "process caused: process_linux.go:608: container init caused: Running hook #0:: error running hook: exit "
+        'status 1, stdout: , stderr: time="2026-01-01T00:00:00Z" level=error msg="failed to determined container '
+        'root: failed to open OCI spec file: open /run/example/task/0000/config.json: permission denied"\n\n'
+        "Run 'docker run --help' for more information"
+    )
+    ctx = context_factory(state=build_state(sysbox_runtime=False, specs={"sysbox_runtime_scrape_error": error}))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == "NVIDIA_HOOK_SPEC_UNREADABLE"
+    assert result.event.what_we_saw["sysbox_scrape_error"] == error
+    assert "failed to open OCI spec file" in result.event.remediation
+    assert "Install the sysbox runtime" not in result.event.remediation
+    assert "nvidia-smi" not in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_other_hook_line_in_the_nodes_own_sysbox_test_keeps_the_hook_failed_code(context_factory):
+    error = (
+        "Sysbox runtime does not support GPU access. docker: Error response from daemon: OCI runtime create failed: "
+        "error running prestart hook #0: exit status 1, stdout: , stderr: nvidia-container-cli: initialization "
+        "error: load library failed: libnvidia-ml.so.1: cannot open shared object file: no such file or directory"
+    )
+    ctx = context_factory(state=build_state(sysbox_runtime=False, specs={"sysbox_runtime_scrape_error": error}))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.event.reason_code == "NVIDIA_CONTAINER_HOOK_FAILED"
+    assert "load library failed" in result.event.remediation
 
 
 # DAH-3634 — the probe's `docker run` was refused by the NVIDIA container hook.
@@ -366,13 +406,37 @@ async def test_unrented_node_below_the_minimum_sysbox_fails_when_enforced(contex
 
 
 @pytest.mark.asyncio
-async def test_rented_node_below_the_minimum_sysbox_passes_when_enforced(context_factory, monkeypatch):
+async def test_rented_node_below_the_minimum_sysbox_takes_no_new_rentals_when_on(context_factory, monkeypatch):
+    """The rented host's free GPUs are hidden from new rentals; the running rental runs on (not fatal)."""
     monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
     ctx = context_factory(state=_sysbox_state("0.7.1", rented_data=_rented_data()))
 
     result = await SysboxRequiredCheck().run(ctx)
 
+    assert result.passed is False
+    assert result.fatal is False
+    assert result.event.is_availability_error
+    assert result.event.reason_code == AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION
+    assert result.event.what_we_saw["sysbox_below_minimum"] == "0.7.1"
+    assert settings.SYSBOX_MIN_VERSION in result.event.remediation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["log", "off"])
+async def test_rented_node_below_the_minimum_sysbox_passes_unless_on(context_factory, monkeypatch, mode):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", mode)
+    ctx = context_factory(state=_sysbox_state("0.7.1", rented_data=_rented_data()))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
     assert result.passed is True
+    assert result.event.reason_code == Msg.SYSBOX_OK.reason
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+def test_sysbox_below_minimum_is_the_nodes_own_fault():
+    """Read off the node's own report, so never silenced as our own outage."""
+    assert AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION in NODE_GPU_FAULT_CODES
 
 
 @pytest.mark.asyncio

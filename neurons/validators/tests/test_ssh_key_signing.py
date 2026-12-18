@@ -1,5 +1,5 @@
 """
-Tests for MinerService._sign_validator_pubkey.
+Tests for MinerRestClient.sign_validator_pubkey.
 
 Focus: verify that the validator signs SSH public keys correctly and that
 the resulting validator_signature is in the right format and is verifiable
@@ -20,7 +20,9 @@ from core.config import settings
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.attestation_service import AttestationService
-from services.miner_service import MinerService
+from services.container_service import ContainerService
+from services import container_service as container_module
+from clients.miner_rest import MinerRestClient
 from services.upload_nonce import MIN_DATED_NONCE_MINER_AXON_VERSION, upload_nonce_for_miner
 
 pytest_plugins = ["fixtures.rest_miner_fixtures"]
@@ -39,10 +41,8 @@ def validator_keypair():
 
 
 @pytest.fixture(scope="module")
-def miner_service():
-    """MinerService instance with no dependencies — _sign_validator_pubkey
-    only calls _normalize_public_key (a @staticmethod), so __init__ is skipped."""
-    return MinerService.__new__(MinerService)
+def rest_client():
+    return MinerRestClient()
 
 
 # ---------------------------------------------------------------------------
@@ -50,13 +50,13 @@ def miner_service():
 # ---------------------------------------------------------------------------
 
 
-def test_sign_validator_pubkey_str_produces_verifiable_signature(miner_service, validator_keypair):
+def test_sign_validator_pubkey_str_produces_verifiable_signature(rest_client, validator_keypair):
     """Signing a str pubkey produces a 0x-prefixed signature verifiable by bittensor."""
     # Arrange
     public_key = _SSH_KEY
 
     # Act
-    signature = miner_service._sign_validator_pubkey(validator_keypair, public_key)
+    signature = rest_client.sign_validator_pubkey(validator_keypair, public_key)
 
     # Assert — hex-encoded with 0x prefix (format expected by executor's verification)
     assert isinstance(signature, str)
@@ -159,20 +159,20 @@ def portal_owners(monkeypatch):
     return validator_portal_api
 
 
-def test_the_portals_owner_hotkeys_are_each_signed(miner_service, validator_keypair, portal_owners):
+def test_the_portals_owner_hotkeys_are_each_signed(rest_client, validator_keypair, portal_owners):
     from datura.requests.validator_requests import ssh_pubkey_signing_blob
 
     nonce = "ab" * 32
-    assert miner_service._owner_hotkey_signatures(validator_keypair, _SSH_KEY, nonce, "listing") is None
+    assert rest_client.owner_hotkey_signatures(validator_keypair, _SSH_KEY, nonce, "listing") is None
 
     assert portal_owners.remember_owner_hotkeys({"listing": ["5Old"], "other": ["5Else"]})
-    signatures = miner_service._owner_hotkey_signatures(validator_keypair, _SSH_KEY, nonce, "listing")
+    signatures = rest_client.owner_hotkey_signatures(validator_keypair, _SSH_KEY, nonce, "listing")
 
     assert list(signatures) == ["5Old"]
     assert validator_keypair.verify(ssh_pubkey_signing_blob(_SSH_KEY, nonce, "5Old"), signatures["5Old"])
 
 
-def test_each_answer_replaces_the_map_whole_and_a_bad_one_keeps_it(miner_service, validator_keypair, portal_owners):
+def test_each_answer_replaces_the_map_whole_and_a_bad_one_keeps_it(rest_client, validator_keypair, portal_owners):
     """Complete answers: an older node keeps its owner across consecutive reads, and a removed link stops counting at
     the next read. A malformed answer is ignored, not applied."""
     portal_owners.remember_owner_hotkeys({"listing": ["5Old"]})
@@ -184,14 +184,14 @@ def test_each_answer_replaces_the_map_whole_and_a_bad_one_keeps_it(miner_service
     assert portal_owners.portal_owner_hotkeys("listing") == {"5Old"}
 
     portal_owners.remember_owner_hotkeys({})
-    assert miner_service._owner_hotkey_signatures(validator_keypair, _SSH_KEY, None, "listing") is None
+    assert rest_client.owner_hotkey_signatures(validator_keypair, _SSH_KEY, None, "listing") is None
 
 
-def test_a_large_owner_set_is_signed_whole(miner_service, validator_keypair, portal_owners):
+def test_a_large_owner_set_is_signed_whole(rest_client, validator_keypair, portal_owners):
     many = [f"5Key{i}" for i in range(17)]  # e.g. 18 accounts on one coldkey: every one of them gets its signature
     portal_owners.remember_owner_hotkeys({"listing": many})
 
-    assert set(miner_service._owner_hotkey_signatures(validator_keypair, _SSH_KEY, None, "listing")) == set(many)
+    assert set(rest_client.owner_hotkey_signatures(validator_keypair, _SSH_KEY, None, "listing")) == set(many)
 
 
 @pytest.mark.asyncio
@@ -225,7 +225,7 @@ async def test_after_a_restart_a_signed_upload_waits_for_the_first_owner_read(re
             return 200, AcceptSSHKeyRequest(executors=[executor_info("exec-1")]).model_dump(mode="json")
         return 200, {"message_type": "SSHKeyRemoved"}
 
-    rest_miner_service._make_rest_request = _make_rest_request
+    rest_miner_service.rest.request = _make_rest_request
 
     def _cycle():
         return rest_miner_service.request_job_to_miner(
@@ -266,14 +266,17 @@ async def test_after_a_restart_a_signed_upload_waits_for_the_first_owner_read(re
 async def test_a_debug_key_upload_makes_its_auth_headers_after_the_first_owner_read(rest_miner_service, monkeypatch):
     """The miner accepts auth headers for 10 s only; a slow first owner read must not age them into a 401."""
     from payload_models.payloads import AddDebugSshKeyRequest
-    from services import miner_service as miner_service_module
 
     order = []
 
     async def _read():
         order.append("owner read")
 
-    real_headers = rest_miner_service._generate_auth_headers
+    service = ContainerService(
+        rest_miner_service.ssh_service, rest_miner_service.redis_service,
+        rest_miner_service.attestation_service, rest_miner_service.task_service.backend_client,
+    )
+    real_headers = service.rest.auth_headers
 
     def _headers(*args, **kwargs):
         order.append("auth headers")
@@ -282,10 +285,10 @@ async def test_a_debug_key_upload_makes_its_auth_headers_after_the_first_owner_r
     async def _make_rest_request(**kwargs):
         return 500, None
 
-    monkeypatch.setattr(miner_service_module, "first_owner_hotkeys_read", _read)
-    monkeypatch.setattr(rest_miner_service, "_generate_auth_headers", _headers)
-    rest_miner_service._make_rest_request = _make_rest_request
-    await rest_miner_service._add_debug_ssh_key(
+    monkeypatch.setattr(container_module, "first_owner_hotkeys_read", _read)
+    monkeypatch.setattr(service.rest, "auth_headers", _headers)
+    service.rest.request = _make_rest_request
+    await service._add_debug_ssh_key(
         AddDebugSshKeyRequest(
             miner_hotkey="miner-a", miner_address="192.0.2.10", miner_port=8091, executor_id="exec-1",
             public_key=_SSH_KEY,
@@ -328,7 +331,7 @@ async def test_an_upload_waits_for_the_pending_express_lane_read_even_when_anoth
             return 200, AcceptSSHKeyRequest(executors=[executor_info("exec-1")]).model_dump(mode="json")
         return 200, {"message_type": "SSHKeyRemoved"}
 
-    rest_miner_service._make_rest_request = _make_rest_request
+    rest_miner_service.rest.request = _make_rest_request
 
     express_read = portal_owners.start_owner_hotkeys_read()  # what the express lane tick starts
     await asyncio.sleep(0)
@@ -403,7 +406,7 @@ async def test_refresh_reads_the_portal_and_a_failed_read_keeps_the_last_answer(
 
 
 def test_a_link_removed_while_the_portal_is_unreachable_stops_counting_within_the_max_age(
-    miner_service, validator_keypair, portal_owners, monkeypatch
+    rest_client, validator_keypair, portal_owners, monkeypatch
 ):
     """Review: X authorized for Y, then the link is removed while every read fails. The last answer counts only up to
     OWNER_HOTKEYS_MAX_AGE_SECONDS; after that nothing is signed for X and the account check sees X as a stranger."""
@@ -415,7 +418,7 @@ def test_a_link_removed_while_the_portal_is_unreachable_stops_counting_within_th
     assert portal_owners.portal_owner_hotkeys("listing") == {"5Old"}
     now[0] += 1
     assert portal_owners.portal_owner_hotkeys("listing") == frozenset()
-    assert miner_service._owner_hotkey_signatures(validator_keypair, _SSH_KEY, None, "listing") is None
+    assert rest_client.owner_hotkey_signatures(validator_keypair, _SSH_KEY, None, "listing") is None
 
 
 @pytest.mark.asyncio
@@ -437,7 +440,7 @@ async def test_a_hotkey_only_the_miner_reports_gets_no_signature(rest_miner_serv
             return 200, AcceptSSHKeyRequest(executors=[reported]).model_dump(mode="json")
         return 200, {"message_type": "SSHKeyRemoved"}
 
-    rest_miner_service._make_rest_request = _make_rest_request
+    rest_miner_service.rest.request = _make_rest_request
     for _ in range(2):
         await rest_miner_service.request_job_to_miner(
             payload=MinerJobRequestPayload(
@@ -465,8 +468,8 @@ async def test_removal_signature_is_over_the_removal_blob_only(rest_miner_servic
         sent.append(json_data)
         return 200, {"message_type": "SSHKeyRemoved"}
 
-    rest_miner_service._make_rest_request = _make_rest_request
-    removed = await rest_miner_service._remove_ssh_key_via_rest(
+    rest_miner_service.rest.request = _make_rest_request
+    removed = await rest_miner_service.rest.remove_ssh_key(
         base_url="http://192.0.2.10:8091",
         my_key=validator_keypair,
         public_key=_SSH_KEY.encode(),
@@ -479,3 +482,31 @@ async def test_removal_signature_is_over_the_removal_blob_only(rest_miner_servic
     assert removed is True
     assert validator_keypair.verify(ssh_pubkey_removal_blob(_SSH_KEY), signature)
     assert not validator_keypair.verify(ssh_pubkey_signing_blob(_SSH_KEY), signature)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"message_type": "FailedRequest", "details": "executors did not confirm the key removal: exec-1"},
+        {},
+        None,
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_removal_counts_only_when_the_miner_answers_sshkeyremoved(rest_miner_service, validator_keypair, answer):
+    """The miner answers a refused removal as 200 + FailedRequest: a 200 alone is no proof the key is gone."""
+
+    async def _make_rest_request(method, url, json_data, headers, timeout, log_extra, operation_name):
+        return 200, answer
+
+    rest_miner_service.rest.request = _make_rest_request
+    removed = await rest_miner_service.rest.remove_ssh_key(
+        base_url="http://192.0.2.10:8091",
+        my_key=validator_keypair,
+        public_key=_SSH_KEY.encode(),
+        miner_hotkey="miner-a",
+        executor_id=None,
+        log_extra={},
+    )
+
+    assert removed is False

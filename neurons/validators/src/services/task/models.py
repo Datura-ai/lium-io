@@ -35,135 +35,18 @@ class MixedFormulaInputs(BaseModel):
 VALIDATOR_REDIS_UNAVAILABLE = "VALIDATOR_REDIS_UNAVAILABLE"
 
 
-class JobResult(BaseModel):
-    spec: dict | None = None
-    executor_info: ExecutorSSHInfo
-    score: float
-    job_score: float
-    collateral_deposited: bool = False
-    job_batch_id: str
-    log_status: str
-    log_text: str
-    validation_event: ValidationEvent | None = None
-    # One timestamp shared by every executor finalized in this validator cycle.
-    # It is assigned after final weights are calculated and is the accounting/day key.
-    scored_at: datetime | None = None
-    # Set by the express lane: when its run outside the cycle started (the backend reads it, not job_batch_id,
-    # against a maintenance window's end).
-    check_started_at: datetime | None = None
-    gpu_model: str | None = None
-    gpu_count: int = 0
-    sysbox_runtime: bool = False
-    nvidia_driver_version: str = ""  # reported gpu.driver string, e.g. "580.95.05"
-    supports_gpu_splitting: bool = False
-    gpu_splitting_min_count: int | None = None
-    ssh_pub_keys: list[str] | None = None
-    is_rented: bool = False
-    # GPUs held by rented pods (DAH-2467). None = unknown (old backend or not rented) — the
-    # executor is then scored whole-box; set and below gpu_count on a split node, the incentive
-    # engine scores the free GPUs in the unrented pool.
-    rented_gpu_count: int | None = None
-    # DAH-5933: the pod ids of the node's own rental in the snapshot this result was scored with, sorted; [] = scored
-    # idle, None = not known (kept before this field, or a verdict the snapshot's rental does not match). A kept result
-    # stands in for a later cycle only for this exact rental state (executor_rollout.rental_state_unchanged).
-    rental_pod_ids: list[str] | None = None
-    # DAH-2467: the free remainder of a partially rented split node. It is always rated at the
-    # minimum-split tier and rate, never as a bundle of its own size.
-    is_split_remainder: bool = False
-    # DAH-3698: free GPUs of the remainder left out of the idle pool for want of a free port per split
-    port_unpaid_gpu_count: int = 0
-    is_spot: bool = False
-    # in the backend's provider_spot_executor_ids, the spot pay list: set to Spot by its provider, or
-    # force-spot by a penalty demotion; not a banned hotkey, pin or no-incentive rental. Gates spot-node pay.
-    is_on_spot_pay_list: bool = False
-    # tier "flex" in the backend's executor_configs, under the rental_price algorithm: paid idle the midpoint of
-    # a secure node's pay and a spot node's, rented FLEX_RENTAL_INCENTIVE_FACTOR of a rented secure node's.
-    # Such a node is neither is_spot nor is_on_spot_pay_list.
-    is_flex: bool = False
+class IncentiveFields(BaseModel):
+    """Scoring outputs shared by the completed calculation and the flat publication format."""
+
     # an idle is_flex node: the weight of each half of its pay, and the halves in USD/hour per GPU after its
     # multipliers. flex_secure_half_rate = effective_rate + floor_top_up_rate, both at that weight; the spot
     # half is paid from the unbucketed share next to floor_top_up_rate.
     flex_midpoint_weight: float | None = None
     flex_secure_half_rate: float | None = None
     flex_spot_half_rate: float | None = None
-    is_new_rentals_paused: bool = False
-    is_filler_low_output: bool = False  # the backend reports a problem on a filler entry: no unrented incentive
-    is_in_maintenance: bool = False  # inside a running provider maintenance window: no incentive, rented or not
-    is_provider_banned: bool = False
     # the miner hotkey is in settings.SCORING_EXCLUDED_HOTKEYS (or, while unrented, in
     # IDLE_INCENTIVE_EXCLUDED_HOTKEYS): no incentive from any pool, set by BaseIncentive.calculate_mining_scores. Validation, listing and rentals are unchanged.
     is_hotkey_excluded_from_scoring: bool = False
-    provider_discord_connected: bool = True
-    is_provider_email_held: bool = False
-    rental_created_at: datetime | None = None
-    default_job_owner: str | None = None  # "miner" | "lium" | None; miner default job is excluded from unrented incentive
-    has_lium_filler: bool = False  # the backend lists at least one active Lium filler container on the node
-    # the node's GPU configuration's average filler USD per GPU-hour; None = no usable sample
-    filler_revenue_per_gpu_hour: float | None = None
-    # the same average at the Spot sample size, read for an is_flex node only: the spot half of its pay
-    filler_revenue_per_gpu_hour_at_spot_sample: float | None = None
-    # DAH-5128: what Lium's fillers earn per hour in total on the node's GPU model; the most all its
-    # idle spot nodes are paid together. None = no usable sample
-    filler_revenue_usd_per_hour: float | None = None
-
-    # tdx attestation relevant fields
-    attestation_digest: str | None = None
-    tee_type: str | None = None
-    tdx_attestation_passed: bool = False
-    # G1 — NVIDIA CC GPU attestation outcome (None = not performed)
-    gpu_attestation_passed: bool | None = None
-    executor_image_report: dict[str, Any] | None = None
-    # DAH-3338: container state per rented pod plus reaped orphans; None = the cycle never
-    # observed any (not reached the rented-state check, nothing reaped).
-    pod_states: list[PodContainerState] | None = None
-    # this node's rented pods as the cycle's SSH probe saw them (services/pod_ssh_probe.py);
-    # None when the node has no rented pod with an ssh_port or the probe did not run.
-    pod_ssh: list[PodSshObservation] | None = None
-    # DAH-5651: ContextState.host_runtime_fault, this cycle's DinD test container on the host never answered
-    host_runtime_fault: bool = False
-    # ContextState.rented_pod_faults: {pod_id: [host-side fault codes]} for the rented pods this cycle judged
-    rented_pod_faults: dict[str, list[str]] | None = None
-    # DAH-7358: ContextState.rental_held_failures, a rented node's check failures this cycle
-    rental_held_failures: list[ValidationEvent] = Field(default_factory=list)
-    # DAH-6784: Context.idle_checks_passed of the pipeline run; None from a path that ran no checks
-    idle_checks_passed: list[str] | None = None
-    # True only when this cycle opened the shell with known_hosts pinned to executor_info.ssh_host_key,
-    # so the node proved it holds that key. Results for nodes the cycle never reached stay False.
-    ssh_host_key_verified: bool = False
-
-    inspector_outcome: str = "SKIPPED"
-
-    # DAH-2748: every reachability check this cycle failed, with what we saw when we tried.
-    # The backend hides such a node from the market until a cycle reports none. None means this
-    # cycle never got to check — a failure before the connect leaves the stored errors alone
-    # rather than re-listing a node nobody tested.
-    availability_errors: list[dict[str, Any]] | None = None
-
-    # DAH-3405: the reason code of the event that ended a run without a score (the failed
-    # check's, the finalize or rented halt event's, or EXECUTOR_SSH_UNREACHABLE when the connect
-    # itself failed). None on a scored run and on an error no check produced. Read by the
-    # rollout-grace classifier at the end of the cycle.
-    failure_reason_code: str | None = None
-    # The miner hotkey that keeps this machine's score this cycle, set on the other hotkeys' copies
-    # when duplicate enforcement zeroes them (checks/duplicate_executor.py).
-    duplicate_kept_by: str | None = Field(default=None, exclude=True)
-    # Such a copy under the keeper's own executor UUID: one backend row, so it is not published
-    # and the row hears only the copy that kept the score.
-    duplicate_shares_kept_row: bool = Field(default=False, exclude=True)
-    # DAH-6596: when what this result says was observed (time.monotonic()): its construction, or for a row from the
-    # miner's answer the answer itself. Such a row observed before an express pass of the same node under the same
-    # cycle id is older news than that pass and is not published.
-    observed_at: float = Field(default_factory=time.monotonic, exclude=True)
-    # DAH-4658: the node's last scored result, standing in for a scrape the renter's GPU reset hid the cards
-    # from; scored like the cycle it came from, never published
-    carried_for_renter_gpu_reset: bool = Field(default=False, exclude=True)
-    # DAH-7118: the node's last pass, credited for a cycle the rental-change rule withholds
-    # (carry_rental_change_passes); never published, never kept as a pass, does not keep the miner active alone
-    carried_for_rental_change: bool = Field(default=False, exclude=True)
-    # DAH-5718: the validator's own SSH session died in the port check; no verdict this cycle (withheld at cycle end),
-    # only the findings of the checks that finished are published
-    session_lost_in_port_check: bool = Field(default=False, exclude=True)
-
     # Incentive relevant fields
     mining_score: float | None = None                   # Score for mining pool for scoring logic
     sysbox_multiplier: float | None = None              # Multiplier for sysbox runtime for scoring logic
@@ -226,7 +109,146 @@ class JobResult(BaseModel):
     # DAH-2340 wire reasons for the backend; [] when no catalogued reason was recorded.
     zero_incentive_reasons: list[IncentiveReason] = Field(default_factory=list, exclude=True)
 
+    def scoring_values(self) -> dict[str, Any]:
+        # Public serialization omits the log and reason buffers.
+        return {name: getattr(self, name) for name in IncentiveFields.model_fields}
+
+
+class JobResult(IncentiveFields):
+    spec: dict | None = None
+    executor_info: ExecutorSSHInfo
+    score: float
+    job_score: float
+    collateral_deposited: bool = False
+    job_batch_id: str
+    log_status: str
+    log_text: str
+    validation_event: ValidationEvent | None = None
+    # One timestamp shared by every executor finalized in this validator cycle.
+    # It is assigned after final weights are calculated and is the accounting/day key.
+    scored_at: datetime | None = None
+    # Set by the express lane: when its run outside the cycle started (the backend reads it, not job_batch_id,
+    # against a maintenance window's end).
+    check_started_at: datetime | None = None
+    gpu_model: str | None = None
+    gpu_count: int = 0
+    sysbox_runtime: bool = False
+    nvidia_driver_version: str = ""  # reported gpu.driver string, e.g. "580.95.05"
+    supports_gpu_splitting: bool = False
+    gpu_splitting_min_count: int | None = None
+    ssh_pub_keys: list[str] | None = None
+    is_rented: bool = False
+    # set by TaskService when the run reached the node and ended on a check of its own: a result that sends None
+    # (stored list kept) still counts as one of the validator's own readings in the cycle's outage share. Not sent
+    reached_the_node: bool = Field(default=False, exclude=True)
+    # GPUs held by rented pods (DAH-2467). None = unknown (old backend or not rented) — the
+    # executor is then scored whole-box; set and below gpu_count on a split node, the incentive
+    # engine scores the free GPUs in the unrented pool.
+    rented_gpu_count: int | None = None
+    # DAH-5933: the pod ids of the node's own rental in the snapshot this result was scored with, sorted; [] = scored
+    # idle, None = not known (kept before this field, or a verdict the snapshot's rental does not match). A kept result
+    # stands in for a later cycle only for this exact rental state (executor_rollout.rental_state_unchanged).
+    rental_pod_ids: list[str] | None = None
+    # DAH-2467: the free remainder of a partially rented split node. It is always rated at the
+    # minimum-split tier and rate, never as a bundle of its own size.
+    is_split_remainder: bool = False
+    # DAH-3698: free GPUs of the remainder left out of the idle pool for want of a free port per split
+    port_unpaid_gpu_count: int = 0
+    is_spot: bool = False
+    # in the backend's provider_spot_executor_ids, the spot pay list: set to Spot by its provider, or
+    # force-spot by a penalty demotion; not a banned hotkey, pin or no-incentive rental. Gates spot-node pay.
+    is_on_spot_pay_list: bool = False
+    # tier "flex" in the backend's executor_configs, under the rental_price algorithm: paid idle the midpoint of
+    # a secure node's pay and a spot node's, rented FLEX_RENTAL_INCENTIVE_FACTOR of a rented secure node's.
+    # Such a node is neither is_spot nor is_on_spot_pay_list.
+    is_flex: bool = False
+    is_new_rentals_paused: bool = False
+    is_filler_low_output: bool = False  # the backend reports a problem on a filler entry: no unrented incentive
+    is_in_maintenance: bool = False  # inside a running provider maintenance window: no incentive, rented or not
+    is_provider_banned: bool = False
+    provider_discord_connected: bool = True
+    is_provider_email_held: bool = False
+    rental_created_at: datetime | None = None
+    default_job_owner: str | None = None  # "miner" | "lium" | None; miner default job is excluded from unrented incentive
+    has_lium_filler: bool = False  # the backend lists at least one active Lium filler container on the node
+    # the node's GPU configuration's average filler USD per GPU-hour; None = no usable sample
+    filler_revenue_per_gpu_hour: float | None = None
+    # the same average at the Spot sample size, read for an is_flex node only: the spot half of its pay
+    filler_revenue_per_gpu_hour_at_spot_sample: float | None = None
+    # DAH-5128: what Lium's fillers earn per hour in total on the node's GPU model; the most all its
+    # idle spot nodes are paid together. None = no usable sample
+    filler_revenue_usd_per_hour: float | None = None
+
+    # tdx attestation relevant fields
+    attestation_digest: str | None = None
+    tee_type: str | None = None
+    tdx_attestation_passed: bool = False
+    # G1 — NVIDIA CC GPU attestation outcome (None = not performed)
+    gpu_attestation_passed: bool | None = None
+    executor_image_report: dict[str, Any] | None = None
+    # DAH-3338: container state per rented pod plus reaped orphans; None = the cycle never
+    # observed any (not reached the rented-state check, nothing reaped).
+    pod_states: list[PodContainerState] | None = None
+    # this node's rented pods as the cycle's SSH probe saw them (services/pod_ssh_probe.py);
+    # None when the node has no rented pod with an ssh_port or the probe did not run.
+    pod_ssh: list[PodSshObservation] | None = None
+    # DAH-5651: ContextState.host_runtime_fault, this cycle's DinD test container on the host never answered
+    host_runtime_fault: bool = False
+    # ContextState.sysbox_daemon_down: a rented node whose scrape saw sysbox-fs or sysbox-mgr down
+    sysbox_daemon_down: bool = False
+    # ContextState.rented_pod_faults: {pod_id: [host-side fault codes]} for the rented pods this cycle judged
+    rented_pod_faults: dict[str, list[str]] | None = None
+    # DAH-7358: ContextState.rental_held_failures, a rented node's check failures this cycle
+    rental_held_failures: list[ValidationEvent] = Field(default_factory=list)
+    # DAH-6784: Context.idle_checks_passed of the pipeline run; None from a path that ran no checks
+    idle_checks_passed: list[str] | None = None
+    # True only when this cycle opened the shell with known_hosts pinned to executor_info.ssh_host_key,
+    # so the node proved it holds that key. Results for nodes the cycle never reached stay False.
+    ssh_host_key_verified: bool = False
+
+    inspector_outcome: str = "SKIPPED"
+
+    # DAH-2748: every reachability check this cycle failed, with what we saw when we tried.
+    # The backend hides such a node from the market until a cycle reports none. None means this
+    # cycle never got to check — a failure before the connect leaves the stored errors alone
+    # rather than re-listing a node nobody tested.
+    availability_errors: list[dict[str, Any]] | None = None
+
+    # DAH-3405: the reason code of the event that ended a run without a score (the failed
+    # check's, the finalize or rented halt event's, or EXECUTOR_SSH_UNREACHABLE when the connect
+    # itself failed). None on a scored run and on an error no check produced. Read by the
+    # rollout-grace classifier at the end of the cycle.
+    failure_reason_code: str | None = None
+    # The miner hotkey that keeps this machine's score this cycle, set on the other hotkeys' copies
+    # when duplicate enforcement zeroes them (checks/duplicate_executor.py).
+    duplicate_kept_by: str | None = Field(default=None, exclude=True)
+    # Such a copy under the keeper's own executor UUID: one backend row, so it is not published
+    # and the row hears only the copy that kept the score.
+    duplicate_shares_kept_row: bool = Field(default=False, exclude=True)
+    # DAH-6596: when what this result says was observed (time.monotonic()): its construction, or for a row from the
+    # miner's answer the answer itself. Such a row observed before an express pass of the same node under the same
+    # cycle id is older news than that pass and is not published.
+    observed_at: float = Field(default_factory=time.monotonic, exclude=True)
+    # DAH-4658: the node's last scored result, standing in for a scrape the renter's GPU reset hid the cards
+    # from; scored like the cycle it came from, never published
+    carried_for_renter_gpu_reset: bool = Field(default=False, exclude=True)
+    # DAH-7118: the node's last pass, credited for a cycle the rental-change rule withholds
+    # (carry_rental_change_passes); never published, never kept as a pass, does not keep the miner active alone
+    carried_for_rental_change: bool = Field(default=False, exclude=True)
+    # DAH-5718: the validator's own SSH session died in the port check; no verdict this cycle (withheld at cycle end),
+    # only the findings of the checks that finished are published
+    session_lost_in_port_check: bool = Field(default=False, exclude=True)
+
     _mixed_formula_inputs: "MixedFormulaInputs | None" = PrivateAttr(default=None)
+
+    def copy_for_scoring(self) -> "JobResult":
+        # Only these lists are extended in place. Scoring reads the large spec without modifying it.
+        return self.model_copy(
+            update={
+                "incentive_logs": self.incentive_logs.copy(),
+                "zero_incentive_reasons": self.zero_incentive_reasons.copy(),
+            }
+        )
 
     def set_incentive_split(self, rented: float, idle: float) -> None:
         """Record the two-pool breakdown and keep `incentive` equal to their sum."""

@@ -22,7 +22,7 @@ from payload_models.payloads import (
     RestoreContainerRequest,
 )
 from services.docker_service import DockerService
-from services.miner_service import MinerService
+from services.storage_dispatch import StorageDispatch
 from workspace_mount import (
     VolumeAccess,
     detect_volume_access,
@@ -31,7 +31,8 @@ from workspace_mount import (
 
 from services import docker_service as docker_service_module
 from services import executor_payload
-from services import miner_service as miner_service_module
+from services import node_host
+from services import storage_dispatch as storage_module
 from tests.test_storage_volume_lock import VolumeLockRedis
 
 
@@ -277,8 +278,8 @@ def _restore_payload() -> RestoreContainerRequest:
 @pytest.mark.asyncio
 async def test_cancel_storage_operation_pins_the_host_key(monkeypatch):
     connect = Mock(return_value=_FakeSshContext(AsyncMock()))
-    monkeypatch.setattr(miner_service_module.asyncssh, "connect", connect)
-    monkeypatch.setattr(miner_service_module, "cancel_storage_operation", AsyncMock())
+    monkeypatch.setattr(node_host.asyncssh, "connect", connect)
+    monkeypatch.setattr(storage_module, "cancel_storage_operation", AsyncMock())
     payload = CancelStorageOperationRequest(
         miner_hotkey="miner",
         executor_id="executor",
@@ -286,15 +287,14 @@ async def test_cancel_storage_operation_pins_the_host_key(monkeypatch):
         operation_id="11111111-1111-4111-8111-111111111111",
     )
 
-    miner = MinerService.__new__(MinerService)
-    miner.redis_service = AsyncMock(smembers=AsyncMock(return_value=set()))
-    await miner.handle_cancel_storage_operation_req(
+    storage = StorageDispatch(AsyncMock(smembers=AsyncMock(return_value=set())))
+    await storage.handle_cancel_storage_operation_req(
         _executor_info(), payload, Mock(), _docker_service_with_pinned_hosts()
     )
 
     assert connect.call_args.kwargs["known_hosts"] is KNOWN_HOSTS
     # DAH-6148: the cancelled operation's helper is forgotten
-    miner.redis_service.smembers.assert_awaited_once()
+    storage.redis_service.smembers.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -388,19 +388,18 @@ def test_load_secrets_reads_one_stdin_line_and_exports_the_keys(monkeypatch):
 @pytest.mark.asyncio
 async def test_restic_backup_with_excludes_stops_on_an_executor_that_cannot_apply_them(monkeypatch):
     ssh_client = AsyncMock()
-    monkeypatch.setattr(miner_service_module.asyncssh, "connect", Mock(return_value=_FakeSshContext(ssh_client)))
-    monkeypatch.setattr(miner_service_module, "supports_workspace_field", AsyncMock(return_value=False))
+    monkeypatch.setattr(node_host.asyncssh, "connect", Mock(return_value=_FakeSshContext(ssh_client)))
+    monkeypatch.setattr(storage_module, "supports_workspace_field", AsyncMock(return_value=False))
     start = AsyncMock()
-    monkeypatch.setattr(miner_service_module, "start_storage_operation", start)
+    monkeypatch.setattr(storage_module, "start_storage_operation", start)
     payload = _backup_payload()
     payload.backup_engine = "restic"
     payload.backup_log_id = "11111111-1111-4111-8111-111111111111"
     payload.exclude_patterns = [".ssh"]
 
     with pytest.raises(RuntimeError, match="exclude_patterns"):
-        miner = MinerService.__new__(MinerService)
-        miner.redis_service = VolumeLockRedis()
-        await miner.handle_backup_container_req(_executor_info(), payload, Mock(), _docker_service_with_pinned_hosts())
+        storage = StorageDispatch(VolumeLockRedis())
+        await storage.handle_backup_container_req(_executor_info(), payload, Mock(), _docker_service_with_pinned_hosts())
     start.assert_not_awaited()
 
 
@@ -410,7 +409,7 @@ def test_restic_backup_spec_carries_the_exclude_patterns():
     payload.repository_password = "repository-password"
     payload.exclude_patterns = [".cache", ".ssh"]
 
-    spec = MinerService._restic_backup_operation_spec(payload)
+    spec = StorageDispatch._restic_backup_operation_spec(payload)
 
     assert spec["workspace"]["exclude_patterns"] == [".cache", ".ssh"]
 
@@ -487,13 +486,19 @@ async def test_encrypted_bootstrap_restore_spec_never_carries_the_passphrase(mon
 OVERLAY_LINE = "40 1 0:50 / / rw - overlay overlay rw\n"
 
 
-async def _run_encrypted_restic_backup(monkeypatch, mountinfo: str):
+async def _run_encrypted_restic_backup(monkeypatch, mountinfo: str, stat_stderr: str = ""):
     # DAH-5047: pre-backup gocryptfs liveness check and remount
     ssh_client = AsyncMock()
-    ssh_client.run.return_value = SimpleNamespace(stdout=mountinfo)
-    monkeypatch.setattr(miner_service_module.asyncssh, "connect", Mock(return_value=_FakeSshContext(ssh_client)))
+
+    async def run(command, **_):
+        if " stat -c %i " in command:
+            return SimpleNamespace(stdout="" if stat_stderr else "42\n", stderr=stat_stderr)
+        return SimpleNamespace(stdout=mountinfo, stderr="")
+
+    ssh_client.run.side_effect = run
+    monkeypatch.setattr(node_host.asyncssh, "connect", Mock(return_value=_FakeSshContext(ssh_client)))
     start = AsyncMock()
-    monkeypatch.setattr(miner_service_module, "start_storage_operation", start)
+    monkeypatch.setattr(storage_module, "start_storage_operation", start)
     docker_service = _docker_service_with_pinned_hosts()
     docker_service.setup_encrypted_local_volume = AsyncMock()
     payload = _backup_payload()
@@ -501,11 +506,10 @@ async def _run_encrypted_restic_backup(monkeypatch, mountinfo: str):
     payload.backup_log_id = "11111111-1111-4111-8111-111111111111"
     payload.volume_encrypted = True
     payload.container_name = "container_pod"
-    miner = MinerService.__new__(MinerService)
-    miner.redis_service = AsyncMock()  # DAH-6148: records the helper it starts
-    await miner.handle_backup_container_req(_executor_info(), payload, Mock(), docker_service)
+    storage = StorageDispatch(AsyncMock())  # DAH-6148: records the helper it starts
+    await storage.handle_backup_container_req(_executor_info(), payload, Mock(), docker_service)
     start.assert_awaited_once()
-    key, record = miner.redis_service.sadd.await_args.args
+    key, record = storage.redis_service.sadd.await_args.args
     assert key == "started_storage_helpers:" + _executor_info().uuid
     assert record.startswith("11111111-1111-4111-8111-111111111111|")
     return docker_service.setup_encrypted_local_volume
@@ -520,3 +524,23 @@ async def test_restic_backup_remounts_a_dropped_gocryptfs_mount_without_init(mon
     assert (kwargs["container_name"], kwargs["plaintext_path"], kwargs["volume_name"], kwargs["pod_id"]) == (
         "container_pod", "/root", "source-volume", "pod",
     )
+
+
+GOCRYPTFS_ROOT_LINE = "41 40 0:51 / /root rw - fuse.gocryptfs /lium-cipher rw\n"
+
+
+@pytest.mark.asyncio
+async def test_restic_backup_keeps_a_live_gocryptfs_mount(monkeypatch):
+    setup = await _run_encrypted_restic_backup(monkeypatch, OVERLAY_LINE + GOCRYPTFS_ROOT_LINE)
+    setup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restic_backup_remounts_a_listed_but_dead_gocryptfs_mount(monkeypatch):
+    # the daemon died and mountinfo still lists /root: without a remount every backup fails on ENOTCONN
+    setup = await _run_encrypted_restic_backup(
+        monkeypatch,
+        OVERLAY_LINE + GOCRYPTFS_ROOT_LINE,
+        stat_stderr="stat: cannot stat '/root': Transport endpoint is not connected\n",
+    )
+    assert setup.await_args.kwargs["allow_init"] is False

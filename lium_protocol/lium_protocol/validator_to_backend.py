@@ -182,6 +182,7 @@ class PodContainerState(pydantic.BaseModel):
     pod_id: str
     container_state: ContainerState
     observed_at: datetime
+    cleanup_rental_id: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
 
 
 # The backend bounds `ExecutorSpecRequest.pod_states` and one `PodStatesReport` chunk at this many entries.
@@ -334,6 +335,10 @@ class ExecutorSpecRequest(ValidatorMessage):
     # This cycle's DinD test container started on the host and its sshd never answered (a failing container
     # runtime). None from a publisher that predates the field.
     host_runtime_fault: bool | None = None
+    # A rented node whose machine scrape saw the Sysbox daemons down (its sysbox-runc test refused by sysbox-fs or
+    # sysbox-mgr). `sysbox_runtime` still carries the node's last verified value. Separate from `host_runtime_fault`:
+    # it is not a reason to stop billing. None from a publisher that predates the field.
+    sysbox_daemon_down: bool | None = None
     # 2.17.0: the rented pods this cycle's pod checks judged, by pod id, each with the host-side fault codes found on
     # it (`RENTED_POD_PROC_FUSE_DISCONNECTED`); [] = judged and clean. A pod not listed was not judged. None = no check
     # judged a pod, or a publisher that predates the field.
@@ -629,6 +634,10 @@ class PodGpuResetResult(PodContainerResponse):
     # earlier reset). False: it was seen running and never touched, so it runs as before (container_restarted is
     # then false too). None: not known (refused before its state was read, a lost session, an older validator)
     pod_stopped: bool | None = None
+    # this reset's own `docker stop` succeeded, so the pod is down because of this reset (also when it was refused
+    # before any GPU was reset). False: never stopped by it (found stopped, a stop that failed, or refused before the
+    # stop), and from validators older than this field
+    stopped_by_reset: bool = False
 
 
 class GpuClockOutcome(pydantic.BaseModel):

@@ -196,15 +196,28 @@ def hw_changes(previous: dict, current: dict, sxm_on_pcie_adapter: bool = False)
         if name == "capacity":
             if abs(float(old) - float(new)) > CAPACITY_TOLERANCE * max(float(old), float(new)):
                 changed.append(name)
+        elif name == "name":
+            # pins written before a name was listed hold the raw driver name; the same card under its listed name
+            if normalize_gpu_model(old) != normalize_gpu_model(new):
+                changed.append(name)
         elif old != new:
             changed.append(name)
     return changed
 
 
+def _slot(pci, name) -> str:
+    return f"{pci}|{normalize_gpu_model(name) or name}"
+
+
 def host_slots(hw_by_uuid: dict[str, dict]) -> list[str]:
     """PCI bus id + model per card: what stays when a host renames its cards. Empty unless every card has a bus id."""
-    slots = [f"{hw.get('pci')}|{hw.get('name')}" for hw in hw_by_uuid.values()]
+    slots = [_slot(hw.get("pci"), hw.get("name")) for hw in hw_by_uuid.values()]
     return sorted(slots) if hw_by_uuid and all(hw.get("pci") for hw in hw_by_uuid.values()) else []
+
+
+def stored_slots(previous_host: dict) -> list[str]:
+    """The stored host's slots with each model under its listed name, as host_slots gives them now."""
+    return sorted(_slot(*slot.split("|", 1)) for slot in previous_host.get("slots") or [])
 
 
 def vbios_below(seen, minimum: str) -> bool | None:
@@ -376,7 +389,7 @@ class GpuAttestationIdentityCheck:
             if (
                 previous_host
                 and slots
-                and previous_host.get("slots") == slots
+                and stored_slots(previous_host) == slots
                 and not set(previous_host.get("uuids") or []) & set(reported)
                 and not all(_serial(hw) for hw in hw_by_uuid.values())
             ):

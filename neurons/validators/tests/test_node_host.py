@@ -89,6 +89,22 @@ async def test_open_public_connection_reaches_the_validated_address(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_open_public_connection_gives_up_a_dial_at_its_connect_timeout(monkeypatch):
+    # a node that never answers the SYN: the port probe's dial ends at its own budget
+    _resolves_to(monkeypatch, "127.0.0.1", port=9)
+    monkeypatch.setattr("ipaddress.IPv4Address.is_global", property(lambda self: True))
+
+    async def never(loop, infos):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(node_host, "_dial_first", never)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await open_public_connection("gpu-node1.example.net", 9, connect_timeout=0.2)
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bad", ["10.0.0.5", "127.0.0.1", "169.254.169.254", "192.168.1.2"])
 async def test_name_with_a_non_public_address_is_refused(monkeypatch, bad):
     # Arrange
@@ -321,19 +337,17 @@ async def test_a_node_session_never_follows_a_redirect_even_to_a_public_address(
 
 
 @pytest.mark.asyncio
-async def test_the_port_probe_does_not_follow_a_redirect():
+async def test_the_port_probe_does_not_follow_a_redirect(monkeypatch):
+    from neurons.validators.src.services.executor_connectivity import port_tester
     from neurons.validators.src.services.executor_connectivity.models import PortPair
-    from neurons.validators.src.services.executor_connectivity.port_tester import PortTester
 
     target_hits: list = []
     target, target_port = await _local_server(target_hits)
     node_hits: list = []
     node, node_port = await _local_server(node_hits, redirect_to=f"http://127.0.0.1:{target_port}/")
+    _allow_loopback_probes(monkeypatch)  # both stand in for public addresses
     try:
-        async with aiohttp.ClientSession() as session:  # no connector rule: the probe's own setting alone
-            ok = await PortTester().test_one(
-                session, "127.0.0.1", PortPair(internal=1, external=node_port), "token"
-            )
+        ok = await port_tester.ProbeEngine().probe("127.0.0.1", PortPair(internal=1, external=node_port), "token")
     finally:
         await node.cleanup()
         await target.cleanup()
@@ -368,11 +382,21 @@ async def _streaming_server(
     return runner, site._server.sockets[0].getsockname()[1], written
 
 
-async def _probe(port: int, monkeypatch) -> tuple[bool, list[int]]:
-    from neurons.validators.src.services.executor_connectivity.models import PortPair
-    from neurons.validators.src.services.executor_connectivity.port_tester import PortTester
+def _allow_loopback_probes(monkeypatch) -> None:
+    """The probe dials a loopback node here. port_tester imports `services.node_host`, a module object of its own next
+    to this file's `neurons.validators.src.services.node_host`, so its address rule is lifted there."""
+    from services import node_host as probe_node_host
 
-    real_read = aiohttp.StreamReader.read
+    monkeypatch.setattr(probe_node_host, "_check_literal", lambda host, port: None)
+
+
+async def _probe(port: int, monkeypatch) -> tuple[bool, list[int]]:
+    from neurons.validators.src.services.executor_connectivity import port_tester
+    from neurons.validators.src.services.executor_connectivity.models import PortPair
+
+    _allow_loopback_probes(monkeypatch)
+    # the body bytes the probe takes in: it reads the head with readuntil and the body with read
+    real_read = asyncio.StreamReader.read
     read: list[int] = []
 
     async def counted(self, n=-1):
@@ -380,9 +404,8 @@ async def _probe(port: int, monkeypatch) -> tuple[bool, list[int]]:
         read.append(len(data))
         return data
 
-    monkeypatch.setattr(aiohttp.StreamReader, "read", counted)
-    async with aiohttp.ClientSession() as session:
-        ok = await PortTester().test_one(session, "127.0.0.1", PortPair(internal=7, external=port), "token")
+    monkeypatch.setattr(asyncio.StreamReader, "read", counted)
+    ok = await port_tester.ProbeEngine().probe("127.0.0.1", PortPair(internal=7, external=port), "token")
     return ok, read
 
 

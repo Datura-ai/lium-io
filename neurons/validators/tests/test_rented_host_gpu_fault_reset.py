@@ -24,7 +24,7 @@ from neurons.validators.src.services.task.checks.rented_machine import TenantEnf
 from neurons.validators.src.services.task.messages import MachineSpecMessages as Msg
 from neurons.validators.src.services.task.pipeline import Pipeline
 from neurons.validators.src.services.task.result_handler import ResultHandler
-from services.local_verify_client import LocalVerifyAnswer
+from services.executor_api_client import LiumdAnswer
 from services.redis_service import RESET_VERIFIED_JOB_CHANNEL, VERIFIED_JOB_COUNT_KEY, RedisService
 from services.ssh_service import SSHService
 from test_rented_machine_check import (
@@ -75,7 +75,7 @@ def _redis_service() -> RedisService:
 
 
 def _start_liumd_with(specs: dict):
-    answer = LocalVerifyAnswer(
+    answer = LiumdAnswer(
         nonce="nonce",
         executor_uuid=EXECUTOR,
         executor_version="liumd/0.1.0",

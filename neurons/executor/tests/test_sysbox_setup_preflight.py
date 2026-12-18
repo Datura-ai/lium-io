@@ -119,7 +119,10 @@ STUBS = {
                     *" --storage-opt "*)
                         [ -z "${STUB_STORAGE_OPT_UNSUPPORTED:-}" ] || { echo "docker: Error response from daemon: --storage-opt is supported only for overlay over xfs with 'pquota' mount option." >&2; exit 125; }
                         [ "${STUB_STORAGE_OPT_PROBE:-}" != hangs ] || exit 124
-                        [ "${STUB_STORAGE_OPT_PROBE:-}" != errors ] || { echo "docker: Error response from daemon: failed to create task for container: context deadline exceeded" >&2; exit 125; } ;;
+                        [ "${STUB_STORAGE_OPT_PROBE:-}" != errors ] || { echo "docker: Error response from daemon: failed to create task for container: context deadline exceeded" >&2; exit 125; }
+                        # the root the size=1g container sees (STUB_STORAGE_ROOT_KIB: the host disk where the cap is ignored)
+                        echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+                        echo "overlay ${STUB_STORAGE_ROOT_KIB:-1048576} 8 1048568 1% /" ;;
                     *) [ -z "${STUB_SYSBOX_RUN_FAILS:-}" ] && echo ok || { echo "OCI runtime create failed" >&2; exit 125; } ;;
                 esac ;;
         esac
@@ -452,6 +455,20 @@ def test_check_asks_for_the_disk_limit_where_rentals_get_none(tmp_path, seed):
     assert "FIX  Docker here cannot limit a container's disk" in out
     assert "sudo lium gpu-splitting setup --device" in out
     assert not [call for call in _docker_calls(tmp_path) if call.startswith(("volume ", "plugin "))]
+
+
+def test_check_asks_for_the_disk_limit_where_docker_accepts_the_size_and_ignores_it(tmp_path):
+    # DAH-7639: the containerd snapshotter takes --storage-opt size=1g, and the container sees the whole host disk
+    rc, out, fix = run_check(tmp_path, "check_vloopback", env={"STUB_STORAGE_ROOT_KIB": "258932720"})
+    assert rc == 1 and fix == 1
+    assert "FIX  Docker here cannot limit a container's disk" in out
+    assert any("--storage-opt size=1g" in call and call.endswith("df -kP /") for call in _docker_calls(tmp_path))
+
+
+def test_check_passes_the_disk_limit_when_the_container_sees_a_1g_root(tmp_path):
+    rc, out, _ = run_check(tmp_path, "check_vloopback")
+    assert "cannot limit a container's disk" not in out
+    assert rc == 0
 
 
 def test_install_mode_does_not_change_the_plugin_under_a_rental(tmp_path):

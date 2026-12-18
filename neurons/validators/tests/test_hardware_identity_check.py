@@ -18,6 +18,7 @@ from neurons.validators.src.services.task.checks.hardware_identity import (
     HW_ID_BOOT_SEPARATOR,
     HW_ID_BOOT_VALUE_SEPARATOR,
     HW_ID_FS_SEPARATOR,
+    HW_ID_HOLD_KEY_PREFIX,
     HW_ID_KEY_PREFIX,
     HW_ID_VALUES_SEPARATOR,
     HardwareIdentityCheck,
@@ -29,7 +30,7 @@ from neurons.validators.src.services.task.messages import HardwareIdentityMessag
 from neurons.validators.src.services.task.pipeline import CheckResult, Pipeline
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
-from tests.helpers import build_services, build_state, default_executor
+from tests.helpers import FakeRedis, build_services, build_state, default_executor
 
 SYSFS_ROW = f"{DMI_ID_PATH}/product_uuid sysfs\n{DMI_ID_PATH}/product_uuid|regular file\n"
 SYS_MOUNT = "25 20 0:22 / /sys ro,nosuid - sysfs sysfs ro\n"
@@ -80,6 +81,7 @@ def _ctx(
     gpu_identity=None,
     kernel_minors=None,
     kernel_pcis=None,
+    kernel_read_failed=False,
 ):
     async def run(cmd, *args, **kwargs):
         return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
@@ -88,6 +90,7 @@ def _ctx(
         gpu_uuids=reported,
         kernel_gpu_uuids=list(kernel) if kernel is not None else None,
         kernel_gpu_uuids_read_attempted=True,
+        kernel_gpu_read_failed=kernel_read_failed,
         kernel_gpu_minors=kernel_minors,
         kernel_gpu_pcis=kernel_pcis,
         gpu_identity=gpu_identity,
@@ -180,6 +183,27 @@ async def _seen(context_factory, redis, dmi, boot, **boot_layout):
     return (await _run(ctx)).passed
 
 
+def _record_key(hotkey="miner-hotkey"):
+    """the node's record: per miner hotkey and executor uuid (make_context's default hotkey)"""
+    return f"{HW_ID_KEY_PREFIX}:{hotkey}:{default_executor().uuid}"
+
+
+@pytest.mark.asyncio
+async def test_a_second_hotkey_with_the_same_executor_uuid_changes_nothing_for_the_first(context_factory, redis):
+    assert await _seen(context_factory, redis, A, B1)
+    first = await redis.get(_record_key())
+
+    # another hotkey reports the same executor uuid with another identity, twice (a change, then a confirmation)
+    for _ in range(2):
+        other = _ctx(context_factory, stdout=_stdout(values=B, boot=B1), redis=redis)
+        assert (await _run(other.model_copy(update={"miner_hotkey": "other-hotkey"}))).passed is True
+    assert await redis.get(_record_key("other-hotkey"))
+
+    assert await redis.get(_record_key()) == first
+    assert await redis.get(f"{HW_ID_HOLD_KEY_PREFIX}:miner-hotkey:{default_executor().uuid}") is None
+    assert await _seen(context_factory, redis, A, B1)             # the first miner's node reads as before
+
+
 @pytest.fixture
 def redis():
     return build_services().redis
@@ -215,20 +239,53 @@ async def test_a_boot_id_seen_without_a_dmi_change_is_remembered(context_factory
     assert await _seen(context_factory, redis, B, B1) is False
 
 
-@pytest.mark.asyncio
-async def test_an_existing_records_boot_id_seeds_the_history(context_factory, redis):
-    key = f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}"
-    await redis.set(key, json.dumps({"gpus": ["GPU-a"], "dmi": A, "boot": B1}))
-    assert await _seen(context_factory, redis, B, B1) is False
-    assert json.loads(await redis.get(key))["boots"] == [B1]
+LEGACY_HOLD = {"since": 1, "dmi_identity_hashes": ["h1", "h2"]}
 
 
 @pytest.mark.asyncio
-async def test_a_record_without_boot_history_keeps_flagging_a_dmi_change(context_factory, redis):
-    key = f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}"
-    await redis.set(key, json.dumps({"gpus": ["GPU-a"], "dmi": A}))
-    assert await _seen(context_factory, redis, B, B2) is False
-    assert json.loads(await redis.get(key))["boots"] == [B2]
+async def test_a_hold_under_the_uuid_only_key_still_holds_the_node(context_factory, redis):
+    await redis.set(f"{HW_ID_HOLD_KEY_PREFIX}:{default_executor().uuid}", json.dumps(LEGACY_HOLD), ex=600)
+    result = await _run(_ctx(context_factory, stdout=_stdout(values=A, boot=B1), redis=redis))
+    assert result.passed is False
+    assert result.event.what_we_saw["alternation_hold"] == LEGACY_HOLD
+    new_key = f"{HW_ID_HOLD_KEY_PREFIX}:miner-hotkey:{default_executor().uuid}"
+    assert json.loads(await redis.get(new_key)) == LEGACY_HOLD
+    # the carried-over hold ends when it would have, not a fresh full TTL later
+    assert redis.ttl[new_key] == 600
+
+
+class _HoldWrittenBetweenReads(FakeRedis):
+    """Another cycle writes `newer` under `key` after this cycle's first read of it (the race the adoption must lose)."""
+
+    def __init__(self, key, newer):
+        super().__init__()
+        self.race = (key, newer)
+
+    async def pttl(self, key):
+        if self.race:
+            k, newer = self.race
+            self.race = None
+            self.store[k], self.ttl[k] = newer, 9999
+        return await super().pttl(key)
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_hold_adopted_concurrently_never_replaces_a_newer_hold():
+    new_key = f"{HW_ID_HOLD_KEY_PREFIX}:miner-hotkey:{default_executor().uuid}"
+    legacy_key = f"{HW_ID_HOLD_KEY_PREFIX}:{default_executor().uuid}"
+    newer = json.dumps({"since": 2, "dmi_identity_hashes": ["h3", "h4"]})
+    redis = _HoldWrittenBetweenReads(new_key, newer)
+    await redis.set(legacy_key, json.dumps(LEGACY_HOLD), ex=5)
+    assert await hardware_identity.get_or_adopt_legacy(redis, new_key, legacy_key) == newer
+    # the newer hold keeps its value and its own TTL: the legacy one's 5 s would have ended it early
+    assert redis.store[new_key] == newer and redis.ttl[new_key] == 9999
+
+
+@pytest.mark.asyncio
+async def test_a_record_under_the_uuid_only_key_is_not_read(context_factory, redis):
+    await redis.set(f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}", json.dumps({"gpus": ["GPU-a"], "dmi": A, "boots": [B1],
+                                                                                 "dmis": []}))
+    assert await _seen(context_factory, redis, B, B1)              # a first sighting under the per-miner key
 
 
 @pytest.mark.asyncio
@@ -377,14 +434,6 @@ async def test_one_change_to_a_new_identity_is_flagged_once_and_holds_nothing(co
     assert await _seen(context_factory, redis, A, B1)
     assert await _seen(context_factory, redis, B, B1) is False
     assert await _seen(context_factory, redis, B, B1)
-
-
-@pytest.mark.asyncio
-async def test_a_record_without_identity_history_is_seeded_with_its_identity(context_factory, redis):
-    await redis.set(f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}", json.dumps({"gpus": ["GPU-a"], "dmi": A}))
-    assert await _seen(context_factory, redis, B, B1) is False
-    assert await _seen(context_factory, redis, A, B1) is False
-    assert await _seen(context_factory, redis, A, B1) is False
 
 
 @pytest.mark.asyncio
@@ -584,3 +633,48 @@ async def test_an_unknown_block_minor_is_not_a_mismatch(context_factory, monkeyp
 
     assert result.passed is True
     assert result.event.what_we_saw["identity_findings"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "passes"), [("shadow", True), ("enforce", False)])
+async def test_a_node_with_no_kernel_gpu_list_fails_only_when_enforced(context_factory, monkeypatch, mode, passes):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", mode)
+    result = await _run(_ctx(context_factory, stdout=_stdout(), kernel=None))
+    assert result.passed is passes
+    if not passes:
+        assert result.event.reason_code == Msg.KERNEL_GPU_UUIDS_MISSING.reason
+        assert result.updates == {"hardware_identity_passed": False, "kernel_gpu_uuids_missing": True}
+
+
+@pytest.mark.asyncio
+async def test_an_honest_node_passes_with_the_kernel_gpu_list_enforced(context_factory, monkeypatch):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", "enforce")
+    result = await _run(_ctx(context_factory, stdout=_stdout()))
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_the_validators_own_failed_kernel_read_does_not_fail_the_node(context_factory, monkeypatch):
+    """Stand 2687-03: one SSH timeout on our kernel read is no evidence about the node."""
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", "enforce")
+    result = await _run(_ctx(context_factory, stdout=_stdout(), kernel=None, kernel_read_failed=True))
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_kernel_list_still_records_the_identity_and_holds_an_alternating_node(
+    context_factory, monkeypatch, redis
+):
+    """Stand 2687-03: the enforce return skipped the identity write, so a node switching machines during an
+    unreadable cycle passed when it switched back; merge-base held it for 30 days."""
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", "enforce")
+
+    async def seen(dmi):
+        return await _run(_ctx(context_factory, stdout=_stdout(values=dmi, boot=B1), kernel=None, redis=redis))
+
+    assert (await seen(A)).event.reason_code == Msg.KERNEL_GPU_UUIDS_MISSING.reason
+    await seen(B)
+    result = await seen(A)
+    assert result.passed is False
+    assert result.event.reason_code == Msg.SPOOFED.reason
+    assert result.event.what_we_saw["alternation_hold"]["since"] > 0

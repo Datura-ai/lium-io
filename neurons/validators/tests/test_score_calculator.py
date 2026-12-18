@@ -131,6 +131,15 @@ def test_rented_pod_resources_flag_zeroes_a_rented_score():
     assert "below its deployed CPUs" in warning
 
 
+def test_rented_pod_host_ram_names_the_memory_not_the_cpus():
+    # F-2120: the portal matches this prefix to RENTED_POD_HOST_RAM_TAKEN
+    ctx = _ctx(500.0).model_copy(update={"rented_pod_resources_passed": False, "rented_pod_host_ram_taken": True})
+    actual_score, _, warning = calculate_scores(ctx, rented=True)
+    assert actual_score == 0.0
+    assert "Host memory outside Lium containers exceeds what the rented pods' limits leave" in warning
+    assert "deployed CPUs" not in warning
+
+
 def test_spec_floor_flag_zeroes_a_rented_score():
     """SpecFloorCheck is non-fatal under a live rental: only this flag zeroes it."""
     ctx = _ctx(500.0).model_copy(update={"spec_floor_passed": False})
@@ -218,6 +227,15 @@ def test_hardware_identity_flag_zeroes_a_rented_score():
     assert "Host hardware identity" in warning
 
 
+def test_an_unreadable_kernel_gpu_list_is_named_in_a_rented_nodes_warning():
+    """Stand 2687-01: the rented node's zero-score warning names the unreadable list, not an identity mismatch."""
+    ctx = _ctx(500.0).model_copy(update={"hardware_identity_passed": False, "kernel_gpu_uuids_missing": True})
+    actual_score, _, warning = calculate_scores(ctx, rented=True)
+    assert actual_score == 0.0
+    assert "Kernel GPU list could not be read" in warning
+    assert "Host hardware identity" not in warning
+
+
 @pytest.mark.parametrize("passed", [True, False])
 def test_gpu_model_flag_zeroes_a_rented_score(passed):
     """DAH-6241: a stored GPU model mismatch is non-fatal on a live rental; only this flag zeroes the score."""
@@ -244,7 +262,7 @@ _GATE_FLAGS = (
 
 
 def _unofficial(ctx):
-    report = SimpleNamespace(status=ImageVerdict.UNOFFICIAL)
+    report = SimpleNamespace(status=ImageVerdict.UNOFFICIAL, observed_digest=None)
     return ctx.model_copy(update={"state": replace(ctx.state, executor_image_report=report)})
 
 

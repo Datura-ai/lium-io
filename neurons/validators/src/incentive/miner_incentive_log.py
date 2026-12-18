@@ -76,13 +76,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from core.config import settings
-from core.utils import _m, _StructuredMessage, get_extra_info
-from services.executor_image_policy import outdated_image_remediation
+from core.log_message import _m, _StructuredMessage, get_extra_info
+from services.executor_image_policy import image_remediation
 from services.const import MIN_PORT_COUNT
 
 if TYPE_CHECKING:
-    from incentive.rental_price import (
+    from incentive.rental_limits import (
         DiskLimitedRemainder,
         InsufficientDisk,
         InsufficientRam,
@@ -90,7 +89,7 @@ if TYPE_CHECKING:
         PortLimitedRemainder,
         PowerCapIncapable,
     )
-    from services.task_service import JobResult
+    from services.task.models import JobResult
 
 
 class ZeroIncentiveReason(StrEnum):
@@ -142,6 +141,12 @@ class ZeroIncentiveReason(StrEnum):
 # The reason code a failed run carries when no check produced one (an exception in the pipeline).
 UNCLASSIFIED_VALIDATION_FAILURE = "PIPELINE_VALIDATION_ERROR"
 
+# port_check_deferred_cause → the reason the provider message gives for the deferral
+_DEFERRED_BECAUSE = {
+    "disk_pressure": "writes were still being flushed to the Docker filesystem",
+    "no_test_container": "Docker started no port test container",
+}
+
 
 class IncentiveReason(BaseModel):
     """One structured zero-incentive reason as it travels on the wire (DAH-2340).
@@ -176,7 +181,7 @@ class MinerLogLine(BaseModel):
 
     def to_log_line(self) -> str:
         """Render as one string; the caller appends it to result.incentive_logs."""
-        return self.as_internal_log().to_full_string()
+        return _m(self.message, extra=self.fields).to_full_string()
 
     def to_incentive_reason(self) -> IncentiveReason:
         """Typed wire reason for MACHINE_SPEC_CHANNEL (DAH-2340): zero-incentive lines only, never internal_* fields."""
@@ -338,13 +343,13 @@ class MinerLogLine(BaseModel):
         )
 
     @staticmethod
-    def no_payout_because_outdated_executor_image(result: JobResult) -> MinerLogLine:
+    def no_payout_because_outdated_executor_image(result: JobResult, executor_image_ref: str) -> MinerLogLine:
         report = result.executor_image_report or {}
-        expected_ref = report.get("expected_ref") or settings.EXECUTOR_IMAGE_REF
+        expected_ref = report.get("expected_ref") or executor_image_ref
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.OUTDATED_EXECUTOR_IMAGE,
-            message=outdated_image_remediation(str(expected_ref), report.get("status")),
+            message=image_remediation(str(expected_ref), report.get("status"), report.get("observed_digest")),
             extra_fields={
                 "executor_image_status": report.get("status"),
                 "observed_digest": report.get("observed_digest"),
@@ -487,17 +492,19 @@ class MinerLogLine(BaseModel):
         )
 
     @staticmethod
-    def no_payout_because_nvidia_driver_below_minimum(result: JobResult) -> MinerLogLine:
+    def no_payout_because_nvidia_driver_below_minimum(result: JobResult, required: str | None) -> MinerLogLine:
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.NVIDIA_DRIVER_BELOW_MINIMUM,
             message=(
                 f"No unrented incentive: NVIDIA driver {result.nvidia_driver_version} is below "
-                "the minimum version required by the network. Upgrade the NVIDIA driver on this "
-                "executor to earn the unrented incentive."
+                f"{required or 'the minimum version'}, the version the network requires for its branch. Upgrade the "
+                "NVIDIA driver on this executor to earn the unrented incentive."
             ),
             extra_fields={
                 "nvidia_driver_version": result.nvidia_driver_version,
+                # the portal and the CLI show this instead of their own copy of the rule
+                "required_nvidia_driver_version": required,
                 # recorded only at multiplier 0; a node blocked before pricing never gets it set
                 "driver_multiplier": 0.0,
             },
@@ -589,13 +596,16 @@ class MinerLogLine(BaseModel):
         if port_limited.port_check_deferred:
             # DAH-5851: the count is this deferred cycle's filler ports; the node's own free ports were not measured,
             # so naming it as the node's free ports (or asking for more ports) would misstate the node
+            because = _DEFERRED_BECAUSE.get(
+                port_limited.port_check_deferred_cause, _DEFERRED_BECAUSE["disk_pressure"]
+            )
             return MinerLogLine._no_payout(
                 result,
                 reason=ZeroIncentiveReason.PORT_CHECK_DEFERRED_REMAINDER,
                 message=(
                     f"No unrented incentive this cycle for {unpaid} of the free GPUs on this partially rented "
-                    "node: its port check was deferred because writes were still being flushed to the Docker "
-                    "filesystem, and idle pay counts only ports measured in the same cycle "
+                    f"node: its port check was deferred because {because}, "
+                    "and idle pay counts only ports measured in the same cycle "
                     f"({port_limited.available_port_count} this time). The free GPUs stay listed on the ports "
                     "from the last completed check and the rented GPUs keep earning. How many of the free GPUs "
                     "earn after this depends on the free ports the next completed port check measures."
@@ -639,11 +649,11 @@ class MinerLogLine(BaseModel):
 
     @staticmethod
     def no_payout_because_disk_limited_remainder(
-        result: JobResult, disk_limited: DiskLimitedRemainder
+        result: JobResult, disk_limited: DiskLimitedRemainder, min_free_disk_gb: int
     ) -> MinerLogLine:
         # `result` is the free portion; the message names the GPUs the missing disk room leaves unpaid
         unpaid: int = disk_limited.unpaid_gpu_count
-        floor: str = f"{settings.MIN_FREE_DISK_GB} GB"
+        floor: str = f"{min_free_disk_gb} GB"
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.DISK_LIMITED_REMAINDER,
@@ -656,7 +666,7 @@ class MinerLogLine(BaseModel):
                 "gpu_count": unpaid,
                 "free_split_count": disk_limited.free_split_count,
                 "paid_split_count": disk_limited.paid_split_count,
-                "required_free_gb": settings.MIN_FREE_DISK_GB,
+                "required_free_gb": min_free_disk_gb,
             },
         )
 
