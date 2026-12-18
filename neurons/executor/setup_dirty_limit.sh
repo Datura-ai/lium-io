@@ -10,6 +10,7 @@
 #   node:     vm.dirty_bytes = 10 s of disk speed, 1 GB .. min(10 % of RAM, 32 GB); background = half.
 #             Only where the per-disk limit cannot be set: it also slows pod volume writes 3x,
 #             and Docker does not wait for those (direct-I/O loop volumes).
+# A node with a rental on a folder volume is skipped until that rental ends: its saves go to the Docker disk.
 # A lower limit that the provider set is kept. The values reset at reboot; the executor sets them again at start.
 #
 # Fail-open: a failure logs a warning and the host keeps its current setting.
@@ -68,6 +69,15 @@ measure_mb_per_s() {
 
 if ! grep -qxF -e all -e "${MINER_HOTKEY_SS58_ADDRESS:-none}" <<< "$ROLLOUT_HOTKEYS"; then
     log "miner not in the rollout yet; host setting kept"
+    exit 0
+fi
+
+# "<driver> <name>" of each volume that a running container mounts; a pod volume is volume_<pod id>,
+# and the local driver makes it a folder on the Docker disk
+volume_mounts=${DIRTY_LIMIT_VOLUME_MOUNTS-$(docker ps -q 2>/dev/null | xargs -r docker inspect \
+    --format '{{range .Mounts}}{{.Driver}} {{.Name}}{{"\n"}}{{end}}' 2>/dev/null)}
+if grep -q '^local volume_' <<< "$volume_mounts"; then
+    log "a rental with a folder volume runs: the limit would slow its saves; host setting kept until the next start"
     exit 0
 fi
 

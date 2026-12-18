@@ -1,7 +1,7 @@
 """setup_dirty_limit.sh (DAH-7683): limit the host's dirty page cache by the write speed of the Docker-root disk.
 
 The script runs against a fixture /proc and /sys tree under DIRTY_LIMIT_SYS_ROOT. The facts that a fixture
-cannot fake (kernel, filesystem, device, disk speed, miner hotkey) come from environment overrides."""
+cannot fake (kernel, filesystem, device, disk speed, miner hotkey, volume mounts) come from environment overrides."""
 
 import os
 import subprocess
@@ -73,6 +73,7 @@ def run(
     mb_per_s: int = 1000,
     dev: str = PARTITION,
     hotkey: str = CANARY_HOTKEY,
+    volume_mounts: str = "",
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(SCRIPT)],
@@ -84,6 +85,7 @@ def run(
             "DIRTY_LIMIT_KERNEL": kernel,
             "DIRTY_LIMIT_MB_S": str(mb_per_s),
             "DIRTY_LIMIT_DEV": dev,
+            "DIRTY_LIMIT_VOLUME_MOUNTS": volume_mounts,
             "MINER_HOTKEY_SS58_ADDRESS": hotkey,
         },
         capture_output=True,
@@ -238,4 +240,21 @@ def test_our_own_disk_limit_is_replaced_after_the_kernel_moved_it_a_little(root:
 
     run(root, mb_per_s=1000)
 
+    assert disk_limit(root) == (1, 2 * GB)
+
+
+def test_a_rental_with_a_folder_volume_keeps_the_host_setting(root: Path) -> None:
+    # its saves go to the Docker disk, so the limit would slow its training 16-21 %
+    completed = run(root, volume_mounts="local reserve_data\nlocal volume_1f0c\n")
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert node_limit(root) == (0, 0)
+    assert disk_limit(root) == (0, 300 * GB)
+    assert "folder volume" in completed.stdout
+
+
+def test_a_rental_with_a_sized_volume_gets_the_limit(root: Path) -> None:
+    completed = run(root, volume_mounts="local reserve_data\nlium/vloopback-v3:latest volume_1f0c\n")
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
     assert disk_limit(root) == (1, 2 * GB)
