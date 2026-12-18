@@ -105,6 +105,12 @@ class PodContainerState(pydantic.BaseModel):
     container_state: ContainerState
     observed_at: datetime
     cleanup_rental_id: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    # DAH-7429: a running pod whose start command ended (the container stays up); an older backend ignores it
+    start_command_exit_code: int | None = None
+    # the container and run (Docker's StartedAt) the code was read from: the backend applies it only to the pod's
+    # current container and run, so a late report from a replaced container cannot bring an old code back
+    container_id: str | None = None
+    container_started_at: datetime | None = None
 
 
 class PodSshResult(str, enum.Enum):

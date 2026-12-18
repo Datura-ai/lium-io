@@ -219,6 +219,9 @@ class _FakeRentalDockerClient:
         self.inspected_images.append(image)
         return image in self.existing_images
 
+    async def image_runs_shell(self, *, image: str) -> bool:
+        return True
+
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         return (f"{image}@sha256:current",) if await self.image_exists(image=image) else None
 
