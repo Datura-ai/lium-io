@@ -480,6 +480,8 @@ class Validator:
             await self.miner_wave.stop_early_publishes()
             # a dry run measures nothing: its empty store must not replace the copy a real validator left
             if not settings.DRY_RUN:
+                # scores first: a slow write of the copy must not hold them back
+                await self.persist_miner_scores()
                 await self.snapshot_backup.save_store_to_redis()
 
     async def open_cycle(

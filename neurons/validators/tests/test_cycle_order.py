@@ -199,6 +199,20 @@ async def test_cycle_saves_the_check_schedule_store_once_at_its_end(validator_wi
 
 
 @pytest.mark.asyncio
+async def test_cycle_saves_its_scores_before_the_check_schedule_store(validator_with_mocks, create_neuron_info):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    writes_in_order: list[str] = []
+    validator.redis_service.mset.side_effect = lambda state: writes_in_order.append("scores")
+    validator.snapshot_backup.save_store_to_redis.side_effect = lambda: writes_in_order.append("check schedule store")
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    await _run_sync_with_jobs(validator, [miner], {})
+
+    assert writes_in_order[:2] == ["scores", "check schedule store"]
+
+
+@pytest.mark.asyncio
 async def test_cycle_that_raises_still_saves_the_check_schedule_store(validator_with_mocks, create_neuron_info):
     validator = validator_with_mocks
     miner = create_neuron_info(uid=2, hotkey="miner")
