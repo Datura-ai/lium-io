@@ -1971,3 +1971,16 @@ async def test_reset_receipt_reconnects_only_on_read_failure(first, second):
     assert reconnect.call_count == int(second is not None)
     if second is not None:
         assert check.await_args.args[0].ssh is fresh.__aenter__.return_value
+
+
+@pytest.mark.asyncio
+async def test_late_stop_confirmation_protects_the_request_gpus_without_pending_mark():
+    service = _redis_service()
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    with patch("services.docker_service.ResetStopReceipt.confirmed", AsyncMock(return_value=True)):
+        result = await _check_interrupted(
+            AsyncMock(return_value=False), service=service, command_id="reset", gpu_uuids=H200_UUIDS,
+            return_value=connection,
+        )
+    assert result.stopped_by_reset
+    assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)).gpu_uuids == H200_UUIDS

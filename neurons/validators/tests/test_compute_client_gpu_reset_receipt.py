@@ -769,3 +769,34 @@ async def test_missing_mount_never_proves_a_restart(client, monkeypatch, late_pr
     assert not answer.ok and not answer.container_restarted
     assert answer.stopped_by_reset is late_progress
     assert client.container_service.handle_container.await_count == 1 + int(late_progress)
+
+
+@pytest.mark.asyncio
+async def test_preparation_refusal_keeps_its_error_despite_pending_marker(client):
+    await client.container_service.redis_service.set("reset_stop_pending:reset", "1")
+    answer = PodGpuResetResult(
+        **POD, request_id="reset", ok=False, pod_stopped=False, error_code=GpuResetErrorCode.ResetNotSupported
+    )
+    client.container_service.handle_container.return_value = answer
+    await client.miner_driver(reset())
+    assert client.message_queue == [answer]
+    assert not client.interrupted_reset_checks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_lost", [True, False])
+async def test_recovery_cannot_answer_under_another_leader(client, already_lost):
+    service = client.container_service.redis_service
+    await cut_off(client, reset().model_dump_json())
+    if already_lost:
+        await service.redis.set(LEAD_KEY, "next")
+
+    async def handoff(check):
+        await service.redis.set(LEAD_KEY, "next")
+        return ResetRunCheck(container_running=False)
+
+    client.container_service.handle_container.side_effect = handoff
+    await client._answer_interrupted_reset("reset", reset())
+    assert client.container_service.handle_container.await_count == int(not already_lost)
+    assert not client.message_queue
+    assert not (await service.get_backend_command("reset")).responses

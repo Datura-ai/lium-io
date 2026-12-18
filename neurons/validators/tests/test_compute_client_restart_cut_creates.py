@@ -1865,7 +1865,7 @@ async def test_a_restart_releases_only_the_cut_off_creates_own_lock(holder: str,
     redis_service = _fakeredis_service()
     await redis_service.redis.set("lock:executor-create:exec-1", holder)
 
-    await redis_service.release_cut_off_create_lock("exec-1", "pod-1", create_id)
+    await redis_service.release_cut_off_create_lock("exec-1", "pod-1", create_id, CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
 
     assert (await redis_service.redis.get("lock:executor-create:exec-1") is None) == released
 
@@ -1887,7 +1887,7 @@ async def test_a_cut_off_create_lock_release_that_redis_fails_is_logged_not_rais
     redis_service = _fakeredis_service()
     redis_service.redis.pipeline = lambda **_: _PipelineOnADownRedis()
 
-    await redis_service.release_cut_off_create_lock("exec-1", "pod-1")
+    await redis_service.release_cut_off_create_lock("exec-1", "pod-1", "", CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
 
 
 def _draining_client(redis_service: RedisService) -> ComputeClient:
@@ -2438,6 +2438,10 @@ async def test_restart_settlement_stops_if_lead_changes_before_exec(step):
     await service.add_inflight_backend_create("other", "miner-hk", "exec-2", WorkloadKind.FILLER)
     client._lead_lock.local.token = LEAD_TOKEN.encode()
     client._hand_back_lead = MagicMock()
+    key = "lock:executor-create:exec-1"
+    token = f"create:pod-1:reboot:{reboot.command_id}"
+    if step == "execute":
+        await service.redis.set(key, token)
     pipe = service.redis.pipeline()
     original = getattr(pipe, step)
 
@@ -2450,6 +2454,8 @@ async def test_restart_settlement_stops_if_lead_changes_before_exec(step):
             await client.fail_creates_cut_off_by_restart_until_done()
 
     client._hand_back_lead.assert_called_once()
+    if step == "execute":
+        assert await service.redis.get(key) == token
     assert await service.get_pending_pods("miner-hk", "exec-1")
     assert not client.message_queue
     assert client.resumed_creates_report is None
@@ -2485,7 +2491,8 @@ async def test_resume_cannot_restore_a_completed_create_or_write_after_handoff(h
 
 
 @pytest.mark.asyncio
-async def test_resume_recognizes_committed_exec_after_reply_loss():
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_resume_recognizes_committed_exec_after_reply_loss(handoff):
     service = _redis_service()
     client = _client(service)
     await service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER)
@@ -2494,13 +2501,26 @@ async def test_resume_recognizes_committed_exec_after_reply_loss():
     pipe = service.redis.pipeline()
     execute = pipe.execute
 
+    calls = 0
+
     async def lose_reply():
-        await execute()
-        raise redis.exceptions.WatchError("lost EXEC reply")
+        nonlocal calls
+        calls += 1
+        if calls == 2 and handoff:
+            await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "successor")
+        result = await execute()
+        if calls == 1:
+            raise redis.exceptions.WatchError("lost EXEC reply")
+        return result
 
     with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, "execute", lose_reply):
-        await client.fail_creates_cut_off_by_restart()
-    assert client.resumed_creates_report.pod_ids == ["pod-1"]
+        if handoff:
+            with pytest.raises(redis_service_module.ConnectorLeadLost):
+                await client.fail_creates_cut_off_by_restart()
+            assert client.resumed_creates_report is None
+        else:
+            await client.fail_creates_cut_off_by_restart()
+            assert client.resumed_creates_report.pod_ids == ["pod-1"]
     [record] = (await service.inflight_backend_creates())["pod-1"]
     assert record.resumes == 1
 
@@ -2532,3 +2552,14 @@ async def test_dispatch_handoff_before_exec_leaves_no_record(monkeypatch, retry)
     client._reply_drain_failure.assert_awaited_once()
     assert not await service.current_create_dispatch(reboot.pod_id)
     assert not await service.inflight_backend_creates()
+
+
+@pytest.mark.asyncio
+async def test_lost_lead_preserves_reboot_lock():
+    service = _fakeredis_service()
+    key = "lock:executor-create:exec-1"
+    await service.redis.set(key, "create:pod-1:reboot:cmd")
+    await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "successor")
+    with pytest.raises(redis_service_module.ConnectorLeadLost):
+        await service.release_cut_off_create_lock("exec-1", "pod-1", "reboot:cmd", CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
+    assert await service.redis.get(key) == b"create:pod-1:reboot:cmd"

@@ -18296,9 +18296,11 @@ class DockerService:
                      if mark.get("pod_id") == payload.pod_id and mark.get("request_id") == payload.request_id),
                     None,
                 )
-                if pending and pending.get("gpu_uuids"):
+                # The original run may have removed its mark before stop confirmation.
+                recent_gpus = (pending or {}).get("gpu_uuids") or (payload.gpu_uuids if stopped else None)
+                if recent_gpus:
                     await self.redis_service.mark_gpu_reset_recent(
-                        payload.miner_hotkey, payload.executor_id, payload.pod_id, pending["gpu_uuids"],
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, recent_gpus,
                         RECENT_RENTER_GPU_RESET_SECONDS,
                     )
                 await self.redis_service.remove_pending_pod(

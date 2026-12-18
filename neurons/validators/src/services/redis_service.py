@@ -745,7 +745,9 @@ class RedisService:
                 with suppress(redis.exceptions.RedisError, OSError):  # past its TTL the lock is no longer ours
                     await lock.release()
 
-    async def release_cut_off_create_lock(self, executor_id: str, pod_id: str, create_id: str = "") -> None:
+    async def release_cut_off_create_lock(
+        self, executor_id: str, pod_id: str, create_id: str, lead_key: str, lead_token: bytes | str
+    ) -> None:
         """The create lock a create cut off by a connector restart still holds, released if it is that create's.
 
         The connector that held it is gone, so nothing releases it before its TTL: the backend's re-send of the
@@ -756,12 +758,16 @@ class RedisService:
         key = _executor_create_lock_key(executor_id)
         try:
             async with self.redis.pipeline(transaction=True) as pipe:
+                await self._watch_connector_lead(pipe, lead_key, lead_token)
                 await pipe.watch(key)
-                if await pipe.get(key) != _renter_create_lock_token(pod_id, create_id).encode():
+                token = _renter_create_lock_token(pod_id, create_id)
+                if await pipe.get(key) not in (token, token.encode()):
                     return
                 pipe.multi()
                 pipe.delete(key)
                 await pipe.execute()
+        except ConnectorLeadLost:
+            raise
         except redis.exceptions.WatchError:
             pass  # released or taken by someone else meanwhile: no longer the cut-off create's
         except Exception as e:
@@ -1582,7 +1588,30 @@ class RedisService:
         )
         return asked_at + lead_ms / 1000 if lead_ms > 0 else None
 
-    async def answer_cut_off_reset(self, command_id: str, answer: str) -> BackendCommand | None:
+    async def _replace_under_lead(self, command_id, expected, replacement, lead_key, lead_token):
+        return await self.redis.eval(
+            """
+            if redis.call('GET', KEYS[2]) ~= ARGV[3] then
+                return -1
+            end
+            if redis.call('GET', KEYS[1]) == ARGV[1] then
+                if ARGV[2] == '' then
+                    return redis.call('DEL', KEYS[1])
+                end
+                return redis.call('SET', KEYS[1], ARGV[2])
+            end
+            """,
+            2,
+            f"{BACKEND_COMMAND_PREFIX}{command_id}",
+            lead_key,
+            expected,
+            replacement,
+            lead_token,
+        )
+
+    async def answer_cut_off_reset(
+        self, command_id: str, answer: str, lead_key: str, lead_token: bytes | str
+    ) -> BackendCommand | None:
         """Stores answer as the only response of a cut-off reset that has none; the command as stored afterwards (None:
         dropped meanwhile). A concurrent resend's answer, stored first, is the one kept."""
         raw = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
@@ -1592,7 +1621,10 @@ class RedisService:
         if held.owner == CUT_OFF_OWNER and not held.responses:
             value = held.model_copy(update={"responses": [answer]}).model_dump_json()
             # compared with the raw value read: written only while nothing changed it
-            if await self.update_backend_command(command_id, raw, value, 0):
+            written = await self._replace_under_lead(command_id, raw, value, lead_key, lead_token)
+            if written == -1:
+                return None
+            if written:
                 return BackendCommand.model_validate_json(value)
             raw = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
             return None if raw is None else BackendCommand.model_validate_json(raw)
@@ -1718,25 +1750,7 @@ class RedisService:
                 if command.kept
                 else ""
             )
-            written = await self.redis.eval(
-                """
-                if redis.call('GET', KEYS[2]) ~= ARGV[3] then
-                    return -1
-                end
-                if redis.call('GET', KEYS[1]) == ARGV[1] then
-                    if ARGV[2] == '' then
-                        return redis.call('DEL', KEYS[1])
-                    end
-                    return redis.call('SET', KEYS[1], ARGV[2])
-                end
-                """,
-                2,
-                f"{BACKEND_COMMAND_PREFIX}{command_id}",
-                lead_key,
-                value,
-                cut_off,
-                lead_token,
-            )
+            written = await self._replace_under_lead(command_id, value, cut_off, lead_key, lead_token)
             if written == -1:
                 raise ConnectorLeadLost(lead_key)
             if written and command.kept and command.request:
@@ -1803,6 +1817,10 @@ class RedisService:
                     # EXEC can commit and lose its reply. Recheck the lead above
                     # and recognize precisely the record this retry attempted.
                     if current == attempted:
+                        # Validate both watches even on the read-only retry.
+                        pipe.multi()
+                        pipe.ping()
+                        await pipe.execute()
                         return True
                     if current != create:
                         return False

@@ -100,6 +100,7 @@ from services.gpu_reset import ResetRunCheck, renter_gpu_reset_in_progress, rent
 from services.container_service import _KEY_REMOVALS_AFTER_STOP_RETRY, ContainerService, InterruptedResetCheck
 from services.task.event_report_fit import MAX_FRAME_BYTES
 from services.redis_service import (
+    BACKEND_COMMAND_PREFIX,
     BackendCommand,
     ConnectorLeadLost,
     CUT_OFF_OWNER,
@@ -1375,6 +1376,7 @@ class ComputeClient:
                 # It opens a fresh trusted connection and never repeats the reset.
                 pending = (
                     held and isinstance(held[-1], PodGpuResetResult)
+                    and held[-1].pod_stopped is not False
                     and not held[-1].ok and not held[-1].container_restarted and not held[-1].stopped_by_reset
                     and await self._until_stored(
                         f"check pending stop {command_id}", lambda: redis_service.get(f"reset_stop_pending:{command_id}")
@@ -1425,6 +1427,7 @@ class ComputeClient:
     async def _answer_interrupted_reset(self, command_id: str, request: ResetPodGpuRequest) -> None:
         """Store and send one replayable failure with the settled host state or an unknown outcome on timeout."""
         redis_service = self.container_service.redis_service
+        lead = (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token)
         check = InterruptedResetCheck.model_validate(request.model_dump())
         extra = get_extra_info({**self.logging_extra, "command_id": command_id, "pod_id": request.pod_id})
         # Bound each host check. Once a stop may have been sent, only a settled
@@ -1433,11 +1436,22 @@ class ComputeClient:
             try:
                 async with asyncio.timeout(settings.INTERRUPTED_RESET_CHECK_TIMEOUT_SECONDS):
                     while True:
-                        held = await self._until_stored(
-                            f"read interrupted reset {command_id}", lambda: redis_service.get_backend_command(command_id)
+                        raw = await self._until_stored(
+                            f"read interrupted reset {command_id}",
+                            lambda: redis_service.get(f"{BACKEND_COMMAND_PREFIX}{command_id}"),
                         )
+                        held = BackendCommand.model_validate_json(raw) if raw else None
                         if held is None or held.owner != CUT_OFF_OWNER or held.responses:
                             return  # answered, or dropped by its receipt or the pod's delete
+                        # Successive leaders can hold byte-identical interrupted records.
+                        until = await self._until_stored(
+                            "check recovery ownership",
+                            lambda: redis_service.holds_backend_command(command_id, raw, *lead),
+                        )
+                        if until is None:
+                            return
+                        if time.monotonic() >= until:
+                            continue
                         try:
                             miner = await self.get_miner_axon_info(check.miner_hotkey)
                             check.miner_address, check.miner_port = miner.ip, miner.port
@@ -1489,10 +1503,16 @@ class ComputeClient:
             gpus=json.loads(progress) if progress is not None else [],
         ).model_dump_json()
         stored = await self._until_stored(
-            f"answer interrupted reset {command_id}", lambda: redis_service.answer_cut_off_reset(command_id, answer)
+            f"answer interrupted reset {command_id}", lambda: redis_service.answer_cut_off_reset(command_id, answer, *lead)
         )
         if stored is None:
-            return  # its receipt or the pod's delete dropped it meanwhile
+            return  # dropped or superseded during the check
+        until = await self._until_stored(
+            "check recovery publication",
+            lambda: redis_service.holds_backend_command(command_id, stored.model_dump_json(), *lead),
+        )
+        if until is None or time.monotonic() >= until:
+            return
         replies = [BaseValidatorResponse.parse(raw) for raw in stored.responses]
         async with self.lock:
             for reply in replies:
@@ -2067,7 +2087,9 @@ class ComputeClient:
             if not command_id:
                 await redis_service.remove_pending_pod(create.miner_hotkey, create.executor_id, pod_id)
             for cut_off in pod_creates:  # whichever of the pod's cut-off creates held it
-                await redis_service.release_cut_off_create_lock(cut_off.executor_id, pod_id, cut_off.create_id)
+                await redis_service.release_cut_off_create_lock(
+                    cut_off.executor_id, pod_id, cut_off.create_id, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+                )
             if not command_id and create.resumes < MAX_CREATE_RESUMES:
                 for other in pod_creates:
                     if other.create_id != create.create_id:
