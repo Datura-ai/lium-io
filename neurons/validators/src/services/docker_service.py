@@ -18276,7 +18276,7 @@ class DockerService:
             return await reset_pod_gpus(
                 runner,
                 stop_receipt=receipt,
-                before_stop=(lambda: self.redis_service.save_reset_progress(payload.command_id, None))
+                before_stop=(lambda targets: self.redis_service.save_reset_progress(payload.command_id, None, targets))
                 if payload.answer_until_receipt and payload.command_id else None,
                 save_progress=save_progress if payload.answer_until_receipt and payload.command_id else None,
                 container_name=payload.container_name,
@@ -18394,6 +18394,12 @@ class DockerService:
                 )
                 # The original run may have removed its mark before stop confirmation.
                 recent_gpus = (pending or {}).get("gpu_uuids") or payload.gpu_uuids
+                if stopped:
+                    # New stops persist the resolved UUIDs. Older stops only stored a sentinel.
+                    evidence = await self.redis_service.get(f"reset_stop_pending:{payload.command_id}")
+                    targets = json.loads(evidence) if evidence else None
+                    if isinstance(targets, list):
+                        recent_gpus = [uuid for uuid in targets if uuid in payload.gpu_uuids]
                 if stopped and recent_gpus:
                     await self.redis_service.mark_gpu_reset_recent(
                         payload.miner_hotkey, payload.executor_id, payload.pod_id, recent_gpus,

@@ -308,7 +308,9 @@ async def test_resets_the_pods_gpus_and_starts_the_container_again():
 @pytest.mark.asyncio
 async def test_one_index_resets_only_that_gpu():
     host = FakeHost()
-    report, _ = await _reset(host, indices=[1])
+    before = AsyncMock()
+    report, _ = await _reset(host, indices=[1], before_stop=before)
+    before.assert_awaited_once_with([U[0]])
     assert report.ok and [g.uuid for g in report.gpus] == [U[0]]
 
 

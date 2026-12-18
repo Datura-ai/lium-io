@@ -457,6 +457,7 @@ class InflightBackendCreate(BaseModel):
     resumes: int = 0
     resume_on_restart: bool | None = None
     declined: bool = False
+    completed: bool = False
 
     @property
     def reboot_command(self) -> str:
@@ -1772,7 +1773,7 @@ class RedisService:
         )
         return written is not None  # no match returns nil; a DEL or SET returns its reply
 
-    async def save_reset_progress(self, command_id: str, outcomes: str | None) -> None:
+    async def save_reset_progress(self, command_id: str, outcomes: str | None, targets: list[str] | None = None) -> None:
         """Keep evidence for exactly the lifetime of the unanswered command, including a lead change."""
         key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
         async with self.redis.pipeline(transaction=True) as pipe:
@@ -1790,7 +1791,7 @@ class RedisService:
                     pipe.multi()
                     if outcomes is None:
                         # The host may be the only witness if the connector exits before saving progress.
-                        pipe.set(f"reset_stop_pending:{command_id}", "1")
+                        pipe.set(f"reset_stop_pending:{command_id}", json.dumps(targets) if targets else "1")
                     else:
                         pipe.set(f"reset_progress:{command_id}", outcomes)
                     await pipe.execute()
@@ -1962,6 +1963,19 @@ class RedisService:
         if not saved or _saved_command_id(saved) != command_id:
             await self.remove_inflight_backend_create(pod_id, f"reboot:{command_id}")
 
+    async def _completed_reboot(self, pipe, pod: str, command: str):
+        """Prepare the replay-only record under the same watch as the saved report."""
+        if not command:
+            return None
+        field = _inflight_create_field(pod, f"reboot:{command}")
+        await pipe.watch(INFLIGHT_BACKEND_CREATES_KEY)
+        raw = await pipe.hget(INFLIGHT_BACKEND_CREATES_KEY, field)
+        if raw:
+            record = InflightBackendCreate.model_validate_json(raw)
+            record.completed = True
+            return field, record.model_dump_json()
+        return None
+
     async def restore_reboot_pending(
         self, miner: str, executor: str, pod: str, command: str, saved: str, lead: tuple[str, bytes | str]
     ) -> bool:
@@ -1979,10 +1993,16 @@ class RedisService:
                     if raw != saved or _current_dispatch(_dispatch_order(await pipe.get(order))) != command:
                         return False
                     marks = _parse_pending_pods(await pipe.hget(PENDING_PODS_PREFIX, field))
-                    if any(m.get("pod_id") == pod and m.get("command_id") == command for m in marks):
-                        return True
-                    marks.append({"pod_id": pod, "command_id": command, "time": int(time.time())})
+                    for mark in marks:
+                        if mark.get("pod_id") == pod and mark.get("command_id") == command and not mark.get("kind"):
+                            mark["time"] = int(time.time())
+                            break
+                    else:
+                        marks.append({"pod_id": pod, "command_id": command, "time": int(time.time())})
+                    completed = await self._completed_reboot(pipe, pod, command)
                     pipe.multi()
+                    if completed:
+                        pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, *completed)
                     pipe.hset(PENDING_PODS_PREFIX, field, json.dumps(marks))
                     await pipe.execute()
                     return True
@@ -2017,7 +2037,10 @@ class RedisService:
                     if not order and command_id and newest and newest != command_id:
                         await pipe.reset()
                         return False
+                    completed = await self._completed_reboot(pipe, pod_id, command_id)
                     pipe.multi()
+                    if completed:
+                        pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, *completed)
                     pipe.hset(UNACKED_CONTAINER_CREATED_KEY, pod_id, message_json)
                     await pipe.execute()
                     return True
@@ -2050,9 +2073,9 @@ class RedisService:
         for field, raw in fields.items():
             if _pod_of_inflight_create_field(field) != pod_id:
                 continue
-            # Keep a declined reboot for restart reporting, without vetoing repair.
+            # Keep a declined or completed reboot for restart reporting, without vetoing repair.
             record = InflightBackendCreate.model_validate_json(raw)
-            if not (record.reboot_command and record.declined):
+            if not (record.reboot_command and (record.declined or record.completed)):
                 return True
         return False
 

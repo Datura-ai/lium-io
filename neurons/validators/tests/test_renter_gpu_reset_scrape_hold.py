@@ -1926,8 +1926,8 @@ async def test_reset_progress_lasts_until_delete_and_cannot_be_recreated_by_a_la
     service = _redis_service()
     await service.set(BACKEND_COMMAND_PREFIX + "op", BackendCommand(state="running", kept=True).model_dump_json())
     await service.redis.sadd("kept_reset_answers:pod", "op")
-    await service.save_reset_progress("op", None)
-    assert await service.get("reset_stop_pending:op")
+    await service.save_reset_progress("op", None, ["GPU-2"])
+    assert json.loads(await service.get("reset_stop_pending:op")) == ["GPU-2"]
     assert await service.get("reset_progress:op") is None
     await service.save_reset_progress("op", "[]")
     assert await service.redis.ttl("reset_progress:op") == -1
@@ -2073,3 +2073,17 @@ async def test_recovery_stop_releases_only_its_own_guard_after_settlement():
             executor_info=executor, private_key="key", pod_id=POD_ID, default_extra={}, recorded=None, container_id="cid"
         )
         assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID) == (stamp == "old")
+
+
+@pytest.mark.asyncio
+async def test_recovered_reset_uses_only_resolved_targets():
+    service = _redis_service()
+    await _reset_in_progress(service)
+    await service.set("reset_progress:confirmed", "[]")
+    await service.set("reset_stop_pending:confirmed", '["GPU-2"]')
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    await _check_interrupted(
+        AsyncMock(return_value=False), service=service, command_id="confirmed",
+        gpu_uuids=["GPU-1", "GPU-2"], return_value=connection,
+    )
+    assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)).gpu_uuids == ["GPU-2"]

@@ -693,6 +693,7 @@ async def test_the_redis_record_of_a_create_holds_only_tracking_metadata() -> No
         "resumes",
         "resume_on_restart",
         "declined",
+        "completed",
     }
     for secret in ("registry-pw", "env-secret", "sk-1", "HF_TOKEN", "environment", "docker_password"):
         assert secret not in stored_raw[0]
@@ -2698,3 +2699,26 @@ async def test_reboot_send_retains_only_unacknowledged_success(kept):
     client.send_model.assert_awaited_once()
     assert await _settle(_no_retirements)
     assert await service.accepted_reboot("pod-1", reboot.command_id) is kept
+
+
+@pytest.mark.asyncio
+async def test_completed_reboot_replays_after_marker_expiry_without_blocking_repair():
+    service = _redis_service()
+    client = _client(service)
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    assert await client._accept_create_dispatch(reboot, 1)
+    assert await service.backend_create_inflight("pod-1")
+    saved = _success(reboot.command_id).model_dump_json()
+    assert await service.save_container_created_of_current_dispatch(
+        "miner-hk", "exec-1", "pod-1", reboot.command_id, saved
+    )
+    assert not await service.backend_create_inflight("pod-1")
+    expired = {"pod_id": "pod-1", "command_id": reboot.command_id, "time": int(time.time()) - 1800}
+    await service.hset("pending_pods_prefix", "miner-hk:exec-1", json.dumps([expired]))
+    await client.fail_creates_cut_off_by_restart()
+    assert not client.message_queue
+    assert await client.resend_unacked_container_created(AsyncMock()) == {"pod-1": reboot.command_id}
+    assert len(await service.get_pending_pods("miner-hk", "exec-1", None)) == 1
+    assert await service.accepted_reboot("pod-1", reboot.command_id)
+    await service.add_unacked_container_created("pod-1", _success("later").model_dump_json())
+    assert not await service.backend_create_inflight("pod-1")

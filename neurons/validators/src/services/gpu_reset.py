@@ -995,7 +995,7 @@ async def reset_pod_gpus(
     settle_seconds: float = 2.0,
     keep_waiting: Callable[[], bool] = lambda: False,
     stop_receipt: ResetStopReceipt | None = None,
-    before_stop: Callable[[], Awaitable[None]] | None = None,
+    before_stop: Callable[[list[str]], Awaitable[None]] | None = None,
     save_progress: Callable[[GpuResetReport], Awaitable[None]] | None = None,
 ) -> GpuResetReport:
     """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
@@ -1100,7 +1100,7 @@ async def reset_pod_gpus(
             command = f'(code=$({stop_receipt.stop_request(container_name)}) && [ "$code" = 204 ])'
             command = stop_receipt.stop(command)
         if before_stop:
-            await before_stop()
+            await before_stop(plan.targets)
         preparation_failed = False
         # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
         report.stopped_during_reset = True if report.stopped_during_reset else None
