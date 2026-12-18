@@ -153,6 +153,7 @@ async def test_four_qp_is_diagnostic_only(monkeypatch, secondary, caplog):
         await roce_link_probe.compare_four_qp(rounds, "key", {}, started + 120)
     assert calls == [False, True]
     (comparison,) = [r.msg for r in caplog.records if str(r.msg) == "RoCE link comparison"]
+    assert {comparison.extra["server_executor"], comparison.extra["client_executor"]} == {"a", "b"}
     assert comparison.extra["gigabits_per_second"] == 9.8
     assert comparison.extra["four_qp_gigabits_per_second"] == (
         None if isinstance(secondary, Exception) else secondary
