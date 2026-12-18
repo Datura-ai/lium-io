@@ -20,14 +20,9 @@ VM="$SYS_ROOT/proc/sys/vm"
 HOST="$SYS_ROOT/proc/1/root"         # the host's filesystem, seen from this pid-host container
 MARK="$HOST/run/lium-dirty-limit"    # the values we wrote ("-" for none); /run is cleared at reboot, as the limits are
 MB=1000000
-# Release in steps: the canary miners first, then "all".
-ROLLOUT_HOTKEYS="
-5EXMpFaHVLEWgtvEN8Lonk5UsvCitMxwGNqyvx2iikSNxVg2
-5EZLWe4NkPiKUFgaCDNqCVZTYscHBBPRFQQctJsfBF4ZkDzW
-5EniwT4sb4oPYXPET28FSvVbX8ch9phieWFXY5v9Fo73PLxu
-5DiR2MnRaUxBna6f383P2UNNcpZkSrNUYYMAiXaVJLHVMrK8
-5HYKyVUb6dprbN7NzfhgXRpB9Wgm7Vc7GZhQTYoVivVhVCKD
-"
+# Release in steps: each host is in one of 8 groups by its machine id; groups 0..ALLOWED_GROUP get the limit
+# (the same sha256 split as the validator's Sysbox upgrade). -1 = no host, 7 = each host.
+ALLOWED_GROUP=0
 
 log() { echo "[dirty-limit] $*"; }
 clamp() { local value=$1 floor=$2 ceiling=$3; [ "$value" -gt "$ceiling" ] && value=$ceiling; [ "$value" -lt "$floor" ] && value=$floor; echo "$value"; }
@@ -67,8 +62,11 @@ measure_mb_per_s() {
     echo $(( 512 * 1048576 * 1000 / (end - start) ))
 }
 
-if ! grep -qxF -e all -e "${MINER_HOTKEY_SS58_ADDRESS:-none}" <<< "$ROLLOUT_HOTKEYS"; then
-    log "miner not in the rollout yet; host setting kept"
+host_id=${DIRTY_LIMIT_HOST_ID:-$(cat "$HOST/etc/machine-id" 2>/dev/null)}
+[ -n "$host_id" ] || { log "cannot read the machine id; host setting kept"; exit 1; }
+group=$(( 0x$(printf %s "$host_id" | sha256sum | cut -c1-8) % 8 ))
+if [ "$group" -gt "$ALLOWED_GROUP" ]; then
+    log "host group $group is not in the release yet (groups 0..$ALLOWED_GROUP); host setting kept"
     exit 0
 fi
 # First step of the release: only kernel 6.16+, where the limit removes the Docker wait in full.

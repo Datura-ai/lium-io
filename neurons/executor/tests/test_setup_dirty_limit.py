@@ -1,7 +1,7 @@
 """setup_dirty_limit.sh (DAH-7683): limit the host's dirty page cache by the write speed of the Docker-root disk.
 
 The script runs against a fixture /proc and /sys tree under DIRTY_LIMIT_SYS_ROOT. The facts that a fixture
-cannot fake (kernel, filesystem, device, disk speed, miner hotkey, volume mounts) come from environment overrides."""
+cannot fake (kernel, filesystem, device, disk speed, machine id, volume mounts) come from environment overrides."""
 
 import os
 import subprocess
@@ -12,7 +12,8 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "setup_dirty_limit.sh"
 MB = 1_000_000
 GB = 1000 * MB
-CANARY_HOTKEY = "5EXMpFaHVLEWgtvEN8Lonk5UsvCitMxwGNqyvx2iikSNxVg2"
+HOST_ID_IN_GROUP_0 = "00000000000000000000000000000002"
+HOST_ID_IN_GROUP_1 = "0000000000000000000000000000000f"
 DISK = "259:0"
 PARTITION = "259:1"
 
@@ -72,7 +73,7 @@ def run(
     kernel: str = "7.0.0-1021-aws",
     mb_per_s: int = 1000,
     dev: str = PARTITION,
-    hotkey: str = CANARY_HOTKEY,
+    host_id: str = HOST_ID_IN_GROUP_0,
     volume_mounts: str | None = "",
     docker_root: str = "/var/lib/docker",
     path: str | None = None,
@@ -85,7 +86,7 @@ def run(
             "DIRTY_LIMIT_KERNEL": kernel,
             "DIRTY_LIMIT_MB_S": str(mb_per_s),
             "DIRTY_LIMIT_DEV": dev,
-            "MINER_HOTKEY_SS58_ADDRESS": hotkey,
+            "DIRTY_LIMIT_HOST_ID": host_id,
     }
     if volume_mounts is not None:
         env["DIRTY_LIMIT_VOLUME_MOUNTS"] = volume_mounts
@@ -214,13 +215,13 @@ def test_a_device_without_a_bdi_gets_the_node_limit_only(root: Path) -> None:
     assert disk_limit(root)[0] == 0
 
 
-def test_a_miner_outside_the_rollout_is_not_touched(root: Path) -> None:
-    completed = run(root, hotkey="5SomeOtherMinerHotkey")
+def test_a_host_in_a_later_group_is_not_touched(root: Path) -> None:
+    completed = run(root, host_id=HOST_ID_IN_GROUP_1)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert node_limit(root) == (0, 0)
     assert disk_limit(root) == (0, 300 * GB)
-    assert "not in the rollout" in completed.stdout
+    assert "host group 1 is not in the release yet" in completed.stdout
 
 
 def test_an_unreadable_proc_fails_open_with_a_warning(tmp_path: Path) -> None:
