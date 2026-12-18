@@ -123,17 +123,19 @@ def test_unverified_request_has_no_executor_identity(receiver, caplog, failure):
 
 
 @pytest.mark.parametrize(
-    "body",
+    "make_body",
     [
-        b"{",
-        b"{}",
-        report(-95000),
-        report(60000),
-        report().replace(b'"dirty_bytes":100', b'"dirty_bytes":-1'),
+        lambda: b"{",
+        lambda: b"{}",
+        lambda: report(-95000),
+        lambda: report(60000),
+        lambda: report().replace(b'"dirty_bytes":100', b'"dirty_bytes":-1'),
     ],
+    ids=["malformed", "empty", "expired", "future", "negative-dirty"],
 )
-def test_invalid_reports_are_rejected_without_advancing_time(receiver, body):
+def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body):
     base, key, _ = receiver
+    body = make_body()
     valid = report()
 
     assert (
