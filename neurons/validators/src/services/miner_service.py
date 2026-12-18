@@ -34,7 +34,13 @@ from services.node_host import (
 )
 from services.redis_service import RedisService
 from services.efa_link_probe import measure_and_attach as measure_and_attach_efa
-from services.roce_link_probe import CYCLE_JOB_WAIT_SECONDS, PROBE_TAIL_MARGIN_SECONDS, measure_and_attach
+from services.roce_link_probe import (
+    CYCLE_JOB_WAIT_SECONDS,
+    PROBE_TAIL_MARGIN_SECONDS,
+    budget_left_for_probe,
+    compare_four_qp,
+    measure_and_attach,
+)
 from services.ssh_service import SSHService
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.task.checks.rental_probe import wait_for_teardowns_after_verdict
@@ -671,9 +677,12 @@ class MinerService:
                 decrypted_key = self.ssh_service.decrypt_payload(
                     my_key.ss58_address, private_key.decode("utf-8")
                 )
-                await measure_and_attach(results, decrypted_key, default_extra, job_started_at)
+                probe_deadline = time.monotonic() + budget_left_for_probe(job_started_at)
+                roce_rounds = await measure_and_attach(results, decrypted_key, default_extra, job_started_at)
                 # DAH-5932: EFA pairs the same way, in whatever budget the RoCE sweep left.
                 await measure_and_attach_efa(results, decrypted_key, default_extra, job_started_at)
+                if roce_rounds:
+                    await compare_four_qp(roce_rounds, decrypted_key, default_extra, probe_deadline)
 
                 job_log.info("Finished running tasks for executors", executors=len(results))
 
