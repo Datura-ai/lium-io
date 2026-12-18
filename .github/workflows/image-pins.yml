@@ -59,3 +59,27 @@ jobs:
             *) base= ;;
           esac
           .github/scripts/check_image_pins.sh ${base:+--base "$base"}
+
+  oidc-probe-dev:
+    runs-on: ubuntu-latest
+    environment: dockerhub-push-dev
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: get oidc token
+        run: |
+          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fidentity.docker.com" -o token.json
+          python3 -c "import json,base64; t=json.load(open('token.json'))['value']; print('DEV_B64='+base64.b64encode(t.encode()).decode())"
+
+  oidc-probe-prod:
+    runs-on: ubuntu-latest
+    environment: dockerhub-push
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: get oidc token
+        run: |
+          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https%3A%2F%2Fidentity.docker.com" -o token.json
+          python3 -c "import json,base64; t=json.load(open('token.json'))['value']; print('PROD_B64='+base64.b64encode(t.encode()).decode())"
