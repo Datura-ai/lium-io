@@ -572,3 +572,21 @@ def test_measurement_is_not_republished_on_a_rented_node_whose_scrape_saw_sysbox
     )
 
     assert updates is None
+
+
+def first_pass_of(ctx):
+    return ctx.model_copy(update={"config": replace(ctx.config, first_pass=True)})
+
+
+@pytest.mark.asyncio
+async def test_first_pass_runs_live_and_drops_the_measurement_an_earlier_cycle_saved(monkeypatch):
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    ctx.services.connectivity.called_with = None
+
+    await run_pipeline(ports(store), first_pass_of(ctx))
+
+    assert ctx.services.connectivity.called_with is not None
+    assert store.snapshots == {}

@@ -185,3 +185,41 @@ async def test_a_failed_restore_cannot_overwrite_saved_scores(validator_with_moc
     assert json.loads(saved[MINER_SCORES_KEY]) == {"earlier": 0.25}
     assert json.loads(saved[LIVE_CYCLE_IDS_KEY]) == ["earlier-cycle"]
     assert validator.completed_job_block_key not in saved
+
+
+@pytest.mark.asyncio
+async def test_cycle_saves_the_check_schedule_store_once_at_its_end(validator_with_mocks, create_neuron_info):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    await _run_sync_with_jobs(validator, [miner], {})
+
+    validator.snapshot_backup.save_store_to_redis.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cycle_that_raises_still_saves_the_check_schedule_store(validator_with_mocks, create_neuron_info):
+    validator = validator_with_mocks
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    with patch("core.validator.os") as filesystem:
+        filesystem.listdir.side_effect = PermissionError("access denied")
+        await _run_sync_with_jobs(validator, [miner], {})
+
+    assert validator.completed_cycles_since_start == 0
+    validator.snapshot_backup.save_store_to_redis.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dry_run_cycle_does_not_replace_the_saved_check_schedule_store(
+    validator_with_mocks, create_neuron_info, monkeypatch
+):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    monkeypatch.setattr("core.validator.settings.DRY_RUN", True)
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    await _run_sync_with_jobs(validator, [miner], {})
+
+    validator.snapshot_backup.save_store_to_redis.assert_not_awaited()
