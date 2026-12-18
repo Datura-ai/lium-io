@@ -15037,10 +15037,11 @@ _FAKE_DOCKER = """#!/bin/sh
 s={state}
 echo "$*" >> "$s/calls"
 case "$1" in
-  pause) [ "$(cat "$s/running")" = true ] || exit 1; echo true > "$s/paused" ;;
+  pause) [ "$(cat "$s/running")" = true ] && [ "$(cat "$s/paused")" = false ] || exit 1; echo true > "$s/paused" ;;
   unpause) echo false > "$s/paused" ;;
   kill) echo false > "$s/running" ;;
   inspect) case "$3" in
+    *Paused*StartedAt*) echo "$(cat "$s/paused") $(cat "$s/started_at")" ;;
     *Running*) cat "$s/running" ;;
     *StartedAt*) cat "$s/started_at" ;;
     *Pid*) echo {pid} ;;
@@ -15049,12 +15050,12 @@ esac
 """
 
 
-def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true"):
+def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true", paused="false"):
     state = tmp_path / "state"
     state.mkdir(parents=True)
     (state / "running").write_text(running + "\n")
     (state / "started_at").write_text("T1\n")
-    (state / "paused").write_text("false\n")
+    (state / "paused").write_text(paused + "\n")
     docker = tmp_path / "docker"
     docker.write_text(_FAKE_DOCKER.format(state=state, pid=os.getpid()))  # this process: no /lium-cipher mount (2)
     docker.chmod(0o755)
@@ -15063,6 +15064,29 @@ def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true"):
     exit_code = subprocess.run(["sh", "-c", command], timeout=30).returncode
     calls = (state / "calls").read_text().splitlines() if (state / "calls").exists() else []
     return exit_code, calls, (state / "paused").read_text().strip(), (state / "running").read_text().strip()
+
+
+@pytest.mark.parametrize(
+    ("started_at", "mount", "expected"), [("T1", 1, 0), ("T0", 1, 4), ("T1", 0, 10), ("T1", 3, 3)]
+)
+def test_fenced_stop_respects_an_existing_pause(tmp_path, monkeypatch, started_at, mount, expected):
+    monkeypatch.setattr(docker_service_module, "_encrypted_mount_probe", lambda *_: f"exit {mount}")
+    code, calls, _, running = _run_fence(
+        tmp_path / "paused", expected_mount=1, started_at=started_at, paused="true"
+    )
+    assert code == expected
+    assert "unpause cid" not in calls
+    assert ("kill cid" in calls) == (expected == 0)
+    assert running == ("false" if expected == 0 else "true")
+
+
+def test_fenced_stop_rechecks_pause_after_mount_probe(tmp_path, monkeypatch):
+    def thaw(*_):
+        return f'echo false > "{tmp_path}/paused/state/paused"; exit 1'
+
+    monkeypatch.setattr(docker_service_module, "_encrypted_mount_probe", thaw)
+    code, calls, _, running = _run_fence(tmp_path / "paused", expected_mount=1, paused="true")
+    assert code == 4 and "kill cid" not in calls and running == "true"
 
 
 def test_the_fenced_stop_kills_only_the_same_paused_run_and_otherwise_leaves_it_running(tmp_path):

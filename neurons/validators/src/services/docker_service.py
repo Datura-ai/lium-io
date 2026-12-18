@@ -3907,27 +3907,34 @@ def _fenced_stop_command(
     and remount holds it shared from before its `docker start` until its remount or its own stop is done, whether or
     not it got the Redis pod lock, so a start in progress fails the fence. The container is then paused (a frozen
     container takes no `docker start` or `docker exec`), its StartedAt and mount table re-read, and it is killed only
-    when both still match; otherwise it is unpaused.
+    when both still match. Only a pause taken here is undone on failure.
     Exit 0: stopped (or not running); 4: a start is in progress or landed since the read; 10: now holds its encrypted
     mount; anything else: not proven, nothing stopped."""
+    paused_run = (
+        'state=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || exit 3; '
+        f'[ "$state" = {shlex.quote("true " + started_at)} ] || exit 4; '
+    )
     running = '"{{.State.Running}}"'
     return (
         f"l={_pod_start_fence_lock(pod_id)}; "
         'command -v flock >/dev/null 2>&1 && touch "$l" 2>/dev/null || exit 3; '
         'exec 9>>"$l"; flock -n -x 9 || exit 4; '
         f"d=/usr/bin/docker; id={shlex.quote(container_id)}; "
-        # a pause fails on a stopped container: not running is nothing to stop, unreadable is unknown
-        f'$d pause "$id" >/dev/null 2>&1 || {{ r=$($d inspect -f {running} "$id") || exit 3; '
-        '[ "$r" = false ] && exit 0; exit 3; }; '
-        # the host timeout's TERM must unpause too, not leave the pod frozen
-        "trap '$d unpause \"$id\" >/dev/null 2>&1' EXIT; trap 'exit 3' HUP INT TERM; "
-        's=$($d inspect -f "{{.State.StartedAt}}" "$id") || exit 3; '
-        f'[ "$s" = {shlex.quote(started_at)} ] || exit 4; '
+        # Never thaw a pause owned by someone else, even on timeout or a failed mount check.
+        'if $d pause "$id" >/dev/null 2>&1; then '
+        "trap '$d unpause \"$id\" >/dev/null 2>&1' EXIT; "
+        'else '
+        f'r=$($d inspect -f {running} "$id") || exit 3; '
+        '[ "$r" = false ] && exit 0; '
+        '[ "$r" = true ] || exit 3; '
+        "fi; trap 'exit 3' HUP INT TERM; "
+        f"{paused_run}"
         f"( {_encrypted_mount_probe(container_id, plaintext_path)} ); c=$?; "
         '[ "$c" = 0 ] && exit 10; '
         f'[ "$c" = {expected_mount} ] || exit 3; '
+        f"{paused_run}"
         '$d kill "$id" >/dev/null || exit 3; '
-        # the SIGKILL lands on thaw: the trap unpauses unless Docker already reports it stopped
+        # Only report success once Docker confirms the stop.
         f'for i in 1 2 3 4 5 6 7 8 9 10; do [ "$($d inspect -f {running} "$id")" = false ] && {{ trap - EXIT; exit 0; }}; '
         "sleep 1; done; exit 3"
     )
