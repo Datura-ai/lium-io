@@ -82,6 +82,25 @@ def test_accept_once_and_log_only_metadata(receiver, caplog):
     )
 
 
+@pytest.mark.parametrize(
+    "missing", [("x-lium-key",), ("x-lium-signature",), ("x-lium-key", "x-lium-signature")]
+)
+def test_missing_credentials_cannot_claim_a_sample(receiver, caplog, missing):
+    base, key, executor = receiver
+    body = report()
+    signed = headers(key, body)
+    incomplete = {name: value for name, value in signed.items() if name not in missing}
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+
+    response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=incomplete)
+
+    assert response.status_code == 401
+    assert executor not in caplog.text
+    assert (
+        requests.post(base + REPORT_PATH, timeout=3, data=body, headers=signed).status_code == 204
+    )
+
+
 @pytest.mark.parametrize("failure", ["tampered", "unbound", "wrong_origin", "bad_signature"])
 def test_unverified_request_has_no_executor_identity(receiver, caplog, failure):
     base, key, executor = receiver
