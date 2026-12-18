@@ -131,3 +131,17 @@ async def test_no_more_pairs_run_at_once_than_the_limit(monkeypatch):
 
     assert most_pairs_at_once == 3
     assert all(len(host.spec["roce_link_measurements"]) == 11 for host in hosts[:12])
+
+
+def test_a_pair_both_hosts_already_carry_is_not_scheduled_again():
+    a, b, c = (roce_host(uuid, f"10.0.1.{index + 1}") for index, uuid in enumerate("abc"))
+    measurement = {"gigabits_per_second": 9.0, "peer_address": "", "measured_at": ""}
+    a.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "b"}]
+    b.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "a"}]
+    # one side only: the other host's result was replaced after the measurement, so measure again
+    c.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "a"}]
+
+    rounds = roce_link_probe.rounds_to_measure([a, b, c])
+
+    assert {uuids_of(pair) for one_round in rounds for pair in one_round} == {frozenset("ac"), frozenset("bc")}
+    assert all(rounds)
