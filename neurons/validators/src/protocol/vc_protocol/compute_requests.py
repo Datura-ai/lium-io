@@ -452,6 +452,12 @@ class PodRentalActiveResponse(BaseModel):
         return self.status == "DELETING" and self.balance_cleanup_allowed and (keep_volume or self.cleanup_allowed)
 
 
+class PodExistedOnExecutorResponse(BaseModel):
+    # whether the backend ever had the pod on this executor: its pod row, or any rental of it there; None when its
+    # records cannot tell, which is no answer
+    existed: bool | None
+
+
 class PodHostRebootRecoveredResponse(BaseModel):
     recorded: bool
 

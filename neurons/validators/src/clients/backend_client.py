@@ -18,6 +18,7 @@ from protocol.vc_protocol.compute_requests import (
     ExecutorHealthCheckResponse,
     FillerRunActiveResponse,
     NvmlReportAckResponse,
+    PodExistedOnExecutorResponse,
     PodHostRebootRecoveredResponse,
     PodRentalActiveResponse,
     PodSshReachabilityResponse,
@@ -414,6 +415,16 @@ class BackendClient:
             "GET",
             f"/internal/pods/{pod_id}/rental-active",
             PodRentalActiveResponse,
+            timeout=10,
+        )
+
+    async def get_pod_existed_on_executor(self, pod_id: str, executor_id: str) -> PodExistedOnExecutorResponse | None:
+        """Whether the backend ever had this pod on this executor. None (an error, a timeout, or an older backend's
+        404) is no answer, never a "no"."""
+        return await self._signed_request(
+            "GET",
+            f"/internal/executors/{executor_id}/pods/{pod_id}/existed",
+            PodExistedOnExecutorResponse,
             timeout=10,
         )
 

@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from helpers import build_context_config, build_services, build_state
+from helpers import FakeRedis, build_context_config, build_services, build_state
+from neurons.validators.src.protocol.vc_protocol.compute_requests import PodExistedOnExecutorResponse
 from neurons.validators.src.services.const import SECONDS_PER_BLOCK
 from neurons.validators.src.services.inspector_validation_service import (
     InspectorValidationResponse,
 )
+from neurons.validators.src.services.task.checks import inspector as inspector_check
 from neurons.validators.src.services.task.checks.inspector import InspectorRentedCheck
 from neurons.validators.src.services.task.messages import InspectorMessages as Msg
+from neurons.validators.src.services.task.messages import TenantEnforcementMessages
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
     RentedExecutorsResponse,
@@ -30,7 +35,7 @@ class DummyInspectorService:
         return self.response
 
 
-def _rented_data(executor_uuid: str) -> RentedExecutorsResponse:
+def _rented_data(executor_uuid: str, container_id: str | None = None) -> RentedExecutorsResponse:
     return RentedExecutorsResponse(
         executors={
             executor_uuid: RentedExecutor(
@@ -41,6 +46,7 @@ def _rented_data(executor_uuid: str) -> RentedExecutorsResponse:
                     RentedPod(
                         pod_id="pod-1",
                         container_name="pod_pod-1",
+                        container_id=container_id,
                     )
                 ],
             )
@@ -322,3 +328,289 @@ async def test_inspector_check_collector_not_running(context_factory):
     assert result.event.reason_code == Msg.COLLECTOR_NOT_RUNNING.reason
     event = result.updates["state"].inspector_event
     assert event["outcome"] == "COLLECTOR_NOT_RUNNING"
+
+
+NEVER_A_POD = "3b7ece63-1d2e-4f5a-9b6c-7d8e9f0a1b2c"
+
+
+RENTED_CONTAINER_ID = "0123abcd"
+
+
+def _ssh(presence: str) -> AsyncMock:
+    """The rented pod `pod_pod-1` as `docker inspect` sees it: under its own name, gone, no answer, or a read that
+    never ends."""
+    ssh = AsyncMock()
+    process = MagicMock()
+    process.close = MagicMock()
+    process.wait_closed = AsyncMock()
+    if presence == "unclear":
+        process.wait = AsyncMock(side_effect=TimeoutError())
+    elif presence == "stalled":
+
+        async def never_returns(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        process.wait = AsyncMock(side_effect=never_returns)
+    elif presence == "missing":
+        process.wait = AsyncMock(
+            return_value=MagicMock(exit_status=1, stdout="", stderr="Error: No such object: pod_pod-1")
+        )
+    else:
+        process.wait = AsyncMock(
+            return_value=MagicMock(exit_status=0, stdout=f"{RENTED_CONTAINER_ID}ef /pod_pod-1\n", stderr="")
+        )
+    ssh.create_process = AsyncMock(return_value=process)
+    return ssh
+
+
+def _off_platform_case(
+    context_factory,
+    container: str,
+    *,
+    existed: Any = False,
+    presence: str = "present",
+    probe_ids: tuple[str, ...] = (),
+    redis_failing: bool = False,
+    container_id: str | None = RENTED_CONTAINER_ID,
+):
+    report = {
+        **_healthy_report(),
+        "findings": [{"kind": "DockerRun", "host": True, "container": container, "command": "docker run alpine"}],
+        "summary": {"findings": 1},
+    }
+    redis = FakeRedis(failing=redis_failing)
+    if probe_ids:
+        redis.hashes["rental_probe_pods:executor-123"] = {pod_id: "miner" for pod_id in probe_ids}
+    services = build_services(inspector=DummyInspectorService(InspectorValidationResponse(report=report)), redis=redis)
+    if isinstance(existed, Exception):
+        services.backend.get_pod_existed_on_executor.side_effect = existed
+    else:
+        services.backend.get_pod_existed_on_executor.return_value = (
+            None if existed == "no-answer" else PodExistedOnExecutorResponse(existed=existed)
+        )
+    ctx = _inspector_context(
+        context_factory,
+        services=services,
+        state=build_state(rented_data=_rented_data("executor-123", container_id)),
+        ssh=_ssh(presence),
+    )
+    return ctx, services
+
+
+@pytest.mark.parametrize(
+    "container",
+    ["pod_3b7ece63", f"pod_{NEVER_A_POD}"],
+    ids=["id-is-not-a-pod-id", "no-backend-rows-and-no-probe-record"],
+)
+@pytest.mark.asyncio
+async def test_a_pod_named_container_that_was_never_on_this_node_is_off_platform_not_malicious(
+    context_factory, container
+):
+    ctx, services = _off_platform_case(context_factory, container)
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.CLEAN.reason
+    assert result.updates["state"].inspector_event["outcome"] == "CLEAN"
+    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == [container]
+    if container == f"pod_{NEVER_A_POD}":
+        services.backend.get_pod_existed_on_executor.assert_awaited_once_with(NEVER_A_POD, "executor-123")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"probe_ids": (NEVER_A_POD,)},
+        {"existed": True},
+        {"existed": None},
+        {"existed": "no-answer"},
+        {"existed": TimeoutError()},
+        {"redis_failing": True},
+        {"presence": "missing"},
+        {"presence": "unclear"},
+        {"container_id": None},
+    ],
+    ids=[
+        "left-from-a-probe-of-this-validator",
+        "pod-was-on-this-node-before-a-move",
+        "backend-records-cannot-tell",
+        "lookup-failed",
+        "lookup-timed-out",
+        "probe-record-unreadable",
+        "a-rented-pod-is-not-under-its-own-name",
+        "rented-pod-presence-unclear",
+        "rented-pod-has-no-recorded-container-id",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_pod_named_container_not_shown_to_be_off_platform_stays_a_provider_finding(context_factory, case):
+    ctx, _ = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", **case)
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    verdict = result.event.what_we_saw["verdict"]
+    assert verdict["unmatched_containers"] == [f"pod_{NEVER_A_POD}"]
+    # a container left from a probe is never taken for a rented pod either
+    assert (verdict["affected_pod_ids"], verdict["off_platform_containers"]) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_an_unclear_presence_answer_alone_never_makes_a_round_malicious(context_factory):
+    services = build_services(inspector=DummyInspectorService(InspectorValidationResponse(report=_healthy_report())))
+    ctx = _inspector_context(
+        context_factory,
+        services=services,
+        state=build_state(rented_data=_rented_data("executor-123")),
+        ssh=_ssh("unclear"),
+    )
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.CLEAN.reason
+    ctx.ssh.create_process.assert_not_awaited()
+
+
+@pytest.mark.parametrize("suffix", ["__prev", "__stopped"])
+@pytest.mark.asyncio
+async def test_the_rented_pods_own_parked_container_is_a_finding_on_that_pod(context_factory, suffix):
+    ctx, services = _off_platform_case(context_factory, f"pod_pod-1{suffix}")
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    verdict = result.event.what_we_saw["verdict"]
+    assert (verdict["affected_pod_ids"], verdict["off_platform_containers"]) == (["pod-1"], [])
+    services.backend.get_pod_existed_on_executor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_parked_container_of_a_pod_that_was_on_this_node_stays_a_provider_finding(context_factory):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}__prev", existed=True)
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == []
+    services.backend.get_pod_existed_on_executor.assert_awaited_once_with(NEVER_A_POD, "executor-123")
+
+
+@pytest.mark.parametrize(
+    "container",
+    ["volume_filler-7", f"volume_{NEVER_A_POD}"],
+    ids=["volume-whose-name-holds-no-pod-id", "volume-with-no-backend-rows"],
+)
+@pytest.mark.asyncio
+async def test_only_pod_named_containers_are_off_platform_candidates(context_factory, container):
+    ctx, services = _off_platform_case(context_factory, container)
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == []
+    services.backend.get_pod_existed_on_executor.assert_not_awaited()
+
+
+async def _never_answers(*_args, **_kwargs):
+    await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("stalled", ["backend-lookup", "rented-pod-read", "rented-pod-open"])
+@pytest.mark.asyncio
+async def test_the_ownership_decision_ends_within_the_task_budget_and_keeps_the_finding(
+    context_factory, monkeypatch, stalled
+):
+    ctx, services = _off_platform_case(
+        context_factory, f"pod_{NEVER_A_POD}", presence="stalled" if stalled == "rented-pod-read" else "present"
+    )
+    if stalled == "backend-lookup":
+        services.backend.get_pod_existed_on_executor.side_effect = _never_answers
+    elif stalled == "rented-pod-open":
+        async def open_late(_command):
+            await asyncio.sleep(0.75)
+            return ctx.ssh.create_process.return_value
+
+        ctx.ssh.create_process.side_effect = open_late
+    monkeypatch.setattr(
+        inspector_check,
+        "task_seconds_left",
+        lambda _ctx: inspector_check._LATER_CHECKS_RESERVE_SECONDS + 1.5,
+        raising=False,
+    )
+
+    result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=5)
+
+    assert result.passed
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == []
+    if stalled == "backend-lookup":
+        services.backend.get_pod_existed_on_executor.assert_awaited_once()
+    else:
+        process = ctx.ssh.create_process.return_value
+        process.close.assert_called_once()
+        process.wait_closed.assert_awaited_once()
+        services.backend.get_pod_existed_on_executor.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stalled", ["open", "close"])
+@pytest.mark.asyncio
+async def test_an_unconfirmed_ssh_session_stops_later_checks_and_keeps_the_finding(context_factory, monkeypatch, stalled):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", presence="stalled")
+    monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.5)
+    process = ctx.ssh.create_process.return_value
+    opened = asyncio.Event()
+    closed = asyncio.Event()
+    process.close.side_effect = closed.set
+    if stalled == "open":
+        async def open_late(_command):
+            await opened.wait()
+            return process
+
+        ctx.ssh.create_process.side_effect = open_late
+    else:
+        process.wait_closed.side_effect = _never_answers
+
+    result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=2)
+    opened.set()
+    await asyncio.wait_for(closed.wait(), timeout=1)
+
+    assert not result.passed and result.fatal
+    assert result.event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
+    assert result.extra_events[0].reason_code == Msg.MALICIOUS_FINDINGS.reason
+    assert result.updates["state"].inspector_event["outcome"] == "MALICIOUS"
+    process.close.assert_called_once()
+    services.backend.get_pod_existed_on_executor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_second_ssh_read_starts_below_the_minimum_ownership_budget(context_factory, monkeypatch):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}")
+    pods = ctx.state.rented_data.executors[ctx.executor.uuid].pods
+    pods.append(RentedPod(pod_id="pod-2", container_name="pod_pod-2", container_id="2345abcd"))
+    monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.1)
+    process = ctx.ssh.create_process.return_value
+
+    async def read_first():
+        await asyncio.sleep(0.2)
+        return process.wait.return_value
+
+    process.wait.side_effect = read_first
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.passed
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    ctx.ssh.create_process.assert_awaited_once()
+    services.backend.get_pod_existed_on_executor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_ownership_lookups_start_when_the_task_budget_is_spent(context_factory, monkeypatch):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}")
+    monkeypatch.setattr(inspector_check, "task_seconds_left", lambda _ctx: 1.0, raising=False)
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    ctx.ssh.create_process.assert_not_awaited()
+    services.backend.get_pod_existed_on_executor.assert_not_awaited()
