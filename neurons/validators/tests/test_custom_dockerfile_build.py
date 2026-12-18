@@ -1630,10 +1630,7 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     svc, tmp_path, monkeypatch, free, neighbours, granted
 ):
     # a whole-node rent orders more than the disk has free: sized from the order, the export's two staged copies
-    # alone outgrew the disk and every build refused (95). The data volume gets the whole measured spare, so a build
-    # with a big builder stage and a small final image still fits; the scratch volume, which bounds the two staged
-    # copies, gets a quarter, so an image as big as it loads after the build wrote that much (the export reads df
-    # after the build, so the disk then has `free` less what the build wrote).
+    # alone outgrew the disk. Both mounts can grow during the build, before the export checks free space.
     import services.docker_service as ds
 
     payload = _base_payload(dockerfile_content="FROM alpine\n")
@@ -1646,8 +1643,8 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     data_gb, scratch_gb = await svc._custom_build_volume_gb(ssh, payload, 5, {}, "vloopback:v2")
 
     spare = free - granted - ds.FLATTEN_DISK_MARGIN_BYTES - ds._FRESH_SIZING_HEADROOM_GB * ds._FRESH_SIZING_GB_BYTES
-    assert data_gb == min(2000, spare // ds._FRESH_SIZING_GB_BYTES)
-    assert 0 < scratch_gb < data_gb
+    assert scratch_gb == spare // (4 * _GIB)
+    assert data_gb + scratch_gb == spare // _GIB
     mount = ds.custom_build_storage_mount("vloopback:v2", data_gb, scratch_gb, "lium-build-x")
     assert f"dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size={ds.docker_size(data_gb)}," in mount
     assert f"dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,volume-opt=size={ds.docker_size(scratch_gb)}," in mount

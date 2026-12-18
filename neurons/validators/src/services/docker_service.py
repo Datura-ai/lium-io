@@ -11615,9 +11615,9 @@ class DockerService:
         """The build's (data, scratch) volume sizes: the disk the renter ordered, cut to what the filesystem the
         volumes of the loopback plugin `driver` grow on measures free now beyond what the node's other pods were
         granted but have not written (read as the export's room check reads it), the flatten margin and
-        resolve_volume_sizing's headroom. The data volume holds the whole build (cache, intermediate stages, image),
-        so it gets all of that spare and the build stays within free disk. The scratch volume bounds the staged copies
-        the export reserves twice beside the loaded image, so it gets a quarter. A size under 1 GiB means that spare
+        resolve_volume_sizing's headroom. The scratch volume gets up to a quarter of the spare for staging.
+        Reserve that grant before sizing the data volume because both mounts can grow during the build.
+        A size under 1 GiB means that spare
         cannot hold even the smallest build volumes: the caller refuses the build. None when the free disk or the
         neighbours' grants cannot be read (an inspect error, or a neighbour pod with no storage cap, whose writes are
         unbounded): the build writes its volume before the export's room check runs, so no size is safe to give it,
@@ -11638,7 +11638,9 @@ class DockerService:
             logger.warning(_m("custom_build_volume_unmeasured", extra=get_extra_info({**log_extra, "error": str(exc)})))
             return None
         spare = avail - granted - FLATTEN_DISK_MARGIN_BYTES - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
-        return tuple(min(ordered, math.floor(spare / part / _FRESH_SIZING_GB_BYTES)) for part in (1, 4))
+        spare_gb = max(0, spare // _FRESH_SIZING_GB_BYTES)
+        scratch_gb = min(ordered, spare_gb // 4)
+        return min(ordered, spare_gb - scratch_gb), scratch_gb
 
     async def _custom_build_image(
         self,
