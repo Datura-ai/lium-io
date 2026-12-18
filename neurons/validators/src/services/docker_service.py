@@ -3920,9 +3920,15 @@ def _fenced_stop_command(
         'command -v flock >/dev/null 2>&1 && touch "$l" 2>/dev/null || exit 3; '
         'exec 9>>"$l"; flock -n -x 9 || exit 4; '
         f"d=/usr/bin/docker; id={shlex.quote(container_id)}; "
-        # Preserve a pre-existing pause unless the kill succeeds.
+        # Check before taking a pause and again when unwinding a failed stop.
+        f"expected={shlex.quote(started_at)}; "
+        'started=$($d inspect -f "{{.State.StartedAt}}" "$id") || exit 3; '
+        '[ "$started" = "$expected" ] || exit 4; '
+        'restore_pause() { '
+        'state=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || return 0; '
+        '[ "$state" = "true $expected" ] && $d unpause "$id" >/dev/null 2>&1 || :; }; '
         'if $d pause "$id" >/dev/null 2>&1; then '
-        "trap '$d unpause \"$id\" >/dev/null 2>&1' EXIT; "
+        "trap restore_pause EXIT; "
         'else '
         f'r=$($d inspect -f {running} "$id") || exit 3; '
         '[ "$r" = false ] && exit 0; '

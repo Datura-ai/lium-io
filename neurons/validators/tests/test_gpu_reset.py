@@ -2435,6 +2435,20 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
 
 
 @pytest.mark.asyncio
+async def test_unbuilt_stop_does_not_restart_running_container(monkeypatch):
+    def fail(*_):
+        raise ValueError("cannot build stop")
+
+    monkeypatch.setattr(gpu_reset.ResetStopReceipt, "stop_request", fail)
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+    before = AsyncMock()
+    report, start = await _reset(FakeHost(), stop_receipt=marker, before_stop=before)
+    before.assert_not_awaited()
+    start.assert_not_awaited()
+    assert not report.ok and not report.container_restarted and report.stopped_during_reset is False
+
+
+@pytest.mark.asyncio
 async def test_receipt_write_failure_preserves_progress_and_restarts():
     class Host(FakeHost):
         async def run(self, cmd, **kwargs):

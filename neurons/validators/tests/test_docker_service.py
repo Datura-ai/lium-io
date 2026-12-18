@@ -15100,6 +15100,16 @@ def test_fenced_stop_thaws_only_a_killed_run(tmp_path, monkeypatch, mode, expect
         assert "unpause cid" not in calls and paused == "true" and running == "true"
 
 
+def test_fenced_stop_leaves_replacement_paused_on_exit(tmp_path, monkeypatch):
+    def replace_run(*_):
+        return f'echo T2 > "{tmp_path}/replacement/state/started_at"; exit 1'
+
+    monkeypatch.setattr(docker_service_module, "_encrypted_mount_probe", replace_run)
+    code, calls, paused, running = _run_fence(tmp_path / "replacement", expected_mount=1)
+    assert code == 4 and paused == running == "true"
+    assert "pause cid" in calls and "unpause cid" not in calls and "kill cid" not in calls
+
+
 def test_fenced_stop_rechecks_pause_after_mount_probe(tmp_path, monkeypatch):
     def thaw(*_):
         return f'echo false > "{tmp_path}/paused/state/paused"; exit 1'
@@ -15112,7 +15122,7 @@ def test_fenced_stop_rechecks_pause_after_mount_probe(tmp_path, monkeypatch):
 def test_the_fenced_stop_kills_only_the_same_paused_run_and_otherwise_leaves_it_running(tmp_path):
     # same run, same mount class: paused, re-read, killed
     code, calls, _, running = _run_fence(tmp_path / "same", expected_mount=2)
-    assert code == 0 and calls[0] == "pause cid" and "kill cid" in calls and running == "false"
+    assert code == 0 and calls.index("pause cid") < calls.index("kill cid") and running == "false"
 
     # a start landed after the retry's read (lock lapsed or never taken): StartedAt differs, nothing killed, unpaused
     code, calls, paused, running = _run_fence(tmp_path / "restarted", expected_mount=2, started_at="T0")
