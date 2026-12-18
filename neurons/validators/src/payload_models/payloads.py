@@ -839,6 +839,10 @@ class ContainerCreated(ContainerBaseResponse):
     # the id Docker gave the container this create made; the backend lists it with the pod so a later
     # cycle checks it is still that container
     container_id: str | None = None
+    # the pulled image's layer count and size on this node's store, as the flatten sizing read them (None: not read);
+    # the backend keeps them per image so the next placement leaves room for a one-layer copy
+    image_layers: int | None = None
+    image_size_bytes: int | None = None
 
 
 class ContainerStarted(ContainerBaseResponse):
@@ -935,6 +939,9 @@ class FailedContainerRequest(ContainerBaseResponse):
     # failed flatten_wait timed out on the node's disk lock, or the fixed dead-SSH-session hint for any other
     # step. Never executor host data; None otherwise.
     step_detail: str | None = None
+    # as on ContainerCreated: read before a later step (the flatten's disk check) refused the create
+    image_layers: int | None = None
+    image_size_bytes: int | None = None
 
 
 class DuplicateExecutorsResponse(BaseModel):
