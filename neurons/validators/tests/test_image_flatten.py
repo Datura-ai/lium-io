@@ -228,7 +228,7 @@ def _plugins(root) -> str:
 
 def _same_disk_rc(
     tmp_path, *, driver_status: str, config: str | None, daemons: str = "/usr/bin/containerd \n", link=None,
-    running_root=None,
+    running_root=None, managed_socket=None,
 ) -> int:
     """The real check line against a fake docker whose `run` maps each --mount dst to its src locally."""
     data_root = tmp_path / "docker"
@@ -259,7 +259,9 @@ def _same_disk_rc(
     fake.chmod(0o755)
     async def run(command, check=False, timeout=None):
         # only the host-side command answers: run in the executor container, ctr is missing and this check refuses
-        if command == image_flatten.containerd_plugins_command(image_flatten.containerd_address(config)):
+        if ".Containerd.Address" in command:
+            return Mock(exit_status=0, stdout=managed_socket or "")
+        if command == image_flatten.containerd_plugins_command(managed_socket or image_flatten.containerd_address(config)):
             live = running_root or image_flatten.containerd_root(config)
             return Mock(exit_status=0 if live != "unavailable" else 1, stdout=_plugins(live))
         done = subprocess.run(["sh", "-c", command.replace("/usr/bin/docker", str(fake))], capture_output=True, text=True)
@@ -348,6 +350,19 @@ def test_containerd_root_comes_from_the_config_or_the_check_refuses(tmp_path, co
         config = config.format(same=tmp_path / "ctrd", other="/proc")
     rc = _same_disk_rc(tmp_path, driver_status=_STORE, config=config)
     assert (rc == 0) is expected
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_docker_managed_containerd_checks_the_running_store(tmp_path, available):
+    root = tmp_path / "managed"
+    if available:
+        _ctrd(root)
+    rc = _same_disk_rc(
+        tmp_path, driver_status=_STORE, config=None,
+        daemons="containerd\ncontainerd --config /var/run/docker/containerd/containerd.toml\n",
+        managed_socket="/var/run/docker/containerd/containerd.sock", running_root=str(root),
+    )
+    assert (rc == 0) is available
 
 
 @pytest.mark.parametrize("second_status, accepted", [("NSpid: 22 3", True), ("NSpid: 22", False), ("", False)])

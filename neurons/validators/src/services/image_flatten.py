@@ -613,19 +613,37 @@ async def containerd_store_refusal(ssh_client: asyncssh.SSHClientConnection) -> 
     which of those could not be confirmed. Refused whenever either cannot be determined, so a flatten never measures
     the wrong disk (`image_disk_bytes` reads what the image holds on it)."""
     daemons = await ssh_client.run(containerd_daemons_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
-    if daemons.exit_status != 0 or not containerd_daemon_reads_etc_config(str(daemons.stdout)):
-        return "not exactly one containerd reading /etc/containerd/config.toml"
-    read = await ssh_client.run(containerd_config_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
-    if read.exit_status not in (0, _CONTAINERD_NO_CONFIG_EXIT):
-        return f"containerd config unreadable (exit {read.exit_status})"
-    config = str(read.stdout) if read.exit_status == 0 else None
-    root, address = containerd_root(config), containerd_address(config)
-    if root is None or address is None:
-        return "containerd root or socket not determinable from its config"
-    # a config rewritten since the daemon started names a root it does not use
+    if daemons.exit_status != 0:
+        return "containerd daemon lookup failed"
+    if containerd_daemon_reads_etc_config(str(daemons.stdout)):
+        read = await ssh_client.run(containerd_config_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
+        if read.exit_status not in (0, _CONTAINERD_NO_CONFIG_EXIT):
+            return f"containerd config unreadable (exit {read.exit_status})"
+        config = str(read.stdout) if read.exit_status == 0 else None
+        root, address = containerd_root(config), containerd_address(config)
+        if root is None or address is None:
+            return "containerd root or socket not determinable from its config"
+    else:
+        # Docker can start its own containerd beside the system one. Ask dockerd which socket it uses.
+        socket = await ssh_client.run(
+            "/usr/bin/docker info --format '{{.Containerd.Address}}'", check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
+        )
+        address = str(socket.stdout).strip()
+        if socket.exit_status != 0 or address not in (
+            "/run/docker/containerd/containerd.sock",
+            "/var/run/docker/containerd/containerd.sock",
+        ):
+            return "Docker-managed containerd socket not confirmed"
+        root = None
     plugins = await ssh_client.run(
         containerd_plugins_command(address), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
     )
+    if root is None:
+        # Both live plugins must agree before we measure their actual directories.
+        content = containerd_running_roots(str(plugins.stdout)).get("io.containerd.content.v1.content", "")
+        root = content.removesuffix("/io.containerd.content.v1.content")
+        if not root.startswith("/") or root == content:
+            return "running containerd content root unknown"
     if plugins.exit_status != 0 or not containerd_runs_on_root(str(plugins.stdout), root):
         return f"running containerd plugins not under {root} (exit {plugins.exit_status})"
     same = await ssh_client.run(
