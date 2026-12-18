@@ -418,6 +418,7 @@ def _bridge_drops(iface: str, forward_only: bool) -> str:
 def _drop_steps(
     bridge: str | None, legacy_bridges: list[str], forward_only: bool = False, *,
     forward_chains: tuple[str, str] = FORWARD_CHAINS,
+    primary_installed: bool = False,
 ) -> list[tuple[str, str]]:
     """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
     its own drops only. It never jumps to DOCKER-USER, whose rules ahead of ours a provider may set to accept, nor to
@@ -465,8 +466,18 @@ def _drop_steps(
     if forward_only:
         # The compatibility jump follows the independent guard installed immediately above it.
         jump = _FORWARD_JUMP
-        if forward_chains == _PREVIOUS_FORWARD_CHAINS:
+        if primary_installed:
+            # Inline apply just installed the primary even when FORWARD cannot be listed.
             jump = f'{_FORWARD_AT}; $IPT -I FORWARD "$((AT + 1))" -j $FNEW || fail "compatibility jump not inserted"'
+        elif forward_chains == _PREVIOUS_FORWARD_CHAINS:
+            # On boot the primary copy may not have run yet. Never skip a provider rule.
+            a, b = FORWARD_CHAINS
+            jump = (
+                f"{_FORWARD_AT}; "
+                """if printf '%s\\n' "$FWD" | awk -v at="$AT" '$1=="-A" && ++n==at && NF==4 && $3=="-j" """
+                f"""&& ($4=="{a}" || $4=="{b}") {{ found=1 }} END {{ exit !found }}'; then AT=$((AT + 1)); fi; """
+                '$IPT -I FORWARD "$AT" -j $FNEW || fail "compatibility jump not inserted"'
+            )
         return steps + [
             ("forward-jump", jump),
             ("unhook-old", "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done"),
@@ -542,7 +553,9 @@ def link_local_drop_script(
             # bridges after the independent v2 guard is live, including removal of stale drops.
             *(
                 f"step {name}; {cmd}"
-                for name, cmd in _drop_steps(bridge, legacy_bridges, True, forward_chains=_PREVIOUS_FORWARD_CHAINS)
+                for name, cmd in _drop_steps(
+                    bridge, legacy_bridges, True, forward_chains=_PREVIOUS_FORWARD_CHAINS, primary_installed=True
+                )
                 if name not in ("probe", "docker-user")
             ),
             # after the boot copy, and not in it: counters need no restore before dockerd, the next apply adds them

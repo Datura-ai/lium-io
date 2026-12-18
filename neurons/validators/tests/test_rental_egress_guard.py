@@ -3363,6 +3363,16 @@ def test_last_rental_cleanup_after_upgrade_retires_previous_forward_state(tmp_pa
     subprocess.run(["sh", str(old_boot)], env=env, check=True)
 
 
+def _check_compatibility_restore(state, old_boot, env):
+    # The compatibility script reads primary jump names, but must leave their rules intact.
+    def primary_rules():
+        return {c: (state / c).read_bytes() for c in rental_egress.FORWARD_CHAINS if (state / c).exists()}
+
+    before = primary_rules()
+    subprocess.run(["sh", str(old_boot)], env=env, check=True)
+    assert primary_rules() == before
+
+
 def test_upgrade_retires_previous_state_when_rental_networks_remain(tmp_path):
     state, root, env = _modelled_host(tmp_path, docker_user=True)
     old_boot = root / "etc/lium/rental-egress-forward-boot.sh"
@@ -3381,7 +3391,7 @@ def test_upgrade_retires_previous_state_when_rental_networks_remain(tmp_path):
 
     # Validators still reading the original unit must see current bridges, including on a fresh install.
     assert all(chain in old_boot.read_text() for chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
-    assert not any(chain in old_boot.read_text() for chain in rental_egress.FORWARD_CHAINS)
+    _check_compatibility_restore(state, old_boot, env)
     assert (root / "etc/systemd/system/lium-rental-egress-forward-boot.service").is_file()
     assert (root / "etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf").is_file()
 
@@ -3420,10 +3430,19 @@ def test_old_reader_sees_current_drops_and_stale_boot_is_replaced(tmp_path):
     (state / "FORWARD").write_text(f"ACCEPT -i {bridge}\nDOCKER-USER\n")
     subprocess.run(["sh", "-c", link_local_drop_script(bridge, [], str(root))], env=env, check=True)
     assert all(chain in old_boot.read_text() for chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
-    assert not any(chain in old_boot.read_text() for chain in rental_egress.FORWARD_CHAINS)
+    _check_compatibility_restore(state, old_boot, env)
     ahead = (state / "FORWARD").read_text().split("ACCEPT")[0].splitlines()
     previous = next(chain for chain in ahead if chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
     assert set(_drops(bridge)) <= set((state / previous).read_text().splitlines())
+
+
+def test_compatibility_boot_alone_precedes_accept(tmp_path):
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    bridge = "br-0123456789ab"
+    subprocess.run(["sh", "-c", link_local_drop_script(bridge, [], str(root))], env=env, check=True)
+    (state / "FORWARD").write_text(f"ACCEPT -i {bridge}\nDOCKER-USER\n")
+    subprocess.run(["sh", str(root / rental_egress._PREVIOUS_FORWARD_BOOT.lstrip("/"))], env=env, check=True)
+    assert _verdict(state, bridge) == "DROP"
 
 
 def test_forward_boot_copies_stay_current_when_primary_write_fails(tmp_path):

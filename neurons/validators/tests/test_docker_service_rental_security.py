@@ -780,8 +780,11 @@ async def test_workspace_setup_failure_only_reclaims_owned_volumes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("custom_dockerfile", [False, True])
-@pytest.mark.parametrize("overlap", [None, "same", "other", "during", "finished"])
+@pytest.mark.parametrize(
+    "custom_dockerfile, overlap",
+    [(build, race) for build in (False, True) for race in (None, "same", "other", "during", "finished")]
+    + [(True, "image")],
+)
 async def test_create_container_refuses_an_image_volume_on_a_docker_without_subpaths(
     docker_service,
     executor_info,
@@ -813,7 +816,16 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
             context.run(retry.__enter__)
             stack.callback(context.run, retry.__exit__, None, None, None)
 
-        if overlap in ("during", "finished"):
+        if overlap == "image":
+            run = docker_service_module._run_with_host_timeout
+            async def register_during_remove(ssh, command, *args, **kwargs):
+                if "docker image rm" in command:
+                    ssh.commands.append(command)
+                    start_retry()
+                    return Mock(exit_status=1, stderr="busy")
+                return await run(ssh, command, *args, **kwargs)
+            monkeypatch.setattr(docker_service_module, "_run_with_host_timeout", register_during_remove)
+        elif overlap in ("during", "finished"):
             async def sweep(*args):
                 start_retry()
                 if overlap == "finished":
@@ -834,6 +846,10 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
     assert "/lium-fill" not in result.detail  # the backend classifies host faults on the detail
     # the refused fresh create takes back the workspace volume it made
     volume_rm = f"/usr/bin/docker volume rm volume_{payload.pod_id}"
+    if overlap == "image":
+        assert sum("docker image rm" in cmd for cmd in ssh_client.commands) == 1
+        assert not any(DockerService._custom_build_scratch_dir(payload.pod_id) in cmd and "rm -rf" in cmd for cmd in ssh_client.commands)
+        return
     assert any(volume_rm in cmd for cmd in ssh_client.commands) is (not overlap)
     # and the image it built, before the reply rather than at the orphan sweep
     image_rm = f"/usr/bin/docker image rm {DockerService._custom_build_image_tag(payload.pod_id)}"
@@ -884,6 +900,28 @@ def _s3fs_volume_info() -> ExternalVolumeInfo:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mounted", [False, True])
+async def test_s3_refusal_preserves_a_siblings_resources(docker_service, executor_info, keypair, monkeypatch, mounted):
+    ssh = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh)
+    monkeypatch.setattr(docker_service, "resolve_sysbox_subuid_base", AsyncMock(return_value=None))
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(mounted, "")))
+    plugin = AsyncMock()
+    monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin)
+    payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
+    creates = docker_service_module.inflight_creates
+    with creates.track(payload.pod_id, docker_service_module.executor_key(payload)), ExitStack() as stack:
+        context = Context()
+        retry = creates.track(payload.pod_id, ("other", "executor"))
+        context.run(retry.__enter__)
+        stack.callback(context.run, retry.__exit__, None, None, None)
+        result = await docker_service.create_container(payload, executor_info, keypair, "encrypted-private-key")
+    assert result.failure_step == ("external_volume_sysbox_owner" if mounted else "external_volume_creation")
+    plugin.assert_not_awaited()
+    assert not any("docker volume rm" in cmd for cmd in ssh.commands)
+
+
+@pytest.mark.asyncio
 async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     docker_service,
     executor_info,
@@ -901,12 +939,13 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_spy)
     payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
 
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
+    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=keypair,
+            private_key="encrypted-private-key",
+        )
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "external_volume_sysbox_owner"
@@ -966,12 +1005,13 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_spy)
     payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
 
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
+    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=keypair,
+            private_key="encrypted-private-key",
+        )
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "external_volume_creation"
