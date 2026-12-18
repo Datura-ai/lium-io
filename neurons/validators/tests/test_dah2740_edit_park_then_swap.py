@@ -22,6 +22,8 @@ import pytest
 from payload_models.payloads import ContainerCreated, ContainerWarningCode, FailedContainerRequest
 from test_deploy_optimizations import _executor_info, _patch_happy, _payload, _ssh_result
 
+from datura import rental_egress
+
 from core.docker_utils import DockerCommand
 from core.utils import retry_ssh_command
 from services import docker_service
@@ -71,6 +73,12 @@ _PARKED_AT = 1700000123
 def _parked_at(monkeypatch):
     # every edit parks under kept_unmounted_<pod id>_<time>: one fixed time names it
     monkeypatch.setattr("services.docker_service.time", SimpleNamespace(time=lambda: _PARKED_AT, monotonic=time.monotonic))
+
+
+@pytest.fixture(autouse=True)
+def _rules_in_place_before_the_park(monkeypatch):
+    # the create's first rules check runs on its own connection before the park; test_rental_egress_guard.py covers it
+    monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
 
 
 def _kept(payload) -> str:
@@ -1244,6 +1252,18 @@ def _cgroup_kill(tmp_path, cid, dirs, pid=None, files=None, init_cgroup=f"0::/sy
         script = (script.replace(pid_lookup, str(init.pid) if pid is None else pid).replace(id_lookup, f"'{cid}'")
                   .replace(host, "").replace("/sys/fs/cgroup", str(tmp_path))
                   .replace("/proc/{pid}/cgroup", str(tmp_path / "init.cgroup")))
+        # A pidfd reports exit without reaping the zombie that the script must still inspect.
+        wait_for_exit = """
+import os, select, sys
+try:
+    pidfd = os.pidfd_open(int(sys.argv[1]))
+except ProcessLookupError:
+    sys.exit(0)
+exits = select.poll()
+exits.register(pidfd, select.POLLIN)
+exits.poll(3000)
+"""
+        script = script.replace("sleep 3; now=", f'python3 -c {shlex.quote(wait_for_exit)} "$pid" || exit 1; now=')
         log = tmp_path / "kills"
         script = f'kill() {{ echo "$*" >> {log}; command kill "$@"; }}; ' + script
         ran = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
@@ -3322,6 +3342,42 @@ async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on
     svc.clean_existing_containers.assert_not_awaited()
     assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_edit_on_a_host_whose_rules_cannot_be_read_leaves_the_running_pod_untouched(svc, monkeypatch):
+    # review on lio#2759: the executor answered its write, the read did not run; a parked pod is started again only
+    # after a read-back, so the edit is refused before the park
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", _REAL_FIRST_RULES_CHECK)
+
+    class Executor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def advertised(self, executor_info):
+            return SimpleNamespace(capabilities={rental_egress.RENTAL_EGRESS_CAPABILITY})
+
+        async def apply_rental_egress(self, executor_info, miner_hotkey):
+            return True
+
+    @contextlib.asynccontextmanager
+    async def unreadable(*args, **kwargs):
+        raise OSError("connection refused")
+        yield
+
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", Executor)
+    monkeypatch.setattr(docker_service, "_connect_own_ssh", unreadable)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
+
+
+_REAL_FIRST_RULES_CHECK = docker_service.require_rental_egress_rules
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ import math
 import re
 import shlex
 import tomllib
+from dataclasses import dataclass
 
 import asyncssh
 from core.docker_utils import ALPINE_HELPER_IMAGE, df_command, parse_df_available_bytes
@@ -370,12 +371,24 @@ def image_copy_bytes(size: int, driver: str) -> int:
     return size if driver == "overlay2" else 2 * size
 
 
-async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: str) -> int | None:
+@dataclass
+class ImageDiskFacts:
+    """What the create read of the pulled image, for the backend to size the next placement of the same image: its
+    layer count, and its size on this node's store (None when not read, e.g. a copy already on the node)."""
+
+    layers: int | None = None
+    size_bytes: int | None = None
+
+
+async def flatten_copy_bytes(
+    ssh_client: asyncssh.SSHClientConnection, image: str, facts: ImageDiskFacts | None = None
+) -> int | None:
     """The disk a one-layer copy of the local `image` would take (`image_copy_bytes` plus FLATTEN_DISK_MARGIN_BYTES), for
     the sizing to keep free; None when the image has too few layers to need one, the node starts it as is
     (`node_starts_many_layers`), its copy is already on the
     node (a flatten reuses it, writing nothing), or it cannot be inspected. Raises FlattenSizeUnreadable when a
-    many-layer image's size on disk cannot be read: the copy may be needed, so the sizing must not grant its room."""
+    many-layer image's size on disk cannot be read: the copy may be needed, so the sizing must not grant its room.
+    `facts` gets the layer count and the size on disk this read finds, whatever it returns or raises."""
     try:
         result = await ssh_client.run(
             "/usr/bin/docker image inspect --format '{{.Size}} {{len .RootFS.Layers}} {{.Id}}' "
@@ -387,6 +400,10 @@ async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: st
         size, layers = int(size_word), int(layers_word)
     except Exception:
         return None
+    if facts is not None:
+        facts.layers = layers
+        # on the containerd store the inspect Size of an older Docker leaves out the unpacked snapshots: read below
+        facts.size_bytes = size if driver == "overlay2" else None
     if layers < FLATTEN_BUDGET_MIN_LAYERS or await node_starts_many_layers(ssh_client):
         return None
     tag =f"{FLATTENED_IMAGE_REPO}:{image_id.removeprefix('sha256:')}"
@@ -404,6 +421,8 @@ async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: st
     size = await image_disk_bytes(ssh_client, image_id, size, driver)
     if size is None:
         raise FlattenSizeUnreadable(f"the size on disk of {image!r} on storage driver {driver!r} is unreadable")
+    if facts is not None:
+        facts.size_bytes = size
     return image_copy_bytes(size, driver) + FLATTEN_DISK_MARGIN_BYTES
 
 

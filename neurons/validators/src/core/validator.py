@@ -26,6 +26,7 @@ from incentive.utils import cycle_monitor
 from services.attestation_service import AttestationService
 from services.default_docker_image_digest_service import (
     fetch_default_image_digests,
+    shared_config_image_refs,
 )
 from services.docker_service import DockerService
 from services.executor_image_policy import (
@@ -55,6 +56,7 @@ from services.file_encrypt_service import FileEncryptService
 from services.matrix_validation_service import ValidationService
 from services.miner_service import MinerService
 from services.redis_service import (
+    CACHED_TEMPLATE_TARGET_TTL_SECONDS,
     GPU_ESTIMATES_CHANNEL,
     PENDING_PODS_PREFIX,
     RedisService,
@@ -485,7 +487,10 @@ class Validator:
             return None
         job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
+        digests_read_at = time.time()
         default_image_digests = await self.fetch_default_image_digests_or_empty()
+        await self.note_default_image_refs_or_warn()
+        await self.note_default_image_targets_or_warn(default_image_digests, digests_read_at)
         executor_digest = await self.rollout.fetch_executor_digest_or_none()
         executor_image_snapshot = build_expected_image_snapshot(executor_digest)
 
@@ -566,6 +571,32 @@ class Validator:
                 error=str(exc),
             )
             return {}
+
+    async def note_default_image_refs_or_warn(self) -> None:
+        # a default image that left the list and came back gets a new pre-pull window
+        try:
+            await self.redis_service.note_default_image_refs(shared_config_image_refs())
+        except Exception as exc:
+            self.log.warning(
+                "[sync] default image refs not recorded; a returning default keeps its old window",
+                error=str(exc),
+            )
+
+    async def note_default_image_targets_or_warn(
+        self, default_image_digests: dict[str, str], digests_read_at: float
+    ) -> None:
+        # one write per default image per cycle; the cached-template checks then only read the switch window
+        try:
+            for image_ref, digest in default_image_digests.items():
+                await self.redis_service.target_current_since(
+                    image_ref,
+                    f"{image_ref}@{digest}",
+                    time.time(),
+                    CACHED_TEMPLATE_TARGET_TTL_SECONDS,
+                    digests_read_at,
+                )
+        except Exception as exc:
+            self.log.warning("[sync] default image switch windows not recorded this cycle", error=str(exc))
 
     async def open_wave(self, start: WaveStart, first_cycle: bool) -> None:
         # The express lane and miner wave share the inputs published here.

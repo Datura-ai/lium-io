@@ -3,11 +3,13 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import Literal, TypedDict
+from datetime import timedelta
+from typing import Any, Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT, PORT_VERIFY_FIRST_MISS_TTL_SECONDS
 from services.executor_connectivity.models import PortVerificationResult
+from services.executor_connectivity.port_selector import declared_ports
 from services.redis_service import VerifiedPortsMemory
 
 from core.config import settings
@@ -21,10 +23,11 @@ from ..host_disk import (
     disk_pressure_command,
     parse_disk_pressure,
 )
+from ..check_schedule import CheckSchedule, Measurement
 from ..messages import PortConnectivityMessages as Msg
 from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
-from ..pipeline import CheckResult, Context
-from .rental_owner import rental_of_this_node
+from ..pipeline import CheckResult, Context, ContextState
+from .rental_owner import rental_of_this_node, uuid_listed_under_another_miner
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -69,11 +72,8 @@ def _record_completed_check_save_time(key: tuple[str, str]) -> None:
     _COMPLETED_CHECK_SAVED_AT[key] = now
 
 
-class _DiskPressureSpec(TypedDict, total=False):
+class _PressureGateFields(TypedDict, total=False):
     disk_pressure: dict[str, str | float | int | bool | None]
-
-
-class _PressureGateFields(_DiskPressureSpec, total=False):
     disk_pressure_eligible: bool
     disk_pressure_self_rent: bool
     default_job_owner: str | None
@@ -147,9 +147,44 @@ async def spend_disk_pressure_deferrals(ctx: Context) -> None:
         )
 
 
+def held_port_pairs(ctx: Context, held_ports: list[int]) -> list[tuple[int, int]]:
+    # the declared ports a pod or a filler holds: the probe skips them, yet they are the node's own ports, and a
+    # measurement without them would come back short once the pod or the filler ends
+    held = set(held_ports)
+    return [(pair.internal, pair.external) for pair in declared_ports(ctx.executor) if pair.external in held]
+
+
 def _ssh_session_closed(ssh: object) -> bool:
     is_closed = getattr(ssh, "is_closed", None)  # asyncssh.SSHClientConnection.is_closed
     return callable(is_closed) and is_closed() is True
+
+
+@dataclass(frozen=True)
+class PortsMeasurement(Measurement):
+    verified_port_pairs: tuple[tuple[int, int], ...]
+    probed_port_count: int | None
+    declared_port_count: int | None
+    sysbox_runtime: bool
+
+    @classmethod
+    def of_clean_pass(cls, state: ContextState, held_pairs: list[tuple[int, int]]) -> PortsMeasurement | None:
+        # a pass that left a fault, a grace marker or no verified port measured nothing a later cycle may publish
+        if (
+            not state.verified_port_pairs
+            or state.dind_probe_error
+            or state.host_runtime_fault
+            or state.external_probe_blocked
+            or state.port_probe_connection_lost
+            or state.sysbox_daemon_down
+            or "port_verify_first_miss" in state.specs
+        ):
+            return None
+        return cls(
+            tuple(state.verified_port_pairs + held_pairs),
+            state.probed_port_count,
+            state.declared_port_count,
+            state.sysbox_runtime,
+        )
 
 
 class PortConnectivityCheck:
@@ -163,6 +198,43 @@ class PortConnectivityCheck:
     # starts named containers / recovers the pod on the host: never replayed after a dropped session
     replays_after_session_drop = False
     fatal = False
+    schedule = CheckSchedule(interval=timedelta(hours=2))
+
+    def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any] | None:
+        # the ports and Sysbox of the last clean pass, on this cycle's state
+        declared = {(pair.internal, pair.external) for pair in declared_ports(ctx.executor)}
+        if not set(measurement.verified_port_pairs) <= declared:
+            return None  # the node's port setup changed since: a saved port may no longer be its own
+        rented_executor = rental_of_this_node(ctx)
+        if rented_executor is not None and scrape_measured_sysbox_down(ctx.state.specs):
+            return None  # only a live pass reports sysbox_daemon_down, which keeps a renter from rebooting into it
+        rented_ports = set(rented_executor.get_rented_ports()) if rented_executor else set()
+        rented_data = ctx.state.rented_data
+        filler_ports = set(rented_data.get_filler_ports(ctx.executor.uuid)) if rented_data else set()
+        # the list is every port of the node, whoever holds it now; the count leaves out the pods' ports (a rent
+        # frees a filler's), and the rental probe creates its pod only on ports nobody holds
+        node_pairs = list(measurement.verified_port_pairs)
+        # TODO(DAH-8344): open question whether the count should leave out the pods' ports at all. A live pass counts
+        # only free ports, so this matches it; a rented node is exempt from the port floor, so a low count fails nothing
+        not_rented_pairs = [pair for pair in node_pairs if pair[1] not in rented_ports]
+        free_pairs = [pair for pair in not_rented_pairs if pair[1] not in filler_ports]
+        published: dict[str, Any] = {
+            "sysbox_runtime": measurement.sysbox_runtime,
+            "verified_port_count": len(not_rented_pairs),
+            "probed_port_count": measurement.probed_port_count,
+            "declared_port_count": measurement.declared_port_count,
+        }
+        state = replace(
+            ctx.state,
+            specs={
+                **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
+                "sysbox_runtime": measurement.sysbox_runtime,
+                "verified_ports": [external for _, external in node_pairs],
+            },
+            verified_port_pairs=free_pairs,
+            **published,
+        )
+        return {"default_extra": {**ctx.default_extra, **published}, "state": state}
 
     async def run(self, ctx: Context) -> CheckResult:
         extra = {**ctx.default_extra}
@@ -272,6 +344,9 @@ class PortConnectivityCheck:
         readiness_key = (ctx.miner_hotkey, ctx.executor.uuid)
         _COMPLETED_CHECK_SAVED_AT.pop(readiness_key, None)
         ports_saved = await self._save_completed_ports_and_deferral_counter(ctx, result, gate)
+        # only after a probe that answered: a failed one may not even parse the declared ports (a malformed range),
+        # and a firewalled node's pod ports are as unreachable as the rest
+        pod_pairs = held_port_pairs(ctx, rented_ports) if result.status == "ok" else []
         verified_port_count = len(result.successful_ports)
         probed_port_count = len(result.selected_ports)
         declared_port_count = result.declared_port_count
@@ -297,8 +372,9 @@ class PortConnectivityCheck:
                 # DAH-3698: the grace marker is the validator's alone; one the provider's specs carry never survives
                 **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
                 "sysbox_runtime": result.sysbox_runtime,
-                "verified_ports": [p.external for p in result.successful_ports],
-                **_disk_pressure_spec(gate),
+                # probed first: rental verification uses [0]
+                "verified_ports": [p.external for p in result.successful_ports]
+                + [external for _, external in pod_pairs],
             },
             sysbox_runtime=result.sysbox_runtime,
             verified_port_count=verified_port_count,
@@ -439,6 +515,16 @@ class PortConnectivityCheck:
                 updates={"default_extra": {**extra, **extra_info}, "state": updated_state},
             )
 
+        # filler ports stay out of the list (PortCountCheck adds them to it and to the count) but not out of the
+        # measurement; a filler listed under another miner is not on this node (as in PortCountCheck)
+        own_filler_ports = [] if uuid_listed_under_another_miner(ctx, rented_data) else filler_ports
+        # one set: a port the backend lists under both a pod and a filler is one port
+        held_pairs = held_port_pairs(ctx, [*rented_ports, *own_filler_ports]) if result.status == "ok" else []
+        # a node whose ports fall short of PortCountCheck's requirement fails it once its pods end: saved, a skip
+        # would republish that failure for the whole window instead of probing again
+        short_of_ports = len(updated_state.verified_port_pairs) + len(held_pairs) < (
+            split_need[1] if split_need else MIN_PORT_COUNT
+        )
         event = render_message(
             Msg.SKIPPED_ALL_PORTS_RENTED if all_ports_rented else Msg.VERIFY_OK,
             ctx=ctx,
@@ -453,6 +539,9 @@ class PortConnectivityCheck:
                 "default_extra": {**extra, **extra_info},
                 "state": updated_state,
             },
+            measurement=(
+                None if short_of_ports else PortsMeasurement.of_clean_pass(updated_state, held_pairs)
+            ),
         )
 
     @staticmethod
@@ -667,7 +756,6 @@ class PortConnectivityCheck:
                 **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
                 "sysbox_runtime": sysbox,
                 "verified_ports": [external for _, external in pairs],
-                **_disk_pressure_spec(gate),
             },
             sysbox_runtime=sysbox,
             verified_port_count=len(pairs),
@@ -835,8 +923,3 @@ class PortConnectivityCheck:
                 )
             )
             return _SysboxMemoryUpdate(is_saved=False)
-
-
-def _disk_pressure_spec(gate: _PressureGate) -> _DiskPressureSpec:
-    # the backend keeps one cycle's reading (lium-platform MachineSpecs.disk_pressure); none read, no key
-    return {"disk_pressure": gate.reading.as_spec()} if gate.reading is not None else {}

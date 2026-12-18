@@ -320,6 +320,7 @@ class ResultHandler:
             # and cuts the PodStatesReport chunks.
             pod_states=list(context.state.pod_states) or None,
             host_runtime_fault=context.state.host_runtime_fault,
+            kernel_gpu_uuids_read=context.state.kernel_gpu_uuids,
             sysbox_daemon_down=context.state.sysbox_daemon_down,
             rented_pod_faults=context.state.rented_pod_faults,
             rental_held_failures=list(context.state.rental_held_failures),
