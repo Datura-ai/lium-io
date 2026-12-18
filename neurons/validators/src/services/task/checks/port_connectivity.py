@@ -209,6 +209,8 @@ class PortConnectivityCheck:
         # the list is every port of the node, whoever holds it now; the count leaves out the pods' ports (a rent
         # frees a filler's), and the rental probe creates its pod only on ports nobody holds
         node_pairs = list(measurement.verified_port_pairs)
+        # TODO(DAH-8344): open question whether the count should leave out the pods' ports at all. A live pass counts
+        # only free ports, so this matches it; a rented node is exempt from the port floor, so a low count fails nothing
         not_rented_pairs = [pair for pair in node_pairs if pair[1] not in rented_ports]
         free_pairs = [pair for pair in not_rented_pairs if pair[1] not in filler_ports]
         published: dict[str, Any] = {
