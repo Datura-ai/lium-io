@@ -390,6 +390,45 @@ async def test_failed_run_with_incomplete_cleanup_retries_by_created_id_before_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["ours", "other", "missing", "short_id", "failed", "timeout"])
+async def test_edit_lost_create_reply_checks_attempt_before_rollback(svc, monkeypatch, reply):
+    from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL
+
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    cleanup = AsyncMock(return_value=False)
+    monkeypatch.setattr(svc, "cleanup_failed_container_creation", cleanup)
+    original = ssh.run.side_effect
+    replacement = "b" * 64
+    inspected = []
+
+    async def lost_reply(*, run_spec, **kwargs):
+        def inspect(cmd, *args, **kwargs):
+            if RENTAL_CREATE_TOKEN_LABEL not in cmd:
+                return original(cmd, *args, **kwargs)
+            inspected.append(cmd)
+            if reply == "timeout":
+                raise TimeoutError
+            token = {"other": "c" * 32, "missing": ""}.get(reply, run_spec.create_token)
+            cid = replacement[:12] if reply == "short_id" else replacement
+            return _ssh_result(exit_status=int(reply == "failed"), stdout=f"{cid} {token}\n")
+
+        ssh.run.side_effect = inspect
+        raise ConnectionError("create reply and SDK inspection lost")
+
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", lost_reply)
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert len(inspected) == 1 and inspected[0].endswith(" " + _pod_name(payload))
+    assert cleanup.await_args.kwargs["container_id"] == (replacement if reply == "ours" else None)
+    assert _docker(ssh.commands, "rm -fv") == ([f"/usr/bin/docker rm -fv {replacement}"] if reply == "ours" else [])
+    assert ssh.commands[-1] == f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}"
+
+
+@pytest.mark.asyncio
 async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
     payload = _edit_payload()
     ssh = _ssh_recording()

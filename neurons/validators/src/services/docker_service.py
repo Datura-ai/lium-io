@@ -260,6 +260,7 @@ from services.rental_docker_sdk import (
     HOST_KILL_EXIT_CODES,
     PULL_STALL_MIN_BYTES,
     PULL_STALL_WINDOW_SECONDS,
+    RENTAL_CREATE_TOKEN_LABEL,
     ContainerCreateRefused,
     ContainerExecSpec,
     ContainerNameHeldByOtherCreate,
@@ -2693,6 +2694,24 @@ class _EditSwap:
         # a wedged dockerd can hang `docker stop`/`kill`/`inspect` forever (a reboot hung until the
         # connector pod was replaced): the host ends each command (exit 124), the validator bounds the rest
         return await _run_with_host_timeout(self.ssh_client, command, timeout or _PARK_COMMAND_TIMEOUT_SECONDS)
+
+    async def recover_replacement_id(self, create_token: str) -> str | None:
+        """After a lost SDK reply, read the ID and attempt label together over SSH."""
+        template = '{{.Id}} {{index .Config.Labels "' + RENTAL_CREATE_TOKEN_LABEL + '"}}'
+        try:
+            result = await self._run(
+                f"/usr/bin/docker container inspect -f {shlex.quote(template)} {shlex.quote(self.container_name)}",
+                timeout=10,
+            )
+        except Exception:
+            # Inspection is best effort. Never block restoration or remove by name.
+            return None
+        if result.exit_status != 0 or not create_token:
+            return None
+        container_id, _, label = (result.stdout or "").rstrip("\n").partition(" ")
+        if label == create_token and re.fullmatch(r"[0-9a-f]{64}", container_id):
+            return container_id
+        return None
 
     async def park(self) -> str | None:
         """Rename the running container aside and stop it. None when there is nothing to park."""
@@ -14681,6 +14700,7 @@ class DockerService:
                         await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
 
                 container_id = None
+                attempted_token = None
                 try:
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.
@@ -14691,6 +14711,7 @@ class DockerService:
                     # waits for a thread.
                     _refuse_filler_during_customer_create(payload)
                     with inflight_creates.removes_own_container(payload.pod_id, executor_key(payload)):
+                        attempted_token = run_spec.create_token
                         container_id = await self._run_rental_docker_create_with_port_retry(
                             docker_client=docker_client,
                             ssh_client=ssh_client,
@@ -14824,6 +14845,8 @@ class DockerService:
                     if not keep_container:
                         # A failed start can still leave a created container. Rollback may need to retry cleanup.
                         edit_swap.replacement_id = container_id or created_container_id(docker_run_error)
+                        if not edit_swap.replacement_id and attempted_token:
+                            edit_swap.replacement_id = await edit_swap.recover_replacement_id(attempted_token)
                     container_missing = await self.cleanup_failed_container_creation(
                         ssh_client=ssh_client,
                         default_extra=default_extra,
