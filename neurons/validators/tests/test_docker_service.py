@@ -56,6 +56,7 @@ from services.docker_service import (
     _pod_volume_path,
     _resolve_model_cache_targets,
     _should_encrypt_local_volume,
+    rental_volume_is_sparse,
 )
 from services.rental_docker_sdk import (
     ContainerExecResult,
@@ -6955,19 +6956,19 @@ async def test_create_local_volume_sparse_false_keeps_preallocation(
 
 
 @pytest.mark.parametrize(
-    "disk_share, expected_sparse",
+    "disk_share, storage_limit_gb, expected_sparse",
     [
-        (1.0, True),    # exact full-node
-        (1.5, True),    # >1.0 (defensive) still full-node
-        (0.5, False),   # partial
-        (0.99, False),  # just-under partial
-        (None, False),  # legacy / unknown
+        (1.0, 100, True),    # exact full-node
+        (1.5, 100, True),    # >1.0 (defensive) still full-node
+        (0.5, 100, False),   # partial
+        (0.99, 100, False),  # just-under partial
+        (None, 100, False),  # legacy / unknown
+        (1.0, None, False),  # DAH-7683: full-node, but the container disk has no limit
     ],
 )
-def test_full_node_sparse_gate(disk_share, expected_sparse):
-    """The call-site gate: sparse iff disk_share is not None and >= 1.0 (DAH-2265 Plan 3)."""
-    full_node_rental = disk_share is not None and disk_share >= 1.0
-    assert full_node_rental is expected_sparse
+def test_full_node_sparse_gate(disk_share, storage_limit_gb, expected_sparse):
+    """The call-site gate: sparse iff the rental is full-node (DAH-2265 Plan 3) and its container disk is capped."""
+    assert rental_volume_is_sparse(disk_share, storage_limit_gb) is expected_sparse
 
 
 # ---------------------------------------------------------------------------
@@ -8730,18 +8731,53 @@ async def test_resolve_volume_sizing_storage_opt_unsupported_short_circuits(dock
     # payload's limits through untouched, so create_container omits
     # --storage-opt; otherwise dockerd rejects the run with "supported only
     # for overlay over xfs with 'pquota'".
-    payload = _make_sizing_payload(disk_share=0.5, storage_limit_gb=None)
+    payload = _make_sizing_payload(disk_share=0.5, volume_limit_gb=100, storage_limit_gb=None)
     ssh_client = Mock()
     ssh_client.run = AsyncMock()
+    probe = VolumeHostProbe("/var/lib/docker", None, [], True, docker_root_fs_type="ext2/ext3")
 
     # Act
-    result = await docker_service.resolve_volume_sizing(ssh_client, payload, "tag", {})
+    result = await docker_service.resolve_volume_sizing(ssh_client, payload, "tag", {}, host_probe=probe)
 
     # Assert
     assert result.path == "storage_opt_unsupported"
-    assert result.volume_limit_gb == payload.volume_limit_gb
+    assert result.volume_limit_gb == 100
     assert result.storage_limit_gb is None
     ssh_client.run.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fs_type", "with_probe", "expected_volume_gb", "expected_path"),
+    [
+        ("ext2/ext3", True, 100, "storage_opt_unsupported"),
+        ("xfs", True, 100, "storage_opt_unsupported"),
+        # DAH-7683: btrfs shuts down the volume's filesystem on a full host disk, ZFS refuses its direct I/O
+        ("btrfs", True, None, "storage_opt_unsupported_folder_volume"),
+        ("zfs", True, None, "storage_opt_unsupported_folder_volume"),
+        ("", True, None, "storage_opt_unsupported_folder_volume"),
+        ("ext2/ext3", False, None, "storage_opt_unsupported_folder_volume"),
+    ],
+)
+async def test_a_sized_volume_beside_an_uncapped_container_needs_an_ext4_or_xfs_docker_disk(
+    docker_service, fs_type, with_probe, expected_volume_gb, expected_path
+):
+    payload = _make_sizing_payload(disk_share=1.0, volume_limit_gb=100, storage_limit_gb=None)
+    probe = VolumeHostProbe("/var/lib/docker", None, [], True, docker_root_fs_type=fs_type) if with_probe else None
+
+    result = await docker_service.resolve_volume_sizing(Mock(), payload, "tag", {}, host_probe=probe)
+
+    assert (result.volume_limit_gb, result.storage_limit_gb, result.path) == (expected_volume_gb, None, expected_path)
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_payload_with_a_capped_container_keeps_its_volume_on_any_docker_disk(docker_service):
+    payload = _make_sizing_payload(volume_limit_gb=100, storage_limit_gb=50)
+    probe = VolumeHostProbe("/var/lib/docker", None, [], True, docker_root_fs_type="btrfs")
+
+    result = await docker_service.resolve_volume_sizing(Mock(), payload, "tag", {}, host_probe=probe)
+
+    assert (result.volume_limit_gb, result.storage_limit_gb, result.path) == (100, 50, "legacy")
 
 
 @pytest.mark.asyncio

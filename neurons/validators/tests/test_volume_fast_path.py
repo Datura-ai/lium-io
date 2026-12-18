@@ -102,6 +102,17 @@ def test_host_probe_command_reads_the_current_alias_at_call_time(
     assert named in command and other not in command
 
 
+def test_host_probe_reads_the_docker_root_filesystem_through_the_host_view():
+    # DAH-7683: the executor shares the host's PIDs, so pid 1's root is the host's filesystem
+    assert 'stat -f -c %T "/proc/1/root$root"' in _volume_host_probe_command(with_df=False)
+
+    stdout = "ROOT\t/var/lib/docker\nROOTFS\txfs\nVOLS\t0\nPLUGIN\ttrue\n"
+    assert _parse_volume_host_probe(stdout, with_df=False).docker_root_fs_type == "xfs"
+    # no answer from stat: unknown, never an error
+    no_answer = stdout.replace("ROOTFS\txfs\n", "ROOTFS\t\n")
+    assert _parse_volume_host_probe(no_answer, with_df=False).docker_root_fs_type == ""
+
+
 @pytest.mark.asyncio
 async def test_probe_volume_host_lets_a_session_that_may_stay_taken_stop_the_create(
     docker_service, monkeypatch
