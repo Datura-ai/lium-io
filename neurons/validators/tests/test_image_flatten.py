@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -8,15 +9,13 @@ import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-
-from services import image_flatten
 from services.image_flatten import (
     FLATTEN_DISK_MARGIN_BYTES,
     FLATTEN_LEASE_DIR,
     FLATTEN_LOCK_PATH,
-    FLATTEN_USE_LOCK_PATH,
     FLATTEN_NO_DISK_EXIT,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
+    FLATTEN_USE_LOCK_PATH,
     IMAGE_VOLUME_PATH_RENTER_SENTENCE,
     ImageFlattenNoDisk,
     ImageFlattenRefused,
@@ -25,6 +24,8 @@ from services.image_flatten import (
     image_flatten_changes,
     image_volume_paths,
 )
+
+from services import image_flatten
 
 _IMAGE_ID = "sha256:" + "ab" * 32
 _TAG = f"lium-flattened:{'ab' * 32}"
@@ -227,7 +228,7 @@ def _plugins(root) -> str:
 
 def _same_disk_rc(
     tmp_path, *, driver_status: str, config: str | None, daemons: str = "/usr/bin/containerd \n", link=None,
-    running_root=None,
+    running_root=None, managed_socket=None, legacy=False,
 ) -> int:
     """The real check line against a fake docker whose `run` maps each --mount dst to its src locally."""
     data_root = tmp_path / "docker"
@@ -258,7 +259,11 @@ def _same_disk_rc(
     fake.chmod(0o755)
     async def run(command, check=False, timeout=None):
         # only the host-side command answers: run in the executor container, ctr is missing and this check refuses
-        if command == image_flatten.containerd_plugins_command(image_flatten.containerd_address(config)):
+        if ".Containerd.Address" in command:
+            return Mock(exit_status=int(legacy), stdout="" if legacy else managed_socket or "")
+        if command == image_flatten.managed_containerd_socket_command():
+            return Mock(exit_status=0, stdout=managed_socket or "")
+        if command == image_flatten.containerd_plugins_command(managed_socket or image_flatten.containerd_address(config)):
             live = running_root or image_flatten.containerd_root(config)
             return Mock(exit_status=0 if live != "unavailable" else 1, stdout=_plugins(live))
         done = subprocess.run(["sh", "-c", command.replace("/usr/bin/docker", str(fake))], capture_output=True, text=True)
@@ -347,6 +352,58 @@ def test_containerd_root_comes_from_the_config_or_the_check_refuses(tmp_path, co
         config = config.format(same=tmp_path / "ctrd", other="/proc")
     rc = _same_disk_rc(tmp_path, driver_status=_STORE, config=config)
     assert (rc == 0) is expected
+
+
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_docker_managed_containerd_checks_the_running_store(tmp_path, available, legacy):
+    root = tmp_path / "managed"
+    if available:
+        _ctrd(root)
+    rc = _same_disk_rc(
+        tmp_path, driver_status=_STORE, config=None,
+        daemons="containerd\ncontainerd --config /var/run/docker/containerd/containerd.toml\n",
+        managed_socket="/custom/run/containerd/containerd.sock", running_root=str(root), legacy=legacy,
+    )
+    assert (rc == 0) is available
+
+
+def test_legacy_socket_lookup_only_returns_the_host_dockerd_child_listener(tmp_path):
+    (tmp_path / "10").mkdir()
+    (tmp_path / "10/comm").write_text("dockerd")
+    (tmp_path / "10/status").write_text("NSpid: 10\n")
+    for pid, ids in [(11, "11"), (12, "12 2")]:
+        proc = tmp_path / str(pid)
+        (proc / "fd").mkdir(parents=True)
+        (proc / "net").mkdir()
+        (proc / "comm").write_text("containerd")
+        (proc / "status").write_text(f"PPid: 10\nNSpid: {ids}\n")
+        (proc / "fd/3").symlink_to("socket:[42]")
+        (proc / "net/unix").write_text(
+            "0: 2 0 00010000 0001 01 42 /custom/containerd.sock\n"
+            "0: 2 0 00010000 0001 01 43 /other/containerd.sock\n"
+        )
+    script = shlex.split(image_flatten.managed_containerd_socket_command())[-1].replace("/proc/", "./")
+    assert subprocess.check_output(["sh", "-c", script], cwd=tmp_path, text=True) == "/custom/containerd.sock\n"
+    (tmp_path / "13").mkdir()
+    (tmp_path / "13/comm").write_text("dockerd")
+    (tmp_path / "13/status").write_text("NSpid: 13\n")
+    result = subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True)
+    assert result.returncode != 0 and not result.stdout
+
+
+@pytest.mark.parametrize("second_status, accepted", [("NSpid: 22 3", True), ("NSpid: 22", False), ("", False)])
+def test_containerd_count_excludes_only_known_nested_daemons(tmp_path, second_status, accepted):
+    # Run the helper's actual shell against a host daemon and a second daemon such as the DinD builder's.
+    for pid, status in [(11, "NSpid: 11"), (22, second_status)]:
+        proc = tmp_path / str(pid)
+        proc.mkdir()
+        (proc / "comm").write_text("containerd\n")
+        (proc / "status").write_text(status + "\n")
+        (proc / "cmdline").write_bytes(b"/usr/bin/containerd\x00")
+    script = shlex.split(image_flatten.containerd_daemons_command())[-1].replace("/proc/", "./")
+    result = subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True, text=True)
+    assert (result.returncode == 0 and image_flatten.containerd_daemon_reads_etc_config(result.stdout)) is accepted
 
 
 @pytest.mark.parametrize(

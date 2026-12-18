@@ -41,8 +41,11 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# What `/version` lists when the executor applies these rules itself; the validator then only reads them.
-RENTAL_EGRESS_CAPABILITY = "rental_egress/1"
+# What `/version` lists when the executor applies these rules itself; the validator then only reads them. /2: its
+# rules drop every METADATA_CIDRS range; an executor listing only /1 drops link-local alone, so the validator applies.
+RENTAL_EGRESS_CAPABILITY = "rental_egress/2"
+# Still listed by a /2 executor, so a validator not yet updated only reads its fuller set and never rewrites it smaller.
+RENTAL_EGRESS_CAPABILITY_V1 = "rental_egress/1"
 RENTAL_NETWORK_NAME = "lium-rentals"
 # marks a rental's own bridge (``lium-rentals-<pod>``): every one of them is in the rules, its pod started or not
 POD_NETWORK_LABEL = "io.lium.network"
@@ -71,6 +74,10 @@ HELPER_TIMEOUT_SECONDS = 90
 # RFC1918 is not blocked: multi-node clusters and provider LANs use private addresses.
 # The IPv4 link-local /16 that holds the cloud metadata address.
 LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
+# Every cloud metadata address a rental is kept off: link-local, and the two clouds whose metadata sits outside it
+# (Azure's wire server, also its DNS, so DNS stays open as for link-local; Alibaba's metadata). Every read-back
+# requires all of them: an executor whose helper predates these lists only RENTAL_EGRESS_CAPABILITY_V1 and is applied to.
+METADATA_CIDRS = (LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32")
 
 
 # Two chains used in turn: the new set is built in the idle one and swapped in, so there is no unguarded gap.
@@ -79,10 +86,11 @@ LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
 # ("is incompatible, use 'nft' tool"). Those chains are never read; only their DOCKER-USER jumps are detached
 # (OLD_CHAINS).
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
-# The same rules again, reached by FORWARD's own jump ahead of the host's rules that can let traffic through. A pair of
-# its own: a release that knows only CHAINS swaps and flushes those through DOCKER-USER, and must never flush the chain
-# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left.
-FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
+# A /1 executor still reconciles its own FORWARD pair and boot copy during rollout.
+FORWARD_CHAINS = ("LIUM-EGRESS-FWD2-A", "LIUM-EGRESS-FWD2-B")
+# An older executor may still apply its own pair. Retire that state only after its replacement is in force.
+_PREVIOUS_FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
+_PREVIOUS_FORWARD_BOOT = "/etc/lium/rental-egress-forward-boot.sh"
 # Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
 # swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule by ``ssh_count_step``
 COUNT_CHAIN = "LIUM-SSH-COUNT"
@@ -113,12 +121,9 @@ HOST_ROOT = "/proc/1/root"
 BOOT_SCRIPT = "/etc/lium/rental-egress-boot.sh"
 BOOT_DROPIN = "/etc/systemd/system/docker.service.d/lium-rental-egress.conf"
 BOOT_UNIT = "/etc/systemd/system/lium-rental-egress-boot.service"
-# A second copy of the same rules under names of its own, started after the first. A release that knows only CHAINS
-# rewrites the first copy with rules that have no FORWARD guard; no such release knows these names, so the FORWARD guard
-# still comes back after a reboot.
-BOOT_FORWARD_SCRIPT = "/etc/lium/rental-egress-forward-boot.sh"
-BOOT_FORWARD_DROPIN = "/etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf"
-BOOT_FORWARD_UNIT = "/etc/systemd/system/lium-rental-egress-forward-boot.service"
+BOOT_FORWARD_SCRIPT = "/etc/lium/rental-egress-forward-v2-boot.sh"
+BOOT_FORWARD_DROPIN = "/etc/systemd/system/docker.service.d/lium-rental-egress-forward-v2.conf"
+BOOT_FORWARD_UNIT = "/etc/systemd/system/lium-rental-egress-forward-v2-boot.service"
 FORWARD_COPY = " (FORWARD copy)"
 # Present from a Docker start whose boot copy has not put the rules back until the next apply, which reports it
 BOOT_LATE = "/etc/lium/rental-egress-boot-late"
@@ -236,7 +241,8 @@ _STEP_FUNCS = (
 
 
 def _steps(steps: list[tuple[str, str]]) -> list[str]:
-    return [_STEP_FUNCS] + [f"step {name}; {command}" for name, command in steps]
+    return [_STEP_FUNCS, *(f"step {name}; {command}" for name, command in steps)]
+
 
 
 # Detach the old releases' jumps (never read or flush their chains: another iptables build may have written them). One
@@ -355,9 +361,9 @@ _UNREAD = "# unread"
 PROTOCOLS = ("tcp", "udp")
 
 
-def drop_rule(iface: str, proto: str) -> str:
-    """One rule of the set: ``proto`` from bridge ``iface`` to link-local, other than DNS, is dropped."""
-    return f"-i {iface} -d {LINK_LOCAL_CIDR} -p {proto} ! --dport 53 -j DROP"
+def drop_rule(iface: str, proto: str, cidr: str = LINK_LOCAL_CIDR) -> str:
+    """One rule of the set: ``proto`` from bridge ``iface`` to ``cidr``, other than DNS, is dropped."""
+    return f"-i {iface} -d {cidr} -p {proto} ! --dport 53 -j DROP"
 
 
 def ssh_count_rules(bridge: str) -> tuple[str, str]:
@@ -373,37 +379,58 @@ def ssh_count_step(bridges: list[str]) -> str:
     just put first, so the read never finds it ahead of our drops. Measurement only: a failure is reported on stdout
     and never fails the apply."""
     # 1 is "no such rule": any other failed check adds nothing, since a second copy would count those bytes twice
-    def ensure(chain: str, rule: str, add: str) -> str:
+    def ensure(chain: str, rule: str, add: str, label: str) -> str:
         return (
             f"$IPT -C {chain} {rule} 2>/dev/null; RC=$?; [ $RC -eq 0 ] || {{ [ $RC -eq 1 ] && $IPT {add} {rule}; }} || "
-            f'echo "{COUNT_FAILED}: {rule}"'
+            f'echo "{COUNT_FAILED}: {label}"'
         )
 
+    # Pass each counter rule as arguments once. Repeating the check, append and diagnostic
+    # per rule can push the nested helper command over the kernel's single-argument limit.
+    counter = ensure(COUNT_CHAIN, '"$@"', f"-A {COUNT_CHAIN}", "$*")
+    rx, tx = ssh_count_rules('"$COUNT_BRIDGE"')
+    jump = f"-j {COUNT_CHAIN}"
     keep = "".join(f"*' {r} '*) continue ;; " for b in bridges for r in ssh_count_rules(b))
     return "; ".join(
         [
             f"$IPT -N {COUNT_CHAIN} 2>/dev/null",
-            ensure("DOCKER-USER", f"-j {COUNT_CHAIN}", "-I DOCKER-USER 2"),
+            ensure("DOCKER-USER", jump, "-I DOCKER-USER 2", jump),
+            f"ensure_count() {{ {counter}; }}",
             f"if L=$($IPT -S {COUNT_CHAIN} 2>/dev/null); then printf '%s\\n' \"$L\" | while read -r OP C RULE; do "
             f'[ "$OP" = -A ] || continue; case " $RULE " in {keep}esac; '
             f'$IPT -D {COUNT_CHAIN} $RULE || echo "{COUNT_FAILED}: $RULE"; done; '
             f'else echo "{COUNT_FAILED}: chain not listed"; fi',
-            *(ensure(COUNT_CHAIN, r, f"-A {COUNT_CHAIN}") for b in bridges for r in ssh_count_rules(b)),
+            f"for COUNT_BRIDGE in {shlex.join(bridges)}; do ensure_count {rx}; ensure_count {tx}; done",
         ]
     )
 
 
-def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
+def _bridge_drops(iface: str, forward_only: bool) -> str:
+    chains = ("$FNEW",) if forward_only else ("$NEW", "$FNEW")
+    return " && ".join(
+        f"$IPT -A {chain} {drop_rule(iface, proto, cidr)}"
+        for cidr in METADATA_CIDRS
+        for proto in PROTOCOLS
+        for chain in chains
+    ) + " || fail"
+
+
+def _drop_steps(
+    bridge: str | None, legacy_bridges: list[str], forward_only: bool = False, *,
+    forward_chains: tuple[str, str] = FORWARD_CHAINS,
+    primary_installed: bool = False,
+) -> list[tuple[str, str]]:
     """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
     its own drops only. It never jumps to DOCKER-USER, whose rules ahead of ours a provider may set to accept, nor to
     CHAINS: a release that knows only CHAINS deletes them in its cleanup, and iptables refuses to delete a chain another
     one still jumps to."""
     a, b = CHAINS
-    fa, fb = FORWARD_CHAINS
+    fa, fb = forward_chains
+    forward_ours = _first_ours("FWD", forward_chains)
     # a FORWARD that cannot be listed still answers whether each chain is jumped to: the rebuilt one is the chain
     # nothing jumps to, never a guess that could be the one in force; an unanswered check rebuilds neither
     pick_forward = (
-        f'{_READ_FORWARD}; if [ -n "$FWD" ]; then FACTIVE=$({_FORWARD_OURS}); else '
+        f'{_READ_FORWARD}; if [ -n "$FWD" ]; then FACTIVE=$({forward_ours}); else '
         f"$IPT -C FORWARD -j {fa} 2>/dev/null; RA=$?; $IPT -C FORWARD -j {fb} 2>/dev/null; RB=$?; "
         f'case "$RA$RB" in 01) FACTIVE={fa} ;; 10) FACTIVE={fb} ;; 11) FACTIVE= ;; '
         f'*) fail "FORWARD not readable: chain in force unknown" ;; esac; fi; '
@@ -433,14 +460,26 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
             ("unhook-new", f"{_unhook('DOCKER-USER', '$NEW')}; {_unhook('FORWARD', '$FNEW')}"),
             ("flush-new", "$IPT -F $NEW || fail; $IPT -F $FNEW || fail"),
         ]
-    chains = ("$FNEW",) if forward_only else ("$NEW", "$FNEW")
-    for match in dict.fromkeys(([bridge] if bridge else []) + legacy_bridges):
-        for proto in PROTOCOLS:
-            for chain in chains:
-                steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
+    bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy_bridges))
+    if bridges:
+        steps.append(("rule", f"for BR in {shlex.join(bridges)}; do {_bridge_drops('$BR', forward_only)}; done"))
     if forward_only:
+        # The compatibility jump follows the independent guard installed immediately above it.
+        jump = _FORWARD_JUMP
+        if primary_installed:
+            # Inline apply just installed the primary even when FORWARD cannot be listed.
+            jump = f'{_FORWARD_AT}; $IPT -I FORWARD "$((AT + 1))" -j $FNEW || fail "compatibility jump not inserted"'
+        elif forward_chains == _PREVIOUS_FORWARD_CHAINS:
+            # On boot the primary copy may not have run yet. Never skip a provider rule.
+            a, b = FORWARD_CHAINS
+            jump = (
+                f"{_FORWARD_AT}; "
+                """if printf '%s\\n' "$FWD" | awk -v at="$AT" '$1=="-A" && ++n==at && NF==4 && $3=="-j" """
+                f"""&& ($4=="{a}" || $4=="{b}") {{ found=1 }} END {{ exit !found }}'; then AT=$((AT + 1)); fi; """
+                '$IPT -I FORWARD "$AT" -j $FNEW || fail "compatibility jump not inserted"'
+            )
         return steps + [
-            ("forward-jump", _FORWARD_JUMP),
+            ("forward-jump", jump),
             ("unhook-old", "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done"),
             ("flush-old", "$IPT -F $FOLD || fail"),
         ]
@@ -477,22 +516,48 @@ def link_local_drop_script(
     # host. The mark next to the script stays from the start until they apply, so a late or timed-out copy is reported
     late = '"${0%/*}/' + BOOT_LATE.rsplit("/", 1)[1] + '"'
 
-    def boot(boot_lines: list[str]) -> str:
-        return (
+    def boot(forward_only: bool, chains: tuple[str, str] = FORWARD_CHAINS) -> str:
+        # Write literal per-bridge rules for existing boot readers. Expand on the host so
+        # neither copy puts the whole inventory times the rule set into one argument.
+        steps = _drop_steps(bridge, legacy_bridges, forward_only, forward_chains=chains)
+        boot_lines = _steps([(name, "@DROPS@" if name == "rule" else cmd) for name, cmd in steps])
+        script = (
             f"{{ : > {late}; }} 2>/dev/null; E=$(( $(date +%s) + ${{LIUM_EGRESS_BOOT_WAIT:-{BOOT_WAIT_SECONDS}}} )); "
             "until ( " + "; ".join(["HOST_NS=", *boot_lines, "exit 0"]) + ' ); do [ "$(date +%s)" -lt "$E" ] || '
             f"exit 1; sleep 1; done; rm -f {late}; exit 0"
         )
 
+        before, marker, after = script.partition("@DROPS@; ")
+        if not marker:
+            return f"printf '%s\\n' {shlex.quote(script)}"
+        bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy_bridges))
+        template = shlex.quote(_bridge_drops("%s", forward_only) + "; ")
+        # One argument per placeholder, for each bridge in the inventory.
+        args = " ".join(['"$BR"'] * template.count("%s"))
+        return (
+            f"( printf '%s' {shlex.quote(before)} && "
+            f"for BR in {shlex.join(bridges)}; do printf {template} {args} || exit 1; done && "
+            f"printf '%s\\n' {shlex.quote(after)} )"
+        )
+
     # the FORWARD copy rebuilds FORWARD's pair only: a release that knows only CHAINS may rewrite the first copy with
     # newer bridges since, which this copy must never replace with its own older set
-    boots = (boot(lines), boot(_steps(_drop_steps(bridge, legacy_bridges, forward_only=True))))
+    boots = (boot(False), boot(True), boot(True, _PREVIOUS_FORWARD_CHAINS))
     mark = shlex.quote(host_root + BOOT_LATE)
     return "; ".join(
         [
             *lines,
             f"step boot-late; if [ -f {mark} ]; then echo '{BOOT_LATE_LINE}'; rm -f {mark}; fi",
             f"step boot-restore; {_boot_restore(boots, host_root)}",
+            # Older validators only inspect the original pair. Reconcile it with current
+            # bridges after the independent v2 guard is live, including removal of stale drops.
+            *(
+                f"step {name}; {cmd}"
+                for name, cmd in _drop_steps(
+                    bridge, legacy_bridges, True, forward_chains=_PREVIOUS_FORWARD_CHAINS, primary_installed=True
+                )
+                if name not in ("probe", "docker-user")
+            ),
             # after the boot copy, and not in it: counters need no restore before dockerd, the next apply adds them
             *([f"step ssh-count; {ssh_count_step(counted)}"] if counted is not None else []),
             "exit 0",
@@ -526,18 +591,36 @@ def _boot_restore(boots: tuple[str, ...], host_root: str) -> str:
     """Install each of ``boots`` as its copy in ``BOOT_COPIES``: a unit of its own that ``docker.service`` requires and
     starts after; daemon-reload when a file is new or systemd has not loaded it yet. Nothing of Docker's own start
     settings is changed."""
-    installs = "; ".join(_boot_install(boot, host_root, i) for i, boot in enumerate(boots))
+    installs = "; ".join(_boot_install(boot, host_root, i) for i, boot in enumerate(boots[:-1]))
+    # A compatibility unit runs last and must only rebuild its own pair.
+    compatibility = _boot_install(boots[-1], host_root, len(BOOT_COPIES))
     # one reload for every copy that changed or is not loaded yet
     reload = (
         'if [ -n "$RELOAD" ] && ! $HOST_NS systemctl daemon-reload; then '
         "echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
     )
-    return f"{_systemd_docker(host_root)}RELOAD=; {installs}; {reload}; fi"
+    return (
+        f"{_systemd_docker(host_root)}RELOAD=; FORWARD_WRITTEN=; {installs}; "
+        f'if [ -n "$FORWARD_WRITTEN" ]; then {compatibility}; fi; {reload}; fi'
+    )
 
 
 def _boot_install(boot: str, host_root: str, i: int) -> str:
-    path, unit_path, dropin_path, what = BOOT_COPIES[i]
-    script, dropin, own = (shlex.quote(host_root + p) for p in (path, dropin_path, unit_path))
+    if i == len(BOOT_COPIES):
+        path = _PREVIOUS_FORWARD_BOOT
+        unit_path = "/etc/systemd/system/lium-rental-egress-forward-boot.service"
+        dropin_path = "/etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf"
+        what = " (compatibility copy)"
+    else:
+        path, unit_path, dropin_path, what = BOOT_COPIES[i]
+    # Refresh the older reader whenever the forward script was replaced,
+    # even if another script or systemd file failed to install.
+    mark_written = " && FORWARD_WRITTEN=1" if path == BOOT_FORWARD_SCRIPT else ""
+    # Bind repeated paths once to keep the 32-bridge helper within the kernel argument limit.
+    paths = f"BS={shlex.quote(host_root + path)} BD={shlex.quote(host_root + dropin_path)} BU={shlex.quote(host_root + unit_path)}"
+    script, dropin, own = '"$BS"', '"$BD"', '"$BU"'
+    # A previous installer can leave a directory at the old script's .tmp path.
+    staged = f"{script}.tmp" if i < len(BOOT_COPIES) else f"{script}.tmp.$$"
     dirs = " ".join(shlex.quote(host_root + p.rsplit("/", 1)[0]) for p in (path, dropin_path))
     name = unit_path.rsplit("/", 1)[1]
     after = "".join(f" {BOOT_COPIES[j][1].rsplit('/', 1)[1]}" for j in range(i))
@@ -557,8 +640,8 @@ def _boot_install(boot: str, host_root: str, i: int) -> str:
     # reported here; a pod start refuses on it (apply_rules with a required network), so no pod Docker would
     # restart at boot is started without the boot copy
     return (
-        f"if ! mkdir -p {dirs}; then echo 'boot restore not installed: directories not created{what}'; "
-        f"elif ! {{ printf '%s\\n' {shlex.quote(boot)} > {script}.tmp && mv -f {script}.tmp {script}; }}; then "
+        f"{paths}; if ! mkdir -p {dirs}; then echo 'boot restore not installed: directories not created{what}'; "
+        f"elif ! {{ {boot} > {staged} && mv -f {staged} {script}{mark_written}; }}; then "
         f"echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif ! {{ printf {unit} > {own}.tmp && printf {hook} > {dropin}.tmp; }}; then "
         f"echo 'boot restore not installed: drop-in not written{what}'; "
@@ -586,30 +669,58 @@ def _boot_read(bridges: list[str], host_root: str, i: int) -> str:
     script, dropin, own = (shlex.quote(host_root + p) for p in (path, dropin_path, unit_path))
     name = unit_path.rsplit("/", 1)[1]
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
-    # the FORWARD copy's drop as its script appends it to the FORWARD chain
-    held = "{}" if not what else "$FNEW {}"
-    lacks = "; ".join(
-        f"grep -qF -- {shlex.quote(held.format(drop_rule(bridge, proto)))} {script} || "
-        f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge}{what}')}"
-        for bridge in bridges
+    # Expand only the bridge name. The FORWARD script contains the literal shell variable $FNEW.
+    prefix = "'$FNEW '" if what else ""
+    checks = "; ".join(
+        f'grep -qF -- {prefix}"{drop_rule("$BOOT_BRIDGE", proto, cidr)}" {script} || '
+        f'echo "boot restore not installed: boot rules lack the {proto} drop of $BOOT_BRIDGE to {cidr}{what}"'
+        for cidr in METADATA_CIDRS
         for proto in PROTOCOLS
     )
+    # The helper travels as one argument, so emit the checks once per copy.
+    lacks = f"for BOOT_BRIDGE in {shlex.join(bridges)}; do {checks}; done" if bridges else ":"
     return (
         f"if [ ! -f {script} ]; then echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif [ ! -f {own} ] || [ ! -f {dropin} ]; then echo 'boot restore not installed: drop-in not written{what}'; "
         f'elif ! R=$({need} {name} 2>/dev/null) || [ "$R" != no ] || ! R=$({need} docker.service 2>/dev/null) || '
         f"[ \"$R\" != no ]; then echo 'boot restore not installed: docker.service drop-in not loaded{what}'; "
-        f"else {lacks or ':'}; fi"
+        f"else {lacks}; fi"
     )
 
 
 def _boot_clear(host_root: str) -> str:
     """Replace an installed boot copy with a no-op: the drop-in keeps naming it, and a Docker start never brings back
     the rules of a rental that has ended."""
+    paths = [copy[0] for copy in BOOT_COPIES] + [_PREVIOUS_FORWARD_BOOT]
     return f"rm -f {shlex.quote(host_root + BOOT_LATE)}; " + "; ".join(
+        _retire_boot_script(host_root + path) for path in paths
+    )
+
+
+def _remove_chain_steps(chains: tuple[str, ...]) -> list[tuple[str, str]]:
+    steps = []
+    for chain in chains:
+        # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself. Some
+        # builds list a missing chain with another error: a chain that can then be created did not exist (it is removed
+        # again); one that cannot is a real failed read.
+        steps.append((
+            f"remove-{chain}",
+            f"if ERR=$($IPT -n -L {chain} 2>&1 >/dev/null); then "
+            f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; "
+            f"if $IPT -C $C -j {chain} 2>/dev/null; then echo 'jump to {chain} not removed' >&2; exit 4; fi; done; "
+            f"$IPT -F {chain} || fail; $IPT -X {chain} || fail; "
+            'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; '
+            f'*) if $IPT -N {chain} 2>/dev/null; then $IPT -X {chain} || fail; '
+            'else echo "$ERR" >&2; exit 4; fi;; esac; fi'
+        ))
+    return steps
+
+
+def _retire_boot_script(path: str) -> str:
+    script = shlex.quote(path)
+    return (
         f"if [ -f {script} ]; then printf 'exit 0\\n' > {script}.tmp && mv -f {script}.tmp {script} || "
         "{ echo 'boot rules not cleared' >&2; exit 4; }; fi"
-        for script in (shlex.quote(host_root + copy[0]) for copy in BOOT_COPIES)
     )
 
 
@@ -629,20 +740,7 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
         ),
     ]
     # FORWARD's pair first: its jump goes ahead of the host's rules, so it must not outlive DOCKER-USER's drops
-    for chain in FORWARD_CHAINS + CHAINS:
-        # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself. Some
-        # builds list a missing chain with another error: a chain that can then be created did not exist (it is removed
-        # again); one that cannot is a real failed read.
-        steps.append((
-            f"remove-{chain}",
-            f"if ERR=$($IPT -n -L {chain} 2>&1 >/dev/null); then "
-            f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; "
-            f"if $IPT -C $C -j {chain} 2>/dev/null; then echo 'jump to {chain} not removed' >&2; exit 4; fi; done; "
-            f"$IPT -F {chain} || fail; $IPT -X {chain} || fail; "
-            f'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; '
-            f'*) if $IPT -N {chain} 2>/dev/null; then $IPT -X {chain} || fail; '
-            f'else echo "$ERR" >&2; exit 4; fi;; esac; fi'
-        ))
+    steps.extend(_remove_chain_steps(FORWARD_CHAINS + _PREVIOUS_FORWARD_CHAINS + CHAINS))
     # the counting chain goes with them; one iptables cannot list is left (measurement only, never an error here)
     steps.append((
         "remove-count",
@@ -815,6 +913,12 @@ def _mark_needed(value: str) -> bool:
 _DROPPED_PROTOCOLS = ("tcp", "udp", "6", "17", "all", "0")
 
 
+def _overlaps_metadata(value: str) -> bool:
+    """Whether the address or range ``value`` overlaps any range our drops drop (ValueError when unparsable)."""
+    net = ipaddress.ip_network(value, strict=False)
+    return any(net.overlaps(ipaddress.ip_network(cidr)) for cidr in METADATA_CIDRS)
+
+
 def _matches(tokens: list[str], bridge: str, out_devs: frozenset[str] | None = None, marked: bool = True) -> bool:
     """Whether a rule's conditions can match traffic our drops for ``bridge`` drop (tcp or udp in from ``bridge`` to
     link-local, other than DNS). Each of these keeps it off that traffic: another in-interface; an out-interface no
@@ -848,7 +952,7 @@ def _matches(tokens: list[str], bridge: str, out_devs: frozenset[str] | None = N
             return False
         if token == "-d":
             try:
-                if not ipaddress.ip_network(value, strict=False).overlaps(ipaddress.ip_network(LINK_LOCAL_CIDR)):
+                if not _overlaps_metadata(value):
                     return False
             except (TypeError, ValueError):  # an IPv6 or unparsable address: taken as able to match
                 pass
@@ -891,9 +995,7 @@ def _route_devs(routes: str) -> frozenset[str]:
         if not line[0].isspace() and tokens[0] != "nexthop":  # a multipath route's next hops are lines of their own
             dst = tokens[1] if tokens[0] in _ROUTE_TYPES and len(tokens) > 1 else tokens[0]
             try:
-                covers = dst == "default" or ipaddress.ip_network(dst, strict=False).overlaps(
-                    ipaddress.ip_network(LINK_LOCAL_CIDR)
-                )
+                covers = dst == "default" or _overlaps_metadata(dst)
             except ValueError:
                 covers = True  # unparsable: taken as covering
         if covers and "dev" in tokens[:-1]:
@@ -1008,7 +1110,12 @@ def _present_drops(chain: str) -> set:
             chunks = _chunks(tokens[2:])
             if chunks is not None:
                 present.add(chunks)
-    return present
+    return {
+        rule
+        for rule in present
+        if f"-d {LINK_LOCAL_CIDR}" in rule
+        and all((rule - {f"-d {LINK_LOCAL_CIDR}"} | {f"-d {cidr}"}) in present for cidr in METADATA_CIDRS)
+    }
 
 
 async def inventory(

@@ -19,6 +19,7 @@ from payload_models.payloads import (
     FailedContainerErrorCodes,
     FailedContainerRequest,
 )
+from core.config import settings
 from services.docker_service import _node_left_delete_command, inflight_creates
 
 from tests.test_delete_drops_dirty_volume import _delete, _delete_payload, _wire_delete
@@ -284,19 +285,18 @@ async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_ke
     # checked right before each removal: a create registering while the delete awaits keeps what it builds
     tracked = inflight_creates.track("pod-1", ("miner-b", "replacement-executor"))
     ran: list[str] = []
+    async def finish():
+        if registers_after == 1 and len(ran) == 1:
+            tracked.__enter__()
+        return _make_ssh_command_result(exit_status=0)
 
-    async def run(command: str, check: bool = False):
+    async def open_channel(command: str):
         ran.append(command)
+        return MagicMock(wait=finish)
 
-    ssh_client = MagicMock(run=run)
+    ssh_client = MagicMock(create_process=open_channel)
     if registers_after == 0:
         tracked.__enter__()
-    else:
-        async def registers_after_first(command: str, check: bool = False):
-            ran.append(command)
-            tracked.__enter__()
-
-        ssh_client.run = registers_after_first
     try:
         await docker_service._cleanup_custom_build_artifacts(
             ssh_client=ssh_client, pod_id="pod-1", default_extra={}, unless_create_runs=True
@@ -306,9 +306,24 @@ async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_ke
 
     assert len(ran) == registers_after
     await docker_service._cleanup_custom_build_artifacts(
-        ssh_client=MagicMock(run=run), pod_id="pod-1", default_extra={}, unless_create_runs=True
+        ssh_client=ssh_client, pod_id="pod-1", default_extra={}, unless_create_runs=True
     )
     assert len(ran) == registers_after + 2  # no create: both go
+    bound = int(settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS)
+    assert all(0 < int(cmd.split()[3]) <= bound // 2 for cmd in ran)
+    assert "docker image rm" in ran[-2] and "/usr/bin/rm -rf" in ran[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", [0, 1])
+async def test_build_cleanup_closes_timed_out_channel_before_returning(docker_service, stalled):
+    success = _make_ssh_command_result(exit_status=0)
+    processes = [MagicMock(wait=AsyncMock(return_value=success), wait_closed=AsyncMock()) for _ in range(3)]
+    processes[stalled].wait.side_effect = TimeoutError
+    ssh = MagicMock(create_process=AsyncMock(side_effect=processes))
+    await docker_service._cleanup_custom_build_artifacts(ssh, "pod-1", {})
+    processes[stalled].close.assert_called_once_with()
+    processes[stalled].wait_closed.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -317,13 +332,14 @@ async def test_a_create_the_delete_cancelled_never_keeps_the_build_artifacts(doc
     executor = ("miner-a", "executor-a")
     ran: list[str] = []
 
-    async def run(command: str, check: bool = False):
+    async def open_channel(command: str):
         ran.append(command)
+        return MagicMock(wait=AsyncMock(return_value=_make_ssh_command_result(exit_status=0)))
 
     with inflight_creates.track("pod-1", executor):
         assert inflight_creates.cancel("pod-1", executor)
         await docker_service._cleanup_custom_build_artifacts(
-            ssh_client=MagicMock(run=run), pod_id="pod-1", default_extra={}, unless_create_runs=True
+            ssh_client=MagicMock(create_process=open_channel), pod_id="pod-1", default_extra={}, unless_create_runs=True
         )
 
     assert len(ran) == 2

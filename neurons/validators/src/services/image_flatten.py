@@ -18,7 +18,6 @@ import tomllib
 from dataclasses import dataclass
 
 import asyncssh
-
 from core.docker_utils import ALPINE_HELPER_IMAGE, df_command, parse_df_available_bytes
 
 FLATTENED_IMAGE_REPO = "lium-flattened"
@@ -365,7 +364,7 @@ async def node_starts_many_layers(ssh_client: asyncssh.SSHClientConnection) -> b
     )
 
 
-def _copy_bytes(size: int, driver: str) -> int:
+def image_copy_bytes(size: int, driver: str) -> int:
     """The disk a new one-layer copy of an image of `size` writes on the storage `driver`, before the margin. On the
     containerd store (any driver but overlay2) the import stores a compressed blob and unpacks a snapshot, so twice
     Size: a snapshots-only image (compressed blobs gone) passes the store checks with Size ~ its unpacked data."""
@@ -384,7 +383,7 @@ class ImageDiskFacts:
 async def flatten_copy_bytes(
     ssh_client: asyncssh.SSHClientConnection, image: str, facts: ImageDiskFacts | None = None
 ) -> int | None:
-    """The disk a one-layer copy of the local `image` would take (`_copy_bytes` plus FLATTEN_DISK_MARGIN_BYTES), for
+    """The disk a one-layer copy of the local `image` would take (`image_copy_bytes` plus FLATTEN_DISK_MARGIN_BYTES), for
     the sizing to keep free; None when the image has too few layers to need one, the node starts it as is
     (`node_starts_many_layers`), its copy is already on the
     node (a flatten reuses it, writing nothing), or it cannot be inspected. Raises FlattenSizeUnreadable when a
@@ -424,7 +423,7 @@ async def flatten_copy_bytes(
         raise FlattenSizeUnreadable(f"the size on disk of {image!r} on storage driver {driver!r} is unreadable")
     if facts is not None:
         facts.size_bytes = size
-    return _copy_bytes(size, driver) + FLATTEN_DISK_MARGIN_BYTES
+    return image_copy_bytes(size, driver) + FLATTEN_DISK_MARGIN_BYTES
 
 
 _CONTAINERD_DEFAULT_ROOT = "/var/lib/containerd"
@@ -472,9 +471,18 @@ def containerd_root(config: str | None) -> str | None:
 
 
 def containerd_daemons_command() -> str:
-    """Prints the arguments of every process named containerd on the node, one process per line."""
-    each = 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue; ' \
-        'tr "\\0" " " < "$p/cmdline" && echo; done'
+    """List host PID namespace daemons only. The DinD builder runs its own nested containerd."""
+    # With --pid=host, NSpid lists one ID for a host process and more for a nested process.
+    # Refuse the check if a candidate's namespace depth or arguments cannot be read.
+    each = r"""
+for p in /proc/[0-9]*; do
+    [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue
+    depth=$(awk '/^NSpid:/ {print NF - 1}' "$p/status") || exit 1
+    [ "$depth" -ge 1 ] || exit 1
+    [ "$depth" -eq 1 ] || continue
+    tr "\0" " " < "$p/cmdline" || exit 1
+    echo
+done"""
     return f"/usr/bin/docker run --rm --pid=host {ALPINE_HELPER_IMAGE} sh -c {shlex.quote(each)}"
 
 
@@ -496,6 +504,32 @@ def containerd_address(config: str | None) -> str | None:
         return None
     address = grpc.get("address") or _CONTAINERD_DEFAULT_ADDRESS if isinstance(grpc, dict) else None
     return address if isinstance(address, str) and address.startswith("/") else None
+
+
+def managed_containerd_socket_command() -> str:
+    """Older Docker info lacks Containerd.Address. Find the host dockerd child's listening socket."""
+    script = r"""
+dockerd=
+for p in /proc/[0-9]*; do
+    [ "$(cat "$p/comm" 2>/dev/null)" = dockerd ] || continue
+    depth=$(awk '/^NSpid:/ {print NF - 1}' "$p/status") || exit 1
+    [ "$depth" -ge 1 ] || exit 1
+    [ "$depth" -eq 1 ] || continue
+    [ -z "$dockerd" ] || exit 1
+    dockerd=${p##*/}
+done
+[ -n "$dockerd" ] || exit 1
+for p in /proc/[0-9]*; do
+    [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue
+    awk '/^NSpid:/ {host=(NF==2)} END {exit !host}' "$p/status" || continue
+    [ "$(awk '/^PPid:/ {print $2}' "$p/status")" = "$dockerd" ] || continue
+    for fd in "$p"/fd/*; do
+        link=$(readlink "$fd") || continue
+        case "$link" in socket:*) echo "$link";; esac
+    done | awk 'NR==FNR && FILENAME=="-" {owned[$1]=1; next}
+        $4=="00010000" && owned["socket:[" $7 "]"] && $8 ~ /\/containerd\.sock$/ {print $8}' - "$p/net/unix"
+done"""
+    return f"{HOST_NSENTER}sh -c {shlex.quote(script)}"
 
 
 def containerd_plugins_command(address: str) -> str:
@@ -534,7 +568,7 @@ _CONTAINERD_CONFIG_ARGS = ([], ["--config", "/etc/containerd/config.toml"], ["-c
 
 
 def containerd_daemon_reads_etc_config(daemons: str) -> bool:
-    """The node runs exactly one containerd and it takes its root from /etc/containerd/config.toml: no
+    """The host PID namespace has exactly one containerd and it takes its root from /etc/containerd/config.toml: no
     --root, no other --config. A second containerd (e.g. one dockerd started itself) or any other flag
     leaves the daemon serving Docker or its root unknown."""
     lines = [line.split() for line in daemons.splitlines() if line.strip()]
@@ -624,25 +658,55 @@ async def containerd_store_refusal(ssh_client: asyncssh.SSHClientConnection) -> 
     which of those could not be confirmed. Refused whenever either cannot be determined, so a flatten never measures
     the wrong disk (`image_disk_bytes` reads what the image holds on it)."""
     daemons = await ssh_client.run(containerd_daemons_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
-    if daemons.exit_status != 0 or not containerd_daemon_reads_etc_config(str(daemons.stdout)):
-        return "not exactly one containerd reading /etc/containerd/config.toml"
-    read = await ssh_client.run(containerd_config_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
-    if read.exit_status not in (0, _CONTAINERD_NO_CONFIG_EXIT):
-        return f"containerd config unreadable (exit {read.exit_status})"
-    config = str(read.stdout) if read.exit_status == 0 else None
-    root, address = containerd_root(config), containerd_address(config)
-    if root is None or address is None:
-        return "containerd root or socket not determinable from its config"
-    # a config rewritten since the daemon started names a root it does not use
+    if daemons.exit_status != 0:
+        return "containerd daemon lookup failed"
+    if containerd_daemon_reads_etc_config(str(daemons.stdout)):
+        read = await ssh_client.run(containerd_config_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
+        if read.exit_status not in (0, _CONTAINERD_NO_CONFIG_EXIT):
+            return f"containerd config unreadable (exit {read.exit_status})"
+        config = str(read.stdout) if read.exit_status == 0 else None
+        root, address = containerd_root(config), containerd_address(config)
+        if root is None or address is None:
+            return "containerd root or socket not determinable from its config"
+    else:
+        # Docker can start its own containerd beside the system one. Ask dockerd which socket it uses.
+        socket = await ssh_client.run(
+            "/usr/bin/docker info --format '{{.Containerd.Address}}'", check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
+        )
+        if socket.exit_status != 0 or str(socket.stdout).strip() in ("", "<no value>"):
+            socket = await ssh_client.run(
+                managed_containerd_socket_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
+            )
+        address = str(socket.stdout).strip()
+        # A custom exec-root changes the prefix. Never guess between listeners or dial a remote address.
+        if socket.exit_status != 0 or not re.fullmatch(r"/[^\s]*containerd\.sock", address):
+            return "Docker-managed containerd socket not confirmed"
+        root = None
     plugins = await ssh_client.run(
         containerd_plugins_command(address), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
     )
+    if root is None:
+        # Both live plugins must agree before we measure their actual directories.
+        content = containerd_running_roots(str(plugins.stdout)).get("io.containerd.content.v1.content", "")
+        root = content.removesuffix("/io.containerd.content.v1.content")
+        if not root.startswith("/") or root == content:
+            return "running containerd content root unknown"
     if plugins.exit_status != 0 or not containerd_runs_on_root(str(plugins.stdout), root):
         return f"running containerd plugins not under {root} (exit {plugins.exit_status})"
     same = await ssh_client.run(
         same_filesystem_as_data_root_command(root), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
     )
     return None if same.exit_status == 0 else f"containerd root {root} is not on Docker's data-root filesystem"
+
+
+async def image_store_refusal(ssh_client: asyncssh.SSHClientConnection, driver: str) -> str | None:
+    """None when images on storage driver `driver` land on Docker's data-root filesystem, the one a disk check
+    measures; else why not. The containerd store reports its snapshotter (e.g. overlayfs) and keeps images outside
+    DockerRootDir, so it passes only where containerd_store_refusal confirms its root is on that filesystem."""
+    if driver == "overlay2":
+        return None
+    # only the overlayfs snapshotter's directory is checked; any other snapshotter writes where nothing measures
+    return await containerd_store_refusal(ssh_client) if driver == "overlayfs" else "not the overlayfs snapshotter"
 
 
 async def flatten_image_on_host(
@@ -667,16 +731,9 @@ async def flatten_image_on_host(
     driver = await ssh_client.run(
         "/usr/bin/docker info --format '{{.Driver}}'", check=True, timeout=_DOCKER_READ_TIMEOUT_SECONDS
     )
-    # the containerd store reports its snapshotter (e.g. overlayfs) and keeps images outside DockerRootDir
-    if str(driver.stdout).strip() != "overlay2":
-        # only the overlayfs snapshotter's directory is checked; any other snapshotter writes where nothing measures
-        refusal = (
-            await containerd_store_refusal(ssh_client)
-            if str(driver.stdout).strip() == "overlayfs"
-            else "not the overlayfs snapshotter"
-        )
-        if refusal:
-            raise RuntimeError(f"not flattening on storage driver {str(driver.stdout).strip()!r}: {refusal}")
+    refusal = await image_store_refusal(ssh_client, str(driver.stdout).strip())
+    if refusal:
+        raise RuntimeError(f"not flattening on storage driver {str(driver.stdout).strip()!r}: {refusal}")
     inspect = await ssh_client.run(
         f"/usr/bin/docker image inspect --format '{{{{json .}}}}' {shlex.quote(image)}",
         check=True,
@@ -697,7 +754,7 @@ async def flatten_image_on_host(
     size = await image_disk_bytes(ssh_client, info["Id"], int(info.get("Size") or 0), driver_name)
     if size is None:
         raise RuntimeError(f"not flattening on storage driver {driver_name!r}: the image's size on disk is unreadable")
-    need_bytes = _copy_bytes(size, driver_name) + fixed
+    need_bytes = image_copy_bytes(size, driver_name) + fixed
     command = _flatten_command(
         info["Id"],
         tag,
