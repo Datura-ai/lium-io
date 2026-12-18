@@ -771,7 +771,8 @@ async def test_pending_without_a_prefetch_document_says_only_the_time_bound_appl
 
 
 @pytest.mark.asyncio
-async def test_not_cached_with_no_named_cause_names_the_image_to_pull(context_factory, monkeypatch):
+async def test_not_cached_with_no_named_cause_names_the_image_to_pull(context_factory, monkeypatch, live_digest):
+    live_digest["digest"] = None
     doc = _prefetch_doc(
         first_sweep_ok_at="2026-09-20T10:00:00Z", pull_error=None, last_outcome="sweep_ok"
     )
@@ -1753,3 +1754,28 @@ async def test_a_failed_pull_of_a_newer_digest_reads_the_registry_and_gets_the_w
     assert result.passed is True
     assert result.event.reason_code == Msg.UPDATE_PENDING.reason
     assert result.event.what_we_saw["backend_digest"] == "sha256:ccc"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_of_a_newer_read_keeps_the_open_window(context_factory, monkeypatch, live_digest):
+    redis = _fake_redis_service()
+    await redis.target_current_since(_IMAGE_REF, f"{_IMAGE_REF}@{_IMAGE_DIGEST}", time.time() - 60, 3600, observed_at=90.0)
+    monkeypatch.setattr(redis, "target_current_since", AsyncMock(side_effect=ConnectionError("redis write failed")))
+
+    result = await CachedTemplateVerificationCheck().run(_republish_ctx(context_factory, redis, _prefetch_doc(**_ESTABLISHED)))
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.UPDATE_PENDING.reason
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pull_of_a_newer_digest_reads_the_registry_without_a_snapshot_digest(context_factory, live_digest):
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    live_digest["digest"] = "sha256:ccc"
+    doc = _prefetch_doc(first_sweep_ok_at="2026-09-20T10:00:00Z", expected_digest="sha256:ccc")
+
+    result = await CachedTemplateVerificationCheck().run(_uncached_ctx(context_factory, None, redis, doc))
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.UPDATE_PENDING.reason

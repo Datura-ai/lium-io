@@ -487,6 +487,12 @@ class CachedTemplateVerificationCheck:
             if registry_read_at is None or registry_read_at <= held.observed_at:
                 return held.since
             # a newer read of the same image is recorded, so a slower check with an older read loses to it
+            try:
+                return await redis.target_current_since(
+                    image_ref, target, now, CACHED_TEMPLATE_TARGET_TTL_SECONDS, registry_read_at
+                )
+            except Exception:
+                return held.since  # the window is known; only its record failed
         if held is None or registry_read_at is not None:
             observed_at = 0.0 if registry_read_at is None else registry_read_at  # 0.0: age unknown, any read wins
             return await redis.target_current_since(
@@ -650,7 +656,7 @@ class CachedTemplateVerificationCheck:
                 prefetch_state = await self._read_prefetch_state(ctx)
             what["prefetch_state"] = prefetch_state
             pulled = _image_record(prefetch_state, image_ref).get("expected_digest")
-            if backend_digest and pulled and pulled != backend_digest:
+            if pulled and pulled != backend_digest:
                 # The executor was told another digest than the one resolved above: resolve the tag again.
                 read_at = time.time()
                 live_digest = await fetch_docker_hub_digest(image_ref)
