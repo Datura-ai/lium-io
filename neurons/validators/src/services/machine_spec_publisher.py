@@ -19,6 +19,11 @@ MINER_ANSWER_REASON_CODES = frozenset(
 )
 
 
+def _check_started_at(result: JobResult) -> str | None:
+    """The one value every report of a node check carries (its spec and each pod-states chunk), so they never differ."""
+    return result.check_started_at.isoformat() if result.check_started_at else None
+
+
 def build_machine_spec(
     result: JobResult,
     *,
@@ -84,15 +89,14 @@ def build_machine_spec(
             else None
         ),
         "host_runtime_fault": result.host_runtime_fault,
+        "kernel_gpu_uuids_read": result.kernel_gpu_uuids_read,
         "sysbox_daemon_down": result.sysbox_daemon_down,
         "rented_pod_faults": result.rented_pod_faults,
         "rental_held_failures": [
             event.model_dump(mode="json") for event in result.rental_held_failures
         ],
         "idle_checks_passed": result.idle_checks_passed,
-        "check_started_at": (
-            result.check_started_at.isoformat() if result.check_started_at else None
-        ),
+        "check_started_at": _check_started_at(result),
     }
 
 
@@ -245,6 +249,7 @@ class MachineSpecPublisher:
                         "chunk_index": index,
                         "chunk_total": len(chunks),
                         "pod_states": [state.model_dump(mode="json") for state in chunk],
+                        "check_started_at": _check_started_at(result),
                         "sent_at": time.time(),
                     },
                 )
