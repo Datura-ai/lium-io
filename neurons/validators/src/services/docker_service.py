@@ -45,6 +45,7 @@ from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
     NO_BOOT_UNIT,
     RULES_MISSING_STEP_DETAIL,
+    apply_rules,
     verify_rules,
 )
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -92,7 +93,7 @@ from payload_models.payloads import (
 from daos.recovery_stop import UnmarkedRecoveryStopDao
 from services.attestation_service import AttestationError, AttestationService
 from services import build_context as build_context_service
-from services import executor_payload
+from services import executor_payload, s3fs_cache_disk
 from services.const import (
     EDIT_PARKED_SUFFIX,
     PARKED_SUFFIXES,
@@ -193,6 +194,7 @@ from services.image_flatten import (
     FLATTEN_SIZING_SLACK_BYTES,
     FlattenLockTimedOut,
     FlattenMeasureFailed,
+    ImageDiskFacts,
     ImageFlattenNoDisk,
     ImageFlattenRefused,
     containerd_store_refusal,
@@ -1628,11 +1630,13 @@ def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int
 
 
 async def _flatten_sizing_budget(
-    ssh_client: asyncssh.SSHClientConnection, image: str, container_name: str
+    ssh_client: asyncssh.SSHClientConnection, image: str, container_name: str, facts: ImageDiskFacts | None = None,
+    *, is_custom_build: bool = False,
 ) -> int | None:
     """The disk a full-node create's sizing keeps free for a flatten it may need: the copy (`flatten_copy_bytes`)
     and, as the flatten's own check does, what the node's other containers may still write. None: no copy."""
-    copy = await flatten_copy_bytes(ssh_client, image)
+    # Built images share a placeholder reference. Size this build without publishing facts for that reference.
+    copy = await flatten_copy_bytes(ssh_client, image, None if is_custom_build else facts)
     if copy is None:
         return None
     try:
@@ -3692,23 +3696,28 @@ async def require_rental_egress_rules(
     executor_info: ExecutorSSHInfo,
     keypair,
     miner_hotkey: str,
+    *,
+    edit: bool = False,
 ) -> Callable[[], Awaitable[bool]] | None:
     """DAH-6855: no rental is placed on a host whose rental bridges lack the rental egress rules. On an executor that
     writes the rules itself, the create has the executor write them now (synchronously) and reads them back once for
     every rental bridge the host has (the template, every pod's own, a legacy pod's): a read that finds any missing
-    refuses the create before anything on the node changes. A read that cannot run proceeds (fail-open, as the guard),
-    and an older executor's rules are written by the validator's guard as before. The pod's own bridge is made and
-    guarded right before its start (``_guard_pod_network_before_start``), which binds the container to it by ID.
-    Returns the executor's own apply when it writes the rules, for that pre-start guard to call then read back (the
-    validator writes no rule there); None for an older executor, whose rules the guard writes."""
+    refuses the create before anything on the node changes. On an older executor the validator writes them on the same
+    connection, then reads them back the same way. A read that cannot run proceeds (fail-open, as the guard) only after
+    a write that answered as applied, and never for an edit: its pod is parked next, and only a read-back can start it
+    again, so an unread host refuses before the running pod is touched. The pod's own bridge is made and guarded right before its start
+    (``_guard_pod_network_before_start``), which binds the container to it by ID. Returns the executor's own apply when
+    it writes the rules, for that pre-start guard to call then read back; None for an older executor, whose rules the
+    guard writes."""
     client = ExecutorApiClient(
         keypair,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
-    if not await applies_rental_egress(client, executor_info):
-        return None
-    executor_apply = partial(client.apply_rental_egress, executor_info, miner_hotkey)
-    await executor_apply()
+    executor_apply = None
+    applied = False
+    if await applies_rental_egress(client, executor_info):
+        executor_apply = partial(client.apply_rental_egress, executor_info, miner_hotkey)
+        applied = await executor_apply()  # False: a timeout or a non-200 answer, so not applied
 
     # one connection of its own for the whole read, not one per command (each dial and key exchange cost the create
     # about a second, five times over): an unanswered read still never holds the session the create and its cleanup
@@ -3729,20 +3738,24 @@ async def require_rental_egress_rules(
             async with asyncio.timeout(bound):
                 own_ssh = await stack.enter_async_context(connect_ssh())
             try:
+                if executor_apply is None:  # an older executor: the validator writes them here, before anything changes
+                    applied = (await apply_rules(run))[1] is None
                 found, error = await verify_rules(run)
             finally:
                 own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
+        if not applied or edit:  # unread, not a confirmed miss: the guard's refusal, which holds the node
+            raise RentalEgressGuardRefused(f"rental egress rules not read: {exc!r}") from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
-    # a boot copy not in place is refused here too, before anything changes, as the pre-start read-back would
+    # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; the first confirmed miss
+    # refuses, with no second write and read here (the pre-start guard is the one place that writes and reads back)
     if error is None and found is not None and (
         found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
     ):
-        # 7 Dec 2026: this read hid about 5% of the nodes on executor 1.212; until it says why, the validator's own
-        # guard writes the rules as for an older executor
-        logger.warning("rental egress rules read back missing, the validator's guard applies: %r", found)
-        return None
+        raise _RentalEgressRulesMissing(f"rental egress rules missing after the write: {found!r}")
+    if error is not None and (not applied or edit):
+        raise RentalEgressGuardRefused(f"rental egress rules not read: {error}")
     return executor_apply
 
 
@@ -5373,6 +5386,12 @@ class DockerService:
                 )
             # the pod's bridge is required in the applied rules, whatever the host's labels say
             _, failed = await apply_rental_egress_guard(ssh, attempts=None, required_network_id=ensured)
+            if not failed:
+                # a write that exits zero is not proof the rules took effect: no start without a passing read-back.
+                # A probe cut from here is the guard's verdict, as for a capable executor's read-back
+                if probe_pod_id:
+                    _PROBE_CREATES_IN_RENTAL_EGRESS.add(probe_pod_id)
+                _, failed = await read_back_rental_egress(ssh, ensured)
             return ensured, failed
 
         own = hold.connect if hold is not None and hold.connect is not None else connect
@@ -5397,7 +5416,7 @@ class DockerService:
             # one deadline over the whole guard (session, reservation, bridge, rules): a stall anywhere is this
             # guard's refusal, never the caller's own outer timeout
             network_id, error = await asyncio.wait_for(_guard(), timeout=timeout)
-            if executor_apply is not None and probe_pod_id and not error:
+            if probe_pod_id and not error:
                 # the guard passed (its own connection closed): a later cut is the container start's. A refusal
                 # it returned keeps the mark through the failed-create cleanup that follows, as a raised one does
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(probe_pod_id)
@@ -8457,6 +8476,8 @@ class DockerService:
         # the pod's writes take disk too and the reclaim only looks every ~15 min: a cache stays only
         # if the listing floor is still free beside the volume
         needs_free_gb += DPHN_CACHE_LISTING_FLOOR_GB
+        if payload.external_volume_info:
+            needs_free_gb += s3fs_cache_disk.CACHE_DISK_GB
         return RentalDiskFit(own_gb, existing_gb, disk_share, fresh_sizing, needs_free_gb)
 
     async def select_affordable_cache_volumes(
@@ -10356,6 +10377,7 @@ class DockerService:
                 plugin_alias=plugin_alias,
                 volume_info=volume_info,
                 mount_options=mount_options,
+                log_extra=log_extra,
             )
         )
 
@@ -10400,6 +10422,7 @@ class DockerService:
         plugin_alias: str,
         volume_info: ExternalVolumeInfo,
         mount_options: str,
+        log_extra: dict,
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
         install_command: str = (
@@ -10420,9 +10443,13 @@ class DockerService:
             f"{shlex.quote(f'AWSACCESSKEYID={volume_info.iam_user_access_key}')} "
             f"{shlex.quote(f'AWSSECRETACCESSKEY={volume_info.iam_user_secret_key}')}",
             f"/usr/bin/docker plugin set {plugin_alias} {shlex.quote(f'DEFAULT_S3FSOPTS={mount_options}')}",
-            f"/usr/bin/docker plugin enable {plugin_alias}",
         ]
-        return [install_result] + [await ssh_client.run(command) for command in commands]
+        results = [install_result] + [await ssh_client.run(command) for command in commands]
+        # between disable and enable: disable drops the instance's mounts, enable takes the ones that are there
+        cache_disk = await ssh_client.run(s3fs_cache_disk.cache_disk_command(plugin_alias))
+        logger.info(_m("s3fs_cache_disk", extra=get_extra_info({**log_extra, "result": (cache_disk.stdout or "").strip()})))
+        results.append(await ssh_client.run(f"/usr/bin/docker plugin enable {plugin_alias}"))
+        return results
 
     async def _remove_s3fs_plugin_of_another_build(
         self,
@@ -11147,6 +11174,9 @@ class DockerService:
                 path="fresh_fallback",
             )
 
+        if payload.external_volume_info:
+            # the Volume's s3fs cache disk is allocated after the pod's volume, from the same free disk (DAH-7320)
+            df_avail_bytes -= s3fs_cache_disk.CACHE_DISK_GB * _FRESH_SIZING_GB_BYTES
         # Clamp negative intermediates: a nearly-full disk must degrade to the
         # 1 GB floor (or a min-size rejection), never to a negative candidate
         # winning min().
@@ -12613,6 +12643,8 @@ class DockerService:
         container_id: str | None = None
         container_vanished = False
         edit_swap: _EditSwap | None = None
+        # the pulled image's layers and size on disk, sent back on success and failure alike (a later refusal too)
+        image_facts = ImageDiskFacts()
         login_error: str | None = None
         volume_encryption_status = VolumeEncryptionStatus.DISABLED
 
@@ -13138,6 +13170,7 @@ class DockerService:
                     executor_info,
                     keypair,
                     payload.miner_hotkey,
+                    edit=bool(local_volume),
                 )
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
                 profilers.append(ProfilerStep.since(ProfilerStepName.RENTAL_EGRESS, prev_timestamp))
@@ -13904,7 +13937,9 @@ class DockerService:
                         and payload.disk_share is not None
                         and payload.disk_share >= 1.0
                     ):
-                        flatten_copy = await _flatten_sizing_budget(ssh_client, payload.docker_image, container_name)
+                        flatten_copy = await _flatten_sizing_budget(
+                            ssh_client, payload.docker_image, container_name, image_facts, is_custom_build=is_custom_build
+                        )
 
                     # resolve effective sizing, then create docker volume
                     current_step = "volume_sizing"
@@ -13986,6 +14021,22 @@ class DockerService:
                 # a fresh rental fails before its container exists rather than start without what it asked for
                 is_fresh_create = not payload.local_volume
                 if external_volume_info:
+                    if is_fresh_create:
+
+                        async def remove_volumes_unless_pod_is_up() -> None:
+                            # whatever step fails from here on: a failed rental's delete never reaches this node, so
+                            # nothing later removes the Volume, its plugin and the plugin's 20 GB cache disk. An edit
+                            # keeps its pod, whose own delete removes them.
+                            if edit_swap.replacement_is_up or not inflight_creates.is_only_create(payload.pod_id):
+                                return
+                            await self._remove_host_volumes_of_refused_create(
+                                ssh_client,
+                                default_extra,
+                                local_volume=local_volume if created_local_volume else None,
+                                external_volume_name=external_volume_info.name,
+                            )
+
+                        connections.push_async_callback(remove_volumes_unless_pod_is_up)
                     current_step = "external_volume_creation"
                     sysbox_subuid_base: int | None = None
                     if payload.is_sysbox:
@@ -14007,12 +14058,6 @@ class DockerService:
                         if payload.is_sysbox and sysbox_subuid_base is None:
                             if is_fresh_create:
                                 current_step = "external_volume_sysbox_owner"
-                                await self._remove_host_volumes_of_refused_create(
-                                    ssh_client,
-                                    default_extra,
-                                    local_volume=local_volume if created_local_volume else None,
-                                    external_volume_name=external_volume_name,
-                                )
                                 raise RequestedCapabilityUnavailable(
                                     "This node cannot run the pod with its Volume attached (its sysbox uid range "
                                     "cannot own the Volume); rent another node"
@@ -14027,12 +14072,6 @@ class DockerService:
                                 log_tag,
                             )
                     elif is_fresh_create:
-                        await self._remove_host_volumes_of_refused_create(
-                            ssh_client,
-                            default_extra,
-                            local_volume=local_volume if created_local_volume else None,
-                            external_volume_name=external_volume_info.name,
-                        )
                         raise RequestedCapabilityUnavailable(
                             "The attached Volume could not be mounted on this node; rent again or another node"
                         )
@@ -14940,6 +14979,8 @@ class DockerService:
                     volume_encryption_status=volume_encryption_status,
                     command_id=payload.command_id,
                     container_id=container_id,
+                    image_layers=image_facts.layers,
+                    image_size_bytes=image_facts.size_bytes,
                 )
                 # Last, so nothing can fail after it: the pod is usable, the reply goes now, and
                 # the steps after it take over this create's sessions and close them.
@@ -15129,6 +15170,8 @@ class DockerService:
                 # The Docker daemon's reason for a volume failure; the dead-transport hint alone for
                 # any other step it surfaces at (docker_run on a template switch); else None.
                 step_detail=failure_step_detail(e, current_step),
+                image_layers=image_facts.layers,
+                image_size_bytes=image_facts.size_bytes,
             )
 
     async def hold_node_until_probe_passes(
