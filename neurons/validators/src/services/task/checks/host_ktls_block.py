@@ -1,3 +1,4 @@
+import re
 import shlex
 from functools import partial
 
@@ -25,8 +26,21 @@ matches() {
     [[ $? == 1 ]] || exit 1
     return 1
 }
+probe() {
+    loaded=0
+    holders=
+    if matches grep -q '^tls ' /proc/modules; then
+        loaded=1
+        holders=$(ls /sys/module/tls/holders)
+        holders=${holders//$'\n'/,}
+    fi
+}
+probe
 """
+# A module that depends on tls (mlx5_core, bonding) keeps it loaded, and with the rule in place that module
+# fails to load after a reboot, so such a host is left alone and only reported.
 INSTALL = r"""
+if [[ -z $holders ]]; then
 printf -v content '%s\n%s' "$marker" "$rule"
 if [[ ! -f $file ]] || ! matches cmp -s - "$file" <<< "$content"; then
     mkdir -p /etc/modprobe.d
@@ -37,11 +51,16 @@ if [[ ! -f $file ]] || ! matches cmp -s - "$file" <<< "$content"; then
     mv -T "$tmp" "$file"
     trap - EXIT
 fi
-if matches grep -q '^tls ' /proc/modules && ! error=$(LC_ALL=C rmmod tls 2>&1); then
+if [[ $loaded == 1 ]] && ! error=$(LC_ALL=C rmmod tls 2>&1); then
     case "$error" in
         *"in use"*|*"Device or resource busy"*|*"Resource temporarily unavailable"*) ;;
         *) echo "$error" >&2; exit 1 ;;
     esac
+fi
+probe
+fi
+if [[ -n $holders && -f $file ]] && matches grep -Fxq "$marker" "$file"; then
+    rm "$file"
 fi
 """
 REMOVE = r"""
@@ -50,19 +69,20 @@ if [[ -f $file ]] && matches grep -Fxq "$marker" "$file"; then
 fi
 """
 READ = r"""
+probe
 state=blocked
-if matches grep -q '^tls ' /proc/modules; then
+if [[ $loaded == 1 ]]; then
     state=blocked_in_use
 elif [[ -d /sys/module/tls ]]; then
     echo builtin
     exit 0
 fi
-if [[ -f $file ]] && matches grep -Fxq "$rule" "$file"; then
-    echo "$state"
-else
-    echo not_blocked
+if [[ ! -f $file ]] || ! matches grep -Fxq "$rule" "$file"; then
+    state=not_blocked
 fi
+echo "$state $loaded $holders"
 """
+ANSWER = re.compile(r"builtin|(blocked|blocked_in_use|not_blocked) ([01])(?: ([\w,-]{1,150}))?")
 
 
 class HostKtlsBlockCheck:
@@ -107,12 +127,16 @@ class HostKtlsBlockCheck:
                     f"nsenter -t 1 -m -- bash -c {shlex.quote(script)}",
                     COMMAND_TIMEOUT_SECONDS,
                 )
-                state = (res.stdout or "").strip()
+                answer = ANSWER.fullmatch((res.stdout or "").strip())
                 if res.exit_status != 0:
                     reason = (res.stderr or "").strip() or "host command failed"
                     what["reason"] = _printable(reason, 200)
-                elif state in ("blocked", "blocked_in_use", "not_blocked", "builtin"):
-                    what["state"] = state
+                elif answer and answer[1]:
+                    what["state"] = answer[1]
+                    what["tls_loaded"] = answer[2] == "1"
+                    what["held_by"] = answer[3] or ""
+                elif answer:
+                    what["state"] = "builtin"
                 else:
                     what["reason"] = "invalid host response"
             except Exception as exc:

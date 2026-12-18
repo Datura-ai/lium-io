@@ -20,6 +20,12 @@ CONTENT = "# Written by Lium\ninstall tls /bin/false\n"
 LOADED = "tls 155648 1 - Live 0x0000000000000000\n"
 
 
+def load_tls(root, *holders):
+    (root / "proc/modules").write_text(LOADED)
+    for name in ("", *holders):
+        (root / "sys/module/tls/holders" / name).mkdir(parents=True, exist_ok=True)
+
+
 @pytest.fixture
 def connect(mocker):
     return mocker.patch("services.docker_service._connect_own_ssh")
@@ -45,6 +51,7 @@ rmmod() {
     echo "$@" >> calls
     if [[ -f error ]]; then cat error >&2; return 1; fi
     : > proc/modules
+    rm -r sys/module/tls
 }
 """
         result = subprocess.run(
@@ -91,7 +98,7 @@ async def test_off_skips_ssh_and_state(host, connect):
 async def test_read_only_modes_leave_the_rule_and_loaded_module_alone(host, tmp_path, mode, write):
     rule = tmp_path / RULE
     rule.write_text("# Written by Lium\n")
-    (tmp_path / "proc/modules").write_text(LOADED)
+    load_tls(tmp_path)
 
     result = await host(mode, write)
 
@@ -99,6 +106,49 @@ async def test_read_only_modes_leave_the_rule_and_loaded_module_alone(host, tmp_
     assert result.event.what_we_saw["state"] == "not_blocked"
     assert rule.read_text() == "# Written by Lium\n"
     assert not (tmp_path / "calls").exists()
+
+
+async def test_log_reports_whether_tls_is_loaded_and_which_modules_hold_it(host, tmp_path):
+    load_tls(tmp_path, "mlx5_core", "bonding")
+
+    what = (await host("log")).event.what_we_saw
+
+    assert (what["state"], what["tls_loaded"], what["held_by"]) == (
+        "not_blocked",
+        True,
+        "bonding,mlx5_core",
+    )
+
+
+async def test_all_leaves_a_host_alone_when_a_module_depends_on_tls(host, tmp_path):
+    load_tls(tmp_path, "mlx5_core")
+
+    what = (await host("all")).event.what_we_saw
+
+    assert (what["state"], what["held_by"]) == ("not_blocked", "mlx5_core")
+    assert not (tmp_path / RULE).exists() and not (tmp_path / "calls").exists()
+
+
+async def test_all_takes_its_rule_back_when_a_module_starts_to_depend_on_tls(host, tmp_path):
+    load_tls(tmp_path)
+    (tmp_path / "error").write_text("rmmod: ERROR: Module tls is in use\n")
+
+    first = (await host("all")).event.what_we_saw
+    load_tls(tmp_path, "bonding")
+    second = (await host("all")).event.what_we_saw
+
+    assert first["state"] == "blocked_in_use"
+    assert (second["state"], second["held_by"]) == ("not_blocked", "bonding")
+    assert not (tmp_path / RULE).exists()
+
+
+async def test_missing_holders_list_is_unknown_and_writes_nothing(host, tmp_path):
+    (tmp_path / "proc/modules").write_text(LOADED)
+
+    what = (await host("all")).event.what_we_saw
+
+    assert what["state"] == "unknown"
+    assert not (tmp_path / RULE).exists() and not (tmp_path / "calls").exists()
 
 
 async def test_all_replaces_only_different_content_on_a_rented_host(host, tmp_path):
@@ -124,7 +174,7 @@ async def test_all_replaces_only_different_content_on_a_rented_host(host, tmp_pa
     ],
 )
 async def test_all_retries_a_refused_unload_next_cycle(host, tmp_path, error, state):
-    (tmp_path / "proc/modules").write_text(LOADED)
+    load_tls(tmp_path)
     refusal = tmp_path / "error"
     refusal.write_text(f"rmmod: ERROR: {error}\n")
 
@@ -141,7 +191,7 @@ async def test_all_retries_a_refused_unload_next_cycle(host, tmp_path, error, st
 
 @pytest.mark.parametrize("ours,state", [(True, "not_blocked"), (False, "blocked_in_use")])
 async def test_remove_requires_the_exact_marker_and_leaves_other_files(host, tmp_path, ours, state):
-    (tmp_path / "proc/modules").write_text(LOADED)
+    load_tls(tmp_path)
     rule = tmp_path / RULE
     rule.write_text(CONTENT if ours else CONTENT.replace("Lium", "Lium elsewhere"))
     other = rule.with_name("other.conf")
@@ -181,6 +231,7 @@ async def test_missing_module_list_is_unknown(host, tmp_path):
         ({}, TimeoutError(), None),
         ({}, None, TimeoutError()),
         ({}, None, SimpleNamespace(exit_status=0, stdout="blocked\ngarbage")),
+        ({}, None, SimpleNamespace(exit_status=0, stdout="not_blocked 1mlx5_core")),
         ({}, None, SimpleNamespace(exit_status=1, stdout="blocked", stderr="denied\n" * 50)),
     ],
 )
@@ -221,6 +272,8 @@ async def test_each_cycle_logs_one_state_at_info(host, caplog, second_batch, lin
     expected = {
         "mode": "log",
         "state": "not_blocked",
+        "tls_loaded": False,
+        "held_by": "",
         "executor_uuid": "executor-123",
         "miner_hotkey": "miner-hotkey",
     }
