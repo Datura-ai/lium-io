@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from dataclasses import replace
 from datetime import timedelta
@@ -474,4 +475,58 @@ async def test_idle_pass_short_of_the_port_floor_is_not_saved():
     live = await CheckRunner(store).run(PortConnectivityCheck(), port_context(count=MIN_PORT_COUNT - 1))
 
     assert live.passed
+    assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_measurement_saved_beside_a_filler_publishes_its_ports_as_free_once_it_ends():
+    store = SnapshotStore()
+    ctx = port_context()
+    with_filler = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={}, filler_ports_by_executor={"executor-123": [40020, 40021]},
+    ))
+    live = await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"state": with_filler}))
+
+    updates = PortConnectivityCheck().updates_from_measurement(ctx, stored_snapshot(store).measurement)
+
+    assert 40020 not in live.updates["state"].specs["verified_ports"]
+    assert updates["state"].verified_port_count == MIN_PORT_COUNT + 2
+    assert updates["state"].specs["verified_ports"][-2:] == [40020, 40021]
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_on_a_nat_node_saves_the_pod_ports_with_their_mapped_internal_ports():
+    store = SnapshotStore()
+    ctx = rented_port_context()
+    nat = ctx.executor.model_copy(update={"port_mappings": json.dumps([[9010, 40010], [9011, 40011]])})
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"executor": nat}))
+
+    saved = stored_snapshot(store).measurement.verified_port_pairs
+    assert (9010, 40010) in saved and (9011, 40011) in saved
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_short_of_free_ports_is_saved_when_the_pod_ports_make_up_the_floor():
+    store = SnapshotStore()
+    ctx = rented_port_context()
+    ctx.services.connectivity.verified_port_count = MIN_PORT_COUNT - 2
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx)
+
+    assert len(stored_snapshot(store).measurement.verified_port_pairs) == MIN_PORT_COUNT
+
+
+@pytest.mark.asyncio
+async def test_a_filler_listed_under_another_miner_neither_joins_the_measurement_nor_lifts_it_over_the_floor():
+    store = SnapshotStore()
+    ctx = port_context(count=MIN_PORT_COUNT - 1)
+    foreign = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={},
+        filler_ports_by_executor={"executor-123": [40020, 40021]},
+        executor_owner_hotkeys={"executor-123": "another-miner"},
+    ))
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"state": foreign}))
+
     assert not store.snapshots
