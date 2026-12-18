@@ -92,6 +92,10 @@ class RecordingSSHClient:
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
 
+    def abort(self):
+        # the create's rental egress read ends its own connection this way, as on a real asyncssh connection
+        pass
+
 
 class RecordingRentalDockerClient:
     def __init__(self):
@@ -1112,6 +1116,25 @@ async def test_create_s3fs_volume_refuses_an_unsafe_volume_name(
 
     assert is_success is False
     assert ssh_client.commands == []
+
+
+@pytest.mark.asyncio
+async def test_the_cache_disk_is_set_up_between_disable_and_enable(docker_service, monkeypatch):
+    # DAH-7320: disable drops the instance's mounts and enable takes the ones that are there
+    ssh_client = RecordingSSHClient()
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client, log_extra={}, volume_info=_s3fs_volume_info(), log_tag="tag", sysbox_subuid_base=None
+    )
+
+    alias = "s3fs-celium-volume-safe"
+    order = [f"docker plugin disable {alias} -f", "s3fs_cache_ready", f"docker plugin enable {alias}"]
+    positions = [next(i for i, c in enumerate(ssh_client.commands) if step in c) for step in order]
+    assert positions == sorted(positions)
+    # the cache options are the plugin's own (s3fs_volume_plugin/s3fs): in the mount options a Docker restart would
+    # bring the cache back on the node's disk
+    assert not any("use_cache" in command for command in ssh_client.commands)
 
 
 @pytest.mark.asyncio

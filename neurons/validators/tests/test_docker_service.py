@@ -2726,7 +2726,12 @@ async def test_create_customer_rental_starts_inspector_collector(docker_service,
     )
 
     ssh_session = RecordingSSHConnectionManager(ssh_client)
-    monkeypatch.setattr("services.docker_service.asyncssh.connect", Mock(return_value=ssh_session))
+    # the create's session is the first dial; any later dial (the rules read's own connection) is a connection of its own
+    dials = iter([ssh_session])
+    monkeypatch.setattr(
+        "services.docker_service.asyncssh.connect",
+        Mock(side_effect=lambda *a, **k: next(dials, None) or RecordingSSHConnectionManager(ssh_client)),
+    )
 
     result = await docker_service.create_container(
         payload=payload,
@@ -5998,8 +6003,9 @@ async def test_create_container_uses_keepalives_and_sdk_pull(
         private_key="encrypted",
     )
 
-    assert connect_mock.call_args.kwargs["keepalive_interval"] == 30
-    assert connect_mock.call_args.kwargs["keepalive_count_max"] == 4
+    # the create's own session (the first dial); the rules read's short own connection comes after it
+    assert connect_mock.call_args_list[0].kwargs["keepalive_interval"] == 30
+    assert connect_mock.call_args_list[0].kwargs["keepalive_count_max"] == 4
 
     assert docker_service.rental_docker_client_factory.client.pulled_images == [
         payload.docker_image
@@ -8783,6 +8789,28 @@ async def test_resolve_volume_sizing_fresh_df_guard_bound(docker_service):
     assert result.capped_by == "df_guard"
     assert result.volume_limit_gb == 40
     assert result.storage_limit_gb == 20
+
+
+@pytest.mark.asyncio
+async def test_a_rental_with_a_volume_keeps_its_s3fs_cache_reserve_out_of_the_pod_volume(docker_service):
+    # DAH-7320: same node as the df_guard case; the Volume's s3fs cache may take 20 GB of it, so
+    # df_guard is (50-20-10)*1.5 = 30GB -> volume 20GB
+    payload = _make_sizing_payload(
+        disk_share=0.9,
+        storage_limit_gb=1,
+        external_volume_info=ExternalVolumeInfo(
+            name="celium-volume", plugin="s3fs", iam_user_access_key="k", iam_user_secret_key="s"
+        ),
+    )
+    ssh_client = _make_sizing_ssh_client(
+        df_avail_bytes=50 * _SIZING_GB,
+        volume_ls_stdout="volume_abc vloopback\n",
+        volume_inspect_stdout="<no value>|1000g\n",
+    )
+
+    result = await docker_service.resolve_volume_sizing(ssh_client, payload, "tag", {})
+
+    assert (result.capped_by, result.volume_limit_gb) == ("df_guard", 20)
 
 
 @pytest.mark.asyncio
@@ -13947,6 +13975,32 @@ async def test_an_unreadable_image_size_stops_the_sizing_before_the_volume():
     ssh.run.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_the_sizing_hands_the_create_the_images_layers_and_size_for_its_reply():
+    # the create sends these back on success and on a refusal, so the backend can size the image's next placement
+    async def read(ssh_client, image, facts):
+        facts.layers, facts.size_bytes = 42, 7 * _GIB
+        return None
+
+    facts = image_flatten_module.ImageDiskFacts()
+    with patch.object(docker_service_module, "flatten_copy_bytes", read):
+        await docker_service_module._flatten_sizing_budget(_node_ssh(""), "sglang", "pod_x", facts)
+    assert (facts.layers, facts.size_bytes) == (42, 7 * _GIB)
+
+
+@pytest.mark.asyncio
+async def test_custom_build_reserves_the_copy_without_reporting_a_shared_image_size():
+    facts = image_flatten_module.ImageDiskFacts()
+    ssh = _node_ssh("")
+    with patch.object(docker_service_module, "flatten_copy_bytes", AsyncMock(return_value=7 * _GIB)) as size:
+        budget = await docker_service_module._flatten_sizing_budget(
+            ssh, "built", "pod_x", facts, is_custom_build=True
+        )
+    size.assert_awaited_once_with(ssh, "built", None)
+    assert budget == 7 * _GIB
+    assert facts.layers is None and facts.size_bytes is None
+
+
 def test_others_running_counts_only_the_other_customer_creates_on_the_executor():
     registry = docker_service_module._CustomerCreateRegistry()
     own, other = (Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL) for _ in range(2))
@@ -14599,10 +14653,14 @@ async def test_a_reboot_the_guard_refused_holds_the_node_where_it_refused(docker
 
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
-@pytest.mark.parametrize("read_error", [None, "rental egress rules missing on br-pod"])
-async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_back(docker_service, monkeypatch, read_error):
+@pytest.mark.parametrize(
+    "reads",
+    [[None], ["rental egress rules missing on br-pod", None], ["rental egress rules missing on br-pod"] * 2],
+)
+async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_back(docker_service, monkeypatch, reads):
     # DAH-6855: the executor writes the rules, the new bridge included; the validator writes none before the start
     events = []
+    read_errors = list(reads)
 
     async def validator_apply(ssh, attempts=None, required_network_id=None):
         events.append(("validator_apply", required_network_id))
@@ -14610,7 +14668,7 @@ async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_bac
 
     async def read_back(ssh, required_network_id):
         events.append(("read_back", required_network_id))
-        return {}, read_error
+        return {}, read_errors.pop(0)
 
     async def executor_apply():
         events.append(("executor_apply",))
@@ -14628,9 +14686,14 @@ async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_bac
         executor_apply=executor_apply,
     )
 
-    assert await guard == "guarded-id"
-    # 7 Dec 2026: rules read back missing no longer stop the start; the validator applies them, as for an older executor
-    fallback = [] if read_error is None else [("validator_apply", "guarded-id")]
+    # 7 Dec 2026: rules read back missing fall back to the validator's apply, which is read back in turn: the pod
+    # starts only on a passing read, a second miss refuses it
+    fallback = [] if len(reads) == 1 else [("validator_apply", "guarded-id"), ("read_back", "guarded-id")]
+    if reads[-1] is None:
+        assert await guard == "guarded-id"
+    else:
+        with pytest.raises(docker_service_module.RentalEgressGuardRefused):
+            await guard
     assert events == [("executor_apply",), ("read_back", "guarded-id"), *fallback]
 
 
@@ -14679,7 +14742,84 @@ async def test_a_restart_learns_whether_the_executor_writes_its_rules(docker_ser
     if capable:
         assert events == [("executor_apply", "exec-1", "miner-hotkey"), ("read_back", "guarded-id")]
     else:
-        assert events == [("validator_apply", "guarded-id")]
+        # the validator's write is read back before the start too
+        assert events == [("validator_apply", "guarded-id"), ("read_back", "guarded-id")]
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rules_read", ["present", "missing"])
+async def test_an_older_executors_own_version_answer_puts_it_on_the_validators_write_and_read_back(
+    docker_service, monkeypatch, rules_read
+):
+    # lio#2759 review: an executor from before the rental egress capability answers /version with its local verify
+    # capability only (its exact body before #2544). It is never asked to apply: the validator writes the rules over
+    # SSH and reads them back itself, so the pod starts where they took; where they stay missing the start is refused
+    # with the guard's own refusal, the node is held for its probe, and nothing else on the node is touched
+    from services import executor_api_client
+    from datura.requests.validator_requests import LOCAL_VERIFY_CAPABILITY
+
+    old_body = json.dumps(
+        {"version": "1.211.0", "capabilities": [LOCAL_VERIFY_CAPABILITY], "local_verify_port": 8001}
+    ).encode()
+
+    class Response:
+        status = 200
+
+        class content:
+            @staticmethod
+            async def iter_chunked(size):
+                yield old_body
+
+    class Session:
+        @contextlib.asynccontextmanager
+        async def get(self, url, allow_redirects):
+            assert url.endswith("/version")
+            yield Response()
+
+        def post(self, *args, **kwargs):
+            raise AssertionError("an older executor is never asked to apply")
+
+    @contextlib.asynccontextmanager
+    async def node_session(timeout=None):
+        yield Session()
+
+    events = []
+
+    async def validator_apply(ssh, attempts=None, required_network_id=None):
+        events.append(("validator_apply", required_network_id))
+        return {}, None
+
+    async def read_back(ssh, required_network_id):
+        events.append(("read_back", required_network_id))
+        return ({}, None) if rules_read == "present" else ({"missing": ["br-guarded-id"]}, "rental egress rules missing")
+
+    monkeypatch.setattr(executor_api_client, "node_session", node_session)
+    monkeypatch.setattr(executor_api_client, "_APPLIES_RENTAL_EGRESS", set())
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", validator_apply)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
+    held = AsyncMock()
+    monkeypatch.setattr(docker_service, "hold_node_until_probe_passes", held)
+    client = Mock(ensure_network=AsyncMock(return_value="guarded-id"))
+    guard = docker_service._guard_pod_network_before_start(
+        docker_client=client,
+        ssh_client=Mock(),
+        network=rental_network_for("pod_a"),
+        default_extra={},
+        executor_uuid="exec-1",
+        executor_info=Mock(uuid="exec-1", address="203.0.113.7", port=8080),
+        miner_hotkey="miner-hotkey",
+    )
+
+    if rules_read == "present":
+        assert await guard == "guarded-id"
+        held.assert_not_awaited()
+    else:
+        with pytest.raises(docker_service_module.RentalEgressGuardRefused):
+            await guard
+        held.assert_awaited_once()
+    assert events[:2] == [("validator_apply", "guarded-id"), ("read_back", "guarded-id")]
+    assert [c[0] for c in client.method_calls] == ["ensure_network"]
 
 
 @pytest.mark.real_egress_guard
@@ -15084,6 +15224,7 @@ def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_
         ("read_back", True, False, False),  # a customer create is no probe
         ("ensure_network", True, True, False),  # 2544-39: the bridge set-up fails the probe as on main
         ("validator_write", False, True, False),  # 2544-39: an older executor's validator-side write, as on main
+        ("read_back", False, True, True),  # the read-back after an older executor's validator-side write
     ],
 )
 async def test_only_a_probe_cut_inside_the_executors_pre_start_guard_is_marked_as_in_rental_egress(
