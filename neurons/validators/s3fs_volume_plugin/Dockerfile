@@ -22,3 +22,4 @@ RUN apt-get update \
 COPY rsyslog.conf /etc/rsyslog.conf
 COPY fuse.conf /etc/fuse.conf
 COPY --from=driver /s3fs-volume-plugin /
+COPY s3fs /usr/local/bin/s3fs
