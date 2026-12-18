@@ -489,6 +489,11 @@ class ContainerCreated(PodContainerResponse):
     command_id: str = ""
     # the id Docker gave the container this create made; None from an older validator
     container_id: str | None = None
+    # the pulled image's layer count and its size on this node's image store, as the validator read them sizing a
+    # flatten (a Sysbox full-node rental); None when not read and from older validators. The backend keeps them per
+    # image reference so placement leaves room for the one-layer copy a many-layer image needs on such a node.
+    image_layers: int | None = None
+    image_size_bytes: int | None = None
 
 
 @VALIDATOR_MESSAGES.register
@@ -548,6 +553,9 @@ class FailedContainerRequest(PodContainerResponse):
     # 1.1.0 (DAH-3505): the Docker daemon's bounded reason for a failed volume step, or the fixed
     # dead-SSH-session hint for any other step; never executor host data; None otherwise and from older validators
     step_detail: str | None = None
+    # as on ContainerCreated: read before a later step (the flatten's disk check) refused the create
+    image_layers: int | None = None
+    image_size_bytes: int | None = None
 
 
 class PodLog(pydantic.BaseModel):
