@@ -903,6 +903,14 @@ def _s3fs_volume_info() -> ExternalVolumeInfo:
     )
 
 
+async def _create_as_the_job_runner(docker_service, payload, executor_info, keypair):
+    # the job runner registers every create; the failure cleanup reads that registry
+    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+        return await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mounted", [False, True])
 async def test_s3_refusal_preserves_a_siblings_resources(docker_service, executor_info, keypair, monkeypatch, mounted):
@@ -943,13 +951,7 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_spy)
     payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
 
-    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
-        result = await docker_service.create_container(
-            payload=payload,
-            executor_info=executor_info,
-            keypair=keypair,
-            private_key="encrypted-private-key",
-        )
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "external_volume_sysbox_owner"
@@ -1009,13 +1011,7 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_spy)
     payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
 
-    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
-        result = await docker_service.create_container(
-            payload=payload,
-            executor_info=executor_info,
-            keypair=keypair,
-            private_key="encrypted-private-key",
-        )
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "external_volume_creation"
@@ -1024,6 +1020,48 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     # the plugin holding the Volume's keys does not outlive the refused create
     plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
     assert docker_service.rental_docker_client_factory.client.run_specs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing_step, local_volume, retry_finished, volume_removed",
+    [
+        ("gpu_flags", None, False, True),  # between the attach and the container start
+        ("docker_run", None, False, True),
+        ("gpu_flags", None, True, False),  # another create completed during setup
+        ("docker_run", "volume_existing", False, False),  # an edit keeps its pod and the pod's Volume
+        (None, None, False, False),
+    ],
+)
+async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
+    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, retry_finished, volume_removed
+):
+    # a leftover plugin keeps its 20 GB cache disk on the provider's node until a reboot
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
+    monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
+    if failing_step == "gpu_flags":
+        async def fail_gpu_config(*args, **kwargs):
+            if retry_finished:
+                # A retry can finish before the exit stack runs.
+                def retry():
+                    with docker_service_module.inflight_creates.track(payload.pod_id, ("other", "executor")):
+                        pass
+
+                Context().run(retry)
+            raise RuntimeError("gpu")
+
+        monkeypatch.setattr("services.docker_service.build_gpu_docker_config_for_executor", fail_gpu_config)
+    elif failing_step == "docker_run":
+        docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("mount refused")
+
+    payload = _base_create_payload(local_volume=local_volume, external_volume_info=_s3fs_volume_info())
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+
+    assert getattr(result, "failure_step", None) == failing_step
+    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
+        assert any(command in c for c in ssh_client.commands) is volume_removed
 
 
 @pytest.mark.asyncio

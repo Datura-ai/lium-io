@@ -14341,63 +14341,69 @@ class DockerService:
                 # a fresh rental fails before its container exists rather than start without what it asked for
                 is_fresh_create = not payload.local_volume
                 if external_volume_info:
-                    with inflight_creates.watch_shared_artifacts(payload.pod_id) as still_owned:
-                        current_step = "external_volume_creation"
-                        sysbox_subuid_base: int | None = None
-                        if payload.is_sysbox:
-                            sysbox_subuid_base = await self.resolve_sysbox_subuid_base(
-                                ssh_client=ssh_client, log_extra=default_extra
-                            )
-                        success, msg = await self.create_s3fs_volume(
-                            ssh_client=ssh_client,
-                            log_extra=default_extra,
-                            volume_info=external_volume_info,
-                            log_tag=log_tag,
-                            sysbox_subuid_base=sysbox_subuid_base,
+                    if is_fresh_create:
+
+                        volumes_still_owned = connections.enter_context(
+                            inflight_creates.watch_shared_artifacts(payload.pod_id)
                         )
-                        if success:
-                            # Add profiler for docker volume creation
-                            profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION, prev_timestamp))
-                            prev_timestamp = now_ms()
-                            external_volume_name = external_volume_info.name
-                            if payload.is_sysbox and sysbox_subuid_base is None:
-                                if is_fresh_create:
-                                    current_step = "external_volume_sysbox_owner"
-                                    await self._remove_host_volumes_of_refused_create(
-                                        ssh_client,
-                                        default_extra,
-                                        local_volume=local_volume if created_local_volume else None,
-                                        external_volume_name=external_volume_name,
-                                        still_owned=still_owned,
-                                    )
-                                    raise RequestedCapabilityUnavailable(
-                                        "This node cannot run the pod with its Volume attached (its sysbox uid range "
-                                        "cannot own the Volume); rent another node"
-                                    )
-                                # Decided only once the volume is really attached: runc
-                                # keeps /mnt writable, sysbox without the base does not.
-                                payload.is_sysbox = False
-                                warnings.append(ContainerWarningCode.DockerInDockerDisabled)
-                                await self.stream_log(
-                                    "Sysbox disabled: cannot align S3 volume owner with the executor's sysbox uid range",
-                                    "warning",
-                                    log_tag,
-                                )
-                        elif is_fresh_create:
+
+                        async def remove_volumes_unless_pod_is_up() -> None:
+                            # whatever step fails from here on: a failed rental's delete never reaches this node, so
+                            # nothing later removes the Volume, its plugin and the plugin's 20 GB cache disk. An edit
+                            # keeps its pod, whose own delete removes them.
+                            if edit_swap.replacement_is_up or not volumes_still_owned():
+                                return
                             await self._remove_host_volumes_of_refused_create(
                                 ssh_client,
                                 default_extra,
                                 local_volume=local_volume if created_local_volume else None,
                                 external_volume_name=external_volume_info.name,
-                                still_owned=still_owned,
+                                still_owned=volumes_still_owned,
                             )
-                            raise RequestedCapabilityUnavailable(
-                                "The attached Volume could not be mounted on this node; rent again or another node"
+
+                        connections.push_async_callback(remove_volumes_unless_pod_is_up)
+                    current_step = "external_volume_creation"
+                    sysbox_subuid_base: int | None = None
+                    if payload.is_sysbox:
+                        sysbox_subuid_base = await self.resolve_sysbox_subuid_base(
+                            ssh_client=ssh_client, log_extra=default_extra
+                        )
+                    success, msg = await self.create_s3fs_volume(
+                        ssh_client=ssh_client,
+                        log_extra=default_extra,
+                        volume_info=external_volume_info,
+                        log_tag=log_tag,
+                        sysbox_subuid_base=sysbox_subuid_base,
+                    )
+                    if success:
+                        # Add profiler for docker volume creation
+                        profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION, prev_timestamp))
+                        prev_timestamp = now_ms()
+                        external_volume_name = external_volume_info.name
+                        if payload.is_sysbox and sysbox_subuid_base is None:
+                            if is_fresh_create:
+                                current_step = "external_volume_sysbox_owner"
+                                raise RequestedCapabilityUnavailable(
+                                    "This node cannot run the pod with its Volume attached (its sysbox uid range "
+                                    "cannot own the Volume); rent another node"
+                                )
+                            # Decided only once the volume is really attached: runc
+                            # keeps /mnt writable, sysbox without the base does not.
+                            payload.is_sysbox = False
+                            warnings.append(ContainerWarningCode.DockerInDockerDisabled)
+                            await self.stream_log(
+                                "Sysbox disabled: cannot align S3 volume owner with the executor's sysbox uid range",
+                                "warning",
+                                log_tag,
                             )
-                        else:
-                            warnings.append(ContainerWarningCode.ExternalVolumeFailed)
-                            profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION_FAILED, prev_timestamp))
-                            await self.stream_log("S3 volume setup failed", "error", log_tag)
+                    elif is_fresh_create:
+                        raise RequestedCapabilityUnavailable(
+                            "The attached Volume could not be mounted on this node; rent again or another node"
+                        )
+                    else:
+                        warnings.append(ContainerWarningCode.ExternalVolumeFailed)
+                        profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION_FAILED, prev_timestamp))
+                        await self.stream_log("S3 volume setup failed", "error", log_tag)
 
                 # DAH-5301: a reboot re-creates the pod; while its old container is parked and stopped,
                 # reset a pod GPU that hung. Best-effort: the reboot goes on as before whatever happens.
@@ -14521,7 +14527,8 @@ class DockerService:
                         try:
                             yield
                         except Exception:
-                            if is_fresh_create and still_owned():
+                            # With an external Volume the exit stack already owns both removals.
+                            if is_fresh_create and not external_volume_info and still_owned():
                                 await self._remove_host_volumes_of_refused_create(
                                     ssh_client,
                                     default_extra,
