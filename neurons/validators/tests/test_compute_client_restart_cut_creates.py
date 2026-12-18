@@ -237,7 +237,7 @@ async def test_the_restart_report_untracks_the_create_once_it_is_sent(phase):
     assert client.resumed_creates_report.pod_ids == []
     if phase in ("saved_success", "superseded"):
         assert not client.message_queue
-        assert not await redis_service.inflight_backend_creates()
+        assert bool(await redis_service.inflight_backend_creates()) == (phase == "saved_success")
         return
     if phase != "create":
         assert not await redis_service.get_pending_pods("miner-hk", "exec-1")
@@ -2644,10 +2644,17 @@ async def test_reboot_success_after_startup_wipes_pending_mark(saved_command):
     if saved_command == reboot.command_id:
         assert not client.message_queue
         assert sent == {"pod-1": saved_command}
+        await service.hdel("pending_pods_prefix", "miner-hk:exec-1")
+        client = _client(service)
+        await client.fail_creates_cut_off_by_restart()
+        assert not client.message_queue
         assert await client.resend_unacked_container_created(ws) == sent
         assert ws.send.await_count == 2
+        await service.remove_pending_pod("miner-hk", "exec-1", "pod-1", command_id="old", created=True)
+        assert await service.accepted_reboot("pod-1", saved_command)
         assert ContainerCreated.model_validate_json(ws.send.await_args.args[0]) == saved
         await service.remove_pending_pod("miner-hk", "exec-1", "pod-1", command_id=saved_command, created=True)
+        assert not await service.accepted_reboot("pod-1", saved_command)
         assert not await client.resend_unacked_container_created(ws)
     else:
         assert not sent and isinstance(client.message_queue[0], FailedContainerRequest)
@@ -2669,3 +2676,25 @@ async def test_reboot_recovers_saved_failure_before_claim_completion():
     assert client.message_queue == [failure]
     await client._resend_host_fault_failures()
     assert client.message_queue == [failure]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", [True, False])
+async def test_reboot_send_retains_only_unacknowledged_success(kept):
+    service = _redis_service()
+    client = _client(service)
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    assert await client._accept_create_dispatch(reboot, 1)
+    saved = _success(reboot.command_id)
+    if kept:
+        await service.add_unacked_container_created("pod-1", saved.model_dump_json())
+    client.message_queue = OutgoingMessages()
+    client.message_queue.append(saved)
+    client.lock = asyncio.Lock()
+    client.ws = object()
+    client.send_model = AsyncMock()
+    with patch.object(client.message_queue.appended, "wait", side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await client.handle_send_messages()
+    client.send_model.assert_awaited_once()
+    assert await _settle(_no_retirements)
+    assert await service.accepted_reboot("pod-1", reboot.command_id) is kept

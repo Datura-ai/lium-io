@@ -782,7 +782,17 @@ class ComputeClient:
                             if isinstance(log_to_send, FailedContainerRequest):
                                 # A failure before dispatch never entered _run_create_job's cleanup.
                                 self._queue_create_retirement(log_to_send.pod_id, f"create:{log_to_send.command_id}")
-                            self._queue_create_retirement(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
+                                self._queue_create_retirement(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
+                            else:
+                                # Socket delivery is not the receipt. Only successes without
+                                # a saved report (e.g. filler jobs) can retire at send time.
+                                self._retire_create_in_background(
+                                    log_to_send.pod_id,
+                                    functools.partial(
+                                        self.container_service.redis_service.retire_unsaved_reboot,
+                                        log_to_send.pod_id, log_to_send.command_id,
+                                    ),
+                                )
                         elif isinstance(log_to_send, FailedContainerRequest) and log_to_send.command_id:
                             # RentingInProgress still needs restart recovery while the dispatch order lives.
                             self._retire_create_in_background(
@@ -2102,10 +2112,11 @@ class ComputeClient:
                         )
             if pod_id in unacked and await self._replayable_success(pod_id, unacked[pod_id], command_id or None):
                 # DAH-5380: it was created, only the report is unanswered; the reconnect replays it ahead of the
-                # ResumedCreatesReport, so its pending flag and saved success stay and only the stale inflight records
-                # go (no running create owns them: the sweep runs before this connector accepts one)
+                # ResumedCreatesReport. Keep this reboot so another startup can restore the
+                # pending mark again if the backend has not acknowledged the success.
                 for stale in pod_creates:
-                    await self._retire_backend_create_record(pod_id, stale.create_id)
+                    if not command_id or stale.reboot_command != command_id:
+                        await self._retire_backend_create_record(pod_id, stale.create_id)
                 continue
             if not command_id and (
                 # Only a known mismatch proves a cached rental is on the old node.

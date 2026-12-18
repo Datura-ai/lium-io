@@ -1555,15 +1555,14 @@ class RedisService:
             )
 
         await self._update_pending_pods(
-            miner_hotkey, executor_id, lambda pending_pods: [item for item in pending_pods if keep(item)]
+            miner_hotkey, executor_id, lambda pending_pods: [item for item in pending_pods if keep(item)],
+            receipt=(pod_id, command_id) if created and kind is None else None,
         )
-        if kind is None:  # clearing one kind of mark (a GPU reset's) is no create's receipt
-            # rent-finished is the ContainerCreated's receipt; nothing is resent for a pod no longer pending
+        # Receipts already retired the saved result atomically above. Successful
+        # allocations keep their ports until expiry for offers queued before the receipt.
+        if kind is None and not created:
             await self._remove_unacked_container_created_unless(pod_id, other_dispatch)
-            # A queued create still has the offer from before the acknowledgement. Keep successful
-            # allocations until their existing expiry so that offer cannot reuse the ports.
-            if not created:
-                await self.release_pending_pod_ports(executor_id, pod_id)
+            await self.release_pending_pod_ports(executor_id, pod_id)
 
     async def accept_create_dispatch(
         self, pod_id: str, command_id: str, accepted_ns: int, create: InflightBackendCreate | None = None,
@@ -1611,6 +1610,7 @@ class RedisService:
         change: Callable[[list[dict]], list[dict]],
         also: Callable[[], RedisWrites] | None = None,
         *,
+        receipt: tuple[str, str] | None = None,
         lead: tuple[str, bytes | str] | None = None,
     ) -> None:
         """Read, change and write one executor's pending list as one WATCH/MULTI transaction: a concurrent add or
@@ -1624,7 +1624,24 @@ class RedisService:
                     if lead is not None:
                         await self._watch_connector_lead(pipe, *lead)
                     pending_pods = change(_parse_pending_pods(await pipe.hget(PENDING_PODS_PREFIX, field)))
+                    # A second startup must see either the replayable success and its
+                    # reboot record or neither, even if the receipt loses its EXEC reply.
+                    retire = RedisWrites()
+                    if receipt:
+                        pod, command = receipt
+                        await pipe.watch(UNACKED_CONTAINER_CREATED_KEY)
+                        saved = await pipe.hget(UNACKED_CONTAINER_CREATED_KEY, pod)
+                        saved_id = _saved_command_id(saved) if saved else ""
+                        if saved and (not command or not saved_id or command == saved_id):
+                            retire.hdel(UNACKED_CONTAINER_CREATED_KEY, pod)
+                        if command or saved_id:
+                            retire.hdel(
+                                INFLIGHT_BACKEND_CREATES_KEY,
+                                _inflight_create_field(pod, f"reboot:{command or saved_id}"),
+                            )
                     pipe.multi()
+                    for write in retire.ops:
+                        getattr(pipe, write.command)(*write.args, **write.kwargs)
                     if pending_pods:
                         pipe.hset(PENDING_PODS_PREFIX, field, json.dumps(pending_pods))
                     else:
@@ -1939,6 +1956,11 @@ class RedisService:
 
     async def add_unacked_container_created(self, pod_id: str, message_json: str) -> None:
         await self.hset(UNACKED_CONTAINER_CREATED_KEY, pod_id, message_json)
+
+    async def retire_unsaved_reboot(self, pod_id: str, command_id: str) -> None:
+        saved = await self.hget(UNACKED_CONTAINER_CREATED_KEY, pod_id)
+        if not saved or _saved_command_id(saved) != command_id:
+            await self.remove_inflight_backend_create(pod_id, f"reboot:{command_id}")
 
     async def restore_reboot_pending(
         self, miner: str, executor: str, pod: str, command: str, saved: str, lead: tuple[str, bytes | str]
