@@ -1090,10 +1090,16 @@ class ComputeClient:
                 if isinstance(job_request, ContainerCreateRequest) and job_request.command_id:
                     key = (job_request.pod_id, job_request.command_id)
                     accepted_ns = self.unrecorded_create_acceptances.setdefault(key, time.time_ns())
-                    if await self._accept_create_dispatch(job_request, accepted_ns):
-                        self.unrecorded_create_acceptances.pop(key, None)
+                    try:
+                        recorded = await self._accept_create_dispatch(job_request, accepted_ns)
+                    except ConnectorLeadLost:
+                        driver.close()
+                        driver = self._unstarted_after_lead_loss(job_request, None)
                     else:
-                        driver = self._accept_then_drive(job_request, accepted_ns, driver)
+                        if not recorded:
+                            driver = self._accept_then_drive(job_request, accepted_ns, driver)
+                        else:
+                            self.unrecorded_create_acceptances.pop(key, None)
                 task = asyncio.create_task(driver)
             finally:
                 if task is None and job_request.command_id:  # cancelled before any run started: this is its end
@@ -1222,16 +1228,17 @@ class ComputeClient:
         # Older backends did not send the locked pod's dispatch intent.
         return not request.local_volume and request.pod_id not in await self.container_service.redis_service.rented_pod_ids()
 
-    async def _unstarted_after_lead_loss(self, request: BaseServerRequest, claim: str) -> None:
+    async def _unstarted_after_lead_loss(self, request: BaseServerRequest, claim: str | None) -> None:
         # The backend resends a pending create, but never a reboot/edit of an existing pod.
         # A previous claim attempt may have landed before its reply was lost. Release only our
         # unstarted claim, and leave any other run or cached answer to the normal duplicate path.
         service = self.container_service.redis_service
         command_id = request.command_id
-        await self._until_stored(
-            f"release unstarted backend command {command_id}",
-            lambda: service.update_backend_command(command_id, claim, "", 0),
-        )
+        if claim is not None:
+            await self._until_stored(
+                f"release unstarted backend command {command_id}",
+                lambda: service.update_backend_command(command_id, claim, "", 0),
+            )
         if not isinstance(request, (ContainerCreateRequest, AddSshPublicKeyRequest)):
             return
         if isinstance(request, ContainerCreateRequest) and await self._until_stored(
@@ -1666,8 +1673,15 @@ class ComputeClient:
                     workload_kind=job_request.workload_kind, started_at_unix_seconds=accepted_ns // 1_000_000_000,
                     create_id=f"reboot:{job_request.command_id}" if reboot else f"create:{job_request.command_id}",
                 )
-            await service.accept_create_dispatch(job_request.pod_id, job_request.command_id, accepted_ns, create)
+            await service.accept_create_dispatch(
+                job_request.pod_id, job_request.command_id, accepted_ns, create,
+                # A resumable create must still reach the successor's startup report.
+                (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token) if reboot else None,
+            )
             return True
+        except ConnectorLeadLost:
+            self.unrecorded_create_acceptances.pop((job_request.pod_id, job_request.command_id), None)
+            raise
         except Exception as exc:
             logger.warning(
                 _m(
@@ -1698,7 +1712,12 @@ class ComputeClient:
                             )
                         )
                         return None
-                    if await self._accept_create_dispatch(job_request, accepted_ns):
+                    try:
+                        recorded = await self._accept_create_dispatch(job_request, accepted_ns)
+                    except ConnectorLeadLost:
+                        driver.close()
+                        return await self._unstarted_after_lead_loss(job_request, None)
+                    if recorded:
                         self.unrecorded_create_acceptances.pop((pod_id, job_request.command_id), None)
                         return await driver
         driver.close()

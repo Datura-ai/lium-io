@@ -138,6 +138,7 @@ async def test_progress_reboot_expires_with_renewed_dispatch_order_only(monkeypa
         wake_at = clock + seconds
         if clock == now:
             clock += ttl - 10
+            await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN, ex=3600)
             assert await client._accept_create_dispatch(reboot, 2)
             assert await client._accept_create_dispatch(reboot.model_copy(update={"command_id": "other"}), 3)
         clock = wake_at
@@ -1515,11 +1516,11 @@ async def test_a_redelivered_create_keeps_its_first_acceptance_time(
     real_accept = redis_service.accept_create_dispatch
     fail = {"cmd-a": 1 if redelivery_records else 2}
 
-    async def flaky_accept(pod_id, command_id, accepted_ns, create):
+    async def flaky_accept(pod_id, command_id, accepted_ns, create, lead):
         if fail.get(command_id):
             fail[command_id] -= 1
             raise redis.exceptions.ConnectionError("down")
-        await real_accept(pod_id, command_id, accepted_ns, create)
+        await real_accept(pod_id, command_id, accepted_ns, create, lead)
 
     monkeypatch.setattr(redis_service, "accept_create_dispatch", flaky_accept)
     monkeypatch.setattr("clients.compute_client.CREATE_DISPATCH_RECORD_RETRY_DELAYS", (0,) * 6)
@@ -2492,3 +2493,32 @@ async def test_resume_recognizes_committed_exec_after_reply_loss():
     assert client.resumed_creates_report.pod_ids == ["pod-1"]
     [record] = (await service.inflight_backend_creates())["pod-1"]
     assert record.resumes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_dispatch_handoff_before_exec_leaves_no_record(monkeypatch, retry):
+    service = _redis_service()
+    client = _client(service)
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    client._reply_drain_failure = AsyncMock()
+    pipe = service.redis.pipeline()
+    execute = pipe.execute
+
+    monkeypatch.setattr("clients.compute_client.CREATE_DISPATCH_RECORD_RETRY_DELAYS", (0,))
+    attempts = 0
+
+    async def change_lead():
+        nonlocal attempts
+        attempts += 1
+        if retry and attempts == 1:
+            raise redis.exceptions.ConnectionError("down")
+        await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "next-connector")
+        return await execute()
+
+    with patch.object(service.redis, "pipeline", return_value=pipe), patch.object(pipe, "execute", change_lead):
+        await client.handle_message(reboot.model_dump_json())
+        await (await client.miner_drivers.get())
+    client._reply_drain_failure.assert_awaited_once()
+    assert not await service.current_create_dispatch(reboot.pod_id)
+    assert not await service.inflight_backend_creates()

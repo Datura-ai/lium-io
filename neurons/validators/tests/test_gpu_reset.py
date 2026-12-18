@@ -2458,3 +2458,13 @@ async def test_reconcile_stop_receipt_after_transport_error(matches):
     assert not report.ok and not report.container_restarted and start.await_count == 2
     assert report.pod_stopped is matches
     assert report.stopped_during_reset is (True if matches else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["before_stop", "save_progress"])
+async def test_reset_bookkeeping_errors_stay_private(step, caplog):
+    failure = AsyncMock(side_effect=ConnectionError("internal-endpoint"))
+    report, start = await _reset(FakeHost(), **{step: failure})
+    assert not report.ok and "internal-endpoint" not in report.detail
+    assert "internal-endpoint" in caplog.text
+    assert start.await_count == int(step == "save_progress")

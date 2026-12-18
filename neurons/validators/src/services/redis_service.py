@@ -1467,7 +1467,8 @@ class RedisService:
                 await self.release_pending_pod_ports(executor_id, pod_id)
 
     async def accept_create_dispatch(
-        self, pod_id: str, command_id: str, accepted_ns: int, create: InflightBackendCreate | None = None
+        self, pod_id: str, command_id: str, accepted_ns: int, create: InflightBackendCreate | None = None,
+        lead: tuple[str, bytes | str] | None = None,
     ) -> None:
         """Records a create the backend sent, placed by `accepted_ns`, the time the receive loop took its message: the
         latest acceptance is the pod's current dispatch, however late its record lands (a write retried after a Redis
@@ -1477,6 +1478,8 @@ class RedisService:
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
+                    if lead is not None:
+                        await self._watch_connector_lead(pipe, *lead)
                     await pipe.watch(key)
                     order = _dispatch_order(await pipe.get(key))
                     first = command_id not in (e[0] for e in order)

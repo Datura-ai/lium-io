@@ -1228,9 +1228,10 @@ async def reset_pod_gpus(
     except GpuResetRefused as refused:
         report.error_code = refused.code
         notes.append(refused.detail)
-    except Exception as exc:  # the start below must still run
+    except Exception:  # the start below must still run
         report.error_code = GpuResetErrorCode.ExecutorUnreachable
-        notes.append(f"reset failed: {exc}")
+        logger.exception("GPU reset failed")
+        notes.append("GPU reset failed")
     finally:
         if preparation_failed:
             notes.append("the stop was not attempted")
