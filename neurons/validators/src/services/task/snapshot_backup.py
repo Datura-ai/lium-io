@@ -10,6 +10,8 @@ from core.log_message import StructuredLogger
 from pydantic import TypeAdapter, ValidationError
 from services.redis_service import RedisService
 
+from core.config import settings
+
 from .check_schedule import SNAPSHOT_TTL, Measurement, Snapshot, SnapshotStore
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,9 @@ class SnapshotBackup:
     async def save_store_to_redis(self) -> None:
         # the whole store under one key; a failed write costs only the copy, never the cycle
         try:
+            # in observation a saved pass outlives a live failure on purpose: it must not be skipped on once a
+            # restart turns skipping on, so the copy is left empty
+            snapshots = self.store.snapshots if settings.CHECK_SCHEDULE_SKIP_ENABLED else {}
             saved_snapshots = [
                 {
                     "key": key,
@@ -39,19 +44,21 @@ class SnapshotBackup:
                         for field in fields(snapshot.measurement)
                     },
                 }
-                for key, snapshot in self.store.snapshots.items()
+                for key, snapshot in snapshots.items()
             ]
-            payload = json.dumps(saved_snapshots)
-            await self.redis_service.set(SNAPSHOT_BACKUP_KEY, payload, ex=int(SNAPSHOT_TTL.total_seconds()))
-            self.log.info("Check schedule store saved", snapshots=len(saved_snapshots), payload_bytes=len(payload))
+            snapshots_json = json.dumps(saved_snapshots)
+            await self.redis_service.set(SNAPSHOT_BACKUP_KEY, snapshots_json, ex=int(SNAPSHOT_TTL.total_seconds()))
+            self.log.info(
+                "Check schedule store saved", snapshots=len(saved_snapshots), json_bytes=len(snapshots_json)
+            )
         except Exception as exc:
             self.log.error("Check schedule store not saved", exc_info=True, error=repr(exc)[:300])
 
     async def restore_store_from_redis(self) -> None:
-        # the copy the last cycle left; a failed read leaves the store empty and every check runs live
+        # the copy the last cycle left; whatever is not read back runs live, as every check did after a restart
         try:
-            payload = await self.redis_service.get(SNAPSHOT_BACKUP_KEY)
-            saved_snapshots = json.loads(payload) if payload else []
+            snapshots_json = await self.redis_service.get(SNAPSHOT_BACKUP_KEY)
+            saved_snapshots = json.loads(snapshots_json) if snapshots_json else []
             measurement_adapters = {
                 measurement_type.__name__: TypeAdapter(measurement_type)
                 for measurement_type in Measurement.__subclasses__()
@@ -61,10 +68,12 @@ class SnapshotBackup:
                 if measurement_adapter is None:
                     continue  # saved by a build that had this check's measurement: the check runs live
                 try:
-                    measurement = measurement_adapter.validate_python(saved["measurement"])
-                except ValidationError:
-                    continue  # this build reads the measurement differently: the check runs live
-                self.store.save(saved["key"], Snapshot(saved["measured_at"], measurement))
+                    snapshot = Snapshot(
+                        float(saved["measured_at"]), measurement_adapter.validate_python(saved["measurement"])
+                    )
+                except (ValidationError, TypeError, ValueError):
+                    continue  # this build reads the entry differently: the check runs live
+                self.store.save(saved["key"], snapshot)
             self.log.info(
                 "Check schedule store restored", saved=len(saved_snapshots), restored=len(self.store.snapshots)
             )

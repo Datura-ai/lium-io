@@ -223,3 +223,13 @@ async def test_dry_run_cycle_does_not_replace_the_saved_check_schedule_store(
     await _run_sync_with_jobs(validator, [miner], {})
 
     validator.snapshot_backup.save_store_to_redis.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_saves_the_check_schedule_store(validator_with_mocks):
+    validator = validator_with_mocks
+
+    with patch("core.validator.SubtensorClient.shutdown", new=AsyncMock()):
+        await validator.stop()
+
+    validator.snapshot_backup.save_store_to_redis.assert_awaited_once()

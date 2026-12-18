@@ -39,6 +39,11 @@ class UnreachableRedis:
         raise ConnectionError("redis is down")
 
 
+@pytest.fixture(autouse=True)
+def skipping_enabled(monkeypatch):
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+
+
 def errors(caplog):
     return [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
 
@@ -86,7 +91,6 @@ async def test_port_check_skips_on_a_store_restored_after_a_restart(monkeypatch)
     await SnapshotBackup(redis, store_before_restart).save_store_to_redis()
     store_after_restart = SnapshotStore()
     await SnapshotBackup(redis, store_after_restart).restore_store_from_redis()
-    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
     ctx.services.connectivity.called_with = None
 
     passed, events, final = await run_pipeline(ports(store_after_restart), ctx)
@@ -114,6 +118,7 @@ async def test_restore_leaves_out_a_measurement_this_build_cannot_read(monkeypat
     redis.values[SNAPSHOT_BACKUP_KEY] = json.dumps([
         {"key": "hotkey:node:gone", "measured_at": 1000.0, "type": "MeasurementOfARemovedCheck", "measurement": {}},
         {"key": "hotkey:node:ports", "measured_at": 1100.0, "type": "PortsMeasurement", "measurement": {"ports": []}},
+        {"key": "hotkey:node:capability", "measured_at": None, "type": "CapabilityMeasurement", "measurement": {"gpu_metrics": None}},
         {"key": "hotkey:node:verifyx", "measured_at": 1200.0, "type": "VerifyxMeasurement", "measurement": {}},
     ])
     store = SnapshotStore()
@@ -135,3 +140,19 @@ async def test_unreachable_redis_fails_neither_the_save_nor_the_restore(monkeypa
 
     assert list(store.snapshots) == ["hotkey:node:verifyx"]
     assert errors(caplog) == ["Check schedule store not saved", "Check schedule store not restored"]
+
+
+@pytest.mark.asyncio
+async def test_observation_saves_an_empty_copy_so_a_restart_into_skipping_measures_every_node(monkeypatch):
+    monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 2000.0)
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", False)
+    redis = KeyValueRedis()
+    store_in_observation = SnapshotStore()
+    store_in_observation.save("hotkey:node:verifyx", Snapshot(1200.0, VerifyxMeasurement()))
+    await SnapshotBackup(redis, store_in_observation).save_store_to_redis()
+    store_after_restart = SnapshotStore()
+
+    await SnapshotBackup(redis, store_after_restart).restore_store_from_redis()
+
+    assert store_after_restart.snapshots == {}
+    assert list(store_in_observation.snapshots) == ["hotkey:node:verifyx"]

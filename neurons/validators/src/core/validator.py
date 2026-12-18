@@ -1042,3 +1042,6 @@ class Validator:
             await SubtensorClient.shutdown()
 
         await self.persist_miner_scores()
+        # the express lane drops measurements between cycles; a stop in that gap must not bring them back
+        if getattr(self, "snapshot_backup", None) is not None and not settings.DRY_RUN:
+            await self.snapshot_backup.save_store_to_redis()
