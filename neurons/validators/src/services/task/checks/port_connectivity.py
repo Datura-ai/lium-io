@@ -206,6 +206,8 @@ class PortConnectivityCheck:
         if not set(measurement.verified_port_pairs) <= declared:
             return None  # the node's port setup changed since: a saved port may no longer be its own
         rented_executor = rental_of_this_node(ctx)
+        if rented_executor is not None and scrape_measured_sysbox_down(ctx.state.specs):
+            return None  # only a live pass reports sysbox_daemon_down, which keeps a renter from rebooting into it
         rented_ports = set(rented_executor.get_rented_ports()) if rented_executor else set()
         rented_data = ctx.state.rented_data
         filler_ports = set(rented_data.get_filler_ports(ctx.executor.uuid)) if rented_data else set()

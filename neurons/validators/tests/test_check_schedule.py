@@ -560,3 +560,15 @@ def test_measurement_is_not_republished_once_the_node_stops_declaring_a_saved_po
     )
 
     assert updates is None
+
+
+def test_measurement_is_not_republished_on_a_rented_node_whose_scrape_saw_sysbox_down():
+    ctx = rented_port_context()
+    specs = {**ctx.state.specs, "sysbox_runtime_scrape_error": "sysbox-fs is not running"}
+    measurement = PortsMeasurement(((8000, 8000),), 1, 1, True)
+
+    updates = PortConnectivityCheck().updates_from_measurement(
+        ctx.model_copy(update={"state": replace(ctx.state, specs=specs)}), measurement
+    )
+
+    assert updates is None
