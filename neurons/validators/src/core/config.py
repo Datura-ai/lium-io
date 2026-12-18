@@ -262,8 +262,9 @@ class Settings(BaseSettings):
     # All burn emission slots route to UID 47 (Datura payout key).
     NEW_BURNERS: list[int] = [47, 47, 47, 47, 47, 47, 47, 47, 47, 47]
     # Expected coldkeys for burner UIDs. Burn weights are withheld when coldkey mismatches.
+    # UID 47 moved to the payout multisig coldkey on 16 Dec 2026 (block 9,736,396).
     BURNER_COLDKEYS: dict[int, str] = {
-        47: "5G694c15wAu1LKi9rpSQqJjpBfg4K1oiBxEm5QSVdVZAfp9f",
+        47: "5CfwoHjFDid8srQyvUQa6AVXpFL3Z2gEVve54viz8FXoEfgD",
     }
 
     # Comma-separated miner hotkeys that earn no subnet incentive from this validator. Their
