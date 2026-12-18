@@ -2327,6 +2327,14 @@ async def test_an_interrupted_reset_reads_nothing_when_the_container_changed_bet
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("following,expected", [("paused", True), ("exited", None)])
+async def test_an_interrupted_reset_does_not_count_a_pause_as_a_stop(following, expected):
+    running, _ = await _interrupted_state(InterruptedRunHost(statuses=("paused", following)))
+
+    assert running is expected
+
+
+@pytest.mark.asyncio
 async def test_an_interrupted_reset_reads_nothing_while_the_container_restarts():
     running, _ = await _interrupted_state(InterruptedRunHost(statuses=("restarting", "restarting")))
 

@@ -778,8 +778,8 @@ class ComputeClient:
                         if _terminal_create_reply(log_to_send) and log_to_send.command_id:
                             if isinstance(log_to_send, FailedContainerRequest):
                                 # A failure before dispatch never entered _run_create_job's cleanup.
-                                await self._retire_backend_create_record(log_to_send.pod_id, f"create:{log_to_send.command_id}")
-                            await self._retire_backend_create_record(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
+                                self._queue_create_retirement(log_to_send.pod_id, f"create:{log_to_send.command_id}")
+                            self._queue_create_retirement(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
                         elif isinstance(log_to_send, FailedContainerRequest) and log_to_send.command_id:
                             # RentingInProgress still needs restart recovery while the dispatch order lives.
                             self._retire_create_in_background(
@@ -791,7 +791,7 @@ class ComputeClient:
                             )
                         elif getattr(log_to_send, "failure_step", None) == CREATE_CUT_OFF_BY_RESTART_STEP:
                             for create_id in self._restart_reported_create_ids.pop(log_to_send.pod_id, ()):
-                                await self._retire_backend_create_record(log_to_send.pod_id, create_id)
+                                self._queue_create_retirement(log_to_send.pod_id, create_id)
                     except Exception as exc:
                         if isinstance(exc, FrameTooBig):
                             # checked before the send: requeued, it went first on every reconnect and closed each new
@@ -1829,6 +1829,12 @@ class ComputeClient:
                 "Failed to keep or resend an unanswered created-container report",
                 extra=get_extra_info({**self.logging_extra, "pod_id": pod_id, "error": str(exc)}),
             )
+        )
+
+    def _queue_create_retirement(self, pod_id: str, create_id: str) -> None:
+        # Once sent, a Redis stall must not delay unrelated WebSocket replies.
+        self._retire_create_in_background(
+            pod_id, functools.partial(self.container_service.redis_service.remove_inflight_backend_create, pod_id, create_id)
         )
 
     async def _retire_backend_create_record(self, pod_id: str, create_id: str) -> None:

@@ -427,6 +427,7 @@ class InflightBackendCreate(BaseModel):
     # stored (it carries the renter's environment and credentials); the backend re-sends it from its own records.
     resumes: int = 0
     resume_on_restart: bool | None = None
+    declined: bool = False
 
     @property
     def reboot_command(self) -> str:
@@ -1778,7 +1779,13 @@ class RedisService:
         while True:
             remaining = await self.redis.eval(
                 """
-                if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return -2 end
+                local raw = redis.call('HGET', KEYS[1], ARGV[1])
+                if not raw then return -2 end
+                local record = cjson.decode(raw)
+                if not record.declined then
+                    record.declined = true
+                    redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(record))
+                end
                 local ttl = redis.call('PTTL', KEYS[2])
                 if ttl == -2 then redis.call('HDEL', KEYS[1], ARGV[1]) end
                 return ttl
@@ -1913,7 +1920,14 @@ class RedisService:
     async def backend_create_inflight(self, pod_id: str) -> bool:
         """Whether the connector is running any create, reboot or edit of the pod (another process)."""
         fields = await self.hgetall(INFLIGHT_BACKEND_CREATES_KEY)
-        return any(_pod_of_inflight_create_field(field) == pod_id for field in fields)
+        for field, raw in fields.items():
+            if _pod_of_inflight_create_field(field) != pod_id:
+                continue
+            # Keep a declined reboot for restart reporting, without vetoing repair.
+            record = InflightBackendCreate.model_validate_json(raw)
+            if not (record.reboot_command and record.declined):
+                return True
+        return False
 
     async def inflight_backend_creates(self) -> dict[str, list[InflightBackendCreate]]:
         """pod id -> every create the backend sent for it that is still recorded"""

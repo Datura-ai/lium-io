@@ -103,6 +103,28 @@ async def test_a_create_cut_off_by_a_restart_is_reported_failed_and_its_pending_
 
 
 @pytest.mark.asyncio
+async def test_delivered_failure_cleanup_does_not_block_the_next_reply():
+    service = _redis_service()
+    client = _client(service)
+    client.message_queue = OutgoingMessages()
+    client.lock = asyncio.Lock()
+    client.ws = object()
+    client.send_model = AsyncMock()
+    client._retire_create_in_background = MagicMock()
+    service.remove_inflight_backend_create = AsyncMock()
+    for command in ("first", "second"):
+        client.message_queue.append(FailedContainerRequest(
+            pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", command_id=command, msg="failed",
+        ))
+    with patch.object(client.message_queue.appended, "wait", side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await client.handle_send_messages()
+    assert client.send_model.await_count == 2
+    service.remove_inflight_backend_create.assert_not_awaited()
+    assert client._retire_create_in_background.call_count == 4
+
+
+@pytest.mark.asyncio
 async def test_progress_reboot_expires_with_renewed_dispatch_order_only(monkeypatch):
     # Reject any attempt to use Redis 7.4 hash field expiry, including inside MULTI.
     def unsupported(*args, **kwargs):
@@ -137,10 +159,12 @@ async def test_progress_reboot_expires_with_renewed_dispatch_order_only(monkeypa
         assert await service.accepted_reboot("pod-1", reboot.command_id)
         wake_at = clock + seconds
         if clock == now:
+            assert not await service.backend_create_inflight("pod-1")
             clock += ttl - 10
             await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN, ex=3600)
             assert await client._accept_create_dispatch(reboot, 2)
             assert await client._accept_create_dispatch(reboot.model_copy(update={"command_id": "other"}), 3)
+        assert await service.backend_create_inflight("pod-1")
         clock = wake_at
 
     client._retire_create_in_background.assert_called_once()
@@ -668,6 +692,7 @@ async def test_the_redis_record_of_a_create_holds_only_tracking_metadata() -> No
         "create_id",
         "resumes",
         "resume_on_restart",
+        "declined",
     }
     for secret in ("registry-pw", "env-secret", "sk-1", "HF_TOKEN", "environment", "docker_password"):
         assert secret not in stored_raw[0]

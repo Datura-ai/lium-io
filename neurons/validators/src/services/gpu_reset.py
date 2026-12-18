@@ -1349,9 +1349,10 @@ async def _interrupted_reset_read(
     if state.exit_code != 0 and reports_missing_container(state.stderr or "", container_name):
         return False  # confirmed absent, subject to the same two settled host reads as a stopped container
     status = (state.stdout or "").strip() if state.exit_code == 0 else ""
-    if status == "running":
+    # A paused container has started. It still needs the same mount check as a running one.
+    if status in ("running", "paused"):
         return True
-    if status in ("created", "exited", "paused", "dead"):
+    if status in ("created", "exited", "dead"):
         return False
     return None  # restarting, removing, or unreadable
 
