@@ -15239,7 +15239,7 @@ class DockerService:
         default_extra: dict[str, Any],
         miner_hotkey: str,
         expected_id: str | None = None,
-        record_reset_start: bool = False,
+        confirm_reset_stop: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         # start a container that already exists and restore the two things a bare `docker start`
         # drops: the gocryptfs plaintext mount of an encrypted rental volume, and the sshd the
@@ -15309,16 +15309,22 @@ class DockerService:
                 except (RentalEgressGuardRefused, _RentalEgressRulesMissing) as refused:
                     refused.pod_running = running_before
                     raise
-                if stopped_before and record_reset_start and await self._encrypted_local_volume_name(
+                if stopped_before and confirm_reset_stop and await self._encrypted_local_volume_name(
                     docker_client, container_id
                 ):
                     # A precheck start can be interrupted before there is any stop receipt.
                     # Persist the immutable id under the start lock until remount succeeds.
-                    await self._mark_half_started_stop_pending(
-                        executor_info, pod_id,
-                        (container_name, container_id, datetime.now(timezone.utc).isoformat(), local_volume_path or ""),
-                        default_extra, required=True,
-                    )
+                    try:
+                        await self._mark_half_started_stop_pending(
+                            executor_info, pod_id,
+                            (container_name, container_id, datetime.now(timezone.utc).isoformat(), local_volume_path or ""),
+                            default_extra, required=True,
+                        )
+                    except Exception:
+                        # Interrupted recovery also checks this command's host receipt
+                        # before reconciling the mount. A precheck start has no receipt.
+                        if not await confirm_reset_stop():
+                            raise
                 stale_mount_error: Exception | None = None
                 try:
                     # inside the cleanup: the SDK call runs in a thread, so a cancel can land after Docker started the pod
@@ -18138,10 +18144,14 @@ class DockerService:
                 )
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
+            receipt = ResetStopReceipt.for_reset(
+                payload.container_name, payload.pod_id, payload.request_id, payload.command_id
+            ) if payload.answer_until_receipt and payload.command_id else None
+
             async def start_container() -> None:
                 try:
                     await self.start_existing_container(
-                        record_reset_start=bool(payload.answer_until_receipt and payload.command_id),
+                        confirm_reset_stop=(lambda: receipt.confirmed(runner)) if receipt else None,
                         executor_info=executor_info,
                         private_key=private_key,
                         known_hosts_policy=known_hosts_policy,
@@ -18166,9 +18176,7 @@ class DockerService:
 
             return await reset_pod_gpus(
                 runner,
-                stop_receipt=ResetStopReceipt.for_reset(
-                    payload.container_name, payload.pod_id, payload.request_id, payload.command_id
-                ) if payload.answer_until_receipt and payload.command_id else None,
+                stop_receipt=receipt,
                 before_stop=(lambda: self.redis_service.save_reset_progress(payload.command_id, None))
                 if payload.answer_until_receipt and payload.command_id else None,
                 save_progress=save_progress if payload.answer_until_receipt and payload.command_id else None,

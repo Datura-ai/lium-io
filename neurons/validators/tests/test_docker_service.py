@@ -3852,7 +3852,8 @@ async def test_a_start_cancelled_during_the_remount_stops_the_container(docker_s
 @pytest.mark.asyncio
 @pytest.mark.parametrize("encrypted", [True, False])
 @pytest.mark.parametrize("path", ["/workspace", None])
-async def test_reset_start_requires_durable_identity_before_start(docker_service, monkeypatch, encrypted, path):
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_reset_start_requires_durable_identity_before_start(docker_service, monkeypatch, encrypted, path, confirmed):
     monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock(return_value="pkey"))
     client = docker_service.rental_docker_client_factory.client
     client.running = False
@@ -3860,22 +3861,23 @@ async def test_reset_start_requires_durable_identity_before_start(docker_service
     client.mount_source_for_destination = AsyncMock(return_value="cipher" if encrypted else None)
     monkeypatch.setattr("services.docker_service.node_ssh_connect", MagicMock())
     docker_service._restore_mount_and_sshd_after_start = AsyncMock()
-    start = _start_existing(docker_service, record_reset_start=True, path=path)
-    if encrypted:
+    check = AsyncMock(return_value=confirmed)
+    start = _start_existing(docker_service, confirm_reset_stop=check, path=path)
+    if encrypted and not confirmed:
         with pytest.raises(TimeoutError):
             await start
-        mark.assert_awaited_once()
-        assert mark.await_args.args[1].startswith("pod-id:")
         assert not client.started_containers
     else:
         await start
-        mark.assert_not_awaited()
         assert client.started_containers == ["cid"]
+    assert mark.await_count == check.await_count == int(encrypted)
+    if encrypted:
+        assert mark.await_args.args[1].startswith("pod-id:")
 
 
-def _start_existing(docker_service, executor_uuid="exec-1", record_reset_start=False, path="/workspace"):
+def _start_existing(docker_service, executor_uuid="exec-1", confirm_reset_stop=None, path="/workspace"):
     return docker_service.start_existing_container(
-        record_reset_start=record_reset_start,
+        confirm_reset_stop=confirm_reset_stop,
         executor_info=ExecutorSSHInfo(
             uuid=executor_uuid,
             address="127.0.0.1",
