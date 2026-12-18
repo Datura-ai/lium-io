@@ -15188,7 +15188,9 @@ case "$1" in
   esac ;;
   inspect) case "$3" in
     *Running*Paused*StartedAt*) echo "$(cat "$s/running") $(cat "$s/paused") $(cat "$s/started_at")" ;;
-    *Paused*StartedAt*) echo "$(cat "$s/paused") $(cat "$s/started_at")" ;;
+    *Paused*StartedAt*)
+      if [ "{kill_mode}" = inspect_once ] && [ ! -f "$s/missed" ]; then touch "$s/missed"; exit 1; fi
+      echo "$(cat "$s/paused") $(cat "$s/started_at")" ;;
     *Running*) cat "$s/running" ;;
     *StartedAt*) cat "$s/started_at" ;;
     *Pid*) echo {pid} ;;
@@ -15239,6 +15241,12 @@ def test_fenced_stop_thaws_only_a_killed_run(tmp_path, monkeypatch, mode, expect
         assert running == "false"
     else:
         assert "unpause cid" not in calls and paused == "true" and running == "true"
+
+
+def test_fenced_stop_restores_pause_after_first_inspection_fails(tmp_path):
+    code, calls, paused, running = _run_fence(tmp_path, expected_mount=1, kill_mode="inspect_once")
+    assert code == 3 and running == "true" and paused == "false"
+    assert "kill cid" not in calls and calls.count("unpause cid") == 1
 
 
 def test_fenced_stop_undoes_pause_acquired_on_restarted_run(tmp_path):

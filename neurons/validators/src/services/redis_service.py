@@ -2087,10 +2087,17 @@ class RedisService:
             return RecentGpuReset(pod_id=raw)
 
     async def renting_in_progress(
-        self, miner_hotkey: str, executor_id: str, pod_id: str | None = None, except_kind: str | None = None
+        self, miner_hotkey: str, executor_id: str, pod_id: str | None = None, except_kind: str | None = None,
+        *, exclude_recovery: bool = False,
     ) -> bool:
         """`except_kind`: marks of that kind do not count."""
         pending_pods: list[dict] = await self.get_pending_pods(miner_hotkey, executor_id)
+        if exclude_recovery:
+            pending_pods = [
+                item for item in pending_pods
+                if item.get("kind") != GPU_RESET_PENDING_KIND
+                or not str(item.get("request_id")).startswith(GPU_RESET_RECOVERY_PREFIX)
+            ]
         if except_kind:
             pending_pods = [item for item in pending_pods if item.get("kind") != except_kind]
 

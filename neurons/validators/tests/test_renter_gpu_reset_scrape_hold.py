@@ -1850,7 +1850,15 @@ async def test_two_recent_resets_cover_their_own_missing_cards(context_factory, 
 async def test_recovery_guard_blocks_delete_without_preserving_score(context_factory):
     service = _redis_service()
     await _scored_on_all_eight(context_factory, service)
+    from services.task.checks.port_connectivity import PortConnectivityCheck
+
     await service.hold_reset_recovery(RENTAL_OWNER, EXECUTOR, POD_ID, "recovery:reset", H200_UUIDS)
+    ctx = MagicMock(miner_hotkey=RENTAL_OWNER)
+    ctx.services.redis = service
+    ctx.executor.uuid = EXECUTOR
+    ctx.state.sysbox_runtime = True
+    result = MagicMock(sysbox_runtime=False, dind_ok=True)
+    assert not await PortConnectivityCheck._should_keep_last_known_sysbox(ctx, result, {})
     assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
     _, event, ctx, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
     assert event.reason_code == Msg.SCRAPE_FAILED_NO_GPU.reason

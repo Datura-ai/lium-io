@@ -850,7 +850,9 @@ class PortConnectivityCheck:
         # known value and let the next verification cycle re-measure. Mirrors
         # the rented-executor sysbox fallback in ExecutorConnectivityService.
         sysbox_downgraded = ctx.state.sysbox_runtime and not result.sysbox_runtime
-        if sysbox_downgraded and await ctx.services.redis.renting_in_progress(ctx.miner_hotkey, ctx.executor.uuid):
+        if sysbox_downgraded and await ctx.services.redis.renting_in_progress(
+            ctx.miner_hotkey, ctx.executor.uuid, exclude_recovery=True
+        ):
             return True
         if not settings.DIND_PROBE_FIRST_MISS_GRACE:
             return False

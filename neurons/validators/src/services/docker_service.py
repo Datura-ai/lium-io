@@ -3944,8 +3944,9 @@ def _fenced_stop_command(
         'if $d pause "$id" >/dev/null 2>&1; then '
         # A restart can land between the initial inspect and pause. Undo our
         # pause on that run only, even when it is not the requested stop target.
-        'acquired=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || exit 3; '
-        'case "$acquired" in "true "?*) trap restore_pause EXIT ;; *) exit 4 ;; esac; '
+        'acquired="true $expected"; trap restore_pause EXIT; '
+        'observed=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || exit 3; '
+        'case "$observed" in "true "?*) acquired=$observed ;; *) exit 4 ;; esac; '
         '[ "$acquired" = "true $expected" ] || exit 4; '
         'else '
         f'r=$($d inspect -f {running} "$id") || exit 3; '

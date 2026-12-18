@@ -94,7 +94,7 @@ class DummyRedis:
     async def clear_disk_pressure_deferrals(self, miner_hotkey, executor_id, *, shadow):
         self.deferrals.pop((miner_hotkey, executor_id, shadow), None)
 
-    async def renting_in_progress(self, miner_hotkey: str, executor_uuid: str) -> bool:
+    async def renting_in_progress(self, miner_hotkey: str, executor_uuid: str, *, exclude_recovery=False) -> bool:
         return self.renting_in_progress_value
 
     async def record_dind_probe_miss(self, miner_hotkey: str, executor_id: str, ttl_seconds: int) -> bool:
