@@ -3,6 +3,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
+import redis.exceptions
 from incentive.burn_service import verified_burner_hotkey
 
 from clients.backend_client import BackendClient, BackendRejected
@@ -19,6 +20,9 @@ logger = logging.getLogger("core.validator")
 # accepted submissions whose inclusion the backend has not acknowledged yet, {tempo_index: block}, each retried
 # every cycle until its own acknowledgement, so the attribution has the block every vector went in at
 PENDING_INCLUSION_KEY = "settlement_pending_inclusion"
+# DAH-8118: [tempo_index, block before submission] until the backend acknowledges. A null block means live
+# submissions have taken over LastUpdate. Retry that window first when enforcement resumes.
+UNLANDED_WINDOW_KEY = "settlement_unlanded_window"
 # cycle reports the backend has not acknowledged yet, replayed every cycle until it does
 UNACKED_CYCLE_REPORTS_KEY = "settlement_unacked_cycle_reports"
 UNACKED_LIVE_WEIGHTS_KEY = "settlement_unacked_live_weights"
@@ -41,7 +45,9 @@ class SettlementService:
         # the tempo index already submitted (or read, in shadow, or found empty): should_set_weights stays true for a
         # tick or two after a submission, and a second attempt for the same frozen window would be rejected as too fast
         self._settled_tempo_done: int | None = None
+        self._latest_inclusion_block = 0
         # inclusions not acknowledged yet, also held here: a Redis down at both keeps must not lose one
+        self._unlanded_window: tuple[int, int | None] | None = None
         self._unacknowledged_inclusions: dict[str, int] = {}
 
     async def report_cycle_scores(
@@ -306,9 +312,26 @@ class SettlementService:
             )
             await self._alert_if_near_activity_cutoff()
             return False
-        window = await self._fetch_settled_window(index, tempo)
+        if not await self._recover_window():
+            await self._alert_if_near_activity_cutoff()
+            return False
+        window_index = self._unlanded_window[0] if self._unlanded_window else index
+        # Fetching freezes the window. Preserve its index before either the fetch or the
+        # chain write can take effect, even if neither pending-report write later succeeds.
+        if self._unlanded_window is None or self._unlanded_window[1] is None:
+            # Recovery can observe a landing newer than the head sampled by current_tempo.
+            # Persist that floor too, so a restart cannot attribute it to this window.
+            baseline = max(block_before, self._latest_inclusion_block)
+            if not await self._keep_unlanded_window((window_index, baseline)):
+                return False
+        window = await self._fetch_settled_window(window_index, tempo)
+        if window is not None and window.inclusion_block is not None:
+            await self._keep_unlanded_window(None)  # a stale keep of a window already on chain: never sent twice
+            return False
         if window is None or not any(window.hotkey_scores.values()):  # all zero would land as uniform weights
             if window is not None:
+                await self._keep_unlanded_window(None)
+            if window is not None and window_index == index:
                 self._settled_tempo_done = index  # frozen empty: asking again only gets the same answer
             self.log.error(
                 "[settlement] no settled window; the weights in force stay",
@@ -322,14 +345,15 @@ class SettlementService:
             self._settled_tempo_done = index
             # the block read before the submission when the read after it fails: the window's deposits are owed
             # back only once its inclusion is reported, so it is never left unreported
-            await self._confirm_inclusion(index, block if block is not None else block_before)
+            await self._confirm_inclusion(window_index, block if block is not None else block_before)
         else:
             await self._alert_if_near_activity_cutoff()
         self.log.info(
             "[settlement] window submitted"
             if accepted
             else "[settlement] window submission failed",
-            tempo_index=index,
+            tempo_index=window_index,
+            submitted_in_tempo=index,
             cycles=len(window.cycle_ids),
             hotkeys=len(window.hotkey_scores),
             withheld_shares=window.withheld_count,
@@ -352,6 +376,7 @@ class SettlementService:
         """Tell the backend the block read right after the chain accepted the tempo's vector (the extrinsic landed
         at or just before it); kept before the report, so a restart while it is in flight does not lose it, and
         retried until the backend answers. Returns whether it answered."""
+        self._latest_inclusion_block = max(self._latest_inclusion_block, block)
         await self._keep_pending_inclusion(index, block)
         try:
             confirmed = await self.backend_client.report_settled_weights_result(index, block)
@@ -360,11 +385,16 @@ class SettlementService:
                 "[settlement] inclusion report raised", tempo_index=index, error=str(exc)
             )
             confirmed = None
+        # Clear only this window, and only after acknowledgement. If clearing fails,
+        # retain its exact inclusion for the next retry, including after a restart.
+        if confirmed is not None and self._unlanded_window and self._unlanded_window[0] == index:
+            if not await self._keep_unlanded_window(None):
+                return False
         # kept again when unanswered: the keep above may have met a Redis that has recovered since
         await self._keep_pending_inclusion(index, block if confirmed is None else None)
         return confirmed is not None
 
-    async def _keep_pending_inclusion(self, index: int, block: int | None) -> None:
+    async def _keep_pending_inclusion(self, index: int, block: int | None) -> bool:
         # None drops the tempo's entry. Each tempo's stays until its own acknowledgement: a later one never clears it
         if block is None:
             self._unacknowledged_inclusions.pop(str(index), None)
@@ -376,24 +406,116 @@ class SettlementService:
                 "[settlement] could not read the pending inclusions; left as they are",
                 tempo_index=index,
             )
-            return
+            return False
         if block is None:
             pending.pop(str(index), None)
         else:
             pending[str(index)] = block
         try:
-            await self.redis_service.set(PENDING_INCLUSION_KEY, json.dumps(pending))
+            return bool(await self.redis_service.set(PENDING_INCLUSION_KEY, json.dumps(pending)))
         except Exception as exc:
             self.log.warning("[settlement] could not keep the pending inclusions", error=str(exc))
+            return False
+
+    async def drain_pending_after_live(self) -> None:
+        """A backend outage must not prevent the live submission or discard its predecessor."""
+        try:
+            await asyncio.wait_for(self._retry_pending_inclusion(), timeout=SETTLEMENT_REPORTING_BUDGET_SECONDS)
+        except TimeoutError:
+            self.log.warning("[settlement] inclusion still pending after live submission")
 
     async def _retry_pending_inclusion(self) -> bool:
         """Whether every kept inclusion is acknowledged now; stops at the first one the backend does not take."""
         pending = await self._pending_inclusions()
         if pending is None:
             return False
+        if pending and not await self._load_unlanded_window():
+            return False
         for index, block in sorted(pending.items()):
             if not await self._confirm_inclusion(int(index), int(block)):
                 return False
+        return True
+
+    async def _load_unlanded_window(self, *, allow_unavailable: bool = False) -> bool:
+        if self._unlanded_window is not None:
+            return True
+        try:
+            raw = await self.redis_service.get(UNLANDED_WINDOW_KEY)
+        except Exception as exc:
+            if allow_unavailable and isinstance(exc, (OSError, redis.exceptions.RedisError)):
+                self.log.warning("[settlement] saved window unavailable, continuing live weights in off mode", error=str(exc))
+                return True
+            self.log.error("[settlement] cannot read the saved window", error=str(exc))
+            return False
+        try:
+            kept = json.loads(raw) if raw else None
+            if kept is not None:
+                if not isinstance(kept, list) or len(kept) != 2:
+                    raise ValueError("invalid saved window")
+                index, before = kept
+                self._unlanded_window = (int(index), int(before) if before is not None else None)
+        except Exception as exc:
+            self.log.error("[settlement] cannot read the saved window", error=str(exc))
+            return False
+        return True
+
+    async def _recover_window(self, *, before_live: bool = False) -> bool:
+        """Only attribute LastUpdate while the saved attempt is the sole possible writer."""
+        if not await self._load_unlanded_window():
+            return False
+        if self._unlanded_window is None or self._unlanded_window[1] is None:
+            return True
+        index, before = self._unlanded_window
+        if before_live:
+            pending = await self._pending_inclusions()
+            if pending is None:
+                return False
+            if str(index) in pending:
+                return await self._handoff_landing(index, int(pending[str(index)]))
+        try:
+            landed = await self.subtensor_client.run_chain_read(self.subtensor_client.get_last_update_block)
+        except Exception as exc:
+            self.log.error("[settlement] cannot read where weights landed", tempo_index=index, error=str(exc))
+            return False
+        if landed <= before:
+            return True
+        if before_live:
+            return await self._handoff_landing(index, landed)
+        return await self._confirm_inclusion(index, landed)
+
+    async def _handoff_landing(self, index: int, landed: int) -> bool:
+        # The in-memory copy alone cannot survive a restart after live weights replace LastUpdate.
+        # Save the exact block first. Only then can this window leave the retry queue.
+        if not await self._keep_pending_inclusion(index, landed):
+            return False
+        return await self._keep_unlanded_window(None)
+
+    async def prepare_live_submission(self) -> bool:
+        """Resolve any earlier landing before a live submission can replace LastUpdate.
+        If it never landed, persist the window without a chain baseline until enforce retries it.
+        """
+        # Default validators must keep submitting during Redis outages. An enforce rollback
+        # requires both settlement keys drained first. Never ignore a known or malformed window.
+        allow_unavailable = settings.SETTLEMENT_MODE == "off" and not self._unacknowledged_inclusions
+        if not await self._load_unlanded_window(allow_unavailable=allow_unavailable):
+            return False
+        if self._unlanded_window is None or self._unlanded_window[1] is None:
+            return True
+        if not await self._recover_window(before_live=True):
+            return False
+        if self._unlanded_window is None:
+            return True
+        return await self._keep_unlanded_window((self._unlanded_window[0], None))
+
+    async def _keep_unlanded_window(self, unlanded: tuple[int, int | None] | None) -> bool:
+        try:
+            if not await self.redis_service.set(UNLANDED_WINDOW_KEY, json.dumps(unlanded)):
+                self.log.error("[settlement] saved window write refused")
+                return False
+        except Exception as exc:
+            self.log.warning("[settlement] could not keep the unlanded window", error=str(exc))
+            return False
+        self._unlanded_window = unlanded
         return True
 
     async def _alert_if_near_activity_cutoff(self) -> None:

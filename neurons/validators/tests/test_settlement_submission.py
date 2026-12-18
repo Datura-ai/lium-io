@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import redis.exceptions
 
 from clients.backend_client import (
     DEFINITIVE_REJECTIONS,
@@ -17,7 +18,7 @@ from clients.backend_client import (
 from clients.subtensor_client import fold_unregistered_into_burner, scored_registered_neurons
 from core.settlement import cycle_node_shares, share_moved, tempo_index
 from core.validator import Validator
-from core.settlement_service import SettlementService, PENDING_INCLUSION_KEY, UNACKED_CYCLE_REPORTS_MAX, UNACKED_LIVE_WEIGHTS_KEY
+from core.settlement_service import SettlementService, UNLANDED_WINDOW_KEY, PENDING_INCLUSION_KEY, UNACKED_CYCLE_REPORTS_MAX, UNACKED_LIVE_WEIGHTS_KEY
 from incentive.burn_service import verified_burner_hotkey
 
 WINDOW = SettledWeights(
@@ -56,6 +57,7 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
         get_current_block=MagicMock(return_value=123456),
         get_tempo=MagicMock(return_value=360),
         get_last_update=MagicMock(return_value=50),
+        get_last_update_block=MagicMock(return_value=120000),
         get_weights_rate_limit=MagicMock(return_value=100),
         # the real client runs the read in a thread, one at a time; here it runs inline
         run_chain_read=AsyncMock(side_effect=lambda chain_read, *args: chain_read(*args)),
@@ -524,6 +526,80 @@ async def test_a_rejected_submission_is_retried_on_the_next_tick():
 
 
 @pytest.mark.asyncio
+async def test_a_window_that_landed_while_the_client_saw_an_error_has_its_inclusion_reported():
+    # DAH-8118 tempo 26885: the weights went in, the client got 'Block not found'
+    validator = _validator(window=WINDOW, accepted=True)
+    validator.subtensor_client.set_weights = AsyncMock(side_effect=RuntimeError("Block not found"))
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
+
+    validator.subtensor_client.set_weights = AsyncMock(return_value=(True, 123456 + 360))
+    validator.subtensor_client.get_last_update_block.return_value = 123460
+    validator.subtensor_client.get_current_block.return_value = 123456 + 360
+    validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=1))
+    validator.backend_client.get_settled_weights = AsyncMock(return_value=WINDOW.model_copy(update={"tempo_index": 343}))
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
+
+    assert validator.backend_client.report_settled_weights_result.await_args_list[0].args == (342, 123460)
+    validator.backend_client.get_settled_weights.assert_awaited_once_with(343, 360)
+    assert validator.settlement._unlanded_window is None
+
+
+@pytest.mark.asyncio
+async def test_a_window_that_never_landed_is_sent_in_the_next_tempo_and_not_skipped():
+    # DAH-8118 tempo 26918: the extrinsic sat in the pool and the retries were refused until the tempo ended
+    validator = _validator(window=WINDOW, accepted=False)
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
+
+    validator.subtensor_client.set_weights = AsyncMock(return_value=(True, 123456 + 360))
+    validator.subtensor_client.get_last_update_block.return_value = 120000
+    validator.subtensor_client.get_current_block.return_value = 123456 + 360
+    validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=1))
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
+
+    assert validator.backend_client.get_settled_weights.await_args_list[-1].args == (342, 360)
+    validator.subtensor_client.set_weights.assert_awaited_once()
+    validator.backend_client.report_settled_weights_result.assert_awaited_once_with(342, 123456 + 360)
+    assert validator.settlement._unlanded_window is None
+    # this tempo's window is never read, so its cycles fold into the next one the backend serves
+    validator.subtensor_client.get_current_block.return_value = 123456 + 720
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
+    assert validator.backend_client.get_settled_weights.await_args_list[-1].args == (344, 360)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_window_is_kept_across_a_restart_and_waits_while_the_chain_cannot_be_read():
+    validator = _validator(window=WINDOW, accepted=True)
+    validator.redis_service.get = AsyncMock(
+        side_effect=lambda key: json.dumps([341, 123000]) if key == UNLANDED_WINDOW_KEY else None
+    )
+    validator.subtensor_client.get_last_update_block.side_effect = RuntimeError("rpc down")
+
+    settled = await validator.settlement.submit_settled_window(validator.active_hotkeys)
+
+    assert settled is False
+    validator.backend_client.get_settled_weights.assert_not_awaited()
+    validator.subtensor_client.set_weights.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_an_unreadable_failed_window_key_holds_the_window_instead_of_skipping_it():
+    validator = _validator(window=WINDOW, accepted=True)
+    async def get(key):
+        if key == UNLANDED_WINDOW_KEY:
+            raise ConnectionError("redis down")
+        return None
+
+    validator.redis_service.get = AsyncMock(side_effect=get)
+
+    settled = await validator.settlement.submit_settled_window(validator.active_hotkeys)
+
+    assert settled is False
+    validator.backend_client.get_settled_weights.assert_not_awaited()
+    validator.subtensor_client.set_weights.assert_not_awaited()
+    assert validator.settlement._unlanded_window is None  # not cached as "none", so the key is read again next tempo
+
+
+@pytest.mark.asyncio
 async def test_a_cycle_report_the_backend_rejects_is_dropped_not_replayed():
     validator = _validator(window=None, accepted=True)
     queue = _with_report_queue(validator)
@@ -599,7 +675,9 @@ async def test_the_inclusion_is_kept_before_it_is_reported():
 @pytest.mark.asyncio
 async def test_a_pending_inclusion_is_reported_before_the_next_window_is_read():
     validator = _validator(window=WINDOW, accepted=True)
-    validator.redis_service.get = AsyncMock(return_value=json.dumps({"341": 123000}))
+    validator.redis_service.get = AsyncMock(
+        side_effect=lambda key: json.dumps({"341": 123000}) if key == PENDING_INCLUSION_KEY else None
+    )
     calls = []
     validator.backend_client.report_settled_weights_result = AsyncMock(
         side_effect=lambda index, block: calls.append(("report", index)) or MagicMock(inclusion_block=block)
@@ -636,7 +714,9 @@ async def test_a_redis_read_failure_never_overwrites_the_pending_inclusions():
 @pytest.mark.asyncio
 async def test_the_next_window_waits_while_an_accepted_one_is_not_reported():
     validator = _validator(window=WINDOW, accepted=True)
-    validator.redis_service.get = AsyncMock(return_value=json.dumps({"341": 123000, "340": 122600}))
+    validator.redis_service.get = AsyncMock(
+        side_effect=lambda key: json.dumps({"341": 123000, "340": 122600}) if key == PENDING_INCLUSION_KEY else None
+    )
 
     settled = await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
@@ -661,7 +741,12 @@ async def test_an_inclusion_redis_could_not_keep_before_the_report_is_kept_after
 @pytest.mark.asyncio
 async def test_an_inclusion_redis_never_kept_still_holds_the_next_window_back():
     validator = _validator(window=WINDOW, accepted=True)
-    validator.redis_service.set = AsyncMock(side_effect=ConnectionError("redis down"))
+    async def lose_pending(key, value):
+        if key == PENDING_INCLUSION_KEY:
+            raise ConnectionError("redis down")
+        return True
+
+    validator.redis_service.set = AsyncMock(side_effect=lose_pending)
 
     await validator.settlement.submit_settled_window(validator.active_hotkeys)
     validator.redis_service.set = AsyncMock()
@@ -758,3 +843,194 @@ async def test_enforce_uses_the_active_hotkeys_at_each_submission(monkeypatch):
 
     submissions = validator.subtensor_client.set_weights.await_args_list
     assert [call.kwargs["active_hotkeys"] for call in submissions] == [{"first"}, {"second"}]
+
+
+def _restart_with_window(store, calls, *, block=123816, landed=123460, acknowledge=True, fail_pending=False):
+    validator = _validator(window=None, accepted=True)
+    validator.completed_cycles_since_start = 1
+    validator.subtensor_client.should_set_weights = AsyncMock(return_value=True)
+    validator.subtensor_client.get_current_block.return_value = block
+    validator.subtensor_client.get_last_update_block.return_value = landed
+    validator.redis_service.get.side_effect = store.get
+
+    async def save(key, value):
+        if fail_pending and key == PENDING_INCLUSION_KEY:
+            raise ConnectionError("pending write failed")
+        store[key] = value
+        return True
+
+    async def fetch(index, tempo):
+        calls.append(("fetch", index))
+        return WINDOW if index == 342 else None
+
+    async def report(index, inclusion):
+        calls.append(("report", index, inclusion))
+        return MagicMock(inclusion_block=inclusion) if acknowledge else None
+
+    validator.redis_service.set.side_effect = save
+    validator.backend_client.get_settled_weights.side_effect = fetch
+    validator.backend_client.report_settled_weights_result.side_effect = report
+    return validator
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_pending", [False, True])
+async def test_inclusion_report_survives_restart(monkeypatch, fail_pending):
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "enforce")
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    store = {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    calls = []
+    first = _restart_with_window(store, calls, acknowledge=False, fail_pending=fail_pending)
+    await first.set_weights_if_due()
+    assert calls == [("report", 342, 123460)]
+    assert sum(c.args[0] == PENDING_INCLUSION_KEY for c in first.redis_service.set.await_args_list) == 2
+    calls.clear()
+    restarted = _restart_with_window(store, calls)
+    await restarted.set_weights_if_due()
+    assert calls == [("report", 342, 123460), ("fetch", 343)]
+    restarted.subtensor_client.set_weights.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, "off", "shadow"])
+async def test_live_update_is_never_attributed_to_failed_window(monkeypatch, mode):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    store = {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    calls = []
+    if mode:
+        monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", mode)
+        live = _restart_with_window(store, calls, landed=120000)
+        await live.set_weights_if_due()
+        live.subtensor_client.set_weights.assert_awaited_once()
+        assert not any(c[0] == "report" for c in calls)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "enforce")
+    calls.clear()
+    restarted = _restart_with_window(store, calls, block=124176, landed=123816 if mode else 120000)
+    await restarted.set_weights_if_due()
+    assert calls == [("fetch", 342), ("report", 342, 124176)]
+    restarted.subtensor_client.set_weights.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+async def test_failed_marker_write_cannot_lose_a_window_or_allow_a_live_update(monkeypatch, mode):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", mode)
+    store = {} if mode == "enforce" else {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    validator = _restart_with_window(store, [], landed=120000)
+    validator.redis_service.set = AsyncMock(return_value=False)
+    await validator.set_weights_if_due()
+    validator.backend_client.get_settled_weights.assert_not_awaited()
+    validator.subtensor_client.set_weights.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_switch_to_live_recovers_a_real_landing_before_the_live_write(monkeypatch):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "off")
+    store = {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    calls = []
+    validator = _restart_with_window(store, calls)
+    validator.subtensor_client.set_weights.side_effect = lambda **kw: calls.append(("live",)) or (True, 123816)
+    await validator.set_weights_if_due()
+    assert calls == [("live",), ("report", 342, 123460)]
+    assert json.loads(store[UNLANDED_WINDOW_KEY]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("landing", [123810, 123817])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_next_window_cannot_inherit_previous_inclusion(monkeypatch, landing, restart):
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "enforce")
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    store, calls = {}, []
+
+    def tick_client(head, last_update, outcome):
+        validator = _restart_with_window(store, calls, block=head, landed=last_update)
+        validator.backend_client.get_settled_weights = AsyncMock(
+            side_effect=lambda index, tempo: WINDOW.model_copy(update={"tempo_index": index})
+        )
+        validator.subtensor_client.set_weights = AsyncMock(side_effect=[outcome])
+        return validator
+
+    first = tick_client(123456, 120000, RuntimeError("unknown submission result"))
+    await first.set_weights_if_due()
+    second = tick_client(123816, landing, (False, None))
+    await second.set_weights_if_due()
+    assert calls == [("report", 342, landing)]
+    if restart:
+        third = tick_client(123829, landing, (True, 123830))
+    else:
+        third = second
+        third.subtensor_client.get_current_block.return_value = 123829
+        third.subtensor_client.set_weights = AsyncMock(return_value=(True, 123830))
+    await third.set_weights_if_due()
+    assert calls == [("report", 342, landing), ("report", 343, 123830)]
+    assert json.loads(store[UNLANDED_WINDOW_KEY]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+@pytest.mark.parametrize("pending", [True, False])
+async def test_live_submission_does_not_wait_for_backend_ack(monkeypatch, mode, pending):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", mode)
+    store = {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    if pending:
+        store[PENDING_INCLUSION_KEY] = json.dumps({"342": 123460})
+    calls = []
+    validator = _restart_with_window(store, calls, acknowledge=False)
+
+    def live(**kw):
+        assert json.loads(store[PENDING_INCLUSION_KEY]) == {"342": 123460}
+        calls.append(("live",))
+        return True, 123816
+
+    validator.subtensor_client.set_weights.side_effect = live
+    await validator.set_weights_if_due()
+    assert calls[:2] == [("live",), ("report", 342, 123460)]
+    assert json.loads(store[PENDING_INCLUSION_KEY]) == {"342": 123460}
+    assert json.loads(store[UNLANDED_WINDOW_KEY]) is None
+
+    calls.clear()
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "enforce")
+    restarted = _restart_with_window(store, calls, landed=123816)
+    await restarted.set_weights_if_due()
+    assert calls == [("report", 342, 123460), ("fetch", 343)]
+    restarted.subtensor_client.set_weights.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_live_waits_if_newly_discovered_landing_cannot_be_saved(monkeypatch):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "off")
+    store = {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    validator = _restart_with_window(store, [], acknowledge=False, fail_pending=True)
+    await validator.set_weights_if_due()
+    validator.subtensor_client.set_weights.assert_not_awaited()
+    assert json.loads(store[UNLANDED_WINDOW_KEY]) == [342, 123456]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+async def test_window_read_outage_only_allows_default_live_mode(monkeypatch, mode):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", mode)
+    validator = _restart_with_window({}, [])
+    validator.redis_service.get.side_effect = redis.exceptions.ConnectionError("redis down")
+    await validator.set_weights_if_due()
+    assert validator.subtensor_client.set_weights.await_count == int(mode == "off")
+    validator.redis_service.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+async def test_off_cannot_ignore_malformed_or_cached_window(monkeypatch, cached):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "off")
+    validator = _restart_with_window({UNLANDED_WINDOW_KEY: "broken"}, [])
+    if cached:
+        validator.settlement._unlanded_window = (342, 123456)
+        validator.redis_service.get.side_effect = ConnectionError("redis down")
+    await validator.set_weights_if_due()
+    validator.subtensor_client.set_weights.assert_not_awaited()
