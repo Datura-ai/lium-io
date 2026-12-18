@@ -200,8 +200,11 @@ class PortConnectivityCheck:
     fatal = False
     schedule = CheckSchedule(interval=timedelta(hours=2))
 
-    def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any]:
+    def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any] | None:
         # the ports and Sysbox of the last clean pass, on this cycle's state
+        declared = {(pair.internal, pair.external) for pair in declared_ports(ctx.executor)}
+        if not set(measurement.verified_port_pairs) <= declared:
+            return None  # the node's port setup changed since: a saved port may no longer be its own
         rented_executor = rental_of_this_node(ctx)
         rented_ports = set(rented_executor.get_rented_ports()) if rented_executor else set()
         rented_data = ctx.state.rented_data

@@ -53,10 +53,12 @@ def idle_context(services):
 
 
 def port_context(count=MIN_PORT_COUNT):
-    return idle_context(services=build_services(
+    ctx = idle_context(services=build_services(
         redis=DummyRedis(), backend=DummyBackendService(),
         connectivity=DummyConnectivityService(success=True, verified_port_count=count),
     ))
+    # declares the ports the dummy probe answers on (8000 up) and the pod and filler ports below
+    return ctx.model_copy(update={"executor": ctx.executor.model_copy(update={"port_range": "8000-40099"})})
 
 
 def ports(store):
@@ -546,3 +548,15 @@ def test_measurement_counts_a_filler_held_port_as_free_but_keeps_it_from_the_ren
     assert updates["state"].specs["verified_ports"] == [8000, 8001]
     assert updates["state"].verified_port_count == 2
     assert updates["state"].verified_port_pairs == [(8000, 8000)]
+
+
+def test_measurement_is_not_republished_once_the_node_stops_declaring_a_saved_port():
+    ctx = port_context()
+    narrowed = ctx.executor.model_copy(update={"port_range": "8000-8000"})
+    measurement = PortsMeasurement(((8000, 8000), (8001, 8001)), 2, 2, False)
+
+    updates = PortConnectivityCheck().updates_from_measurement(
+        ctx.model_copy(update={"executor": narrowed}), measurement
+    )
+
+    assert updates is None
