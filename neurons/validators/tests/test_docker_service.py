@@ -13662,7 +13662,9 @@ def _node_ssh(writable_layers="", states=None):
         for line in writable_layers.splitlines(keepends=True)
         for name, _, rest in [line.partition(" ")]
     )
-    return Mock(run=AsyncMock(return_value=Mock(stdout=stdout)))
+    ssh = Mock(run=AsyncMock(return_value=Mock(stdout=stdout, stderr="", exit_status=0)))
+    ssh.create_process = create_process_answering_through(ssh.run)  # the host-bounded listing
+    return ssh
 
 
 async def _create_with_flatten(
@@ -13838,7 +13840,7 @@ async def test_a_filler_this_create_killed_does_not_stop_the_flatten(docker_serv
             flatten.assert_not_awaited()
     # the listing first turns off the killed filler's restart policy, so nothing brings it back during the copy
     listing = next(call.args[0] for call in ssh.run.await_args_list if "inspect --size" in call.args[0])
-    assert listing.startswith("/usr/bin/docker update --restart=no id_filler_old ") == killed
+    assert ("sh -c '/usr/bin/docker update --restart=no id_filler_old " in listing) == killed  # host-bounded
 
 
 def test_the_writable_layers_listing_uses_only_typed_container_fields():

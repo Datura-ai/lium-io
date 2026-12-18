@@ -477,6 +477,9 @@ class ContainerCreateRequest(ContainerBaseRequest):
     # protocol 1.18.0: False when the backend rents the pod part of its host, so it gets no host-wide devices
     # (RDMA, nvidia-caps) even when every GPU the host shows is requested. None from an older backend.
     whole_host: bool | None = None
+    # True on a recreate the platform started itself: the replacement starts from a commit of the parked container
+    # (_EditSwap.commit_parked), so the renter's changes outside the volume carry over. None from an older backend.
+    keep_container_layer: bool | None = None
 
 
 class ExecutorRentFinishedRequest(ContainerBaseRequest):
@@ -902,6 +905,9 @@ class FailedContainerErrorCodes(enum.Enum):
     ContainerVanished = "ContainerVanished"
     # a delete for the node a moved pod left found another placement's container or another boot; nothing deleted
     NotTheNodeLeft = "NotTheNodeLeft"
+    # the delete on the node a moved pod left removed the container, but a kept container still uses the pod's layer
+    # commits there; the backend holds the pod's removal only on this
+    KeptLayerCommitsNotRemoved = "KeptLayerCommitsNotRemoved"
     # DAH-6737: our own step (the undo's egress guard refused) left no container of the pod running, as Docker
     # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
     # is ExecutorUnreachable, the host's

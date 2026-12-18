@@ -72,10 +72,14 @@ def test_run_spec_swap_off_follows_the_memory_limit(svc, memory_gb, expected):  
 
 def test_run_spec_labels_the_container_with_its_pod_id_and_create(svc):  # noqa: F811
     """DAH-5117: the stale cleanup reaps only containers carrying the pod label. DAH-6531: the node-left delete removes
-    only the container its create command id made."""
-    from services.const import LIUM_CREATE_COMMAND_LABEL, LIUM_POD_ID_LABEL
+    only the container its create command id made. A platform recreate keeping the layer checks the requested image."""
+    from services.const import LIUM_CREATE_COMMAND_LABEL, LIUM_POD_ID_LABEL, LIUM_REQUEST_IMAGE_LABEL
 
-    assert _run_spec(svc, 30, command_id="cmd-1").labels == {LIUM_POD_ID_LABEL: "pod", LIUM_CREATE_COMMAND_LABEL: "cmd-1"}
+    assert _run_spec(svc, 30, command_id="cmd-1").labels == {
+        LIUM_POD_ID_LABEL: "pod",
+        LIUM_CREATE_COMMAND_LABEL: "cmd-1",
+        LIUM_REQUEST_IMAGE_LABEL: "img:tag",
+    }
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "1001"])
