@@ -458,14 +458,14 @@ async def test_measurement_saved_during_a_rental_publishes_the_pod_ports_as_free
     assert updates["state"].specs["verified_ports"][-2:] == [40010, 40011]
 
 
-def test_measurement_saved_idle_keeps_a_later_pods_ports_listed_but_out_of_the_free_pairs():
+def test_measurement_publishes_its_list_as_is_and_keeps_a_later_pods_ports_out_of_the_free_ones():
     measurement = PortsMeasurement(((8000, 8000), (40010, 40010)), 2, 2, False)
 
     updates = PortConnectivityCheck().updates_from_measurement(rented_port_context(), measurement)
 
     assert updates["state"].verified_port_pairs == [(8000, 8000)]
     assert updates["state"].verified_port_count == 1
-    assert updates["state"].specs["verified_ports"] == [8000, 40010, 40011]
+    assert updates["state"].specs["verified_ports"] == [8000, 40010]
 
 
 @pytest.mark.asyncio
@@ -530,3 +530,19 @@ async def test_a_filler_listed_under_another_miner_neither_joins_the_measurement
     await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"state": foreign}))
 
     assert not store.snapshots
+
+
+def test_measurement_counts_a_filler_held_port_as_free_but_keeps_it_from_the_rental_probe():
+    ctx = port_context()
+    with_filler = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={}, filler_ports_by_executor={"executor-123": [8001]},
+    ))
+    measurement = PortsMeasurement(((8000, 8000), (8001, 8001)), 2, 2, False)
+
+    updates = PortConnectivityCheck().updates_from_measurement(
+        ctx.model_copy(update={"state": with_filler}), measurement
+    )
+
+    assert updates["state"].specs["verified_ports"] == [8000, 8001]
+    assert updates["state"].verified_port_count == 2
+    assert updates["state"].verified_port_pairs == [(8000, 8000)]

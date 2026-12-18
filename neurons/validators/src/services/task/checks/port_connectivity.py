@@ -203,17 +203,17 @@ class PortConnectivityCheck:
     def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any]:
         # the ports and Sysbox of the last clean pass, on this cycle's state
         rented_executor = rental_of_this_node(ctx)
-        rented_ports = rented_executor.get_rented_ports() if rented_executor else []
+        rented_ports = set(rented_executor.get_rented_ports()) if rented_executor else set()
         rented_data = ctx.state.rented_data
-        filler_ports = rented_data.get_filler_ports(ctx.executor.uuid) if rented_data else []
-        busy_ports = set(rented_ports) | set(filler_ports)
-        # as on a live pass: the probe would have skipped a port a pod or a filler took since, and the rental probe
-        # creates its pod on these pairs
-        pairs = [pair for pair in measurement.verified_port_pairs if pair[1] not in busy_ports]
-        pod_pairs = held_port_pairs(ctx, rented_ports)
+        filler_ports = set(rented_data.get_filler_ports(ctx.executor.uuid)) if rented_data else set()
+        # the list is every port of the node, whoever holds it now; the count leaves out the pods' ports (a rent
+        # frees a filler's), and the rental probe creates its pod only on ports nobody holds
+        node_pairs = list(measurement.verified_port_pairs)
+        not_rented_pairs = [pair for pair in node_pairs if pair[1] not in rented_ports]
+        free_pairs = [pair for pair in not_rented_pairs if pair[1] not in filler_ports]
         published: dict[str, Any] = {
             "sysbox_runtime": measurement.sysbox_runtime,
-            "verified_port_count": len(pairs),
+            "verified_port_count": len(not_rented_pairs),
             "probed_port_count": measurement.probed_port_count,
             "declared_port_count": measurement.declared_port_count,
         }
@@ -222,9 +222,9 @@ class PortConnectivityCheck:
             specs={
                 **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
                 "sysbox_runtime": measurement.sysbox_runtime,
-                "verified_ports": [external for _, external in pairs + pod_pairs],
+                "verified_ports": [external for _, external in node_pairs],
             },
-            verified_port_pairs=pairs,
+            verified_port_pairs=free_pairs,
             **published,
         )
         return {"default_extra": {**ctx.default_extra, **published}, "state": state}
@@ -511,8 +511,8 @@ class PortConnectivityCheck:
         # filler ports stay out of the list (PortCountCheck adds them to it and to the count) but not out of the
         # measurement; a filler listed under another miner is not on this node (as in PortCountCheck)
         own_filler_ports = [] if uuid_listed_under_another_miner(ctx, rented_data) else filler_ports
-        filler_pairs = held_port_pairs(ctx, own_filler_ports) if result.status == "ok" else []
-        held_pairs = pod_pairs + filler_pairs
+        # one set: a port the backend lists under both a pod and a filler is one port
+        held_pairs = held_port_pairs(ctx, [*rented_ports, *own_filler_ports]) if result.status == "ok" else []
         # a node whose ports fall short of PortCountCheck's requirement fails it once its pods end: saved, a skip
         # would republish that failure for the whole window instead of probing again
         short_of_ports = len(updated_state.verified_port_pairs) + len(held_pairs) < (
