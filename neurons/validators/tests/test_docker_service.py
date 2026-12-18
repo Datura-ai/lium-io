@@ -56,6 +56,7 @@ from services.docker_service import (
     _pod_volume_path,
     _resolve_model_cache_targets,
     _should_encrypt_local_volume,
+    rental_volume_is_sparse,
 )
 from services.rental_docker_sdk import (
     ContainerExecResult,
@@ -6955,19 +6956,19 @@ async def test_create_local_volume_sparse_false_keeps_preallocation(
 
 
 @pytest.mark.parametrize(
-    "disk_share, expected_sparse",
+    "disk_share, storage_limit_gb, expected_sparse",
     [
-        (1.0, True),    # exact full-node
-        (1.5, True),    # >1.0 (defensive) still full-node
-        (0.5, False),   # partial
-        (0.99, False),  # just-under partial
-        (None, False),  # legacy / unknown
+        (1.0, 100, True),    # exact full-node
+        (1.5, 100, True),    # >1.0 (defensive) still full-node
+        (0.5, 100, False),   # partial
+        (0.99, 100, False),  # just-under partial
+        (None, 100, False),  # legacy / unknown
+        (1.0, None, False),  # DAH-7683: full-node, but the container disk has no limit
     ],
 )
-def test_full_node_sparse_gate(disk_share, expected_sparse):
-    """The call-site gate: sparse iff disk_share is not None and >= 1.0 (DAH-2265 Plan 3)."""
-    full_node_rental = disk_share is not None and disk_share >= 1.0
-    assert full_node_rental is expected_sparse
+def test_full_node_sparse_gate(disk_share, storage_limit_gb, expected_sparse):
+    """The call-site gate: sparse iff the rental is full-node (DAH-2265 Plan 3) and its container disk is capped."""
+    assert rental_volume_is_sparse(disk_share, storage_limit_gb) is expected_sparse
 
 
 # ---------------------------------------------------------------------------
