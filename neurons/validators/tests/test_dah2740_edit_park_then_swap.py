@@ -390,7 +390,7 @@ async def test_failed_run_with_incomplete_cleanup_retries_by_created_id_before_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["ours", "other", "missing", "short_id", "failed", "timeout"])
+@pytest.mark.parametrize("reply", ["ours", "other", "missing", "short_id", "failed", "timeout", "late", "late_sibling"])
 async def test_edit_lost_create_reply_checks_attempt_before_rollback(svc, monkeypatch, reply):
     from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL
 
@@ -403,15 +403,22 @@ async def test_edit_lost_create_reply_checks_attempt_before_rollback(svc, monkey
     original = ssh.run.side_effect
     replacement = "b" * 64
     inspected = []
+    rename = f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}"
+    late = reply in ("late", "late_sibling")
 
     async def lost_reply(*, run_spec, **kwargs):
         def inspect(cmd, *args, **kwargs):
+            if late and cmd == rename and rename not in ssh.commands:
+                ssh.commands.append(cmd)
+                return _ssh_result(exit_status=1, stderr="name already in use")
             if RENTAL_CREATE_TOKEN_LABEL not in cmd:
                 return original(cmd, *args, **kwargs)
             inspected.append(cmd)
+            if late and rename not in ssh.commands:
+                return _ssh_result(exit_status=1, stderr="no such container")
             if reply == "timeout":
                 raise TimeoutError
-            token = {"other": "c" * 32, "missing": ""}.get(reply, run_spec.create_token)
+            token = {"other": "c" * 32, "late_sibling": "c" * 32, "missing": ""}.get(reply, run_spec.create_token)
             cid = replacement[:12] if reply == "short_id" else replacement
             return _ssh_result(exit_status=int(reply == "failed"), stdout=f"{cid} {token}\n")
 
@@ -422,10 +429,17 @@ async def test_edit_lost_create_reply_checks_attempt_before_rollback(svc, monkey
     result = await _run(svc, payload)
 
     assert isinstance(result, FailedContainerRequest)
-    assert len(inspected) == 1 and inspected[0].endswith(" " + _pod_name(payload))
+    assert len(inspected) == (2 if late else 1)
+    assert all(cmd.endswith(" " + _pod_name(payload)) for cmd in inspected)
     assert cleanup.await_args.kwargs["container_id"] == (replacement if reply == "ours" else None)
-    assert _docker(ssh.commands, "rm -fv") == ([f"/usr/bin/docker rm -fv {replacement}"] if reply == "ours" else [])
-    assert ssh.commands[-1] == f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}"
+    remove = f"/usr/bin/docker rm -fv {replacement}"
+    assert _docker(ssh.commands, "rm -fv") == ([remove] if reply in ("ours", "late") else [])
+    assert ssh.commands.count(rename) == (2 if reply == "late" else 1)
+    if reply == "late":
+        assert ssh.commands[-3:] == [rename, remove, rename]
+        svc._bring_up_existing_container.assert_awaited_once()
+    if reply == "late_sibling":
+        svc._bring_up_existing_container.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -2674,6 +2674,7 @@ class _EditSwap:
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
         # a concurrent retry may hold the pod name by then, and removing by name would delete it.
         self.replacement_id: str | None = None
+        self.pending_create_token: str | None = None
         # set when `docker kill` got no exit event and killing the processes directly did not stop it either
         self.unkillable = False
         # the pod's plaintext volume path, set with bring_up: the keep check reads the layer under it
@@ -3171,18 +3172,7 @@ class _EditSwap:
             return False
         return not set(requested) <= node_gpus.keys()
 
-    async def restore(self, start: bool = True) -> None:
-        """Undo the edit: drop the half-built replacement, give the parked container its name back and
-        bring it up — start, gocryptfs remount (``allow_init=False``) and sshd, the way
-        ``start_existing_container`` does. Park stopped it, so the FUSE mount is gone; a bare
-        ``docker start`` would hand the customer ciphertext in the workspace.
-
-        ``start=False``: a GPU its device request names is no longer on the node, so it cannot start;
-        the container gets its name back, stopped. A kept one (``keep_parked``)
-        is brought up the same way, remounted only if it was mounted when parked, and takes the pod name only once it is seen running."""
-        q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
-        # replaced by the outcome below; stays if the undo raises before it
-        self.undo_error = "the undo did not finish"
+    async def _remove_replacement(self) -> None:
         if self.replacement_id:
             # A restarting replacement may still own the name after a failed removal. Retry
             # once by the same Docker ID. A sibling that took the name must survive the undo.
@@ -3201,6 +3191,34 @@ class _EditSwap:
                             }),
                         )
                     )
+
+    async def _rename_back(self) -> asyncssh.SSHCompletedProcess:
+        rename = f"/usr/bin/docker rename {shlex.quote(self.parked_name)} {shlex.quote(self.container_name)}"
+        result = await self._run(rename)
+        if result.exit_status == 0 or not self.pending_create_token:
+            return result
+        # A create whose reply was lost may take the name after our first inspection.
+        # Remove only the matching ID, then retry the rename once.
+        late_id = await self.recover_replacement_id(self.pending_create_token)
+        if not late_id:
+            return result
+        self.replacement_id = late_id
+        await self._remove_replacement()
+        return await self._run(rename)
+
+    async def restore(self, start: bool = True) -> None:
+        """Undo the edit: drop the half-built replacement, give the parked container its name back and
+        bring it up — start, gocryptfs remount (``allow_init=False``) and sshd, the way
+        ``start_existing_container`` does. Park stopped it, so the FUSE mount is gone; a bare
+        ``docker start`` would hand the customer ciphertext in the workspace.
+
+        ``start=False``: a GPU its device request names is no longer on the node, so it cannot start;
+        the container gets its name back, stopped. A kept one (``keep_parked``)
+        is brought up the same way, remounted only if it was mounted when parked, and takes the pod name only once it is seen running."""
+        q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
+        # replaced by the outcome below; stays if the undo raises before it
+        self.undo_error = "the undo did not finish"
+        await self._remove_replacement()
         error: str | None = None
         if self.keep_parked and start:
             # a kept one comes back mounted or not as it was parked, and keeps its kept name until it runs:
@@ -3217,7 +3235,7 @@ class _EditSwap:
                 running = await self._run(f"/usr/bin/docker inspect -f '{{{{.State.Status}}}}' {q_parked}")
                 if running.exit_status != 0 or (running.stdout or "").strip() != "running":
                     raise RuntimeError("started, but it is not running")
-                if (renamed := await self._run(f"/usr/bin/docker rename {q_parked} {q_name}")).exit_status != 0:
+                if (renamed := await self._rename_back()).exit_status != 0:
                     raise RuntimeError(f"docker rename: {(renamed.stderr or '').strip()}")
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
@@ -3230,7 +3248,7 @@ class _EditSwap:
                 if stopped.exit_status != 0:
                     # a wedged DinD stop (no exit event): the park path's kill and direct-process fallback
                     await self._killed_after_failed_stop(self.parked_name, stopped)
-        elif not self.keep_parked and (renamed := await self._run(f"/usr/bin/docker rename {q_parked} {q_name}")).exit_status != 0:
+        elif not self.keep_parked and (renamed := await self._rename_back()).exit_status != 0:
             error = f"docker rename: {(renamed.stderr or '').strip()}"
         elif not start:
             # a kept one stays stopped under its kept name, out of every sweep
@@ -14846,6 +14864,7 @@ class DockerService:
                         # A failed start can still leave a created container. Rollback may need to retry cleanup.
                         edit_swap.replacement_id = container_id or created_container_id(docker_run_error)
                         if not edit_swap.replacement_id and attempted_token:
+                            edit_swap.pending_create_token = attempted_token
                             edit_swap.replacement_id = await edit_swap.recover_replacement_id(attempted_token)
                     container_missing = await self.cleanup_failed_container_creation(
                         ssh_client=ssh_client,
