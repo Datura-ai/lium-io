@@ -6,6 +6,7 @@ import re
 import shlex
 import time
 from dataclasses import asdict, dataclass, replace
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 from core.config import settings
@@ -136,6 +137,16 @@ class UpdateGrace:
 
 def _switch_target(image_ref: str, digest: str | None) -> str:
     return f"{image_ref}@{digest}" if digest else image_ref
+
+
+def _served_now_check(image_ref: str, digest: str | None) -> Callable[[], Awaitable[bool | None]]:
+    """Whether the registry serves `digest` for the tag now; None when it does not answer."""
+
+    async def is_served_now() -> bool | None:
+        live = await fetch_docker_hub_digest(image_ref)
+        return None if live is None else live == digest
+
+    return is_served_now
 
 
 def _executor_attempted(
@@ -450,7 +461,7 @@ class CachedTemplateVerificationCheck:
         now = time.time()
         try:
             first_seen = await ctx.services.redis.target_current_since(
-                image_ref, target, now, _FIRST_UNCACHED_TTL_SECONDS
+                image_ref, target, now, _FIRST_UNCACHED_TTL_SECONDS, _served_now_check(image_ref, digest)
             )
         except Exception as exc:
             grace = UpdateGrace(
@@ -474,7 +485,11 @@ class CachedTemplateVerificationCheck:
         """A node holds the image: it is current, so a later miss on any node opens no switch window."""
         try:
             await ctx.services.redis.target_current_since(
-                image_ref, _switch_target(image_ref, digest), time.time(), _FIRST_UNCACHED_TTL_SECONDS
+                image_ref,
+                _switch_target(image_ref, digest),
+                time.time(),
+                _FIRST_UNCACHED_TTL_SECONDS,
+                _served_now_check(image_ref, digest),
             )
         except Exception:
             pass  # a later miss then judges with the window it finds

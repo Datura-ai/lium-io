@@ -1507,3 +1507,108 @@ async def test_a_digest_that_arrives_late_does_not_reopen_the_switch_window(cont
     since = await redis.target_current_since(_IMAGE_REF, f"{_IMAGE_REF}@{_IMAGE_DIGEST}", time.time(), 3600)
 
     assert since == long_ago
+
+
+
+def _passing_ctx_with_snapshot(context_factory, redis, snapshot_digest):
+    """A node holding the image its cycle's snapshot names, judged with that snapshot."""
+    return context_factory(
+        services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+        config=_config_with_digests({_IMAGE_REF: snapshot_digest}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh(stdout=f'["daturaai/torch@{snapshot_digest}"]'),
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_older_observation_completing_late_does_not_overwrite_the_newer_target(
+    context_factory, monkeypatch, live_digest
+):
+    # Out-of-order completion: a check with the old snapshot (aaa) finishes after the registry moved to bbb.
+    redis = _fake_redis_service()
+    newer = f"{_IMAGE_REF}@sha256:bbb"
+    await redis.target_current_since(_IMAGE_REF, newer, 200.0, 3600)
+    live_digest["digest"] = "sha256:bbb"
+
+    await CachedTemplateVerificationCheck().run(_passing_ctx_with_snapshot(context_factory, redis, "sha256:aaa"))
+
+    assert (await redis.redis.get(f"cached_template_target_since:{_IMAGE_REF}")).decode() == f"200.0 {newer}"
+
+
+@pytest.mark.asyncio
+async def test_content_restored_under_the_same_tag_still_opens_a_new_window(context_factory, monkeypatch, live_digest):
+    redis = _fake_redis_service()
+    await redis.target_current_since(_IMAGE_REF, f"{_IMAGE_REF}@sha256:bbb", 200.0, 3600)
+    live_digest["digest"] = "sha256:aaa"
+
+    await CachedTemplateVerificationCheck().run(_passing_ctx_with_snapshot(context_factory, redis, "sha256:aaa"))
+
+    since, target = (await redis.redis.get(f"cached_template_target_since:{_IMAGE_REF}")).decode().split(" ")
+    assert target == f"{_IMAGE_REF}@sha256:aaa"
+    assert float(since) > 200.0
+
+
+@pytest.mark.asyncio
+async def test_no_registry_answer_keeps_the_held_target(context_factory, monkeypatch, live_digest):
+    redis = _fake_redis_service()
+    newer = f"{_IMAGE_REF}@sha256:bbb"
+    await redis.target_current_since(_IMAGE_REF, newer, 200.0, 3600)
+    live_digest["digest"] = None
+
+    await CachedTemplateVerificationCheck().run(_passing_ctx_with_snapshot(context_factory, redis, "sha256:aaa"))
+
+    assert (await redis.redis.get(f"cached_template_target_since:{_IMAGE_REF}")).decode() == f"200.0 {newer}"
+
+
+@pytest.mark.asyncio
+async def test_a_newer_write_during_an_older_checks_registry_lookup_is_kept(context_factory, monkeypatch):
+    # The decision and the write happen under one lock: a newer target cannot land between them.
+    redis = _fake_redis_service()
+    old, new = f"{_IMAGE_REF}@sha256:aaa", f"{_IMAGE_REF}@sha256:bbb"
+    await redis.target_current_since(_IMAGE_REF, new, 200.0, 3600)
+
+    async def registry_moved_to_bbb() -> bool:
+        return False
+
+    since = await redis.target_current_since(_IMAGE_REF, old, 300.0, 3600, registry_moved_to_bbb)
+
+    assert since == 300.0  # judged on old data: the window stays open for this check
+    assert (await redis.redis.get(f"cached_template_target_since:{_IMAGE_REF}")).decode() == f"200.0 {new}"
+
+
+@pytest.mark.asyncio
+async def test_no_registry_answer_on_a_digest_conflict_keeps_the_node_pending(context_factory, monkeypatch, live_digest):
+    redis = _fake_redis_service()
+    await redis.target_current_since(_IMAGE_REF, f"{_IMAGE_REF}@sha256:bbb", 0.0, 3600)
+    live_digest["digest"] = None
+
+    since = await redis.target_current_since(
+        _IMAGE_REF, f"{_IMAGE_REF}@{_IMAGE_DIGEST}", 500.0, 3600, AsyncMock(return_value=None)
+    )
+
+    assert since == 500.0
+
+
+@pytest.mark.asyncio
+async def test_a_newer_target_written_by_another_validator_process_during_the_lookup_is_kept(
+    context_factory, monkeypatch
+):
+    # Two RedisService instances share one Redis but not one lock: the newer write lands during the older lookup.
+    server = FakeServer()
+    older_check, newer_check = _fake_redis_service(), _fake_redis_service()
+    older_check.redis = FakeRedis(server=server)
+    newer_check.redis = FakeRedis(server=server)
+    a, b, c = (f"{_IMAGE_REF}@sha256:{d}" for d in ("aaa", "bbb", "ccc"))
+    await older_check.target_current_since(_IMAGE_REF, a, 100.0, 3600)
+    registry_answers = iter([True, False])  # bbb was served when first asked, ccc after the newer write
+
+    async def served_now() -> bool:
+        served = next(registry_answers)
+        if served:
+            await newer_check.target_current_since(_IMAGE_REF, c, 300.0, 3600)
+        return served
+
+    since = await older_check.target_current_since(_IMAGE_REF, b, 200.0, 3600, served_now)
+
+    assert since == 200.0
+    assert (await older_check.redis.get(f"cached_template_target_since:{_IMAGE_REF}")).decode() == f"300.0 {c}"

@@ -5,7 +5,7 @@ import math
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Callable, Iterable, Literal, NamedTuple
+from typing import Awaitable, Callable, Iterable, Literal, NamedTuple
 
 import redis.asyncio as aioredis
 import redis.exceptions
@@ -991,27 +991,55 @@ class RedisService:
         """
         return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}", now, ttl_seconds)
 
-    async def target_current_since(self, image_ref: str, target: str, now: float, ttl_seconds: int) -> float:
+    async def target_current_since(
+        self,
+        image_ref: str,
+        target: str,
+        now: float,
+        ttl_seconds: int,
+        target_is_served_now: Callable[[], Awaitable[bool | None]] | None = None,
+    ) -> float:
         """When `target` last became the recommended image this validator judges `image_ref` against (epoch s).
 
         A tag moved away and back is current again from its return, not from its first sighting. Each read renews
         the key, so a target stays current for as long as it is judged against.
         A target with or without a digest (the registry did not answer) is the same image as the held one of the same tag.
+        Another digest of the held tag replaces it only when `target_is_served_now` says the registry serves it:
+        an older observation that finished out of order keeps the held target. An older observation, or no
+        answer, returns `now`: a check judged on old data never closes the window.
         """
         key = f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"
+        observed_target = target
         async with self.lock:
-            raw = await self.redis.get(key)
-            since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
-            if "@" not in target and held.startswith(f"{image_ref}@"):
-                target = held  # no registry digest this cycle is not a new image
-            elif held == image_ref and target.startswith(f"{image_ref}@"):
-                held = target  # nor is the digest of a tag first judged without one
-            try:
-                since = float(since_text) if held == target else now
-            except ValueError:
-                since = now
-            await self.redis.set(key, f"{since!r} {target}", ex=ttl_seconds)
-        return since
+            # WATCH: a newer target written by another RedisService between the read and the write sends us back
+            # to read it, so an older observation never overwrites it.
+            while True:
+                target, judged_on_older_target = observed_target, False
+                async with self.redis.pipeline(transaction=True) as pipe:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
+                    if "@" not in target and held.startswith(f"{image_ref}@"):
+                        target = held  # no registry digest this cycle is not a new image
+                    elif held == image_ref and target.startswith(f"{image_ref}@"):
+                        held = target  # nor is the digest of a tag first judged without one
+                    elif held and held != target and target_is_served_now is not None:
+                        served = await target_is_served_now()
+                        if served is None:
+                            return now
+                        if not served:
+                            target, judged_on_older_target = held, True
+                    try:
+                        since = float(since_text) if held == target else now
+                    except ValueError:
+                        since = now
+                    pipe.multi()
+                    pipe.set(key, f"{since!r} {target}", ex=ttl_seconds)
+                    try:
+                        await pipe.execute()
+                    except redis.exceptions.WatchError:
+                        continue
+                return now if judged_on_older_target else since
 
     async def note_default_image_refs(self, refs: Iterable[str]) -> None:
         """Record this cycle's default image refs; a ref no longer among them loses its target_since key, so
