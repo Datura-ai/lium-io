@@ -1639,6 +1639,7 @@ class ComputeClient:
                     job_request.workload_kind,
                     create_id,
                     resumes=resumes,
+                    resume_on_restart=job_request.resume_on_restart,
                 )
 
             retrying = None
@@ -1671,6 +1672,7 @@ class ComputeClient:
                 create = InflightBackendCreate(
                     miner_hotkey=job_request.miner_hotkey, executor_id=job_request.executor_id,
                     workload_kind=job_request.workload_kind, started_at_unix_seconds=accepted_ns // 1_000_000_000,
+                    resume_on_restart=job_request.resume_on_restart,
                     create_id=f"reboot:{job_request.command_id}" if reboot else f"create:{job_request.command_id}",
                 )
             await service.accept_create_dispatch(
@@ -2052,7 +2054,9 @@ class ComputeClient:
                     await self._retire_backend_create_record(pod_id, stale.create_id)
                 continue
             if not command_id and (
-                pod_id in rented_pod_ids or time.time() - create.started_at_unix_seconds > INFLIGHT_CREATE_MAX_AGE_SECONDS
+                # The old node can still be cached as rented after a move.
+                (create.resume_on_restart is not True and pod_id in rented_pod_ids)
+                or time.time() - create.started_at_unix_seconds > INFLIGHT_CREATE_MAX_AGE_SECONDS
             ):
                 # DAH-5437: a create that ended but whose record removal failed; its container runs (or may, past
                 # the longest create), and a re-run would replace it by name
@@ -2190,6 +2194,7 @@ class ComputeClient:
                         job_request.workload_kind,
                         create_id,
                         resumes=resumes,
+                        resume_on_restart=job_request.resume_on_restart,
                     )
                     return
             except Exception as exc:

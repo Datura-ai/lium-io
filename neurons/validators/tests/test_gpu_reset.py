@@ -1562,8 +1562,9 @@ async def test_the_container_is_started_even_when_the_reset_raises():
 
 
 @pytest.mark.asyncio
-async def test_a_failed_start_is_reported():
+async def test_a_failed_start_is_reported(caplog):
     report, _ = await _reset(FakeHost(), start=AsyncMock(side_effect=RuntimeError("no start")))
+    assert "no start" in caplog.text and "no start" not in report.detail
     assert not report.ok and not report.container_restarted and "did not start" in report.detail
     assert report.error_code is None and [g.result for g in report.gpus] == ["reset"] * 2
 
@@ -1938,9 +1939,10 @@ async def test_a_reset_of_a_stopped_container_starts_it_then_resets():
 
 
 @pytest.mark.asyncio
-async def test_a_stopped_container_that_does_not_start_changes_nothing_else():
+async def test_a_stopped_container_that_does_not_start_changes_nothing_else(caplog):
     host = FakeHost(main_pid=0)
     report, start = await _reset(host, start=AsyncMock(side_effect=RuntimeError("no start")))
+    assert "no start" in caplog.text and "no start" not in report.detail
     assert not report.ok and not report.container_restarted and "did not start" in report.detail
     assert report.stopped_during_reset is True  # DAH-6741 review: it is down, so the answer must not say it runs
     assert not any(cmd.startswith(("/usr/bin/docker stop", "nvidia-smi -r")) for cmd in host.commands)
@@ -2468,3 +2470,24 @@ async def test_reset_bookkeeping_errors_stay_private(step, caplog):
     assert not report.ok and "internal-endpoint" not in report.detail
     assert "internal-endpoint" in caplog.text
     assert start.await_count == int(step == "save_progress")
+
+
+@pytest.mark.asyncio
+async def test_stop_receipt_survives_executor_recreation(tmp_path):
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+    assert marker.path.startswith("/var/lium-reserve/")
+    persistent, transient = tmp_path / "volume", tmp_path / "run"
+
+    class Host:
+        async def run(self, cmd, **kwargs):
+            shell = cmd.replace(marker.path, str(persistent)).replace("/run/" + marker.path.split("/")[-1], str(transient))
+            result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
+            return make_command_result(result.returncode == 0, result.stdout, exit_code=result.returncode)
+
+    transient.write_text(marker.token)
+    assert await marker.confirmed(Host())
+    persistent.write_text("other")
+    assert not await marker.confirmed(Host())
+    await Host().run(marker.stop("true"))
+    transient.unlink()
+    assert await marker.confirmed(Host())

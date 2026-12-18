@@ -646,7 +646,7 @@ SECRETS = {
 
 
 @pytest.mark.asyncio
-async def test_the_redis_record_of_a_create_holds_ids_and_counters_only() -> None:
+async def test_the_redis_record_of_a_create_holds_only_tracking_metadata() -> None:
     # Rustam 3 Nov: no logins, passwords or tokens in Redis; the record never carries the request
     redis_service = _redis_service()
     client = _client(redis_service)
@@ -667,6 +667,7 @@ async def test_the_redis_record_of_a_create_holds_ids_and_counters_only() -> Non
         "started_at_unix_seconds",
         "create_id",
         "resumes",
+        "resume_on_restart",
     }
     for secret in ("registry-pw", "env-secret", "sk-1", "HF_TOKEN", "environment", "docker_password"):
         assert secret not in stored_raw[0]
@@ -919,8 +920,10 @@ async def test_a_create_whose_container_runs_is_not_resumed_after_a_restart() ->
 async def test_a_record_older_than_the_longest_create_is_dropped_not_resumed() -> None:
     # its removal failed long ago; the pod may be running now, and a re-run would replace its container by name
     redis_service = _redis_service()
+    # Even explicit resume intent expires.
     await redis_service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.CUSTOMER_RENTAL)
     stale = (await redis_service.inflight_backend_creates())["pod-1"][0]
+    stale.resume_on_restart = True
     stale.started_at_unix_seconds -= INFLIGHT_CREATE_MAX_AGE_SECONDS + 1
     await redis_service.redis.hset("inflight_backend_creates", "pod-1", stale.model_dump_json())
     client = _client(redis_service)
@@ -1080,7 +1083,9 @@ async def test_the_startup_sweep_leaves_a_saved_success_to_the_replay(saved_succ
         await redis_service.add_pending_pod("miner-hk", "exec-1", "pod-1")
     if not pending:
         await redis_service.hdel("pending_pods_prefix", "miner-hk:exec-1")
-    await redis_service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.CUSTOMER_RENTAL)
+    await redis_service.add_inflight_backend_create(
+        "pod-1", "miner-hk", "exec-1", WorkloadKind.CUSTOMER_RENTAL, resume_on_restart=True
+    )
 
     await client.fail_creates_cut_off_by_restart()
     await client.resend_unacked_container_created()
@@ -2405,8 +2410,13 @@ async def test_terminal_failure_retires_only_matching_accepted_create():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [True, False])
-async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherwise(pending):
+@pytest.mark.parametrize("cached", [False, True])
+async def test_dispatch_intent_controls_restart_even_when_volume_suggests_otherwise(pending, cached):
     service = _redis_service()
+    if cached:
+        await service.hset(
+            "rented_machines_prefix", "1.2.3.4:22", json.dumps({"containers": [{"name": "pod_pod-1", "pod_id": "pod-1"}]})
+        )
     request = _create_request().model_copy(update={
         "resume_on_restart": pending, "local_volume": "moved" if pending else None,
     })

@@ -940,7 +940,8 @@ class ResetStopReceipt:
     def for_reset(cls, container: str, pod_id: str, request_id: str, command_id: str) -> ResetStopReceipt:
         slot = hashlib.sha256(container.encode()).hexdigest()
         token = hashlib.sha256(json.dumps([container, pod_id, request_id, command_id]).encode()).hexdigest()
-        return cls(f"/run/lium-reset-stop-{slot}", token)
+        # The executor's reserve_data volume survives container recreation.
+        return cls(f"/var/lium-reserve/lium-reset-stop-{slot}", token)
 
     @staticmethod
     def stop_request(container: str) -> str:
@@ -968,7 +969,9 @@ class ResetStopReceipt:
 
     async def confirmed(self, runner: SSHCommandRunner) -> bool:
         path = shlex.quote(self.path)
-        result = await _run(runner, f"if [ -f {path} ]; then cat {path}; fi")
+        # An interrupted command may have stopped under the previous validator.
+        legacy = shlex.quote(self.path.replace("/var/lium-reserve/", "/run/", 1))
+        result = await _run(runner, f"if [ -f {path} ]; then cat {path}; elif [ -f {legacy} ]; then cat {legacy}; fi")
         if result.exit_code != 0:
             raise RuntimeError("Could not read reset stop receipt")
         return (result.stdout or "").strip() == self.token
@@ -1033,11 +1036,12 @@ async def reset_pod_gpus(
         try:
             await start_container()
         except Exception as exc:
+            logger.exception("GPU reset precheck start failed")
             return GpuResetReport(
                 ok=False,
                 # a start refused with a code of its own (the pod's egress guard) reports it, not the precheck's
                 error_code=exc.code if isinstance(exc, GpuResetRefused) else refused.code,
-                detail=f"{refused.detail}; it did not start: {exc}",
+                detail=f"{refused.detail}; it did not start",
                 stopped_during_reset=True,
             )
         report.container_restarted = True
@@ -1259,7 +1263,8 @@ async def reset_pod_gpus(
                         # the container not restarting; a start refused with a code (the pod's egress guard) reports it
                         if isinstance(exc, GpuResetRefused):
                             report.error_code = exc.code
-                        notes.append(f"the container did not start again: {exc}")
+                        logger.exception("GPU reset restart failed")
+                        notes.append("the container did not start again")
     if stop_failed and stop_receipt and stopped.exit_code < 0:
         # Let recovery start the container first, even if the receipt read fails.
         try:

@@ -426,6 +426,7 @@ class InflightBackendCreate(BaseModel):
     # DAH-5437: how many connector restarts this create has already been resumed after. The request itself is never
     # stored (it carries the renter's environment and credentials); the backend re-sends it from its own records.
     resumes: int = 0
+    resume_on_restart: bool | None = None
 
     @property
     def reboot_command(self) -> str:
@@ -1772,6 +1773,7 @@ class RedisService:
         workload_kind: WorkloadKind,
         create_id: str = "",
         resumes: int = 0,
+        resume_on_restart: bool | None = None,
     ) -> None:
         create = InflightBackendCreate(
             miner_hotkey=miner_hotkey,
@@ -1780,6 +1782,7 @@ class RedisService:
             started_at_unix_seconds=int(time.time()),
             create_id=create_id,
             resumes=resumes,
+            resume_on_restart=resume_on_restart,
         )
         await self.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create_id), create.model_dump_json())
 
