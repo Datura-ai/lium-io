@@ -228,7 +228,7 @@ def _plugins(root) -> str:
 
 def _same_disk_rc(
     tmp_path, *, driver_status: str, config: str | None, daemons: str = "/usr/bin/containerd \n", link=None,
-    running_root=None, managed_socket=None,
+    running_root=None, managed_socket=None, legacy=False,
 ) -> int:
     """The real check line against a fake docker whose `run` maps each --mount dst to its src locally."""
     data_root = tmp_path / "docker"
@@ -260,6 +260,8 @@ def _same_disk_rc(
     async def run(command, check=False, timeout=None):
         # only the host-side command answers: run in the executor container, ctr is missing and this check refuses
         if ".Containerd.Address" in command:
+            return Mock(exit_status=int(legacy), stdout="" if legacy else managed_socket or "")
+        if command == image_flatten.managed_containerd_socket_command():
             return Mock(exit_status=0, stdout=managed_socket or "")
         if command == image_flatten.containerd_plugins_command(managed_socket or image_flatten.containerd_address(config)):
             live = running_root or image_flatten.containerd_root(config)
@@ -353,16 +355,35 @@ def test_containerd_root_comes_from_the_config_or_the_check_refuses(tmp_path, co
 
 
 @pytest.mark.parametrize("available", [True, False])
-def test_docker_managed_containerd_checks_the_running_store(tmp_path, available):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_docker_managed_containerd_checks_the_running_store(tmp_path, available, legacy):
     root = tmp_path / "managed"
     if available:
         _ctrd(root)
     rc = _same_disk_rc(
         tmp_path, driver_status=_STORE, config=None,
         daemons="containerd\ncontainerd --config /var/run/docker/containerd/containerd.toml\n",
-        managed_socket="/var/run/docker/containerd/containerd.sock", running_root=str(root),
+        managed_socket="/custom/run/containerd/containerd.sock", running_root=str(root), legacy=legacy,
     )
     assert (rc == 0) is available
+
+
+def test_legacy_socket_lookup_only_returns_the_host_dockerd_child_listener(tmp_path):
+    (tmp_path / "10").mkdir()
+    (tmp_path / "10/comm").write_text("dockerd")
+    for pid, ids in [(11, "11"), (12, "12 2")]:
+        proc = tmp_path / str(pid)
+        (proc / "fd").mkdir(parents=True)
+        (proc / "net").mkdir()
+        (proc / "comm").write_text("containerd")
+        (proc / "status").write_text(f"PPid: 10\nNSpid: {ids}\n")
+        (proc / "fd/3").symlink_to("socket:[42]")
+        (proc / "net/unix").write_text(
+            "0: 2 0 00010000 0001 01 42 /custom/containerd.sock\n"
+            "0: 2 0 00010000 0001 01 43 /other/containerd.sock\n"
+        )
+    script = shlex.split(image_flatten.managed_containerd_socket_command())[-1].replace("/proc/", "./")
+    assert subprocess.check_output(["sh", "-c", script], cwd=tmp_path, text=True) == "/custom/containerd.sock\n"
 
 
 @pytest.mark.parametrize("second_status, accepted", [("NSpid: 22 3", True), ("NSpid: 22", False), ("", False)])

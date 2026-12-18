@@ -487,6 +487,23 @@ def containerd_address(config: str | None) -> str | None:
     return address if isinstance(address, str) and address.startswith("/") else None
 
 
+def managed_containerd_socket_command() -> str:
+    """Older Docker info lacks Containerd.Address. Find the host dockerd child's listening socket."""
+    script = r"""
+for p in /proc/[0-9]*; do
+    [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue
+    awk '/^NSpid:/ {host=(NF==2)} END {exit !host}' "$p/status" || continue
+    parent=$(awk '/^PPid:/ {print $2}' "$p/status")
+    [ "$(cat "/proc/$parent/comm" 2>/dev/null)" = dockerd ] || continue
+    for fd in "$p"/fd/*; do
+        link=$(readlink "$fd") || continue
+        case "$link" in socket:*) echo "$link";; esac
+    done | awk 'NR==FNR && FILENAME=="-" {owned[$1]=1; next}
+        $4=="00010000" && owned["socket:[" $7 "]"] && $8 ~ /\/containerd\.sock$/ {print $8}' - "$p/net/unix"
+done"""
+    return f"{HOST_NSENTER}sh -c {shlex.quote(script)}"
+
+
 def containerd_plugins_command(address: str) -> str:
     """Lists the running daemon's plugins and the roots they export, with the host's ctr on the host's socket
     (exit 127 when the host has no ctr): containerd reads its config only at startup."""
@@ -628,11 +645,13 @@ async def containerd_store_refusal(ssh_client: asyncssh.SSHClientConnection) -> 
         socket = await ssh_client.run(
             "/usr/bin/docker info --format '{{.Containerd.Address}}'", check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
         )
+        if socket.exit_status != 0 or str(socket.stdout).strip() in ("", "<no value>"):
+            socket = await ssh_client.run(
+                managed_containerd_socket_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
+            )
         address = str(socket.stdout).strip()
-        if socket.exit_status != 0 or address not in (
-            "/run/docker/containerd/containerd.sock",
-            "/var/run/docker/containerd/containerd.sock",
-        ):
+        # A custom exec-root changes the prefix. Never guess between listeners or dial a remote address.
+        if socket.exit_status != 0 or not re.fullmatch(r"/[^\s]*containerd\.sock", address):
             return "Docker-managed containerd socket not confirmed"
         root = None
     plugins = await ssh_client.run(
