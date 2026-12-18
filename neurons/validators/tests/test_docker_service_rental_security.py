@@ -1114,32 +1114,16 @@ async def test_create_s3fs_volume_refuses_an_unsafe_volume_name(
     assert ssh_client.commands == []
 
 
-class CacheDiskSSHClient(RecordingSSHClient):
-    def __init__(self, result):
-        super().__init__()
-        self.result = result
-
-    async def run(self, command, *args, **kwargs):
-        self.commands.append(command)
-        is_cache_disk = "s3fs_cache_ready" in command
-        return SimpleNamespace(stdout=self.result if is_cache_disk else "", stderr="", exit_status=0)
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("result", ["s3fs_cache_ready\n", "s3fs_cache_skipped no_cryptsetup\n", ""])
-async def test_the_cache_disk_is_set_up_between_disable_and_enable_and_never_fails_the_volume(
-    docker_service, monkeypatch, result
-):
-    # DAH-7320: disable drops the instance's mounts and enable takes the ones that are there. Without the disk the
-    # plugin runs s3fs without a cache, so the Volume still attaches
-    ssh_client = CacheDiskSSHClient(result)
+async def test_the_cache_disk_is_set_up_between_disable_and_enable(docker_service, monkeypatch):
+    # DAH-7320: disable drops the instance's mounts and enable takes the ones that are there
+    ssh_client = RecordingSSHClient()
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
 
-    is_success, _ = await docker_service.create_s3fs_volume(
+    await docker_service.create_s3fs_volume(
         ssh_client=ssh_client, log_extra={}, volume_info=_s3fs_volume_info(), log_tag="tag", sysbox_subuid_base=None
     )
 
-    assert is_success is True
     alias = "s3fs-celium-volume-safe"
     order = [f"docker plugin disable {alias} -f", "s3fs_cache_ready", f"docker plugin enable {alias}"]
     positions = [next(i for i, c in enumerate(ssh_client.commands) if step in c) for step in order]

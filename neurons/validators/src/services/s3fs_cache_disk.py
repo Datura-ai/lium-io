@@ -36,7 +36,7 @@ rm -f "$I"
 cryptsetup -q open --type plain --cipher aes-xts-plain64 --key-size 512 --key-file /dev/urandom "$L" "$D" || fail crypt
 mkfs.ext4 -q -m 0 -O ^has_journal "/dev/mapper/$D" || fail mkfs
 mount -t ext4 -o nodev,nosuid,noatime "/dev/mapper/$D" "$C" || fail mount
-cryptsetup close --deferred "$D"; losetup -d "$L"
+cryptsetup close --deferred "$D" >/dev/null; losetup -d "$L"
 echo s3fs_cache_ready
 """
 
