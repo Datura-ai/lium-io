@@ -28,7 +28,12 @@ from neurons.validators.src.services.task.pipeline import ParallelStage, Pipelin
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from core.config import settings
-from protocol.vc_protocol.compute_requests import NetworkEMA, RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import (
+    NetworkEMA,
+    RentedExecutor,
+    RentedExecutorsResponse,
+    RentedPod,
+)
 from services.const import MIN_PORT_COUNT
 from services.matrix_validation_service import ValidationResult
 from tests.helpers import build_services, make_context
@@ -413,3 +418,60 @@ async def test_comparison_that_fails_still_returns_the_live_result(monkeypatch, 
     assert passed
     assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
     assert any(record.getMessage() == "Check schedule failed" for record in caplog.records)
+
+
+def rented_port_context(pod_ports=(40010, 40011)):
+    ctx = port_context()
+    rental = RentedExecutor(
+        miner_hotkey="miner-hotkey",
+        executor_ip_address="127.0.0.1",
+        executor_ip_port="22",
+        pods=[RentedPod(pod_id="pod-1", container_name="container_pod-1", rented_ports=list(pod_ports))],
+    )
+    state = replace(ctx.state, rented_data=RentedExecutorsResponse(executors={"executor-123": rental}))
+    return ctx.model_copy(update={"state": state})
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_lists_and_saves_the_pod_ports_but_counts_only_the_free_ones():
+    store = SnapshotStore()
+
+    live = await CheckRunner(store).run(PortConnectivityCheck(), rented_port_context())
+
+    state = live.updates["state"]
+    assert state.specs["verified_ports"][-2:] == [40010, 40011]
+    assert state.verified_port_count == MIN_PORT_COUNT
+    assert (40010, 40010) not in state.verified_port_pairs
+    assert (40010, 40010) in stored_snapshot(store).measurement.verified_port_pairs
+
+
+@pytest.mark.asyncio
+async def test_measurement_saved_during_a_rental_publishes_the_pod_ports_as_free_once_it_ends():
+    store = SnapshotStore()
+    await CheckRunner(store).run(PortConnectivityCheck(), rented_port_context())
+
+    updates = PortConnectivityCheck().updates_from_measurement(port_context(), stored_snapshot(store).measurement)
+
+    assert updates["state"].verified_port_count == MIN_PORT_COUNT + 2
+    assert (40011, 40011) in updates["state"].verified_port_pairs
+    assert updates["state"].specs["verified_ports"][-2:] == [40010, 40011]
+
+
+def test_measurement_saved_idle_keeps_a_later_pods_ports_listed_but_out_of_the_free_pairs():
+    measurement = PortsMeasurement(((8000, 8000), (40010, 40010)), 2, 2, False)
+
+    updates = PortConnectivityCheck().updates_from_measurement(rented_port_context(), measurement)
+
+    assert updates["state"].verified_port_pairs == [(8000, 8000)]
+    assert updates["state"].verified_port_count == 1
+    assert updates["state"].specs["verified_ports"] == [8000, 40010, 40011]
+
+
+@pytest.mark.asyncio
+async def test_idle_pass_short_of_the_port_floor_is_not_saved():
+    store = SnapshotStore()
+
+    live = await CheckRunner(store).run(PortConnectivityCheck(), port_context(count=MIN_PORT_COUNT - 1))
+
+    assert live.passed
+    assert not store.snapshots

@@ -9,6 +9,7 @@ from typing import Any, Literal, TypedDict
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT, PORT_VERIFY_FIRST_MISS_TTL_SECONDS
 from services.executor_connectivity.models import PortVerificationResult
+from services.executor_connectivity.port_selector import declared_ports
 from services.redis_service import VerifiedPortsMemory
 
 from core.config import settings
@@ -146,6 +147,13 @@ async def spend_disk_pressure_deferrals(ctx: Context) -> None:
         )
 
 
+def pod_held_port_pairs(ctx: Context, rented_ports: list[int]) -> list[tuple[int, int]]:
+    # the declared ports this node's pods hold: the probe skips them, yet they are the node's own ports, and a list
+    # without them would come back short from a measurement once the pods end
+    held = set(rented_ports)
+    return [(pair.internal, pair.external) for pair in declared_ports(ctx.executor) if pair.external in held]
+
+
 def _ssh_session_closed(ssh: object) -> bool:
     is_closed = getattr(ssh, "is_closed", None)  # asyncssh.SSHClientConnection.is_closed
     return callable(is_closed) and is_closed() is True
@@ -159,7 +167,7 @@ class PortsMeasurement(Measurement):
     sysbox_runtime: bool
 
     @classmethod
-    def of_clean_pass(cls, state: ContextState) -> PortsMeasurement | None:
+    def of_clean_pass(cls, state: ContextState, pod_held_pairs: list[tuple[int, int]]) -> PortsMeasurement | None:
         # a pass that left a fault, a grace marker or no verified port measured nothing a later cycle may publish
         if (
             not state.verified_port_pairs
@@ -172,7 +180,10 @@ class PortsMeasurement(Measurement):
         ):
             return None
         return cls(
-            tuple(state.verified_port_pairs), state.probed_port_count, state.declared_port_count, state.sysbox_runtime
+            tuple(state.verified_port_pairs + pod_held_pairs),
+            state.probed_port_count,
+            state.declared_port_count,
+            state.sysbox_runtime,
         )
 
 
@@ -191,7 +202,15 @@ class PortConnectivityCheck:
 
     def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any]:
         # the ports and Sysbox of the last clean pass, on this cycle's state
-        pairs = list(measurement.verified_port_pairs)
+        rented_executor = rental_of_this_node(ctx)
+        rented_ports = rented_executor.get_rented_ports() if rented_executor else []
+        rented_data = ctx.state.rented_data
+        filler_ports = rented_data.get_filler_ports(ctx.executor.uuid) if rented_data else []
+        busy_ports = set(rented_ports) | set(filler_ports)
+        # as on a live pass: the probe would have skipped a port a pod or a filler took since, and the rental probe
+        # creates its pod on these pairs
+        pairs = [pair for pair in measurement.verified_port_pairs if pair[1] not in busy_ports]
+        held_pairs = pod_held_port_pairs(ctx, rented_ports)
         published: dict[str, Any] = {
             "sysbox_runtime": measurement.sysbox_runtime,
             "verified_port_count": len(pairs),
@@ -203,7 +222,7 @@ class PortConnectivityCheck:
             specs={
                 **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
                 "sysbox_runtime": measurement.sysbox_runtime,
-                "verified_ports": [external for _, external in pairs],
+                "verified_ports": [external for _, external in pairs + held_pairs],
             },
             verified_port_pairs=pairs,
             **published,
@@ -318,6 +337,9 @@ class PortConnectivityCheck:
         readiness_key = (ctx.miner_hotkey, ctx.executor.uuid)
         _COMPLETED_CHECK_SAVED_AT.pop(readiness_key, None)
         ports_saved = await self._save_completed_ports_and_deferral_counter(ctx, result, gate)
+        # only after a probe that answered: a failed one may not even parse the declared ports (a malformed range),
+        # and a firewalled node's pod ports are as unreachable as the rest
+        held_pairs = pod_held_port_pairs(ctx, rented_ports) if result.status == "ok" else []
         verified_port_count = len(result.successful_ports)
         probed_port_count = len(result.selected_ports)
         declared_port_count = result.declared_port_count
@@ -343,7 +365,9 @@ class PortConnectivityCheck:
                 # DAH-3698: the grace marker is the validator's alone; one the provider's specs carry never survives
                 **{key: value for key, value in ctx.state.specs.items() if key != "port_verify_first_miss"},
                 "sysbox_runtime": result.sysbox_runtime,
-                "verified_ports": [p.external for p in result.successful_ports],
+                # probed first: rental verification uses [0]
+                "verified_ports": [p.external for p in result.successful_ports]
+                + [external for _, external in held_pairs],
             },
             sysbox_runtime=result.sysbox_runtime,
             verified_port_count=verified_port_count,
@@ -484,6 +508,12 @@ class PortConnectivityCheck:
                 updates={"default_extra": {**extra, **extra_info}, "state": updated_state},
             )
 
+        # an idle node short of PortCountCheck's requirement fails it: saved, a skip would republish that failure for
+        # the whole window instead of probing again
+        free_port_count = verified_port_count + len(set(filler_ports) - set(updated_state.specs["verified_ports"]))
+        short_of_ports = not (rented_executor and rented_executor.pods) and free_port_count < (
+            split_need[1] if split_need else MIN_PORT_COUNT
+        )
         event = render_message(
             Msg.SKIPPED_ALL_PORTS_RENTED if all_ports_rented else Msg.VERIFY_OK,
             ctx=ctx,
@@ -498,7 +528,7 @@ class PortConnectivityCheck:
                 "default_extra": {**extra, **extra_info},
                 "state": updated_state,
             },
-            measurement=PortsMeasurement.of_clean_pass(updated_state),
+            measurement=None if short_of_ports else PortsMeasurement.of_clean_pass(updated_state, held_pairs),
         )
 
     @staticmethod
