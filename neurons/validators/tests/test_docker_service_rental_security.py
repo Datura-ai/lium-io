@@ -1114,6 +1114,41 @@ async def test_create_s3fs_volume_refuses_an_unsafe_volume_name(
     assert ssh_client.commands == []
 
 
+class CacheDiskSSHClient(RecordingSSHClient):
+    def __init__(self, result):
+        super().__init__()
+        self.result = result
+
+    async def run(self, command, *args, **kwargs):
+        self.commands.append(command)
+        is_cache_disk = "s3fs_cache_ready" in command
+        return SimpleNamespace(stdout=self.result if is_cache_disk else "", stderr="", exit_status=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["s3fs_cache_ready\n", "s3fs_cache_skipped no_cryptsetup\n", ""])
+async def test_the_cache_disk_is_set_up_between_disable_and_enable_and_never_fails_the_volume(
+    docker_service, monkeypatch, result
+):
+    # DAH-7320: disable drops the instance's mounts and enable takes the ones that are there. Without the disk the
+    # plugin runs s3fs without a cache, so the Volume still attaches
+    ssh_client = CacheDiskSSHClient(result)
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, _ = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client, log_extra={}, volume_info=_s3fs_volume_info(), log_tag="tag", sysbox_subuid_base=None
+    )
+
+    assert is_success is True
+    alias = "s3fs-celium-volume-safe"
+    order = [f"docker plugin disable {alias} -f", "s3fs_cache_ready", f"docker plugin enable {alias}"]
+    positions = [next(i for i, c in enumerate(ssh_client.commands) if step in c) for step in order]
+    assert positions == sorted(positions)
+    # the cache options are the plugin's own (s3fs_volume_plugin/s3fs): in the mount options a Docker restart would
+    # bring the cache back on the node's disk
+    assert not any("use_cache" in command for command in ssh_client.commands)
+
+
 @pytest.mark.asyncio
 async def test_remove_s3fs_volume_plugin_removes_only_its_own_instance(
     docker_service,
@@ -1170,9 +1205,8 @@ async def test_remove_s3fs_volume_plugin_ignores_unsafe_volume_name(
     [
         # Sysbox cannot ID-shift a FUSE mount, so s3fs must report the objects as
         # owned by the host uid sysbox maps container root to.
-        (231072, "allow_other,umask=0000,uid=231072,gid=231072,use_cache=/var/cache/s3fs,del_cache,ensure_diskfree=20480"),
-        # DAH-7320: every Volume mounts with a cache dir, so a lookup never waits behind an upload
-        (None, "allow_other,umask=0000,use_cache=/var/cache/s3fs,del_cache,ensure_diskfree=20480"),
+        (231072, "allow_other,umask=0000,uid=231072,gid=231072"),
+        (None, "allow_other,umask=0000"),
     ],
 )
 async def test_create_s3fs_volume_mount_options(
