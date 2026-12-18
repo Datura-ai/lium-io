@@ -1,0 +1,2 @@
+minor
+`FailedContainerErrorCodes.SshKeyAddEnded`: an `AddSSkeyFailed` add that can no longer change the pod's keys (nothing ran in the container, or its exec was seen to exit) and did not install every key; the backend may run a removal at once. `UnknownError` on an add still means the add may yet land. Sent only once the backend accepts it: a backend that predates it drops the whole answer as a validation error, so the validator release carrying it goes out after the backend release that reads it.

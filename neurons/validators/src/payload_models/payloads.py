@@ -906,6 +906,8 @@ class FailedContainerErrorCodes(enum.Enum):
     # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
     # is ExecutorUnreachable, the host's
     PodDownNotHostFault = "PodDownNotHostFault"
+    # an add that can no longer change the pod's keys and did not install every key (lium_protocol's comment)
+    SshKeyAddEnded = "SshKeyAddEnded"
 
 
 class FailedContainerErrorTypes(enum.Enum):

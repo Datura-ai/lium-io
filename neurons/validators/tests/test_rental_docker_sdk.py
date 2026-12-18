@@ -9,6 +9,8 @@ import threading
 from unittest.mock import Mock
 
 import pytest
+import requests
+from docker import APIClient
 from docker import auth as docker_auth
 from docker.errors import APIError, NotFound
 from docker.types import ContainerConfig
@@ -2169,3 +2171,156 @@ async def test_a_failed_start_carries_the_created_id_so_its_cleanup_never_remove
 
     assert api.started == ["container-id"]  # by ID, not by the name a successor may hold
     assert created_container_id(failed.value) == "container-id"
+
+
+def _file_archive(content: bytes, name: str = "authorized_keys") -> bytes:
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        info = tarfile.TarInfo(name)
+        info.size = len(content)
+        archive.addfile(info, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+def _archive_api(chunks, stat, sock=None):
+    """The archive request as the client sends it: a streamed GET whose stat rides in a header."""
+    import base64
+    import json
+
+    response = Mock()
+    response.status_code = 200
+    response.headers = {"X-Docker-Container-Path-Stat": base64.b64encode(json.dumps(stat).encode()).decode()}
+    response.iter_content = Mock(return_value=chunks if not isinstance(chunks, list) else iter(chunks))
+    response.raw._fp.fp.channel = sock or Mock()  # where an SSH-transport response's channel sits
+    api = Mock()
+    api._custom_adapter.send.return_value = response
+
+    def raw_response_socket(resp):  # as the SDK does: the status check (an error body's read) comes first
+        api._raise_for_status(resp)
+        return resp.raw._fp.fp.channel
+
+    api._get_raw_response_socket = Mock(side_effect=raw_response_socket)
+    return api
+
+
+_KEY = b"ssh-ed25519 AAAAKEY renter\n"
+
+
+def test_read_container_file_rejects_http_compression_before_streaming():
+    api = _archive_api([_file_archive(_KEY)], {"mode": 0o600, "size": len(_KEY)})
+    response = api._custom_adapter.send.return_value
+    response.headers["Content-Encoding"] = "gzip"
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+    response.iter_content.assert_not_called()
+    response.close.assert_called_once()
+
+
+def _endless():
+    while True:
+        yield b"\0" * 4096
+
+
+def _gzipped_archive():
+    import gzip
+
+    return [gzip.compress(_file_archive(_KEY))]
+
+
+@pytest.mark.parametrize(
+    ("chunks", "stat", "expected"),
+    [
+        pytest.param(lambda: [_file_archive(_KEY)[:700], _file_archive(_KEY)[700:]], {"size": 27}, _KEY, id="file"),
+        # a stat that lies about the size
+        pytest.param(_endless, {"size": 10}, None, id="stream-past-max-bytes"),
+        pytest.param(lambda: [], {"size": 2048}, None, id="over-max-bytes-unread"),
+        # "r:" only: a compressed stream could expand far past the byte limit
+        pytest.param(_gzipped_archive, {"size": 27}, None, id="compressed"),
+        *(
+            pytest.param(lambda: [_file_archive(b"x")], {"mode": mode | 0o644, "size": 0}, None, id=name)
+            for mode, name in [
+                (1 << 25, "named-pipe"),
+                (1 << 27, "symlink"),
+                (1 << 31, "dir"),
+                ((1 << 26) | (1 << 21), "char-device"),
+            ]
+        ),
+    ],
+)
+def test_read_container_file_returns_only_a_regular_files_bytes(chunks, stat, expected):
+    api = _archive_api(chunks(), {"mode": 0o600, **stat})
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/root/.ssh/authorized_keys", 1024) == expected
+    api.exec_create.assert_not_called()  # nothing runs in the container
+
+
+@pytest.mark.parametrize(
+    ("phase", "closed"),
+    [
+        # no response yet (a trickled header): only the SSH session is known, the next call re-opens it
+        ("request", "ssh_session"),
+        ("archive-body", "channel"),
+    ],
+)
+def test_read_container_file_ends_a_stalled_read_at_its_deadline(monkeypatch, phase, closed):
+    monkeypatch.setattr(rental_docker_sdk, "CONTAINER_FILE_READ_DEADLINE_SECONDS", 0.05)
+    woken = threading.Event()
+
+    def stalled(*args, **kwargs):  # a provider that stops sending or trickles; a paramiko close() wakes it
+        assert woken.wait(2), "the read was never woken"
+        raise ConnectionError("the SSH channel closed")
+
+    def stalled_body():
+        yield b"a" * 10
+        stalled()
+
+    api = _archive_api(stalled_body(), {"mode": 0o600, "size": 20}, sock=Mock(close=Mock(side_effect=woken.set)))
+    session = api._custom_adapter.ssh_client
+    session.close = Mock(side_effect=woken.set)
+    if phase == "request":
+        api._custom_adapter.send.side_effect = stalled
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+    channel = api._custom_adapter.send.return_value.raw._fp.fp.channel
+    assert (session.close.called, channel.close.called) == (closed == "ssh_session", closed == "channel")
+
+
+@pytest.mark.parametrize(("status", "expected"), [(404, b""), (403, None), (500, None)])
+def test_archive_errors_close_without_reading_the_body(status, expected):
+    api = _archive_api([], {})
+    response = api._custom_adapter.send.return_value
+    response.status_code = status
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) == expected
+    api._raise_for_status.assert_not_called()
+    response.iter_content.assert_not_called()
+    response.close.assert_called_once()
+
+
+def test_archive_redirect_is_closed_without_reading_or_following():
+    api = APIClient(base_url="unix:///var/run/docker.sock", version="1.45")
+    redirect = requests.Response()
+    redirect.status_code = 302
+    redirect.request = requests.Request("GET", api._url("/containers/pod/archive")).prepare()
+    redirect.headers["Location"] = "http+docker://localhost/other"
+    redirect.raw = Mock(_original_response=None, stream=Mock(return_value=iter([b"body"])))
+    other = requests.Response()
+    other.status_code = 404
+    other.raw = Mock(_original_response=None)
+    api._custom_adapter.send = Mock(side_effect=[redirect, other])
+
+    result = RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024)
+
+    assert result is None
+    api._custom_adapter.send.assert_called_once()
+    redirect.raw.stream.assert_not_called()
+    redirect.raw.close.assert_called_once()
+
+
+def test_read_container_file_missing_holds_nothing():
+    api = Mock()
+    api._custom_adapter.send.side_effect = NotFound("no such file")
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) == b""

@@ -276,6 +276,7 @@ from services.rental_docker_sdk import (
     RentalDockerSdkClient,
     RentalDockerSdkClientFactory,
     VolumeMount,
+    AUTHORIZED_KEYS_READ_MAX_BYTES,
     build_authorized_keys_exec_spec,
     build_container_command_argv,
     keep_alive_command_for,
@@ -4783,6 +4784,9 @@ def _run_jupyter_script() -> str:
 
 
 _DIND_STOP_ATTEMPTS = 3
+
+class AuthorizedKeysExecExited(Exception):
+    """The add's exec ran to its end and exited non-zero: it can no longer append."""
 
 
 class DockerService:
@@ -9909,7 +9913,7 @@ class DockerService:
                     }),
                 )
             )
-            raise Exception(
+            raise AuthorizedKeysExecExited(
                 "Failed to add SSH public keys: "
                 f"exit_status={result.exit_status}; "
                 f"stderr={result.stderr}; stdout={result.stdout}"
@@ -18437,7 +18441,7 @@ class DockerService:
                 workload_kind=payload.workload_kind,
                 msg=str(log_text),
                 error_type=FailedContainerErrorTypes.AddSSkeyFailed,
-                error_code=FailedContainerErrorCodes.UnknownError,
+                error_code=FailedContainerErrorCodes.SshKeyAddEnded,  # refused before any connect
             )
 
         if not payload.user_public_keys:
@@ -18473,14 +18477,16 @@ class DockerService:
                 workload_kind=payload.workload_kind,
                 msg=str(log_text),
                 error_type=FailedContainerErrorTypes.AddSSkeyFailed,
-                error_code=FailedContainerErrorCodes.UnknownError,
+                error_code=FailedContainerErrorCodes.SshKeyAddEnded,  # refused before any connect
             )
 
+        exec_sent = False
         try:
             async with self.rental_docker_client_factory.connect(
                 executor_info=executor_info,
                 private_key=private_key,
             ) as docker_client:
+                exec_sent = True
                 await self.add_ssh_public_keys_with_rental_docker(
                     docker_client=docker_client,
                     container_name=payload.container_name,
@@ -18513,6 +18519,23 @@ class DockerService:
             )
             logger.error(log_text, exc_info=True)
 
+            # the backend refuses removals until it knows the add can no longer land, so settle that here. Only an exec
+            # seen to exit is over; any other failure after the connect may still append: unknown, never read and settled
+            installed: bool | None = False
+            if isinstance(e, AuthorizedKeysExecExited):
+                installed = await self._authorized_keys_hold(
+                    executor_info, private_key, payload.container_name, payload.user_public_keys, default_extra
+                )
+            elif exec_sent:
+                installed = None
+            if installed:
+                return SshPubKeyAdded(
+                    miner_hotkey=payload.miner_hotkey,
+                    executor_id=payload.executor_id,
+                    pod_id=payload.pod_id,
+                    workload_kind=payload.workload_kind,
+                    user_public_keys=payload.user_public_keys,
+                )
             return FailedContainerRequest(
                 miner_hotkey=payload.miner_hotkey,
                 executor_id=payload.executor_id,
@@ -18520,8 +18543,40 @@ class DockerService:
                 workload_kind=payload.workload_kind,
                 msg=str(log_text),
                 error_type=FailedContainerErrorTypes.AddSSkeyFailed,
-                error_code=FailedContainerErrorCodes.UnknownError,
+                error_code=(
+                    FailedContainerErrorCodes.UnknownError if installed is None
+                    else FailedContainerErrorCodes.SshKeyAddEnded
+                ),
             )
+
+    async def _authorized_keys_hold(
+        self,
+        executor_info: ExecutorSSHInfo,
+        private_key: str,
+        container_name: str,
+        public_keys: list[str],
+        log_extra: dict,
+    ) -> bool | None:
+        """Whether the container's authorized_keys holds every key, on a fresh connection; None when it can't be read
+        whole. The daemon reads the file, bounded in size and time: nothing the renter controls runs or is buffered."""
+        try:
+            async with self.rental_docker_client_factory.connect(
+                executor_info=executor_info, private_key=private_key
+            ) as docker_client:
+                content = await docker_client.read_container_file(
+                    container_name, "/root/.ssh/authorized_keys", max_bytes=AUTHORIZED_KEYS_READ_MAX_BYTES
+                )
+        except Exception as exc:  # noqa: BLE001 — unread stays unknown
+            logger.warning(_m(
+                "SSH key add outcome unread", extra=get_extra_info({**log_extra, "error_type": type(exc).__name__})
+            ))
+            return None
+        if content is None:
+            logger.warning(_m("SSH key add outcome unread", extra=get_extra_info({**log_extra, "reason": "not_whole"})))
+            return None
+        # Removal uses grep -vxF, so only acknowledge the same literal lines it can remove.
+        present = set(content.split(b"\n"))
+        return all(key.encode("utf-8") in present for key in public_keys)
 
     def _get_preferred_ports(self, initial_port_count: int | None) -> list[int]:
         """Calculate preferred ports based on initial_port_count.

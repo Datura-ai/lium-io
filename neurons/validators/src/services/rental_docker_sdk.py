@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import io
 import ipaddress
 import logging
 import socket as socket_module
+import tarfile
 import tempfile
 import threading
 import time
@@ -819,6 +821,94 @@ class RentalDockerSdkClient:
             operation="exec",
             attempt=lambda: self._exec_in_container_once(spec),
         )
+
+    async def read_container_file(self, container_name: str, path: str, *, max_bytes: int) -> bytes | None:
+        """A regular file's bytes, read by the Docker daemon (no program runs in the container); b"" when the file is
+        missing; None when the path is not a regular file or holds more than max_bytes."""
+        return await _in_docker_thread(self._read_container_file_sync, container_name, path, max_bytes)
+
+    def _read_container_file_sync(self, container_name: str, path: str, max_bytes: int) -> bytes | None:
+        from docker.utils import decode_json_header
+
+        api = self._api_client
+        response = None
+        timed_out = threading.Event()
+
+        def end_the_read() -> None:
+            # a paramiko channel's close() wakes a read blocked on it. Before the response exists (a trickled header)
+            # its channel is unknown, so the SSH session is closed; the next call re-opens it. The channel is taken
+            # straight off the response: the SDK's _get_raw_response_socket() first reads an error body, the very
+            # read that may be stalled
+            timed_out.set()
+            with suppress(Exception):
+                if response is None:
+                    api._custom_adapter.ssh_client.close()
+                else:
+                    response.raw._fp.fp.channel.close()
+
+        # the wall-clock bound over the whole read, request and error body included, whatever the provider trickles
+        watchdog = threading.Timer(CONTAINER_FILE_READ_DEADLINE_SECONDS, end_the_read)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            try:
+                # Requests reads redirect bodies even with allow_redirects=False to prepare Response.next.
+                request = requests.Request(
+                    "GET",
+                    api._url("/containers/{0}/archive", container_name),
+                    params={"path": path},
+                    headers=api._general_configs.get("HttpHeaders"),
+                )
+                prepared = api.prepare_request(request)
+                prepared.headers.update({"Accept-Encoding": "identity"})
+                response = api._custom_adapter.send(prepared, stream=True, timeout=api.timeout)
+                # The SDK status helper reads the entire error body. Close it unread instead.
+                if response.status_code == 404:
+                    return b""
+                if response.status_code != 200:
+                    return None
+            except Exception as exc:
+                if timed_out.is_set():
+                    return None
+                if _is_docker_not_found_error(exc):
+                    return b""
+                raise
+            # iter_content would decode a compressed body before the archive size check.
+            if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                return None
+            encoded_stat = response.headers.get("X-Docker-Container-Path-Stat")
+            if not encoded_stat:
+                return None
+            stat = decode_json_header(encoded_stat)
+            if int(stat.get("mode", 0)) & _GO_FILE_MODE_TYPE or int(stat.get("size", 0)) > max_bytes:
+                return None
+            limit = max_bytes + 64 * 1024  # the tar headers (a PAX one for xattrs), padding and end blocks
+            data = bytearray()
+            try:
+                for chunk in response.iter_content(64 * 1024):
+                    data += chunk
+                    if len(data) > limit or timed_out.is_set():
+                        return None
+            except Exception:
+                if timed_out.is_set():
+                    return None
+                raise
+            if timed_out.is_set():  # the stream ended because the deadline cut it, not because it was complete
+                return None
+        finally:
+            watchdog.cancel()
+            if response is not None:
+                response.close()
+        # "r:" reads plain tar only (the daemon sends no other): a compressed stream could expand far past `limit`
+        try:
+            with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode="r:") as archive:
+                member = archive.next()
+                if member is None or not member.isreg() or member.size > max_bytes:
+                    return None
+                extracted = archive.extractfile(member)
+                return extracted.read() if extracted is not None else None
+        except tarfile.TarError:
+            return None
 
     async def _exec_in_container_once(self, spec: ContainerExecSpec) -> ContainerExecResult:
         last_restart_error: Exception | None = None
@@ -1918,6 +2008,11 @@ def build_gpu_docker_config(
 # The backend's add fence (lium-platform DAH-6441) expires after an hour; this bound is what makes that expiry safe.
 AUTHORIZED_KEYS_APPEND_DEADLINE_SECONDS = 60
 AUTHORIZED_KEYS_LOCK_WAIT_SECONDS = 30
+# a failed add's check of the keys reads at most this much; a bigger file reads as unknown
+AUTHORIZED_KEYS_READ_MAX_BYTES = 256 * 1024
+CONTAINER_FILE_READ_DEADLINE_SECONDS = 20
+# Go's os.ModeType (dir, symlink, device, named pipe, socket, char device, irregular) in a Docker path stat's mode
+_GO_FILE_MODE_TYPE = (1 << 31) | (1 << 27) | (1 << 26) | (1 << 25) | (1 << 24) | (1 << 21) | (1 << 19)
 # the lium CLI's transfer-key lock (TRANSFER_KEY_LOCK, ~/.ssh/.lium-cp.lock): its cp grant and revoke wait for these edits
 AUTHORIZED_KEYS_LOCK_FILE = ".lium-cp.lock"
 

@@ -3158,7 +3158,8 @@
         "ContainerVanished",
         "ExecutorUnreachable",
         "NotTheNodeLeft",
-        "PodDownNotHostFault"
+        "PodDownNotHostFault",
+        "SshKeyAddEnded"
       ],
       "title": "FailedContainerErrorCodes",
       "type": "string"

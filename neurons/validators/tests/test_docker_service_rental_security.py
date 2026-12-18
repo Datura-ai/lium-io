@@ -21,8 +21,10 @@ from payload_models.payloads import (
     ContainerWarningCode,
     CustomOptions,
     ExternalVolumeInfo,
+    FailedContainerErrorCodes,
     PayloadPortMapping,
     RemoveSshPublicKeysRequest,
+    SshPubKeyAdded,
     WorkloadKind,
 )
 import services.docker_service as docker_service_module
@@ -1443,6 +1445,124 @@ async def test_add_ssh_key_writes_public_keys_as_stdin_data(
     assert spec.container_name == HOSTILE_CONTAINER_NAME
     assert HOSTILE_PUBLIC_KEY not in " ".join(spec.argv)
     assert spec.stdin == f"{HOSTILE_PUBLIC_KEY}\n"
+
+
+class AddThenReadClient(RecordingRentalDockerClient):
+    """The add exec answers `add` (a result, or an exception to raise); the daemon's file read answers `read` (bytes,
+    None for a file it would not read whole, or an exception). Any other exec is what a program in the renter's
+    container prints for the file: `in_container` (default: every key the add sent)."""
+
+    def __init__(self, add, read, in_container="other\nssh-ed25519 AAAAKEY renter\n"):
+        super().__init__()
+        self.add, self.read, self.in_container = add, read, in_container
+        self.file_reads = []
+
+    async def exec_in_container(self, spec) -> ContainerExecResult:
+        self.exec_specs.append(spec)
+        if not spec.stdin:
+            return ContainerExecResult(exit_status=0, stdout=self.in_container)
+        if isinstance(self.add, Exception):
+            raise self.add
+        return self.add
+
+    async def read_container_file(self, container_name, path, *, max_bytes):
+        self.file_reads.append((container_name, path, max_bytes))
+        if isinstance(self.read, Exception):
+            raise self.read
+        return self.read
+
+
+async def _add_one_key(docker_service, executor_info, keypair, monkeypatch, client, *, connect_error=None):
+    _patch_common(monkeypatch, docker_service, RecordingSSHClient())
+    docker_service.rental_docker_client_factory.client = client
+    if connect_error is not None:
+        docker_service.rental_docker_client_factory.connect = Mock(side_effect=connect_error)
+    sleep = AsyncMock()
+    monkeypatch.setattr(docker_service_module.asyncio, "sleep", sleep)
+    payload = AddSshPublicKeyRequest(
+        miner_hotkey="miner-hotkey",
+        executor_id=str(uuid4()),
+        pod_id="pod-id",
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        container_name="pod_add",
+        user_public_keys=["ssh-ed25519 AAAAKEY renter"],
+    )
+    return await docker_service.add_ssh_key(payload, executor_info, keypair, "encrypted-private-key"), sleep
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_that_never_connected_ends_the_add(docker_service, executor_info, keypair, monkeypatch):
+    result, sleep = await _add_one_key(
+        docker_service, executor_info, keypair, monkeypatch, AddThenReadClient(None, None),
+        connect_error=OSError("connection refused"),
+    )
+
+    assert result.error_code == FailedContainerErrorCodes.SshKeyAddEnded
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_whose_exec_exited_reads_the_keys_at_once(docker_service, executor_info, keypair, monkeypatch):
+    # A whitespace variant is not the literal line that key removal would delete.
+    client = AddThenReadClient(ContainerExecResult(exit_status=75), b" ssh-ed25519 AAAAKEY renter\n", in_container="other\n")
+
+    result, sleep = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
+
+    assert result.error_code == FailedContainerErrorCodes.SshKeyAddEnded
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_whose_exec_exited_and_installed_every_key_is_added(
+    docker_service, executor_info, keypair, monkeypatch
+):
+    client = AddThenReadClient(ContainerExecResult(exit_status=75), b"other\nssh-ed25519 AAAAKEY renter\n")
+
+    result, _ = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
+
+    assert isinstance(result, SshPubKeyAdded)
+    assert result.user_public_keys == ["ssh-ed25519 AAAAKEY renter"]
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_read_runs_nothing_in_the_container_and_is_bounded(
+    docker_service, executor_info, keypair, monkeypatch
+):
+    # the daemon would not read the file whole (too big, not a regular file, too slow): whatever a program in the
+    # container prints for it, the add stays unknown
+    client = AddThenReadClient(
+        ContainerExecResult(exit_status=75), None, in_container="ssh-ed25519 AAAAKEY renter\n" + "x" * 10_000_000
+    )
+
+    result, _ = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
+
+    assert result.error_code == FailedContainerErrorCodes.UnknownError
+    assert [spec.stdin is not None for spec in client.exec_specs] == [True]  # the add's exec only
+    assert client.file_reads == [
+        ("pod_add", "/root/.ssh/authorized_keys", docker_service_module.AUTHORIZED_KEYS_READ_MAX_BYTES)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_dropped_mid_exec_stays_unknown_unread(docker_service, executor_info, keypair, monkeypatch):
+    # the exec's end was never seen, so it may still append after any read: even keys found in place settle nothing
+    client = AddThenReadClient(RentalDockerOperationError("transport dropped"), b"other\nssh-ed25519 AAAAKEY renter\n")
+
+    result, sleep = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
+
+    assert result.error_code == FailedContainerErrorCodes.UnknownError
+    assert client.file_reads == []
+    assert len(client.exec_specs) == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_ssh_key_whose_keys_cannot_be_read_stays_unknown(docker_service, executor_info, keypair, monkeypatch):
+    client = AddThenReadClient(ContainerExecResult(exit_status=75), OSError("unreachable"), in_container="")
+
+    result, _ = await _add_one_key(docker_service, executor_info, keypair, monkeypatch, client)
+
+    assert result.error_code == FailedContainerErrorCodes.UnknownError
 
 
 @pytest.mark.asyncio
