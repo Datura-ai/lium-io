@@ -442,7 +442,7 @@ class Settings(BaseSettings):
         env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default=""
     )
     # Default to log because this changes provider hosts and must first pass a stand run on a live node.
-    # After that run, Sergej switches it to all in lium-io-deployment.
+    # After that run, the security owner switches it to all in lium-io-deployment.
     HOST_KTLS_BLOCK: Literal["off", "log", "all", "remove"] = Field(
         env="HOST_KTLS_BLOCK", default="log"
     )
