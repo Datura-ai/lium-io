@@ -101,8 +101,11 @@ RoCE and EFA checks, it uses the remaining probe budget to repeat successful
 RoCE measurements with four queue pairs. A bond may distribute those flows over
 more than one physical link. The rates alone cannot prove which links were used.
 
-Each host keeps the original `gigabits_per_second` and timestamp in
-`roce_link_measurements`. The optional `four_qp_gigabits_per_second` is a
-diagnostic. A missing field means no comparison was recorded, and a null value
-means the second run returned no usable rate. Neither changes scoring or
-establishes connectivity.
+To compare rates, find the validator's `RoCE link comparison` log entry for
+the two executors. It reports the baseline in `gigabits_per_second` and the
+diagnostic rate in `four_qp_gigabits_per_second`. A null diagnostic rate means
+the second run returned no usable result.
+
+The portal stores only the baseline rate and its timestamp for the pair.
+It drops the four-queue-pair field when parsing the validator report. The
+diagnostic does not affect scoring or establish connectivity.

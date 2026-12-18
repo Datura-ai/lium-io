@@ -135,7 +135,7 @@ async def test_no_more_pairs_run_at_once_than_the_limit(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("secondary", [19.4, None, TimeoutError()])
-async def test_four_qp_is_diagnostic_only(monkeypatch, secondary):
+async def test_four_qp_is_diagnostic_only(monkeypatch, secondary, caplog):
     hosts = [roce_host("a", "192.0.2.1"), roce_host("b", "192.0.2.2")]
     calls = []
 
@@ -149,8 +149,14 @@ async def test_four_qp_is_diagnostic_only(monkeypatch, secondary):
     started = time.monotonic()
     rounds = await roce_link_probe.measure_and_attach(hosts, "key", {}, started)
     assert calls == [False]
-    await roce_link_probe.compare_four_qp(rounds, "key", {}, started + 120)
+    with caplog.at_level("INFO", logger=roce_link_probe.logger.name):
+        await roce_link_probe.compare_four_qp(rounds, "key", {}, started + 120)
     assert calls == [False, True]
+    (comparison,) = [r.msg for r in caplog.records if str(r.msg) == "RoCE link comparison"]
+    assert comparison.extra["gigabits_per_second"] == 9.8
+    assert comparison.extra["four_qp_gigabits_per_second"] == (
+        None if isinstance(secondary, Exception) else secondary
+    )
     for host in hosts:
         (entry,) = host.spec["roce_link_measurements"]
         assert entry["gigabits_per_second"] == 9.8
