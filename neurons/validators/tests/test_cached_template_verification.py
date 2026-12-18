@@ -1636,7 +1636,6 @@ async def test_a_newer_write_from_another_validator_process_during_the_write_is_
     server = FakeServer()
     first, second = _fake_redis_service(), _fake_redis_service()
     first.redis, second.redis = FakeRedis(server=server), FakeRedis(server=server)
-    key = f"cached_template_target_since:{_IMAGE_REF}"
     mine, theirs = f"{_IMAGE_REF}@sha256:bbb", f"{_IMAGE_REF}@sha256:ccc"
     real_pipeline = first.redis.pipeline
 
