@@ -260,6 +260,9 @@ class FakeRedis:
         value = self.store.get(key)
         return value.encode() if value is not None else None
 
+    async def rental_probe_pending(self, miner_hotkey, executor_id):
+        return "rented" if await self.renting_in_progress(miner_hotkey, executor_id) else ""
+
     async def renting_in_progress(self, miner_hotkey, executor_id, pod_id=None):
         if isinstance(self.renting, list):
             return self.renting.pop(0)
@@ -3700,3 +3703,15 @@ def test_a_device_whose_memory_a_filler_holds_passes_on_its_identity_only_beside
     assert other != printed
     detail = _shape_step(other, beside_fillers=True).steps[-1].detail
     assert "7 of 8 GPU(s) confirmed usable" in detail and "is a 'NVIDIA RTX A6000'" in detail
+
+@pytest.mark.asyncio
+async def test_recovery_only_defers_probe_without_excusing_standing_failure():
+    redis = FakeRedis(failed_step=STEP_SSHD_LISTEN)
+    async def recovery(*args):
+        return "recovering"
+    redis.rental_probe_pending = recovery
+    ctx, docker, _ = make_probe_context(redis=redis)
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.what_we_saw["standing_failure"]
+    assert result.updates["clear_verified_job_info"]

@@ -3913,6 +3913,10 @@ def _pod_start_fence_hold_command(pod_id: str) -> str:
     )
 
 
+# A recovery stop also persists its guard owner and request for the periodic retry.
+_StopRecord = tuple[str, str, str, str] | tuple[str, str, str, str, str, str]
+
+
 def _fenced_stop_command(
     pod_id: str, container_id: str, started_at: str, plaintext_path: str, expected_mount: int
 ) -> str:
@@ -3941,6 +3945,7 @@ def _fenced_stop_command(
         'restore_pause() { '
         'state=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || return 0; '
         '[ "$state" = "$acquired" ] && $d unpause "$id" >/dev/null 2>&1 || :; }; '
+        "trap 'exit 3' HUP INT TERM; "
         'if $d pause "$id" >/dev/null 2>&1; then '
         # A restart can land between the initial inspect and pause. Undo our
         # pause on that run only, even when it is not the requested stop target.
@@ -3952,7 +3957,7 @@ def _fenced_stop_command(
         f'r=$($d inspect -f {running} "$id") || exit 3; '
         '[ "$r" = false ] && exit 0; '
         '[ "$r" = true ] || exit 3; '
-        "fi; trap 'exit 3' HUP INT TERM; "
+        "fi; "
         f"{paused_run}"
         f"( {_encrypted_mount_probe(container_id, plaintext_path)} ); c=$?; "
         '[ "$c" = 0 ] && exit 10; '
@@ -15533,7 +15538,7 @@ class DockerService:
         self,
         executor_info: ExecutorSSHInfo,
         private_key: str,
-        recorded: tuple[str, str, str, str],
+        recorded: _StopRecord,
         pod_id: str,
         default_extra: dict[str, Any],
     ) -> None:
@@ -15563,12 +15568,12 @@ class DockerService:
         self,
         executor_info: ExecutorSSHInfo,
         pod_id: str,
-        recorded: tuple[str, str, str, str],
+        recorded: _StopRecord,
         default_extra: dict[str, Any],
         *,
         required: bool = False,
     ) -> None:
-        container_name, identity, recorded_at, plaintext_path = recorded
+        container_name, identity, recorded_at, plaintext_path, *guard = recorded
         slot = _half_started_stop_slot(executor_info, pod_id)
         try:
             # one MULTI/EXEC with its pending-set entry: both or neither, never a record the check misses
@@ -15581,6 +15586,7 @@ class DockerService:
                             "container_name": container_name,
                             "identity": identity,
                             "recorded_at": recorded_at,
+                            **({"reset_guard": guard} if guard else {}),
                             "plaintext_path": plaintext_path,
                         }
                     ),
@@ -15625,7 +15631,7 @@ class DockerService:
         private_key: str | None,
         pod_id: str,
         default_extra: dict[str, Any],
-        recorded: tuple[str, str, str, str] | None = None,
+        recorded: _StopRecord | None = None,
         container_id: str = "",
     ) -> bool | None:
         """The pending stop of one container of the pod: ``recorded``, or the record read under the lock for
@@ -15765,7 +15771,7 @@ class DockerService:
         private_key: str | None,
         pod_id: str,
         default_extra: dict[str, Any],
-        recorded: tuple[str, str, str, str] | None,
+        recorded: _StopRecord | None,
         container_id: str = "",
     ) -> bool | None:
         """Stop a pod whose failed start left it possibly running without its mount (F-31/F-37/F-15).
@@ -15793,6 +15799,7 @@ class DockerService:
                     record["identity"],
                     record["recorded_at"],
                     record.get("plaintext_path", ""),
+                    *record.get("reset_guard", []),
                 )
             except Exception as exc:  # noqa: BLE001
                 # an unread record is not an absent one: still pending, retried next check
@@ -15800,7 +15807,7 @@ class DockerService:
                     _m("POD_HALF_STARTED_STOP_MARK_UNREADABLE", extra=get_extra_info({**extra, "error": str(exc)}))
                 )
                 return False
-        container_name, identity, recorded_at, plaintext_path = recorded
+        container_name, identity, recorded_at, plaintext_path, *guard = recorded
         extra["container_name"] = container_name
         recorded_id = identity.partition("@")[0]
         try:
@@ -15841,6 +15848,9 @@ class DockerService:
                     logger.info(_m("POD_HALF_STARTED_STOP_CONFIRMED", extra=get_extra_info(extra)))
                 else:
                     logger.info(_m("POD_HALF_STARTED_STOP_DROPPED_MOUNTED", extra=get_extra_info(extra)))
+            if guard:
+                miner, request = guard
+                await self.redis_service.release_reset_recovery(miner, executor_info.uuid, pod_id, request, recorded_at)
         except Exception as exc:  # noqa: BLE001
             logger.error(_m("POD_HALF_STARTED_STOP_STILL_PENDING", extra=get_extra_info({**extra, "error": str(exc)})))
             return False
@@ -18356,10 +18366,13 @@ class DockerService:
                         ) is not None:
                             return GpuResetReport(ok=False, detail="checking the interrupted container start")
                     elif identity:
-                        recorded = (payload.container_name, identity, datetime.now(timezone.utc).isoformat(), path)
+                        recorded = (
+                            payload.container_name, identity, datetime.now(timezone.utc).isoformat(), path,
+                            payload.miner_hotkey, recovery_id,
+                        )
                         # Protect the renter delete guard before publishing either retry.
                         await self.redis_service.hold_reset_recovery(
-                            payload.miner_hotkey, payload.executor_id, payload.pod_id, recovery_id, payload.gpu_uuids
+                            payload.miner_hotkey, payload.executor_id, payload.pod_id, recovery_id, payload.gpu_uuids, recorded[2]
                         )
                         await self._mark_half_started_stop_pending(executor_info, payload.pod_id, recorded, default_extra)
                         self._stop_half_started_container_later(

@@ -514,7 +514,7 @@ class RentalProbeCheck:
                 f"node was {rented_meanwhile} during the probe",
                 steps=outcome.steps,
                 what=what,
-                standing=standing if rented_meanwhile == "given a filler" else None,
+                standing=None if rented_meanwhile == "rented" else standing,
             )
 
         failure = _Failure(outcome.failed_step, outcome.create_step)
@@ -938,8 +938,9 @@ async def _busy_now(ctx: Context) -> _BusyNow:
         return _BusyNow(_RENTED_SINCE_CYCLE_START)
     fillers = frozenset(rented.get_filler_containers(ctx.executor.uuid))
     try:
-        if await ctx.services.redis.renting_in_progress(ctx.miner_hotkey, ctx.executor.uuid):
-            return _BusyNow(_RENT_IN_PROGRESS)
+        pending = await ctx.services.redis.rental_probe_pending(ctx.miner_hotkey, ctx.executor.uuid)
+        if pending:
+            return _BusyNow(_RENT_IN_PROGRESS if pending == "rented" else "reset recovery pending")
     except Exception:
         _read_failed(ctx, "its pending-pod marks in Redis")
         return _BusyNow(None)
@@ -1540,12 +1541,10 @@ async def _rented_meanwhile(ctx: Context, fillers_beside: frozenset[str]) -> str
     if set(rented.get_filler_containers(ctx.executor.uuid)) - fillers_beside:
         return "given a filler"
     try:
-        if await ctx.services.redis.renting_in_progress(ctx.miner_hotkey, ctx.executor.uuid):
-            return "rented"
+        return await ctx.services.redis.rental_probe_pending(ctx.miner_hotkey, ctx.executor.uuid)
     except Exception:
         _read_failed(ctx, "its pending-pod marks in Redis after the probe")
         return None
-    return ""
 
 
 def _probe_memory_gb(ctx: Context) -> int | None:

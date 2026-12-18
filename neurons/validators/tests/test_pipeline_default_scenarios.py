@@ -222,6 +222,9 @@ class DummyRedisService:
     async def is_elem_exists_in_set(self, set_name: str, value: str):
         return False  # Not a duplicate
 
+    async def rental_probe_pending(self, miner_hotkey, executor_id):
+        return ""
+
     async def renting_in_progress(self, miner_hotkey: str, executor_uuid: str, *, exclude_recovery=False):
         return False  # Not renting in progress
 

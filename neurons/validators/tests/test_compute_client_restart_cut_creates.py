@@ -2639,10 +2639,33 @@ async def test_reboot_success_after_startup_wipes_pending_mark(saved_command):
     saved = _success(saved_command)
     await service.add_unacked_container_created("pod-1", saved.model_dump_json())
     await client.fail_creates_cut_off_by_restart()
-    await client.resend_unacked_container_created()
-    [reply] = client.message_queue
+    ws = AsyncMock()
+    sent = await client.resend_unacked_container_created(ws)
     if saved_command == reboot.command_id:
-        assert reply == saved
-        assert "pod-1" in await service.unacked_container_created()
+        assert not client.message_queue
+        assert sent == {"pod-1": saved_command}
+        assert await client.resend_unacked_container_created(ws) == sent
+        assert ws.send.await_count == 2
+        assert ContainerCreated.model_validate_json(ws.send.await_args.args[0]) == saved
+        await service.remove_pending_pod("miner-hk", "exec-1", "pod-1", command_id=saved_command, created=True)
+        assert not await client.resend_unacked_container_created(ws)
     else:
-        assert isinstance(reply, FailedContainerRequest)
+        assert not sent and isinstance(client.message_queue[0], FailedContainerRequest)
+
+
+@pytest.mark.asyncio
+async def test_reboot_recovers_saved_failure_before_claim_completion():
+    service = _redis_service()
+    client = _client(service)
+    client.lock = asyncio.Lock()
+    reboot = _create_request().model_copy(update={"local_volume": "volume_pod-1"})
+    assert await client._accept_create_dispatch(reboot, 1)
+    failure = FailedContainerRequest(
+        pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", command_id=reboot.command_id,
+        msg="original", error_code=FailedContainerErrorCodes.ExecutorUnreachable,
+    )
+    await service.keep_host_fault_failure(reboot.command_id, [failure.model_dump_json()])
+    await client.fail_creates_cut_off_by_restart()
+    assert client.message_queue == [failure]
+    await client._resend_host_fault_failures()
+    assert client.message_queue == [failure]

@@ -517,7 +517,8 @@ class ComputeClient:
             return
         async with self.lock:
             for reply in replies:
-                self.message_queue.append(reply)
+                if reply not in self.message_queue:
+                    self.message_queue.append(reply)
 
     async def subscribe_mesages_from_redis(self):
         validator_hotkey = self.my_hotkey()
@@ -1796,8 +1797,7 @@ class ComputeClient:
                 continue
             try:
                 if not await redis_service.renting_in_progress(created.miner_hotkey, created.executor_id, pod_id):
-                    # The restart sweep queues a saved reboot answer even after a full
-                    # startup wipe. Keep its evidence until delivery retires the reboot.
+                    # Keep the saved result for the restart sweep to restore after a startup wipe.
                     if (
                         created.command_id and created.pod_id == pod_id
                         and await redis_service.accepted_reboot(pod_id, created.command_id)
@@ -2086,6 +2086,20 @@ class ComputeClient:
                     continue
             create = max(pod_creates, key=lambda c: (bool(c.reboot_command), c.resumes))
             command_id = create.reboot_command
+            if command_id and pod_id in unacked:
+                try:
+                    saved = ContainerCreated.model_validate_json(unacked[pod_id])
+                except pydantic.ValidationError:
+                    pass
+                else:
+                    if (
+                        saved.command_id == command_id and saved.pod_id == pod_id
+                        and saved.executor_id == create.executor_id and saved.miner_hotkey == create.miner_hotkey
+                    ):
+                        await redis_service.restore_reboot_pending(
+                            create.miner_hotkey, create.executor_id, pod_id, command_id, unacked[pod_id],
+                            (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token),
+                        )
             if pod_id in unacked and await self._replayable_success(pod_id, unacked[pod_id], command_id or None):
                 # DAH-5380: it was created, only the report is unanswered; the reconnect replays it ahead of the
                 # ResumedCreatesReport, so its pending flag and saved success stay and only the stale inflight records
@@ -2125,19 +2139,6 @@ class ComputeClient:
                 for other in pod_creates:
                     if other.create_id != create.create_id:
                         await self._retire_backend_create_record(pod_id, other.create_id)
-                if pod_id in unacked:
-                    try:
-                        saved = ContainerCreated.model_validate_json(unacked[pod_id])
-                    except pydantic.ValidationError:
-                        pass
-                    else:
-                        if (
-                            saved.command_id == command_id and saved.pod_id == pod_id
-                            and saved.executor_id == create.executor_id and saved.miner_hotkey == create.miner_hotkey
-                            and await redis_service.current_create_dispatch(pod_id) == command_id
-                        ):
-                            reports.append((saved, create))
-                            continue
                 cached = await redis_service.get_backend_command(command_id)
                 if cached and cached.responses:
                     try:
@@ -2147,6 +2148,22 @@ class ComputeClient:
                             continue
                     except Exception:
                         logger.exception("Could not replay reboot answer for %s", command_id)
+                # The durable failure can precede command completion. Prefer its exact
+                # result to a synthetic interruption for the same dispatch.
+                for raw in await redis_service.saved_command_failures(
+                    command_id, settings.HOST_FAULT_FAILURE_RESEND_SECONDS
+                ):
+                    try:
+                        failure = FailedContainerRequest.model_validate_json(raw)
+                    except pydantic.ValidationError:
+                        continue
+                    if failure.command_id == command_id and failure.pod_id == pod_id and _is_host_fault_failure(raw):
+                        reports.append((failure, create))
+                        break
+                else:
+                    failure = None
+                if failure is not None:
+                    continue
             else:
                 reported_create_ids[pod_id] = [c.create_id for c in pod_creates]
             reports.append((

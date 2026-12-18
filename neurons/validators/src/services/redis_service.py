@@ -1327,6 +1327,13 @@ class RedisService:
     async def keep_host_fault_failure(self, command_id: str, responses: list[str]) -> None:
         await self.hset(HOST_FAULT_FAILURES_KEY, command_id, json.dumps({"at": time.time(), "responses": responses}))
 
+    async def saved_command_failures(self, command_id: str, max_age_seconds: float) -> list[str]:
+        raw = await self.hget(HOST_FAULT_FAILURES_KEY, command_id)
+        if not raw:
+            return []
+        entry = json.loads(raw)
+        return entry["responses"] if time.time() - entry["at"] <= max_age_seconds else []
+
     async def recent_host_fault_failures(self, max_age_seconds: float) -> list[str]:
         """The kept replies younger than `max_age_seconds`, oldest command first; older ones are dropped."""
         kept, now = [], time.time()
@@ -1432,15 +1439,25 @@ class RedisService:
             return 0
 
     async def hold_reset_recovery(
-        self, miner_hotkey: str, executor_id: str, pod_id: str, recovery_id: str, gpu_uuids: list[str]
+        self, miner_hotkey: str, executor_id: str, pod_id: str, recovery_id: str, gpu_uuids: list[str],
+        recorded_at: str = "",
     ) -> None:
         """Refresh one delete guard across retries without replacing the original reset's mark."""
         def refresh(marks: list[dict]) -> list[dict]:
             guard = {"pod_id": pod_id, "kind": GPU_RESET_PENDING_KIND, "request_id": recovery_id}
             others = [mark for mark in marks if not guard.items() <= mark.items()]
-            return [*others, {**guard, "time": int(time.time()), "gpu_uuids": gpu_uuids}]
+            return [*others, {**guard, "time": int(time.time()), "gpu_uuids": gpu_uuids, "recorded_at": recorded_at}]
 
         await self._update_pending_pods(miner_hotkey, executor_id, refresh)
+
+    async def release_reset_recovery(
+        self, miner: str, executor: str, pod: str, request: str, recorded_at: str
+    ) -> None:
+        """A delayed retry must never clear the guard of a newer stop."""
+        match = {"pod_id": pod, "kind": GPU_RESET_PENDING_KIND, "request_id": request, "recorded_at": recorded_at}
+        await self._update_pending_pods(
+            miner, executor, lambda marks: [mark for mark in marks if not match.items() <= mark.items()]
+        )
 
     async def add_pending_pod(
         self,
@@ -1923,6 +1940,33 @@ class RedisService:
     async def add_unacked_container_created(self, pod_id: str, message_json: str) -> None:
         await self.hset(UNACKED_CONTAINER_CREATED_KEY, pod_id, message_json)
 
+    async def restore_reboot_pending(
+        self, miner: str, executor: str, pod: str, command: str, saved: str, lead: tuple[str, bytes | str]
+    ) -> bool:
+        """Restore only an unanswered current reboot, never resurrect a receipt or a superseded result."""
+        field = f"{miner}:{executor}"
+        order = f"{CREATE_DISPATCH_ORDER_PREFIX}{pod}"
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await self._watch_connector_lead(pipe, *lead)
+                    await pipe.watch(order, PENDING_PODS_PREFIX, UNACKED_CONTAINER_CREATED_KEY)
+                    raw = await pipe.hget(UNACKED_CONTAINER_CREATED_KEY, pod)
+                    if isinstance(raw, bytes):
+                        raw = raw.decode()
+                    if raw != saved or _current_dispatch(_dispatch_order(await pipe.get(order))) != command:
+                        return False
+                    marks = _parse_pending_pods(await pipe.hget(PENDING_PODS_PREFIX, field))
+                    if any(m.get("pod_id") == pod and m.get("command_id") == command for m in marks):
+                        return True
+                    marks.append({"pod_id": pod, "command_id": command, "time": int(time.time())})
+                    pipe.multi()
+                    pipe.hset(PENDING_PODS_PREFIX, field, json.dumps(marks))
+                    await pipe.execute()
+                    return True
+                except redis.exceptions.WatchError:
+                    continue
+
     async def save_container_created_of_current_dispatch(
         self, miner_hotkey: str, executor_id: str, pod_id: str, command_id: str, message_json: str
     ) -> bool:
@@ -2086,6 +2130,19 @@ class RedisService:
             # a mark written before it named its GPUs: the bare pod id
             return RecentGpuReset(pod_id=raw)
 
+    @staticmethod
+    def _recovery_guard(mark: dict) -> bool:
+        return mark.get("kind") == GPU_RESET_PENDING_KIND and str(mark.get("request_id")).startswith(
+            GPU_RESET_RECOVERY_PREFIX
+        )
+
+    async def rental_probe_pending(self, miner_hotkey: str, executor_id: str) -> str:
+        """Distinguish a deferred probe from a new rental in one pending-list read."""
+        marks = await self.get_pending_pods(miner_hotkey, executor_id)
+        if any(not self._recovery_guard(mark) for mark in marks):
+            return "rented"
+        return "recovering" if marks else ""
+
     async def renting_in_progress(
         self, miner_hotkey: str, executor_id: str, pod_id: str | None = None, except_kind: str | None = None,
         *, exclude_recovery: bool = False,
@@ -2093,11 +2150,7 @@ class RedisService:
         """`except_kind`: marks of that kind do not count."""
         pending_pods: list[dict] = await self.get_pending_pods(miner_hotkey, executor_id)
         if exclude_recovery:
-            pending_pods = [
-                item for item in pending_pods
-                if item.get("kind") != GPU_RESET_PENDING_KIND
-                or not str(item.get("request_id")).startswith(GPU_RESET_RECOVERY_PREFIX)
-            ]
+            pending_pods = [mark for mark in pending_pods if not self._recovery_guard(mark)]
         if except_kind:
             pending_pods = [item for item in pending_pods if item.get("kind") != except_kind]
 

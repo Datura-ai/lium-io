@@ -1865,6 +1865,7 @@ async def test_recovery_guard_blocks_delete_without_preserving_score(context_fac
     from services.task.checks.port_connectivity import PortConnectivityCheck
 
     await service.hold_reset_recovery(RENTAL_OWNER, EXECUTOR, POD_ID, "recovery:reset", H200_UUIDS)
+    assert await service.rental_probe_pending(RENTAL_OWNER, EXECUTOR) == "recovering"
     ctx = MagicMock(miner_hotkey=RENTAL_OWNER)
     ctx.services.redis = service
     ctx.executor.uuid = EXECUTOR
@@ -2055,3 +2056,20 @@ async def test_saved_progress_confirms_restart_without_host_receipt():
         await _run_reset(service, command_id="cmd", return_value=MagicMock())
     assert confirmations == [True]
     receipt.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_recovery_stop_releases_only_its_own_guard_after_settlement():
+    service = _redis_service()
+    docker = _reset_service(service)
+    docker.rental_docker_client_factory = MagicMock()
+    client = docker.rental_docker_client_factory.connect.return_value.__aenter__.return_value
+    client.container_identity = AsyncMock(return_value=None)
+    executor = MagicMock(uuid=EXECUTOR)
+    for stamp in ("old", "current"):
+        await service.hold_reset_recovery(RENTAL_OWNER, EXECUTOR, POD_ID, "recovery:cmd", H200_UUIDS, "current")
+        recorded = ("c", "cid@start", stamp, "/workspace", RENTAL_OWNER, "recovery:cmd")
+        await docker._mark_half_started_stop_pending(executor, POD_ID, recorded, {}, required=True)
+        assert await docker._retry_half_started_stop_locked(
+            executor_info=executor, private_key="key", pod_id=POD_ID, default_extra={}, recorded=None, container_id="cid"
+        )
+        assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID) == (stamp == "old")
