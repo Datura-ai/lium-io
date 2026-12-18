@@ -5,7 +5,7 @@ import math
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Awaitable, Callable, Iterable, Literal, NamedTuple
+from typing import Callable, Iterable, Literal, NamedTuple
 
 import redis.asyncio as aioredis
 import redis.exceptions
@@ -225,6 +225,34 @@ CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
 # One key per recommended image ref: the target judged against (ref, plus digest when known) and when it
 # became current. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
 CACHED_TEMPLATE_TARGET_SINCE_PREFIX = "cached_template_target_since"
+# kept while the image is a default: cycle setup renews it every cycle
+CACHED_TEMPLATE_TARGET_TTL_SECONDS = 30 * 24 * 3600
+
+
+class TargetSince(NamedTuple):
+    since: float
+    target: str
+    # when the registry was read for `target`: a write from an older read never replaces it
+    observed_at: float
+
+
+def _parse_target_since(raw: bytes | str | None) -> TargetSince | None:
+    parts = (raw.decode() if isinstance(raw, bytes) else raw or "").split(" ")
+    try:
+        if len(parts) == 2:  # written before observed_at was kept
+            return TargetSince(float(parts[0]), parts[1], 0.0)
+        if len(parts) == 3:
+            return TargetSince(float(parts[0]), parts[1], float(parts[2]))
+    except ValueError:
+        pass
+    return None
+
+
+def is_same_switch_target(image_ref: str, held: str, target: str) -> bool:
+    """One image: equal targets, or the same tag judged once without a digest (the registry did not answer)."""
+    return held == target or image_ref in (held, target) and held.startswith(image_ref) and target.startswith(image_ref)
+
+
 # The default image refs of the last job cycle: a ref that leaves the list loses its target_since key.
 CACHED_TEMPLATE_DEFAULT_REFS_KEY = "cached_template_default_refs"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
@@ -992,54 +1020,41 @@ class RedisService:
         return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}", now, ttl_seconds)
 
     async def target_current_since(
-        self,
-        image_ref: str,
-        target: str,
-        now: float,
-        ttl_seconds: int,
-        target_is_served_now: Callable[[], Awaitable[bool | None]] | None = None,
+        self, image_ref: str, target: str, now: float, ttl_seconds: int, observed_at: float | None = None
     ) -> float:
-        """When `target` last became the recommended image this validator judges `image_ref` against (epoch s).
+        """When `target` became the recommended image this validator judges `image_ref` against (epoch s).
 
-        A tag moved away and back is current again from its return, not from its first sighting. Each read renews
-        the key, so a target stays current for as long as it is judged against.
-        A target with or without a digest (the registry did not answer) is the same image as the held one of the same tag.
-        Another digest of the held tag replaces it only when `target_is_served_now` says the registry serves it:
-        an older observation that finished out of order keeps the held target. An older observation, or no
-        answer, returns `now`: a check judged on old data never closes the window.
+        Cycle setup calls it once per image with the cycle's registry snapshot (`observed_at` = when that was
+        read); a check calls it only for a missing key or a change it read from the registry mid-cycle. A tag
+        moved away and back is current again from its return. A target read before the held one never replaces
+        it: that caller gets `now`, so a check judged on older data is pending, never zeroed. WATCH makes the
+        read and the write one step; no network call runs inside it.
         """
+        observed_at = now if observed_at is None else observed_at
         key = f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"
-        observed_target = target
-        async with self.lock:
-            # WATCH: a newer target written by another RedisService between the read and the write sends us back
-            # to read it, so an older observation never overwrites it.
-            while True:
-                target, judged_on_older_target = observed_target, False
-                async with self.redis.pipeline(transaction=True) as pipe:
-                    await pipe.watch(key)
-                    raw = await pipe.get(key)
-                    since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
-                    if "@" not in target and held.startswith(f"{image_ref}@"):
-                        target = held  # no registry digest this cycle is not a new image
-                    elif held == image_ref and target.startswith(f"{image_ref}@"):
-                        held = target  # nor is the digest of a tag first judged without one
-                    elif held and held != target and target_is_served_now is not None:
-                        served = await target_is_served_now()
-                        if served is None:
-                            return now
-                        if not served:
-                            target, judged_on_older_target = held, True
-                    try:
-                        since = float(since_text) if held == target else now
-                    except ValueError:
-                        since = now
-                    pipe.multi()
-                    pipe.set(key, f"{since!r} {target}", ex=ttl_seconds)
-                    try:
-                        await pipe.execute()
-                    except redis.exceptions.WatchError:
-                        continue
-                return now if judged_on_older_target else since
+        while True:
+            async with self.redis.pipeline(transaction=True) as pipe:
+                await pipe.watch(key)
+                held = _parse_target_since(await pipe.get(key))
+                if held is not None and is_same_switch_target(image_ref, held.target, target):
+                    since = held.since
+                    stored = held.target if "@" in held.target else target
+                    observed_at = max(observed_at, held.observed_at)
+                elif held is not None and held.observed_at > observed_at:
+                    return now
+                else:
+                    since, stored = now, target
+                pipe.multi()
+                pipe.set(key, f"{since!r} {stored} {observed_at!r}", ex=ttl_seconds)
+                try:
+                    await pipe.execute()
+                except redis.exceptions.WatchError:
+                    continue
+                return since
+
+    async def held_target_since(self, image_ref: str) -> TargetSince | None:
+        """The target the switch window of `image_ref` runs for, and when it started; a plain read."""
+        return _parse_target_since(await self.redis.get(f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"))
 
     async def note_default_image_refs(self, refs: Iterable[str]) -> None:
         """Record this cycle's default image refs; a ref no longer among them loses its target_since key, so

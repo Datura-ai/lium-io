@@ -6,11 +6,11 @@ import re
 import shlex
 import time
 from dataclasses import asdict, dataclass, replace
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 from core.config import settings
 from services.default_docker_image_digest_service import fetch_docker_hub_digest
+from services.redis_service import CACHED_TEMPLATE_TARGET_TTL_SECONDS, is_same_switch_target
 
 from ..messages import CachedTemplateMessages as Msg
 from ..messages import render_message
@@ -137,16 +137,6 @@ class UpdateGrace:
 
 def _switch_target(image_ref: str, digest: str | None) -> str:
     return f"{image_ref}@{digest}" if digest else image_ref
-
-
-def _served_now_check(image_ref: str, digest: str | None) -> Callable[[], Awaitable[bool | None]]:
-    """Whether the registry serves `digest` for the tag now; None when it does not answer."""
-
-    async def is_served_now() -> bool | None:
-        live = await fetch_docker_hub_digest(image_ref)
-        return None if live is None else live == digest
-
-    return is_served_now
 
 
 def _executor_attempted(
@@ -443,7 +433,13 @@ class CachedTemplateVerificationCheck:
         return grace.pending
 
     async def _apply_update_grace(
-        self, ctx: Context, image_ref: str, digest: str | None, prefetch_state: dict, what: dict
+        self,
+        ctx: Context,
+        image_ref: str,
+        digest: str | None,
+        registry_read_at: float | None,
+        prefetch_state: dict,
+        what: dict,
     ) -> bool:
         """True while a node without a new recommended image is inside the switch window.
 
@@ -453,6 +449,7 @@ class CachedTemplateVerificationCheck:
         last became current (kept in Redis, so the executor cannot move it; a tag moved back opens a new one) and lasts
         CACHED_TEMPLATE_UPDATE_GRACE_SECONDS. A failed pull does not close it early (DAH-7596): the window is the time
         to roll a bad switch back. A Redis error means no window, the verdict before it existed.
+        ``registry_read_at`` is set when ``digest`` was read from the registry mid-cycle, replacing the snapshot.
         """
         grace_seconds = settings.CACHED_TEMPLATE_UPDATE_GRACE_SECONDS
         if grace_seconds <= 0:
@@ -460,9 +457,7 @@ class CachedTemplateVerificationCheck:
         target = _switch_target(image_ref, digest)
         now = time.time()
         try:
-            first_seen = await ctx.services.redis.target_current_since(
-                image_ref, target, now, _FIRST_UNCACHED_TTL_SECONDS, _served_now_check(image_ref, digest)
-            )
+            first_seen = await self._switch_window_start(ctx, image_ref, target, registry_read_at, now)
         except Exception as exc:
             grace = UpdateGrace(
                 pending=False, target=target, redis_error=str(exc)[:_PREFETCH_ERROR_CHARS]
@@ -481,18 +476,32 @@ class CachedTemplateVerificationCheck:
         what["update_grace"] = asdict(grace)
         return grace.pending
 
-    async def _mark_image_current(self, ctx: Context, image_ref: str, digest: str | None) -> None:
-        """A node holds the image: it is current, so a later miss on any node opens no switch window."""
+    async def _switch_window_start(
+        self, ctx: Context, image_ref: str, target: str, registry_read_at: float | None, now: float
+    ) -> float:
+        """When the switch window for `target` started. Cycle setup writes the window once per image, so the
+        common case is a plain read; a check writes only for a missing key or a change it read mid-cycle."""
+        redis = ctx.services.redis
+        held = await redis.held_target_since(image_ref)
+        if held is not None and is_same_switch_target(image_ref, held.target, target):
+            return held.since
+        if held is None or registry_read_at is not None:
+            observed_at = 0.0 if registry_read_at is None else registry_read_at  # 0.0: age unknown, any read wins
+            return await redis.target_current_since(
+                image_ref, target, now, CACHED_TEMPLATE_TARGET_TTL_SECONDS, observed_at
+            )
+        return now  # judged on the cycle snapshot, older than the change another check read mid-cycle
+
+    async def _start_window_for_a_change_seen_mid_cycle(
+        self, ctx: Context, image_ref: str, digest: str | None, registry_read_at: float
+    ) -> None:
+        """A passing node showed the registry moved past the cycle snapshot: start that window now, once."""
         try:
-            await ctx.services.redis.target_current_since(
-                image_ref,
-                _switch_target(image_ref, digest),
-                time.time(),
-                _FIRST_UNCACHED_TTL_SECONDS,
-                _served_now_check(image_ref, digest),
+            await self._switch_window_start(
+                ctx, image_ref, _switch_target(image_ref, digest), registry_read_at, time.time()
             )
         except Exception:
-            pass  # a later miss then judges with the window it finds
+            pass  # the next failing check or cycle setup writes it
 
     async def run(self, ctx: Context) -> CheckResult:
         gpu_model = ctx.state.gpu_model
@@ -580,6 +589,7 @@ class CachedTemplateVerificationCheck:
         if cached and backend_digest and local_digest:
             digest_match = local_digest == backend_digest
         snapshot_digest = None
+        registry_read_at: float | None = None
         unconfirmed_digest = None
         prefetch_state: dict | None = None
         if digest_match is False:
@@ -587,15 +597,18 @@ class CachedTemplateVerificationCheck:
             # the current content. A mismatch is judged only against what the tag serves now: with no
             # answer it is unconfirmed (fails open like every other uncertainty in this check), unless
             # the executor's own record shows it tried the snapshot digest and failed.
+            read_at = time.time()
             live_digest = await fetch_docker_hub_digest(image_ref)
             if not live_digest:
                 prefetch_state = await self._read_prefetch_state(ctx)
                 if not _pull_failed(prefetch_state, image_ref, backend_digest):
                     unconfirmed_digest, digest_match = backend_digest, None
-            elif live_digest != backend_digest:
-                snapshot_digest, backend_digest = backend_digest, live_digest
-                local_digest = _local_digest(local_digests, backend_digest)
-                digest_match = local_digest == backend_digest
+            else:
+                registry_read_at = read_at  # newer than the snapshot even when it agrees (a change rolled back)
+                if live_digest != backend_digest:
+                    snapshot_digest, backend_digest = backend_digest, live_digest
+                    local_digest = _local_digest(local_digests, backend_digest)
+                    digest_match = local_digest == backend_digest
 
         # One CheckResult event: surface the most specific signal; recommended_image_cached is still
         # published independently below.
@@ -637,9 +650,11 @@ class CachedTemplateVerificationCheck:
             pulled = _image_record(prefetch_state, image_ref).get("expected_digest")
             if backend_digest and pulled and pulled != backend_digest and _pull_completed(prefetch_state, image_ref, pulled):
                 # The record names a digest other than the one resolved above: resolve the tag again.
+                read_at = time.time()
                 live_digest = await fetch_docker_hub_digest(image_ref)
                 if live_digest and live_digest != backend_digest:
                     snapshot_digest, backend_digest = snapshot_digest or backend_digest, live_digest
+                    registry_read_at = read_at
                     local_digest = _local_digest(local_digests, backend_digest)
                     digest_match = local_digest == backend_digest if local_digest else None
                     template = _verdict(cached, digest_match, backend_digest)
@@ -673,7 +688,7 @@ class CachedTemplateVerificationCheck:
                 template = Msg.PENDING
                 should_fail = False
             elif should_fail and await self._apply_update_grace(
-                ctx, image_ref, backend_digest, prefetch_state, what
+                ctx, image_ref, backend_digest, registry_read_at, prefetch_state, what
             ):
                 template = Msg.UPDATE_PENDING
                 should_fail = False
@@ -685,8 +700,8 @@ class CachedTemplateVerificationCheck:
                 if remediation is None and template == Msg.NOT_CACHED:
                     remediation = _NOT_CACHED_NEXT_STEP.format(ref=pull_ref)
 
-        if cached and digest_match is not False:
-            await self._mark_image_current(ctx, image_ref, backend_digest)
+        if registry_read_at is not None and not should_fail and template != Msg.UPDATE_PENDING:
+            await self._start_window_for_a_change_seen_mid_cycle(ctx, image_ref, backend_digest, registry_read_at)
 
         event = render_message(
             template,
