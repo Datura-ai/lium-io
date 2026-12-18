@@ -505,10 +505,10 @@ def link_local_drop_script(
     # host. The mark next to the script stays from the start until they apply, so a late or timed-out copy is reported
     late = '"${0%/*}/' + BOOT_LATE.rsplit("/", 1)[1] + '"'
 
-    def boot(forward_only: bool) -> str:
+    def boot(forward_only: bool, chains: tuple[str, str] = FORWARD_CHAINS) -> str:
         # Write literal per-bridge rules for existing boot readers. Expand on the host so
         # neither copy puts the whole inventory times the rule set into one argument.
-        steps = _drop_steps(bridge, legacy_bridges, forward_only)
+        steps = _drop_steps(bridge, legacy_bridges, forward_only, forward_chains=chains)
         boot_lines = _steps([(name, "@DROPS@" if name == "rule" else cmd) for name, cmd in steps])
         script = (
             f"{{ : > {late}; }} 2>/dev/null; E=$(( $(date +%s) + ${{LIUM_EGRESS_BOOT_WAIT:-{BOOT_WAIT_SECONDS}}} )); "
@@ -531,7 +531,7 @@ def link_local_drop_script(
 
     # the FORWARD copy rebuilds FORWARD's pair only: a release that knows only CHAINS may rewrite the first copy with
     # newer bridges since, which this copy must never replace with its own older set
-    boots = (boot(False), boot(True))
+    boots = (boot(False), boot(True), boot(True, _PREVIOUS_FORWARD_CHAINS))
     mark = shlex.quote(host_root + BOOT_LATE)
     return "; ".join(
         [
@@ -578,10 +578,9 @@ def _boot_restore(boots: tuple[str, ...], host_root: str) -> str:
     """Install each of ``boots`` as its copy in ``BOOT_COPIES``: a unit of its own that ``docker.service`` requires and
     starts after; daemon-reload when a file is new or systemd has not loaded it yet. Nothing of Docker's own start
     settings is changed."""
-    installs = "; ".join(_boot_install(boot, host_root, i) for i, boot in enumerate(boots))
-    # Keep the original reader contract while advertising both versions. Copy the installed
-    # script rather than expanding the helper command with a third set of per-bridge rules.
-    compatibility = _boot_install(None, host_root, len(BOOT_COPIES))
+    installs = "; ".join(_boot_install(boot, host_root, i) for i, boot in enumerate(boots[:-1]))
+    # A compatibility unit runs last and must only rebuild its own pair.
+    compatibility = _boot_install(boots[-1], host_root, len(BOOT_COPIES))
     # one reload for every copy that changed or is not loaded yet
     reload = (
         'if [ -n "$RELOAD" ] && ! $HOST_NS systemctl daemon-reload; then '
@@ -593,24 +592,22 @@ def _boot_restore(boots: tuple[str, ...], host_root: str) -> str:
     )
 
 
-def _boot_install(boot: str | None, host_root: str, i: int) -> str:
-    if boot is None:
+def _boot_install(boot: str, host_root: str, i: int) -> str:
+    if i == len(BOOT_COPIES):
         path = _PREVIOUS_FORWARD_BOOT
         unit_path = "/etc/systemd/system/lium-rental-egress-forward-boot.service"
         dropin_path = "/etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf"
         what = " (compatibility copy)"
-        write = f"cat {shlex.quote(host_root + BOOT_FORWARD_SCRIPT)}"
     else:
         path, unit_path, dropin_path, what = BOOT_COPIES[i]
-        write = boot
-    # Both FORWARD scripts restore the same chains. Refresh the older reader whenever
-    # its source was replaced, even if another script or systemd file failed to install.
+    # Refresh the older reader whenever the forward script was replaced,
+    # even if another script or systemd file failed to install.
     mark_written = " && FORWARD_WRITTEN=1" if path == BOOT_FORWARD_SCRIPT else ""
     # Bind repeated paths once to keep the 32-bridge helper within the kernel argument limit.
     paths = f"BS={shlex.quote(host_root + path)} BD={shlex.quote(host_root + dropin_path)} BU={shlex.quote(host_root + unit_path)}"
     script, dropin, own = '"$BS"', '"$BD"', '"$BU"'
     # A previous installer can leave a directory at the old script's .tmp path.
-    staged = f"{script}.tmp" if boot is not None else f"{script}.tmp.$$"
+    staged = f"{script}.tmp" if i < len(BOOT_COPIES) else f"{script}.tmp.$$"
     dirs = " ".join(shlex.quote(host_root + p.rsplit("/", 1)[0]) for p in (path, dropin_path))
     name = unit_path.rsplit("/", 1)[1]
     after = "".join(f" {BOOT_COPIES[j][1].rsplit('/', 1)[1]}" for j in range(i))
@@ -631,7 +628,7 @@ def _boot_install(boot: str | None, host_root: str, i: int) -> str:
     # restart at boot is started without the boot copy
     return (
         f"{paths}; if ! mkdir -p {dirs}; then echo 'boot restore not installed: directories not created{what}'; "
-        f"elif ! {{ {write} > {staged} && mv -f {staged} {script}{mark_written}; }}; then "
+        f"elif ! {{ {boot} > {staged} && mv -f {staged} {script}{mark_written}; }}; then "
         f"echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif ! {{ printf {unit} > {own}.tmp && printf {hook} > {dropin}.tmp; }}; then "
         f"echo 'boot restore not installed: drop-in not written{what}'; "

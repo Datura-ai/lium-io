@@ -371,6 +371,7 @@ def test_docker_managed_containerd_checks_the_running_store(tmp_path, available,
 def test_legacy_socket_lookup_only_returns_the_host_dockerd_child_listener(tmp_path):
     (tmp_path / "10").mkdir()
     (tmp_path / "10/comm").write_text("dockerd")
+    (tmp_path / "10/status").write_text("NSpid: 10\n")
     for pid, ids in [(11, "11"), (12, "12 2")]:
         proc = tmp_path / str(pid)
         (proc / "fd").mkdir(parents=True)
@@ -384,6 +385,11 @@ def test_legacy_socket_lookup_only_returns_the_host_dockerd_child_listener(tmp_p
         )
     script = shlex.split(image_flatten.managed_containerd_socket_command())[-1].replace("/proc/", "./")
     assert subprocess.check_output(["sh", "-c", script], cwd=tmp_path, text=True) == "/custom/containerd.sock\n"
+    (tmp_path / "13").mkdir()
+    (tmp_path / "13/comm").write_text("dockerd")
+    (tmp_path / "13/status").write_text("NSpid: 13\n")
+    result = subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True)
+    assert result.returncode != 0 and not result.stdout
 
 
 @pytest.mark.parametrize("second_status, accepted", [("NSpid: 22 3", True), ("NSpid: 22", False), ("", False)])

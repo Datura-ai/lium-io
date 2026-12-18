@@ -3380,7 +3380,8 @@ def test_upgrade_retires_previous_state_when_rental_networks_remain(tmp_path):
     assert _verdict(state, template) == _verdict(state, pod) == "DROP"
 
     # Validators still reading the original unit must see current bridges, including on a fresh install.
-    assert old_boot.read_bytes() == (root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")).read_bytes()
+    assert all(chain in old_boot.read_text() for chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
+    assert not any(chain in old_boot.read_text() for chain in rental_egress.FORWARD_CHAINS)
     assert (root / "etc/systemd/system/lium-rental-egress-forward-boot.service").is_file()
     assert (root / "etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf").is_file()
 
@@ -3418,7 +3419,8 @@ def test_old_reader_sees_current_drops_and_stale_boot_is_replaced(tmp_path):
     bridge = "br-0123456789ab"
     (state / "FORWARD").write_text(f"ACCEPT -i {bridge}\nDOCKER-USER\n")
     subprocess.run(["sh", "-c", link_local_drop_script(bridge, [], str(root))], env=env, check=True)
-    assert old_boot.read_bytes() == (root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")).read_bytes()
+    assert all(chain in old_boot.read_text() for chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
+    assert not any(chain in old_boot.read_text() for chain in rental_egress.FORWARD_CHAINS)
     ahead = (state / "FORWARD").read_text().split("ACCEPT")[0].splitlines()
     previous = next(chain for chain in ahead if chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
     assert set(_drops(bridge)) <= set((state / previous).read_text().splitlines())
@@ -3428,6 +3430,7 @@ def test_forward_boot_copies_stay_current_when_primary_write_fails(tmp_path):
     state, root, env = _modelled_host(tmp_path, docker_user=True)
     template, pod = "br-0123456789ab", "br-bbbbbbbbbbbb"
     subprocess.run(["sh", "-c", link_local_drop_script(template, [], str(root))], env=env, check=True)
+    stale = (root / "etc/lium/rental-egress-forward-boot.sh").read_bytes()
     (root / (rental_egress.BOOT_SCRIPT.lstrip("/") + ".tmp")).mkdir()
     result = subprocess.run(
         ["sh", "-c", link_local_drop_script(template, [pod], str(root))], env=env, capture_output=True, text=True, check=True
@@ -3435,11 +3438,13 @@ def test_forward_boot_copies_stay_current_when_primary_write_fails(tmp_path):
     assert "boot restore not installed: boot rules not written" in result.stdout
     forward = root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")
     previous = root / "etc/lium/rental-egress-forward-boot.sh"
-    assert previous.read_bytes() == forward.read_bytes()
+    assert pod in previous.read_text()
+    assert all(chain in previous.read_text() for chain in rental_egress._PREVIOUS_FORWARD_CHAINS)
     for chain in state.glob("LIUM-*"):
         chain.unlink()
     (state / "FORWARD").write_text("DOCKER-USER\n")
     (state / "DOCKER-USER").write_text("RETURN\n")
+    previous.write_bytes(stale)
     for path in (forward, previous):
         subprocess.run(["sh", str(path)], env=env, check=True)
         assert _verdict(state, pod) == "DROP"

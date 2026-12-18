@@ -490,11 +490,20 @@ def containerd_address(config: str | None) -> str | None:
 def managed_containerd_socket_command() -> str:
     """Older Docker info lacks Containerd.Address. Find the host dockerd child's listening socket."""
     script = r"""
+dockerd=
+for p in /proc/[0-9]*; do
+    [ "$(cat "$p/comm" 2>/dev/null)" = dockerd ] || continue
+    depth=$(awk '/^NSpid:/ {print NF - 1}' "$p/status") || exit 1
+    [ "$depth" -ge 1 ] || exit 1
+    [ "$depth" -eq 1 ] || continue
+    [ -z "$dockerd" ] || exit 1
+    dockerd=${p##*/}
+done
+[ -n "$dockerd" ] || exit 1
 for p in /proc/[0-9]*; do
     [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue
     awk '/^NSpid:/ {host=(NF==2)} END {exit !host}' "$p/status" || continue
-    parent=$(awk '/^PPid:/ {print $2}' "$p/status")
-    [ "$(cat "/proc/$parent/comm" 2>/dev/null)" = dockerd ] || continue
+    [ "$(awk '/^PPid:/ {print $2}' "$p/status")" = "$dockerd" ] || continue
     for fd in "$p"/fd/*; do
         link=$(readlink "$fd") || continue
         case "$link" in socket:*) echo "$link";; esac
