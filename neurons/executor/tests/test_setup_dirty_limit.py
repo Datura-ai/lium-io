@@ -69,7 +69,7 @@ def run(
     root: Path,
     *,
     fs: str = "ext2/ext3",
-    kernel: str = "6.8.0-155-generic",
+    kernel: str = "7.0.0-1021-aws",
     mb_per_s: int = 1000,
     dev: str = PARTITION,
     hotkey: str = CANARY_HOTKEY,
@@ -117,13 +117,14 @@ def test_xfs_on_kernel_6_16_or_newer_gets_the_disk_limit_only(root: Path) -> Non
     assert disk_limit(root) == (1, 2 * GB)
 
 
-def test_xfs_on_an_older_kernel_gets_the_node_limit_only(root: Path) -> None:
-    # the strict per-disk limit stops writes on Ubuntu 6.8 + XFS
-    completed = run(root, fs="xfs", kernel="6.8.0-155-generic")
+@pytest.mark.parametrize("fs", ["ext2/ext3", "xfs"])
+def test_a_kernel_older_than_6_16_is_not_touched_in_the_first_step(root: Path, fs: str) -> None:
+    completed = run(root, fs=fs, kernel="6.8.0-155-generic")
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert node_limit(root) == (10 * GB, 5 * GB)
+    assert node_limit(root) == (0, 0)
     assert disk_limit(root) == (0, 300 * GB)
+    assert "older than 6.16" in completed.stdout
 
 
 def test_another_filesystem_gets_the_node_limit_only(root: Path) -> None:

@@ -71,6 +71,13 @@ if ! grep -qxF -e all -e "${MINER_HOTKEY_SS58_ADDRESS:-none}" <<< "$ROLLOUT_HOTK
     log "miner not in the rollout yet; host setting kept"
     exit 0
 fi
+# First step of the release: only kernel 6.16+, where the limit removes the Docker wait in full.
+# The second step removes this check; the rules for the older kernels below are ready for it.
+kernel=${DIRTY_LIMIT_KERNEL:-$(uname -r)}
+if ! kernel_at_least_6_16 "$kernel"; then
+    log "kernel $kernel is older than 6.16: not in the first step of the release; host setting kept"
+    exit 0
+fi
 
 # "<driver> <name>" of each volume that a container mounts (a stopped pod starts again); a pod volume is volume_<pod id>,
 # and the local driver makes it a folder on the Docker disk
@@ -91,7 +98,6 @@ docker_root=${DIRTY_LIMIT_DOCKER_ROOT:-$(docker info --format '{{.DockerRootDir}
 [ -n "$docker_root" ] || { log "cannot read the Docker root; host setting kept"; exit 1; }
 fs=${DIRTY_LIMIT_FS:-$(stat -f -c %T "$HOST$docker_root" 2>/dev/null)}
 dev=${DIRTY_LIMIT_DEV:-$(device_of "$HOST$docker_root" 2>/dev/null)}
-kernel=${DIRTY_LIMIT_KERNEL:-$(uname -r)}
 mb_per_s=${DIRTY_LIMIT_MB_S:-$(measure_mb_per_s "$HOST$docker_root")}
 
 node_mb=$(clamp $((mb_per_s * 10)) 1000 "$(min $((ram_bytes / MB / 10)) 32000)")
