@@ -2713,6 +2713,13 @@ async def test_a_failure_kept_after_the_socket_connected_goes_out_on_it_without_
     await client._resend_host_fault_failures(sent)  # next round
     assert client.message_queue == []
 
+    async def only_late(max_age_seconds):  # the early record aged out of the kept window
+        return [late.model_dump_json()]
+
+    service.recent_host_fault_failures = only_late
+    await client._resend_host_fault_failures(sent)
+    assert sent == {late.model_dump_json()} and client.message_queue == []
+
 
 @pytest.mark.asyncio
 async def test_host_fault_reconcile_retries_after_a_failed_read(monkeypatch):

@@ -1541,7 +1541,9 @@ async def _rented_meanwhile(ctx: Context, fillers_beside: frozenset[str]) -> str
     if set(rented.get_filler_containers(ctx.executor.uuid)) - fillers_beside:
         return "given a filler"
     try:
-        return await ctx.services.redis.rental_probe_pending(ctx.miner_hotkey, ctx.executor.uuid)
+        pending = await ctx.services.redis.rental_probe_pending(ctx.miner_hotkey, ctx.executor.uuid)
+        # a recovery-only guard is not a rental (a rented pod shows above): it never excuses a measured failure
+        return "rented" if pending == "rented" else ""
     except Exception:
         _read_failed(ctx, "its pending-pod marks in Redis after the probe")
         return None

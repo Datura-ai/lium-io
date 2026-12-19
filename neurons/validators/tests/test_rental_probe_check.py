@@ -1774,6 +1774,18 @@ async def test_a_node_rented_during_the_probe_is_not_penalised():
     assert result.event.reason_code == Msg.INCONCLUSIVE.reason and result.updates == {}
     assert result.event.what_we_saw["reason"] == "node was given a filler during the probe"
     assert redis.standing_failure() is None
+
+    # a recovery-only guard that shows up during the probe is no rental: the measured failure stands
+    ctx, docker, redis = make_probe_context()
+    reads = iter(["", "recovering"])
+
+    async def recovery_after_start(*args):
+        return next(reads)
+
+    redis.rental_probe_pending = recovery_after_start
+    with refused_ssh_attempts():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and redis.standing_failure() is not None
     # ... but a filler is not a renter: a standing failure is carried through it, as at the re-read
     ctx, docker, redis = make_probe_context(
         redis=FakeRedis(failed_step=STEP_GPU_COUNT),

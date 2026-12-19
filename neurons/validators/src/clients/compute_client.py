@@ -515,6 +515,8 @@ class ComputeClient:
         raws = await self.container_service.redis_service.recent_host_fault_failures(
             settings.HOST_FAULT_FAILURE_RESEND_SECONDS
         )
+        if sent is not None:
+            sent.intersection_update(raws)  # an aged-out record is never read again, so the set stays bounded
         replies = []
         for raw in raws:
             if sent is not None:
