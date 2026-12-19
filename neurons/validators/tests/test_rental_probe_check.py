@@ -3010,6 +3010,33 @@ async def test_dah8541_a_rented_run_that_stops_early_keeps_the_stored_list(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("session_lost", [False, True])
+async def test_dah8541_a_partial_report_carries_no_hold_when_free(monkeypatch, session_lost):
+    """Review: a partial report replaces only the codes it names, so a marked VERIFICATION_FAILED entry on it would
+    replace a stored hardware hold of that code. The list goes out as it was without the marked entry."""
+    from neurons.validators.src.services.task import service
+    from neurons.validators.src.services.task.checks.port_connectivity import PortConnectivityCheck
+
+    _floors_enforced(monkeypatch)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented=rented_data(pods=1))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    own = {"reason_code": "GPU_FOREIGN_PROCESS", "what_we_saw": {}}
+    monkeypatch.setattr(service, "run_availability_errors", lambda ok, events: [own])
+    monkeypatch.setattr(service, "with_gpu_loss_wait", lambda errors, *args: errors)
+    if session_lost:
+        last = render_message(
+            TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE, ctx=ctx, check_id=PortConnectivityCheck.check_id, what={}
+        )
+    else:
+        last = render_message(Msg.PROOF_UNREADABLE, ctx=ctx, check_id=RentalProbeCheck.check_id, what={})
+    nvlink = render_message(Msg.SKIPPED, ctx=ctx, check_id=service.NvlinkFaultCheck.check_id, what={})
+
+    errors = await _settled(ctx, False, [nvlink, last])
+
+    assert [e["reason_code"] for e in errors if e.get("applies_when_free")] == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("driver", ["580.178.04", "595.91.07"])
 async def test_dah8541_a_rented_node_at_the_floor_carries_no_hold(monkeypatch, driver):
     _floors_enforced(monkeypatch)
