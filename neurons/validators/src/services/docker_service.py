@@ -4242,6 +4242,10 @@ async def _run_closing_channel_on_timeout(
     try:
         async with asyncio.timeout(timeout):
             return await process.wait()
+    except asyncio.CancelledError:
+        # an abandoned command's open channel keeps the host's only session (MaxSessions=1)
+        process.close()
+        raise
     except TimeoutError:
         await _close_channel_within(process, timeout)
         raise
