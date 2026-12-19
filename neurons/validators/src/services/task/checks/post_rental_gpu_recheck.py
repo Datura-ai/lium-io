@@ -5,7 +5,7 @@ A rented node's cycle halts at TenantEnforcementCheck before any GPU work, and a
 rental can keep passing the single-card matmul once the renter leaves. GpuMemoryHealthCheck, the one NVML
 read that runs on rented nodes (DAH-3110), records a per-executor marker when it flags a card under a live
 rental; on the node's next unrented cycle this check runs the all-cards matmul and the kernel-fault probe
-on every card, whatever the MATMUL_ALLCARDS_* / GPU_FAULT_PROBE_* flags say. A failure fails the node and keeps the marker; a pass
+on every card, whatever the GPU_FAULT_PROBE_* flags say. A failure fails the node and keeps the marker; a pass
 clears it. The marker has no expiry (DAH-6355): only a pass ends it.
 
 A card that falls off the bus (GpuModelValidCheck's GPU_DETAILS_MISMATCH) also sets the marker.
@@ -29,7 +29,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +43,14 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import CapabilityMessages, GpuFaultProbeMessages, render_message
 from ..messages import PostRentalGpuRecheckMessages as Msg
 from ..pipeline import CheckResult, Context
-from .capability import GPU_MODEL_NO_VERDICT_TTL_SECONDS, get_filler_only_container, judge_gpu_model
+from .capability import (
+    GPU_MODEL_NO_VERDICT_TTL_SECONDS,
+    allcards_enforced,
+    get_filler_only_container,
+    judge_gpu_model,
+    record_all_cards_pass,
+    unanswered_cards_on_lium_workload,
+)
 from .gpu_fault_probe import GpuFaultProbeCheck
 from .gpu_model_truth import (
     expected_cc_and_sm,
@@ -51,6 +58,7 @@ from .gpu_model_truth import (
     judged_cards,
     reported_gpu_model,
 )
+from .rental_owner import rental_of_this_node
 from .sshd_bootstrap import remove_lium_fillers
 
 if TYPE_CHECKING:
@@ -132,20 +140,36 @@ async def record_gpu_drop(ctx: Context, missing_uuids: list[str]) -> None:
     )
 
 
-def _all_cards_no_verdict(probe: AllCardsProbe) -> bool:
-    # SSH errors, a first-run timeout and the wall clock say nothing about the cards, as the fault probe treats them,
-    # except a timeout on a run where another card finished: the channel worked, so that card is stuck
-    # (an 8x node's GPU 0 timed out every recheck 10-16 Nov and re-listed each time);
-    # a card that timed out again on the probe's retry (`timeout_after_retry`) is a verdict and fails the recheck
+async def _all_cards_no_verdict(ctx: Context, probe: AllCardsProbe, *, removed_fillers: list[str]) -> bool:
+    # Only a lost connection to the whole node (`AllCardsProbe.connection_lost`) and unanswered cards the backend has a
+    # Lium workload on now say nothing about the cards, as CapabilityCheck judges them. A run over the wall clock with
+    # every card answering differs on purpose: CapabilityCheck fails it, while this check, which has no shadow mode,
+    # leaves it to CapabilityCheck until the wall clock is set per model (DAH-6978 follow-up). Otherwise a timeout, a timeout again on the probe's retry (`timeout_after_retry`) or
+    # a run that ended without an exit status on a live connection is a verdict and fails the recheck (an 8x node's
+    # GPU 0 timed out every recheck 10-16 Nov and re-listed each time).
     if not probe.per_card:
         # not probed (no card details or size): no card was run, inconclusive as before
         return True
-    reasons = [c.get("reason") or "" for c in probe.per_card if not c.get("ok")]
-    if not reasons:
+    if all(c.get("ok") for c in probe.per_card):
         return probe.over_wall_clock
-    if any(c.get("ok") for c in probe.per_card) and "timeout" in reasons:
-        return False
-    return all(r == "timeout" or r.startswith("ssh_error") for r in reasons)
+    if not allcards_enforced():
+        # enforcement off: the rule from before DAH-6978. SSH errors and a first-run timeout say nothing about the
+        # cards, except a timeout on a run where another card finished (that card is stuck)
+        reasons = [c.get("reason") or "" for c in probe.per_card if not c.get("ok")]
+        if any(c.get("ok") for c in probe.per_card) and "timeout" in reasons:
+            return False
+        return all(r == "timeout" or r.startswith("ssh_error") for r in reasons)
+    if probe.connection_lost:
+        return True
+    # removed_fillers: the backend can still list the fillers this recheck removed, whose cards are free now
+    return (
+        not probe.wrong_answer
+        and (
+            await unanswered_cards_on_lium_workload(
+                ctx, ctx.state.specs or {}, probe, removed_fillers=removed_fillers
+            )
+        )[0]
+    )
 
 
 class PostRentalGpuRecheckCheck:
@@ -163,11 +187,25 @@ class PostRentalGpuRecheckCheck:
             )
         what: dict[str, Any] = {"executor_uuid": ctx.executor.uuid, "marker": asdict(marker)}
 
+        rental = rental_of_this_node(ctx)
+        if allcards_enforced() and rental is not None and rental.pods:
+            # the cycle snapshot lists a rental: its workload may still load the cards though it ended mid-cycle,
+            # so the cards prove themselves in the first idle cycle (as CapabilityCheck does)
+            what["skipped"] = "rented_at_snapshot"
+            await self._refresh_marker(ctx, key, what)
+            self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
+            result = self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
+            if result.passed:
+                # the flagged cards are unproven: RentalProbeCheck keeps the node off new offers this cycle
+                result.updates = {"state": replace(ctx.state, allcards_not_proven=True)}
+            return result
+
         if get_filler_only_container(ctx):
             # both probes would compete with the filler for VRAM
             what["removed_fillers"] = await self._remove_fillers(ctx, marker)
-            if not what["removed_fillers"]:
-                # the filler still holds VRAM: a probe OOM here would fail a healthy card
+            if set(what["removed_fillers"]) != set(ctx.state.rented_data.get_filler_containers(ctx.executor.uuid)):
+                # a filler still holds VRAM: a probe OOM here would fail a healthy card
+
                 await self._refresh_marker(ctx, key, what)
                 self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
                 return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
@@ -306,8 +344,12 @@ class PostRentalGpuRecheckCheck:
         gpu_count = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 0
         inconclusive = all_cards_probe is None and gpu_count > 1
         local_error = all_cards_probe is not None and all_cards_probe.validator_local_error
+        if all_cards_probe is not None and all_cards_probe.passed:
+            await record_all_cards_pass(ctx)
         if all_cards_probe is not None and not all_cards_probe.passed:
-            if local_error or _all_cards_no_verdict(all_cards_probe):
+            if local_error or await _all_cards_no_verdict(
+                ctx, all_cards_probe, removed_fillers=what.get("removed_fillers") or []
+            ):
                 inconclusive = True
             else:
                 failures.append(f"all-cards matmul: {all_cards_probe.failure_reason}")

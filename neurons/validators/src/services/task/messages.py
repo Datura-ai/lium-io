@@ -479,7 +479,8 @@ class StorageLimitMessages:
         impact="Proceed; score not changed while the requirement is not enforced (see enforced). A renter who "
         "fills their disk fills the host's Docker storage and takes the host and every pod on it down",
         remediation="Set up Docker storage that enforces a per-container limit (overlay2 on xfs mounted with "
-        "pquota): https://docs.lium.io/providers/nodes/docker-storage . " + STORAGE_LIMIT_CHECK_SENTENCE,
+        "pquota): https://docs.lium.io/providers/nodes/docker-storage . "
+        + STORAGE_LIMIT_CHECK_SENTENCE,
     )
     REQUIRED = MessageTemplate(
         event="Node rejected: Docker cannot limit a container's disk",
@@ -1252,6 +1253,23 @@ class SysboxLayerResetMessages:
     )
 
 
+class HostKtlsBlockMessages:
+    OFF = MessageTemplate(
+        event="Host TLS module check disabled",
+        reason="HOST_KTLS_BLOCK_OFF",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    STATE = MessageTemplate(
+        event="Host TLS module state",
+        reason="HOST_KTLS_BLOCK_STATE",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+
+
 class SysboxRuntimeWrapperMessages:
     OUTDATED = MessageTemplate(
         event="Host Sysbox runtime wrapper missing or old",
@@ -1341,6 +1359,7 @@ class SysboxRuntimeWrapperMessages:
         category="env",
         impact="Proceed",
     )
+
 
 class PidHostRequiredMessages:
     MISSING = MessageTemplate(
@@ -1455,7 +1474,7 @@ class HostIpForwardMessages:
         "again on the first cycle that reads it on (a running rental is kept)",
         remediation=(
             "Every rental on this node fails: net.ipv4.ip_forward is 0, so containers cannot reach the network "
-            "(Docker warns \"IPv4 forwarding is disabled. Networking will not work.\"). Enable it with "
+            '(Docker warns "IPv4 forwarding is disabled. Networking will not work."). Enable it with '
             "`sysctl -w net.ipv4.ip_forward=1` and keep it across reboots with `net.ipv4.ip_forward = 1` in "
             "/etc/sysctl.d/99-ip-forward.conf, and check that no other sysctl file or firewall tool sets it back to 0."
         ),
@@ -1508,6 +1527,7 @@ class DuplicateExecutorMessages:
         impact="Score set to 0 for this cycle; the other executor keeps it",
         remediation="Each physical GPU earns under one executor. Register every machine once.",
     )
+
 
 class ProviderMaintenanceMessages:
     IN_WINDOW = MessageTemplate(
@@ -1867,6 +1887,16 @@ class InspectorMessages:
             "The executor REPL returned an error for a handshake, collect, or collector command. "
             "Read executor_stderr in the validation event and inspect libinspector on the executor."
         ),
+    )
+
+
+class CheckScheduleMessages:
+    MEASUREMENT_REUSED = MessageTemplate(
+        event="Check not run: its last measurement stands",
+        reason="CHECK_MEASUREMENT_REUSED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
     )
 
 
@@ -2246,9 +2276,7 @@ class PortCountMessages:
     )
 
 
-NO_OUTBOUND_INTERNET_REMEDIATION = (
-    "containers on this host cannot reach the internet; check the docker bridge / FORWARD chain and DNS"
-)
+NO_OUTBOUND_INTERNET_REMEDIATION = "containers on this host cannot reach the internet; check the docker bridge / FORWARD chain and DNS"
 
 
 class OutboundInternetMessages:
@@ -2336,8 +2364,16 @@ _CONTAINER_NETWORK_FIX = (
 
 def container_network_remediation(*, upload: bool = False, download: bool = True) -> str:
     """The provider instructions for the side that failed: downloads, the upload, or both."""
-    sides = [s for s, on in (("downloads from PyPI or Hugging Face", download), ("uploads", upload)) if on]
-    uses = [u for u, on in (("`pip install` or model download", download), ("upload of results", upload)) if on]
+    sides = [
+        s
+        for s, on in (("downloads from PyPI or Hugging Face", download), ("uploads", upload))
+        if on
+    ]
+    uses = [
+        u
+        for u, on in (("`pip install` or model download", download), ("upload of results", upload))
+        if on
+    ]
     return (
         f"a container on this node {' and '.join(sides)} too slowly or cannot connect, so a renter's "
         f"{' and '.join(uses)} crawls; {_CONTAINER_NETWORK_FIX}"
@@ -2475,15 +2511,7 @@ class RentedThroughputMessages:
 
 
 class ContainerOutboundMessages:
-    """The per-cycle outbound check's outcomes. Shadow only: every one passes, none changes the score."""
-
-    WOULD_FAIL = MessageTemplate(
-        event="Containers on this node could not reach the internet on consecutive readings",
-        reason="CONTAINER_NO_OUTBOUND_WOULD_FAIL",
-        severity="warning",
-        category="runtime",
-        impact="Shadow observation only: score was NOT changed",
-    )
+    """The per-cycle outbound check's passing outcomes; its failure is OutboundInternetMessages.NO_OUTBOUND_INTERNET."""
 
     NO_OUTBOUND_ONCE = MessageTemplate(
         event="A container on this node could not reach the internet once; the next reading decides",
@@ -2710,6 +2738,20 @@ class CapabilityMessages:
             "started after this cycle's rental snapshot. The next cycle verifies again."
         ),
         remediation="No action needed.",
+    )
+    ALLCARDS_DEFERRED = MessageTemplate(
+        event="GPU capability verification not scored: the connection to the node was lost during the all-cards work proof",
+        reason="GPU_VERIFY_DEFERRED_CONNECTION_LOST",
+        severity="warning",
+        category="runtime",
+        impact="Not scored this cycle; every card proves itself in the next idle cycle.",
+        remediation="Keep the node reachable over SSH.",
+    )
+    # impact of a deferral (RENTED_SKIPPED / ALLCARDS_DEFERRED) on a node with no live all-cards pass: the rental
+    # probe then does not pass the cycle (CYCLE_WITHOUT_ALLCARDS), so the score is not left unchanged
+    ALLCARDS_DEFERRED_WITHOUT_PASS_IMPACT = (
+        "Score set to 0 this cycle: the node has no valid all-cards pass, so it is not offered until every card "
+        "proves itself in the next idle cycle."
     )
     # DAH-6332: the full check run with Lium's filler stopped gave no verdict
     FULL_CHECK_INCONCLUSIVE = MessageTemplate(
@@ -3294,7 +3336,7 @@ class RentalProbeMessages:
         impact="Proceed",
     )
     CYCLE_WITHOUT_ALLCARDS = MessageTemplate(
-        event="Cycle not passed: the all-cards GPU work proof did not run this cycle",
+        event="Cycle not passed: the all-cards GPU work proof did not prove every card this cycle",
         reason="RENTAL_PROBE_CYCLE_WITHOUT_ALLCARDS",
         severity="warning",
         category="runtime",
@@ -3626,18 +3668,17 @@ class CachedTemplateMessages:
         ),
     )
     UPDATE_PENDING = MessageTemplate(
-        event="Recommended default image changed and the executor has not had its pre-pull yet",
+        event="Recommended default image changed and the node does not hold it yet",
         reason="RECOMMENDED_IMAGE_UPDATE_PENDING",
         severity="info",
         category="runtime",
         impact=(
             "None this cycle — a node is not failed against a newly published recommended image "
-            "until its executor has been told about it and finished one pull attempt, or the "
-            "grace window ends"
+            "until the switch window ends"
         ),
         remediation=(
             "No action needed yet: the executor's pre-pull fetches the new image on its next "
-            "refresh. If the image is still missing or stale when the grace ends, this check "
+            "refresh. If the image is still missing or stale when the window ends, this check "
             "fails and quotes the executor's pull error when it reported one."
         ),
     )
@@ -3718,27 +3759,57 @@ class LiumdVerifyMessages:
 
 class RentedPodResourcesMessages:
     """DAH-4564 — a host script `docker update --cpuset-cpus`-pins a rented pod, or cuts its CPU quota,
-    below 95% of the cores rented: RESOURCES_REDUCED zeroes the score. A raised oom_score_adj is recorded
+    below 95% of the cores rented, or cuts its reachable memory below 95% of the memory it was created with:
+    RESOURCES_REDUCED zeroes the score. A raised oom_score_adj is recorded
     in the event and never scored: a renter running as root can raise it himself."""
 
     RESOURCES_OK = MessageTemplate(
-        event="Rented pod CPU resources match the deployment",
+        event="Rented pod CPU and memory resources match the deployment",
         reason="RENTED_POD_RESOURCES_OK",
         severity="info",
         category="policy",
         impact="Proceed",
     )
     RESOURCES_REDUCED = MessageTemplate(
-        event="Host pinned or throttled a rented pod below 95% of its advertised CPUs",
+        event="Host pinned or throttled a rented pod below 95% of its advertised CPUs or memory",
         reason="RENTED_POD_RESOURCES_REDUCED",
         severity="error",
         category="policy",
         impact="Score set to 0",
         remediation=(
             "A host-side script changed the renter's container with `docker update` "
-            "(--cpuset-cpus, --cpus or --cpu-quota). A rental must keep at least 95% of its advertised "
-            "cores in both its cpuset and its CPU quota; remove the script or loosen it to that."
+            "(--cpuset-cpus, --cpus, --cpu-quota, --memory or --cpuset-mems) or in its cgroup. A rental must keep "
+            "at least 95% of its advertised cores in both its cpuset and its CPU quota, and of the memory it was "
+            "created with, counting the RAM of the NUMA nodes it may use; remove the script or loosen it to that."
         ),
+    )
+    SWAP_ALLOWED = MessageTemplate(
+        event="Host lets a rented pod that was created without swap use swap",
+        reason="RENTED_POD_SWAP_ALLOWED",
+        severity="error",
+        category="policy",
+        impact="Score set to 0",
+        remediation=(
+            "The rental was created with no swap (memory equal to memory+swap), but memory.swap.max on the "
+            "pod's cgroup or one of its parents is above 0 or max, so the host changed it after create. "
+            "Set memory.swap.max back to 0 and remove whatever raised it."
+        ),
+    )
+    SWAP_ALLOWED_RECORDED = MessageTemplate(
+        event="Host lets a rented pod that was created without swap use swap (recorded only)",
+        reason="RENTED_POD_SWAP_ALLOWED",
+        severity="warning",
+        category="policy",
+        impact="Proceed without penalty; recorded only while RENTED_POD_SWAP_SCORE_ENABLED is off",
+        remediation=SWAP_ALLOWED.remediation,
+    )
+    MEMORY_REDUCED_RECORDED = MessageTemplate(
+        event="Host cut a rented pod's memory below 95% of the memory it was created with (recorded only)",
+        reason="RENTED_POD_MEMORY_REDUCED",
+        severity="warning",
+        category="policy",
+        impact="Proceed without penalty; recorded only while RENTED_POD_MEMORY_SCORE_ENABLED is off",
+        remediation=RESOURCES_REDUCED.remediation,
     )
     HOST_RAM_TAKEN = MessageTemplate(
         event="Host memory outside Lium containers exceeds what the rented pods' limits leave",
@@ -3937,7 +4008,7 @@ class RentedPodOwnershipMessages:
         category="runtime",
         impact="Proceed; pods running across a sysbox or NVIDIA fabric manager restart can lose /proc paths or NVLink",
         remediation="A runtime service listed in runtime_restarted_under_pods started after the listed pods, at the "
-        "time in runtime_started_at (which can be days before this report; \"unknown\" when the host's boot time "
+        'time in runtime_started_at (which can be days before this report; "unknown" when the host\'s boot time '
         "could not be read). "
         "Contact support before changing anything on the host; restarting the pod alone does not repair it.",
     )
@@ -4017,7 +4088,7 @@ class GpuAttestationIdentityMessages:
 SSHD_BOOTSTRAP_REMEDIATION = (
     "sshd does not start inside containers on this node, so renters cannot SSH in. Common cause: the host's "
     "container runtime leaves /run/sshd not owned by root or group/world-writable (sshd refuses to start: "
-    "\"/run/sshd must be owned by root and not group or world-writable\"). Fix the runtime/image setup so "
+    '"/run/sshd must be owned by root and not group or world-writable"). Fix the runtime/image setup so '
     "a fresh container gets a root-owned /run/sshd with mode 755, then check that `docker run --rm ubuntu sh -c "
     "'apt-get update -qq && apt-get install -y -qq openssh-server && mkdir -p /run/sshd && /usr/sbin/sshd -t'` "
     "succeeds. Each validation cycle starts sshd in a fresh container on the node again; the node is validated again the "
@@ -4105,7 +4176,10 @@ class StaticSshdPushMessages:
 
 # DAH-5933: the run left the backend's rental probe, or VerifyX, too little time; the validator's budget, not the
 # node, decides that, so it is no failed check: an idle node carries its last scored result too
-NO_TASK_TIME_REASONS = (RentalVerificationMessages.NO_TASK_TIME.reason, VerifyXMessages.NO_TASK_TIME.reason)
+NO_TASK_TIME_REASONS = (
+    RentalVerificationMessages.NO_TASK_TIME.reason,
+    VerifyXMessages.NO_TASK_TIME.reason,
+)
 # results the cycle's snapshot cannot score, held for the cycle-end rented read: a budget stop (above), or a node the
 # backend found rented after the snapshot listed it idle (its GPU count and pool come from that read, never the snapshot)
 # a rental that started after the cycle-start snapshot: one the backend found during the check, or a renter's create

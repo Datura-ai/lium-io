@@ -20,6 +20,11 @@ import pytest
 import services.matrix_validation_service as mvs
 
 
+@pytest.fixture(autouse=True)
+def _enforced(monkeypatch):
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+
+
 @pytest.fixture
 def svc(monkeypatch):
     """Real ValidationService with a fully mocked native wrapper (no .so on the test host)."""
@@ -77,16 +82,8 @@ def _ssh(real_cards: int):
     return SimpleNamespace(run=run)
 
 
-def _flags(monkeypatch, *, enforce):
-    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True, raising=False)
-    monkeypatch.setattr(
-        mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforce, raising=False
-    )
-
-
 @pytest.mark.asyncio
 async def test_spoof_one_card_under_eight_claim_fails_under_enforcement(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     result = await svc.validate_gpu_model_and_process_job(
         ssh_client=_ssh(real_cards=1),
         executor_info=_executor(),
@@ -99,7 +96,6 @@ async def test_spoof_one_card_under_eight_claim_fails_under_enforcement(svc, mon
 
 @pytest.mark.asyncio
 async def test_a_filler_sample_skips_the_all_cards_probe(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     result = await svc.validate_gpu_model_and_process_job(
         ssh_client=_ssh(real_cards=1),
         executor_info=_executor(),
@@ -144,7 +140,6 @@ async def test_each_card_answers_a_challenge_keyed_to_it_alone_and_its_sealed_me
     svc, monkeypatch
 ):
     # DAH-6241: every card's own cc and SM count, read from its own sealed answer
-    _flags(monkeypatch, enforce=False)
     keyed_to: list[str] = []
     svc.wrapper.generateChallenge.side_effect = lambda ptr, seed, machine_info, uuid: keyed_to.append(
         machine_info
@@ -177,7 +172,6 @@ async def test_each_card_answers_a_challenge_keyed_to_it_alone_and_its_sealed_me
 async def test_a_card_whose_answer_is_not_sealed_gives_no_metrics_and_still_passes_the_work_proof(
     svc, monkeypatch
 ):
-    _flags(monkeypatch, enforce=True)
     monkeypatch.setattr(
         svc,
         "evaluate_matmul_output",
@@ -206,23 +200,22 @@ def _ssh_cuda_blind(real_cards: int):
 
 @pytest.mark.asyncio
 async def test_a_claimed_card_cuda_cannot_see_fails_even_though_its_run_exits_zero(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
-
     probe = await svc.probe_all_claimed_cards(_ssh_cuda_blind(real_cards=1), _executor(), {}, _spec(8))
 
     assert probe.passed is False
     assert probe.failure_reason == "7/8 card(s) failed device work-proof"
     assert [c["reason"] for c in probe.per_card] == [""] + ["no_answer"] * 7
-    # card 0 answered, so the others' silence is theirs: no live-workload waiver (lio#2305 review)
-    assert probe.no_card_answered is False
+    # card 0 answered: the others' silence is judged card by card (checks/capability.py judge_all_cards)
+    assert probe.unanswered_cards == list(range(1, 8))
+    assert probe.wrong_answer is False
 
     result = await svc.validate_gpu_model_and_process_job(
         ssh_client=_ssh_cuda_blind(real_cards=1), executor_info=_executor(), default_extra={}, machine_spec=_spec(8)
     )
     assert result.success is False
     assert result.error_message.startswith("All-cards GPU work-proof failed")
-    assert result.all_cards_no_answer is False
-    assert result.all_cards_wrong_answer is False  # DAH-6332: no card answered wrong
+    assert result.all_cards is not None and result.all_cards.passed is False
+    assert result.all_cards.wrong_answer is False  # DAH-6332: no card answered wrong
 
 
 @pytest.mark.parametrize(
@@ -242,7 +235,7 @@ async def test_a_claimed_card_cuda_cannot_see_fails_even_though_its_run_exits_ze
 @pytest.mark.asyncio
 async def test_a_card_another_workload_holds_is_busy_and_still_refused(svc, monkeypatch, answer):
     # reviews on lium-io#2515: a busy card is named as such, and it is still a refusal
-    _flags(monkeypatch, enforce=False)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
 
     async def run(cmd, *args, **kwargs):
         if _card_index(cmd) == 3:
@@ -260,8 +253,6 @@ async def test_a_card_another_workload_holds_is_busy_and_still_refused(svc, monk
 
 @pytest.mark.asyncio
 async def test_a_wrong_answer_on_one_card_is_never_a_no_answer(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
-
     async def run(cmd, *args, **kwargs):
         if _card_index(cmd) == 5:
             return SimpleNamespace(exit_status=0, stdout="UUID: someone-elses", stderr="")
@@ -271,18 +262,18 @@ async def test_a_wrong_answer_on_one_card_is_never_a_no_answer(svc, monkeypatch)
 
     assert probe.passed is False
     assert probe.per_card[5]["reason"] == "wrong_answer"
-    assert probe.no_card_answered is False
+    assert probe.wrong_answer is True
 
     result = await svc.validate_gpu_model_and_process_job(
         ssh_client=SimpleNamespace(run=run), executor_info=_executor(), default_extra={}, machine_spec=_spec(8)
     )
-    assert result.all_cards_wrong_answer is True  # DAH-6332
+    assert result.all_cards.wrong_answer is True  # DAH-6332
 
 
 @pytest.mark.asyncio
 async def test_a_lost_connection_is_never_a_card_refusal_and_a_real_refusal_still_is(svc, monkeypatch):
     # DAH-7583: a run with no exit status is the transport only when the connection is actually closed
-    _flags(monkeypatch, enforce=False)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
 
     async def dropped(cmd, *args, **kwargs):
         return SimpleNamespace(exit_status=None, exit_signal=None, stdout="", stderr="")
@@ -291,11 +282,10 @@ async def test_a_lost_connection_is_never_a_card_refusal_and_a_real_refusal_stil
     probe = await svc.probe_all_claimed_cards(closed, _executor(), {}, _spec(8))
     assert all(c["reason"].startswith("ssh_error") for c in probe.per_card)
     assert probe.card_refused is False
-    assert probe.no_card_answered is True
     result = await svc.validate_gpu_model_and_process_job(
         ssh_client=closed, executor_info=_executor(), default_extra={}, machine_spec=_spec(8)
     )
-    assert result.all_cards_card_refused is False
+    assert result.all_cards.card_refused is False
 
     # connection still open: keeps the exit_status=None reason, as before
     still_open = SimpleNamespace(run=dropped, is_closed=lambda: False)
@@ -318,7 +308,7 @@ async def test_a_lost_connection_is_never_a_card_refusal_and_a_real_refusal_stil
         default_extra={},
         machine_spec=_spec(8),
     )
-    assert result.all_cards_card_refused is True
+    assert result.all_cards.card_refused is True
 
 
 @pytest.mark.parametrize(
@@ -330,7 +320,6 @@ async def test_a_lost_connection_is_never_a_card_refusal_and_a_real_refusal_stil
 )
 @pytest.mark.asyncio
 async def test_a_multi_card_claim_the_probe_cannot_run_fails_closed(svc, monkeypatch, spec, reason):
-    _flags(monkeypatch, enforce=True)
     for detail in spec["gpu"]["details"]:
         detail["capacity"] = 1
 
@@ -346,7 +335,6 @@ async def test_a_multi_card_claim_the_probe_cannot_run_fails_closed(svc, monkeyp
 
 @pytest.mark.asyncio
 async def test_our_own_cipher_failure_fails_the_probe_rather_than_skipping_it(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     svc.wrapper.getCipherText.return_value = ""
 
     probe = await svc.probe_all_claimed_cards(_ssh(real_cards=8), _executor(), {}, _spec(8))
@@ -364,7 +352,6 @@ async def test_a_single_card_host_is_proven_by_the_single_card_run(svc):
 @pytest.mark.parametrize("over", [False, True])
 @pytest.mark.asyncio
 async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch, cards, threshold, over):
-    _flags(monkeypatch, enforce=True)
     monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)  # one wave's bound; its value is tested below
     # over: the first run and its retry are both over the limit
     elapsed = threshold + (1.0 if over else -1.0)
@@ -400,7 +387,7 @@ async def test_the_per_model_bound_is_only_logged_and_the_fixed_bound_decides(
     svc, monkeypatch, model, cards, elapsed, over_model, enforce
 ):
     # Mikhail, DAH-7388 14 Dec: statistics only, enforcement unchanged, so the fixed 90 s per wave decides either way
-    _flags(monkeypatch, enforce=enforce)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforce)
     ticks = iter([0.0, elapsed, 0.0, elapsed])
     monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
     logged = []
@@ -436,7 +423,6 @@ async def test_every_cards_run_has_the_fixed_transport_timeout_whatever_task_tim
     # same fixed transport timeout as main, and the proof takes no task time at all
     import inspect
 
-    _flags(monkeypatch, enforce=True)
     timeouts = []
 
     async def run(cmd, *args, timeout=None, **kwargs):
@@ -456,7 +442,7 @@ async def test_a_hung_card_costs_at_most_a_run_and_its_retry_at_the_fixed_timeou
     # review QA cases (a hung card in shadow mode, in capability's task, in the post-rental recheck): the proof spends
     # at most what it does on main, so the rental probe, the fault probe after the recheck's proof and the cycle's
     # result keep their time
-    _flags(monkeypatch, enforce=False)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
     scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
     card0_timeouts = []
 
@@ -497,12 +483,12 @@ def test_every_calibrated_model_is_a_scored_model_with_a_work_proof_size():
     assert mvs.MATMUL_ALLCARDS_WALL_CLOCK_MARGIN < 2
 
 
-def test_both_flags_default_off():
-    # validators on the public image pull a release at once: they must not enforce before prod's shadow step
+def test_the_check_has_no_switch_and_enforcement_is_off_by_default():
+    # the all-cards work-proof always runs; only its enforcement has a flag, off until the shadow readout
     from core.config import Settings
 
     fields = Settings.model_fields if hasattr(Settings, "model_fields") else Settings.__fields__
-    assert fields["MATMUL_ALLCARDS_CHECK_ENABLED"].default is False
+    assert [name for name in fields if name.startswith("MATMUL_ALLCARDS")] == ["MATMUL_ALLCARDS_ENFORCEMENT_ENABLED"]
     assert fields["MATMUL_ALLCARDS_ENFORCEMENT_ENABLED"].default is False
 
 
@@ -513,12 +499,19 @@ def test_every_scored_model_has_a_work_proof_size():
     assert [m for m in GPU_MODEL_RATES if not mvs.matmul_probe_vram_mb(m)] == []
 
 
-def test_only_an_all_cards_failure_with_no_card_answering_is_open_to_the_live_workload_waiver():
+def test_an_all_cards_failure_is_never_open_to_the_single_card_waiver():
+    # it is judged card by card against the backend's assignment instead (checks/capability.py judge_all_cards)
     from services.task.checks.capability import _probe_gave_no_answer
 
-    failed = "All-cards GPU work-proof failed: 7/8 card(s) failed device work-proof"
-    assert _probe_gave_no_answer(mvs.ValidationResult(success=False, error_message=failed, all_cards_no_answer=True))
-    assert not _probe_gave_no_answer(mvs.ValidationResult(success=False, error_message=failed))
+    failed = "All-cards GPU work-proof failed: 8/8 card(s) failed device work-proof"
+    probe = mvs.AllCardsProbe(
+        passed=False,
+        failure_reason=failed,
+        elapsed_seconds=1.0,
+        over_wall_clock=False,
+        per_card=[{"card_index": i, "ok": False, "reason": "no_answer"} for i in range(8)],
+    )
+    assert not _probe_gave_no_answer(mvs.ValidationResult(success=False, error_message=failed, all_cards=probe))
 
 
 def _ssh_scripted(answers_by_card: dict[int, list[str]]):
@@ -548,7 +541,6 @@ def _ssh_scripted(answers_by_card: dict[int, list[str]]):
 
 @pytest.mark.asyncio
 async def test_a_timeout_retries_every_card_together_and_a_right_answer_then_passes(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     ssh, calls = _ssh_scripted({0: ["timeout", ANSWER], 7: [ANSWER, ANSWER]})
 
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8))
@@ -566,14 +558,13 @@ async def test_a_timeout_retries_every_card_together_and_a_right_answer_then_pas
 
 @pytest.mark.asyncio
 async def test_one_card_that_times_out_again_while_the_others_answer_fails_with_no_waiver(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     ssh, calls = _ssh_scripted({0: ["timeout", "timeout"]})
 
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8))
 
     assert probe.passed is False
     assert probe.per_card[0]["reason"] == "timeout_after_retry"
-    assert probe.no_card_answered is False
+    assert probe.unanswered_cards == [0]
     assert calls["runs"] == {0: 2}
     result = await svc.validate_gpu_model_and_process_job(
         ssh_client=_ssh_scripted({0: ["timeout", "timeout"]})[0],
@@ -583,37 +574,36 @@ async def test_one_card_that_times_out_again_while_the_others_answer_fails_with_
     )
     assert result.success is False
     assert result.error_message.startswith("All-cards GPU work-proof failed")
-    assert result.all_cards_no_answer is False
-    assert result.all_cards_wrong_answer is False  # DAH-6332: no card answered wrong
+    assert result.all_cards.unanswered_cards == [0]
+    assert result.all_cards.wrong_answer is False  # DAH-6332: no card answered wrong
 
 
 @pytest.mark.asyncio
 async def test_every_card_timing_out_twice_is_no_answer_left_to_the_live_workload_waiver(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     ssh, _ = _ssh_scripted({card: ["timeout", "timeout"] for card in range(8)})
 
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8))
 
     assert probe.passed is False
     assert {card["reason"] for card in probe.per_card} == {"timeout_after_retry"}
-    assert probe.no_card_answered is True
+    assert probe.unanswered_cards == list(range(8))
+    # the channels answered with a timeout: not a lost connection
+    assert probe.connection_lost is False
 
 
 @pytest.mark.asyncio
 async def test_a_timeout_then_a_wrong_answer_fails(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     ssh, _ = _ssh_scripted({0: ["timeout", "UUID: someone-elses"]})
 
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8))
 
     assert probe.passed is False
     assert probe.per_card[0]["reason"] == "wrong_answer"
-    assert probe.no_card_answered is False
+    assert probe.wrong_answer is True
 
 
 @pytest.mark.asyncio
 async def test_a_wrong_answer_anywhere_fails_with_no_retry_even_beside_a_timeout(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     ssh, calls = _ssh_scripted({0: ["UUID: someone-elses", ANSWER], 1: ["timeout", ANSWER]})
 
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8))
@@ -626,7 +616,6 @@ async def test_a_wrong_answer_anywhere_fails_with_no_retry_even_beside_a_timeout
 
 @pytest.mark.asyncio
 async def test_the_retry_run_is_timed_on_its_own_against_the_same_wall_clock(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
     monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)
     # first run 0 -> 130 s (timed out), retry 130 -> 221 s: 91 s, over the 90 s of one wave
     ticks = iter([0.0, 130.0, 130.0, 221.0])
@@ -643,7 +632,6 @@ async def test_the_retry_run_is_timed_on_its_own_against_the_same_wall_clock(svc
 async def test_a_run_over_the_wall_clock_with_every_card_right_is_run_again_and_the_retry_decides(
     svc, monkeypatch, retry_elapsed, passed
 ):
-    _flags(monkeypatch, enforce=True)
     monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)
     ticks = iter([0.0, 92.0, 0.0, retry_elapsed])
     monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
@@ -661,7 +649,6 @@ async def test_a_cancelled_all_cards_run_kills_the_remote_matmuls_and_stays_canc
     """Review (17 Nov): a cancel (cycle deadline, fast path) left every card's remote matmul running."""
     import asyncio
 
-    _flags(monkeypatch, enforce=True)
     started, kills = asyncio.Event(), []
 
     async def run(cmd, *args, **kwargs):
@@ -684,7 +671,7 @@ async def test_a_cancelled_all_cards_run_kills_the_remote_matmuls_and_stays_canc
 @pytest.mark.parametrize("cards", [1, 2])
 @pytest.mark.parametrize("failure", ["cipher", "evaluator"])
 async def test_only_local_failure_has_no_verdict(svc, monkeypatch, cards, failure):
-    _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     if failure == "cipher":
         svc.wrapper.getCipherText.return_value = ""
     else:
@@ -698,7 +685,7 @@ async def test_only_local_failure_has_no_verdict(svc, monkeypatch, cards, failur
 async def test_transport_failure_never_counts_as_local(svc, monkeypatch, answer):
     from unittest.mock import AsyncMock
 
-    _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     run = AsyncMock(side_effect=answer) if isinstance(answer, Exception) else AsyncMock(return_value=answer)
     result = await svc.validate_gpu_model_and_process_job(SimpleNamespace(run=run), _executor(), {}, _spec(1))
     assert not result.success and not result.validator_local_error
@@ -706,18 +693,18 @@ async def test_transport_failure_never_counts_as_local(svc, monkeypatch, answer)
 
 @pytest.mark.parametrize("other", ["wrong_answer", "timeout", "timeout_after_retry", "ssh_error", "empty_output", "clock"])
 def test_independent_failure_wins_over_validator_error(svc, monkeypatch, other):
-    _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     cards = [{"ok": False, "reason": "validator_error"}, {"ok": other == "clock", "reason": other}]
     probe = mvs.AllCardsProbe(False, "failed", 100, other == "clock", cards)
     result = svc.all_cards_failure(probe)
     assert not result.success and not result.validator_local_error
-    _flags(monkeypatch, enforce=False)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
     assert svc.all_cards_failure(probe) is None
 
 
 @pytest.mark.asyncio
 async def test_local_failure_on_retry_keeps_first_timeout(svc, monkeypatch):
-    _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     ssh, _ = _ssh_scripted({0: ["timeout", ANSWER]})
     monkeypatch.setattr(svc, "evaluate_matmul_output", MagicMock(side_effect=RuntimeError()))
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(2))
@@ -742,7 +729,7 @@ async def test_invalid_host_spec_is_not_a_validator_fault(svc):
 
 @pytest.mark.asyncio
 async def test_local_card_fault_in_shadow_does_not_change_primary(svc, monkeypatch):
-    _flags(monkeypatch, enforce=False)
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
     svc.wrapper.getCipherText.side_effect = ["", "valid"]
     monkeypatch.setattr(svc, "evaluate_matmul_output", MagicMock(return_value=mvs.ValidationResult(success=True)))
     result = await svc.validate_gpu_model_and_process_job(_ssh(2), _executor(), {}, _spec(2))

@@ -17,6 +17,7 @@
     "sent_at": 1790553900,
     "pod_states": null,
     "host_runtime_fault": false,
+    "kernel_gpu_uuids_read": null,
     "sysbox_daemon_down": false,
     "rented_pod_faults": null,
     "rental_held_failures": [],
@@ -1003,7 +1004,8 @@
           "pod_id": "00000000-0000-0000-0000-00000000000f",
           "result": "timeout",
           "errno": null,
-          "fleet_ok": true
+          "fleet_ok": true,
+          "observed_at": "2026-09-28T00:01:00Z"
         }
       ]
     },

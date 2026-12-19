@@ -585,6 +585,7 @@ class ComputeClient:
                             pod_states=data.get("pod_states"),
                             pod_ssh=data.get("pod_ssh"),
                             host_runtime_fault=data.get("host_runtime_fault"),
+                            kernel_gpu_uuids_read=data.get("kernel_gpu_uuids_read"),
                             sysbox_daemon_down=data.get("sysbox_daemon_down"),
                             rented_pod_faults=data.get("rented_pod_faults"),
                             rental_held_failures=data.get("rental_held_failures"),
@@ -605,6 +606,7 @@ class ComputeClient:
                             chunk_index=data["chunk_index"],
                             chunk_total=data["chunk_total"],
                             pod_states=data["pod_states"],
+                            check_started_at=data.get("check_started_at"),
                             sent_at=data.get("sent_at"),
                         )
 
@@ -2130,7 +2132,11 @@ class ComputeClient:
 
             # DAH-5380: a receipt names the dispatch it answers; a late one for an older create keeps a reboot's state
             await self.container_service.redis_service.remove_pending_pod(
-                job_request.miner_hotkey, job_request.executor_id, job_request.pod_id, command_id=job_request.create_command_id
+                job_request.miner_hotkey,
+                job_request.executor_id,
+                job_request.pod_id,
+                command_id=job_request.create_command_id,
+                created=True,
             )
         elif isinstance(job_request, GpuResetResultReceipt):
             await self.container_service.redis_service.drop_kept_reset_answer(

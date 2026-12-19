@@ -61,6 +61,9 @@ class DummyRedis:
         # ticket-0494: executors whose last DinD probe that reached the container found sysbox
         self.sysbox_verified: dict[tuple[str, str], int] = {}
 
+    async def get(self, key: str) -> None:
+        return None
+
     async def record_sysbox_verified(self, miner_hotkey: str, executor_id: str, ttl_seconds: int) -> None:
         self.sysbox_verified[(miner_hotkey, executor_id)] = ttl_seconds
 
@@ -900,11 +903,37 @@ async def test_enforced_pressure_republishes_the_last_verified_ports_without_a_c
     assert state.verified_port_count == 3 and state.verified_port_pairs == MEMORY_PAIRS
     assert state.specs["verified_ports"] == [40020, 40021, 40022]
     assert state.sysbox_runtime is True and state.specs["sysbox_runtime"] is True  # the remembered sysbox
-    assert state.specs["disk_pressure"]["pressure"] is True and state.specs["disk_pressure"]["syncfs_timed_out"] is True
+    assert result.event.what_we_saw["disk_pressure"]["pressure"] is True
+    assert result.event.what_we_saw["disk_pressure"]["syncfs_timed_out"] is True
     # the disk-pressure control: its structured fields name disk pressure (DAH-7833 review 5)
     assert result.event.what_we_saw["disk_pressure_would_defer"] is True
     assert result.updates["default_extra"]["disk_pressure_deferred"] is True
     assert result.updates["default_extra"]["port_check_deferred_cause"] == "disk_pressure"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remembered", [True, False], ids=["deferred", "checked"])
+async def test_the_published_reading_is_the_machine_specs_one_never_the_port_checks(
+    context_factory, monkeypatch, remembered
+):
+    # DAH-8401: liumd reads the disk into the machine specs every cycle; the port check keeps its own reading
+    # for its decision and its event
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    redis_service = DummyRedis()
+    liumd_reading = {"syncfs_seconds": 0.08, "syncfs_timed_out": False, "pressure": False, "reason": None, "error": None}
+    rented = _rented_state()
+    state = replace(rented, specs={**rented.specs, "disk_pressure": liumd_reading})
+    ctx, connectivity = _gate_ctx(context_factory, redis_service=redis_service, state=state, reading=STALLED)
+    if remembered:
+        _remember(redis_service, ctx)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    assert (connectivity.called_with is None) is remembered
+    assert result.updates["state"].specs["disk_pressure"] == liumd_reading
+    # a deferral's event shows the reading, a completed check's carries it with its log fields
+    event_fields = result.event.what_we_saw if remembered else result.event.context
+    assert event_fields["disk_pressure"]["pressure"] is True
 
 
 class HungStartConnectivityService(DummyConnectivityService):
@@ -1177,7 +1206,7 @@ async def test_enforced_gate_runs_the_check_when_not_eligible_or_nothing_to_repu
 
     assert result.passed and result.event.reason_code == Msg.VERIFY_OK.reason
     assert connectivity.called_with is not None
-    assert result.updates["state"].specs["disk_pressure"]["pressure"] is (reading is STALLED)
+    assert result.event.context["disk_pressure"]["pressure"] is (reading is STALLED)
     # the completed check is the new memory and the streak is over
     assert redis_service.verified_ports[("miner-hotkey", "executor-123")]["pairs"] == [
         (8000 + i, 8000 + i) for i in range(100)
@@ -1306,7 +1335,7 @@ async def test_shadow_runs_the_check_and_simulates_the_deferrals(context_factory
         result = await PortConnectivityCheck().run(ctx)
         assert result.passed and result.event.reason_code == Msg.VERIFY_OK.reason
         assert connectivity.called_with is not None
-        would_defer.append(result.updates["state"].specs["disk_pressure"]["pressure"])
+        would_defer.append(result.event.context["disk_pressure"]["pressure"])
     # the simulated streak: three "would defer", the forced fourth cycle clears it, then it starts again
     assert would_defer == [True] * 5
     assert redis_service.deferrals[("miner-hotkey", "executor-123", True)] == 1
@@ -1364,7 +1393,7 @@ async def test_a_reading_that_fails_is_not_pressure(context_factory, monkeypatch
     result = await PortConnectivityCheck().run(ctx)
 
     assert connectivity.called_with is not None
-    assert result.updates["state"].specs["disk_pressure"] == {**result.updates["state"].specs["disk_pressure"], "error": "no_output", "pressure": False}
+    assert result.event.context["disk_pressure"] == {**result.event.context["disk_pressure"], "error": "no_output", "pressure": False}
 
 
 @pytest.mark.asyncio

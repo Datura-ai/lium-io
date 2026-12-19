@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 
 from core.log_message import _m
-from core.nvidia_driver import compliant_driver_version
+from core.nvidia_driver import compliant_driver_version, driver_below_minimum, driver_below_network_minimum
 from incentive import rental_limits
 from incentive.base import PortionObserver
 from incentive.default import DefaultIncentive, get_min_driver_multiplier
@@ -586,14 +586,16 @@ class RentalPriceIncentive(DefaultIncentive):
             result.record_incentive_log(reason)
         self._record_zero_driver_and_sysbox_reasons(result, result.driver_multiplier, result.sysbox_multiplier)
 
-    @staticmethod
     def _record_zero_driver_and_sysbox_reasons(
-        result: JobResult, driver_multiplier: float | None, sysbox_multiplier: float | None
+        self, result: JobResult, driver_multiplier: float | None, sysbox_multiplier: float | None
     ) -> None:
         # the two effective_rate factors that are the node's own, not the cohort's
         if driver_multiplier == 0:
+            # the version that zeroed the multiplier: the same choice get_min_driver_multiplier makes
+            below = driver_below_network_minimum if result.is_split_remainder else driver_below_minimum
+            required = below(result.nvidia_driver_version, self.policy.driver)
             result.record_incentive_log(
-                MinerLogLine.no_payout_because_nvidia_driver_below_minimum(result)
+                MinerLogLine.no_payout_because_nvidia_driver_below_minimum(result, required)
             )
         if sysbox_multiplier == 0:
             result.record_incentive_log(MinerLogLine.no_payout_because_sysbox_not_enabled(result))

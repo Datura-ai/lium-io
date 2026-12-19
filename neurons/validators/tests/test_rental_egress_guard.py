@@ -34,6 +34,8 @@ from services.task.pipeline_factory import (
     PipelineFactory,
 )
 
+pytestmark = pytest.mark.real_first_rules_read
+
 
 @pytest.fixture(autouse=True)
 def _an_executor_without_the_capability(monkeypatch):
@@ -91,7 +93,10 @@ def _ssh(
             return SimpleNamespace(exit_status=pods_rc, stdout=legacy, stderr=pods_stderr)
         # a list is one exit per helper run; its last value repeats
         rc = (helper_rc.pop(0) if len(helper_rc) > 1 else helper_rc[0]) if isinstance(helper_rc, list) else helper_rc
-        return SimpleNamespace(exit_status=rc, stdout=helper_stdout, stderr="DOCKER-USER chain not found" if rc else "")
+        out = helper_stdout
+        if isinstance(out, list):
+            out = out.pop(0) if len(out) > 1 else out[0]
+        return SimpleNamespace(exit_status=rc, stdout=out, stderr="DOCKER-USER chain not found" if rc else "")
 
     return SimpleNamespace(run=run, calls=calls)
 
@@ -806,7 +811,12 @@ def test_a_failed_read_of_docker_user_changes_nothing(tmp_path):
 _LOCK_PROBE_STUB = r"""#!/bin/sh
 flock -n "$LOCK" true && echo UNLOCKED >> "$STATE/log"
 echo "$*" >> "$STATE/log"
-[ "$1" = "${SLOW:-}" ] && { echo $$ > "$STATE/started"; sleep 3; touch "$STATE/done"; }
+if [ "$1" = "${SLOW:-}" ]; then
+  exec 8>>"$STATE/lifetime" && flock -s 8 || exit 1
+  echo $$ > "$STATE/started"
+  sleep 3
+  touch "$STATE/done"
+fi
 case "$1" in -C|-D) exit 1 ;; esac
 exit 0
 """
@@ -856,7 +866,6 @@ def test_the_helper_bound_cannot_free_the_lock_while_a_mutation_runs(tmp_path, m
     """Killed at its bound mid-swap: GNU timeout kills the whole group, busybox's (modelled by --foreground) only the
     shell, leaving the running iptables call; that call still holds the lock until it ends, and in the container the
     host it ends on its own. Either way the lock is never free while a mutation runs."""
-    import time
 
     state, lock, env = _probe(tmp_path, monkeypatch, slow="-I")
     monkeypatch.setattr(rental_egress, "HELPER_RUN_SECONDS", 1)
@@ -864,16 +873,16 @@ def test_the_helper_bound_cannot_free_the_lock_while_a_mutation_runs(tmp_path, m
     if kills == "shell-only":
         command = command.replace("timeout -s KILL", "timeout --foreground -s KILL", 1)
 
+    # The probe opens its own shared lock in case the helper closes inherited descriptors.
+    command = 'exec 8>>"$STATE/lifetime" && flock -s 8 || exit 1; ' + command
     # no pipes: an orphaned call holding them would make run() wait for it
     done = subprocess.run(["sh", "-c", command], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert done.returncode != 0 and (state / "started").exists()
 
-    deadline = time.monotonic() + 6
-    while subprocess.run(["flock", "-n", lock, "true"]).returncode != 0 and time.monotonic() < deadline:
-        time.sleep(0.05)
+    subprocess.run(["flock", "-w", "6", lock, "true"], check=True)
     finished_when_freed = (state / "done").exists()
     calls_when_freed = (state / "log").read_text()
-    time.sleep(3.5)  # past the slow call's own end
+    subprocess.run(["flock", "-w", "3.5", state / "lifetime", "true"], check=True)
 
     # once the lock is free nothing touches iptables any more: the call had ended, or it was killed with the helper
     assert (state / "log").read_text() == calls_when_freed
@@ -992,21 +1001,30 @@ async def test_a_capable_executor_without_its_boot_copy_is_hidden_as_its_creates
 
 
 @pytest.mark.asyncio
-async def test_rules_read_back_missing_on_a_capable_executor_are_applied_by_the_validator_and_the_node_stays_rentable(
-    context_factory, monkeypatch
+@pytest.mark.parametrize(
+    ("taken", "helper_calls"),
+    # the read that missed, the validator's apply, then its read-back: clean (rules, boot copy) or missing again
+    [(True, 4), (False, 3)],
+    ids=["read-back-clean", "apply-exits-zero-but-still-missing"],
+)
+async def test_rules_read_back_missing_on_a_capable_executor_are_applied_by_the_validator_and_read_back(
+    context_factory, monkeypatch, taken, helper_calls
 ):
     from services.task.availability import availability_errors
 
     _capable(monkeypatch)
-    ssh = _ssh(helper_stdout="")
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    ssh = _ssh(helper_stdout=["", "", present] if taken else "")
     check = RentalEgressGuardCheck(on_completion=False)
 
     result = await check.run(context_factory(ssh=ssh))
 
-    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
-    assert availability_errors([result.event]) == []
-    assert check._missing == {}
-    assert len(_helper_calls(ssh)) == 2  # the read that missed, then the validator's apply
+    errors = availability_errors([result.event])
+    if taken:
+        assert result.event.reason_code == "RENTAL_EGRESS_GUARD_PRESENT" and errors == [] and check._missing == {}
+    else:
+        assert [e.reason_code for e in errors] == ["RENTAL_EGRESS_RULES_MISSING"] and check._missing  # held
+    assert len(_helper_calls(ssh)) == helper_calls
 
 
 @_FAIL_CLOSED_READ_OFF
@@ -2011,7 +2029,7 @@ async def test_a_read_during_a_chain_swap_never_reports_rules_that_stayed_in_for
     # the executor's own shell (the route to the host is decided elsewhere): the read runs here like the swap
     monkeypatch.setattr(rental_egress, "_helper", lambda script, generation=None: helper_command(script, generation))
     # the read's listing of our chain is slow, so the swap starts while the read is between its two calls
-    env, _ = _stub_host(tmp_path, '[ "$1" = -S ] && [ "$2" != DOCKER-USER ] && sleep 0.5')
+    env, _ = _stub_host(tmp_path, f'case "$1 $2" in "-S {CHAINS[0]}"|"-S {CHAINS[1]}") sleep 0.5 ;; esac')
     bridges = ["br-0123456789ab", "docker0"]
     run = _local_runner(env)
     swap = helper_command(link_local_drop_script(*bridges[:1], bridges[1:]))
@@ -2142,7 +2160,8 @@ async def test_a_held_miss_leaves_a_run_whose_own_end_decides_its_publication(
 
 
 def _executor(events, capable):
-    """The executor's /version and its signed apply endpoint, as the create sees them."""
+    """The executor's /version and its signed apply endpoint, as the create sees them; capable "no-answer" advertises
+    the capability and its apply answers False (a timeout or a non-200)."""
 
     class Client:
         def __init__(self, keypair, **kwargs):
@@ -2153,7 +2172,7 @@ def _executor(events, capable):
 
         async def apply_rental_egress(self, executor_info, miner_hotkey):
             events.append(("apply", miner_hotkey))
-            return True
+            return capable != "no-answer"
 
     return Client
 
@@ -2166,7 +2185,8 @@ FRESH_NET_ID = "00112233445566778899aabbccddeeff" * 2
 def _reads(events, answer):
     """The read's own SSH connection on a host with the template and one running pod's own bridge: True rules present
     on both, False the pod's bridge missing, None unreadable, "stalled" a rules read that never answers, "unopened" a
-    dial that never answers, "fresh" both present and another create's new bridge with none yet."""
+    dial that never answers, "fresh" both present and another create's new bridge with none yet, "no-boot" both present
+    and the boot copy not loaded."""
     fresh = answer == "fresh"
 
     class Connection:
@@ -2194,7 +2214,8 @@ def _reads(events, answer):
                 return SimpleNamespace(exit_status=4, stdout="", stderr="DOCKER-USER not readable")
             pod_bridge = f"br-{LEGACY_NET_ID[:12]}"
             listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
-            listed += _listed(CHAINS[0], pod_bridge) if answer else ""
+            present = answer is True or answer in ("no-boot", "fresh")
+            listed += _listed(CHAINS[0], pod_bridge) if present else ""
             return SimpleNamespace(exit_status=0, stdout=listed, stderr="")
 
         def abort(self):
@@ -2214,18 +2235,28 @@ def _reads(events, answer):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("capable", "answer", "falls_back", "expected"),
+    ("capable", "answer", "outcome", "expected"),
     [
         # the read's own connection is aborted once it is done: nothing more runs on it
-        (True, True, False, ["apply", "read", "aborted"]),
-        (True, False, True, ["apply", "read", "aborted"]),  # missing after the write: the validator's guard writes them
-        (True, None, False, ["apply", "read", "aborted"]),  # unreadable: fail-open, as the guard
-        (True, "stalled", False, ["apply", "read", "aborted"]),  # bounded, its connection aborted
-        (True, "unopened", False, ["apply"]),  # a dial that never answers: bounded, proceeds
-        (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
-        (True, "no-boot", True, ["apply", "read", "aborted"]),  # live rules, boot copy not in place: the guard writes it
+        (True, True, "executor", ["apply", "read", "aborted"]),
+        # missing after the executor's write: the first confirmed miss refuses before anything on the node changes,
+        # with no second write and read of the validator's own
+        (True, False, "refused", ["apply", "read", "aborted"]),
+        (True, None, "executor", ["apply", "read", "aborted"]),  # unreadable: fail-open, as the guard
+        (True, "stalled", "executor", ["apply", "read", "aborted"]),  # bounded, its connection aborted
+        (True, "unopened", "executor", ["apply"]),  # a dial that never answers: bounded, proceeds
+        # an older executor: the validator writes them on the read's own connection and reads them back, before
+        # anything on the node changes (an edit's park included); a confirmed miss refuses
+        (False, False, "refused", ["write", "read", "aborted"]),
+        (False, True, "validator", ["write", "read", "aborted"]),
+        # live rules, boot copy not in place: refused, as the pre-start guard would
+        (True, "no-boot", "refused", ["apply", "read", "aborted"]),
         # PR review on lio#2544: another create's new bridge, whose apply has not run yet, is that create's to read
-        (True, "fresh", False, ["apply", "read", "aborted"]),
+        (True, "fresh", "executor", ["apply", "read", "aborted"]),
+        # the executor's apply answered False: not applied, so only a clean read lets the create go on
+        ("no-answer", True, "executor", ["apply", "read", "aborted"]),
+        ("no-answer", None, "unread", ["apply", "read", "aborted"]),
+        ("no-answer", "unopened", "unread", ["apply"]),
     ],
     ids=[
         "written-then-present",
@@ -2233,13 +2264,17 @@ def _reads(events, answer):
         "unreadable",
         "stalled-read",
         "unopened-channel",
-        "older-executor",
+        "older-executor-still-missing",
+        "older-executor-written",
         "boot-copy-missing",
         "concurrent-create-bridge",
+        "apply-unanswered-then-present",
+        "apply-unanswered-then-unreadable",
+        "apply-unanswered-then-unopened",
     ],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
-    monkeypatch, capable, answer, falls_back, expected
+    monkeypatch, capable, answer, outcome, expected
 ):
     # PR review: the create has the executor write the rules (synchronously) and reads every rental bridge back, a
     # pod's own included, before anything on the node changes; the read has a deadline
@@ -2249,10 +2284,24 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, capable))
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
+
+    async def write(run):
+        events.append(("write", True))
+        return {}, None
+
+    monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)  # the "write" events prove it is used
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
-    executor_apply = await asyncio.wait_for(call, 5)
-    # 7 Dec 2026: a missed read no longer refuses the create; None hands the rules to the validator's own guard
-    assert (executor_apply is None) == (falls_back or not capable)
+    if outcome == "refused":
+        with pytest.raises(docker_service._RentalEgressRulesMissing):
+            await asyncio.wait_for(call, 5)
+    elif outcome == "unread":
+        with pytest.raises(docker_service.RentalEgressGuardRefused) as refused:
+            await asyncio.wait_for(call, 5)
+        assert docker_service.failure_step_detail(refused.value, "rental_egress") is None
+        assert docker_service.is_host_fault_create_failure("rental_egress", refused.value)
+    else:
+        # None hands the rules to the validator's own pre-start guard
+        assert ((await asyncio.wait_for(call, 5)) is None) == (outcome == "validator")
     assert [e[0] for e in events] == expected
     if capable:
         assert events[0] == ("apply", "miner-hk")
@@ -2367,8 +2416,16 @@ async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_
             await asyncio.wait_for(create(), 5)
     assert [e[0] for e in events] == ["apply", "read"] * 2
     events.clear()
-    await asyncio.wait_for(create(), 5)  # the downgrade: the guard writes them over SSH, as for any older executor
-    assert events == []
+
+    async def write(run):
+        events.append(("write", True))
+        return {}, None
+
+    monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)
+    # the downgrade: the validator writes them over SSH and reads them back, as for any older executor
+    with pytest.raises(ContainerCreateRefused):
+        await asyncio.wait_for(create(), 5)
+    assert [e[0] for e in events] == ["write", "read"]
 
 
 @pytest.mark.asyncio
