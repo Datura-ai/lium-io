@@ -11674,7 +11674,8 @@ class DockerService:
                 )
                 if isinstance(exc, asyncssh.ConnectionLost):
                     return CustomBuildOutcome(False, "build_ssh_lost", CUSTOM_BUILD_SSH_LOST_REASON)
-                return CustomBuildOutcome(False, "docker_build", "build command could not be run on the executor")
+                # the build never started, so the renter's Dockerfile is not the cause: docker_build would tell them so
+                return CustomBuildOutcome(False, "build_exec", "build command could not be run on the executor")
             if not ok:
                 # A build that printed "process timed out" and failed carries BUILD_FAILED_RC= too;
                 # only the streamer's bare sentinel is a timeout.

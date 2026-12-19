@@ -707,6 +707,25 @@ async def test_A6b_a_lost_node_connection_mid_build_says_so(svc, monkeypatch):
     assert (ok, step, tail) == (False, "build_ssh_lost", "the connection to the node was lost during the build; please retry")
 
 
+@pytest.mark.asyncio
+async def test_A6c_a_build_command_the_node_could_not_run_is_not_the_dockerfile(svc, monkeypatch):
+    """The build never ran, so the renter's Dockerfile is not the cause: its own step, not docker_build."""
+
+    async def _esl(**kwargs):
+        if "docker build" in kwargs.get("command", ""):
+            raise OSError("exec failed")
+        return (True, "")
+
+    monkeypatch.setattr(svc, "execute_and_stream_logs", _esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+
+    payload = _base_payload(dockerfile_content="FROM alpine\n")
+    ok, step, tail = await svc._custom_build_image(
+        ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+    assert (ok, step, tail) == (False, "build_exec", "build command could not be run on the executor")
+
+
 # ------------------------------------------------------------------
 # A.13 — egress firewall failure → build_egress_setup, NO build attempted
 # ------------------------------------------------------------------
