@@ -733,6 +733,26 @@ async def test_a_reanchor_on_a_failed_cycle_rewrites_the_proof_for_the_cards_it_
 
 
 @pytest.mark.asyncio
+async def test_the_index_builds_pass_mark_holds_only_the_cards_the_record_anchored_at_the_build():
+    service = _redis_service()
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 5, "uuids": "gpu-001,gpu-002"}))
+    assert await service.backfill_gpu_anchor_holders()
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    # a failed cycle inside the build mark's TTL re-anchors onto a card the record never had
+    await service.set_verified_job_info(
+        "hk",
+        EXECUTOR,
+        prev_info={**record, "uuids": ""},
+        success=False,
+        uuids="gpu-001,gpu-003",
+        holders_seen={"gpu-003": None},
+    )
+    mark = (await service.redis.get(gpu_identity_pass_key(f"hk:{EXECUTOR}"))).decode()
+    assert holder_still_held(f"hk:{EXECUTOR}", mark, f"hk:{OTHER}", "gpu-001", None, None)
+    assert not holder_still_held(f"hk:{EXECUTOR}", mark, f"hk:{OTHER}", "gpu-003", None, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["unattested", "expired", "contradicted"])
 async def test_a_pass_that_cannot_attest_an_anchored_card_keeps_its_last_proof_until_that_proof_expires(case):
     service = _redis_service()
