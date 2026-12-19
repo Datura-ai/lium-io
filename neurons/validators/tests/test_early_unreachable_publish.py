@@ -377,3 +377,15 @@ async def test_the_early_publish_runs_off_the_miner_jobs_path():
     [running] = wave.early_publishes
     await wave.collect_results({}, BATCH)
     assert running.cancelled() and not wave.early_publishes
+
+
+def test_dah8541_a_list_holding_only_a_hold_taken_once_free_is_not_published_early():
+    """Review: a node rented mid-cycle sent only the marked entry; published early, it replaced the stored holds
+    before the cycle-end silencer could keep them."""
+    marked = {"reason_code": "VERIFICATION_FAILED", "applies_when_free": True}
+    tally = RunningOutageTally(BATCH)
+    deferred, failing = _result([marked]), _result([SSH])
+
+    published = tally.add([deferred, failing] + [_result([], passed=True) for _ in range(8)])
+
+    assert published == [failing]

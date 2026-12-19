@@ -402,6 +402,12 @@ def _checked_and_unreachable(
     return checked_results, unreachable_results
 
 
+def _has_a_finding(errors: list[dict] | None) -> bool:
+    """An entry the node takes only once free is no finding of this cycle: a list of only those must never replace the
+    stored list (DAH-8541)."""
+    return any(error.get(APPLIES_WHEN_FREE) is not True for error in errors or [])
+
+
 def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) -> int:
     """Report nothing about reachability when the cycle looks like our own outage.
 
@@ -418,9 +424,7 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
         own_fault_entries = [
             error for error in result.availability_errors or [] if _is_the_nodes_own_fault(error)
         ]
-        # an entry the node takes only once free is no finding of this cycle: alone it must not replace the stored list
-        found = any(error.get(APPLIES_WHEN_FREE) is not True for error in own_fault_entries)
-        result.availability_errors = own_fault_entries if found else None
+        result.availability_errors = own_fault_entries if _has_a_finding(own_fault_entries) else None
     return len(checked_results)
 
 
@@ -464,7 +468,7 @@ class RunningOutageTally:
         return [
             result
             for result in checked
-            if result.availability_errors
+            if _has_a_finding(result.availability_errors)
             and not result.is_successful
             and not result.is_rented
             and str(result.executor_info.uuid).lower() not in self.rented_executor_ids
