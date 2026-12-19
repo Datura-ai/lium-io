@@ -19,7 +19,7 @@ from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExpectedImageSnapshot
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationService
-from services.redis_service import RedisService
+from services.redis_service import ReadChanged, RedisService
 from services.verifyx_validation_service import VerifyXValidationService
 
 from core.config import settings
@@ -43,6 +43,7 @@ from .messages import (
     CYCLE_END_READ_REASONS,
     REASON_CODE_DOCS_URL,
     ZEROED_BEFORE_THE_BUDGET_STOP,
+    GpuAttestationIdentityMessages,
     GpuLossHoldMessages,
     PostRentalGpuRecheckMessages,
     TenantEnforcementMessages,
@@ -185,8 +186,9 @@ def run_error_failure(
     if has_reached_the_node and _is_ssh_transport_failure(error):
         event = _transport_unreachable_event(executor_uuid=executor_info.uuid, error=error)
         failure_reason_code = event.reason_code
-    elif isinstance(error, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
-        # DAH-5805: the validator's own Redis ended the run; the cycle withholds it instead of scoring 0
+    elif isinstance(error, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, ReadChanged)):
+        # the validator's own Redis ended the run, also a watched write whose keys kept changing
+        # past its retries; the cycle withholds it instead of scoring 0
         failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
     log_text = _m(
         "Pipeline validation error",
@@ -312,6 +314,7 @@ def with_gpu_loss_wait(
     # failed already reported the GPU loss with its result
     if not (
         GpuLossHoldMessages.CLEAN_AGAIN.reason in reasons
+        and events[-1].reason_code != GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason
         and PostRentalGpuRecheckMessages.PASSED.reason not in reasons
         and not any(error.get("reason_code") == AvailabilityErrorCode.GPU_LOST for error in errors or [])
     ):

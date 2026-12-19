@@ -389,8 +389,31 @@ class Context(BaseModel):
     # path only; the backend lifts a hold such a check left on a rented node only when that check is listed here.
     idle_checks_passed: tuple[str, ...] = ()
     # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
-    # makes this cycle's set the anchor.
+    # makes this cycle's set the anchor, only once both identity checks below cleared it.
     gpu_reanchor: bool = False
+    # Set on their pass by GpuAttestationIdentityCheck and HardwareIdentityCheck when this cycle re-anchors: a cycle
+    # that stops before either, or fails either, keeps the old anchor.
+    gpu_reanchor_identity_cleared: bool = False
+    gpu_reanchor_hardware_cleared: bool = False
+    # Set by GpuAttestationIdentityCheck's refusal, which also turns gpu_reanchor off, and by its shadow card hold: the
+    # scraped set is not published to the backend, in every mode and whether or not the cycle passes.
+    gpu_set_refused: bool = False
+    # GPU UUID -> the record whose anchor held it when GpuAttestationIdentityCheck read it (None: no holder); an anchor
+    # write keeps the old anchor when a holder changed since (another node took the card in the same cycle). Set only
+    # by that check's pass with its reads finished; None (no such pass this cycle) sets no first anchor, renews no hold
+    gpu_anchor_holders_seen: dict[str, str | None] | None = None
+    # GPU UUID -> the identity that check's pass attested under it, cards with a pin finding left out: the anchor write
+    # keeps it as the holder's proof
+    gpu_attested_identities: dict[str, str] | None = None
+    # GPU UUID -> every identity that check verified, pin findings included: what the anchor write compares a claim on
+    # another hotkey's card with, the same comparison as the check's own hold test
+    gpu_claimed_identities: dict[str, str] | None = None
+    # per-card identity pin key -> [its value as that check's pass read it, the value to write]: committed only by a
+    # passing anchor write, in its transaction, and only while each key still holds what was read
+    gpu_identity_pins: dict[str, list] | None = None
+    # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
+    # so every copy of this cycle's context (they share the dict) reads it
+    gpu_cards_judged: dict[str, str | dict[str, str | None]] = Field(default_factory=dict)
     # DAH-7595: with gpu_reanchor, when no card of the anchored set stayed: the anchor it replaced and this cycle's scrape
     # list the check accepted in its place ({"previous": [...], "current": [...]})
     gpu_set_moved: dict[str, list[str]] | None = None
@@ -1057,12 +1080,16 @@ class Pipeline:
             # reported, but not one of the run's events: the verdict and its publication read the last of those
             await self.sink.emit(res.event)
             # except an availability error it holds (a confirmed miss a run that ended early never re-read): the run
-            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run whose
-            # own end already decides what is published (hidden at once, or the stored list kept) is left as it is.
+            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run hidden
+            # at once or that lost the transport is left as it is; a partial report (the stored list kept) carries it,
+            # since the backend replaces only the reason codes such a report carries
             if (
                 res.event.is_availability_error
                 and all(e.reason_code != res.event.reason_code for e in events)
-                and not _ending_decides_publication(passed, events)
+                and (
+                    not _ending_decides_publication(passed, events)
+                    or events[-1].reason_code in REASONS_THAT_KEEP_STORED
+                )
             ):
                 events.insert(max(len(events) - 1, 0), res.event)
         return passed, events, end_ctx

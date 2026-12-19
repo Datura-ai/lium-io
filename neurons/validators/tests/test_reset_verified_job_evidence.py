@@ -72,7 +72,7 @@ async def test_an_idle_only_reset_travels_as_its_own_field_not_in_the_evidence(c
     assert kwargs["unrented_only"] is unrented_only
 
     service = object.__new__(RedisService)
-    service.hset, service.publish = AsyncMock(), AsyncMock()
+    service._write_record, service.publish = AsyncMock(), AsyncMock()
     await RedisService.clear_verified_job_info(service, "miner-hotkey", "executor-123", **{
         k: kwargs[k] for k in ("prev_info", "reason", "evidence", "unrented_only")
     })
