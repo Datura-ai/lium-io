@@ -665,3 +665,72 @@ async def test_a_cancelled_all_cards_run_kills_the_remote_matmuls_and_stays_canc
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(kills) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cards", [1, 2])
+@pytest.mark.parametrize("failure", ["cipher", "evaluator"])
+async def test_only_local_failure_has_no_verdict(svc, monkeypatch, cards, failure):
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    if failure == "cipher":
+        svc.wrapper.getCipherText.return_value = ""
+    else:
+        monkeypatch.setattr(svc, "evaluate_matmul_output", MagicMock(side_effect=RuntimeError()))
+    result = await svc.validate_gpu_model_and_process_job(_ssh(cards), _executor(), {}, _spec(cards))
+    assert not result.success and result.validator_local_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [None, SimpleNamespace(), ConnectionError(), TimeoutError()])
+async def test_transport_failure_never_counts_as_local(svc, monkeypatch, answer):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    run = AsyncMock(side_effect=answer) if isinstance(answer, Exception) else AsyncMock(return_value=answer)
+    result = await svc.validate_gpu_model_and_process_job(SimpleNamespace(run=run), _executor(), {}, _spec(1))
+    assert not result.success and not result.validator_local_error
+
+
+@pytest.mark.parametrize("other", ["wrong_answer", "timeout", "timeout_after_retry", "ssh_error", "empty_output", "clock"])
+def test_independent_failure_wins_over_validator_error(svc, monkeypatch, other):
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    cards = [{"ok": False, "reason": "validator_error"}, {"ok": other == "clock", "reason": other}]
+    probe = mvs.AllCardsProbe(False, "failed", 100, other == "clock", cards)
+    result = svc.all_cards_failure(probe)
+    assert not result.success and not result.validator_local_error
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
+    assert svc.all_cards_failure(probe) is None
+
+
+@pytest.mark.asyncio
+async def test_local_failure_on_retry_keeps_first_timeout(svc, monkeypatch):
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    ssh, _ = _ssh_scripted({0: ["timeout", ANSWER]})
+    monkeypatch.setattr(svc, "evaluate_matmul_output", MagicMock(side_effect=RuntimeError()))
+    probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(2))
+    assert not probe.validator_local_error
+    assert any(card["reason"] == "timeout" for card in probe.per_card)
+
+
+@pytest.mark.asyncio
+async def test_validator_payload_construction_failure(svc, monkeypatch):
+    monkeypatch.setattr(mvs.executor_payload, "run_once", MagicMock(side_effect=RuntimeError()))
+    result = await svc.validate_gpu_model_and_process_job(_ssh(1), _executor(), {}, _spec(1))
+    assert not result.success and result.validator_local_error
+
+
+@pytest.mark.asyncio
+async def test_invalid_host_spec_is_not_a_validator_fault(svc):
+    spec = _spec(1)
+    spec["gpu"]["details"][0]["uuid"] = None
+    result = await svc.validate_gpu_model_and_process_job(_ssh(1), _executor(), {}, spec)
+    assert not result.success and not result.validator_local_error
+
+
+@pytest.mark.asyncio
+async def test_local_card_fault_in_shadow_does_not_change_primary(svc, monkeypatch):
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
+    svc.wrapper.getCipherText.side_effect = ["", "valid"]
+    monkeypatch.setattr(svc, "evaluate_matmul_output", MagicMock(return_value=mvs.ValidationResult(success=True)))
+    result = await svc.validate_gpu_model_and_process_job(_ssh(2), _executor(), {}, _spec(2))
+    assert result.success and not result.validator_local_error

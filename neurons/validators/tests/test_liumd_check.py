@@ -349,6 +349,42 @@ async def _no_skip(ctx) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cards", [True, False])
+async def test_enforced_local_cipher_failure_keeps_stored(monkeypatch, cards):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", cards)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip, raising=False)
+    validation = _matmul_validation()
+    if cards:
+        validation.prepare_all_cards.return_value = liumd.AllCardsProbe(False, "cipher", 0, False, [], cipher_failed=True)
+    else:
+        validation.prepare_matmul_challenge.return_value.params.cipher_text = ""
+    result = await LiumdVerifyCheck(mode="enforce").run(_context(validation=validation))
+    assert not result.passed and result.event.reason_code == "GPU_VERIFY_NOT_RUN_ON_VALIDATOR"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary", ["wrong", "missing", "ok"])
+async def test_local_card_failure_cannot_mask_primary_failure(monkeypatch, primary):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip, raising=False)
+    validation = _matmul_validation(_two_cards())
+    local = liumd.ValidationResult(success=False, validator_local_error=True)
+    validation.all_cards_failure.return_value = local
+    judged = liumd.ValidationResult(success=primary == "ok")
+    validation.judge_primary.return_value = judged
+    step = _step(stdout="" if primary == "missing" else "answer")
+    client = _StubClient([_cards_answer, lambda intent: _answer(intent, {"matmul": step})])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
+    result = await check.run(_context(validation=validation))
+    if primary == "missing":
+        assert not result.passed and result.event.reason_code == liumd.Msg.ENFORCE_FAILED.reason
+    else:
+        assert result.updates["state"].liumd_matmul is (local if primary == "ok" else judged)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("enforced", [False, True])
 async def test_an_unbuildable_cards_plan_fails_only_under_allcards_enforcement(monkeypatch, enforced):
     # the SSH path's rule: an unprobeable claim is a shadow verdict until all-cards enforcement is on

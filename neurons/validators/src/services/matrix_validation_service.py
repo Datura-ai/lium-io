@@ -217,6 +217,8 @@ class ValidationResult:
     # card by card (checks/capability.py `judge_all_cards`), DAH-6332 reads its `wrong_answer`, and its `card_refused`
     # (enforced or not) revokes the rental probe pass.
     all_cards: "AllCardsProbe | None" = None
+    # Unlike validator_error, excludes transport failures and missing executor output.
+    validator_local_error: bool = False
 
     def __bool__(self) -> bool:
         """Allow using ValidationResult in boolean context for backward compatibility."""
@@ -240,6 +242,17 @@ class AllCardsProbe:
     per_card: list[dict]
     # the SSH connection to the node was closed when the run ended (not just one card's channel)
     connection_closed: bool = False
+    cipher_failed: bool = False
+
+    @property
+    def validator_local_error(self) -> bool:
+        """Only our cipher or evaluation failed. Any independent verdict takes precedence."""
+        if self.passed or self.over_wall_clock:
+            return False
+        if not self.per_card:
+            return self.cipher_failed
+        failures = [c for c in self.per_card if not c.get("ok")]
+        return bool(failures) and all(c.get("reason") == "validator_error" for c in failures)
 
     @property
     def wrong_answer(self) -> bool:
@@ -304,10 +317,15 @@ class AllCardsPlan:
 _NOT_THE_NODES_REFUSAL = frozenset({"timeout", "timeout_after_retry", "validator_error"})
 
 
-def _not_probed(reason: str) -> AllCardsProbe:
+def _not_probed(reason: str, *, cipher_failed: bool = False) -> AllCardsProbe:
     # a multi-card claim the probe could not run: no card proven, so not a pass
     return AllCardsProbe(
-        passed=False, failure_reason=f"not probed: {reason}", elapsed_seconds=0.0, over_wall_clock=False, per_card=[]
+        passed=False,
+        failure_reason=f"not probed: {reason}",
+        elapsed_seconds=0.0,
+        over_wall_clock=False,
+        per_card=[],
+        cipher_failed=cipher_failed,
     )
 
 
@@ -442,7 +460,7 @@ class ValidationService:
                         extra=get_extra_info(default_extra),
                     )
                 )
-                return _not_probed("cipher text generation failed (native error)")
+                return _not_probed("cipher text generation failed (native error)", cipher_failed=True)
             challenges.append(challenge)
         return AllCardsPlan(gpu_model, sized_vram_mb, card_uuids, challenges)
 
@@ -544,9 +562,18 @@ class ValidationService:
         all_cards: AllCardsProbe | None = None,
     ) -> ValidationResult:
         """Judge the primary card's raw output; both transports use this and only this."""
-        judged = self.evaluate_matmul_output(
-            challenge, stdout=(stdout or "").strip(), stderr=(stderr or "").strip()
-        )
+        stdout, stderr = (stdout or "").strip(), (stderr or "").strip()
+        try:
+            judged = self.evaluate_matmul_output(challenge, stdout=stdout, stderr=stderr)
+        except Exception:
+            # Malformed executor answers are returned as failed judgements by the evaluator.
+            logger.exception("Primary matmul evaluator raised")
+            return ValidationResult(
+                success=False,
+                validator_error=True,
+                validator_local_error=bool(stdout),
+                error_message="Matmul evaluator failed",
+            )
         judged.elapsed_seconds = elapsed_seconds
         judged.elapsed_source = elapsed_source
         if all_cards is not None:
@@ -567,6 +594,7 @@ class ValidationService:
             return ValidationResult(
                 success=False,
                 error_message=f"{ALL_CARDS_FAILED_ERROR_PREFIX}: {all_cards.failure_reason}",
+                validator_local_error=all_cards.validator_local_error,
                 all_cards=all_cards,
             )
         return None
@@ -585,6 +613,7 @@ class ValidationService:
         )
         gpu_count = len(plan.card_uuids)
         wall_clock_threshold, model_wall_clock_threshold = allcards_wall_clock_thresholds(plan)
+        first_attempt = None
         timed_out = any(outcome["reason"] == "timeout" for outcome in per_card)
         slow = elapsed > wall_clock_threshold and all(outcome["ok"] for outcome in per_card)
         if (
@@ -594,9 +623,10 @@ class ValidationService:
                 ssh_client, run_tag, {**default_extra, "retry": "all_cards"}
             )
         ):
+            first_attempt = self.judge_all_cards(plan, per_card, elapsed)
             retry_plan = self.prepare_all_cards(machine_spec, default_extra)
             if isinstance(retry_plan, AllCardsProbe):
-                return retry_plan
+                return first_attempt if retry_plan.validator_local_error else retry_plan
             if retry_plan is None:
                 return _not_probed("all-cards plan disappeared on retry")
             run_tag = executor_payload.new_run_tag()
@@ -630,6 +660,9 @@ class ValidationService:
         probe.connection_closed = bool(callable(is_closed) and is_closed())
         if any(self._leaves_matmul_running(outcome) for outcome in per_card):
             await self._kill_remote_matmul(ssh_client, run_tag, log_extra)
+        # A broken validator on retry cannot erase the original timeout or wall-clock verdict.
+        if first_attempt is not None and probe.validator_local_error:
+            return first_attempt
         return probe
 
     async def _run_all_cards(
@@ -1026,7 +1059,6 @@ class ValidationService:
         # by concurrent validations across the `await` below. Freed in `finally`.
         challenge = None
         try:
-            run_tag = executor_payload.new_run_tag()
             challenge = self.prepare_matmul_challenge(
                 machine_spec, default_extra, vram_budget_mb, gpu_uuid=gpu_uuid
             )
@@ -1044,13 +1076,24 @@ class ValidationService:
                     expected_uuid=verifier_params.uuid,
                     error_message=error_msg,
                     validator_error=True,
+                    validator_local_error=True,
                 )
 
             # gpu_uuid comes from host-reported specs, so it is quoted
             env = f"CUDA_VISIBLE_DEVICES={shlex.quote(gpu_uuid)} " if gpu_uuid is not None else ""
-            command = executor_payload.run_once(
-                "matrix", executor_payload.MATRIX, f"{verifier_params}", env=env, tag=run_tag
-            )
+            try:
+                run_tag = executor_payload.new_run_tag()
+                command = executor_payload.run_once(
+                    "matrix", executor_payload.MATRIX, f"{verifier_params}", env=env, tag=run_tag
+                )
+            except Exception:
+                logger.exception("Could not build the validator matmul command")
+                return ValidationResult(
+                    success=False,
+                    validator_error=True,
+                    validator_local_error=True,
+                    error_message="Could not build matmul command",
+                )
 
             logger.info(_m("Matrix Multiplication Python Script Command", extra=get_extra_info(log_extra)))
 
