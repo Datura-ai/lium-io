@@ -360,9 +360,12 @@ _LAUNCH_LOCK_HELD = 75
 
 
 def _operation_lock(operation_id: UUID) -> str:
-    """Shell that takes the operation's lock on fd 9 or exits 75. The launched wrapper inherits fd 9, so the job
-    itself holds the lock until it ends, whatever happens to the connection that started it. The lock file is never
-    unlinked: a second launch could otherwise lock a new inode while the first still holds the old one."""
+    """Shell that takes the operation's lock on fd 9 or exits 75. The launched wrapper inherits fd 9 and holds the lock
+    until its runner returns, whatever happens to the connection that started it. With "detach" the runner returns
+    right after the helper starts (storage_runner.py), so from then on the lock is free and only the launch's state
+    re-read (RUNNING, not what the dispatcher saw) refuses a second launch: the re-read is not redundant with the
+    lock. The lock file is never unlinked: a second launch could otherwise lock a new inode while the first still holds
+    the old one."""
     lock = shlex.quote(str(REMOTE_OPERATION_DIRECTORY / f"{operation_id}.lock"))
     return f"( umask 077; : >> {lock} ) && exec 9>>{lock} || exit 1; flock -n 9 || exit {_LAUNCH_LOCK_HELD}; "
 
@@ -485,7 +488,8 @@ async def start_storage_operation(
         volume_marker = f"printf '%s\\n' {shlex.quote(str(volume))} > {shlex.quote(str(files.volume))} || exit 1; " if volume else ""
         launcher = (
             # one step on the node: the lock, the re-read and the cleanup of an earlier dead attempt happen only
-            # while no live launch of this operation holds the lock, and the wrapper started below keeps holding it
+            # while no live launch of this operation holds the lock. The wrapper started below holds it until its
+            # runner returns (right after the helper starts, with detach); after that the re-read is the guard
             f"{_operation_lock(operation_id)}"
             f's=$({_operation_state_command(files)}); [ "$s" = {shlex.quote(observed_state)} ] || exit {_LAUNCH_LOCK_HELD}; '
             f"{_remove_operation_artifacts_command(files) + '; ' if remove_artifacts else ''}"
@@ -503,6 +507,10 @@ async def start_storage_operation(
         if launched.exit_status == _LAUNCH_LOCK_HELD:
             # another launch of this operation is live or changed its state first: it owns the operation, and this
             # launch stopped before starting anything from its own staging directory
+            logger.info(
+                "Storage operation %s: launch stood down (lock held or state changed from %s)",
+                operation_id, observed_state,
+            )
             await ssh_client.run(f"rm -rf -- {shlex.quote(stage_dir)}", check=False)
             return files
         if launched.exit_status != 0:

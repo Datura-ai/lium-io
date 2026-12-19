@@ -783,6 +783,38 @@ def test_a_second_launch_refuses_while_the_first_runs_even_from_a_dispatcher_tha
     assert runs.read_text() == "run\n" and _lock_is_free(node)
 
 
+def test_a_launch_that_finds_the_state_changed_under_a_free_lock_stands_down_without_removing_the_helper(
+    node: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio as aio
+
+    # a detached first run: its runner has returned (lock free) and its helper is RUNNING, but this dispatcher read
+    # the state before that and saw STARTING
+    runs, docker_calls = node / "runs", node / "docker_calls"
+    _runner(node, f"open({str(runs)!r}, 'a').write('run\\n')\n")
+    docker = node / "docker"
+    docker.write_text(f"#!/bin/sh\necho \"$@\" >> {docker_calls}\n")
+    docker.chmod(0o755)
+    for name, value in (("_operation_state", "STARTING"), ("_runner_alive", False), ("_remote_file_exists", False)):
+        monkeypatch.setattr(storage_operations, name, AsyncMock(return_value=value))
+    monkeypatch.setattr(storage_operations, "_operation_state_command", lambda files: "echo RUNNING")
+
+    async def run(command: str, check: bool = False, input: str | None = None) -> SimpleNamespace:
+        done = subprocess.run(["sh", "-c", command.replace("/usr/bin/docker", str(docker))],
+                              input=input, capture_output=True, text=True)
+        return SimpleNamespace(exit_status=done.returncode, stdout=done.stdout, stderr=done.stderr)
+
+    assert _lock_is_free(node)
+    files = aio.run(storage_operations.start_storage_operation(
+        _node_client(run), sys.executable, OPERATION_ID, {"engine": "restic"}, retain_terminal_artifacts=False
+    ))
+    assert files == storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+    storage_operations.report_launch_failure.assert_not_awaited()
+    assert not docker_calls.exists()  # the running helper was never removed
+    assert not runs.exists() and _staged(node) == []  # no second run, its own staging removed
+    assert _lock_is_free(node)
+
+
 def test_a_launch_whose_exit_status_never_arrives_leaves_the_started_run_its_staging(node: Path) -> None:
     import asyncio as aio
 
