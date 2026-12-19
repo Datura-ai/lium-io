@@ -39,7 +39,7 @@ from services.redis_service import (
     last_scored_result_key,
     last_scored_result_vouch_key,
 )
-from services.task.availability import AvailabilityErrorCode, _is_the_nodes_own_fault
+from services.task.availability import APPLIES_WHEN_FREE, AvailabilityErrorCode, _is_the_nodes_own_fault
 from services.task.checks.rental_owner import listed_under_another_miner, rental_owned_by
 from services.task.checks.executor_image import observed_executor_digest
 from services.task.messages import (
@@ -675,7 +675,11 @@ def _rental_change(
     if result.validation_event and _is_the_nodes_own_fault(result.validation_event.model_dump()):
         return None
     # an earlier check's finding (a GPU fault) hides the node and must be published
-    if any(error.get("reason_code") != reason for error in result.availability_errors or []):
+    # an entry the node takes only once free (DAH-8541) is no finding of this cycle
+    if any(
+        error.get("reason_code") != reason and error.get(APPLIES_WHEN_FREE) is not True
+        for error in result.availability_errors or []
+    ):
         return None
     before, after = node_rentals(at_start, miner_hotkey, result), node_rentals(at_end, miner_hotkey, result)
     return None if before == after else (before, after)

@@ -119,6 +119,11 @@ NODE_GPU_FAULT_CODES = frozenset(
 )
 
 
+# DAH-8541: an entry the node takes once free (the driver hold of a rented node below the floor). The backend's listing
+# and rent guard skip it while a pod holds the node, so the node is held the moment its last rental ends.
+APPLIES_WHEN_FREE = "applies_when_free"
+
+
 def _is_the_nodes_own_fault(error: dict[str, Any]) -> bool:
     """A lost or broken GPU, or a node that declares fewer ports than it needs (DAH-3698).
 
@@ -413,7 +418,9 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
         own_fault_entries = [
             error for error in result.availability_errors or [] if _is_the_nodes_own_fault(error)
         ]
-        result.availability_errors = own_fault_entries or None
+        # an entry the node takes only once free is no finding of this cycle: alone it must not replace the stored list
+        found = any(error.get(APPLIES_WHEN_FREE) is not True for error in own_fault_entries)
+        result.availability_errors = own_fault_entries if found else None
     return len(checked_results)
 
 
