@@ -418,7 +418,9 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
         own_fault_entries = [
             error for error in result.availability_errors or [] if _is_the_nodes_own_fault(error)
         ]
-        result.availability_errors = own_fault_entries or None
+        # an entry the node takes only once free is no finding of this cycle: alone it must not replace the stored list
+        found = any(error.get(APPLIES_WHEN_FREE) is not True for error in own_fault_entries)
+        result.availability_errors = own_fault_entries if found else None
     return len(checked_results)
 
 
