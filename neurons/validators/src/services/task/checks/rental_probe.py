@@ -41,7 +41,7 @@ from services.redis_service import (
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
 from ...node_host import node_ssh_connect, open_public_connection
-from ..availability import APPLIES_WHEN_FREE, failed_check_event
+from ..availability import APPLIES_WHEN_FREE, availability_errors, failed_check_event
 from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, NO_TASK_TIME_REASONS, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
 from ..messages import render_message
@@ -855,7 +855,7 @@ def with_the_hold_when_free(ctx: Context, checks: list, errors: list[dict] | Non
     if not (rented and rented.pods) or not branch_floor_hold_started() or not (minimum := driver_below_minimum(driver)):
         return errors
     event = _driver_below_minimum_event(ctx, driver, minimum)
-    hold = failed_check_event(False, [event]).model_dump(mode="json")
+    hold = availability_errors([failed_check_event(False, [event])])[0].model_dump(mode="json")
     # the probe event a free node gets is never sent for a rented one: the entry carries its version and fix
     hold["what_we_saw"] |= {"driver": driver, "required": minimum}
     hold["remediation"] = event.remediation
