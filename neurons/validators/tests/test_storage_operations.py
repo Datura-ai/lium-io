@@ -162,7 +162,8 @@ async def test_redispatch_keeps_a_running_helper_and_relaunches_a_finished_one(
                 {"engine": "restic"},
                 retain_terminal_artifacts=False,
             )
-    assert (f"rm -f -- {HELPER}" in docker_log.read_text().splitlines()) is not running
+    # nothing is removed before the launch: the finished helper is removed only by the launch itself, under its lock
+    assert f"rm -f -- {HELPER}" not in docker_log.read_text().splitlines()
     assert killed.await_count == ("137" in helper_state)
 
 
@@ -753,3 +754,86 @@ def test_a_bootstrap_wait_on_a_cancelled_operation_ends_cancelled_not_failed(
 
     with pytest.raises(storage_operations.StorageOperationCancelled):
         aio.run(bootstrap())
+
+
+def _lock_is_free(node: Path) -> bool:
+    return subprocess.run(["flock", "-n", str(node / f"{OPERATION_ID}.lock"), "true"]).returncode == 0
+
+
+def test_a_second_launch_refuses_while_the_first_runs_even_from_a_dispatcher_that_lost_sight_of_it(
+    node: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs, release = node / "runs", node / "release"
+    _runner(node, f"import pathlib, time\nwhile not pathlib.Path({str(release)!r}).exists(): time.sleep(0.05)\n"
+                  f"open({str(runs)!r}, 'a').write('run\\n')\n")
+    files = _dispatch()
+    _wait_for(Path(str(files.pid)))
+    assert not _lock_is_free(node)  # the running job holds its own lock; no dispatcher connection is involved
+
+    # a dispatcher whose every check, including the re-read inside the launch, says nothing has started
+    for name, value in (("_operation_state", "STARTING"), ("_runner_alive", False), ("_remote_file_exists", False)):
+        monkeypatch.setattr(storage_operations, name, AsyncMock(return_value=value))
+    monkeypatch.setattr(storage_operations, "_operation_state_command", lambda files: "echo STARTING")
+    assert _dispatch() == files
+    storage_operations.report_launch_failure.assert_not_awaited()
+    assert Path(str(files.pid)).exists() and len(_staged(node)) == 1  # the first run's files and staging stay
+
+    release.touch()
+    _wait_for(Path(str(files.pid)), gone=True)
+    assert runs.read_text() == "run\n" and _lock_is_free(node)
+
+
+def test_a_launch_that_finds_the_state_changed_under_a_free_lock_stands_down_without_removing_the_helper(
+    node: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio as aio
+
+    # a detached first run: its runner has returned (lock free) and its helper is RUNNING, but this dispatcher read
+    # the state before that and saw STARTING
+    runs, docker_calls = node / "runs", node / "docker_calls"
+    _runner(node, f"open({str(runs)!r}, 'a').write('run\\n')\n")
+    docker = node / "docker"
+    docker.write_text(f"#!/bin/sh\necho \"$@\" >> {docker_calls}\n")
+    docker.chmod(0o755)
+    for name, value in (("_operation_state", "STARTING"), ("_runner_alive", False), ("_remote_file_exists", False)):
+        monkeypatch.setattr(storage_operations, name, AsyncMock(return_value=value))
+    monkeypatch.setattr(storage_operations, "_operation_state_command", lambda files: "echo RUNNING")
+
+    async def run(command: str, check: bool = False, input: str | None = None) -> SimpleNamespace:
+        done = subprocess.run(["sh", "-c", command.replace("/usr/bin/docker", str(docker))],
+                              input=input, capture_output=True, text=True)
+        return SimpleNamespace(exit_status=done.returncode, stdout=done.stdout, stderr=done.stderr)
+
+    assert _lock_is_free(node)
+    files = aio.run(storage_operations.start_storage_operation(
+        _node_client(run), sys.executable, OPERATION_ID, {"engine": "restic"}, retain_terminal_artifacts=False
+    ))
+    assert files == storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+    storage_operations.report_launch_failure.assert_not_awaited()
+    assert not docker_calls.exists()  # the running helper was never removed
+    assert not runs.exists() and _staged(node) == []  # no second run, its own staging removed
+    assert _lock_is_free(node)
+
+
+def test_a_launch_whose_exit_status_never_arrives_leaves_the_started_run_its_staging(node: Path) -> None:
+    import asyncio as aio
+
+    release = node / "release"
+    _runner(node, f"import pathlib, time\nwhile not pathlib.Path({str(release)!r}).exists(): time.sleep(0.05)\n")
+
+    async def run(command: str, check: bool = False, input: str | None = None) -> SimpleNamespace:
+        result = await _run_locally(command, check, input)
+        if "IFS= read -r S" in command:
+            return SimpleNamespace(exit_status=None, stdout="", stderr="")  # the connection closed first
+        return result
+
+    with pytest.raises(storage_operations.StorageOperationLaunchError):
+        aio.run(storage_operations.start_storage_operation(
+            _node_client(run), sys.executable, OPERATION_ID, {"engine": "restic"}, retain_terminal_artifacts=False
+        ))
+    files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+    _wait_for(Path(str(files.pid)))
+    assert len(_staged(node)) == 1 and not _lock_is_free(node)
+    release.touch()
+    _wait_for(Path(str(files.pid)), gone=True)
+    assert _staged(node) == [] and _lock_is_free(node)
