@@ -4219,10 +4219,18 @@ async def _run_closing_channel_on_timeout(
     try:
         async with asyncio.timeout(timeout):
             process = await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        # Shield leaves the open running when its caller exits. Close any late answer.
+        opening.add_done_callback(_close_process_opened_late)
+        raise
     except TimeoutError:
         # a cancelled open whose answer comes late leaves its session taken: never cancel it;
         # give it one more timeout to answer and close, else close it whenever it answers
-        done, _ = await asyncio.wait({opening}, timeout=timeout)
+        try:
+            done, _ = await asyncio.wait({opening}, timeout=timeout)
+        except asyncio.CancelledError:
+            opening.add_done_callback(_close_process_opened_late)
+            raise
         if not done:
             opening.add_done_callback(_close_process_opened_late)
             raise ChannelOpenUnanswered(
@@ -4234,6 +4242,10 @@ async def _run_closing_channel_on_timeout(
     try:
         async with asyncio.timeout(timeout):
             return await process.wait()
+    except asyncio.CancelledError:
+        # an abandoned command's open channel keeps the host's only session (MaxSessions=1)
+        process.close()
+        raise
     except TimeoutError:
         await _close_channel_within(process, timeout)
         raise
