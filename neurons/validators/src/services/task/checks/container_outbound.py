@@ -162,12 +162,6 @@ class ContainerOutboundCheck:
             return self._result(ctx, Msg.SKIPPED, {"reason": "NO_OUTBOUND_INTERNET_CHECK_ENABLED is off"})
         networks = probed_networks(ctx)
         rental = rental_of_this_node(ctx)
-        if networks == [RENTAL_NETWORK_NAME] and rental is not None and rental.pods:
-            # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
-            # the pod's network, so a reading here would judge a renter's node on a network the renter does not use
-            pods = {p.pod_id: p.status for p in rental.pods}
-            return self._result(ctx, Msg.UNMEASURED, {"no_verdict": f"the rental's pods run on no network yet: {pods}"})
-        timeout = command_timeout_seconds(len(networks))
         key = f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         state = await self._load(ctx, key)
         now = time.time()
@@ -179,6 +173,16 @@ class ContainerOutboundCheck:
             for name, n in (state.get("networks") or {}).items()
             if not (now - seen.get(name, at) > STREAK_GAP_SECONDS and int(n) < READINGS_BEFORE_VERDICT)
         }
+        if networks == [RENTAL_NETWORK_NAME] and rental is not None and rental.pods:
+            # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
+            # the pod's network, so a reading here would judge a renter's node on a network the renter does not use.
+            # A stopped pod's confirmed outage stays held on its own network: nothing has passed there yet
+            pods = {p.pod_id: p.status for p in rental.pods}
+            own = [rental_network_for(p.docker_container_name) for p in rental.pods if p.docker_container_name]
+            no_verdict = f"the rental's pods run on no network yet: {pods}"
+            unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
+            return self._keep_hold(ctx, unmeasured, list(dict.fromkeys(own)), before)
+        timeout = command_timeout_seconds(len(networks))
 
         if task_seconds_left(ctx) < timeout + _RESERVE_SECONDS:
             skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
