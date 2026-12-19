@@ -65,10 +65,10 @@ class StartGPUMonitorCheck:
         # each other's. A stop returns only once no matching process is left: TERM, KILL after 5 s, and the command
         # fails after 10 s or on any pkill/pgrep error, so nothing is replaced while an old monitor lives ("[p]" keeps
         # the pattern from matching the shell that runs it).
-        def stop(pattern: str) -> str:
+        def stop(pattern: str, step: str) -> str:
             match = f"{SAME_MOUNT_NS} -f -- {shlex.quote(pattern)}"
             return (
-                f'pkill {match}; [ "$?" -le 1 ] || exit 1; i=0; '
+                f's={shlex.quote(step)}; pkill {match}; [ "$?" -le 1 ] || exit 1; i=0; '
                 f'while :; do pgrep {match} > /dev/null; r=$?; [ "$r" = 1 ] && break; [ "$r" = 0 ] || exit 1; '
                 f'i=$((i + 1)); [ "$i" -ge 100 ] && exit 1; [ "$i" = 50 ] && pkill -KILL {match}; sleep 0.1; done'
             )
@@ -80,9 +80,11 @@ class StartGPUMonitorCheck:
         sums = shlex.quote(payload.digests(payload.GPU_MONITOR))
         ours = "[p]ython.*" + (payload.service_dir_glob("monitor") + "[^/]*/" + payload.GPU_MONITOR[0]).replace(".", "\\.")
         command = (
+            # every failed exit names the step it failed at on stderr (the START_FAILED event carries it)
+            """s=lock; trap 'r=$?; [ "$r" = 0 ] || echo "monitor start failed at: $s" >&2' EXIT; """
             f"exec 9> {shlex.quote(lock)} && flock -w 30 9 || exit 1; "
             # a monitor running the executor's own copy is always stopped, so only the validator's runs
-            f"{stop(legacy)}; "
+            f"{stop(legacy, 'stop executor-copy monitor')}; s=reuse; "
             # reused only when it is the process this validator started (the PID and start time it recorded in the
             # monitor's root-only directory), in the executor's mount namespace, and that directory holds the current
             # payload; a monitor of an earlier build or any other process is replaced
@@ -90,12 +92,14 @@ class StartGPUMonitorCheck:
             f'case "$pid" in ""|*[!0-9]*) continue;; esac; [ "{_START_TIME}" = "$start" ] || continue; '
             '[ "$(readlink /proc/$pid/ns/mnt)" = "$(readlink /proc/$$/ns/mnt)" ] || continue; '
             f'printf %s {sums} | (cd "$d" && sha256sum -c --status -) && {{ echo "RUNNING $pid"; exit 0; }}; done; '
-            f"{stop(ours)}; rm -rf {dirs}; "
-            f"{payload.install('monitor', payload.GPU_MONITOR)}; "
-            f"nohup {payload.run(payload.GPU_MONITOR)} {args_string} > /dev/null 2>&1 9>&- & "
-            f'pid=$!; printf "%s %s\\n" "$pid" "{_START_TIME}" > "$d/.run" || exit 1; '
-            # the child must still be up once its interpreter has loaded the script
-            'sleep 1; kill -0 "$pid" 2>/dev/null || exit 1; echo "STARTED $pid"'
+            f"{stop(ours, 'stop previous monitor')}; rm -rf {dirs}; s=install; "
+            f"{payload.install('monitor', payload.GPU_MONITOR)}; s=start; "
+            # shortcut: the monitor's stderr (warnings only, at most one per 5 min retry) grows .err while it runs; the
+            # directory goes on the next build's start. Rotate it if monitors ever run for months unreplaced.
+            f'nohup {payload.run(payload.GPU_MONITOR)} {args_string} > /dev/null 2> "$d/.err" 9>&- & '
+            f'pid=$!; printf "%s %s\\n" "$pid" "{_START_TIME}" > "$d/.run" || exit 1; s="monitor exited at start"; '
+            # the child must still be up once its interpreter has loaded the script; if not, its own error goes back
+            'sleep 1; kill -0 "$pid" 2>/dev/null || { tail -c 300 "$d/.err" >&2; exit 1; }; echo "STARTED $pid"'
         )
         start_res = await runner.run(command, timeout=60, retryable=False)
         outcome = start_res.stdout.split()[:1] if start_res.success else []
