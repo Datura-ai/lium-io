@@ -17,7 +17,14 @@ from clients.backend_client import (
 from clients.subtensor_client import fold_unregistered_into_burner, scored_registered_neurons
 from core.settlement import cycle_node_shares, share_moved, tempo_index
 from core.validator import Validator
-from core.settlement_service import SettlementService, PENDING_INCLUSION_KEY, UNACKED_CYCLE_REPORTS_MAX, UNACKED_LIVE_WEIGHTS_KEY
+from core.settlement_service import (
+    PARKED_CYCLE_REPORTS_KEY,
+    PENDING_INCLUSION_KEY,
+    UNACKED_CYCLE_REPORTS_KEY,
+    UNACKED_CYCLE_REPORTS_MAX,
+    UNACKED_LIVE_WEIGHTS_KEY,
+    SettlementService,
+)
 from incentive.burn_service import verified_burner_hotkey
 
 WINDOW = SettledWeights(
@@ -186,22 +193,30 @@ class RedisList:
     """The three list calls the cycle report queue uses, with Redis semantics (lpush puts the newest at the head)."""
 
     def __init__(self):
-        self.items: list[bytes] = []
+        self.lists: dict[str, list[bytes]] = {UNACKED_CYCLE_REPORTS_KEY: []}
+
+    @property
+    def items(self) -> list[bytes]:
+        return self.lists[UNACKED_CYCLE_REPORTS_KEY]
+
+    @items.setter
+    def items(self, value: list[bytes]) -> None:
+        self.lists[UNACKED_CYCLE_REPORTS_KEY] = value
 
     async def lpush(self, key, value):
-        self.items.insert(0, value)
+        self.lists.setdefault(key, []).insert(0, value)
 
     async def ltrim(self, key, max_length):
-        del self.items[max_length:]
+        del self.lists.setdefault(key, [])[max_length:]
 
     async def lrange(self, key):
-        return list(self.items)
+        return list(self.lists.get(key, []))
 
     async def llen(self, key):
-        return len(self.items)
+        return len(self.lists.get(key, []))
 
     async def lrem(self, key, value):
-        self.items.remove(value)
+        self.lists[key].remove(value)
 
 
 def _with_report_queue(validator: Validator) -> RedisList:
@@ -377,6 +392,26 @@ async def test_a_cycle_with_no_burner_is_not_reported():
     )
 
     validator.backend_client.report_cycle_scores.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cycles_without_a_verified_burner_are_reported_with_the_next_verified_one():
+    # DAH-7996: a burner coldkey change left every cycle without a verified burner for ~40 h, and each was dropped
+    validator = _validator(window=None, accepted=True)
+    queue = _with_report_queue(validator)
+    scored_at = datetime(2026, 12, 16, 18, 0, tzinfo=UTC)
+    gap = ["2026-12-16 18:00:00", "2026-12-16 18:15:00", "2026-12-16 18:30:00"]
+    for cycle_id in gap:
+        await validator.settlement.report_cycle_scores({"hk": 1.0}, [], None, cycle_id, 500, scored_at)
+
+    validator.backend_client.report_cycle_scores.assert_not_awaited()  # never sent without a verified burner
+    validator.backend_client.report_cycle_scores = AsyncMock(return_value=MagicMock(cycle_id="any", created=True))
+    await validator.settlement.report_cycle_scores({"hk": 1.0}, [], "burn", "2026-12-18 09:00:00", 600, scored_at)
+
+    sent = [call.args[0] for call in validator.backend_client.report_cycle_scores.await_args_list]
+    assert [p["cycle_id"] for p in sent] == gap + ["2026-12-18 09:00:00"]  # oldest first
+    assert {p["burn_hotkey"] for p in sent} == {"burn"}
+    assert queue.lists[PARKED_CYCLE_REPORTS_KEY] == [] and queue.items == []
 
 
 def test_our_hotkey_stands_in_for_the_burner_on_a_test_network_never_on_mainnet(monkeypatch):

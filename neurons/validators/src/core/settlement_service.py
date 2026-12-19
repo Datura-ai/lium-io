@@ -23,6 +23,9 @@ PENDING_INCLUSION_KEY = "settlement_pending_inclusion"
 UNACKED_CYCLE_REPORTS_KEY = "settlement_unacked_cycle_reports"
 UNACKED_LIVE_WEIGHTS_KEY = "settlement_unacked_live_weights"
 UNACKED_CYCLE_REPORTS_MAX = 200
+# cycle reports scored while no burner was verified: never sent as they are, moved to the replay list with the next
+# verified burner, so a burner check failing for a while delays those cycles' settlement instead of dropping them
+PARKED_CYCLE_REPORTS_KEY = "settlement_burnerless_cycle_reports"
 # one cycle's settlement HTTP (kept reports, pending inclusions, this cycle's report) is cut off past this, retries
 # included, so a slow backend cannot hold up the cycle; what was not delivered stays in Redis for the next cycle
 SETTLEMENT_REPORTING_BUDGET_SECONDS = 60
@@ -60,13 +63,6 @@ class SettlementService:
         backend outage delays a cycle's settlement instead of dropping its scores: under enforce nothing else
         ever submits them.
         """
-        if burner_hotkey is None:
-            # withheld shares have nowhere safe to go; a substitute recipient is worse than a skipped cycle
-            self.log.error(
-                "[settlement] no verified burner in this cycle's miners; cycle not reported",
-                cycle_id=job_batch_id,
-            )
-            return
         try:
             cycle_started_at = datetime.strptime(job_batch_id, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
         except ValueError:
@@ -81,6 +77,12 @@ class SettlementService:
             "mode": settings.SETTLEMENT_MODE,
             "node_shares": node_shares,
         }
+        if burner_hotkey is None:
+            # withheld shares have nowhere safe to go and a substitute recipient is worse than a late cycle: parked
+            # unsent until a burner is verified again
+            await self._park_cycle_report(payload)
+            return
+        await self._unpark_cycle_reports(burner_hotkey)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + SETTLEMENT_REPORTING_BUDGET_SECONDS
         # kept before any network wait: the budget below may cut a delivery off, and the replay then sends it
@@ -153,6 +155,45 @@ class SettlementService:
             )
             return False
         return True
+
+    async def _park_cycle_report(self, payload: dict) -> None:
+        try:
+            await self.redis_service.lpush(PARKED_CYCLE_REPORTS_KEY, json.dumps(payload).encode())
+            await self.redis_service.ltrim(PARKED_CYCLE_REPORTS_KEY, UNACKED_CYCLE_REPORTS_MAX)
+        except Exception as exc:
+            self.log.error(
+                "[settlement] no verified burner and the cycle report could not be parked; its scores are lost",
+                cycle_id=payload["cycle_id"],
+                error=str(exc),
+            )
+            return
+        self.log.error(
+            "[settlement] no verified burner in this cycle's miners; cycle report parked until one is verified",
+            cycle_id=payload["cycle_id"],
+        )
+
+    async def _unpark_cycle_reports(self, burner_hotkey: str) -> None:
+        """Move the parked reports, oldest first, into the replay list with this cycle's verified burner, ahead of
+        this cycle's own report. One that cannot be moved stays parked for the next cycle."""
+        try:
+            parked = await self.redis_service.lrange(PARKED_CYCLE_REPORTS_KEY)
+        except Exception as exc:
+            self.log.warning("[settlement] could not read parked cycle reports", error=str(exc))
+            return
+        for raw in reversed(parked):
+            payload = {**json.loads(raw), "burn_hotkey": burner_hotkey}
+            try:
+                await self.redis_service.lpush(UNACKED_CYCLE_REPORTS_KEY, json.dumps(payload).encode())
+                await self.redis_service.lrem(PARKED_CYCLE_REPORTS_KEY, raw)
+            except Exception as exc:
+                self.log.warning(
+                    "[settlement] could not move a parked cycle report; it stays parked",
+                    cycle_id=payload["cycle_id"],
+                    error=str(exc),
+                )
+                return
+        if parked:
+            self.log.info("[settlement] parked cycle reports moved to the replay list", count=len(parked))
 
     async def _cap_kept_cycle_reports(self) -> None:
         """Trimmed only after the cycle's delivery pass: trimming before it would drop the oldest report even when the
