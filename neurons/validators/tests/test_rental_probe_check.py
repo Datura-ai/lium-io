@@ -3011,6 +3011,23 @@ async def test_dah8541_a_rented_run_that_stops_early_keeps_the_stored_list(monke
     assert await _settled(ctx, False, _early_failure_run(ctx)) is None
 
 
+def test_dah8541_a_node_rented_after_the_snapshot_still_sends_the_hold_it_takes_once_free(monkeypatch):
+    """Review: free in the cycle-start snapshot, rented before the probe's fresh read, so the probe held nothing and the
+    entry read the stale snapshot: the cycle sent neither, and the node was listed once that rental ended."""
+    from neurons.validators.src.services.task.availability import APPLIES_WHEN_FREE
+
+    _floors_enforced(monkeypatch)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+
+    errors = module.with_the_hold_when_free(ctx, [RentalProbeCheck()], [])
+
+    assert [(e["reason_code"], e[APPLIES_WHEN_FREE]) for e in errors] == [("VERIFICATION_FAILED", True)]
+    # a node the probe held itself carries no second entry
+    own = {key: value for key, value in errors[0].items() if key != APPLIES_WHEN_FREE}
+    assert module.with_the_hold_when_free(ctx, [RentalProbeCheck()], [own]) == [own]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session_lost", [False, True])
 async def test_dah8541_a_partial_report_carries_no_hold_when_free(monkeypatch, session_lost):
