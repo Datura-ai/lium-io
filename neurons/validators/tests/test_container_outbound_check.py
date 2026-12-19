@@ -406,7 +406,7 @@ async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_s
     assert not second.passed and second.fatal is None and not ContainerOutboundCheck.fatal
     assert second.event.reason_code == NO_OUTBOUND_INTERNET
     assert second.updates["rented_throughput_passed"] is False
-    assert "no outbound" in second.updates["rented_throughput_slow_detail"]
+    assert second.updates["rented_outbound_failed"]
     # hidden from new rentals too, while the running rental is kept
     errors = availability_errors([second.event])
     assert [(e.reason_code, e.reach_target) for e in errors] == [(NO_OUTBOUND_INTERNET, "internet")]
@@ -557,3 +557,39 @@ async def test_off_switch_runs_nothing():
     with patch.object(module, "settings", SimpleNamespace(NO_OUTBOUND_INTERNET_CHECK_ENABLED=False)):
         res = await ContainerOutboundCheck().run(make_ctx(runner, FleetRedis()))
     assert res.passed and res.event.reason_code == Msg.SKIPPED.reason and not runner.commands
+
+
+async def test_unreadable_after_outage_keeps_only_the_listing_hold_until_own_pass():
+    from services.task.availability import run_availability_errors
+
+    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
+    unread = "lium_net i=0 name=lium-rentals-pod_a\n" + network(1, "lium-rentals-pod_b")
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(_A_DOWN, _A_DOWN, unread, _A_UP_B_UNREAD), FleetRedis(), rented_data=rented(*pods))
+        _, down, unknown, recovered = await cycles(clock, ctx, 4)
+    assert not down.passed and down.updates["rented_outbound_failed"]
+    assert unknown.passed and not unknown.fatal and not unknown.updates
+    held = run_availability_errors(True, [*unknown.extra_events, unknown.event])
+    assert [error["reason_code"] for error in held] == [NO_OUTBOUND_INTERNET]
+    assert run_availability_errors(True, [*recovered.extra_events, recovered.event]) == []
+
+
+async def test_a_stopped_pod_keeps_its_confirmed_hold_until_its_own_network_passes():
+    from services.task.availability import run_availability_errors
+
+    def pod(status):
+        return rented(RentedPod(pod_id="p1", container_name="pod_p1", status=status))
+
+    down = network(0, "lium-rentals-pod_p1", pypi="dns", hf="000", cf="000")
+    unread = "lium_net i=0 name=lium-rentals-pod_p1\n"
+    redis = FleetRedis()
+    with flags() as clock:
+        runner = FakeRunner(down, down, unread, network(0, "lium-rentals-pod_p1"))
+        await cycles(clock, make_ctx(runner, redis, rented_data=pod("RUNNING")), 2)  # the outage is confirmed
+        stopped = await cycles(clock, make_ctx(runner, redis, rented_data=pod("STOPPED")), 2)
+        unknown, passed = await cycles(clock, make_ctx(runner, redis, rented_data=pod("RUNNING")), 2)
+    for result in (*stopped, unknown):
+        held = run_availability_errors(True, [*result.extra_events, result.event])
+        assert [error["reason_code"] for error in held] == [NO_OUTBOUND_INTERNET]
+    assert run_availability_errors(True, [*passed.extra_events, passed.event]) == []
+    assert len(runner.commands) == 4  # the stopped cycles probe nothing
