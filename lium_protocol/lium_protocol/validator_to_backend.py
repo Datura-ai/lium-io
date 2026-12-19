@@ -142,6 +142,10 @@ class AuthenticateRequest(ValidatorMessage):
     message_type: ValidatorMessageType = ValidatorMessageType.AuthenticateRequest
     payload: AuthenticationPayload
     signature: str
+    # changes/answers-until-receipt.md: the validator keeps a ResetPodGpuRequest's answer
+    # until its GpuResetResultReceipt, so a backend may set `answer_until_receipt`; False from an older validator.
+    # Outside the signed payload: a backend that verifies the signature never reads it there
+    answers_until_receipt: bool = False
 
     def blob_for_signing(self) -> str:
         return self.payload.blob_for_signing()

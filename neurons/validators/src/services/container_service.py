@@ -23,6 +23,7 @@ from payload_models.payloads import (
     CancelStorageOperationRequest,
     ContainerBaseRequest,
     ContainerCreateRequest,
+    ContainerRequestType,
     ContainerDeleteOnNodeLeftRequest,
     ContainerDeleteRequest,
     ContainerStartRequest,
@@ -73,7 +74,7 @@ from services.node_host import (
     NonPublicAddressError,
     for_payload_miner,
 )
-from services.redis_service import RedisService
+from services.redis_service import GPU_RESET_PENDING_KIND, RedisService
 from services.ssh_service import SSHService
 from services.storage_dispatch import StorageDispatch
 from services.upload_nonce import upload_nonce_for_miner
@@ -88,6 +89,15 @@ MINER_RESTART_RETRY_S = 5
 
 # key removals waiting for a pod's background stop retry, kept referenced until they finish
 _KEY_REMOVALS_AFTER_STOP_RETRY: set[asyncio.Task] = set()
+
+
+class InterruptedResetCheck(ResetPodGpuRequest):
+    """The validator's own host check of a kept reset a connector start cut off (never sent or received): reads the
+    host only, answered by a ResetRunCheck, or None while a step of that run may still be active."""
+
+    # no default type: BaseServerRequest.parse maps a wire type to the last subclass carrying it as default, so with
+    # one a backend's ResetPodGpuRequest would parse as this check and never reset
+    message_type: ContainerRequestType | None = None
 
 
 async def _remove_ssh_key_after_stop_retry(stop_retry: asyncio.Task, remove_ssh_key: Awaitable[bool]) -> bool:
@@ -492,7 +502,15 @@ class ContainerService:
                         error_code=error_code,
                     )
 
-                renting_in_progress = await self.redis_service.renting_in_progress(payload.miner_hotkey, payload.executor_id, payload.pod_id)
+                if isinstance(payload, InterruptedResetCheck):
+                    # the interrupted run's own gpu_reset mark outlives it (another process, or a pod that died): never
+                    # counted, else the check is never answered. A live reset here is excluded by the check's pod lock,
+                    # one elsewhere by the host's steps it reads; any other mark of the pod still declines it
+                    renting_in_progress = await self.redis_service.renting_in_progress(
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, except_kind=GPU_RESET_PENDING_KIND
+                    )
+                else:
+                    renting_in_progress = await self.redis_service.renting_in_progress(payload.miner_hotkey, payload.executor_id, payload.pod_id)
                 if renting_in_progress and not _bypasses_renting_in_progress(payload):
                     log_text = request_log.message(
                         "Decline renting pod request. Renting is still in progress",
@@ -567,6 +585,10 @@ class ContainerService:
                     result = await docker_service.remove_ssh_keys(payload, executor, my_key, private_key.decode("utf-8"))
                 elif isinstance(payload, InstallJupyterServerRequest):
                     result = await docker_service.install_jupyter_server(payload, executor, my_key, private_key.decode("utf-8"))
+                elif isinstance(payload, InterruptedResetCheck):
+                    result = await docker_service.check_interrupted_reset(
+                        payload, executor, my_key, private_key.decode("utf-8")
+                    )
                 elif isinstance(payload, ResetPodGpuRequest):
                     result = await docker_service.reset_pod_gpus(payload, executor, my_key, private_key.decode("utf-8"))
                 elif isinstance(payload, LockPodGpuClocksRequest):

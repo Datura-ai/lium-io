@@ -33,6 +33,7 @@ Safety invariants, each pinned by a test:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -41,8 +42,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from core.docker_utils import reports_missing_container
 from payload_models.payloads import GpuResetErrorCode, GpuResetOutcome
 from protocol.vc_protocol.validator_requests import ResetVerifiedJobEvidence
+from services.executor_payload import SAME_MOUNT_NS
 from services.gpu_wedge import cure_wedged_gpus
 from services.redis_service import RecentGpuReset
 
@@ -926,6 +929,59 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
     return [f"{name} (pid {pid})" for pid, name in sorted(held.items())]
 
 
+@dataclass(frozen=True)
+class ResetStopReceipt:
+    """One replaceable receipt per container on the executor, independent of connector lifetime."""
+
+    path: str
+    token: str
+
+    @classmethod
+    def for_reset(cls, container: str, pod_id: str, request_id: str, command_id: str) -> ResetStopReceipt:
+        slot = hashlib.sha256(container.encode()).hexdigest()
+        token = hashlib.sha256(json.dumps([container, pod_id, request_id, command_id]).encode()).hexdigest()
+        # The executor's reserve_data volume survives container recreation.
+        return cls(f"/var/lium-reserve/lium-reset-stop-{slot}", token)
+
+    @staticmethod
+    def stop_request(container: str) -> str:
+        # Docker CLI reports success for both 204 (stopped) and 304 (already down).
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container):
+            raise ValueError("Invalid container name")
+        return (
+            "curl -q --silent --show-error --noproxy '*' --unix-socket /var/run/docker.sock "
+            "--request POST --output /dev/null --write-out '%{http_code}' "
+            f"'http://localhost/containers/{container}/stop?t={STOP_GRACE_SECONDS}'"
+        )
+
+    def stop(self, command: str) -> str:
+        # Install a full-sized slot before stopping, preserving the last confirmed token.
+        # The shell keeps the descriptor at offset zero across the rename and SSH hangup.
+        path = shlex.quote(self.path)
+        legacy = shlex.quote(self.path.replace("/var/lium-reserve/", "/run/", 1))
+        return (
+            f"trap '' HUP; umask 077; slot={path}; "
+            'tmp=$(mktemp "$slot.XXXXXXXX" 2>/dev/null) || { '
+            f'slot={legacy}; tmp=$(mktemp "$slot.XXXXXXXX") || exit 125; }}; '
+            """trap 'rm -f "$tmp"' EXIT; """
+            'old=""; if [ -f "$slot" ]; then old=$(head -c 64 "$slot") || exit 125; fi; '
+            f'printf "%64s" "$old" > "$tmp" || exit 125; '
+            '{ mv -fT "$tmp" "$slot" || exit 125; '
+            f'{command} >/dev/null 3>&- || exit 1; printf %s {self.token} >&3 || exit 126; }} 3<>"$tmp" || exit 125'
+        )
+
+    async def confirmed(self, runner: SSHCommandRunner) -> bool:
+        path = shlex.quote(self.path)
+        # An interrupted command may have stopped under the previous validator.
+        legacy = shlex.quote(self.path.replace("/var/lium-reserve/", "/run/", 1))
+        result = await _run(
+            runner, f'for slot in {path} {legacy}; do if [ -f "$slot" ]; then cat "$slot" || exit 1; echo; fi; done'
+        )
+        if result.exit_code != 0:
+            raise RuntimeError("Could not read reset stop receipt")
+        return self.token in (result.stdout or "").splitlines()
+
+
 async def reset_pod_gpus(
     runner: SSHCommandRunner,
     *,
@@ -938,6 +994,9 @@ async def reset_pod_gpus(
     local_volume_path: str | None = None,
     settle_seconds: float = 2.0,
     keep_waiting: Callable[[], bool] = lambda: False,
+    stop_receipt: ResetStopReceipt | None = None,
+    before_stop: Callable[[list[str]], Awaitable[None]] | None = None,
+    save_progress: Callable[[GpuResetReport], Awaitable[None]] | None = None,
 ) -> GpuResetReport:
     """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
     started once it ends (False once anything else waits on the pod, such as its delete)."""
@@ -982,11 +1041,12 @@ async def reset_pod_gpus(
         try:
             await start_container()
         except Exception as exc:
+            logger.exception("GPU reset precheck start failed")
             return GpuResetReport(
                 ok=False,
                 # a start refused with a code of its own (the pod's egress guard) reports it, not the precheck's
                 error_code=exc.code if isinstance(exc, GpuResetRefused) else refused.code,
-                detail=f"{refused.detail}; it did not start: {exc}",
+                detail=f"{refused.detail}; it did not start",
                 stopped_during_reset=True,
             )
         report.container_restarted = True
@@ -1033,18 +1093,33 @@ async def reset_pod_gpus(
             )
             return report
     stop_failed = False
-    # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
-    report.stopped_during_reset = True if report.stopped_during_reset else None
+    preparation_failed = True
     try:
-        stopped = await _run(
-            runner, f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}", timeout=60
-        )
+        command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
+        if stop_receipt:
+            command = f'(code=$({stop_receipt.stop_request(container_name)}) && [ "$code" = 204 ])'
+            command = stop_receipt.stop(command)
+        if before_stop:
+            await before_stop(plan.targets)
+        preparation_failed = False
+        # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
+        report.stopped_during_reset = True if report.stopped_during_reset else None
+        stopped = await _run(runner, command, timeout=60)
+        if stop_receipt and stopped.exit_code == 125:
+            preparation_failed = True
+            report.stopped_during_reset = bool(report.stopped_during_reset)
+            raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not prepare stop receipt")
         if stopped.exit_code >= 0:  # docker ran the stop, even one that then failed
             report.stopped_during_reset = True
-        if stopped.exit_code != 0:
+        receipt_failed = stop_receipt is not None and stopped.exit_code == 126
+        if stopped.exit_code != 0 and not receipt_failed:
             stop_failed = True
             raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, f"docker stop failed: {_tail(stopped.stderr)}")
         report.pod_stopped = True
+        if save_progress:
+            await save_progress(report)
+        if receipt_failed:
+            raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not save stop receipt")
         # docker stop killed every process of the pod: anything still on the targets is someone else's,
         # except a probe of the validator's own session (as in the precheck)
         own_cgroup = await _own_cgroup(runner)
@@ -1066,6 +1141,15 @@ async def reset_pod_gpus(
             pod_gpu_uuids=pod_gpu_uuids,
             whole_fabric=resets_whole_fabric(plan.owns_host, plan.host_services),
         )
+        if save_progress:
+            # Write ahead of the host call. A lost session must never imply that a card reset succeeded.
+            await save_progress(GpuResetReport(
+                ok=False, pod_stopped=True, stopped_during_reset=True,
+                gpus=[GpuResetOutcome(
+                    index=plan.index_by_uuid[u], uuid=u, result="failed",
+                    detail="GPU reset interrupted before its outcome was confirmed",
+                ) for u in plan.targets],
+            ))
         if not plan.owns_host:
             reset = await _run(runner, command, timeout=_RESET_TIMEOUT_SECONDS)
         else:
@@ -1148,14 +1232,19 @@ async def reset_pod_gpus(
             # the latch cure is no reset: the report stays not ok (each GPU reads latch_cleared, never reset)
             if report.gpus and all(gpu.result == "latch_cleared" for gpu in report.gpus):
                 notes.append("only the latch clear ran")
+        if save_progress:
+            await save_progress(report)
     except GpuResetRefused as refused:
         report.error_code = refused.code
         notes.append(refused.detail)
-    except Exception as exc:  # the start below must still run
+    except Exception:  # the start below must still run
         report.error_code = GpuResetErrorCode.ExecutorUnreachable
-        notes.append(f"reset failed: {exc}")
+        logger.exception("GPU reset failed")
+        notes.append("GPU reset failed")
     finally:
-        if reset_still_running:
+        if preparation_failed:
+            notes.append("the stop was not attempted")
+        elif reset_still_running:
             # never start the pod on GPUs a reset may still be resetting; the host unit starts the fabric itself
             notes.append("the container was not started again while the GPU reset still runs")
         elif pod_left_to_its_delete:
@@ -1179,7 +1268,15 @@ async def reset_pod_gpus(
                         # the container not restarting; a start refused with a code (the pod's egress guard) reports it
                         if isinstance(exc, GpuResetRefused):
                             report.error_code = exc.code
-                        notes.append(f"the container did not start again: {exc}")
+                        logger.exception("GPU reset restart failed")
+                        notes.append("the container did not start again")
+    if stop_failed and stop_receipt and stopped.exit_code < 0:
+        # Let recovery start the container first, even if the receipt read fails.
+        try:
+            if await stop_receipt.confirmed(runner):
+                report.pod_stopped = report.stopped_during_reset = True
+        except Exception:
+            notes.append("could not confirm the stop receipt")
     if fabric_manager_problem:
         report.ok = False
         report.error_code = report.error_code or GpuResetErrorCode.ResetNotSupported
@@ -1197,6 +1294,67 @@ async def _wait_exited(runner: SSHCommandRunner, container_name: str) -> None:
         )
     except Exception:  # best effort: the start runs over its own session either way
         pass
+
+
+def run_steps_pattern(container_name: str, gpu_uuids: list[str]) -> str:
+    """Match this container, a whole-fabric reset, or a GPU shared with the interrupted command."""
+    gpu = "(" + "|".join(re.escape(uuid) for uuid in gpu_uuids) + ")"
+    return (
+        f"[d]ocker (stop|start|wait|kill) .*{re.escape(container_name)}"
+        f"|[c]url .*localhost/containers/{re.escape(container_name)}/stop[?]"
+        f"|[n]vidia-smi -r($| -i ([^, ]+,)*{gpu}(,| |$))"
+        f"|[c]uCtxCreate.* {gpu}$"
+    )
+
+
+@dataclass(frozen=True)
+class ResetRunCheck:
+    """The host showed no step of an interrupted reset run still active; the container's state it then showed."""
+
+    container_running: bool
+    stopped_by_reset: bool = False
+    mount_missing: bool = False
+
+
+# a stop dockerd accepted before the run was cut off ends within its grace plus the kill: a read past it must agree
+INTERRUPTED_RESET_SETTLE_SECONDS = STOP_GRACE_SECONDS + 20
+
+
+async def interrupted_reset_state(
+    runner: SSHCommandRunner, container_name: str, gpu_uuids: list[str],
+    settle_seconds: float = INTERRUPTED_RESET_SETTLE_SECONDS,
+) -> bool | None:
+    """Whether the container runs, once two host reads settle_seconds apart agree and each shows no step of a reset run
+    of it still active; None while one may be, or when the host could not be read."""
+    if not gpu_uuids:
+        return None
+    first = await _interrupted_reset_read(runner, container_name, gpu_uuids)
+    if first is None:
+        return None
+    await asyncio.sleep(settle_seconds)
+    return first if await _interrupted_reset_read(runner, container_name, gpu_uuids) == first else None
+
+
+async def _interrupted_reset_read(
+    runner: SSHCommandRunner, container_name: str, gpu_uuids: list[str]
+) -> bool | None:
+    """Whether the container runs, read once the host shows no step of a reset run of it still active (no host unit,
+    no step process, no container mid-transition); None while one may be, or when the host could not be read."""
+    if await _reset_unit_pending(runner):
+        return None
+    steps = await _run(runner, f"pgrep -f {SAME_MOUNT_NS} -- {shlex.quote(run_steps_pattern(container_name, gpu_uuids))}")
+    if steps.exit_code != 1:  # 0: a step still runs; any other exit: unknown
+        return None
+    state = await _run(runner, f"{DOCKER} inspect -f '{{{{.State.Status}}}}' {shlex.quote(container_name)}")
+    if state.exit_code != 0 and reports_missing_container(state.stderr or "", container_name):
+        return False  # confirmed absent, subject to the same two settled host reads as a stopped container
+    status = (state.stdout or "").strip() if state.exit_code == 0 else ""
+    # A paused container has started. It still needs the same mount check as a running one.
+    if status in ("running", "paused"):
+        return True
+    if status in ("created", "exited", "dead"):
+        return False
+    return None  # restarting, removing, or unreadable
 
 
 # a scrape this soon after a renter's reset can still miss the cards the driver is bringing back
@@ -1243,17 +1401,14 @@ async def renter_gpu_reset_in_progress(redis, miner_hotkey: str, executor_id: st
     return any(pod_id is None or mark.get("pod_id") == pod_id for mark in marks)
 
 
-async def renter_gpu_reset_recent_mark(redis, miner_hotkey: str, executor_id: str) -> RecentGpuReset | None:
-    """The node's mark of a renter reset that ended within RECENT_RENTER_GPU_RESET_SECONDS; a Redis error (or
-    anything but a mark) is none, so the checks run."""
+async def renter_gpu_reset_recent_marks(redis, miner_hotkey: str, executor_id: str) -> list[RecentGpuReset]:
     try:
-        mark = await redis.gpu_reset_recent(miner_hotkey, executor_id)
+        marks = await redis.recent_gpu_resets(miner_hotkey, executor_id)
     except Exception:
-        return None
-    return mark if isinstance(mark, RecentGpuReset) else None
+        return []
+    return marks if isinstance(marks, list) else []
 
 
 async def renter_gpu_reset_recent(redis, miner_hotkey: str, executor_id: str, pod_id: str | None = None) -> bool:
-    """True on a readable recent-reset mark on the node, or on that pod when pod_id is given."""
-    mark = await renter_gpu_reset_recent_mark(redis, miner_hotkey, executor_id)
-    return mark is not None and pod_id in (None, mark.pod_id)
+    marks = await renter_gpu_reset_recent_marks(redis, miner_hotkey, executor_id)
+    return any(pod_id in (None, mark.pod_id) for mark in marks)

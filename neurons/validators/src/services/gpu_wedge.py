@@ -68,7 +68,8 @@ def matches_wedge_utilization(gpu_utilization: float | None) -> bool:
 def build_cuda_context_cycle_command(gpu_uuid: str) -> str:
     return (
         f"CUDA_VISIBLE_DEVICES={shlex.quote(gpu_uuid)} "
-        f"python3 -c {shlex.quote(_CUDA_CONTEXT_CYCLE_CODE)}"
+        # Keep the UUID visible to the recovery probe after the shell execs Python.
+        f"python3 -c {shlex.quote(_CUDA_CONTEXT_CYCLE_CODE)} {shlex.quote(gpu_uuid)}"
     )
 
 

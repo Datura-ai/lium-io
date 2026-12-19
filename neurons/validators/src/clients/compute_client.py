@@ -8,7 +8,7 @@ import signal
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Awaitable, Callable, NoReturn
+from typing import Awaitable, Callable, NoReturn, TypeVar
 from uuid import UUID, uuid4
 
 import aiohttp
@@ -44,6 +44,7 @@ from payload_models.payloads import (
     FailedContainerErrorTypes,
     FailedContainerRequest,
     ExecutorRentFinishedRequest,
+    GpuResetErrorCode,
     GpuResetResultReceipt,
     AwaitedGpuResets,
     ForcedValidationCycleRequest,
@@ -95,11 +96,14 @@ from clients.subtensor_client import SubtensorClient
 from incentive.estimates import estimate_executor
 from incentive.rental_models import ExecutorEstimateParams, RentalPriceSnapshot
 from services.docker_service import create_steps_after_reply, executor_key, inflight_creates
-from services.gpu_reset import renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
-from services.container_service import _KEY_REMOVALS_AFTER_STOP_RETRY, ContainerService
+from services.gpu_reset import ResetRunCheck, renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
+from services.container_service import _KEY_REMOVALS_AFTER_STOP_RETRY, ContainerService, InterruptedResetCheck
 from services.task.event_report_fit import MAX_FRAME_BYTES
 from services.redis_service import (
+    BACKEND_COMMAND_PREFIX,
     BackendCommand,
+    ConnectorLeadLost,
+    CUT_OFF_OWNER,
     DUPLICATED_MACHINE_SET,
     EXECUTORS_UPTIME_PREFIX,
     GPU_ESTIMATES_CHANNEL,
@@ -118,6 +122,7 @@ from clients.handlers.backup_handler import BackupHandler
 from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 # DAH-2792: the keepalive pong queues behind a scoring-cycle burst and missed the 20 s default;
 # mirrors ws_ping_* in compute-app apps/server/src/core/uvicorn_worker.py, which holds the burst.
@@ -126,6 +131,9 @@ WS_PING_TIMEOUT = 40
 # not an executor step, so the backend never counts it against the host
 CREATE_CUT_OFF_BY_RESTART_STEP = "validator_restarted"
 BACKEND_CREATE_TRACKING_RETRY_SECONDS = 5
+# F-291: how often a socket re-reads the kept host-fault failures for ones another connector kept after it connected;
+# short enough that one failed read still delivers well inside a minute while the pod bills
+HOST_FAULT_RECONCILE_SECONDS = 10
 # a create record's removal retried after its create ended, held so the task is not collected
 _retiring_backend_create_records: set[asyncio.Task] = set()
 # DAH-5437: a create cut off by a connector restart runs again this many times; past it (say the create itself
@@ -176,6 +184,13 @@ _held_kept_answers: ContextVar[list | None] = ContextVar("held_kept_answers", de
 
 # lium-io#1952: retries of a create's dispatch record that failed in the receive loop, before the create gives up
 CREATE_DISPATCH_RECORD_RETRY_DELAYS = (1, 2, 4, 8, 15, 30)
+
+
+def _terminal_create_reply(reply) -> bool:
+    return isinstance(reply, ContainerCreated) or (
+        isinstance(reply, FailedContainerRequest) and reply.error_code != FailedContainerErrorCodes.RentingInProgress
+    )
+
 
 class OutgoingMessages(list[DeliveryStamps]):
     # every append wakes the send loop, so a reply leaves at once instead of on the next 1 s poll
@@ -236,6 +251,7 @@ class AuthenticationError(Exception):
 class ComputeClient:
     HEARTBEAT_PERIOD = 60
     draining: bool = False
+    startup_create_scan_pending: bool = False
 
     def __init__(
         self, keypair: bittensor.Keypair, compute_app_uri: str, container_service: ContainerService
@@ -277,6 +293,8 @@ class ComputeClient:
         self.report_awaiting: dict[str, str] = {}
         # a create the backend sent while the report waited: a later socket's report would fail it as lost
         self.create_accepted_while_report_pending = False
+        # command_id -> the host check answering a kept reset a connector start cut off
+        self.interrupted_reset_checks: dict[str, asyncio.Task] = {}
 
         self.logging_extra = {
             "validator_hotkey": self.my_hotkey(),
@@ -343,11 +361,9 @@ class ComputeClient:
         self.subtensor_client = await SubtensorClient.initialize(chain_reads_in_thread=True)
         await self.take_connector_lead()
 
-        try:
-            await self.container_service.redis_service.clear_running_backend_commands()
-        except Exception:
-            logger.exception("Failed to clear running backend commands on connector start")
-        await self.fail_creates_cut_off_by_restart_until_done()
+        # before any command is accepted: a running claim no sweep handled would hold its command for good
+        await self.check_interrupted_resets()
+        self.startup_create_scan_pending = True
         asyncio.create_task(self.handle_send_messages())
         asyncio.create_task(self.subscribe_mesages_from_redis())
         asyncio.create_task(self.poll_rented_machines())
@@ -434,6 +450,12 @@ class ComputeClient:
         if response.status != "success":
             raise AuthenticationError("auth request received failed response", response.errors)
 
+        # The old connector can still record a create until this socket authenticates.
+        # Scan once, before handling any new work. A reconnect must not resume live creates.
+        if self.startup_create_scan_pending:
+            await self.fail_creates_cut_off_by_restart_until_done()
+            self.startup_create_scan_pending = False
+
         if self.resumed_creates_report is not None and self.create_accepted_while_report_pending:
             # the backend fails a waiting create sent before THIS socket authenticated that is not listed, and listing
             # one still running would start it twice; unsent, the cut-off creates wait for retry_failed_pods as before
@@ -454,12 +476,16 @@ class ComputeClient:
         self.ws = ws
         if report is None:
             await self.resend_unacked_container_created()
-        await self._resend_host_fault_failures()
-
-        async for raw_msg in ws:
-            await self.handle_message(raw_msg)
-            if self.resumed_creates_report is not None and self._answers_a_replayed_success(raw_msg):
-                await self._send_resumed_creates_report_once_answered(ws)
+        sent_host_faults: set[str] = set()
+        await self._resend_host_fault_failures(sent_host_faults)
+        reconcile = asyncio.create_task(self._reconcile_host_fault_failures(sent_host_faults))
+        try:
+            async for raw_msg in ws:
+                await self.handle_message(raw_msg)
+                if self.resumed_creates_report is not None and self._answers_a_replayed_success(raw_msg):
+                    await self._send_resumed_creates_report_once_answered(ws)
+        finally:
+            reconcile.cancel()
 
     def _answers_a_replayed_success(self, raw_msg: str | bytes) -> bool:
         """pops the success a rent-finished answers; one naming another dispatch of the pod answers nothing"""
@@ -482,14 +508,21 @@ class ComputeClient:
         self.resumed_creates_report = None
         self.create_accepted_while_report_pending = False
 
-    async def _resend_host_fault_failures(self) -> None:
+    async def _resend_host_fault_failures(self, sent: set[str] | None = None) -> None:
         """DAH-5592: the host-fault create failures of the last HOST_FAULT_FAILURE_RESEND_SECONDS, again on this socket.
+        With `sent` (this socket's), only those not yet queued on it, and each is added.
         A failed Redis read raises: run_forever then reconnects and reads again, since nothing else would resend them."""
         raws = await self.container_service.redis_service.recent_host_fault_failures(
             settings.HOST_FAULT_FAILURE_RESEND_SECONDS
         )
+        if sent is not None:
+            sent.intersection_update(raws)  # an aged-out record is never read again, so the set stays bounded
         replies = []
         for raw in raws:
+            if sent is not None:
+                if raw in sent:
+                    continue
+                sent.add(raw)  # also an unreadable one: skipped once, not logged again each round
             try:
                 replies.append(BaseValidatorResponse.parse(raw))
             except Exception:  # one unreadable record is skipped, not retried by reconnecting forever
@@ -498,7 +531,19 @@ class ComputeClient:
             return
         async with self.lock:
             for reply in replies:
-                self.message_queue.append(reply)
+                if reply not in self.message_queue:
+                    self.message_queue.append(reply)
+
+    async def _reconcile_host_fault_failures(self, sent: set[str]) -> None:
+        """F-287/F-291: a host-fault failure kept after this socket's connect-time resend (a draining connector's
+        reboot) goes out on this socket within HOST_FAULT_RECONCILE_SECONDS, read from the kept record itself, not
+        after the backend's reboot timeout left the pod billed. A failed read is retried next round."""
+        while True:
+            await asyncio.sleep(HOST_FAULT_RECONCILE_SECONDS)
+            try:
+                await self._resend_host_fault_failures(sent)
+            except Exception:
+                logger.exception(_m("Could not re-read kept host-fault create failures", extra=self.logging_extra))
 
     async def subscribe_mesages_from_redis(self):
         validator_hotkey = self.my_hotkey()
@@ -756,11 +801,35 @@ class ComputeClient:
                     try:
                         self.is_reply_being_sent = True
                         await self.send_model(log_to_send)
-                        if getattr(log_to_send, "failure_step", None) == CREATE_CUT_OFF_BY_RESTART_STEP:
-                            # kept until now so a second restart before the send reports it again;
-                            # only the interrupted creates' own records, never a retry's newer one
+                        # Registration and even a cached reply precede delivery. A rented pod's
+                        # in-flight record alone never gets a reply from the restart sweep.
+                        if _terminal_create_reply(log_to_send) and log_to_send.command_id:
+                            if isinstance(log_to_send, FailedContainerRequest):
+                                # A failure before dispatch never entered _run_create_job's cleanup.
+                                self._queue_create_retirement(log_to_send.pod_id, f"create:{log_to_send.command_id}")
+                                self._queue_create_retirement(log_to_send.pod_id, f"reboot:{log_to_send.command_id}")
+                            else:
+                                # Socket delivery is not the receipt. Only successes without
+                                # a saved report (e.g. filler jobs) can retire at send time.
+                                self._retire_create_in_background(
+                                    log_to_send.pod_id,
+                                    functools.partial(
+                                        self.container_service.redis_service.retire_unsaved_reboot,
+                                        log_to_send.pod_id, log_to_send.command_id,
+                                    ),
+                                )
+                        elif isinstance(log_to_send, FailedContainerRequest) and log_to_send.command_id:
+                            # RentingInProgress still needs restart recovery while the dispatch order lives.
+                            self._retire_create_in_background(
+                                log_to_send.pod_id,
+                                functools.partial(
+                                    self.container_service.redis_service.expire_declined_reboot,
+                                    log_to_send.pod_id, log_to_send.command_id,
+                                ),
+                            )
+                        elif getattr(log_to_send, "failure_step", None) == CREATE_CUT_OFF_BY_RESTART_STEP:
                             for create_id in self._restart_reported_create_ids.pop(log_to_send.pod_id, ()):
-                                await self._retire_backend_create_record(log_to_send.pod_id, create_id)
+                                self._queue_create_retirement(log_to_send.pod_id, create_id)
                     except Exception as exc:
                         if isinstance(exc, FrameTooBig):
                             # checked before the send: requeued, it went first on every reconnect and closed each new
@@ -1060,10 +1129,16 @@ class ComputeClient:
                 if isinstance(job_request, ContainerCreateRequest) and job_request.command_id:
                     key = (job_request.pod_id, job_request.command_id)
                     accepted_ns = self.unrecorded_create_acceptances.setdefault(key, time.time_ns())
-                    if await self._accept_create_dispatch(job_request, accepted_ns):
-                        self.unrecorded_create_acceptances.pop(key, None)
+                    try:
+                        recorded = await self._accept_create_dispatch(job_request, accepted_ns)
+                    except ConnectorLeadLost:
+                        driver.close()
+                        driver = self._unstarted_after_lead_loss(job_request, None)
                     else:
-                        driver = self._accept_then_drive(job_request, accepted_ns, driver)
+                        if not recorded:
+                            driver = self._accept_then_drive(job_request, accepted_ns, driver)
+                        else:
+                            self.unrecorded_create_acceptances.pop(key, None)
                 task = asyncio.create_task(driver)
             finally:
                 if task is None and job_request.command_id:  # cancelled before any run started: this is its end
@@ -1186,52 +1261,145 @@ class ComputeClient:
             live, _ = self.accepted_command_ids[command_id]
             self.accepted_command_ids[command_id] = (live - 1, time.monotonic())
 
+    async def _can_resume_create(self, request: ContainerCreateRequest) -> bool:
+        if request.resume_on_restart is not None:
+            return request.resume_on_restart
+        # Older backends did not send the locked pod's dispatch intent.
+        return not request.local_volume and request.pod_id not in await self.container_service.redis_service.rented_pod_ids()
+
+    async def _unstarted_after_lead_loss(self, request: BaseServerRequest, claim: str | None) -> None:
+        # The backend resends a pending create, but never a reboot/edit of an existing pod.
+        # A previous claim attempt may have landed before its reply was lost. Release only our
+        # unstarted claim, and leave any other run or cached answer to the normal duplicate path.
+        service = self.container_service.redis_service
+        command_id = request.command_id
+        if claim is not None:
+            await self._until_stored(
+                f"release unstarted backend command {command_id}",
+                lambda: service.update_backend_command(command_id, claim, "", 0),
+            )
+        if not isinstance(request, (ContainerCreateRequest, AddSshPublicKeyRequest)):
+            return
+        if isinstance(request, ContainerCreateRequest) and await self._until_stored(
+            "identify an unstarted create", lambda: self._can_resume_create(request)
+        ):
+            return
+        existing = await self._until_stored(
+            f"check superseded command {command_id}", lambda: service.get_backend_command(command_id)
+        )
+        if existing is not None:
+            await self._handle_backend_command_duplicate(request, existing)
+            return
+        await self._reply_drain_failure(request)
+
     async def miner_driver(self, job_request: BaseServerRequest):
         if not job_request.command_id:
             return await self._run_miner_job(job_request)
+        if not isinstance(job_request, ContainerCreateRequest):
+            return await self._run_backend_command(job_request)
+        # A delete must find the create even while the claim or reboot lookup is retrying.
+        pod_id, executor = job_request.pod_id, executor_key(job_request)
+        async with self._create_result_after_registry():
+            with inflight_creates.track(pod_id, executor, job_request.command_id):
+                try:
+                    return await self._run_backend_command(job_request)
+                finally:
+                    if inflight_creates.is_only_create(pod_id, executor):
+                        self.deleted_pod_ids.discard((pod_id, executor))
+
+    async def _run_backend_command(self, job_request: BaseServerRequest):
         command_id = job_request.command_id
         redis_service = self.container_service.redis_service
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
-        claim = BackendCommand(state="running", owner=uuid4().hex).model_dump_json()
-        try:
-            existing = await redis_service.claim_backend_command(command_id, claim)
-        except Exception as exc:
-            if kept:
-                return await self._reply_reset_not_kept(job_request, exc)
-            logger.exception(_m(
-                "Backend command dedup failed open",
-                extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
-            ))
-            return await self._run_miner_job(job_request)
+        claim = BackendCommand(
+            # kept so that a run a connector start cuts off can still be checked on its host and answered
+            state="finished" if kept else "running", owner=uuid4().hex, kept=kept, active_reset=kept,
+            request=job_request.model_dump_json() if kept else None,
+        ).model_dump_json()
+        while True:
+            try:
+                existing = await redis_service.claim_backend_command(
+                    command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token,
+                    job_request.pod_id if kept else None,
+                )
+                break
+            except ConnectorLeadLost:
+                logger.warning(_m(
+                    "Backend command not run: this connector does not hold the lead",
+                    extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
+                ))
+                await self._unstarted_after_lead_loss(job_request, claim)
+                return None
+            except (redis.exceptions.RedisError, ConnectionError, TimeoutError):
+                # any Redis failure, a server rejection (OOM, busy, read-only) included, is recoverable: never answered
+                # here, since a resend would then run what was answered not run. Retried with the same claim and owner
+                # token: one that landed with its reply lost is found this run's, so its answer is stored for a resend
+                logger.exception("Failed to claim backend command %s; retrying", command_id)
+            except Exception:
+                # a fault in the claim's own code fails the same way on every resend: not retried and not run, but
+                # answered, so the backend never waits on a command with no outcome
+                logger.exception("Backend command %s not run: its claim failed", command_id)
+                await self._reply_not_started(
+                    job_request, "The validator could not record the request; nothing was changed. Please try again.",
+                    FailedContainerErrorCodes.ExceptionError,
+                )
+                return None
+            await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
-        if kept:
-            # indexed from the claim on, so a delete during the run drops the claim and the answer is never kept
-            try:
-                await redis_service.index_kept_reset_answer(job_request.pod_id, command_id)
-            except Exception as exc:
-                with suppress(Exception):  # unreleased, the claim lapses after BACKEND_COMMAND_CLAIM_TTL_SECONDS
-                    await redis_service.update_backend_command(command_id, claim, "", 0)
-                return await self._reply_reset_not_kept(job_request, exc)
+        # A retry can outlast the lease. Check ownership after the lookup, before dispatch.
+        reboot = False
+        if isinstance(job_request, ContainerCreateRequest):
+            async def lookup() -> bool:
+                if inflight_creates.is_cancelled(job_request.pod_id, executor_key(job_request)):
+                    return False
+                return await redis_service.accepted_reboot(job_request.pod_id, command_id)
+
+            reboot = await self._until_stored(f"read accepted reboot {command_id}", lookup)
+        # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
+        # leader's to answer
+        while True:
+            lead_lasts_until = await self._until_stored(
+                f"check the claim of backend command {command_id}",
+                lambda: redis_service.holds_backend_command(
+                    command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+                ),
+            )
+            if lead_lasts_until is None or time.monotonic() < lead_lasts_until:
+                break
+            # a held reply that arrived after the lead it read could lapse proves neither: the keeper may have renewed
+            # the lead meanwhile, so only a fresh answer runs or releases the command
+        if lead_lasts_until is None:
+            logger.warning(_m(
+                "Backend command superseded before its run: not run",
+                extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
+            ))
+            await self._unstarted_after_lead_loss(job_request, claim)
+            return None
 
         responses: list[str] = []
         token = command_responses.set(responses)
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
-        heartbeat = asyncio.create_task(self._refresh_backend_command(command_id, claim))
         succeeded = False
         try:
-            result = await self._run_miner_job(job_request)
+            if isinstance(job_request, ContainerCreateRequest) and inflight_creates.is_cancelled(
+                job_request.pod_id, executor_key(job_request)
+            ):
+                # Cache the cancellation so a resend cannot recreate the deleted pod.
+                await self._reply_not_started(
+                    job_request, "The pod was deleted before creation started.", FailedContainerErrorCodes.ExceptionError
+                )
+                succeeded = True
+                return None
+            result = await self._run_miner_job(job_request, reboot=reboot)
             succeeded = True
             return result
         finally:
             _held_kept_answers.reset(held_token)
             command_responses.reset(token)
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
             # A failure without any answer releases the claim so a retry can run.
             value = (
                 BackendCommand(state="finished", responses=responses).model_dump_json()
@@ -1240,13 +1408,33 @@ class ComputeClient:
             )
 
             async def finish() -> None:
-                try:
-                    await redis_service.update_backend_command(
-                        command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+                # a claim left running holds its command for good, so the end is stored before the command counts as
+                # done
+                # Reuse the interrupted-run path for an indeterminate stop.
+                # It opens a fresh trusted connection and never repeats the reset.
+                pending = (
+                    held and isinstance(held[-1], PodGpuResetResult)
+                    and held[-1].pod_stopped is not False
+                    and not held[-1].ok and not held[-1].container_restarted and not held[-1].stopped_by_reset
+                    and await self._until_stored(
+                        f"check pending stop {command_id}", lambda: redis_service.get(f"reset_stop_pending:{command_id}")
                     )
-                except Exception:
-                    logger.exception("Failed to finish backend command: %s", command_id)
-                if held:
+                )
+                final = value
+                if pending:
+                    final = BackendCommand(
+                        state="finished", owner=CUT_OFF_OWNER, kept=True, request=job_request.model_dump_json()
+                    ).model_dump_json()
+                stored = await self._until_stored(
+                    f"finish backend command {command_id}",
+                    lambda: redis_service.update_backend_command(
+                        command_id, claim, final, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+                    ),
+                )
+                # a claim taken from this run (a connector start cut it off) has its answer from the new leader only
+                if pending and stored:
+                    self._check_interrupted_reset(command_id, job_request)
+                elif held and stored:
                     async with self.lock:
                         for message in held:
                             self.message_queue.append(message)
@@ -1257,20 +1445,120 @@ class ComputeClient:
             else:
                 await finish()
 
-    async def _reply_reset_not_kept(self, job_request: ResetPodGpuRequest, exc: Exception) -> None:
-        """A reset whose answer cannot be kept until the receipt is never run: a resend after a lost answer would
-        run it again. It is answered as not started; nothing on the host changed."""
-        logger.error(
-            _m(
-                "GPU reset not run: its answer could not be kept until the backend's receipt",
-                extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id, "error": str(exc)}),
+    async def _until_stored(self, what: str, store: Callable[[], Awaitable[T]]) -> T:
+        """Retries an owner-checked Redis write until it lands; a repeat after a lost reply changes nothing."""
+        while True:
+            try:
+                return await store()
+            except Exception:
+                logger.exception("Failed to %s; retrying", what)
+                await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+
+    def _check_interrupted_reset(self, command_id: str, request: ResetPodGpuRequest) -> None:
+        """One host check per interrupted reset in this process, kept referenced until it ends."""
+        if command_id in self.interrupted_reset_checks:
+            return
+        task = asyncio.create_task(self._answer_interrupted_reset(command_id, request))
+        self.interrupted_reset_checks[command_id] = task
+        task.add_done_callback(lambda _: self.interrupted_reset_checks.pop(command_id, None))
+
+    async def _answer_interrupted_reset(self, command_id: str, request: ResetPodGpuRequest) -> None:
+        """Store and send one replayable failure with the settled host state or an unknown outcome on timeout."""
+        redis_service = self.container_service.redis_service
+        lead = (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token)
+        check = InterruptedResetCheck.model_validate(request.model_dump())
+        extra = get_extra_info({**self.logging_extra, "command_id": command_id, "pod_id": request.pod_id})
+        # Bound each host check. Once a stop may have been sent, only a settled
+        # host read can complete recovery. A receipt or delete ends the wait.
+        while True:
+            try:
+                async with asyncio.timeout(settings.INTERRUPTED_RESET_CHECK_TIMEOUT_SECONDS):
+                    while True:
+                        raw = await self._until_stored(
+                            f"read interrupted reset {command_id}",
+                            lambda: redis_service.get(f"{BACKEND_COMMAND_PREFIX}{command_id}"),
+                        )
+                        held = BackendCommand.model_validate_json(raw) if raw else None
+                        if held is None or held.owner != CUT_OFF_OWNER or held.responses:
+                            return  # answered, or dropped by its receipt or the pod's delete
+                        # Successive leaders can hold byte-identical interrupted records.
+                        until = await self._until_stored(
+                            "check recovery ownership",
+                            lambda: redis_service.holds_backend_command(command_id, raw, *lead),
+                        )
+                        if until is None:
+                            return
+                        if time.monotonic() >= until:
+                            continue
+                        try:
+                            miner = await self.get_miner_axon_info(check.miner_hotkey)
+                            check.miner_address, check.miner_port = miner.ip, miner.port
+                            result = await self.container_service.handle_container(check)
+                        except Exception:
+                            logger.exception(_m("Interrupted GPU reset check failed", extra=extra))
+                            result = None
+                        if isinstance(result, ResetRunCheck):
+                            break
+                        logger.info(_m("Interrupted GPU reset not confirmed ended on the host: checked again", extra=extra))
+                        await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+            except TimeoutError:
+                result = None
+            # Only a confirmed stop writes progress. A running host alone cannot prove a restart.
+            progress = await self._until_stored(
+                f"read reset progress {command_id}", lambda: redis_service.get(f"reset_progress:{command_id}")
             )
+            if result is not None:
+                # Progress may have arrived after the mount check. Recheck with
+                # that evidence rather than counting an unmounted pod as restarted.
+                if result.mount_missing and progress is not None:
+                    await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+                    continue
+                break
+            if progress is None and not await self._until_stored(
+                f"check pending stop {command_id}", lambda: redis_service.get(f"reset_stop_pending:{command_id}")
+            ):
+                break
+            await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+        stopped = progress is not None or (result is not None and result.stopped_by_reset)
+        answer = PodGpuResetResult(
+            miner_hotkey=request.miner_hotkey,
+            executor_id=request.executor_id,
+            pod_id=request.pod_id,
+            workload_kind=request.workload_kind,
+            request_id=request.request_id,
+            ok=False,
+            # the code an old validator and the backend already read as "the reset's effect on the pod is not known"
+            error_code=GpuResetErrorCode.ExecutorUnreachable,
+            # A confirmed stop followed by a running host proves a restart.
+            container_restarted=stopped and result is not None and result.container_running,
+            detail="reset interrupted and not run again; " + (
+                "the outcome is unknown because the host check timed out"
+                if result is None else "the container is now " + ("running" if result.container_running else "stopped")
+            ),
+            # Saved progress proves a stop, but a timeout cannot establish whether the pod stayed down.
+            pod_stopped=True if stopped and result is not None else None,
+            stopped_by_reset=stopped,
+            gpus=json.loads(progress) if progress is not None else [],
+        ).model_dump_json()
+        stored = await self._until_stored(
+            f"answer interrupted reset {command_id}", lambda: redis_service.answer_cut_off_reset(command_id, answer, *lead)
         )
-        reply = self.container_service.container_error_reply(
-            job_request, "The reset could not start; nothing was changed", FailedContainerErrorCodes.ExceptionError
-        )
-        async with self.lock:
-            self.message_queue.append(reply)
+        if stored is None:
+            return  # dropped or superseded during the check
+        replies = [BaseValidatorResponse.parse(raw) for raw in stored.responses]
+        while True:
+            until = await self._until_stored(
+                "check recovery publication",
+                lambda: redis_service.holds_backend_command(command_id, stored.model_dump_json(), *lead),
+            )
+            if until is None:
+                return
+            async with self.lock:
+                # A renewal can outlast the lease observed before a slow reply or lock wait.
+                if time.monotonic() < until:
+                    for reply in replies:
+                        self.message_queue.append(reply)
+                    return
 
     async def _handle_backend_command_duplicate(
         self, job_request: BaseServerRequest, existing: BackendCommand
@@ -1278,7 +1566,13 @@ class ComputeClient:
         """A finished command is never run again: its cached answer is replayed, and one that cannot be decoded is
         answered with a failure that does not claim nothing changed (the command ran)."""
         command_id = job_request.command_id
-        if existing.state == "finished":
+        if existing.owner == CUT_OFF_OWNER and not existing.responses:
+            # never run again: answered by its host check (this resend's request serves a record stored without one),
+            # and that stored answer is what later resends replay
+            if isinstance(job_request, ResetPodGpuRequest):
+                self._check_interrupted_reset(command_id, job_request)
+            return
+        if not existing.running:
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
             except Exception:
@@ -1311,18 +1605,6 @@ class ComputeClient:
                 )
             )
 
-    async def _refresh_backend_command(self, command_id: str, claim: str) -> None:
-        ttl = settings.BACKEND_COMMAND_CLAIM_TTL_SECONDS
-        interval = min(settings.BACKEND_COMMAND_HEARTBEAT_SECONDS, ttl / 3)
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                await self.container_service.redis_service.update_backend_command(
-                    command_id, claim, claim, ttl
-                )
-            except Exception:
-                logger.exception("Failed to refresh backend command claim: %s", command_id)
-
     async def _run_miner_job(
         self,
         job_request: ContainerCreateRequest
@@ -1339,21 +1621,21 @@ class ComputeClient:
         | InstallJupyterServerRequest
         | ResetPodGpuRequest
         | LockPodGpuClocksRequest,
+        *,
+        reboot: bool = False,
     ):
         # DAH-2728: track the create from the moment this task picks it up. The axon lookup below
         # fetches the whole miner set on a cold cache, so a delete arriving seconds later can sail
         # past it and find nothing to cancel — and the create it raced then orphans its container.
         # DAH-6531: a node-left delete may be refused (another host, or a create of the pod running), so it leaves the
         # source create's records alone; that create retires its own record on exit
-        if isinstance(job_request, ContainerDeleteRequest):
-            # deleted or moved off this node: the backend never resends a reset of the pod here again
+        if isinstance(job_request, ContainerDeleteRequest) and not isinstance(
+            job_request, ContainerDeleteOnNodeLeftRequest
+        ):
             try:
                 await self.container_service.redis_service.drop_kept_reset_answers_of_pod(job_request.pod_id)
             except Exception:
                 logger.exception("Failed to drop the kept GPU reset answers of pod %s", job_request.pod_id)
-        if isinstance(job_request, ContainerDeleteRequest) and not isinstance(
-            job_request, ContainerDeleteOnNodeLeftRequest
-        ):
             # DAH-5437: the renter deleted this pod; a connector restart must not resume its in-flight create
             executor = executor_key(job_request)
             if inflight_creates.is_running(job_request.pod_id, executor):
@@ -1363,7 +1645,7 @@ class ComputeClient:
             return await self._drive_miner_job(job_request)
         executor = executor_key(job_request)
         async with self._create_result_after_registry():
-            return await self._run_create_job(job_request, executor)
+            return await self._run_create_job(job_request, executor, reboot=reboot)
 
     @asynccontextmanager
     async def _create_result_after_registry(self):
@@ -1400,11 +1682,14 @@ class ComputeClient:
                 # no await since the lock was released: the dedup always finds the result in the queue or here
                 _held_create_result_lists.pop(id(held), None)
 
-    async def _run_create_job(self, job_request: ContainerCreateRequest, executor):
+    async def _run_create_job(self, job_request: ContainerCreateRequest, executor, *, reboot: bool = False):
         with inflight_creates.track(job_request.pod_id, executor):
             redis_service = self.container_service.redis_service
             pod_id = job_request.pod_id
-            resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
+            fresh_id = f"create:{job_request.command_id}" if job_request.command_id else uuid4().hex
+            resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, fresh_id))
+            if reboot:
+                create_id = f"reboot:{job_request.command_id}"
 
             async def add() -> None:
                 if (pod_id, executor) in self.deleted_pod_ids:
@@ -1416,10 +1701,11 @@ class ComputeClient:
                     job_request.workload_kind,
                     create_id,
                     resumes=resumes,
+                    resume_on_restart=job_request.resume_on_restart,
                 )
 
             retrying = None
-            if not await self._write_backend_create_record(pod_id, add):
+            if not reboot and not await self._write_backend_create_record(pod_id, add):
                 retrying = asyncio.ensure_future(self._retry_backend_create_record(pod_id, add))
             create_id_token = renter_create_id.set(create_id)  # the create lock's owner, see executor_create_exclusion
             resumed_token = resumed_create.set(resumes > 0)
@@ -1431,7 +1717,8 @@ class ComputeClient:
                 if retrying is not None:
                     retrying.cancel()
                     await asyncio.wait({retrying})
-                await self._retire_backend_create_record(pod_id, create_id)
+                if not reboot:
+                    await self._retire_backend_create_record(pod_id, create_id)
                 if inflight_creates.is_only_create(pod_id):
                     self.deleted_pod_ids.discard((pod_id, executor))
 
@@ -1439,10 +1726,26 @@ class ComputeClient:
         """lium-io#1952: placed by the time its message was taken, before the create runs, so an older dispatch delayed
         on its way to its mark can neither drop nor overwrite a newer one's saved success. False when Redis failed."""
         try:
-            await self.container_service.redis_service.accept_create_dispatch(
-                job_request.pod_id, job_request.command_id, accepted_ns
+            service = self.container_service.redis_service
+            reboot = not await self._can_resume_create(job_request)
+            # Register before claiming the command. A resumed create already has a counted record.
+            create = None
+            if reboot or job_request.pod_id not in self.resume_by_pod_id:
+                create = InflightBackendCreate(
+                    miner_hotkey=job_request.miner_hotkey, executor_id=job_request.executor_id,
+                    workload_kind=job_request.workload_kind, started_at_unix_seconds=accepted_ns // 1_000_000_000,
+                    resume_on_restart=job_request.resume_on_restart,
+                    create_id=f"reboot:{job_request.command_id}" if reboot else f"create:{job_request.command_id}",
+                )
+            await service.accept_create_dispatch(
+                job_request.pod_id, job_request.command_id, accepted_ns, create,
+                # A resumable create must still reach the successor's startup report.
+                (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token) if reboot else None,
             )
             return True
+        except ConnectorLeadLost:
+            self.unrecorded_create_acceptances.pop((job_request.pod_id, job_request.command_id), None)
+            raise
         except Exception as exc:
             logger.warning(
                 _m(
@@ -1460,7 +1763,7 @@ class ComputeClient:
         pod_id = job_request.pod_id
         # this frame's tracking outlives the driver's: the result is queued once it ends too
         async with self._create_result_after_registry():
-            with inflight_creates.track(pod_id, executor_key(job_request)):
+            with inflight_creates.track(pod_id, executor_key(job_request), job_request.command_id):
                 for delay in CREATE_DISPATCH_RECORD_RETRY_DELAYS:
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(inflight_creates.wait_cancelled(pod_id), delay)
@@ -1473,7 +1776,12 @@ class ComputeClient:
                             )
                         )
                         return None
-                    if await self._accept_create_dispatch(job_request, accepted_ns):
+                    try:
+                        recorded = await self._accept_create_dispatch(job_request, accepted_ns)
+                    except ConnectorLeadLost:
+                        driver.close()
+                        return await self._unstarted_after_lead_loss(job_request, None)
+                    if recorded:
                         self.unrecorded_create_acceptances.pop((pod_id, job_request.command_id), None)
                         return await driver
         driver.close()
@@ -1492,11 +1800,13 @@ class ComputeClient:
         except Exception as exc:  # best-effort: losing it only loses the resend
             self._log_unacked_container_created_error(created.pod_id, exc)
 
-    async def _replayable_success(self, pod_id: str, message_json: str) -> bool:
+    async def _replayable_success(self, pod_id: str, message_json: str, command_id: str | None = None) -> bool:
         """a saved ContainerCreated the next reconnect will resend: readable and its pod still pending"""
         try:
             created = ContainerCreated.model_validate_json(message_json)
         except pydantic.ValidationError:
+            return False
+        if command_id is not None and created.command_id != command_id:
             return False
         return await self.container_service.redis_service.renting_in_progress(created.miner_hotkey, created.executor_id, pod_id)
 
@@ -1522,6 +1832,13 @@ class ComputeClient:
                 continue
             try:
                 if not await redis_service.renting_in_progress(created.miner_hotkey, created.executor_id, pod_id):
+                    # Keep the saved result for the restart sweep to restore after a startup wipe.
+                    if (
+                        created.command_id and created.pod_id == pod_id
+                        and await redis_service.accepted_reboot(pod_id, created.command_id)
+                        and await redis_service.current_create_dispatch(pod_id) == created.command_id
+                    ):
+                        continue
                     # the pending flag expired or was wiped: the backend no longer waits on this create
                     await redis_service.remove_unacked_container_created(pod_id, message_json)
                     continue
@@ -1559,6 +1876,12 @@ class ComputeClient:
             )
         )
 
+    def _queue_create_retirement(self, pod_id: str, create_id: str) -> None:
+        # Once sent, a Redis stall must not delay unrelated WebSocket replies.
+        self._retire_create_in_background(
+            pod_id, functools.partial(self.container_service.redis_service.remove_inflight_backend_create, pod_id, create_id)
+        )
+
     async def _retire_backend_create_record(self, pod_id: str, create_id: str) -> None:
         # only that create's own record, so a late removal never erases a newer create's; a failed
         # removal is retried in the background once Redis answers
@@ -1566,9 +1889,12 @@ class ComputeClient:
             self.container_service.redis_service.remove_inflight_backend_create, pod_id, create_id
         )
         if not await self._write_backend_create_record(pod_id, remove):
-            retiring = asyncio.ensure_future(self._retry_backend_create_record(pod_id, remove))
-            _retiring_backend_create_records.add(retiring)
-            retiring.add_done_callback(_retiring_backend_create_records.discard)
+            self._retire_create_in_background(pod_id, remove)
+
+    def _retire_create_in_background(self, pod_id: str, remove: Callable[[], Awaitable[None]]) -> None:
+        retiring = asyncio.ensure_future(self._retry_backend_create_record(pod_id, remove))
+        _retiring_backend_create_records.add(retiring)
+        retiring.add_done_callback(_retiring_backend_create_records.discard)
 
     async def _retire_backend_create_records_of_pod(self, pod_id: str, executor: tuple[str, str]) -> None:
         # DAH-5437: every recorded create of the pod on this executor, so a connector restart resumes none of them;
@@ -1732,6 +2058,18 @@ class ComputeClient:
             if loop.time() + LEAD_RENEWAL_INTERVAL_SECONDS >= lease_ends:
                 return self._hand_back_lead("the renewal was too slow: the lease would lapse before the next one")
 
+    async def check_interrupted_resets(self) -> None:
+        """A connector start: every kept reset cut off and not answered yet gets its host check (one stored without its
+        request waits for a resend to bring it)."""
+        interrupted = await self._until_stored(
+            "clear running backend commands on connector start",
+            lambda: self.container_service.redis_service.clear_running_backend_commands(
+                CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+            ),
+        )
+        for command_id, request in interrupted.items():
+            self._check_interrupted_reset(command_id, ResetPodGpuRequest.model_validate_json(request))
+
     async def fail_creates_cut_off_by_restart_until_done(self) -> None:
         # retried before any new create is accepted: a record left by a failed sweep would keep the
         # rented-pod recovery off its pod for good
@@ -1739,6 +2077,9 @@ class ComputeClient:
             try:
                 await self.fail_creates_cut_off_by_restart()
                 return
+            except ConnectorLeadLost as exc:
+                self._hand_back_lead("lost the lead during restart settlement", exc)
+                raise
             except Exception as exc:
                 logger.error(
                     _m(
@@ -1759,24 +2100,58 @@ class ComputeClient:
         redis_service = self.container_service.redis_service
         creates = await redis_service.inflight_backend_creates()
         unacked = await redis_service.unacked_container_created() if creates else {}
-        rented_pod_ids = await redis_service.rented_pod_ids() if creates else frozenset()
+        rented = await redis_service.rented_pod_executors() if creates else {}
         resumed: list[str] = []
-        reports: list[tuple[FailedContainerRequest, InflightBackendCreate]] = []
+        to_resume: list[tuple[str, InflightBackendCreate]] = []
+        reports: list[tuple[FailedContainerRequest | ContainerCreated, InflightBackendCreate]] = []
         reported_create_ids: dict[str, list[str]] = {}
         for pod_id, pod_creates in creates.items():
             if pod_id in self.resume_by_pod_id:
                 resumed.append(pod_id)  # resumed by an earlier attempt of this sweep, its record already counted
                 continue
-            create = max(pod_creates, key=lambda c: c.resumes)
-            if pod_id in unacked and await self._replayable_success(pod_id, unacked[pod_id]):
+            # A reboot is recorded at acceptance, before the claim. Only the current command
+            # can still be owed an answer. Never ask the backend to resume a reboot as a create.
+            if any(c.reboot_command for c in pod_creates):
+                current = await redis_service.current_create_dispatch(pod_id)
+                for item in pod_creates[:]:
+                    if item.reboot_command and item.reboot_command != current:
+                        await self._retire_backend_create_record(pod_id, item.create_id)
+                        pod_creates.remove(item)
+                if not pod_creates:
+                    continue
+            create = max(pod_creates, key=lambda c: (bool(c.reboot_command), c.resumes))
+            command_id = create.reboot_command
+            if command_id and pod_id in unacked:
+                try:
+                    saved = ContainerCreated.model_validate_json(unacked[pod_id])
+                except pydantic.ValidationError:
+                    pass
+                else:
+                    if (
+                        saved.command_id == command_id and saved.pod_id == pod_id
+                        and saved.executor_id == create.executor_id and saved.miner_hotkey == create.miner_hotkey
+                    ):
+                        await redis_service.restore_reboot_pending(
+                            create.miner_hotkey, create.executor_id, pod_id, command_id, unacked[pod_id],
+                            (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token),
+                        )
+            if pod_id in unacked and await self._replayable_success(pod_id, unacked[pod_id], command_id or None):
                 # DAH-5380: it was created, only the report is unanswered; the reconnect replays it ahead of the
-                # ResumedCreatesReport, so its pending flag and saved success stay and only the stale inflight records
-                # go (no running create owns them: the sweep runs before this connector accepts one)
+                # ResumedCreatesReport. Keep this reboot so another startup can restore the
+                # pending mark again if the backend has not acknowledged the success.
                 for stale in pod_creates:
-                    await self._retire_backend_create_record(pod_id, stale.create_id)
+                    if not command_id or stale.reboot_command != command_id:
+                        await self._retire_backend_create_record(pod_id, stale.create_id)
                 continue
-            if pod_id in rented_pod_ids or (
-                time.time() - create.started_at_unix_seconds > INFLIGHT_CREATE_MAX_AGE_SECONDS
+            if not command_id and (
+                # Only a known mismatch proves a cached rental is on the old node.
+                # Legacy records can lack either half of the executor key.
+                any(
+                    create.resume_on_restart is not True
+                    or ((not miner or miner == create.miner_hotkey) and (not executor or executor == create.executor_id))
+                    for miner, executor in rented.get(pod_id, ())
+                )
+                or time.time() - create.started_at_unix_seconds > INFLIGHT_CREATE_MAX_AGE_SECONDS
             ):
                 # DAH-5437: a create that ended but whose record removal failed; its container runs (or may, past
                 # the longest create), and a re-run would replace it by name
@@ -1784,33 +2159,53 @@ class ComputeClient:
                     await self._retire_backend_create_record(pod_id, stale.create_id)
                 continue
             # the validator wipes these flags on its own start; this covers a connector that restarted alone
-            await redis_service.remove_pending_pod(create.miner_hotkey, create.executor_id, pod_id)
+            if not command_id:
+                await redis_service.remove_pending_pod(create.miner_hotkey, create.executor_id, pod_id)
             for cut_off in pod_creates:  # whichever of the pod's cut-off creates held it
-                await redis_service.release_cut_off_create_lock(cut_off.executor_id, pod_id, cut_off.create_id)
-            if create.resumes < MAX_CREATE_RESUMES:
-                # the count survives another restart before the backend's re-send arrives; the re-sent create
-                # takes over this record (its create id), so the pod keeps one
-                await redis_service.add_inflight_backend_create(
-                    pod_id,
-                    create.miner_hotkey,
-                    create.executor_id,
-                    create.workload_kind,
-                    create.create_id,
-                    resumes=create.resumes + 1,
+                await redis_service.release_cut_off_create_lock(
+                    cut_off.executor_id, pod_id, cut_off.create_id, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
                 )
+            if not command_id and create.resumes < MAX_CREATE_RESUMES:
                 for other in pod_creates:
                     if other.create_id != create.create_id:
                         await self._retire_backend_create_record(pod_id, other.create_id)
-                self.resume_by_pod_id[pod_id] = (create.resumes + 1, create.create_id)
-                resumed.append(pod_id)
-                logger.warning(
-                    _m(
-                        "Create cut off by a connector restart, asking the backend to send it again",
-                        extra=get_extra_info({**self.logging_extra, "pod_id": pod_id, "resumes": create.resumes + 1}),
-                    )
-                )
+                to_resume.append((pod_id, create))
                 continue
-            reported_create_ids[pod_id] = [c.create_id for c in pod_creates]
+            if command_id:
+                for other in pod_creates:
+                    if other.create_id != create.create_id:
+                        await self._retire_backend_create_record(pod_id, other.create_id)
+                cached = await redis_service.get_backend_command(command_id)
+                if cached and cached.responses:
+                    try:
+                        reply = BaseValidatorResponse.parse(cached.responses[-1])
+                        if _terminal_create_reply(reply) and reply.command_id == command_id:
+                            reports.append((reply, create))
+                            continue
+                    except Exception:
+                        logger.exception("Could not replay reboot answer for %s", command_id)
+                # The durable failure can precede command completion. Prefer its exact
+                # result to a synthetic interruption for the same dispatch.
+                for raw in await redis_service.saved_command_failures(
+                    command_id, settings.HOST_FAULT_FAILURE_RESEND_SECONDS
+                ):
+                    try:
+                        failure = FailedContainerRequest.model_validate_json(raw)
+                    except pydantic.ValidationError:
+                        continue
+                    if failure.command_id == command_id and failure.pod_id == pod_id and _is_host_fault_failure(raw):
+                        reports.append((failure, create))
+                        break
+                else:
+                    # The previous connector may still be draining. Keep the dispatch
+                    # replayable and let the backend time out a truly unanswered reboot.
+                    # A failure it keeps later reaches this socket via _reconcile_host_fault_failures.
+                    self._retire_create_in_background(
+                        pod_id, functools.partial(redis_service.expire_declined_reboot, pod_id, command_id)
+                    )
+                continue
+            else:
+                reported_create_ids[pod_id] = [c.create_id for c in pod_creates]
             reports.append((
                 FailedContainerRequest(
                     miner_hotkey=create.miner_hotkey,
@@ -1819,19 +2214,43 @@ class ComputeClient:
                     workload_kind=create.workload_kind,
                     error_type=FailedContainerErrorTypes.ContainerCreationFailed,
                     error_code=FailedContainerErrorCodes.UnknownError,
+                    command_id=command_id,
                     msg="The create was interrupted by a validator restart. Please try again.",
                     detail=f"validator connector restarted during the create (started {create.started_at_unix_seconds})",
                     failure_step=CREATE_CUT_OFF_BY_RESTART_STEP,
                 ),
                 create,
             ))
+        for report, create in reports:
+            if create.reboot_command and isinstance(report, FailedContainerRequest):
+                await redis_service.clear_failed_reboot_marker(
+                    create.miner_hotkey, create.executor_id, report.pod_id, create.reboot_command,
+                    CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token,
+                )
+        # A failed reboot cleanup can hand the sweep to another connector.
+        # Only count resumes after that cleanup succeeds.
+        for pod_id, create in to_resume:
+            # the count survives another restart before the backend's re-send arrives; the re-sent create
+            # takes over this record (its create id), so the pod keeps one
+            if not await redis_service.resume_backend_create(
+                pod_id, create, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+            ):
+                continue
+            resumed.append(pod_id)
+            self.resume_by_pod_id[pod_id] = (create.resumes + 1, create.create_id)
+            logger.warning(
+                _m(
+                    "Create cut off by a connector restart, asking the backend to send it again",
+                    extra=get_extra_info({**self.logging_extra, "pod_id": pod_id, "resumes": create.resumes + 1}),
+                )
+            )
         # pod id -> the interrupted creates' ids, retired once the pod's report is sent
         self._restart_reported_create_ids = reported_create_ids
         for report, create in reports:
             self.message_queue.append(report)
             logger.warning(
                 _m(
-                    "Create cut off by a connector restart, reported failed",
+                    "Queued create result after connector restart",
                     extra=get_extra_info({**self.logging_extra, "pod_id": report.pod_id, **create.model_dump(mode="json")}),
                 )
             )
@@ -1865,9 +2284,8 @@ class ComputeClient:
     async def _hand_back_during_drain(self, job_request: BaseServerRequest) -> None:
         """A command received after the rollout SIGTERM is never started here. No backend command claim is taken, so
         the backend's resend runs on the new leader. A create of a new pod goes to the in-flight create record, which
-        the new leader's restart sweep asks the backend to send again. A reboot or edit (its request names the pod's
-        kept volume, or the pod's container is listed) is answered as not started: the backend resends only a
-        PENDING create from the sweep's report, so a recorded reboot would never be answered. A delete is left
+        the new leader's restart sweep asks the backend to send again. A reboot or edit is answered as not started:
+        the backend resends only a PENDING create from the sweep's report. A delete is left
         unanswered: the backend re-sends an unanswered delete without counting it as a retry. A key add is refused with
         NoSshKeys, the code that settles only that unstarted add, so a later removal is not held. Anything else is
         answered as not started."""
@@ -1884,9 +2302,7 @@ class ComputeClient:
             # a resent resumed create keeps its count, so restarts never resume it forever
             resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
             try:
-                # a reboot is told by its request, the cache only backs it up: a stale cache must not record one
-                redis_service = self.container_service.redis_service
-                if not job_request.local_volume and pod_id not in await redis_service.rented_pod_ids():
+                if await self._can_resume_create(job_request):
                     await self.container_service.redis_service.add_inflight_backend_create(
                         pod_id,
                         job_request.miner_hotkey,
@@ -1894,10 +2310,14 @@ class ComputeClient:
                         job_request.workload_kind,
                         create_id,
                         resumes=resumes,
+                        resume_on_restart=job_request.resume_on_restart,
                     )
                     return
             except Exception as exc:
                 self._log_backend_create_tracking_error(pod_id, exc)  # unrecorded: answered as not started below
+        await self._reply_drain_failure(job_request)
+
+    async def _reply_drain_failure(self, job_request: BaseServerRequest) -> None:
         error_code = (
             FailedContainerErrorCodes.NoSshKeys
             if isinstance(job_request, AddSshPublicKeyRequest)
