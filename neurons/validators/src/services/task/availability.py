@@ -119,6 +119,11 @@ NODE_GPU_FAULT_CODES = frozenset(
 )
 
 
+# DAH-8541: an entry the node takes once free (the driver hold of a rented node below the floor). The backend's listing
+# and rent guard skip it while a pod holds the node, so the node is held the moment its last rental ends.
+APPLIES_WHEN_FREE = "applies_when_free"
+
+
 def _is_the_nodes_own_fault(error: dict[str, Any]) -> bool:
     """A lost or broken GPU, or a node that declares fewer ports than it needs (DAH-3698).
 

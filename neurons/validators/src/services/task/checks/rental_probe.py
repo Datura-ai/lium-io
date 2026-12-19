@@ -41,7 +41,7 @@ from services.redis_service import (
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
 from ...node_host import node_ssh_connect, open_public_connection
-from ..availability import failed_check_event
+from ..availability import APPLIES_WHEN_FREE, failed_check_event
 from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, NO_TASK_TIME_REASONS, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
 from ..messages import render_message
@@ -843,6 +843,16 @@ async def _driver_hold(ctx: Context) -> str | None:
     return None if created else minimum
 
 
+def _driver_hold_when_free(ctx: Context) -> list[dict]:
+    """The driver hold a rented node below the minimum takes once free, marked APPLIES_WHEN_FREE (DAH-8541). A rented node
+    is never held here (its rental would score zero), so its list was empty and the backend listed it the moment its last
+    rental ended, until the next cycle. The rental's score is untouched: the probe still skips a rented node."""
+    if not branch_floor_hold_started() or not (minimum := driver_below_minimum(_node_driver(ctx))):
+        return []
+    hold = failed_check_event(False, [_driver_below_minimum_event(ctx, _node_driver(ctx), minimum)])
+    return [{**hold.model_dump(mode="json"), APPLIES_WHEN_FREE: True}]
+
+
 def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
     """The hold of a free node whose NVIDIA driver is below the minimum; the remediation names the version needed."""
     return render_message(
@@ -1349,15 +1359,16 @@ async def with_the_unproven_hold(
 ) -> list[dict] | None:
     """A run's availability errors, with the listing hold of a node no probe has passed on, or of a free node below the
     minimum NVIDIA driver, when the run ended before the probe (an earlier check failed): its list would otherwise be
-    [], which lifts the hold. Unchanged
-    for any other node, a rented one, an unreadable record, a pipeline without the probe, or None (the stored
+    [], which lifts the hold. A rented node below the minimum driver gets the hold it takes once free
+    (_driver_hold_when_free), whether or not the probe ran. Unchanged
+    for any other node, an unreadable record, a pipeline without the probe, or None (the stored
     listing, and the hold the last run left, are kept)."""
     if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
         return errors
-    if any(event.check_id == RentalProbeCheck.check_id for event in events):
-        return errors
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
+        return [*errors, *_driver_hold_when_free(ctx)]
+    if any(event.check_id == RentalProbeCheck.check_id for event in events):
         return errors
     minimum = await _driver_hold(ctx)
     if minimum == _IDLENESS_UNREAD:
