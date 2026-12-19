@@ -929,6 +929,9 @@ async def test_an_unstoppable_container_fails_the_edit_before_anything_is_destro
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "park_current_container"
     assert all(detail in result.detail for detail in details)
+    if stop_exit:
+        assert "the pod was left as it was" not in result.detail
+        assert "pod_state_after_undo" in result.detail
     assert _docker(ssh.commands, "rename") == [
         f"/usr/bin/docker rename {name} {parked}",
         f"/usr/bin/docker rename {parked} {name}",
@@ -2101,6 +2104,11 @@ async def test_park_renames_back_only_when_a_last_read_says_it_still_runs(svc, m
     assert result.failure_step == "park_current_container"
     assert len(reads) == 2
     after_last_read = ssh.commands[after_last_read_at[0] :]
+    # The diagnostic read must follow the entire undo. It cannot drive another rename or start.
+    assert after_last_read[-1] == (
+        "/usr/bin/docker inspect --type container -f '{{.Id}} {{.Name}} {{.State.Status}}' " + f"id-{name}"
+    )
+    after_last_read = after_last_read[:-1]
     if park_renames_back:
         assert after_last_read == [f"/usr/bin/docker rename {parked} {name}"]
         svc._bring_up_existing_container.assert_not_awaited()
@@ -3429,3 +3437,34 @@ async def test_failed_edit_retries_only_its_replacement_before_rename(occupied, 
     assert [cmd for cmd in attempts if "docker rm" in cmd] == [removed, removed]
     assert bool(swap.undo_error) == occupied
     assert ("/usr/bin/docker start pod_abc" in attempts) == (not occupied)
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        ("original /pod running", "running"),
+        ("original /pod exited", "down"),
+        ("original /pod restarting", "unknown"),
+        ("other /pod running", "unknown"),
+        ("original /parked running", "unknown"),
+        ("", "unknown"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_park_restore_observation_requires_original_identity(answer, expected, monkeypatch):
+    swap = docker_service._EditSwap(_ssh_recording(), "pod", {}, redis=Mock(), executor_id="ex-1")
+    swap.parked_id = "original"
+    inspect = AsyncMock(return_value=SimpleNamespace(stdout=answer, exit_status=0))
+    monkeypatch.setattr(docker_service, "_run_closing_channel_on_timeout", inspect)
+    assert await swap._park_restore_observation() == expected
+    inspect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_park_restore_timeout_preserves_uncertainty_and_delete_budget(monkeypatch):
+    swap = docker_service._EditSwap(_ssh_recording(), "pod", {}, redis=Mock(), executor_id="ex-1")
+    swap.parked_id = "original"
+    inspect = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(docker_service, "_run_closing_channel_on_timeout", inspect)
+    assert await swap._park_restore_observation() == "unknown"
+    assert 3 * inspect.await_args.kwargs["timeout"] < docker_service.CANCELLED_CREATE_ABORT_TIMEOUT_SECONDS
