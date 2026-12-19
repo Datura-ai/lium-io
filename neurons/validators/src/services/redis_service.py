@@ -579,8 +579,8 @@ def pass_mark(cards) -> str:
 
 
 def pass_covers(mark: str | None, card: str) -> bool:
-    """Whether a holder's pass mark holds `card`. A plain timestamp (a mark from before the cards were recorded, or the
-    index build's) holds every card until its TTL."""
+    """Whether a holder's pass mark holds `card`. A plain timestamp (a mark from before the cards were recorded) holds
+    every card until its TTL."""
     if mark is None:
         return False
     try:
@@ -2240,16 +2240,17 @@ class RedisService:
         if not await self.redis.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, "building", ex=600, nx=True):
             return _decoded(await self.redis.get(GPU_ANCHOR_HOLDERS_BUILT_KEY) or b"") == GPU_ANCHOR_HOLDERS_BUILT
         candidates: dict[str, list[tuple[float, int, str]]] = {}
+        anchored: dict[str, list[str]] = {}
         for raw_field, raw in (await self.redis.hgetall(VERIFIED_JOB_COUNT_KEY)).items():
             try:
                 record = json.loads(raw)
             except ValueError:
                 continue
             rank = (float(record.get("anchored_at") or 0), -int(record.get("count") or 0), _decoded(raw_field))
-            for gpu_uuid in anchor_uuids(record):
+            anchored[_decoded(raw_field)] = anchor_uuids(record)
+            for gpu_uuid in anchored[_decoded(raw_field)]:
                 candidates.setdefault(gpu_uuid, []).append(rank)
         shared: dict[tuple[str, str], list[str]] = {}
-        now = str(time.time())
         async with self.redis.pipeline(transaction=False) as pipe:
             for gpu_uuid, held in sorted(candidates.items()):
                 held.sort()
@@ -2257,8 +2258,9 @@ class RedisService:
                 for *_, other in held[1:]:
                     shared.setdefault((holder, other), []).append(gpu_uuid)
                 pipe.set(gpu_anchor_holder_key(gpu_uuid), holder, nx=True)
+            # card-scoped like every pass mark: a later failed-cycle write must get no hold on cards this record never had
             for holder in {f for held in candidates.values() for *_, f in held}:
-                pipe.set(gpu_identity_pass_key(holder), now, ex=GPU_HOLDER_RELEASE_SECONDS, nx=True)
+                pipe.set(gpu_identity_pass_key(holder), pass_mark(anchored[holder]), ex=GPU_HOLDER_RELEASE_SECONDS, nx=True)
             pipe.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, GPU_ANCHOR_HOLDERS_BUILT)
             await pipe.execute()
         for (holder, other), cards in shared.items():
