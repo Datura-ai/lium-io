@@ -3942,9 +3942,12 @@ def _fenced_stop_command(
         f"expected={shlex.quote(started_at)}; "
         'started=$($d inspect -f "{{.State.StartedAt}}" "$id") || exit 3; '
         '[ "$started" = "$expected" ] || exit 4; '
+        # An unreadable state still unpauses: our pause is the likely one (the fence lock excludes our other
+        # pauses) and leaving it would freeze the pod; unpausing a running container is a no-op.
         'restore_pause() { '
-        'state=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || return 0; '
-        '[ "$state" = "$acquired" ] && $d unpause "$id" >/dev/null 2>&1 || :; }; '
+        'if state=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id"); then '
+        '[ "$state" = "$acquired" ] || return 0; fi; '
+        '$d unpause "$id" >/dev/null 2>&1 || :; }; '
         "trap 'exit 3' HUP INT TERM; "
         'if $d pause "$id" >/dev/null 2>&1; then '
         # A restart can land between the initial inspect and pause. Undo our

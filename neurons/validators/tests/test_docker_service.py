@@ -15191,6 +15191,7 @@ case "$1" in
     *Paused*StartedAt*)
       if [ "{kill_mode}" = interrupt ] && [ ! -f "$s/missed" ]; then touch "$s/missed"; kill -TERM "$PPID"; exit 1; fi
       if [ "{kill_mode}" = inspect_once ] && [ ! -f "$s/missed" ]; then touch "$s/missed"; exit 1; fi
+      if [ "{kill_mode}" = inspect_down ] && [ "$(cat "$s/paused")" = true ]; then exit 1; fi
       echo "$(cat "$s/paused") $(cat "$s/started_at")" ;;
     *Running*) cat "$s/running" ;;
     *StartedAt*) cat "$s/started_at" ;;
@@ -15244,7 +15245,8 @@ def test_fenced_stop_thaws_only_a_killed_run(tmp_path, monkeypatch, mode, expect
         assert "unpause cid" not in calls and paused == "true" and running == "true"
 
 
-@pytest.mark.parametrize("mode", ["inspect_once", "interrupt"])
+# inspect_down: every state read after our pause fails, the cleanup's included; our pause is still undone
+@pytest.mark.parametrize("mode", ["inspect_once", "interrupt", "inspect_down"])
 def test_fenced_stop_restores_pause_after_first_inspection_fails(tmp_path, mode):
     code, calls, paused, running = _run_fence(tmp_path, expected_mount=1, kill_mode=mode)
     assert code == 3 and running == "true" and paused == "false"

@@ -131,8 +131,9 @@ WS_PING_TIMEOUT = 40
 # not an executor step, so the backend never counts it against the host
 CREATE_CUT_OFF_BY_RESTART_STEP = "validator_restarted"
 BACKEND_CREATE_TRACKING_RETRY_SECONDS = 5
-# F-291: how often a socket re-reads the kept host-fault failures for ones another connector kept after it connected
-HOST_FAULT_RECONCILE_SECONDS = 30
+# F-291: how often a socket re-reads the kept host-fault failures for ones another connector kept after it connected;
+# short enough that one failed read still delivers well inside a minute while the pod bills
+HOST_FAULT_RECONCILE_SECONDS = 10
 # a create record's removal retried after its create ended, held so the task is not collected
 _retiring_backend_create_records: set[asyncio.Task] = set()
 # DAH-5437: a create cut off by a connector restart runs again this many times; past it (say the create itself
