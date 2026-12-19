@@ -2282,8 +2282,14 @@ class RedisService:
         if held:
             lost = await self._write_held_reset(field, data, prev_info, holders_seen, attested, claimed, pins)
         else:
+            # without a re-anchor the reset keeps the anchor as it is now, never the one it read (a run may have moved it)
             lost = await self._write_record(
-                field, lambda current: data, holders_seen, attested=attested, claimed=claimed, pins=pins
+                field,
+                lambda current: data if reanchor_uuids else {**data, GPU_ANCHOR_KEY: current.get(GPU_ANCHOR_KEY, "")},
+                holders_seen,
+                attested=attested,
+                claimed=claimed,
+                pins=pins,
             )
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the

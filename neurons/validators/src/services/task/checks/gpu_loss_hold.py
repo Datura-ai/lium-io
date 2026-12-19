@@ -279,8 +279,6 @@ class GpuLossHoldCheck:
             if stranded is not None:
                 # only for the reset decision below: renter pod ids stay out of the event
                 affected = stranded.pop("affected_pod_ids", [])
-                if mark is not None and replaced_all:
-                    await self._forget(ctx, key)
                 await self._recheck_soon(ctx)
                 if not stranded["missing_uuids"]:
                     # no container read names an old GPU: no verdict on the pod, not a GPU loss. Fatal all the same,
@@ -306,6 +304,9 @@ class GpuLossHoldCheck:
                     loss = self._lost(ctx, DropMark(True, stamp, stamp), {"faults": [fault], **stranded}, fatal=True)
                     result = CheckResult(passed=False, event=event, fatal=True, extra_events=[loss.event])
                     return _with_pod_states(result, ctx, pod_states)
+                # the hold ends only once the new set cleared the identity check: an unread or refused set keeps it
+                if mark is not None and replaced_all:
+                    await self._forget(ctx, key)
                 stamp = now.isoformat()
                 ctx = await _with_kernel_gpu_uuids(ctx)
                 # fatal: the cycle scores 0 (no passing report for a pod with no GPU) and nothing re-anchors yet

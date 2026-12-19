@@ -629,6 +629,29 @@ async def test_a_committed_reanchor_keeps_proof_for_the_cards_it_now_anchors_and
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True], ids=["reset", "held-reset"])
+async def test_a_reset_without_a_reanchor_keeps_the_anchor_written_after_it_read_the_record(held):
+    """A reset read before another run re-anchored the node never restores the anchor it read."""
+    service = _redis_service()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={}, attested={"gpu-001": "id-1"})
+    stale = await service.get_verified_job_info("hk", EXECUTOR)
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    await service.set_verified_job_info(
+        "hk",
+        EXECUTOR,
+        prev_info={**record, "uuids": ""},
+        uuids="gpu-002",
+        holders_seen={"gpu-002": None},
+        attested={"gpu-002": "id-2"},
+    )
+    assert (await _record(service))["uuids"] == "gpu-002"
+
+    await service.clear_verified_job_info("hk", EXECUTOR, prev_info=stale, held=held)
+
+    assert (await _record(service))["uuids"] == "gpu-002"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["failed-pass", "reset"])
 async def test_a_reanchor_on_a_failed_cycle_rewrites_the_proof_for_the_cards_it_now_anchors(path):
     service = _redis_service()

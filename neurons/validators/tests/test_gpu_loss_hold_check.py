@@ -996,6 +996,28 @@ async def test_a_placeholder_set_under_a_pod_is_withheld_not_pod_gpus_gone(conte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listed,serials,kept",
+    [
+        pytest.param([*NEW_CARDS[:3], FILLER], None, True, id="withheld-keeps-the-hold"),
+        pytest.param(NEW_CARDS, [f"165000000030{i}" for i in range(4)], False, id="accepted-ends-the-hold"),
+    ],
+)
+async def test_a_dropout_hold_ends_only_when_the_replacement_under_a_pod_is_accepted(
+    context_factory, listed, serials, kept
+):
+    """F-59: a refused replacement must not erase the hold that makes the returning cards pass a load test."""
+    redis = FakeRedis()
+    ctx = _swapped(context_factory, redis, listed, serials)
+    redis.store[gpu_loss_hold._key(ctx)] = json.dumps(HELD_BY_A_DROPOUT)
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert _withheld(result) is kept
+    assert (gpu_loss_hold._key(ctx) in redis.store) is kept
+
+
+@pytest.mark.asyncio
 async def test_a_clean_vm_restart_set_under_a_pod_is_still_pod_gpus_gone(context_factory):
     result = await GpuLossHoldCheck().run(
         _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
