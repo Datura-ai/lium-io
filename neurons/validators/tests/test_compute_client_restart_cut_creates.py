@@ -2684,33 +2684,55 @@ async def test_reboot_recovers_saved_failure_before_claim_completion(late):
     if not late:
         await client.fail_creates_cut_off_by_restart()
         assert client.message_queue == [failure]
-    else:
-        # F-287: kept after the startup sweep; the active socket gets it from the channel, with no reconnect
-        client.ws = None
-        await client._send_kept_host_fault_failure(reboot.command_id)
-        assert not client.message_queue  # no socket: the next connect resends it
-        client.ws = object()
-        await client._send_kept_host_fault_failure(reboot.command_id)
-        assert client.message_queue == [failure]
     await client._resend_host_fault_failures()
     assert client.message_queue == [failure]
 
 
 @pytest.mark.asyncio
-async def test_keeping_a_host_fault_failure_names_its_command_on_the_channel():
-    """F-287: the connector holding the backend socket learns of a failure another connector kept."""
-    from services.redis_service import HOST_FAULT_FAILURE_CHANNEL
-
+async def test_a_failure_kept_after_the_socket_connected_goes_out_on_it_without_a_reconnect(monkeypatch):
+    """F-287/F-291: a draining connector keeps a host-fault failure after the active socket's connect-time resend. The
+    socket's next re-read of the kept record sends it once, with no reconnect or notification."""
     service = _redis_service()
-    pubsub = service.redis.pubsub()
-    await pubsub.subscribe(HOST_FAULT_FAILURE_CHANNEL)
-    try:
-        await pubsub.get_message(timeout=1)  # the subscribe confirmation
-        await service.keep_host_fault_failure("reboot-a", ["{}"])
-        message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1)
-    finally:
-        await pubsub.aclose()
-    assert json.loads(message["data"]) == {"command_id": "reboot-a"}
+    client = _client(service)
+    client.lock = asyncio.Lock()
+    early = FailedContainerRequest(
+        pod_id="pod-0", miner_hotkey="miner-hk", executor_id="exec-0", command_id="reboot-0",
+        msg="early", error_code=FailedContainerErrorCodes.ExecutorUnreachable,
+    )
+    late = early.model_copy(update={"pod_id": "pod-1", "executor_id": "exec-1", "command_id": "reboot-1", "msg": "late"})
+    await service.keep_host_fault_failure(early.command_id, [early.model_dump_json()])
+    sent: set[str] = set()
+    await client._resend_host_fault_failures(sent)  # connect time
+    assert client.message_queue == [early]
+    client.message_queue.clear()  # sent on the socket
+
+    await service.keep_host_fault_failure(late.command_id, [late.model_dump_json()])
+    await client._resend_host_fault_failures(sent)  # reconcile round
+    assert client.message_queue == [late]  # the early one is not sent again
+    client.message_queue.clear()
+    await client._resend_host_fault_failures(sent)  # next round
+    assert client.message_queue == []
+
+
+@pytest.mark.asyncio
+async def test_host_fault_reconcile_retries_after_a_failed_read(monkeypatch):
+    """F-291: a failed re-read does not stop the loop; the next round reads again."""
+    monkeypatch.setattr("clients.compute_client.HOST_FAULT_RECONCILE_SECONDS", 0)
+    client = _client(_redis_service())
+    rounds = []
+
+    async def resend(sent):
+        rounds.append(sent)
+        if len(rounds) == 1:
+            raise ConnectionError("redis down")
+        if len(rounds) == 3:
+            raise asyncio.CancelledError
+
+    client._resend_host_fault_failures = resend
+    sent: set[str] = set()
+    with pytest.raises(asyncio.CancelledError):
+        await client._reconcile_host_fault_failures(sent)
+    assert len(rounds) == 3 and all(r is sent for r in rounds)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kept", [True, False])

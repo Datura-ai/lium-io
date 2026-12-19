@@ -68,9 +68,6 @@ KEPT_RESET_ANSWERS_PREFIX = "kept_reset_answers:"
 # again on every backend socket for HOST_FAULT_FAILURE_RESEND_SECONDS, since one the backend lost (its database and
 # broker down, then a restart) is not otherwise sent again. The backend ignores a copy of one it already has.
 HOST_FAULT_FAILURES_KEY = "host_fault_create_failures"
-# F-287: names the command of each newly kept failure, so the connector holding the backend socket sends it now. A
-# draining connector can keep one after the active socket's connect-time resend, which would otherwise miss it.
-HOST_FAULT_FAILURE_CHANNEL = "host_fault_create_failure_channel"
 DUPLICATED_MACHINE_SET = "duplicated_machines"
 RENTAL_SUCCEED_MACHINE_SET = "rental_succeed_machines"
 AVAILABLE_PORT_MAPS_PREFIX = "available_port_maps"
@@ -1330,7 +1327,6 @@ class RedisService:
 
     async def keep_host_fault_failure(self, command_id: str, responses: list[str]) -> None:
         await self.hset(HOST_FAULT_FAILURES_KEY, command_id, json.dumps({"at": time.time(), "responses": responses}))
-        await self.publish(HOST_FAULT_FAILURE_CHANNEL, {"command_id": command_id})
 
     async def saved_command_failures(self, command_id: str, max_age_seconds: float) -> list[str]:
         raw = await self.hget(HOST_FAULT_FAILURES_KEY, command_id)

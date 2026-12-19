@@ -98,9 +98,6 @@ class FakeRedis:
         for field in fields:
             self.values.get(key, ({}, 0))[0].pop(field, None)
 
-    async def publish(self, channel, message):
-        return 0
-
     async def scan_iter(self, *, match, count):
         for key in list(self.values):
             if fnmatch(key, match):

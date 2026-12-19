@@ -107,7 +107,6 @@ from services.redis_service import (
     DUPLICATED_MACHINE_SET,
     EXECUTORS_UPTIME_PREFIX,
     GPU_ESTIMATES_CHANNEL,
-    HOST_FAULT_FAILURE_CHANNEL,
     InflightBackendCreate,
     INSPECTOR_EVENT_CHANNEL,
     RENTAL_SUCCEED_MACHINE_SET,
@@ -132,6 +131,8 @@ WS_PING_TIMEOUT = 40
 # not an executor step, so the backend never counts it against the host
 CREATE_CUT_OFF_BY_RESTART_STEP = "validator_restarted"
 BACKEND_CREATE_TRACKING_RETRY_SECONDS = 5
+# F-291: how often a socket re-reads the kept host-fault failures for ones another connector kept after it connected
+HOST_FAULT_RECONCILE_SECONDS = 30
 # a create record's removal retried after its create ended, held so the task is not collected
 _retiring_backend_create_records: set[asyncio.Task] = set()
 # DAH-5437: a create cut off by a connector restart runs again this many times; past it (say the create itself
@@ -474,12 +475,16 @@ class ComputeClient:
         self.ws = ws
         if report is None:
             await self.resend_unacked_container_created()
-        await self._resend_host_fault_failures()
-
-        async for raw_msg in ws:
-            await self.handle_message(raw_msg)
-            if self.resumed_creates_report is not None and self._answers_a_replayed_success(raw_msg):
-                await self._send_resumed_creates_report_once_answered(ws)
+        sent_host_faults: set[str] = set()
+        await self._resend_host_fault_failures(sent_host_faults)
+        reconcile = asyncio.create_task(self._reconcile_host_fault_failures(sent_host_faults))
+        try:
+            async for raw_msg in ws:
+                await self.handle_message(raw_msg)
+                if self.resumed_creates_report is not None and self._answers_a_replayed_success(raw_msg):
+                    await self._send_resumed_creates_report_once_answered(ws)
+        finally:
+            reconcile.cancel()
 
     def _answers_a_replayed_success(self, raw_msg: str | bytes) -> bool:
         """pops the success a rent-finished answers; one naming another dispatch of the pod answers nothing"""
@@ -502,14 +507,19 @@ class ComputeClient:
         self.resumed_creates_report = None
         self.create_accepted_while_report_pending = False
 
-    async def _resend_host_fault_failures(self) -> None:
+    async def _resend_host_fault_failures(self, sent: set[str] | None = None) -> None:
         """DAH-5592: the host-fault create failures of the last HOST_FAULT_FAILURE_RESEND_SECONDS, again on this socket.
+        With `sent` (this socket's), only those not yet queued on it, and each is added.
         A failed Redis read raises: run_forever then reconnects and reads again, since nothing else would resend them."""
         raws = await self.container_service.redis_service.recent_host_fault_failures(
             settings.HOST_FAULT_FAILURE_RESEND_SECONDS
         )
         replies = []
         for raw in raws:
+            if sent is not None:
+                if raw in sent:
+                    continue
+                sent.add(raw)  # also an unreadable one: skipped once, not logged again each round
             try:
                 replies.append(BaseValidatorResponse.parse(raw))
             except Exception:  # one unreadable record is skipped, not retried by reconnecting forever
@@ -521,25 +531,16 @@ class ComputeClient:
                 if reply not in self.message_queue:
                     self.message_queue.append(reply)
 
-    async def _send_kept_host_fault_failure(self, command_id: str) -> None:
-        """F-287: a host-fault failure kept after this socket's connect-time resend (a draining connector's reboot)
-        goes out on this socket now, not after the backend's reboot timeout left the pod billed. Without a socket,
-        the next connect resends every kept failure anyway. The backend ignores a copy of one it already has."""
-        if self.ws is None:
-            return
-        raws = await self.container_service.redis_service.saved_command_failures(
-            command_id, settings.HOST_FAULT_FAILURE_RESEND_SECONDS
-        )
-        replies = []
-        for raw in raws:
+    async def _reconcile_host_fault_failures(self, sent: set[str]) -> None:
+        """F-287/F-291: a host-fault failure kept after this socket's connect-time resend (a draining connector's
+        reboot) goes out on this socket within HOST_FAULT_RECONCILE_SECONDS, read from the kept record itself, not
+        after the backend's reboot timeout left the pod billed. A failed read is retried next round."""
+        while True:
+            await asyncio.sleep(HOST_FAULT_RECONCILE_SECONDS)
             try:
-                replies.append(BaseValidatorResponse.parse(raw))
+                await self._resend_host_fault_failures(sent)
             except Exception:
-                logger.exception(_m("Skipped an unreadable kept host-fault create failure", extra=self.logging_extra))
-        async with self.lock:
-            for reply in replies:
-                if reply not in self.message_queue:
-                    self.message_queue.append(reply)
+                logger.exception(_m("Could not re-read kept host-fault create failures", extra=self.logging_extra))
 
     async def subscribe_mesages_from_redis(self):
         validator_hotkey = self.my_hotkey()
@@ -555,7 +556,6 @@ class ComputeClient:
                     NORMALIZED_SCORE_CHANNEL,
                     GPU_ESTIMATES_CHANNEL,
                     POD_STATES_CHANNEL,
-                    HOST_FAULT_FAILURE_CHANNEL,
                 )
                 async for message in pubsub.listen():
                     try:
@@ -736,8 +736,6 @@ class ComputeClient:
                         if estimates:
                             async with self.lock:
                                 self.message_queue.append(GpuEstimatesRequest(estimates=estimates))
-                    elif channel == HOST_FAULT_FAILURE_CHANNEL:
-                        await self._send_kept_host_fault_failure(data["command_id"])
 
             except Exception as exc:
                 logger.error(
@@ -2198,7 +2196,7 @@ class ComputeClient:
                 else:
                     # The previous connector may still be draining. Keep the dispatch
                     # replayable and let the backend time out a truly unanswered reboot.
-                    # A failure it keeps later reaches this socket via HOST_FAULT_FAILURE_CHANNEL.
+                    # A failure it keeps later reaches this socket via _reconcile_host_fault_failures.
                     self._retire_create_in_background(
                         pod_id, functools.partial(redis_service.expire_declined_reboot, pod_id, command_id)
                     )
