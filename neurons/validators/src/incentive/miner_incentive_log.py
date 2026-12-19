@@ -245,8 +245,8 @@ class MinerLogLine(BaseModel):
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.BANNED_NETWORK_ABUSE,
-            message="Banned for network abuse. Ineligible for scoring and rentals",
-            internal_message="Executor excluded from both pools - banned for network abuse",
+            message="Provider or a GPU on this node is banned. Ineligible for scoring and rentals",
+            internal_message="Executor excluded from both pools - provider or GPU banned",
         )
 
     @staticmethod
