@@ -107,6 +107,7 @@ from services.redis_service import (
     DUPLICATED_MACHINE_SET,
     EXECUTORS_UPTIME_PREFIX,
     GPU_ESTIMATES_CHANNEL,
+    HOST_FAULT_FAILURE_CHANNEL,
     InflightBackendCreate,
     INSPECTOR_EVENT_CHANNEL,
     RENTAL_SUCCEED_MACHINE_SET,
@@ -520,6 +521,26 @@ class ComputeClient:
                 if reply not in self.message_queue:
                     self.message_queue.append(reply)
 
+    async def _send_kept_host_fault_failure(self, command_id: str) -> None:
+        """F-287: a host-fault failure kept after this socket's connect-time resend (a draining connector's reboot)
+        goes out on this socket now, not after the backend's reboot timeout left the pod billed. Without a socket,
+        the next connect resends every kept failure anyway. The backend ignores a copy of one it already has."""
+        if self.ws is None:
+            return
+        raws = await self.container_service.redis_service.saved_command_failures(
+            command_id, settings.HOST_FAULT_FAILURE_RESEND_SECONDS
+        )
+        replies = []
+        for raw in raws:
+            try:
+                replies.append(BaseValidatorResponse.parse(raw))
+            except Exception:
+                logger.exception(_m("Skipped an unreadable kept host-fault create failure", extra=self.logging_extra))
+        async with self.lock:
+            for reply in replies:
+                if reply not in self.message_queue:
+                    self.message_queue.append(reply)
+
     async def subscribe_mesages_from_redis(self):
         validator_hotkey = self.my_hotkey()
 
@@ -534,6 +555,7 @@ class ComputeClient:
                     NORMALIZED_SCORE_CHANNEL,
                     GPU_ESTIMATES_CHANNEL,
                     POD_STATES_CHANNEL,
+                    HOST_FAULT_FAILURE_CHANNEL,
                 )
                 async for message in pubsub.listen():
                     try:
@@ -714,6 +736,8 @@ class ComputeClient:
                         if estimates:
                             async with self.lock:
                                 self.message_queue.append(GpuEstimatesRequest(estimates=estimates))
+                    elif channel == HOST_FAULT_FAILURE_CHANNEL:
+                        await self._send_kept_host_fault_failure(data["command_id"])
 
             except Exception as exc:
                 logger.error(
@@ -2174,6 +2198,7 @@ class ComputeClient:
                 else:
                     # The previous connector may still be draining. Keep the dispatch
                     # replayable and let the backend time out a truly unanswered reboot.
+                    # A failure it keeps later reaches this socket via HOST_FAULT_FAILURE_CHANNEL.
                     self._retire_create_in_background(
                         pod_id, functools.partial(redis_service.expire_declined_reboot, pod_id, command_id)
                     )

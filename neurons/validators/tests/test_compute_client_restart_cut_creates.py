@@ -2684,8 +2684,33 @@ async def test_reboot_recovers_saved_failure_before_claim_completion(late):
     if not late:
         await client.fail_creates_cut_off_by_restart()
         assert client.message_queue == [failure]
+    else:
+        # F-287: kept after the startup sweep; the active socket gets it from the channel, with no reconnect
+        client.ws = None
+        await client._send_kept_host_fault_failure(reboot.command_id)
+        assert not client.message_queue  # no socket: the next connect resends it
+        client.ws = object()
+        await client._send_kept_host_fault_failure(reboot.command_id)
+        assert client.message_queue == [failure]
     await client._resend_host_fault_failures()
     assert client.message_queue == [failure]
+
+
+@pytest.mark.asyncio
+async def test_keeping_a_host_fault_failure_names_its_command_on_the_channel():
+    """F-287: the connector holding the backend socket learns of a failure another connector kept."""
+    from services.redis_service import HOST_FAULT_FAILURE_CHANNEL
+
+    service = _redis_service()
+    pubsub = service.redis.pubsub()
+    await pubsub.subscribe(HOST_FAULT_FAILURE_CHANNEL)
+    try:
+        await pubsub.get_message(timeout=1)  # the subscribe confirmation
+        await service.keep_host_fault_failure("reboot-a", ["{}"])
+        message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1)
+    finally:
+        await pubsub.aclose()
+    assert json.loads(message["data"]) == {"command_id": "reboot-a"}
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kept", [True, False])
