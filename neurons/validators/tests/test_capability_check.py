@@ -131,3 +131,27 @@ async def test_capability_check(
         assert validation_service.called_with["executor_info"] == ctx.executor
 
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [True, False])
+async def test_only_proven_local_errors_keep_stored(context_factory, local):
+    from unittest.mock import AsyncMock
+
+    from services.task.availability import run_availability_errors
+
+    validation = DummyValidationService(success=False)
+    validation.validate_gpu_model_and_process_job = AsyncMock(
+        return_value=ValidationResult(success=False, validator_error=True, validator_local_error=local)
+    )
+    ctx = context_factory(
+        services=build_services(validation=validation),
+        config=build_context_config(),
+        state=build_state(specs={"gpu": {"count": 2}}),
+    )
+    from neurons.validators.src.services.task.pipeline import Pipeline
+
+    ok, events, end = await Pipeline([CapabilityCheck()], sink=AsyncMock()).run(ctx)
+    assert not ok and not end.success and end.score == end.job_score == 0
+    assert events[-1].reason_code == (Msg.NOT_RUN_ON_VALIDATOR.reason if local else Msg.VERIFY_FAILED.reason)
+    assert run_availability_errors(ok, events) == (None if local else [])

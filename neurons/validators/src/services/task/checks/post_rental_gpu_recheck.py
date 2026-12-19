@@ -20,7 +20,8 @@ the provider's job every cycle.
 GpuLossHoldCheck sets the marker too (source `gpu_loss_hold`) on the first clean read after a GPU dropout. For that
 marker only a pass lets the node list: a failure or a cycle with no verdict (a filler that could not be removed) fails the node with a
 GPU_LOST availability entry (WAITING_AFTER_GPU_LOSS: the backend hides the node, which a failed cycle alone does not
-do while the row is still active) and keeps the marker, where a post-rental recheck lets the node proceed on no verdict.
+do while the row is still active) and keeps the marker, where a post-rental recheck normally lets the node proceed on no verdict.
+A proven validator-local failure stops scoring for the cycle and retains the stored listing.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 
 from ..availability import ReachSource, ReachTarget
-from ..messages import GpuFaultProbeMessages, render_message
+from ..messages import CapabilityMessages, GpuFaultProbeMessages, render_message
 from ..messages import PostRentalGpuRecheckMessages as Msg
 from ..pipeline import CheckResult, Context
 from .capability import GPU_MODEL_NO_VERDICT_TTL_SECONDS, get_filler_only_container, judge_gpu_model
@@ -68,6 +69,7 @@ class CardProbes:
     # no all-cards verdict: skipped on a multi-card node, or lost to SSH, a timeout or the wall clock
     all_cards_inconclusive: bool
     fault_probe: CheckResult
+    validator_local_error: bool
 
 
 @dataclass(frozen=True)
@@ -136,7 +138,7 @@ def _all_cards_no_verdict(probe: AllCardsProbe) -> bool:
     # (an 8x node's GPU 0 timed out every recheck 10-16 Nov and re-listed each time);
     # a card that timed out again on the probe's retry (`timeout_after_retry`) is a verdict and fails the recheck
     if not probe.per_card:
-        # not probed (no card details or size, our own cipher failed): no card was run, inconclusive as before
+        # not probed (no card details or size): no card was run, inconclusive as before
         return True
     reasons = [c.get("reason") or "" for c in probe.per_card if not c.get("ok")]
     if not reasons:
@@ -179,6 +181,14 @@ class PostRentalGpuRecheckCheck:
                 passed=False,
                 event=render_message(Msg.FAILED, ctx=ctx, check_id=self.check_id, what=what),
                 extra_events=[self._unlisted(ctx, what, Msg.FAILED)] if marker.source == SOURCE_GPU_LOSS_HOLD else [],
+            )
+        if probes.validator_local_error:
+            await self._refresh_marker(ctx, key, what)
+            if marker.source == SOURCE_GPU_LOSS_HOLD:
+                return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
+            return CheckResult(
+                passed=False,
+                event=render_message(CapabilityMessages.NOT_RUN_ON_VALIDATOR, ctx=ctx, check_id=self.check_id, what=what),
             )
         if (
             probes.fault_probe.event.reason_code != GpuFaultProbeMessages.PROBE_OK.reason
@@ -295,8 +305,9 @@ class PostRentalGpuRecheckCheck:
         )
         gpu_count = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 0
         inconclusive = all_cards_probe is None and gpu_count > 1
+        local_error = all_cards_probe is not None and all_cards_probe.validator_local_error
         if all_cards_probe is not None and not all_cards_probe.passed:
-            if _all_cards_no_verdict(all_cards_probe):
+            if local_error or _all_cards_no_verdict(all_cards_probe):
                 inconclusive = True
             else:
                 failures.append(f"all-cards matmul: {all_cards_probe.failure_reason}")
@@ -326,7 +337,7 @@ class PostRentalGpuRecheckCheck:
         }
         if not probe.passed:
             failures.append(f"fault probe: {probe.event.what_we_saw.get('error')}")
-        return CardProbes(failures, inconclusive, probe)
+        return CardProbes(failures, inconclusive, probe, validator_local_error=local_error)
 
     @staticmethod
     def _log(ctx: Context, key: str, what: dict[str, Any], level: int) -> None:

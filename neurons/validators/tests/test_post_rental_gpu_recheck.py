@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from services.matrix_validation_service import AllCardsProbe
 from neurons.validators.src.protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from neurons.validators.src.services.task.checks import (
     GpuFaultProbeCheck,
@@ -43,7 +44,8 @@ class FakeValidation:
 def _all_cards(*reasons, over_wall_clock=False):
     per_card = [{"card_index": i, "ok": not r, "reason": r} for i, r in enumerate(reasons)]
     passed = not any(reasons) and not over_wall_clock
-    return SimpleNamespace(
+    return AllCardsProbe(
+        elapsed_seconds=0,
         passed=passed,
         failure_reason="" if passed else "1/2 card(s) failed device work-proof",
         over_wall_clock=over_wall_clock,
@@ -216,9 +218,10 @@ async def test_no_all_cards_matmul_is_inconclusive_on_a_multi_card_node(
         _all_cards("ssh_error: channel closed", ""),
         _all_cards("ssh_error: channel closed", "timeout"),
         _all_cards("", "", over_wall_clock=True),
-        # review (17 Nov): a multi-card claim the probe could not run (no card details or size, our own cipher
-        # failed) ran no card, so it says nothing about them: inconclusive as before, whatever the flags
-        SimpleNamespace(
+        # review (17 Nov): a multi-card claim the probe could not run (no card details or size)
+        # ran no card, so it says nothing about them: inconclusive as before, whatever the flags
+        AllCardsProbe(
+            elapsed_seconds=0,
             passed=False, failure_reason="not probed: no card details", over_wall_clock=False, per_card=[]
         ),
     ],
@@ -556,3 +559,29 @@ async def test_a_judged_card_with_no_numbers_is_only_logged_by_the_recheck(conte
     assert "gpu_model_mismatch" not in result.event.what_we_saw
     stored = json.loads(ctx.services.redis.store["gpu_model_verdict:miner-hotkey:" + default_executor().uuid])
     assert stored["mismatches"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [False, True])
+async def test_local_matmul_failure_retains_marker_and_cannot_hide_a_fault(context_factory, fault):
+    from services.task.availability import run_availability_errors
+
+    runner = FakeRunner(probe_stdout("fault", faults=["gpu 1: wrong result"]) if fault else probe_stdout("ok"))
+    ctx = _idle_ctx(context_factory, runner, FakeValidation(_all_cards("", "validator_error")))
+    result = await PostRentalGpuRecheckCheck().run(ctx)
+
+    assert not result.passed and KEY in ctx.services.redis.store
+    assert result.event.reason_code == (Msg.FAILED.reason if fault else "GPU_VERIFY_NOT_RUN_ON_VALIDATOR")
+    if not fault:
+        assert run_availability_errors(False, [result.event]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [True, False])
+async def test_local_cipher_failure_preserves_existing_gpu_loss_hold(context_factory, held):
+    validation = FakeValidation(AllCardsProbe(False, "cipher", 0, False, [], cipher_failed=True))
+    marker = {**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD} if held else MARKER
+    ctx = _idle_ctx(context_factory, FakeRunner(probe_stdout("ok")), validation, marker=marker)
+    result = await PostRentalGpuRecheckCheck().run(ctx)
+    assert not result.passed and KEY in ctx.services.redis.store
+    assert result.event.reason_code == (Msg.WAITING_AFTER_GPU_LOSS.reason if held else "GPU_VERIFY_NOT_RUN_ON_VALIDATOR")

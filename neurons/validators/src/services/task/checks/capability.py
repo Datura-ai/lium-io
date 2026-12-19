@@ -315,6 +315,12 @@ class CapabilityCheck:
             updates: dict = {"state": replace(ctx.state, **state_changes)} if state_changes else {}
             return CheckResult(passed=True, event=event, updates=updates)
 
+        if result is not None and result.validator_local_error:
+            return CheckResult(
+                passed=False,
+                event=render_message(Msg.NOT_RUN_ON_VALIDATOR, ctx=ctx, check_id=self.check_id, what={}),
+            )
+
         # Build detailed failure information
         failure_details = {}
         if result is not None:

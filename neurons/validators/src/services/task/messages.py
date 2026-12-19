@@ -2670,6 +2670,14 @@ class TdxHostMessages:
 
 
 class CapabilityMessages:
+    NOT_RUN_ON_VALIDATOR = MessageTemplate(
+        event="The validator could not complete GPU verification",
+        reason="GPU_VERIFY_NOT_RUN_ON_VALIDATOR",
+        severity="warning",
+        category="runtime",
+        impact="No score this cycle. The stored listing stays unchanged.",
+        remediation="No action needed on the node. The validator will try again next cycle.",
+    )
     NO_SPECS = MessageTemplate(
         event="GPU capability verification skipped (no specs)",
         reason="GPU_VERIFY_NO_SPECS",

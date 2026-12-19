@@ -46,7 +46,7 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 
 from ..messages import LiumdVerifyMessages as Msg
-from ..messages import render_message
+from ..messages import CapabilityMessages, render_message
 from ..pipeline import CheckResult, Context
 from .capability import get_filler_only_container
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
@@ -218,6 +218,8 @@ class LiumdVerifyCheck:
                     self._metric(ctx, "fallback", "verifyx", exc.reason, detail=exc.detail)
 
             if matmul_step is None and verifyx_step is None:
+                if self.mode == "enforce" and fallbacks == {"matmul": "cipher_generation_failed"}:
+                    return self._cipher_failure(ctx)
                 return self._miss(
                     ctx,
                     next(iter(fallbacks.values()), "not_prepared"),
@@ -327,6 +329,12 @@ class LiumdVerifyCheck:
                 if asked
             ]
             if self.mode == "enforce":
+                if (
+                    fallbacks == {"matmul": "cipher_generation_failed"}
+                    and verifyx_response is not None
+                    and not verifyx_response.error
+                ):
+                    return self._cipher_failure(ctx)
                 values = {"matmul": matmul_result, "verifyx": verifyx_response}
                 for name in wanted:
                     value = values[name]
@@ -531,7 +539,8 @@ class LiumdVerifyCheck:
             prepared = ctx.services.validation.prepare_all_cards(specs, ctx.default_extra)
             if isinstance(prepared, AllCardsProbe):
                 primary.close()
-                raise _NothingToSend("allcards_unbuildable", prepared.failure_reason)
+                reason = "cipher_generation_failed" if prepared.cipher_failed else "allcards_unbuildable"
+                raise _NothingToSend(reason, prepared.failure_reason)
             cards = prepared
         try:
             devices = (
@@ -577,6 +586,7 @@ class LiumdVerifyCheck:
         combined: bool,
     ) -> ValidationResult | None:
         data = cards_step.data or {}
+        local_failure = None
         cards_asked = cards is not None and bool(cards.challenges)
         if primary_step.status != "ok" and not cards_asked:
             fallbacks["matmul"] = f"step_{primary_step.status}"
@@ -635,7 +645,10 @@ class LiumdVerifyCheck:
                     "allcards_failed",
                     detail=all_cards.failure_reason,
                 )
-                return failure
+                if self.mode != "enforce" or not failure.validator_local_error:
+                    return failure
+                # The primary answer already exists. A missing or wrong answer takes precedence.
+                local_failure = failure
 
         if cards_asked:
             if combined:
@@ -681,6 +694,8 @@ class LiumdVerifyCheck:
                 ctx, "fallback", "matmul", "local_failed", detail=judged.error_message or ""
             )
             return judged
+        if local_failure is not None:
+            return local_failure
         self._metric(ctx, "consumed", "matmul", "ok", step_ms=primary_ms)
         return judged
 
@@ -735,6 +750,12 @@ class LiumdVerifyCheck:
         return CheckResult(
             passed=True,
             event=render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what={"why": why}),
+        )
+
+    def _cipher_failure(self, ctx: Context) -> CheckResult:
+        return CheckResult(
+            passed=False,
+            event=render_message(CapabilityMessages.NOT_RUN_ON_VALIDATOR, ctx=ctx, check_id=self.check_id, what={}),
         )
 
     def _miss(self, ctx: Context, reason: str, detail: str = "") -> CheckResult:
