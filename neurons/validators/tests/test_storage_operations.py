@@ -7,7 +7,7 @@ import textwrap
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 import pytest
@@ -30,6 +30,21 @@ def _fake_docker(tmp_path: Path, inspect_output: str | None) -> tuple[Path, Path
     return fake_docker, docker_log
 
 
+class _LocalHolder:
+    def __init__(self, process, readline):
+        self.process = process
+        self.stdout = SimpleNamespace(readline=readline)
+        self.close = process.stdin.close
+
+    @property
+    def returncode(self):
+        return self.process.returncode
+
+
+async def _held_process(command):
+    return SimpleNamespace(returncode=None, stdout=SimpleNamespace(readline=AsyncMock(return_value="held\n")), close=Mock())
+
+
 def _local_ssh(fake_docker: Path) -> SimpleNamespace:
     async def run_locally(command: str, check: bool = False) -> SimpleNamespace:
         # the remote path is fixed; point it at the fake and shorten the bounded waits
@@ -41,7 +56,7 @@ def _local_ssh(fake_docker: Path) -> SimpleNamespace:
             exit_status=result.returncode, stdout=result.stdout, stderr=result.stderr
         )
 
-    return SimpleNamespace(run=run_locally, start_sftp_client=None)
+    return SimpleNamespace(run=run_locally, start_sftp_client=None, create_process=_held_process)
 
 
 def _legacy_runner(tmp_path: Path) -> subprocess.Popen:
@@ -280,7 +295,7 @@ async def test_a_repeated_dispatch_never_starts_a_second_runner(monkeypatch: pyt
         return SimpleNamespace(exit_status=status, stdout=stdout, stderr="")
 
     files = await storage_operations.start_storage_operation(
-        SimpleNamespace(run=run, start_sftp_client=None), "python3", OPERATION_ID, {"engine": "restic"},
+        SimpleNamespace(run=run, start_sftp_client=None, create_process=_held_process), "python3", OPERATION_ID, {"engine": "restic"},
         retain_terminal_artifacts=False,
     )
     assert files == storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
@@ -323,7 +338,7 @@ async def _run_locally(command: str, check: bool = False, input: str | None = No
 
 
 def _node_client(run=None) -> SimpleNamespace:
-    return SimpleNamespace(run=run or _run_locally, start_sftp_client=None)
+    return SimpleNamespace(run=run or _run_locally, start_sftp_client=None, create_process=_held_process)
 
 
 def _dispatch(spec: dict | None = None, retain: bool = False) -> storage_operations.StorageOperationFiles:
@@ -497,7 +512,7 @@ def test_a_dispatch_with_no_live_run_removes_the_stale_helper_then_hands_the_run
 
     spec = {"engine": "restic", "repository": {"password": "restic-test"}}
     aio.run(storage_operations.start_storage_operation(
-        SimpleNamespace(run=run, start_sftp_client=None), sys.executable, OPERATION_ID, spec,
+        SimpleNamespace(run=run, start_sftp_client=None, create_process=_held_process), sys.executable, OPERATION_ID, spec,
         retain_terminal_artifacts=False,
     ))
     _wait_for(runs)
@@ -753,3 +768,149 @@ def test_a_bootstrap_wait_on_a_cancelled_operation_ends_cancelled_not_failed(
 
     with pytest.raises(storage_operations.StorageOperationCancelled):
         aio.run(bootstrap())
+
+
+@pytest.mark.asyncio
+async def test_admission_across_two_dispatchers(tmp_path, monkeypatch):
+    """Only the lock shell runs locally. No SSH, staging, Docker or notification calls."""
+    monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", tmp_path)
+    monkeypatch.setattr(storage_operations, "supports_storage_operation", AsyncMock(return_value=True))
+    report = AsyncMock()
+    monkeypatch.setattr(storage_operations, "report_launch_failure", report)
+    processes = []
+
+    async def create(command):
+        proc = await asyncio.create_subprocess_shell(
+            command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        processes.append(proc)
+
+        async def line():
+            return (await proc.stdout.readline()).decode()
+
+        return _LocalHolder(proc, line)
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    admitted = []
+
+    async def inside(client, python, op, spec, files, retain, holder):
+        admitted.append(op)
+        if op == OPERATION_ID:
+            entered.set()
+            await resume.wait()
+        return files
+
+    monkeypatch.setattr(storage_operations, "_start_admitted", inside)
+
+    async def dispatch(op):
+        return await storage_operations.start_storage_operation(
+            SimpleNamespace(create_process=create, run=AsyncMock()), "python", op, {}, retain_terminal_artifacts=False
+        )
+
+    other = UUID(int=2)
+    async with asyncio.timeout(10):
+        first = asyncio.create_task(dispatch(OPERATION_ID))
+        try:
+            await entered.wait()
+            assert (await dispatch(OPERATION_ID)).spec.name == f"{OPERATION_ID}.json"
+            await dispatch(other)
+            assert admitted == [OPERATION_ID, other]
+        finally:
+            resume.set()
+            await first
+        for proc in processes:
+            await proc.wait()
+        await dispatch(OPERATION_ID)
+        await processes[-1].wait()
+    assert admitted == [OPERATION_ID, other, OPERATION_ID]
+    report.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_admission_never_cleans_a_helper(monkeypatch, tmp_path):
+    monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", tmp_path)
+    monkeypatch.setattr(storage_operations, "supports_storage_operation", AsyncMock(return_value=True))
+    monkeypatch.setattr(storage_operations, "report_launch_failure", AsyncMock())
+    inside = AsyncMock()
+    monkeypatch.setattr(storage_operations, "_start_admitted", inside)
+    proc = SimpleNamespace(stdout=SimpleNamespace(readline=AsyncMock(return_value="")), close=Mock())
+    with pytest.raises(storage_operations.StorageOperationLaunchError):
+        await storage_operations.start_storage_operation(
+            SimpleNamespace(create_process=AsyncMock(return_value=proc), run=AsyncMock()),
+            "python", OPERATION_ID, {}, retain_terminal_artifacts=False
+        )
+    inside.assert_not_awaited()
+    proc.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_holder", [False, True])
+async def test_same_id_cannot_stage_or_clean_twice(tmp_path, monkeypatch, lose_holder):
+    """Hold the first dispatcher before staging, then deliver a reconnect on another connection."""
+    ops = storage_operations
+    monkeypatch.setattr(ops, "REMOTE_OPERATION_DIRECTORY", tmp_path)
+    for name, value in (
+        ("supports_storage_operation", True), ("_cancel_marker_present", False),
+        ("_remote_file_exists", False), ("_runner_alive", False), ("_operation_state", "STARTING"),
+        ("_remove_stale_helper_container", None), ("report_launch_failure", None),
+    ):
+        monkeypatch.setattr(ops, name, AsyncMock(return_value=value))
+    monkeypatch.setattr(ops, "_staged_directory", lambda output: str(tmp_path))
+    monkeypatch.setattr(executor_payload, "archive", lambda *args: b"fake")
+    monkeypatch.setattr(executor_payload, "verify", lambda *args: "true")
+    entered, proceed = asyncio.Event(), asyncio.Event()
+    stages, launches = [], []
+    children = []
+
+    async def create(command):
+        child = await asyncio.create_subprocess_shell(
+            command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        children.append(child)
+
+        async def line():
+            return (await child.stdout.readline()).decode()
+
+        return _LocalHolder(child, line)
+
+    async def run(command, **kw):
+        assert not command.startswith("rm -rf")
+        if "IFS= read -r S" in command:
+            launches.append(1)
+        elif "input" in kw:
+            stages.append(1)
+            if len(stages) == 1:
+                entered.set()
+                await proceed.wait()
+        return SimpleNamespace(exit_status=0, stdout="", stderr="")
+
+    async def dispatch():
+        return await ops.start_storage_operation(
+            SimpleNamespace(run=run, create_process=create), "python", OPERATION_ID,
+            {"engine": "restic"}, retain_terminal_artifacts=False,
+        )
+
+    async with asyncio.timeout(10):
+        first = asyncio.create_task(dispatch())
+        try:
+            await entered.wait()
+            if lose_holder:
+                children[0].stdin.close()
+                await children[0].wait()
+            else:
+                await dispatch()
+        finally:
+            proceed.set()
+            if lose_holder:
+                with pytest.raises(ops.StorageOperationLaunchError, match="admission lost"):
+                    await first
+            else:
+                await first
+        for child in children:
+            await child.wait()
+    if lose_holder:
+        assert not launches
+        ops.report_launch_failure.assert_awaited_once()
+        return
+    assert (len(stages), len(launches), ops._remove_stale_helper_container.await_count) == (1, 1, 1)
+    ops.report_launch_failure.assert_not_awaited()

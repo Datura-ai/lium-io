@@ -355,6 +355,35 @@ async def supports_workspace_field(
     )
 
 
+@asynccontextmanager
+async def _storage_admission(
+    ssh_client: asyncssh.SSHClientConnection, operation_id: UUID
+) -> AsyncIterator[asyncssh.SSHClientProcess | None]:
+    """Serialize cooperating dispatchers on the executor, including orphan cleanup.
+
+    Keep the inode across retries. Unlinking it could let a second dispatcher
+    lock a replacement while the first still holds the original.
+    """
+    lock = shlex.quote(str(REMOTE_OPERATION_DIRECTORY / f"{operation_id}.lock"))
+    command = (
+        f"umask 077; exec 9>>{lock} || exit 1; "
+        "flock -n -E 75 9; rc=$?; "
+        'case "$rc" in 0) echo held; exec cat >/dev/null;; '
+        '75) echo busy;; *) exit "$rc";; esac'
+    )
+    process = None
+    try:
+        async with asyncio.timeout(15):
+            process = await ssh_client.create_process(command)
+            status = (await process.stdout.readline()).strip()
+        if status not in ("held", "busy"):
+            raise StorageOperationLaunchError("storage admission unavailable")
+        yield process if status == "held" else None
+    finally:
+        if process is not None:
+            process.close()
+
+
 async def start_storage_operation(
     ssh_client: asyncssh.SSHClientConnection,
     python_path: str,
@@ -364,7 +393,6 @@ async def start_storage_operation(
     retain_terminal_artifacts: bool,
 ) -> StorageOperationFiles:
     files = StorageOperationFiles.for_operation(operation_id)
-    stage_dir = None
     try:
         engine = spec.get("engine")
         if not await supports_storage_operation(ssh_client, engine):
@@ -375,6 +403,32 @@ async def start_storage_operation(
             f"install -d -m 0700 {shlex.quote(str(REMOTE_OPERATION_DIRECTORY))}",
             check=True,
         )
+        async with _storage_admission(ssh_client, operation_id) as admitted:
+            if admitted is None:
+                return files
+            return await _start_admitted(
+                ssh_client, python_path, operation_id, spec, files, retain_terminal_artifacts, admitted
+            )
+    except Exception as error:
+        await report_launch_failure(operation_id, spec, error)
+        raise
+
+
+async def _start_admitted(
+    ssh_client: asyncssh.SSHClientConnection,
+    python_path: str,
+    operation_id: UUID,
+    spec: Mapping[str, object],
+    files: StorageOperationFiles,
+    retain_terminal_artifacts: bool,
+    holder: asyncssh.SSHClientProcess,
+) -> StorageOperationFiles:
+    def require_holder() -> None:
+        if holder.returncode is not None:
+            raise StorageOperationLaunchError("storage admission lost")
+
+    stage_dir = None
+    try:
         if await _cancel_marker_present(ssh_client, files):
             # cancelled before this dispatch reached the node: a cancelled operation never runs
             return files
@@ -393,6 +447,7 @@ async def start_storage_operation(
             )  # a killed helper could not report for itself
         if existing_state.startswith("STATUS:") and not retain_terminal_artifacts:
             # an online job's finished helper (its files are gone already): a new dispatch runs it again
+            require_holder()
             await _remove_operation_artifacts(ssh_client, files)
             existing_state = "STARTING"
         if existing_state == "RUNNING" or existing_state.startswith("STATUS:"):
@@ -406,6 +461,7 @@ async def start_storage_operation(
             ssh_client, files.spec
         ):
             await _remove_operation_artifacts(ssh_client, files)
+        require_holder()
         await _remove_stale_helper_container(ssh_client, operation_id)
 
         workspace = spec.get("workspace")
@@ -413,6 +469,7 @@ async def start_storage_operation(
         # the validator's own runner, staged and checked before the spec (which carries the repository credentials) is
         # written; its imports are tried with the launch's interpreter and flags, so a runner that cannot start fails
         # this dispatch, which still reports, instead of ending before it reads its operation
+        require_holder()
         staged = await ssh_client.run(
             f"{executor_payload.unpack('storage')}; {executor_payload.verify(executor_payload.STORAGE)}; "
             # -I: the check sees only the standard library and the staged directory it adds, never the working directory
@@ -474,17 +531,17 @@ async def start_storage_operation(
             f"{volume_marker}"
             f"( trap '' HUP; {wrapper} ) > {shlex.quote(str(files.log))} 2>&1 < /dev/null &"
         )
+        require_holder()
         await ssh_client.run(
             f"D={shlex.quote(stage_dir)} /bin/sh -c {shlex.quote(launcher)}",
             check=True,
             input=spec_line + "\n",
         )
         return files
-    except Exception as error:
-        if stage_dir is not None:
+    except Exception:
+        if stage_dir is not None and holder.returncode is None:
             # the launch did not start the wrapper that removes it
             await ssh_client.run(f"rm -rf -- {shlex.quote(stage_dir)}", check=False)
-        await report_launch_failure(operation_id, spec, error)
         raise
 
 
