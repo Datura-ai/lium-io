@@ -2089,7 +2089,10 @@ class RedisService:
                     # attest it (attested_before_unavailable_now: identity_changed), keeps it too on a re-anchor, and on
                     # a first anchor under enforcement, where that finding fails the node. A shadow first anchor listing
                     # a pinned UUID coexists, as the check lets it (watched)
-                    strict = bool(old) or settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED
+                    # any stored anchor, a placeholder-only one too, makes this a re-anchor (the identity check's view)
+                    strict = bool((current.get(GPU_ANCHOR_KEY) or "").strip()) or (
+                        settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED
+                    )
                     bound = {}
                     for u in taken:
                         identity = claims.get(u)

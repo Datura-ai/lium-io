@@ -287,7 +287,12 @@ class GpuLossHoldCheck:
                         Msg.POD_UNREAD, ctx=ctx, check_id=self.check_id, what={"faults": ["pod_unread"], **stranded}
                     )
                     return _with_pod_states(CheckResult(passed=False, event=event, fatal=True), ctx, pod_states)
-                if fault := await new_cards_withheld(ctx):
+                fault = await new_cards_withheld(ctx)
+                if not fault:
+                    ctx = await _with_kernel_gpu_uuids(ctx)
+                    # the move is published on this clearance: re-confirmed after the bounded read, right before it goes
+                    fault = await new_cards_withheld(ctx)
+                if fault:
                     # the backend moves a pod onto the scraped cards on pod_gpus_gone: not onto cards the identity
                     # check refuses or could not judge. Fatal, nothing re-anchors; judged again next cycle, nothing kept.
                     logger.warning("%s: new GPUs not accepted, pod not moved onto them", fault, extra=ctx.default_extra)
@@ -308,7 +313,6 @@ class GpuLossHoldCheck:
                 if mark is not None and replaced_all:
                     await self._forget(ctx, key)
                 stamp = now.isoformat()
-                ctx = await _with_kernel_gpu_uuids(ctx)
                 # fatal: the cycle scores 0 (no passing report for a pod with no GPU) and nothing re-anchors yet
                 lost = self._lost(
                     ctx,
@@ -352,7 +356,11 @@ class GpuLossHoldCheck:
             # a weak sighting the next cycle did not confirm, a hold for a changed set (no fault), or a hold an
             # earlier dropout left on a node now back with a full set of other cards: it re-anchors and lists.
             # A partial swap goes on below: its remaining old cards still owe the load test.
-            await self._forget(ctx, key)
+            dropout = mark.is_held and not mark.replaced
+            # a dropout hold ends only once the full other set cleared the identity check: a refused or unread set
+            # keeps it, so returning cards still owe the load test
+            if not (dropout and await new_cards_withheld(ctx)):
+                await self._forget(ctx, key)
             return CheckResult(
                 passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id)
             )

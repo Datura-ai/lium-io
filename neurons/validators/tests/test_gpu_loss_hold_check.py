@@ -1018,6 +1018,29 @@ async def test_a_dropout_hold_ends_only_when_the_replacement_under_a_pod_is_acce
 
 
 @pytest.mark.asyncio
+async def test_a_pod_move_is_not_published_on_a_clearance_lost_during_the_kernel_read(context_factory):
+    """F-108: the clearance the move rides on is re-confirmed after the bounded kernel read, right before publishing."""
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    verdicts = AsyncMock(side_effect=[None, "identity_unread"])
+    with patch.object(gpu_loss_hold, "new_cards_withheld", verdicts):
+        result = await GpuLossHoldCheck().run(ctx)
+    assert _withheld(result, "identity_unread")
+    assert result.event.event != Msg.POD_GPUS_GONE.event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault,kept", [("cards_withheld", True), ("identity_unread", True), (None, False)])
+async def test_a_dropout_hold_on_an_idle_node_ends_only_when_the_replacement_is_accepted(context_factory, fault, kept):
+    """F-123: with no pod, a full set of other cards ends the dropout hold only once it cleared the identity check."""
+    redis = FakeRedis()
+    ctx = _ctx(context_factory, redis, listed=NEW_CARDS, pods=())
+    redis.store[gpu_loss_hold._key(ctx)] = json.dumps(HELD_BY_A_DROPOUT)
+    with patch.object(gpu_loss_hold, "new_cards_withheld", AsyncMock(return_value=fault)):
+        await GpuLossHoldCheck().run(ctx)
+    assert (gpu_loss_hold._key(ctx) in redis.store) is kept
+
+
+@pytest.mark.asyncio
 async def test_a_clean_vm_restart_set_under_a_pod_is_still_pod_gpus_gone(context_factory):
     result = await GpuLossHoldCheck().run(
         _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])

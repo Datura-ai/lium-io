@@ -862,6 +862,31 @@ async def test_a_passing_anchor_writes_pins_only_for_the_cards_it_holds_after_th
 
 
 @pytest.mark.asyncio
+async def test_a_reanchor_from_a_placeholder_only_anchor_checks_the_cards_uuid_binding(monkeypatch):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", False)
+    service = _redis_service()
+    placeholder = "GPU-11111111-1111-1111-1111-111111111111"
+    await service.redis.hset(
+        VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 3, "uuids": placeholder})
+    )
+    # written after the check read it: gpu-009 is now bound to another card
+    await service.redis.set("gpu_identity:uuid:gpu-009", "another-card")
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    await service.clear_verified_job_info(
+        "hk",
+        EXECUTOR,
+        prev_info=record,
+        reanchor_uuids="gpu-009",
+        holders_seen={"gpu-009": None},
+        attested={"gpu-009": "id-9"},
+    )
+    # a stored anchor, even a filler one, is a re-anchor: the conflicting binding keeps it
+    assert (await _record(service))["uuids"] == placeholder
+
+
+@pytest.mark.asyncio
 async def test_the_index_build_indexes_existing_anchors_once_and_logs_each_pair_of_records_once(caplog):
     service = _redis_service()
     third = "33333333-3333-3333-3333-333333333333"
