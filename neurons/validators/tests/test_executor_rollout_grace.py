@@ -213,8 +213,7 @@ class _ShellThatOpens:
 
 
 def _validator_process(tracker: ExecutorRolloutTracker) -> Validator:
-    validator_process = Validator.__new__(Validator)
-    validator_process.default_extra = {}
+    validator_process = Validator()
     validator_process.miner_service = _miner_service({})
     validator_process.rollout = WaveRollout(tracker, validator_process.miner_service.task_service, {})
     return validator_process

@@ -4,6 +4,7 @@ import ast
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -50,11 +51,16 @@ def _definition_name(node: ast.stmt) -> str:
     return ""
 
 
+@lru_cache(maxsize=2)
+def _parse_scrape_source(source: str) -> ast.Module:
+    return ast.parse(source)
+
+
 def build_scrape_namespace(
     source_path: Path, helper_names: set[str], seed_namespace: dict[str, Any]
 ) -> dict[str, Any]:
     # the named top-level definitions of a standalone script, executed in a namespace of their own
-    tree = ast.parse(source_path.read_text())
+    tree = _parse_scrape_source(source_path.read_text())
     kept_definitions = [node for node in tree.body if _definition_name(node) in helper_names]
     assert {_definition_name(node) for node in kept_definitions} == helper_names, (
         f"{source_path.name} no longer defines all of {sorted(helper_names)} at module level"

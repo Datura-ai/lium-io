@@ -445,8 +445,13 @@ async def test_per_request_timeout_still_enforced(reset_session, mock_keypair):
     """Per-request timeout is honoured (returns None on timeout)."""
     from aiohttp import web
 
+    assertion_complete = asyncio.Event()
+
     async def slow_handler(_request: web.Request) -> web.Response:
-        await asyncio.sleep(2.0)
+        try:
+            await asyncio.wait_for(assertion_complete.wait(), timeout=2.0)
+        except TimeoutError:
+            pass
         return web.json_response({"data": "ok", "count": 1})
 
     app = web.Application()
@@ -462,6 +467,7 @@ async def test_per_request_timeout_still_enforced(reset_session, mock_keypair):
         client = BackendClient(base_url=f"http://127.0.0.1:{port}", keypair=mock_keypair)
         result = await client.post("/slow", SampleResponse, timeout=1)
         assert result is None
+        assertion_complete.set()
     finally:
         await BackendClient.close_session()
         await runner.cleanup()

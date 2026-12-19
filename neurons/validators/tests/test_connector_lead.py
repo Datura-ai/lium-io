@@ -19,8 +19,9 @@ from services.docker_service import CONTAINER_STOP_GRACE_SECONDS
 def _client(server: FakeServer) -> ComputeClient:
     client = ComputeClient.__new__(ComputeClient)
     client.logging_extra = {}
-    client.miner_service = MagicMock()
-    client.miner_service.redis_service.redis = FakeRedis(server=server)
+    client.accepted_command_ids = {}
+    client.container_service = MagicMock()
+    client.container_service.redis_service.redis = FakeRedis(server=server)
     client.in_flight_drivers = set()
     client.is_reply_being_sent = False
     client.draining = False
@@ -293,12 +294,13 @@ async def test_a_lead_it_cannot_renew_takes_no_new_command_and_lets_the_running_
     monkeypatch.setattr(aioredis.lock.Lock, "do_release", do_release)
     exited, codes = _fake_exit(monkeypatch)
     client = _client(FakeServer())
-    client.miner_service.redis_service.get_backend_command = AsyncMock(
+    client.container_service.redis_service.get_backend_command = AsyncMock(
         side_effect=redis.exceptions.ConnectionError("Redis down")
     )
     client.miner_drivers = asyncio.Queue()
     client.resumed_creates_report = None
     client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace(command_id="cmd-new"))
+    client._hand_back_during_drain = AsyncMock()
     client.miner_driver = MagicMock(side_effect=lambda job_request: asyncio.sleep(0))  # a run here
     await client.take_connector_lead()
     finish = asyncio.Event()
@@ -321,6 +323,7 @@ async def test_a_lead_it_cannot_renew_takes_no_new_command_and_lets_the_running_
     finish.set()
     await asyncio.wait_for(exited.wait(), 3)
     assert len(reported) == 1 and not client.message_queue  # it finished and reported
+    client._hand_back_during_drain.assert_awaited_once_with(SimpleNamespace(command_id="cmd-new"))
     # a fault, not a clean stop: an on-failure restart brings the connector back once Redis is back
     assert codes == [compute_client.LEAD_LOST_EXIT_CODE] and codes[0] != 0
 
@@ -402,7 +405,9 @@ async def test_the_drain_waits_for_a_key_removal_after_a_stop_retry(monkeypatch)
         await asyncio.sleep(0.2)
         removed.append(1)
 
-    removals.add(asyncio.create_task(remove_key()))
+    removal = asyncio.create_task(remove_key())
+    removals.add(removal)
+    removal.add_done_callback(removals.discard)
 
     await client._finish_in_flight_work(asyncio.get_running_loop().time() + 3)
 

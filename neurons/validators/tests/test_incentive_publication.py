@@ -14,7 +14,7 @@ from core.wave_publisher import FAILED_MINER_EXECUTOR_UUID, WavePublisher
 from incentive.policy import ScoringPolicy
 from incentive.rates import ScoringRates
 from incentive.scoring import ScoringInputs, calculate_incentive, prepare_mining_scores
-from protocol.vc_protocol.validator_requests import ExecutorSpecRequest, PodContainerState, PodSshObservation
+from protocol.vc_protocol.validator_requests import ExecutorSpecRequest, PodContainerState, PodSshObservation, PodStatesReport
 from services.machine_spec_publisher import MachineSpecPublisher
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL
 from tests.test_incentive_flow import _run_sync_with_jobs
@@ -46,7 +46,7 @@ async def _queued_specs(service, messages):
 
     service.redis_service.subscribe.return_value = SimpleNamespace(listen=listen, aclose=AsyncMock())
     client = ComputeClient.__new__(ComputeClient)
-    client.miner_service = service
+    client.container_service = service
     client.my_hotkey = lambda: "synthetic-validator"
     client.logging_extra = {}
     client.lock = asyncio.Lock()
@@ -119,7 +119,7 @@ async def _publish_examples(service):
     await service.publish_machine_specs(unpriced[MINER], MINER, COLDKEY)
     early_unreachable_node = _machine(13, score=0, job_score=0, availability_errors=[{"reason_code": "EXECUTOR_UNREACHABLE_BY_MINER"}])
     ssh_only_node = _node(str(UUID(int=14)), score=0, job_score=0, gpu_count=0, gpu_model=None,
-                pod_ssh=[PodSshObservation(pod_id=str(UUID(int=15)), result="timeout")])
+                pod_ssh=[PodSshObservation(pod_id=str(UUID(int=15)), result="timeout", observed_at=SCORED_AT.replace(minute=1))])
     placeholder = _node(FAILED_MINER_EXECUTOR_UUID, score=0, job_score=0, gpu_count=0, gpu_model=None)
     await service.publish_machine_specs([early_unreachable_node], MINER, COLDKEY, is_whole_miner_batch=False, published_early=True)
     await service.publish_machine_specs([ssh_only_node], MINER, COLDKEY, is_whole_miner_batch=False)
@@ -223,9 +223,13 @@ async def test_only_visible_rows_count_towards_the_batch_but_carried_nodes_keep_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("receivers", [ConnectionError("offline"), 0, 1])
-async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeypatch, receivers):
+@pytest.mark.parametrize("container_state", ["running", "absent"])
+async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeypatch, receivers, container_state):
     service = _publisher(monkeypatch)
-    state = PodContainerState(pod_id=str(UUID(int=20)), container_state="running", observed_at=SCORED_AT)
+    rental_id = str(UUID(int=21)) if container_state == "absent" else None
+    state = PodContainerState(
+        pod_id=str(UUID(int=20)), container_state=container_state, observed_at=SCORED_AT, cleanup_rental_id=rental_id
+    )
     node = _machine(1, pod_states=[state], availability_errors=[])
     other = _machine(2)
     key = (MINER, node.executor_info.uuid)
@@ -244,4 +248,28 @@ async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeyp
     else:
         assert [channel for channel, _ in attempts] == [MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, MACHINE_SPEC_CHANNEL]
         assert attempts[1][1]["pod_states"] == attempts[0][1]["pod_states"]
+        for model, (_, message) in zip((ExecutorSpecRequest, PodStatesReport), attempts[:2], strict=True):
+            wire = model(**message, validator_hotkey="synthetic-validator").model_dump(mode="json")
+            if rental_id:
+                assert wire["pod_states"][0]["cleanup_rental_id"] == rental_id
+            else:
+                assert "cleanup_rental_id" not in wire["pod_states"][0]
         assert service.cycle_published_availability == ({key: []} if receivers else {})
+
+
+@pytest.mark.asyncio
+async def test_the_spec_and_every_pod_states_chunk_of_one_check_carry_the_same_check_start(monkeypatch):
+    service = _publisher(monkeypatch)
+    started = datetime(2026, 9, 28, 0, 3, 17, tzinfo=UTC)
+    states = [
+        PodContainerState(pod_id=str(UUID(int=30 + index)), container_state="running", observed_at=SCORED_AT)
+        for index in range(3)
+    ]
+    node = _machine(1, pod_states=states, check_started_at=started)
+
+    await service.publish_machine_specs([node], MINER, COLDKEY)
+
+    sent = [call.args for call in service.redis_service.publish.await_args_list]
+    assert [channel for channel, _ in sent][0] == MACHINE_SPEC_CHANNEL
+    assert POD_STATES_CHANNEL in [channel for channel, _ in sent]
+    assert {data["check_started_at"] for _, data in sent} == {started.isoformat()}

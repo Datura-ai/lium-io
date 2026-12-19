@@ -24,13 +24,19 @@ from payload_models.payloads import (
 )
 
 from core.config import settings
-from core.nvidia_driver import driver_below_minimum, parse_driver_version
+from core.nvidia_driver import (
+    branch_floor_hold_started,
+    driver_below_listing_minimum,
+    driver_below_minimum,
+    parse_driver_version,
+)
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
 from services.redis_service import (
     RENTAL_PROBE_FAILED_PREFIX,
     RENTAL_PROBE_OK_PREFIX,
+    RENTAL_PROBE_PODS_PREFIX,
 )
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
@@ -42,6 +48,7 @@ from ..messages import render_message
 from ..pipeline import CheckResult, Context, updates_with_clear_verified_job_evidence
 from .outbound_internet import EGRESS_PROBE_SCRIPT, parse_egress_probe
 from .rental_owner import rental_of_this_node
+from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .ssh_identification import SSH_ID_LINE_MAX, is_ssh2_identification, read_ssh_identification
 from .task_time import task_seconds_left
 
@@ -320,6 +327,7 @@ class _ProbeOutcome:
     inconclusive_reason: str | None = None
     # A passed probe's teardown, left for RentalProbeCheck.run to start once the verdict is recorded
     teardown: Callable[[], Awaitable[None]] | None = None
+    pod_id: str | None = None
 
 
 @dataclass
@@ -414,8 +422,8 @@ class RentalProbeCheck:
                 ),
                 updates={"score": 0.0, "job_score": 0.0},
             )
-        if result.passed and ctx.state.allcards_skipped_for_standing_probe_failure:
-            # the all-cards work proof did not judge the node this cycle: it relists after the next cycle runs it
+        if result.passed and ctx.state.allcards_not_proven:
+            # the all-cards work proof did not prove every card this cycle: it relists after a cycle that does
             return CheckResult(
                 passed=False,
                 event=render_message(
@@ -542,6 +550,16 @@ class RentalProbeCheck:
         skip_reason, skip_what = await _skip_reason(ctx, standing)
         if skip_reason == "rented":
             return self._skipped(ctx, skip_reason, skip_what)
+        driver = _node_driver(ctx)
+        minimum = await _driver_hold(ctx)
+        if minimum == _IDLENESS_UNREAD:
+            # a node hidden for its driver must not be listed again because one read failed: no score, the stored
+            # listing stays (REASONS_THAT_KEEP_STORED)
+            return self._not_run_on_validator(ctx, "could not confirm the node is idle for the driver hold")
+        if minimum:
+            # the node's own driver, the provider's to upgrade: a free node is held before any other skip, whatever
+            # pass it has on record (a rented one was skipped above); the first cycle that finds it upgraded lists it
+            return self._driver_below_minimum(ctx, driver, minimum)
         if skip_reason == _NETWORK_UNUSABLE and (standing is _NEVER_PASSED or standing is _PROOF_UNREADABLE):
             # RentalNetworkCheck already hides the node; no probe failed, so its score stays as it was
             return self._skipped(ctx, skip_reason, skip_what)
@@ -558,10 +576,9 @@ class RentalProbeCheck:
                 ctx, f"validator has no {missing} for this executor", steps=[], standing=standing, validator_side=True
             )
 
-        driver = _node_driver(ctx)
-        if minimum := driver_below_minimum(driver):
-            # the node's own driver, the provider's to upgrade: no default renter image runs below the minimum, and
-            # the image lookup's empty answer would read as the validator's side ("nothing to do on the node")
+        if minimum := driver_below_listing_minimum(driver):
+            # before the hold of the floors starts: no default renter image runs below the minimum, and the image lookup's
+            # empty answer would read as the validator's side ("nothing to do on the node")
             return self._skipped(
                 ctx, f"NVIDIA driver {driver} is below the network minimum {minimum}", standing=standing
             )
@@ -704,13 +721,7 @@ class RentalProbeCheck:
             # GPU and driver, no input, no create lock, the node's image list unreadable, too little cycle time):
             # that says nothing about the node, so it is not hidden as
             # unproven; like an unreadable record, no score and the stored listing stays (review of lio#2442)
-            event = render_message(
-                Msg.NOT_RUN_ON_VALIDATOR,
-                ctx=ctx,
-                check_id=self.check_id,
-                what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
-            )
-            return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
+            return self._not_run_on_validator(ctx, no_verdict)
         unproven = standing is _NEVER_PASSED or standing is _PASS_REVOKED
         if unproven or standing is _PROOF_UNREADABLE:
             # nothing failed, so nothing is recorded or cleared. Never passed: the reason hides the node
@@ -741,6 +752,25 @@ class RentalProbeCheck:
         if standing.create_step:
             what["create_step"] = standing.create_step
         return self._failed(ctx, standing, what=what, ssh_port=None)
+
+    def _not_run_on_validator(self, ctx: Context, no_verdict: str) -> CheckResult:
+        event = render_message(
+            Msg.NOT_RUN_ON_VALIDATOR,
+            ctx=ctx,
+            check_id=self.check_id,
+            what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
+        )
+        return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
+
+    def _driver_below_minimum(self, ctx: Context, driver: str, minimum: str) -> CheckResult:
+        event = _driver_below_minimum_event(ctx, driver, minimum)
+        # nothing failed on the probe, so its record is kept: the hold travels with this result
+        return CheckResult(
+            passed=False,
+            event=event,
+            updates={"score": 0.0, "job_score": 0.0},
+            extra_events=[failed_check_event(False, [event])],
+        )
 
     def _skipped(
         self,
@@ -787,6 +817,41 @@ class RentalProbeCheck:
             },
         )
         return CheckResult(passed=True, event=event)
+
+
+# _driver_hold's answer for a node below the minimum whose idleness could not be read: neither held nor listed
+_IDLENESS_UNREAD = "idleness unread"
+
+
+async def _driver_hold(ctx: Context) -> str | None:
+    """The version a node below the minimum NVIDIA driver must reach, when the hold of the floors has started and the
+    node is idle right now; _IDLENESS_UNREAD when that cannot be read; else None. The cycle's rental snapshot is minutes old,
+    so idleness is re-read fresh: a node rented since, or being rented, is never held, which would score its rental
+    zero."""
+    if not branch_floor_hold_started() or not (minimum := driver_below_minimum(_node_driver(ctx))):
+        return None
+    busy = (await _busy_now(ctx)).busy
+    if busy is None:
+        return _IDLENESS_UNREAD
+    # a renter's create that started and finished between the backend read and the pending-pod read leaves only its
+    # durable create stamp (review of lio#2745); an unreadable stamp may hide one, so it is not "no rent"
+    if busy:
+        return None
+    created = await renter_pod_created_since_cycle_start(ctx, unread=_IDLENESS_UNREAD)
+    if created == _IDLENESS_UNREAD:
+        return _IDLENESS_UNREAD
+    return None if created else minimum
+
+
+def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
+    """The hold of a free node whose NVIDIA driver is below the minimum; the remediation names the version needed."""
+    return render_message(
+        Msg.DRIVER_BELOW_MINIMUM,
+        ctx=ctx,
+        check_id=RentalProbeCheck.check_id,
+        what={"executor_uuid": ctx.executor.uuid, "driver": driver, "required": minimum},
+        remediation=f"Upgrade the NVIDIA driver from {driver} to {minimum} or a newer release of the {minimum.split('.')[0]} branch.",
+    )
 
 
 def _create_deadline_seconds(ctx: Context) -> float:
@@ -989,10 +1054,9 @@ async def _log_if_long_unprobed(ctx: Context, reason: str) -> None:
 
 
 def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
-    """VerifyX or the all-cards proof skipped this cycle for a standing probe failure: run() never passes it"""
-    return bool(
-        ctx.state.verifyx_skipped_for_standing_probe_failure or ctx.state.allcards_skipped_for_standing_probe_failure
-    )
+    """VerifyX skipped this cycle for a standing probe failure, or the all-cards proof left a card unproven: run()
+    never passes it"""
+    return bool(ctx.state.verifyx_skipped_for_standing_probe_failure or ctx.state.allcards_not_proven)
 
 
 def _seconds_beyond(ctx: Context, check) -> float:
@@ -1047,13 +1111,11 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
     owed = []
     if ctx.state.verifyx_skipped_for_standing_probe_failure:
         owed.append(VerifyXCheck())
-    if ctx.state.allcards_skipped_for_standing_probe_failure:
+    if ctx.state.allcards_not_proven:
         owed.append(CapabilityCheck())
     if not await _probe_container_removed(ctx, owed[0]):
         return None
-    state = replace(
-        ctx.state, verifyx_skipped_for_standing_probe_failure=False, allcards_skipped_for_standing_probe_failure=False
-    )
+    state = replace(ctx.state, verifyx_skipped_for_standing_probe_failure=False, allcards_not_proven=False)
     current = ctx.model_copy(
         update={
             **updates_with_clear_verified_job_evidence(probe, RentalProbeCheck.check_id, ctx.idle_checks_passed),
@@ -1276,7 +1338,7 @@ async def _held_unproven(ctx: Context) -> bool:
     standing = await _unproven_standing(ctx)
     if standing is _PASS_REVOKED:
         # below the minimum driver no image is listed, but the provider can upgrade it: still held
-        if driver_below_minimum(_node_driver(ctx)):
+        if driver_below_listing_minimum(_node_driver(ctx)):
             return True
         return not (await _default_renter_image(ctx)).none_listed
     return standing is _NEVER_PASSED
@@ -1285,8 +1347,9 @@ async def _held_unproven(ctx: Context) -> bool:
 async def with_the_unproven_hold(
     ctx: Context, checks: list, events: list, errors: list[dict] | None
 ) -> list[dict] | None:
-    """A run's availability errors, with the listing hold of a node no probe has passed on when the run ended before
-    the probe (an earlier check failed): its list would otherwise be [], which lifts the hold with no pass. Unchanged
+    """A run's availability errors, with the listing hold of a node no probe has passed on, or of a free node below the
+    minimum NVIDIA driver, when the run ended before the probe (an earlier check failed): its list would otherwise be
+    [], which lifts the hold. Unchanged
     for any other node, a rented one, an unreadable record, a pipeline without the probe, or None (the stored
     listing, and the hold the last run left, are kept)."""
     if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
@@ -1296,6 +1359,15 @@ async def with_the_unproven_hold(
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return errors
+    minimum = await _driver_hold(ctx)
+    if minimum == _IDLENESS_UNREAD:
+        # neither held nor listed again on a failed read: the run's own errors still go, and with none the
+        # backend keeps the stored listing
+        return errors or None
+    if minimum:
+        # a free node below the minimum driver stays held however early the run ended
+        hold = failed_check_event(False, [_driver_below_minimum_event(ctx, _node_driver(ctx), minimum)])
+        return [*errors, hold.model_dump(mode="json")]
     if not await _held_unproven(ctx):
         return errors
     event = render_message(
@@ -1543,11 +1615,14 @@ async def _probe(
     passed hands its teardown to `run` instead (`outcome.teardown`): it runs after the verdict, off the
     node's first listing (p50 35 s, 5 Nov), see `_teardown_after_verdict`.
     """
-    outcome = _ProbeOutcome()
     pod_id = str(uuid.uuid4())
+    outcome = _ProbeOutcome(pod_id=pod_id)
     private_key, public_key = ctx.services.ssh.generate_keypair()
     log_extra = {**ctx.default_extra, "probe_pod_id": pod_id, "image": image_ref}
     created: ContainerCreated | None = None
+    # recorded before the create, so a teardown this process never finishes leaves the stale sweep a record
+    _PROBES_IN_FLIGHT[pod_id] = asyncio.current_task()
+    await ctx.services.redis.hset(_probe_pods_key(ctx), pod_id, ctx.miner_hotkey)
 
     try:
         created = await _step_container_start(
@@ -1841,6 +1916,45 @@ _TEARDOWN_TASK_PREFIX = "rental-probe-teardown:"
 # executor uuid -> the teardown of a probe that passed in a cycle with deferred proofs (True once the container is
 # removed); the deferred proofs wait on it (DAH-7730)
 _TEARDOWN_OF_EXECUTOR: dict[str, asyncio.Task[bool]] = {}
+# probe pod id -> the task in this process that still owns its container (the probe's run, then a passed
+# probe's teardown); the stale sweep leaves a probe container alone while that task is live
+_PROBES_IN_FLIGHT: dict[str, asyncio.Task | None] = {}
+
+
+def _probe_pods_key(ctx: Context) -> str:
+    return f"{RENTAL_PROBE_PODS_PREFIX}{ctx.executor.uuid}"
+
+
+async def remove_leftover_probe_containers(ctx: Context) -> list[str]:
+    """Remove the probe containers this validator recorded on the node and no live task here owns.
+
+    The decision comes only from the validator's own Redis record (written before the create), never from
+    the host: a pod_ container without a record is a renter's and is not looked at. A teardown killed with
+    its process (a restart) leaves the record, so the container goes on the next sweep. The record is
+    cleared once the container and its volume are gone; a record whose container never reached the host
+    is cleared the same way (`docker rm` of a missing name leaves nothing).
+    """
+    key = _probe_pods_key(ctx)
+    removed: list[str] = []
+    for raw in await ctx.services.redis.hgetall(key) or {}:
+        pod_id = raw.decode() if isinstance(raw, bytes) else str(raw)
+        owner = _PROBES_IN_FLIGHT.get(pod_id)
+        if owner is not None and not owner.done():
+            continue
+        container_name = f"{POD_CONTAINER_PREFIX}{pod_id}"
+        leftover = await _remove_over_shell(ctx, container_name=container_name, volume_name=f"volume_{pod_id}")
+        if leftover is not None:
+            logger.warning(
+                _m(
+                    "Leftover rental probe container could not be removed; retried next sweep",
+                    extra=get_extra_info({**ctx.default_extra, "probe_pod_id": pod_id, "error": leftover}),
+                )
+            )
+            continue
+        await ctx.services.redis.hdel(key, pod_id)
+        _PROBES_IN_FLIGHT.pop(pod_id, None)
+        removed.append(container_name)
+    return removed
 
 
 def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
@@ -1853,6 +1967,7 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
     task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=f"{_TEARDOWN_TASK_PREFIX}{ctx.miner_hotkey}")
     _TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(_TEARDOWNS_AFTER_VERDICT.discard)
+    _PROBES_IN_FLIGHT[outcome.pod_id] = task
     if _cycle_skipped_a_work_proof(ctx):
         # read (and dropped) at once by run(): a done task holds its context, so nothing else is kept
         _TEARDOWN_OF_EXECUTOR[ctx.executor.uuid] = task
@@ -1923,6 +2038,7 @@ async def _settle(
     """
     try:
         if created is None and outcome.create_step in _CREATE_STEPS_BEFORE_THE_HOST:
+            await _clear_probe_record(ctx, pod_id)
             return  # the create failed before the validator's SSH session to the host
         started = time.perf_counter()
         teardown_error: str | None = None
@@ -1965,6 +2081,8 @@ async def _settle(
                     extra=get_extra_info({**log_extra, "error": detail}),
                 ),
             )
+        else:
+            await _clear_probe_record(ctx, pod_id)
         if (
             teardown_error is not None
             and outcome.failed_step is None
@@ -1972,7 +2090,23 @@ async def _settle(
         ):
             outcome.inconclusive_reason = "teardown did not finish"
     finally:
+        # from here the stale sweep may remove what is left, using the record
+        _PROBES_IN_FLIGHT.pop(pod_id, None)
         await _remove_pending_pod(ctx, pod_id)
+
+
+async def _clear_probe_record(ctx: Context, pod_id: str) -> None:
+    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then
+    try:
+        await ctx.services.redis.hdel(_probe_pods_key(ctx), pod_id)
+    except Exception:
+        logger.warning(
+            _m(
+                "Rental probe could not clear its probe record",
+                extra=get_extra_info({**ctx.default_extra, "probe_pod_id": pod_id}),
+            ),
+            exc_info=True,
+        )
 
 
 async def _remove_over_shell(ctx: Context, *, container_name: str, volume_name: str) -> str | None:

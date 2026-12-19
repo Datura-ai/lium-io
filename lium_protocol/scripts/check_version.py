@@ -14,7 +14,9 @@ queue too, so each PR is judged on its own diff; locally pass `$(git merge-base 
 6. the wire changes and no fragment is added under lium_protocol/changes/. The wire is the committed schema snapshot
    (CI holds it equal to the models: `python -m lium_protocol.schema --check`) but its protocol_version line, so a
    comment or a docstring that is not in the schema needs no fragment.
-A release PR is one that deletes at least one fragment: `scripts/release.py` does that, nothing else does.
+A release PR is one that deletes at least one fragment and changes the version: `scripts/release.py` does that.
+A PR that deletes fragments and keeps the version withdraws unreleased changes (a revert): it must take every
+fragment on its base, add none, and bring the wire back to the released tag lium-protocol-v<version>.
 """
 
 import re
@@ -26,6 +28,7 @@ from release import BUMPS, Fragment, bumped, parse_fragment  # scripts/release.p
 WIRE = "lium_protocol/lium_protocol/snapshots/"
 CHANGES = "lium_protocol/changes/"
 INIT = "lium_protocol/lium_protocol/__init__.py"
+RELEASE_TAG = "lium-protocol-v{}"
 # changed snapshot lines that are not the wire: the version itself, blank lines
 NOT_WIRE = re.compile(r'^\s*("protocol_version": "[^"]*",?)?\s*$')
 
@@ -55,9 +58,39 @@ def parse_fragment_at_ref(ref: str, path: str) -> Fragment | str:
         return str(stop)
 
 
+def changed_wire_lines(old_ref: str, new_ref: str) -> list[str]:
+    # -M: a major release renames the snapshot, which must read as a version-line change only
+    diff = git("diff", "-U0", "-M", old_ref, new_ref, "--", f":(top){WIRE}").splitlines()
+    changed = [x for x in diff if x.startswith(("+", "-")) and not x.startswith(("+++", "---"))]
+    return [x for x in changed if not NOT_WIRE.match(x[1:])]
+
+
+def withdrawal_problems(base: str, version_at_head: str, new_fragments: list[str]) -> list[str]:
+    # a PR that deletes fragments without a release must undo all of them, back to the released wire
+    found = []
+    left = sorted(fragments(base) & fragments("HEAD"))
+    if left or new_fragments:
+        found.append(
+            f"a PR that withdraws a fragment must take every fragment on its base and add none, and "
+            f"{', '.join(left + new_fragments)} stays: revert every unreleased change, or release them"
+        )
+    tag = RELEASE_TAG.format(version_at_head)
+    if subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], capture_output=True).returncode:
+        return [*found, f"tag {tag} is not fetched: a withdrawal is checked against the released wire"]
+    wire = changed_wire_lines(tag, "HEAD")
+    if wire:
+        found.append(
+            f"a PR that withdraws a fragment must bring the wire back to {tag}, and it differs ({wire[0][:80]!r}…)"
+        )
+    return found
+
+
 def problems(base: str) -> list[str]:
     status = [line.split("\t") for line in git("diff", "--name-status", "--no-renames", base, "HEAD").splitlines()]
-    is_release = any(s == "D" and is_fragment(p) for s, p, *_ in status)
+    old, new = version(base), version("HEAD")
+    deletes_fragment = any(s == "D" and is_fragment(p) for s, p, *_ in status)
+    is_withdrawal = deletes_fragment and old == new
+    is_release = deletes_fragment and not is_withdrawal
     new_fragments = [p for s, p, *_ in status if s == "A" and is_fragment(p)]
     found = []
     for s, p, *_ in status:
@@ -69,7 +102,8 @@ def problems(base: str) -> list[str]:
         parsed = parse_fragment_at_ref("HEAD", p)
         if isinstance(parsed, str):
             found.append(parsed)
-    old, new = version(base), version("HEAD")
+    if is_withdrawal:
+        return found + withdrawal_problems(base, new, new_fragments)
     if is_release:
         parsed_base = [parse_fragment_at_ref(base, p) for p in sorted(fragments(base))]
         base_bumps = [f.bump for f in parsed_base if not isinstance(f, str)]
@@ -90,10 +124,7 @@ def problems(base: str) -> list[str]:
             f"PROTOCOL_VERSION changed {old} → {new} outside a release PR: "
             "add a fragment under lium_protocol/changes/ instead; the release sets the version"
         )
-    # -M: a major release renames the snapshot, which must read as a version-line change only
-    diff = git("diff", "-U0", "-M", base, "HEAD", "--", f":(top){WIRE}").splitlines()
-    changed = [x for x in diff if x.startswith(("+", "-")) and not x.startswith(("+++", "---"))]
-    wire = [x for x in changed if not NOT_WIRE.match(x[1:])]
+    wire = changed_wire_lines(base, "HEAD")
     if wire and is_release:
         found.append(
             f"a release PR changed the wire ({wire[0][:80]!r}…): ship the change in its own PR with a fragment, "

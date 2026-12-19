@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 
+from incentive import rental_limits
 from incentive.config import IncentiveConfig
 from incentive.miner_incentive_log import MinerLogLine
 from incentive.policy import ScoringPolicy
@@ -27,7 +28,7 @@ KB_PER_GB = 1024 ** 2
 @pytest.fixture(autouse=True)
 def _no_full_8x_gate(monkeypatch):
     # the 8x H200 jobs here are full 8x machines; the always-on full 8x gate has its own tests
-    monkeypatch.setattr(RentalPriceIncentive, "_missing_full_8x_capability", lambda *_args: None)
+    monkeypatch.setattr(rental_limits, "missing_full_8x_capability", lambda *_args: None)
 
 
 def _build_incentive() -> RentalPriceIncentive:
@@ -77,11 +78,8 @@ def _make_job(
 
 
 def test_insufficient_disk_detects_machine_short_on_disk():
-    # Arrange — 8 x 141 GB = 1128 GB VRAM on a 500 GB disk
-    incentive = _build_incentive()
-
-    # Act
-    measured = incentive._insufficient_disk(_make_job())
+    # 8 x 141 GB = 1128 GB VRAM on a 500 GB disk
+    measured = rental_limits.insufficient_disk(_make_job())
 
     # Assert
     assert measured is not None
@@ -147,7 +145,7 @@ def test_a_node_whose_filler_run_volume_reads_as_free_disk_still_clears_the_gate
     # Assert
     assert hard_disk["hard_disk_free"] == 1761 * KB_PER_GB
     assert hard_disk["hard_disk_total"] == 2000 * KB_PER_GB
-    assert _build_incentive()._insufficient_disk(_make_job(spec=spec)) is None
+    assert rental_limits.insufficient_disk(_make_job(spec=spec)) is None
 
 
 def test_an_unknown_containerd_root_fails_the_gate_closed():
@@ -159,7 +157,7 @@ def test_an_unknown_containerd_root_fails_the_gate_closed():
         "hard_disk_scrape_error": "RuntimeError(\"containerd root unknown: '/gone' is not on the host\")",
     }
 
-    measured = _build_incentive()._insufficient_disk(_make_job(spec=spec))
+    measured = rental_limits.insufficient_disk(_make_job(spec=spec))
 
     assert measured is not None
     assert (measured.vram_gb, measured.disk_gb, measured.disk_unknown) == (1128.0, 0.0, True)
@@ -185,7 +183,7 @@ def test_a_missing_ctr_is_the_only_unknown_root_told_to_install_ctr():
         ),
     }
 
-    measured = _build_incentive()._insufficient_disk(_make_job(spec=spec))
+    measured = rental_limits.insufficient_disk(_make_job(spec=spec))
     line = MinerLogLine.no_payout_because_insufficient_disk_for_vram(_make_job(spec=spec), measured)
 
     assert measured.needs_ctr is True
@@ -199,12 +197,11 @@ def test_the_gate_log_does_not_count_an_unknown_root_as_disk_short(monkeypatch):
         "hard_disk": {},
         "hard_disk_scrape_error": "containerd root unknown: Docker reports no containerd address",
     }
-    incentive = _build_incentive()
-    measured = incentive._insufficient_disk(_make_job(spec=spec))
+    measured = rental_limits.insufficient_disk(_make_job(spec=spec))
     logged = []
-    monkeypatch.setattr("incentive.rental_price.logger.info", lambda message: logged.append(message))
+    monkeypatch.setattr("incentive.rental_limits.logger.info", lambda message: logged.append(message))
 
-    incentive._log_insufficient_disk(_make_job(spec=spec), measured)
+    rental_limits.log_insufficient_disk(_make_job(spec=spec), measured)
 
     fields = logged[0].extra
     assert fields["total_disk_gb"] is None
@@ -222,7 +219,7 @@ def test_an_unknown_containerd_root_stays_closed_after_verifyx_fills_the_totals(
         "hard_disk_scrape_error": "RuntimeError(\"containerd root unknown: '/gone' is not on the host\")",
     }
 
-    measured = _build_incentive()._insufficient_disk(_make_job(spec=spec))
+    measured = rental_limits.insufficient_disk(_make_job(spec=spec))
 
     assert measured is not None
     assert (measured.disk_gb, measured.disk_unknown) == (0.0, True)

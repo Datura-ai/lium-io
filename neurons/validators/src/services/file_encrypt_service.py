@@ -186,6 +186,9 @@ ORIGINAL_KEYS = {
     'data_sysbox_runtime': "sysbox_runtime",
     'data_sysbox_runtime_scrape_error': "sysbox_runtime_scrape_error",
     'data_sysbox_version': "sysbox_version",
+    # liumd only: `docker info` Driver (overlay2, or overlayfs on the containerd image store), which sets the disk a
+    # many-layer image's one-layer copy takes on a Sysbox node. Prefixed so no existing key is a substring of it.
+    'data_store_driver': "docker_storage_driver",
     'data_storage_limit_supported': "storage_limit_supported",
     'data_storage_limit_scrape_error': "storage_limit_scrape_error",
     # ticket-0331: the vloopback mount test. Prefixed so no existing key is a substring of them
@@ -208,6 +211,7 @@ ORIGINAL_KEYS = {
     'ib_rate': "rate",
     'ib_lid': "lid",
     'ib_sm_lid': "sm_lid",
+    'ib_sm_guid': "sm_guid",
     'ib_sys_image_guid': "sys_image_guid",
     'ib_pkey': "pkey",
     'ib_gids': "gids",
@@ -453,6 +457,7 @@ class FileEncryptService:
             'data_sysbox_runtime_scrape_error': "",
             'data_sysbox_runtime': "",
             'data_sysbox_version': "",
+            'data_store_driver': "",
             'data_storage_limit_scrape_error': "",
             'data_storage_limit_supported': "",
             'data_vloopback_check': "",
@@ -473,6 +478,7 @@ class FileEncryptService:
             'ib_rate': "",
             'ib_lid': "",
             'ib_sm_lid': "",
+            'ib_sm_guid': "",
             'ib_sys_image_guid': "",
             'ib_pkey': "",
             'ib_gids': "",

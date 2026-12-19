@@ -130,8 +130,8 @@ class JobResult(IncentiveFields):
     # One timestamp shared by every executor finalized in this validator cycle.
     # It is assigned after final weights are calculated and is the accounting/day key.
     scored_at: datetime | None = None
-    # Set by the express lane: when its run outside the cycle started (the backend reads it, not job_batch_id,
-    # against a maintenance window's end).
+    # When this node check started, set by the run every check goes through (wave, rerun, express lane): the backend
+    # dates the check's look by it, not by job_batch_id.
     check_started_at: datetime | None = None
     gpu_model: str | None = None
     gpu_count: int = 0
@@ -197,6 +197,10 @@ class JobResult(IncentiveFields):
     pod_ssh: list[PodSshObservation] | None = None
     # DAH-5651: ContextState.host_runtime_fault, this cycle's DinD test container on the host never answered
     host_runtime_fault: bool = False
+    # ContextState.kernel_gpu_uuids: this cycle's own kernel GPU read, None when none was made or it failed
+    kernel_gpu_uuids_read: list[str] | None = None
+    # ContextState.sysbox_daemon_down: a rented node whose scrape saw sysbox-fs or sysbox-mgr down
+    sysbox_daemon_down: bool = False
     # ContextState.rented_pod_faults: {pod_id: [host-side fault codes]} for the rented pods this cycle judged
     rented_pod_faults: dict[str, list[str]] | None = None
     # DAH-7358: ContextState.rental_held_failures, a rented node's check failures this cycle
