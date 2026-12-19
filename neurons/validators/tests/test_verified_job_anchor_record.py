@@ -726,6 +726,10 @@ async def test_a_reanchor_on_a_failed_cycle_rewrites_the_proof_for_the_cards_it_
     # the pass mark is not renewed, but the proof follows the committed anchor: none for the card it left, and none
     # for the card it took, whose pins only a passing write commits
     assert await _proof_ids(service) == {"gpu-001": "id-1b"}
+    # the pass mark is the last pass's: it holds the card that pass anchored, not the one this write took
+    mark = (await service.redis.get(f"gpu_identity:pass:hk:{EXECUTOR}")).decode()
+    assert holder_still_held(f"hk:{EXECUTOR}", mark, f"hk:{OTHER}", "gpu-001", None, None)
+    assert not holder_still_held(f"hk:{EXECUTOR}", mark, f"hk:{OTHER}", "gpu-003", None, None)
 
 
 @pytest.mark.asyncio

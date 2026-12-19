@@ -566,11 +566,28 @@ def holder_still_held(
     holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), so no other node's run
     releases a holder. A bare executor id (a record from before the per-hotkey key) holds none; get_verified_job_info
     moves it to its listed owner."""
-    if ":" not in holder or last_pass is None:
+    if ":" not in holder or not pass_covers(last_pass, card):
         return False
     if holder.rpartition(":")[0] == claimant.rpartition(":")[0]:
         return True
     return bool(claimed_identity) and _proof(attested, time.time()).get(card) == claimed_identity
+
+
+def pass_mark(cards) -> str:
+    """A holder's pass mark: the cards that pass anchored, so a later write that takes other cards gets no hold on them."""
+    return json.dumps({"at": time.time(), "cards": sorted({gpu_uuid_key(u) for u in cards})})
+
+
+def pass_covers(mark: str | None, card: str) -> bool:
+    """Whether a holder's pass mark holds `card`. A plain timestamp (a mark from before the cards were recorded, or the
+    index build's) holds every card until its TTL."""
+    if mark is None:
+        return False
+    try:
+        value = json.loads(mark)
+    except ValueError:
+        return True
+    return not isinstance(value, dict) or gpu_uuid_key(card) in value.get("cards", [])
 
 
 def _proof(raw: str | None, now: float) -> dict[str, str]:
@@ -2148,7 +2165,7 @@ class RedisService:
                         incumbent = holders.get(u)
                         released = (
                             incumbent not in (None, field)
-                            and not (u in records.get(incumbent, []) and passes.get(incumbent) is not None)
+                            and not (u in records.get(incumbent, []) and pass_covers(passes.get(incumbent), u))
                         )
                         proved = u in taken or (renew and seen.get(u) == incumbent)
                         if incumbent is None and not proved:
@@ -2186,11 +2203,7 @@ class RedisService:
                     for key, value in pin_writes.items():
                         pipe.set(key, value, ex=GPU_IDENTITY_PIN_TTL_SECONDS)
                     if renew:
-                        pipe.set(
-                            gpu_identity_pass_key(field),
-                            str(time.time()),
-                            ex=GPU_HOLDER_RELEASE_SECONDS,
-                        )
+                        pipe.set(gpu_identity_pass_key(field), pass_mark(new), ex=GPU_HOLDER_RELEASE_SECONDS)
                     if renew or set(new) != set(old):
                         # the proof follows the committed anchor: a re-anchor keeps none for the cards it left, and a
                         # write that renews nothing gives a card it takes no fresh proof (only a pass commits its pins)
