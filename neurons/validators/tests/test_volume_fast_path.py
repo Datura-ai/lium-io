@@ -334,6 +334,26 @@ async def test_cancel_pending_open_closes_late_channel(monkeypatch, during_grace
     client.create_process.assert_called_once_with("probe")
 
 
+@pytest.mark.asyncio
+async def test_cancel_while_the_command_runs_closes_its_channel():
+    channel = Mock()
+    running = asyncio.Event()
+
+    async def wait():
+        running.set()
+        await asyncio.Event().wait()
+
+    channel.wait = wait
+    client = Mock()
+    client.create_process = AsyncMock(return_value=channel)
+    task = asyncio.create_task(docker_service_module._run_closing_channel_on_timeout(client, "probe", 5))
+    await asyncio.wait_for(running.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    channel.close.assert_called_once_with()
+
+
 def _plugin_host(
     *,
     v2_state: str = "absent",
