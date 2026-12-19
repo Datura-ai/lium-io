@@ -843,14 +843,23 @@ async def _driver_hold(ctx: Context) -> str | None:
     return None if created else minimum
 
 
-def _driver_hold_when_free(ctx: Context) -> list[dict]:
-    """The driver hold a rented node below the minimum takes once free, marked APPLIES_WHEN_FREE (DAH-8541). A rented node
-    is never held here (its rental would score zero), so its list was empty and the backend listed it the moment its last
-    rental ended, until the next cycle. The rental's score is untouched: the probe still skips a rented node."""
-    if not branch_floor_hold_started() or not (minimum := driver_below_minimum(_node_driver(ctx))):
-        return []
-    hold = failed_check_event(False, [_driver_below_minimum_event(ctx, _node_driver(ctx), minimum)])
-    return [{**hold.model_dump(mode="json"), APPLIES_WHEN_FREE: True}]
+def with_the_hold_when_free(ctx: Context, checks: list, errors: list[dict] | None) -> list[dict] | None:
+    """The list a run sends, plus the driver hold a rented node below the minimum takes once free, marked
+    APPLIES_WHEN_FREE (DAH-8541). A rented node is never held by the probe (its rental would score zero). The entry
+    rides only on a list the run sends: None (an early stop) keeps the stored list, which holds the entry from the
+    last run that sent one, and every hold only a later check re-reads."""
+    if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
+        return errors
+    rented = rental_of_this_node(ctx)
+    driver = _node_driver(ctx)
+    if not (rented and rented.pods) or not branch_floor_hold_started() or not (minimum := driver_below_minimum(driver)):
+        return errors
+    event = _driver_below_minimum_event(ctx, driver, minimum)
+    hold = failed_check_event(False, [event]).model_dump(mode="json")
+    # the probe event a free node gets is never sent for a rented one: the entry carries its version and fix
+    hold["what_we_saw"] |= {"driver": driver, "required": minimum}
+    hold["remediation"] = event.remediation
+    return [*errors, {**hold, APPLIES_WHEN_FREE: True}]
 
 
 def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
@@ -1359,16 +1368,15 @@ async def with_the_unproven_hold(
 ) -> list[dict] | None:
     """A run's availability errors, with the listing hold of a node no probe has passed on, or of a free node below the
     minimum NVIDIA driver, when the run ended before the probe (an earlier check failed): its list would otherwise be
-    [], which lifts the hold. A rented node below the minimum driver gets the hold it takes once free
-    (_driver_hold_when_free), whether or not the probe ran. Unchanged
-    for any other node, an unreadable record, a pipeline without the probe, or None (the stored
+    [], which lifts the hold. Unchanged
+    for any other node, a rented one, an unreadable record, a pipeline without the probe, or None (the stored
     listing, and the hold the last run left, are kept)."""
     if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
         return errors
+    if any(event.check_id == RentalProbeCheck.check_id for event in events):
+        return errors
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
-        return [*errors, *_driver_hold_when_free(ctx)]
-    if any(event.check_id == RentalProbeCheck.check_id for event in events):
         return errors
     minimum = await _driver_hold(ctx)
     if minimum == _IDLENESS_UNREAD:

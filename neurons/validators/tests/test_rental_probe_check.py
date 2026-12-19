@@ -2943,6 +2943,7 @@ async def test_once_enforced_a_rented_node_below_its_branch_floor_is_not_touched
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True and result.event.reason_code == Msg.SKIPPED.reason
     assert result.extra_events == [] and docker.create_calls == []
+    assert (result.updates or {}).get("score") != 0.0  # its rental is scored as before (DAH-8541)
 
 
 @pytest.mark.asyncio
@@ -2966,9 +2967,18 @@ async def test_once_enforced_a_run_that_ends_before_the_probe_keeps_the_driver_h
     assert [e["what_we_saw"]["failed_reason"] for e in errors] == [Msg.DRIVER_BELOW_MINIMUM.reason]
 
 
+async def _settled(ctx, ok: bool, events: list):
+    from types import SimpleNamespace
+
+    from neurons.validators.src.services.task.service import settle_availability_errors
+
+    result = SimpleNamespace(availability_errors=None, session_lost_in_port_check=False, reached_the_node=None)
+    await settle_availability_errors(result, ok, events, ctx, [RentalProbeCheck()], ctx.executor.uuid)
+    return result.availability_errors
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("probe_ran", [False, True])
-async def test_dah8541_a_rented_node_below_the_floor_carries_the_hold_it_takes_once_free(monkeypatch, probe_ran):
+async def test_dah8541_a_rented_node_below_the_floor_sends_the_hold_it_takes_once_free(monkeypatch):
     """A rented node's list was empty until the next cycle, so it was listed the moment its last rental ended. The hold
     now travels marked, so the backend applies it on release."""
     from neurons.validators.src.services.task.availability import APPLIES_WHEN_FREE, _is_the_nodes_own_fault
@@ -2976,17 +2986,27 @@ async def test_dah8541_a_rented_node_below_the_floor_carries_the_hold_it_takes_o
     _floors_enforced(monkeypatch)
     ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented=rented_data(pods=1))
     ctx.state.specs["gpu"]["driver"] = "580.159.03"
-    events = _early_failure_run(ctx)
-    if probe_ran:
-        events.append(render_message(Msg.SKIPPED, ctx=ctx, check_id=RentalProbeCheck.check_id, what={}))
+    skipped = render_message(Msg.SKIPPED, ctx=ctx, check_id=RentalProbeCheck.check_id, what={})
 
-    errors = await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], events, [])
+    errors = await _settled(ctx, True, [skipped])
 
     assert [(e["reason_code"], e["what_we_saw"]["failed_reason"], e[APPLIES_WHEN_FREE]) for e in errors] == [
         ("VERIFICATION_FAILED", Msg.DRIVER_BELOW_MINIMUM.reason, True)
     ]
+    assert errors[0]["what_we_saw"] | {"driver": "580.159.03", "required": "580.178.04"} == errors[0]["what_we_saw"]
+    assert "580.178.04" in errors[0]["remediation"]
     # the node's own driver: never counted as our outage or silenced with one
     assert _is_the_nodes_own_fault(errors[0]) is True
+
+
+@pytest.mark.asyncio
+async def test_dah8541_a_rented_run_that_stops_early_keeps_the_stored_list(monkeypatch):
+    """Review: an early stop sends None so the stored list, holds only later checks re-read, stays. The marked entry
+    must not turn it into a list that replaces them."""
+    _floors_enforced(monkeypatch)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented=rented_data(pods=1))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    assert await _settled(ctx, False, _early_failure_run(ctx)) is None
 
 
 @pytest.mark.asyncio
@@ -2995,19 +3015,7 @@ async def test_dah8541_a_rented_node_at_the_floor_carries_no_hold(monkeypatch, d
     _floors_enforced(monkeypatch)
     ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented=rented_data(pods=1))
     ctx.state.specs["gpu"]["driver"] = driver
-    assert await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), []) == []
-
-
-@pytest.mark.asyncio
-async def test_dah8541_a_rented_node_below_the_floor_still_scores_its_rental(monkeypatch):
-    """The marked hold is a listing entry only: the probe still skips a rented node, so its rental is not scored zero."""
-    _floors_enforced(monkeypatch)
-    ctx, docker, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented=rented_data(pods=1))
-    ctx.state.specs["gpu"]["driver"] = "580.159.03"
-    with probe_settings():
-        result = await RentalProbeCheck().run(ctx)
-    assert result.passed is True and result.event.reason_code == Msg.SKIPPED.reason
-    assert (result.updates or {}).get("score") != 0.0 and docker.create_calls == []
+    assert module.with_the_hold_when_free(ctx, [RentalProbeCheck()], []) == []
 
 
 def _create_came_and_went() -> FakeRedis:

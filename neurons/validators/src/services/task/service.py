@@ -29,7 +29,7 @@ from services.ssh_service import SSHService
 from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
-from .checks.rental_probe import with_the_unproven_hold
+from .checks.rental_probe import with_the_hold_when_free, with_the_unproven_hold
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
     AvailabilityErrorCode,
@@ -294,6 +294,8 @@ async def settle_availability_errors(
         result.availability_errors = await with_the_unproven_hold(
             last_context, checks, events, result.availability_errors
         )
+    # last, so an early stop's None (the stored list stays) is never turned into a list
+    result.availability_errors = with_the_hold_when_free(last_context, checks, result.availability_errors)
     # the validator reached the node and its run ended on a check of its own: a None here still counts as
     # a reading in the cycle's outage share. A lost session is left out, as it may be the outage itself
     result.reached_the_node = not session_lost
