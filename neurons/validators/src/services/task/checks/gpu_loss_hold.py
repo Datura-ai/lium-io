@@ -358,9 +358,12 @@ class GpuLossHoldCheck:
             # A partial swap goes on below: its remaining old cards still owe the load test.
             dropout = mark.is_held and not mark.replaced
             # a dropout hold ends only once the full other set cleared the identity check: a refused or unread set
-            # keeps it, so returning cards still owe the load test
-            if not (dropout and await new_cards_withheld(ctx)):
-                await self._forget(ctx, key)
+            # keeps it, so returning cards still owe the load test, and reports GPU_LOST so the node stays unlisted
+            fault = await new_cards_withheld(ctx) if dropout else None
+            if fault:
+                await self._save(ctx, key, mark, GPU_LOSS_MARK_TTL_SECONDS)
+                return self._lost(ctx, mark, {"faults": [fault]}, fatal=False)
+            await self._forget(ctx, key)
             return CheckResult(
                 passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id)
             )

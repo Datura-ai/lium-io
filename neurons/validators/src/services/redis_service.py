@@ -2192,10 +2192,13 @@ class RedisService:
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     if renew or set(new) != set(old):
-                        # the proof follows the committed anchor: a re-anchor keeps none for the cards it left
+                        # the proof follows the committed anchor: a re-anchor keeps none for the cards it left, and a
+                        # write that renews nothing gives a card it takes no fresh proof (only a pass commits its pins)
+                        had = {gpu_uuid_key(u) for u in old}
+                        fresh = {u: i for u, i in (attested or {}).items() if renew or gpu_uuid_key(u) in had}
                         pipe.set(
                             gpu_identity_attested_key(field),
-                            carried_proof(own_proof, attested or {}, held_after, claims),
+                            carried_proof(own_proof, fresh, held_after, claims),
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     elif contradicted:

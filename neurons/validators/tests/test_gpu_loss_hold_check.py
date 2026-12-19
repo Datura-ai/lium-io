@@ -1036,8 +1036,10 @@ async def test_a_dropout_hold_on_an_idle_node_ends_only_when_the_replacement_is_
     ctx = _ctx(context_factory, redis, listed=NEW_CARDS, pods=())
     redis.store[gpu_loss_hold._key(ctx)] = json.dumps(HELD_BY_A_DROPOUT)
     with patch.object(gpu_loss_hold, "new_cards_withheld", AsyncMock(return_value=fault)):
-        await GpuLossHoldCheck().run(ctx)
+        result = await GpuLossHoldCheck().run(ctx)
     assert (gpu_loss_hold._key(ctx) in redis.store) is kept
+    # a kept hold reports GPU_LOST, so the backend keeps the node off the rental list while it stands
+    assert (result.event.event == Msg.LOST.event) is kept and result.passed is not kept
 
 
 @pytest.mark.asyncio

@@ -198,6 +198,16 @@ class ResultHandler:
                 bool(context.gpu_reanchor)
                 and not (context.gpu_reanchor_identity_cleared and context.gpu_reanchor_hardware_cleared)
             )
+            # a first anchor: the anchor write's own test (an identity pass that read the cards, both verdicts positive)
+            or (
+                not context.gpu_reanchor
+                and not ((verified_job_info or {}).get(GPU_ANCHOR_KEY) or "").strip()
+                and not (
+                    context.gpu_anchor_holders_seen is not None
+                    and context.gpu_attestation_identity_passed
+                    and context.hardware_identity_passed
+                )
+            )
         )
         if claim_lost and not settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED:
             # shadow: the anchor stayed on its old cards; the refusal is only logged

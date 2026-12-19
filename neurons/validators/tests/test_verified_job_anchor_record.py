@@ -530,6 +530,49 @@ async def test_a_first_anchor_that_loses_its_claim_in_shadow_keeps_its_score_and
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "published"),
+    [
+        ({"gpu_anchor_holders_seen": {"gpu-005": None}}, True),
+        ({}, False),
+        ({"gpu_anchor_holders_seen": {"gpu-005": None}, "hardware_identity_passed": False}, False),
+    ],
+    ids=["cleared", "identity-unread", "hardware-refused"],
+)
+async def test_a_first_anchor_publishes_its_specs_only_when_the_anchor_can_take_them(context_factory, updates, published):
+    """A node with no anchor publishes the scraped cards only on a cycle whose identity pass read them and both
+    identity verdicts passed: the same test the anchor write applies, so unverified cards never reach the sync."""
+    from services.machine_spec_publisher import published_spec
+
+    service = _redis_service()
+    service.publish = AsyncMock()
+    ctx = context_factory(
+        executor=default_executor().model_copy(update={"uuid": EXECUTOR}),
+        miner_hotkey="hk",
+        state=build_state(
+            gpu_uuids="gpu-005",
+            gpu_model_count="A100:1",
+            specs={"gpu": {"count": 1, "details": [{"uuid": "gpu-005"}]}},
+        ),
+        score=5.0,
+        job_score=3.0,
+        **updates,
+    )
+
+    result = await ResultHandler(redis_service=service, dry_run=False).handle_result(
+        context=ctx,
+        miner_info=SimpleNamespace(miner_hotkey="hk", job_batch_id="batch-1"),
+        executor_info=ctx.executor,
+        verified_job_info={},
+        log_text="x",
+        success=True,
+    )
+
+    assert anchor_uuids(await _record(service)) == (["gpu-005"] if published else [])
+    assert (published_spec(result) is not None) is published
+
+
+@pytest.mark.asyncio
 async def test_a_set_the_identity_check_refused_on_a_live_rental_keeps_its_score_and_publishes_no_specs(
     context_factory,
 ):
@@ -680,8 +723,9 @@ async def test_a_reanchor_on_a_failed_cycle_rewrites_the_proof_for_the_cards_it_
             attested=attested,
         )
     assert anchor_uuids(await _record(service)) == ["gpu-001", "gpu-003"]
-    # the pass mark is not renewed, but the proof follows the committed anchor: none for the card it left
-    assert await _proof_ids(service) == attested
+    # the pass mark is not renewed, but the proof follows the committed anchor: none for the card it left, and none
+    # for the card it took, whose pins only a passing write commits
+    assert await _proof_ids(service) == {"gpu-001": "id-1b"}
 
 
 @pytest.mark.asyncio
