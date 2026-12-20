@@ -1521,11 +1521,26 @@ nvidia_driver_package() {
     fi
 }
 
+driver_fix_lines() {
+    # $1 the validators' minimum. A newer driver of another branch can still be below its own branch's floor, so the fix
+    # names the minimum's branch, and offers apt's package only when the version apt would install reaches the minimum.
+    local required=$1 branch=${1%%.*} pkg candidate
+    pkg=$(nvidia_driver_package)
+    pkg=${pkg/580/$branch}
+    candidate=$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2}' | grep -oE '^[0-9]+(\.[0-9]+)+')
+    if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
+        echo "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; apt installs $candidate"
+    else
+        echo "Install NVIDIA's $branch-branch driver $required or later from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+    fi
+    echo "After the reboot: $(self_cmd --check)"
+}
+
 check_nvidia_driver() {
-    local driver required pkg
+    local driver required fix
     if ! command -v nvidia-smi &>/dev/null; then
-        pf_fix "nvidia-smi not found — no NVIDIA driver installed." \
-            "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # Ubuntu; or your vendor's driver package"
+        mapfile -t fix < <(driver_fix_lines "$(driver_required_version 0)")
+        pf_fix "nvidia-smi not found — no NVIDIA driver installed." "${fix[@]}"
         return 1
     fi
     # nvidia-smi prints its errors on stdout ("Failed to initialize NVML: Driver/library version mismatch"), so only a
@@ -1541,11 +1556,9 @@ check_nvidia_driver() {
         pf_pass "NVIDIA driver $driver ($(nvidia-smi --list-gpus 2>/dev/null | grep -c '^GPU') GPU(s))."
         return 0
     fi
-    # the package of the branch the required version is on, so the command never installs a branch below it
-    pkg=$(nvidia_driver_package)
-    pkg=${pkg/580/${required%%.*}}
+    mapfile -t fix < <(driver_fix_lines "$required")
     pf_fix "NVIDIA driver $driver is below $required, the validators' minimum for its branch — an idle node below it is held and earns nothing." \
-        "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; or your vendor's driver $required or newer; nvidia-smi must then show $required or newer"
+        "${fix[@]}"
 }
 
 check_nvidia_toolkit() {

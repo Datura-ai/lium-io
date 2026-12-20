@@ -155,6 +155,8 @@ STUBS = {
     ),
     "apparmor_parser": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/apparmor"\n',
     "nvidia-container-cli": '#!/bin/bash\nprintf "cli-version: 1.17.8\\nlib-version: 1.17.8\\n"\n',
+    # `apt-cache policy PKG`: the version apt would install (STUB_APT_CANDIDATE, "(none)" when the archive has none)
+    "apt-cache": '#!/bin/bash\nprintf "%s:\\n  Installed: (none)\\n  Candidate: %s\\n" "$2" "${STUB_APT_CANDIDATE:-620.1.1-0ubuntu0.24.04.1}"\n',
     # the real `sysbox-runc --version`: the name alone on line 1, the version on line 2
     "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.2}\\n\\tcommit:\\tabc123\\n"\n',
     "fusermount3": "#!/bin/bash\nexit 0\n",
@@ -333,7 +335,21 @@ def test_a_driver_below_its_branch_floor_is_a_fix_naming_that_floor(tmp_path, dr
     rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": driver})
     assert rc == 1
     assert f"NVIDIA driver {driver} is below {required}, the validators' minimum for its branch" in out
-    assert f"nvidia-smi must then show {required} or newer" in out
+    assert "After the reboot: " in out and " --check" in out
+
+
+@pytest.mark.parametrize(
+    ("driver", "candidate", "branch_driver"),
+    [
+        ("590.48.01", "595.84-0ubuntu0.24.04.1", "595-branch driver 595.91.07"),   # apt's release is below the floor
+        ("570.1.1", "(none)", "580-branch driver 580.178.04"),                    # the archive has no such package
+    ],
+)
+def test_no_apt_command_when_apt_would_install_a_driver_below_the_floor(tmp_path, driver, candidate, branch_driver):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": driver, "STUB_APT_CANDIDATE": candidate})
+    assert rc == 1
+    assert "apt-get install" not in out
+    assert f"Install NVIDIA's {branch_driver} or later from your vendor" in out
 
 
 def test_the_branch_list_and_minimum_match_the_validators_defaults():
