@@ -1527,7 +1527,10 @@ driver_fix_lines() {
     local required=$1 branch=${1%%.*} pkg candidate
     pkg=$(nvidia_driver_package)
     pkg=${pkg/580/$branch}
-    candidate=$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2}' | grep -oE '^[0-9]+(\.[0-9]+)+')
+    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
+    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
+    candidate=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null \
+        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }')
     if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
         echo "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; apt installs $candidate"
     else
