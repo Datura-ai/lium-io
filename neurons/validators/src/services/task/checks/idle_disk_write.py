@@ -29,8 +29,26 @@ INTERVAL_SECONDS = 24 * 3600
 CUT_WRITE_RETRY_SECONDS = 3600
 # the 2 s busy window before the write
 SNAPSHOT_TIMEOUT_SECONDS = 30
-# container start, the O_DIRECT write and the buffered retry
-WRITE_TIMEOUT_SECONDS = 2 * DISK_TIMEOUT_SECONDS + 30
+# The 256 MiB write ends inside a drive's own write cache: a host whose disk held ~90 MB/s under load read ~3 GB/s.
+# This write runs past that cache and logs the rate over its second half, the drive's own speed. Shadow only.
+SUSTAINED_SECONDS = 30
+SUSTAINED_MAX_MIB = 16 * 1024
+# a quarter of the free space at most; under this much room it does not run
+SUSTAINED_MIN_MIB = 1024
+SUSTAINED_MARKER = "lium_disk_sustained"
+# shortcut: O_DIRECT only (a buffered write's size grows at page-cache speed), so a filesystem that refuses it logs
+# direct_refused; add a dsync fallback if those nodes turn out to matter
+_SUSTAINED_SCRIPT = (
+    "f=/root/lium_sus; rm -f $f; a=$(df -Pk /root | awk 'NR==2{print $4}'); c=$(( ${a:-0} / 4096 )); "
+    f"[ $c -gt {SUSTAINED_MAX_MIB} ] && c={SUSTAINED_MAX_MIB}; "
+    f'if [ $c -lt {SUSTAINED_MIN_MIB} ]; then echo "{SUSTAINED_MARKER} skipped=low_space"; else '
+    f"s=$(up); timeout {SUSTAINED_SECONDS} dd if=/dev/zero of=$f bs=1M count=$c oflag=direct 2>/dev/null & p=$!; "
+    f"sleep {SUSTAINED_SECONDS // 2}; m=$(up); h=$(wc -c 2>/dev/null <$f || echo 0); "
+    "wait $p; rc=$?; e=$(up); n=$(wc -c 2>/dev/null <$f || echo 0); rm -f $f; "
+    f'echo "{SUSTAINED_MARKER} bytes=$n start=$s mid=$m mid_bytes=$h end=$e rc=$rc"; fi; '
+)
+# container start, the O_DIRECT write, the buffered retry and the sustained write
+WRITE_TIMEOUT_SECONDS = 2 * DISK_TIMEOUT_SECONDS + SUSTAINED_SECONDS + 45
 # the backend's rented re-read: one un-retried read with a 30 s timeout
 _RENTED_REREAD_TIMEOUT_SECONDS = 30
 # Redis, scoring and the result save after this check
@@ -58,6 +76,8 @@ class IdleDiskWriteCheck:
     RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S, a throwaway container writes RentedThroughputCheck's DISK_PROBE_BYTES with
     fsync into its writable layer. Logs IDLE_DISK_WRITE with the MB/s, the card, the provider and a shadow verdict
     (fail under RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). Always passes: IDLE_DISK_WRITE_ENFORCE_ENABLED is read by nothing.
+    The same container then writes O_DIRECT for SUSTAINED_SECONDS, past the drive's own write cache, and the log line
+    carries that rate and its second half's (sustained_*): logged only, no verdict, not sent to the backend.
     A node running a filler counts as busy from IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S (sectors read plus written): a
     filler moving its disk under the rented busy line would otherwise lower the reading. The filler comes from the
     cycle-start list, or else from the backend's fresh list, so a filler started mid-cycle counts too. DAH-5385:
@@ -90,7 +110,7 @@ class IdleDiskWriteCheck:
         retry_stamp = started_at - INTERVAL_SECONDS + CUT_WRITE_RETRY_SECONDS
         await ctx.services.redis.set(key, str(retry_stamp), ex=2 * INTERVAL_SECONDS)
         result = await ctx.runner.run(
-            download_speed_command(bool(ctx.state.sysbox_runtime), _DISK_SCRIPT),
+            download_speed_command(bool(ctx.state.sysbox_runtime), _DISK_SCRIPT + _SUSTAINED_SCRIPT),
             timeout=WRITE_TIMEOUT_SECONDS,
             retryable=False,
         )
@@ -120,6 +140,7 @@ class IdleDiskWriteCheck:
                         "filler": _has_filler(ctx.state.rented_data, ctx),
                         "shadow_verdict": verdict,
                         "enforced": False,
+                        **parse_sustained(result.stdout or ""),
                     }
                 ),
             )
@@ -182,6 +203,31 @@ class IdleDiskWriteCheck:
             return CheckResult(passed=True, event=event)
         specs = {**ctx.state.specs, SPECS_KEY: reading[0], SPECS_MEASURED_AT_KEY: reading[1]}
         return CheckResult(passed=True, event=event, updates={"state": replace(ctx.state, specs=specs)})
+
+
+def parse_sustained(stdout: str) -> dict:
+    """The sustained write's log fields: MB/s over the whole write and over its second half (the tail, None when the
+    write ended before the half-way sample), or sustained_error."""
+    line = next((ln for ln in stdout.splitlines() if ln.startswith(f"{SUSTAINED_MARKER} ")), None)
+    if line is None:
+        return {"sustained_error": "no_output"}
+    t = dict(w.partition("=")[::2] for w in line[len(SUSTAINED_MARKER) :].split())
+    if "skipped" in t:
+        return {"sustained_error": t["skipped"]}
+    try:
+        n, h, rc = int(t["bytes"]), int(t["mid_bytes"]), int(t["rc"])
+        start, mid, end = float(t["start"]), float(t["mid"]), float(t["end"])
+    except (KeyError, ValueError):
+        return {"sustained_error": "no_output"}
+    if rc not in (0, 124, 137, 143) or n == 0:
+        return {"sustained_error": "direct_refused" if n == 0 else "write_failed"}
+    tail = (n - h) / (end - mid) / 1e6 if n > h and end - mid > 1 else None
+    return {
+        "sustained_mb_per_s": n / max(end - start, 0.01) / 1e6,
+        "sustained_tail_mb_per_s": tail,
+        "sustained_bytes": n,
+        "sustained_seconds": end - start,
+    }
 
 
 def _reading_key(ctx: Context) -> str:
