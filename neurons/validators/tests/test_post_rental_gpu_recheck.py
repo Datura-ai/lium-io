@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from services.matrix_validation_service import AllCardsProbe
 from neurons.validators.src.protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from neurons.validators.src.services.matrix_validation_service import AllCardsProbe
 from neurons.validators.src.services.task.checks import (
