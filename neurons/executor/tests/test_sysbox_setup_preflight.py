@@ -336,6 +336,16 @@ def test_a_driver_below_its_branch_floor_is_a_fix_naming_that_floor(tmp_path, dr
     assert f"nvidia-smi must then show {required} or newer" in out
 
 
+def test_the_branch_list_and_minimum_match_the_validators_defaults():
+    """the preflight carries a copy of the validators' defaults; this keeps the copy from drifting"""
+    config = (Path(SCRIPT).parents[1] / "validators" / "src" / "core" / "config.py").read_text()
+    script = Path(SCRIPT).read_text()
+    floors = re.search(r'NVIDIA_DRIVER_BRANCH_FLOORS: str = Field\([^)]*default="([^"]+)"', config).group(1)
+    minimum = re.search(r'MIN_NVIDIA_DRIVER_VERSION: str = Field\([^)]*default="([^"]+)"', config).group(1)
+    assert re.search(r'^NVIDIA_DRIVER_BRANCH_FLOORS="([^"]+)"', script, re.M).group(1).split() == floors.split(",")
+    assert re.search(r'^MIN_NVIDIA_DRIVER="([^"]+)"', script, re.M).group(1) == minimum
+
+
 @pytest.mark.parametrize("driver", ["580.178.04", "595.91.07", "610.57.04", "620.1.1"])
 def test_a_driver_at_its_branch_floor_or_above_every_branch_passes(tmp_path, driver):
     rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": driver})
@@ -352,6 +362,9 @@ def test_a_driver_at_its_branch_floor_or_above_every_branch_passes(tmp_path, dri
         ({"STUB_NV_DRIVER": "570.1.1"}, {}, "nvidia-driver-580-server &&"),
         ({"STUB_NV_DRIVER": "570.1.1"}, {"proc/driver/nvidia/version": "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  570.1.1\n"}, "nvidia-driver-580-server-open"),
         ({"STUB_NV_DRIVER": "570.1.1", "STUB_NV_NAME": "NVIDIA GeForce RTX 5090"}, {}, "nvidia-driver-580-server-open"),
+        # the package is the required version's branch, never a branch below it
+        ({"STUB_NV_DRIVER": "595.84"}, {}, "nvidia-driver-595-server &&"),
+        ({"STUB_NV_DRIVER": "590.48.01", "STUB_NV_NAME": "NVIDIA GeForce RTX 5090"}, {}, "nvidia-driver-595-server-open &&"),
     ],
 )
 def test_driver_fix_keeps_the_open_module_where_it_is_needed(tmp_path, env, files, package):

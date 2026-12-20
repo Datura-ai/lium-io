@@ -1522,7 +1522,7 @@ nvidia_driver_package() {
 }
 
 check_nvidia_driver() {
-    local driver required gpus
+    local driver required pkg
     if ! command -v nvidia-smi &>/dev/null; then
         pf_fix "nvidia-smi not found — no NVIDIA driver installed." \
             "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # Ubuntu; or your vendor's driver package"
@@ -1537,13 +1537,15 @@ check_nvidia_driver() {
         return 1
     fi
     required=$(driver_required_version "$driver")
-    gpus="$(nvidia-smi --list-gpus 2>/dev/null | grep -c '^GPU') GPU(s)"
     if version3_ge "$driver" "$required"; then
-        pf_pass "NVIDIA driver $driver ($gpus)."
+        pf_pass "NVIDIA driver $driver ($(nvidia-smi --list-gpus 2>/dev/null | grep -c '^GPU') GPU(s))."
         return 0
     fi
-    pf_fix "NVIDIA driver $driver is below $required, the validators' minimum for its branch — a node below it is held and earns nothing." \
-        "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # stop rentals first; nvidia-smi must then show $required or newer"
+    # the package of the branch the required version is on, so the command never installs a branch below it
+    pkg=$(nvidia_driver_package)
+    pkg=${pkg/580/${required%%.*}}
+    pf_fix "NVIDIA driver $driver is below $required, the validators' minimum for its branch — an idle node below it is held and earns nothing." \
+        "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; or your vendor's driver $required or newer; nvidia-smi must then show $required or newer"
 }
 
 check_nvidia_toolkit() {
