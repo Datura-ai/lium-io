@@ -1,0 +1,174 @@
+import hashlib
+import secrets
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from datura.telemetry import key_id
+from redis.asyncio import Redis
+from redis.exceptions import NoPermissionError
+
+from services.telemetry_registry import (
+    READER,
+    REGISTRY,
+    REGISTRY_TTL_SECONDS,
+    TelemetryRegistry,
+    verified_bindings,
+)
+from tests.test_incentive_flow import _run_sync_with_jobs
+
+pytest_plugins = ["fixtures.incentive_fixtures"]
+
+
+def checked_node(key, *, executor=None, verified=True):
+    public = key.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
+    return SimpleNamespace(
+        executor_info=SimpleNamespace(uuid=str(executor or uuid4()), ssh_host_key=public),
+        ssh_host_key_verified=verified,
+        carried_for_renter_gpu_reset=False,
+        carried_for_rental_change=False,
+    )
+
+
+def test_duplicate_key_excludes_both_registrations_even_with_comments():
+    key = Ed25519PrivateKey.generate().public_key()
+    first, second = checked_node(key), checked_node(key)
+    second.executor_info.ssh_host_key += " optional-comment"
+
+    assert verified_bindings({"a": [first], "b": [second]}) == {}
+
+
+def test_ambiguous_executor_and_unverified_keys_are_not_bound():
+    key = Ed25519PrivateKey.generate().public_key()
+    executor = uuid4()
+    rotated = checked_node(Ed25519PrivateKey.generate().public_key(), executor=executor)
+    original = checked_node(key, executor=executor)
+    unknown = checked_node(Ed25519PrivateKey.generate().public_key(), verified=False)
+
+    assert verified_bindings({"miner": [original, rotated, unknown]}) == {}
+
+
+@pytest.mark.parametrize("flag", ["carried_for_rental_change", "carried_for_renter_gpu_reset"])
+def test_carried_verdict_cannot_extend_a_key(flag):
+    node = checked_node(Ed25519PrivateKey.generate().public_key())
+    setattr(node, flag, True)
+
+    assert not verified_bindings({"miner": [node]})
+
+
+def test_one_bad_or_multiline_key_does_not_discard_other_nodes():
+    key = Ed25519PrivateKey.generate().public_key()
+    valid, bad, multiple = checked_node(key), checked_node(key), checked_node(key)
+    bad.executor_info.ssh_host_key = "ssh-ed25519 malformed"
+    multiple.executor_info.ssh_host_key += "\n" + valid.executor_info.ssh_host_key
+
+    bindings = verified_bindings({"miner": [bad, valid, multiple]})
+
+    assert list(bindings) == [key_id(key)]
+    assert valid.executor_info.uuid in bindings[key_id(key)]
+
+
+@pytest.mark.asyncio
+async def test_registry_failure_does_not_stop_validation(caplog):
+    redis = AsyncMock()
+    redis.acl_setuser.side_effect = TimeoutError("unavailable")
+    registry = TelemetryRegistry(redis)
+
+    await registry.publish({}, hashlib.sha256(b"test").hexdigest())
+
+    assert "telemetry registry" in caplog.text.lower()
+
+
+@pytest.fixture
+def redis_socket(tmp_path, monkeypatch):
+    server = shutil.which("redis-server")
+    if not server:
+        pytest.skip("local Redis required to verify ACL enforcement")
+    # macOS limits Unix socket paths to 104 bytes.
+    monkeypatch.chdir(tmp_path)
+    socket = Path("test.sock")
+    with subprocess.Popen(
+        [server, "--port", "0", "--unixsocket", str(socket), "--save", "", "--appendonly", "no"],
+        cwd=tmp_path,
+        stdout=subprocess.DEVNULL,
+    ) as process:
+        try:
+            timeout = time.monotonic() + 5
+            while not socket.exists():
+                assert process.poll() is None and time.monotonic() < timeout
+                time.sleep(0.01)
+            yield str(socket)
+        finally:
+            process.terminate()
+
+
+@pytest.mark.asyncio
+async def test_rotation_removal_and_scoped_reader_on_real_redis(redis_socket):
+    password = secrets.token_hex(24)
+    digest = hashlib.sha256(password.encode()).hexdigest()
+    key = Ed25519PrivateKey.generate().public_key()
+    replacement = Ed25519PrivateKey.generate().public_key()
+    executor = uuid4()
+    async with (
+        Redis(unix_socket_path=redis_socket) as writer,
+        Redis(unix_socket_path=redis_socket, username=READER, password=password) as reader,
+    ):
+        registry = TelemetryRegistry(writer)
+        resolver = TelemetryRegistry(reader)
+        await registry.publish({"miner": [checked_node(key, executor=executor)]}, digest)
+
+        assert 0 < await writer.ttl(REGISTRY) <= REGISTRY_TTL_SECONDS
+        assert await resolver.lookup(key_id(key)) == (executor, key)
+        with pytest.raises(NoPermissionError):
+            await reader.hget("another-key", "field")
+        with pytest.raises(NoPermissionError):
+            await reader.hset(REGISTRY, "field", "value")
+        await registry.publish({"miner": [checked_node(replacement, executor=executor)]}, digest)
+        assert await resolver.lookup(key_id(key)) is None
+        assert await resolver.lookup(key_id(replacement)) == (executor, replacement)
+        await registry.publish({}, digest)
+        assert await resolver.lookup(key_id(replacement)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run,configured", [(False, True), (True, True), (False, False)])
+async def test_only_configured_live_wave_registers_its_verified_node(
+    validator_with_mocks,
+    create_neuron_info,
+    create_job_result,
+    mock_settings,
+    monkeypatch,
+    dry_run,
+    configured,
+):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    miner = create_neuron_info(uid=2, hotkey="miner")
+    node = create_job_result(executor_id=str(uuid4()))
+    key = Ed25519PrivateKey.generate().public_key()
+    node.executor_info.ssh_host_key = key.public_bytes(
+        Encoding.OpenSSH, PublicFormat.OpenSSH
+    ).decode()
+    node.ssh_host_key_verified = True
+    mock_settings.DRY_RUN = dry_run
+    digest = hashlib.sha256(b"test").hexdigest() if configured else None
+    monkeypatch.setattr(mock_settings, "TELEMETRY_READER_PASSWORD_HASH", digest)
+    publish = AsyncMock()
+    monkeypatch.setattr(TelemetryRegistry, "publish", publish)
+
+    await _run_sync_with_jobs(validator, [miner], {"miner": [node]})
+
+    if dry_run or not configured:
+        publish.assert_not_awaited()
+    else:
+        publish.assert_awaited_once()
+        wave, password_hash = publish.await_args.args
+        assert password_hash == digest
+        assert list(verified_bindings(wave)) == [key_id(key)]

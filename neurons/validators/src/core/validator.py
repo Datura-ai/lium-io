@@ -69,6 +69,7 @@ from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, k
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
 from services.task.snapshot_backup import SnapshotBackup
 from services.task_service import JobResult, TaskService
+from services.telemetry_registry import TelemetryRegistry
 from services.verifyx_validation_service import NETWORK_GATE_TALLY, VerifyXValidationService
 
 from core.config import settings
@@ -459,6 +460,10 @@ class Validator:
                 start, wave, settled, scored, scored_at, pod_ssh_probe, self.miner_service.outage_tally
             )
             await self.mark_executors_validated(handled)
+            if not settings.DRY_RUN and settings.TELEMETRY_READER_PASSWORD_HASH:
+                await TelemetryRegistry(self.redis_service.redis).publish(
+                    wave.results_by_hotkey, settings.TELEMETRY_READER_PASSWORD_HASH
+                )
 
             # A cycle with no miners validated nobody, so it keeps the post-restart
             # warm-up closed: set_weights and the express lane wait for a scored cycle.
