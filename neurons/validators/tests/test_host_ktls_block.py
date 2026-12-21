@@ -40,9 +40,34 @@ class libc:
             ctypes.set_errno(1)
             return -1
         if cmd == 6:
-            open(ctypes.string_at(struct.unpack_from("<Q", buf.raw)[0]), "w").close()
+            try:
+                open(ctypes.string_at(struct.unpack_from("<Q", buf.raw)[0]), "w").close()
+            except FileNotFoundError:
+                ctypes.set_errno(2)
+                return -1
         return 7
+
+    @staticmethod
+    def setns(fd, kind):
+        open("calls", "a").write("setns %d\\n" % kind)
+        return 0
+
+    @staticmethod
+    def mount(source, target, kind, flags, data):
+        if os.path.exists("nomount"):
+            ctypes.set_errno(1)
+            return -1
+        open("calls", "a").write("mount %s %s\\n" % (kind.decode(), target.decode()))
+        os.makedirs(target.decode().lstrip("/"))
+        return 0
 """
+
+
+def hide_bpffs(root):
+    (root / PIN).parent.rmdir()
+    (root / "proc/1/ns").mkdir(parents=True)
+    (root / "proc/1/ns/mnt").touch()
+    (root / "proc/1/mountinfo").write_text("25 1 0:23 / / rw - ext4 /dev/sda1 rw\n")
 
 
 def load_tls(root, *holders):
@@ -152,6 +177,28 @@ async def test_all_attaches_the_filter_to_the_hook_once(host, tmp_path, arch, nu
     assert first.event.what_we_saw["state"] == second.event.what_we_saw["state"] == "filtered"
     assert first.event.what_we_saw["held_by"] == "mlx5_core"
     assert (tmp_path / "calls").read_text() == f"{number} 5 3\n{number} 17 0\n{number} 6 0\n"
+
+
+async def test_a_host_without_bpffs_gets_it_mounted_and_the_filter_pinned_there(host, tmp_path):
+    hide_bpffs(tmp_path)
+
+    states = [(await host(mode)).event.what_we_saw["state"] for mode in ("all", "all", "remove")]
+
+    assert states == ["filtered", "filtered", "not_filtered"]
+    assert (tmp_path / "calls").read_text() == (
+        "321 5 3\n321 17 0\n321 6 0\nsetns 131072\nmount bpf /sys/fs/bpf\n321 6 0\n"
+    )
+    assert not (tmp_path / PIN).exists()
+
+
+async def test_a_host_where_bpffs_cannot_be_mounted_is_unknown_and_unchanged(host, tmp_path):
+    hide_bpffs(tmp_path)
+    (tmp_path / "nomount").touch()
+
+    what = (await host("all")).event.what_we_saw
+
+    assert (what["state"], what["reason"]) == ("unknown", "bpffs: Operation not permitted")
+    assert not (tmp_path / PIN).parent.exists()
 
 
 async def test_remove_takes_the_filter_off(host, tmp_path):
