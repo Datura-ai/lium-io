@@ -746,11 +746,11 @@ class RentalPriceIncentive(DefaultIncentive):
         multiplier and reads as not diluted."""
         key: tuple[str, int | None] = (self.get_base_model_for_gpu(result.gpu_model), result.count_bucket)
         secure_rate: float = (result.hourly_rate or 0.0) * self.cap_multiplier_by_bucket.get(key, 1.0)
-        # the floor a secure node gets: from the average at the Secure sample size, and none on a split remainder
+        # the floor a secure node gets: from the average at the Secure sample size
         secure_sample_average: float | None = (
             result.filler_revenue_per_gpu_hour_at_secure_sample if result.is_spot else result.filler_revenue_per_gpu_hour
         )
-        if secure_rate > 0 and secure_sample_average is not None and not result.is_split_remainder:
+        if secure_rate > 0 and secure_sample_average is not None:
             secure_rate = max(secure_rate, SECURE_FILLER_REVENUE_FLOOR_FACTOR * secure_sample_average)
         return SPOT_IDLE_SECURE_RATE_SHARE * secure_rate * result.sysbox_multiplier * result.driver_multiplier
 

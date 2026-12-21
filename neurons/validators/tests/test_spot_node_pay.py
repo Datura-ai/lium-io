@@ -633,14 +633,14 @@ def test_the_free_remainder_of_a_partially_rented_spot_node_takes_spot_idle_pay(
     assert ZeroIncentiveReason.SPOT_NO_FILLER_REVENUE_FOR_GPU_CONFIG not in _codes(split)
 
 
-def test_a_spot_remainder_ceiling_takes_no_floor_as_a_secure_remainder_takes_none():
-    # a secure remainder is paid its listed rate and no floor top-up, so the spot one gets at most 0.8 x that
+def test_a_spot_remainder_ceiling_takes_the_floor_as_a_secure_remainder_takes_it():
+    # DAH-8593: a secure remainder is paid max(its rate, 0.8 x 20), so the spot one gets at most 0.8 x that
     split = _split_spot(filler_revenue_per_gpu_hour=20.0, filler_revenue_per_gpu_hour_at_secure_sample=20.0)
 
     incentive = _run([split], _split_config())
 
     [(_, free)] = incentive._spot_pay_candidates
-    assert free.effective_rate == pytest.approx(rental_price.SPOT_IDLE_SECURE_RATE_SHARE * HOURLY_RATE)
+    assert free.effective_rate == pytest.approx(rental_price.SPOT_IDLE_SECURE_RATE_SHARE * FLOOR_FACTOR * 20.0)
 
 
 def test_a_spot_remainder_and_its_rented_part_are_each_paid_once(spot_rental_on):
@@ -846,7 +846,7 @@ def test_a_floored_node_below_the_minimum_driver_adds_no_floor_cost():
     _assert_pool_pays_exactly(incentive)
 
 
-def test_floor_skips_the_free_remainder_of_a_partially_rented_split_node(
+def test_floor_lifts_the_free_remainder_of_a_partially_rented_split_node(
     monkeypatch
 ):
     config = IncentiveConfig(
@@ -870,12 +870,11 @@ def test_floor_skips_the_free_remainder_of_a_partially_rented_split_node(
     free = split.incentive_formula_inputs["unrented"]
     assert free["unrented_cap_multiplier"] == 0.25
     assert free["effective_rate"] == HOURLY_RATE * 0.25
-    # no top-up on the remainder: nothing paid from the unbucketed share, nothing in its cost
-    assert "unbucketed_share" not in free
-    assert "floor_top_up_rate" not in free
-    assert split.floor_top_up_rate is None
-    assert incentive._unbucketed_rental_cost == 0
-    assert incentive.unbucketed_share == 0
+    # DAH-8593: the 4 free GPUs are topped up from 0.25 x the rate to 0.8 x what Default Jobs earn
+    top_up = FLOOR_FACTOR * 8.0 - HOURLY_RATE * 0.25
+    assert free["floor_top_up_rate"] == pytest.approx(top_up)
+    assert incentive._unbucketed_rental_cost == pytest.approx(4 * top_up)
+    assert incentive.unbucketed_share > 0
 
 
 def test_spot_pay_and_the_floor_apply_together():
@@ -1800,7 +1799,7 @@ def test_a_rented_flex_node_earns_a_fixed_share_of_a_rented_secure_node_whatever
     assert _logged(flex, "Mining score is calculated")[0]["flex_rental_factor"] == FLEX_RENTAL_FACTOR
 
 
-def test_a_partly_rented_split_flex_node_earns_the_rented_share_and_the_idle_midpoint_and_no_floor():
+def test_a_partly_rented_split_flex_node_earns_the_rented_share_and_the_idle_midpoint_with_the_floor():
     # 4 of 8 GPUs rented in 1-GPU splits; the average at the secure sample is above the rate of the free GPUs
     split: dict = {"is_rented": True, "rented_gpu_count": 4, "supports_gpu_splitting": True, "gpu_splitting_min_count": 1}
     flex = _flex(**split, filler_revenue_per_gpu_hour=80.0, filler_revenue_per_gpu_hour_at_spot_sample=2.0)
@@ -1810,8 +1809,11 @@ def test_a_partly_rented_split_flex_node_earns_the_rented_share_and_the_idle_mid
 
     assert flex.incentive_rented == pytest.approx(FLEX_RENTAL_FACTOR * secure.incentive_rented) and secure.incentive_rented > 0
     free, secure_free = (node.incentive_formula_inputs["unrented"] for node in (flex, secure))
-    assert free["flex_secure_half_rate"] == pytest.approx(secure_free["effective_rate"] / 2) and secure_free["effective_rate"] > 0
-    assert (free["flex_spot_half_rate"], free["floor_top_up_rate"]) == pytest.approx((SPOT_FACTOR * 2.0 / 2, 0.0))
+    # DAH-8593: the free GPUs take the floor too; the secure half of a FLEX node takes half of it
+    secure_half = secure_free["effective_rate"] / 2
+    assert secure_half > 0 and free["flex_secure_half_rate"] == pytest.approx(FLOOR_FACTOR * 80.0 / 2)
+    assert free["flex_spot_half_rate"] == pytest.approx(SPOT_FACTOR * 2.0 / 2)
+    assert free["floor_top_up_rate"] == pytest.approx(FLOOR_FACTOR * 80.0 / 2 - secure_half)
 
 
 def test_a_split_flex_node_moved_out_of_an_over_cap_bucket_takes_its_secure_half_with_it():
