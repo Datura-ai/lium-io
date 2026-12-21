@@ -438,6 +438,10 @@ class Validator:
 
         try:
             wave = await self.miner_wave.collect_results(jobs, job_batch_id)
+            reader_hash = None if settings.DRY_RUN else settings.TELEMETRY_READER_PASSWORD_HASH
+            if reader_hash:
+                # Score carries replace list entries. Keep both sides of any shared-key conflict.
+                observed = {miner: list(rows) for miner, rows in wave.results_by_hotkey.items()}
 
             # DAH-4658: before the duplicate pass and the GPU count, so a carried result counts in both
             # DAH-6564: one cycle-end read of the rented list, shared by the carry and the rental-change rule
@@ -460,10 +464,14 @@ class Validator:
                 start, wave, settled, scored, scored_at, pod_ssh_probe, self.miner_service.outage_tally
             )
             await self.mark_executors_validated(handled)
-            if not settings.DRY_RUN and settings.TELEMETRY_READER_PASSWORD_HASH:
-                await TelemetryRegistry(self.redis_service.redis).publish(
-                    wave.results_by_hotkey, settings.TELEMETRY_READER_PASSWORD_HASH
+            if reader_hash:
+                carried = frozenset(
+                    str(row.executor_info.uuid)
+                    for rows in wave.results_by_hotkey.values()
+                    for row in rows
+                    if row.carried_for_renter_gpu_reset or row.carried_for_rental_change
                 )
+                await TelemetryRegistry(self.redis_service.redis).publish(observed, reader_hash, carried=carried)
 
             # A cycle with no miners validated nobody, so it keeps the post-restart
             # warm-up closed: set_weights and the express lane wait for a scored cycle.

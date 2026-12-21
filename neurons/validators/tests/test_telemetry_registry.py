@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import time
@@ -13,6 +14,7 @@ from datura.telemetry import key_id
 from redis.asyncio import Redis
 from redis.exceptions import NoPermissionError
 
+from core.validator import MINER_SCORES_KEY
 from services.telemetry_registry import (
     READER,
     REGISTRY,
@@ -33,6 +35,7 @@ def checked_node(key, *, executor=None, verified=True):
     return SimpleNamespace(
         executor_info=SimpleNamespace(uuid=str(executor or uuid4()), ssh_host_key=public),
         ssh_host_key_verified=verified,
+        node_account_passed=True,
         carried_for_renter_gpu_reset=False,
         carried_for_rental_change=False,
     )
@@ -56,6 +59,13 @@ def test_ambiguous_executor_and_unverified_keys_are_not_bound():
     assert verified_bindings({"miner": [original, rotated, unknown]}) == {}
 
 
+def test_rejected_account_cannot_register_a_pinned_key():
+    node = checked_node(Ed25519PrivateKey.generate().public_key())
+    node.node_account_passed = False
+
+    assert verified_bindings({"miner": [node]}) == {}
+
+
 @pytest.mark.parametrize("flag", ["carried_for_rental_change", "carried_for_renter_gpu_reset"])
 def test_carried_verdict_cannot_extend_a_key(flag):
     node = checked_node(Ed25519PrivateKey.generate().public_key())
@@ -77,14 +87,26 @@ def test_one_bad_or_multiline_key_does_not_discard_other_nodes():
 
 
 @pytest.mark.asyncio
-async def test_registry_failure_does_not_stop_validation(caplog):
-    redis = AsyncMock()
-    redis.acl_setuser.side_effect = TimeoutError("unavailable")
-    registry = TelemetryRegistry(redis)
+async def test_registry_failure_does_not_stop_validation(
+    validator_with_mocks, create_neuron_info, create_job_result, mock_settings, monkeypatch,
+):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    acl = validator.redis_service.redis.acl_setuser
+    acl.side_effect = TimeoutError("unavailable")
+    monkeypatch.setattr(mock_settings, "TELEMETRY_READER_PASSWORD_HASH", TEST_ACL_HASH)
+    miner = create_neuron_info(uid=2, hotkey="miner")
+    node = create_job_result(executor_id=str(uuid4()))
 
-    await registry.publish({}, TEST_ACL_HASH)
+    await _run_sync_with_jobs(validator, [miner], {"miner": [node]})
 
-    assert "telemetry registry" in caplog.text.lower()
+    acl.assert_awaited_once()
+    assert validator.completed_cycles_since_start == 1
+    assert validator.last_completed_job_block is not None
+    saved = validator.redis_service.mset.await_args.args[0]
+    assert saved[validator.completed_job_block_key] == str(validator.last_completed_job_block)
+    assert json.loads(saved[MINER_SCORES_KEY]) == validator.miner_scores
+    assert validator.miner_scores["miner"] > 0
 
 
 @pytest.fixture
@@ -158,6 +180,7 @@ async def test_only_configured_live_wave_registers_its_verified_node(
         Encoding.OpenSSH, PublicFormat.OpenSSH
     ).decode()
     node.ssh_host_key_verified = True
+    node.node_account_passed = True
     mock_settings.DRY_RUN = dry_run
     digest = TEST_ACL_HASH if configured else None
     monkeypatch.setattr(mock_settings, "TELEMETRY_READER_PASSWORD_HASH", digest)
@@ -173,3 +196,34 @@ async def test_only_configured_live_wave_registers_its_verified_node(
         wave, password_hash = publish.await_args.args
         assert password_hash == digest
         assert list(verified_bindings(wave)) == [key_id(key)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["carried_for_rental_change", "carried_for_renter_gpu_reset"])
+async def test_carry_cannot_hide_a_shared_key_or_renew_a_binding(
+    validator_with_mocks, create_neuron_info, create_job_result, mock_settings, monkeypatch, redis_socket, flag,
+):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    monkeypatch.setattr(mock_settings, "TELEMETRY_READER_PASSWORD_HASH", TEST_ACL_HASH)
+    miner = create_neuron_info(uid=2, hotkey="miner")
+    shared, single, fresh = (Ed25519PrivateKey.generate().public_key() for _ in range(3))
+    nodes = []
+    for key in (shared, shared, single, fresh):
+        node = create_job_result(executor_id=str(uuid4()))
+        node.executor_info.ssh_host_key = key.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
+        node.ssh_host_key_verified = True
+        node.node_account_passed = True
+        nodes.append(node)
+
+    async def carry(wave, *args, **kwargs):
+        for index in (1, 2):
+            wave["miner"][index] = nodes[index].model_copy(update={flag: True, "ssh_host_key_verified": False})
+
+    monkeypatch.setattr(validator, "carry_scores_over_renter_gpu_resets", carry)
+    async with Redis(unix_socket_path=redis_socket) as writer:
+        validator.redis_service.redis = writer
+        # Machine specs omit both carried rows.
+        await _run_sync_with_jobs(validator, [miner], {"miner": nodes}, expected_published_counts={"miner": 2})
+
+        assert await writer.hkeys(REGISTRY) == [key_id(fresh).encode()]

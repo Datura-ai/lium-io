@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import NamedTuple
 from uuid import UUID
 
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
@@ -23,6 +24,11 @@ from starlette.requests import ClientDisconnect
 from services.telemetry_registry import READER, TelemetryRegistry
 
 logger = logging.getLogger("uvicorn.error")
+
+
+class AcceptedReport(NamedTuple):
+    measured_ms: int
+    received: float
 
 
 def create_app() -> FastAPI:
@@ -70,13 +76,31 @@ def receiver(
     origin = os.environ["LIUMD_REPORT_ORIGIN"]
     validate_origin(origin)
     app = FastAPI(openapi_url=None, redirect_slashes=False, lifespan=lifespan)
-    last_reports: dict[UUID, tuple[int, float]] = {}
+    last_reports: dict[UUID | str, AcceptedReport] = {}
     next_cleanup = time.monotonic() + 100
+
+    def record_report(executor: UUID, fingerprint: str, measured: int) -> int:
+        # A key can move to a new registration and a registration can rotate keys.
+        nonlocal next_cleanup, last_reports
+        received = time.monotonic()
+        if received >= next_cleanup:
+            last_reports = {
+                identity: entry for identity, entry in last_reports.items() if received - entry.received < 100
+            }
+            next_cleanup = received + 100
+        for identity in (executor, fingerprint):
+            previous = last_reports.get(identity)
+            if previous and measured <= previous.measured_ms:
+                return 409
+        previous = last_reports.get(executor)
+        if previous and received - previous.received < min_interval:
+            return 429
+        last_reports[executor] = last_reports[fingerprint] = AcceptedReport(measured, received)
+        return 204
 
     @app.post(REPORT_PATH)
     async def receive(request: Request) -> Response:
         # Resolve identity before reading a potentially large request.
-        nonlocal next_cleanup, last_reports
         executor = None
         start = time.monotonic()
         raw = bytearray()
@@ -105,6 +129,12 @@ def receiver(
         if not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or len(signature) != 88:
             return finish(401)
         try:
+            signature_bytes = base64.b64decode(signature, validate=True)
+        except ValueError:
+            return finish(401)
+        if len(signature_bytes) != 64:
+            return finish(401)
+        try:
             async with asyncio.timeout(1):
                 binding = await lookup(fingerprint)
         except (RedisError, TimeoutError, ValueError, UnsupportedAlgorithm):
@@ -118,9 +148,7 @@ def receiver(
                     if len(raw) + len(chunk) > MAX_BYTES:
                         return finish(413)
                     raw.extend(chunk)
-            public_key.verify(
-                base64.b64decode(signature, validate=True), signing_bytes(origin, bytes(raw))
-            )
+            public_key.verify(signature_bytes, signing_bytes(origin, bytes(raw)))
             verified = True
             report = Report.model_validate_json(raw)
         except ValidationError:
@@ -133,19 +161,6 @@ def receiver(
         now = time.time_ns() // 1_000_000
         if not now - 90_000 < measured <= now + 5000:
             return finish(422)
-        received = time.monotonic()
-        if received >= next_cleanup:
-            last_reports = {
-                node: entry for node, entry in last_reports.items() if received - entry[1] < 100
-            }
-            next_cleanup = received + 100
-        previous = last_reports.get(executor)
-        if previous:
-            if measured <= previous[0]:
-                return finish(409)
-            if received - previous[1] < min_interval:
-                return finish(429)
-        last_reports[executor] = (measured, received)
-        return finish(204)
+        return finish(record_report(executor, fingerprint, measured))
 
     return app

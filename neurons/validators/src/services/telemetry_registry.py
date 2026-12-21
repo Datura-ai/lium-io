@@ -22,18 +22,17 @@ READER = "liumd-telemetry-reader"
 REGISTRY_TTL_SECONDS = 3600
 
 
-def verified_bindings(wave: dict[str, list["JobResult"]]) -> dict[str, str]:
+def verified_bindings(
+    wave: dict[str, list["JobResult"]], carried: frozenset[str] = frozenset()
+) -> dict[str, str]:
     # Only one-to-one matches verified by this wave can identify a sender.
     by_key: dict[str, set[UUID]] = defaultdict(set)
     by_executor: dict[UUID, set[str]] = defaultdict(set)
     public_keys: dict[str, str] = {}
+    excluded: set[UUID] = set()
     for results in wave.values():
         for result in results:
-            if (
-                not result.ssh_host_key_verified
-                or result.carried_for_renter_gpu_reset
-                or result.carried_for_rental_change
-            ):
+            if not result.ssh_host_key_verified:
                 continue
             node = result.executor_info
             lines = (node.ssh_host_key or "").strip().splitlines()
@@ -51,15 +50,22 @@ def verified_bindings(wave: dict[str, list["JobResult"]]) -> dict[str, str]:
             by_key[fingerprint].add(executor)
             by_executor[executor].add(fingerprint)
             public_keys[fingerprint] = public
+            if (
+                not result.node_account_passed
+                or result.carried_for_renter_gpu_reset
+                or result.carried_for_rental_change
+                or str(executor) in carried
+            ):
+                excluded.add(executor)
 
     bindings = {}
     for fingerprint, executors in by_key.items():
         if len(executors) == 1:
             executor = next(iter(executors))
-            if len(by_executor[executor]) == 1:
+            if executor not in excluded and len(by_executor[executor]) == 1:
                 bindings[fingerprint] = f"{executor} {public_keys[fingerprint]}"
     if len(bindings) != len(by_key):
-        logger.warning("Excluded %d ambiguous telemetry keys", len(by_key) - len(bindings))
+        logger.info("Excluded %d telemetry keys", len(by_key) - len(bindings))
     return bindings
 
 
@@ -67,11 +73,13 @@ class TelemetryRegistry:
     def __init__(self, redis: Redis):
         self.redis = redis
 
-    async def publish(self, wave: dict[str, list["JobResult"]], password_hash: str) -> None:
+    async def publish(
+        self, wave: dict[str, list["JobResult"]], password_hash: str, *, carried: frozenset[str] = frozenset()
+    ) -> None:
         # A missed refresh must not hold up scoring or leave permanent credentials for a node.
         try:
-            bindings = verified_bindings(wave)
             async with asyncio.timeout(2):
+                bindings = await asyncio.to_thread(verified_bindings, wave, carried)
                 # Redis can lose runtime ACLs on restart. Only the validator has permission to restore this reader.
                 await self.redis.acl_setuser(
                     READER,

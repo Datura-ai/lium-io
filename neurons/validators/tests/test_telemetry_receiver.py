@@ -239,6 +239,19 @@ def test_verified_key_is_required_and_rate_is_per_executor(registered_receiver, 
     assert submit(client, key, now + 2) == 401
 
 
+def test_same_measurement_stays_rejected_after_reregistration(registered_receiver):
+    client, redis = registered_receiver
+    key = Ed25519PrivateKey.generate()
+    measured = time.time_ns() // 1_000_000
+    redis.hget.return_value = binding(uuid4(), key)
+    assert submit(client, key, measured) == 204
+
+    redis.hget.return_value = binding(uuid4(), key)
+
+    assert submit(client, key, measured) == 409
+    assert submit(client, key, measured + 1) == 204
+
+
 def test_registry_outage_and_mismatched_binding_fail_closed(registered_receiver):
     client, redis = registered_receiver
     now = time.time_ns() // 1_000_000
@@ -251,11 +264,12 @@ def test_registry_outage_and_mismatched_binding_fail_closed(registered_receiver)
     assert submit(client, key, now) == 503
 
 
-def test_malformed_headers_do_not_read_redis(registered_receiver):
+@pytest.mark.parametrize("fingerprint", ["Z" * 64, "0" * 64])
+def test_malformed_headers_do_not_read_redis(registered_receiver, fingerprint):
     client, redis = registered_receiver
     headers = {
         "Content-Type": "application/json",
-        "X-Lium-Key": "Z" * 64,
+        "X-Lium-Key": fingerprint,
         "X-Lium-Signature": "!" * 88,
     }
 
