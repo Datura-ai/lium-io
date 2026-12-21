@@ -2900,8 +2900,8 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
     assert boot_read() == []
     assert boot_read([*bridges, "br-fedcba987654"]) == [
         f"boot restore not installed: boot rules lack the {proto} drop of br-fedcba987654 to {cidr}{copy}"
-        for copy in ("", rental_egress.FORWARD_COPY)
-        for cidr in METADATA_CIDRS
+        for copy, cidrs in (("", [LINK_LOCAL_CIDR]), (rental_egress.FORWARD_COPY, METADATA_CIDRS))
+        for cidr in cidrs
         for proto in ("tcp", "udp")
     ]
     # stand 2544-26 at e855c68: one protocol's drop gone while the bridge is still named elsewhere is not installed
@@ -2909,10 +2909,25 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
     full = boot.read_text()
     boot.write_text(full.replace(rental_egress.drop_rule(bridges[0], "udp"), ""))
     assert boot_read() == [f"boot restore not installed: boot rules lack the udp drop of {bridges[0]} to {LINK_LOCAL_CIDR}"]
-    # a boot copy an older helper wrote (link-local only) is not installed either
+    # an older helper's rewrite of the shared first copy (link-local only) between the apply and this read: the
+    # other ranges are the FORWARD copy's, which no older release writes, so the first copy is still installed
+    older = full
+    for bridge in bridges:
+        for cidr in METADATA_CIDRS[1:]:
+            for proto in ("tcp", "udp"):
+                older = older.replace(rental_egress.drop_rule(bridge, proto, cidr), "")
+    assert older != full
+    boot.write_text(older)
+    assert boot_read() == []
+    # ...and the FORWARD copy without one of them is not
     other = METADATA_CIDRS[2]
-    boot.write_text(full.replace(rental_egress.drop_rule(bridges[0], "tcp", other), ""))
-    assert boot_read() == [f"boot restore not installed: boot rules lack the tcp drop of {bridges[0]} to {other}"]
+    forward = root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")
+    forward_full = forward.read_text()
+    forward.write_text(forward_full.replace(rental_egress.drop_rule(bridges[0], "tcp", other), ""))
+    assert boot_read() == [
+        f"boot restore not installed: boot rules lack the tcp drop of {bridges[0]} to {other}{rental_egress.FORWARD_COPY}"
+    ]
+    forward.write_text(forward_full)
     boot.write_text(full)
     (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).unlink()
     assert boot_read() == ["boot restore not installed: drop-in not written"]

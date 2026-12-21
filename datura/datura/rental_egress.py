@@ -683,10 +683,13 @@ def _boot_read(bridges: list[str], host_root: str, i: int) -> str:
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
     # Expand only the bridge name. The FORWARD script contains the literal shell variable $FNEW.
     prefix = "'$FNEW '" if what else ""
+    # The first copy's path is shared with /1 executors, which rewrite it with link-local drops alone at any time; the
+    # other metadata ranges are required in the FORWARD copy, whose path no /1 release writes and which runs after it.
+    cidrs = METADATA_CIDRS if what else (LINK_LOCAL_CIDR,)
     checks = "; ".join(
         f'grep -qF -- {prefix}"{drop_rule("$BOOT_BRIDGE", proto, cidr)}" {script} || '
         f'echo "boot restore not installed: boot rules lack the {proto} drop of $BOOT_BRIDGE to {cidr}{what}"'
-        for cidr in METADATA_CIDRS
+        for cidr in cidrs
         for proto in PROTOCOLS
     )
     # The helper travels as one argument, so emit the checks once per copy.
