@@ -110,14 +110,14 @@ def _helper_calls(ssh) -> list[str]:
     return [c for c in ssh.calls if "nsenter -t 1 " in c and not _is_generation_read(c)]
 
 
-def _guard(*bridges: str, guard: str = "d") -> list[str]:
+def _guard(*bridges: str, guard: str = "d", limited: tuple[str, ...] = ()) -> list[str]:
     """What the apply leaves in one guard's chain (``d`` DOCKER-USER's, ``f`` FORWARD's): per bridge its two link-local
-    drops, then its new connection limit."""
+    drops, then, for a ``limited`` (pod-own) bridge, its new connection limit."""
     return [
         rule
         for b in bridges
         for rule in [f"-i {b} -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
-        + [rental_egress.rate_rule(b, guard)]
+        + ([rental_egress.rate_rule(b, guard)] if b in limited else [])
     ]
 
 
@@ -129,13 +129,13 @@ def _in_helper(command: str, helper: str) -> bool:
 def test_script_rebuilds_the_rules_in_a_fresh_chain_and_swaps_it_in():
     full = link_local_drop_script("br-0123456789ab", ["docker0"])
     script = full[: full.index("if [ ! -d ")]  # the rules; the boot copy after them is the same text again
-    for match in ("-i br-0123456789ab", "-i docker0"):
-        for proto in ("tcp", "udp"):
-            assert f"$IPT -A $NEW {match} -d {LINK_LOCAL_CIDR} -p {proto} ! --dport 53 -j DROP" in script
+    # one loop over the bridges (shared ones carry no limit name) fills both guards; the rules it adds: _guard
+    assert "for P in br-0123456789ab: docker0:; do " in script and "for G in $NEW:d $FNEW:f; do " in script
+    assert f"for T in tcp udp; do $IPT -A $C -i $B -d {LINK_LOCAL_CIDR} -p $T ! --dport 53 -j DROP" in script
     # the new chain is flushed and filled before its jump goes in; then every jump to the old one is removed
     order = [
         "$IPT -F $NEW",
-        "$IPT -A $NEW",
+        "$IPT -A $C",
         "$IPT -I DOCKER-USER -j $NEW",
         '$IPT -I FORWARD "$AT" -j $FNEW',
         "$IPT -D DOCKER-USER -j $OLD",
@@ -148,33 +148,49 @@ def test_script_rebuilds_the_rules_in_a_fresh_chain_and_swaps_it_in():
     assert "exit 3" in script  # no DOCKER-USER chain is reported, not ignored
     # only link-local DROP rules: private ranges stay reachable
     # each drop in both guards; FORWARD's chain never jumps to DOCKER-USER
-    assert script.count(" -d ") == 8 and script.count(f"-d {LINK_LOCAL_CIDR} ") == 8
+    assert script.count(" -d ") == 1 and script.count(f"-d {LINK_LOCAL_CIDR} ") == 1
     assert "-A $FNEW" not in script.replace("-A $FNEW -i ", "")
 
 
-def test_each_pod_bridge_gets_a_new_connection_limit_in_both_guards_that_never_fails_the_drops():
-    full = link_local_drop_script("br-0123456789ab", ["docker0"])
-    script = full[: full.index("if [ ! -d ")]
+def test_each_pod_bridge_gets_a_new_connection_limit_in_both_guards_a_shared_bridge_none(tmp_path):
+    pods = ["br-aaaaaaaaaaaa", "br-bbbbbbbbbbbb"]
     names = set()
-    for iface in ("br-0123456789ab", "docker0"):
-        for chain in ("$NEW", "$FNEW"):
-            rule = rental_egress.rate_rule(iface, "f" if chain == "$FNEW" else "d")
-            assert f'$IPT -A {chain} {rule} || echo "{rental_egress.RATE_FAILED}: {iface}"' in script
+    for iface in pods:
+        for guard in ("d", "f"):
+            rule = rental_egress.rate_rule(iface, guard)
             assert f"-i {iface} -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " in rule
             assert "--hashlimit-mode" not in rule  # one bucket per bridge, never per source address
             name = rule.split("--hashlimit-name ")[1].split()[0]
             assert len(name) <= 15
             names.add(name)
     assert len(names) == 4  # per bridge and guard: a packet crossing both guards is counted once in each
-    # the forward-only boot copy carries the limit too
-    assert f"-A $FNEW {rental_egress.rate_rule('docker0', 'f')}" in full[full.index("if [ ! -d ") :]
+    # what the shell loop adds is exactly that text: the rental network and docker0 are shared, so never limited
+    bin_dir, state = tmp_path / "bin", tmp_path / "state"
+    bin_dir.mkdir()
+    state.mkdir()
+    for name in ("iptables-nft", "iptables-legacy"):
+        (bin_dir / name).write_text(_IPTABLES_STUB)
+        (bin_dir / name).chmod(0o755)
+    (state / "DOCKER-USER").write_text("RETURN\n")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}
+    script = link_local_drop_script("br-0123456789ab", ["docker0", *pods], counted=pods)
+
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    [(_, rules)] = _jumps_and_rules(state)
+    assert rules == _guard("br-0123456789ab", "docker0", *pods, limited=tuple(pods))
+    forward = [c for c in rental_egress.FORWARD_CHAINS if (state / c).exists() and (state / c).read_text()]
+    assert [(state / c).read_text().splitlines() for c in forward] == [
+        _guard("br-0123456789ab", "docker0", *pods, guard="f", limited=tuple(pods))
+    ]
 
 
 def test_an_ended_legacy_pod_or_a_recreated_network_leaves_no_rule():
     before = link_local_drop_script("br-aaaaaaaaaaaa", ["docker0"])
     after = link_local_drop_script("br-bbbbbbbbbbbb", [])
     assert "br-aaaaaaaaaaaa" not in after and "docker0" not in after
-    assert "-i br-aaaaaaaaaaaa" in before
+    assert " br-aaaaaaaaaaaa:" in before
 
 
 def test_bridge_name_and_legacy_sources_are_parsed_safely():
@@ -766,7 +782,7 @@ def test_an_iptables_without_hashlimit_keeps_the_drops_and_the_run_passes(tmp_pa
     (state / "DOCKER-USER").write_text("RETURN\n")
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}
 
-    script = link_local_drop_script("br-0123456789ab", [])
+    script = link_local_drop_script("br-0123456789ab", [], counted=["br-0123456789ab"])
 
     done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
 
@@ -2591,10 +2607,12 @@ def test_a_root_executor_runs_no_container(tmp_path, monkeypatch):
     assert (tmp_path / "ran").exists()
 
 
-def test_the_apply_command_for_32_pod_bridges_still_starts():
+@pytest.mark.parametrize("n", [32, 120])
+def test_the_apply_command_for_many_pod_bridges_still_starts(n):
     """Stand 2678-02: the shell gets the whole command as one argument, and the kernel refuses one over 128 KiB
-    (E2BIG), so nothing applies. The executor inventories every labelled pod bridge, stopped pods' too."""
-    bridges = [f"br-{i:012x}" for i in range(32)]
+    (E2BIG), so nothing applies. The executor inventories every labelled pod bridge, stopped pods' too. Per-bridge
+    rule text capped this at 62 bridges; the compact bridge list takes more than 120 with the new connection limit."""
+    bridges = [f"br-{i:012x}" for i in range(n)]
     command = rental_egress._helper(link_local_drop_script(bridges[0], bridges[1:], counted=bridges), "7")
 
     assert len(command.encode()) < 131072
@@ -2894,11 +2912,21 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
         for copy in ("", rental_egress.FORWARD_COPY)
         for proto in ("tcp", "udp")
     ]
-    # stand 2544-26 at e855c68: one protocol's drop gone while the bridge is still named elsewhere is not installed
+    # stand 2544-26 at e855c68: one protocol's drop gone while the bridge is still named elsewhere is not installed;
+    # here in an older release's copy, written rule by rule
     boot = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
     full = boot.read_text()
-    boot.write_text(full.replace(rental_egress.drop_rule(bridges[0], "udp"), ""))
+    boot.write_text(
+        "".join(f"$IPT -A $NEW {rental_egress.drop_rule(b, p)}\n" for b in bridges for p in ("tcp", "udp"))
+        .replace(rental_egress.drop_rule(bridges[0], "udp"), "")
+        + f"-i {bridges[0]} -p tcp --sport 22\n"
+    )
     assert boot_read() == [f"boot restore not installed: boot rules lack the udp drop of {bridges[0]}"]
+    # in this release's loop: a bridge left out of its list
+    boot.write_text(full.replace(f" {bridges[1]}:", " "))
+    assert boot_read() == [
+        f"boot restore not installed: boot rules lack the {p} drop of {bridges[1]}" for p in ("tcp", "udp")
+    ]
     boot.write_text(full)
     (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).unlink()
     assert boot_read() == ["boot restore not installed: drop-in not written"]
@@ -3148,7 +3176,7 @@ async def test_the_pre_start_guard_requires_the_pods_own_bridge_in_the_applied_r
     if on_host:
         assert error is None and guarded["legacy_bridges"] == [f"br-{LEGACY_NET_ID[:12]}"]
         [helper] = _helper_calls(ssh)
-        assert f"-i br-{LEGACY_NET_ID[:12]} " in helper
+        assert f" br-{LEGACY_NET_ID[:12]}:" in helper
     else:
         assert error == f"the pod's bridge {LEGACY_NET_ID[:12]} is not in the applied rules"
 

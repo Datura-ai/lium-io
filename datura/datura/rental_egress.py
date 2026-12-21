@@ -42,8 +42,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# What `/version` lists when the executor applies these rules itself; the validator then only reads them.
-RENTAL_EGRESS_CAPABILITY = "rental_egress/1"
+# What `/version` lists when the executor applies these rules itself; the validator then only reads them. Bumped
+# whenever the rules change.
+RENTAL_EGRESS_CAPABILITY = "rental_egress/2"
 RENTAL_NETWORK_NAME = "lium-rentals"
 # marks a rental's own bridge (``lium-rentals-<pod>``): every one of them is in the rules, its pod started or not
 POD_NETWORK_LABEL = "io.lium.network"
@@ -354,10 +355,13 @@ _MARKS_MARK = "# marks"
 _HOST_MARK = "# forward listing"
 _UNREAD = "# unread"
 PROTOCOLS = ("tcp", "udp")
-# New outbound connections (tcp and udp flows) a pod bridge may open: about 24,000 unanswered states at most per pod
-# under a 120 s SYN timeout, against a provider NAT table of a few hundred thousand
+# New outbound connections (tcp and udp flows) a pod bridge may open per second, after a burst of NEW_CONN_BURST. The
+# limit bounds the rate of new flows, not the states one bridge holds; a per-bridge concurrent cap is a follow-up.
 NEW_CONN_RATE = "200/sec"
 NEW_CONN_BURST = 1000
+_RATE_MATCH = (
+    f"-m conntrack --ctstate NEW -m hashlimit --hashlimit-above {NEW_CONN_RATE} --hashlimit-burst {NEW_CONN_BURST}"
+)
 # An iptables without the conntrack or hashlimit match keeps its link-local drops: the limit is logged, never fatal
 RATE_FAILED = "new connection limit not applied"
 
@@ -367,15 +371,35 @@ def drop_rule(iface: str, proto: str) -> str:
     return f"-i {iface} -d {LINK_LOCAL_CIDR} -p {proto} ! --dport 53 -j DROP"
 
 
+def _rate_name(iface: str) -> str:
+    # with the guard letter, within the 15 characters old kernels take
+    return f"lr{hashlib.sha1(iface.encode()).hexdigest()[:8]}"
+
+
 def rate_rule(iface: str, guard: str) -> str:
     """New outbound connections from bridge ``iface`` above ``NEW_CONN_RATE`` are dropped, so one pod's scan cannot fill
     the provider's NAT state table (DAH-8584: one pod's scan took a provider's whole network offline). One bucket per
     bridge and guard (``d`` DOCKER-USER's pair, ``f`` FORWARD's): a packet crosses both guards, so a shared bucket would
-    count it twice. Per bridge, never per source address: a renter with NET_ADMIN can add addresses."""
-    name = f"lr{hashlib.sha1(iface.encode()).hexdigest()[:8]}{guard}"  # within the 15 characters old kernels take
+    count it twice. Per bridge, never per source address: a renter with NET_ADMIN can add addresses. As ``-S`` prints
+    what ``_rules_step`` adds."""
+    return f"-i {iface} {_RATE_MATCH} --hashlimit-name {_rate_name(iface)}{guard} -j DROP"
+
+
+# drop_rule as _rules_step's loop writes it, for bridge $B and protocol $T
+_LOOP_DROP = drop_rule("$B", "$T")
+
+
+def _rules_step(bridges: list[str], limited: list[str], forward_only: bool) -> str:
+    """Per bridge and guard: its ``drop_rule`` pair, then its ``rate_rule`` if ``limited``. One loop over compact
+    ``bridge:name`` words (no name: not limited), never per-bridge rule text: the apply is one shell argument under
+    128 KiB, and every bridge's text there lowers how many pod bridges a host can have."""
+    guards = "$FNEW:f" if forward_only else "$NEW:d $FNEW:f"
+    pairs = " ".join(f"{b}:{_rate_name(b) if b in limited else ''}" for b in bridges)
     return (
-        f"-i {iface} -m conntrack --ctstate NEW -m hashlimit --hashlimit-above {NEW_CONN_RATE} "
-        f"--hashlimit-burst {NEW_CONN_BURST} --hashlimit-name {name} -j DROP"
+        f"for P in {pairs}; do B=${{P%:*}}; N=${{P#*:}}; for G in {guards}; do C=${{G%:*}}; "
+        f"for T in {' '.join(PROTOCOLS)}; do $IPT -A $C {_LOOP_DROP} || fail; "
+        f'done; [ -z "$N" ] || $IPT -A $C -i $B {_RATE_MATCH} --hashlimit-name $N${{G#*:}} -j DROP || '
+        f'echo "{RATE_FAILED}: $B"; done; done'
     )
 
 
@@ -412,10 +436,13 @@ def ssh_count_step(bridges: list[str]) -> str:
     )
 
 
-def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
-    """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
-    its own drops only. It never jumps to DOCKER-USER, whose rules ahead of ours a provider may set to accept, nor to
-    CHAINS: a release that knows only CHAINS deletes them in its cleanup, and iptables refuses to delete a chain another
+def _drop_steps(
+    bridge: str | None, legacy_bridges: list[str], forward_only: bool = False, limited: list[str] = ()
+) -> list[tuple[str, str]]:
+    """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``), with the new
+    connection limit of each ``limited`` bridge after the drops. FORWARD's pair holds its own drops only. It never
+    jumps to DOCKER-USER, whose rules ahead of ours a provider may set to accept, nor to CHAINS: a release that knows
+    only CHAINS deletes them in its cleanup, and iptables refuses to delete a chain another
     one still jumps to."""
     a, b = CHAINS
     fa, fb = FORWARD_CHAINS
@@ -452,14 +479,8 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
             ("unhook-new", f"{_unhook('DOCKER-USER', '$NEW')}; {_unhook('FORWARD', '$FNEW')}"),
             ("flush-new", "$IPT -F $NEW || fail; $IPT -F $FNEW || fail"),
         ]
-    chains = ("$FNEW",) if forward_only else ("$NEW", "$FNEW")
-    for match in dict.fromkeys(([bridge] if bridge else []) + legacy_bridges):
-        for proto in PROTOCOLS:
-            for chain in chains:
-                steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
-        for chain in chains:
-            rule = rate_rule(match, "f" if chain == "$FNEW" else "d")
-            steps.append(("rate", f'$IPT -A {chain} {rule} || echo "{RATE_FAILED}: {match}"'))
+    if bridges := list(dict.fromkeys(([bridge] if bridge else []) + legacy_bridges)):
+        steps.append(("rules", _rules_step(bridges, limited, forward_only)))
     if forward_only:
         return steps + [
             ("forward-jump", _FORWARD_JUMP),
@@ -493,7 +514,9 @@ def link_local_drop_script(
     and swapped in; a swap killed after its insert leaves two jumps, and the next run keeps the first one
     (the newer) and takes the other out before flushing it.
     """
-    lines = _steps(_drop_steps(bridge, legacy_bridges))
+    # pod-own bridges only (one pod each): on a shared one, one renter's flows would use up the others' limit
+    limited = counted or []
+    lines = _steps(_drop_steps(bridge, legacy_bridges, limited=limited))
     # the same rules, run by systemd on the host before dockerd starts any container after a reboot. Tried again for
     # BOOT_WAIT_SECONDS: rules that can never apply (no iptables) must not keep Docker, and so the validator, off the
     # host. The mark next to the script stays from the start until they apply, so a late or timed-out copy is reported
@@ -508,7 +531,7 @@ def link_local_drop_script(
 
     # the FORWARD copy rebuilds FORWARD's pair only: a release that knows only CHAINS may rewrite the first copy with
     # newer bridges since, which this copy must never replace with its own older set
-    boots = (boot(lines), boot(_steps(_drop_steps(bridge, legacy_bridges, forward_only=True))))
+    boots = (boot(lines), boot(_steps(_drop_steps(bridge, legacy_bridges, forward_only=True, limited=limited))))
     mark = shlex.quote(host_root + BOOT_LATE)
     return "; ".join(
         [
@@ -608,10 +631,15 @@ def _boot_read(bridges: list[str], host_root: str, i: int) -> str:
     script, dropin, own = (shlex.quote(host_root + p) for p in (path, dropin_path, unit_path))
     name = unit_path.rsplit("/", 1)[1]
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
-    # the FORWARD copy's drop as its script appends it to the FORWARD chain
+    # the FORWARD copy's drop as its script appends it to the FORWARD chain: as an older release wrote it, rule by rule,
+    # or as _rules_step does: the bridge's word in the loop's list (its guards always hold $FNEW) and the loop's drop
     held = "{}" if not what else "$FNEW {}"
+    # (no iptables verb in what a read greps: the read stays free of anything that looks like a write)
+    drop, protos = (shlex.quote(t) for t in (_LOOP_DROP, f"for T in {' '.join(PROTOCOLS)}; do "))
+    loop = f"grep -qF -- {drop} {script} && grep -qF -- {protos} {script}"
     lacks = "; ".join(
         f"grep -qF -- {shlex.quote(held.format(drop_rule(bridge, proto)))} {script} || "
+        f"{{ grep -qF -- {shlex.quote(f' {bridge}:')} {script} && {loop}; }} || "
         f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge}{what}')}"
         for bridge in bridges
         for proto in PROTOCOLS
@@ -1145,6 +1173,8 @@ async def apply_rules(
         logger.warning(f"Rental egress: SSH counting rules not reconciled: {uncounted}")
     if unlimited := [line for line in lines if line.startswith(RATE_FAILED)]:
         logger.warning(f"Rental egress: {unlimited}")
+        if guarded is not None:
+            guarded["unlimited"] = unlimited  # the link-local drops still applied
     if left := [line for line in lines if line.startswith("old jump")]:
         logger.warning(f"Rental egress: an old release's jump was not detached: {left}")
         if guarded is not None:
