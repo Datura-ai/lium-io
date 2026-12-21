@@ -119,6 +119,11 @@ NODE_GPU_FAULT_CODES = frozenset(
 )
 
 
+# DAH-8541: the driver hold of a rented node below the floor. The backend refuses new rentals on it at once and leaves
+# the running ones, their score and the node's heartbeat alone.
+APPLIES_WHEN_FREE = "applies_when_free"
+
+
 def _is_the_nodes_own_fault(error: dict[str, Any]) -> bool:
     """A lost or broken GPU, or a node that declares fewer ports than it needs (DAH-3698).
 
@@ -397,6 +402,12 @@ def _checked_and_unreachable(
     return checked_results, unreachable_results
 
 
+def _has_a_finding(errors: list[dict] | None) -> bool:
+    """An entry the node takes only once free is no finding of this cycle: a list of only those must never replace the
+    stored list (DAH-8541)."""
+    return any(error.get(APPLIES_WHEN_FREE) is not True for error in errors or [])
+
+
 def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) -> int:
     """Report nothing about reachability when the cycle looks like our own outage.
 
@@ -413,7 +424,7 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
         own_fault_entries = [
             error for error in result.availability_errors or [] if _is_the_nodes_own_fault(error)
         ]
-        result.availability_errors = own_fault_entries or None
+        result.availability_errors = own_fault_entries if _has_a_finding(own_fault_entries) else None
     return len(checked_results)
 
 
@@ -457,7 +468,7 @@ class RunningOutageTally:
         return [
             result
             for result in checked
-            if result.availability_errors
+            if _has_a_finding(result.availability_errors)
             and not result.is_successful
             and not result.is_rented
             and str(result.executor_info.uuid).lower() not in self.rented_executor_ids
