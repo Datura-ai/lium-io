@@ -29,9 +29,10 @@ from services.ssh_service import SSHService
 from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
-from .checks.rental_probe import with_the_unproven_hold
+from .checks.rental_probe import with_the_hold_when_free, with_the_unproven_hold
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
+    REASONS_THAT_KEEP_STORED,
     AvailabilityErrorCode,
     ReachSource,
     ReachTarget,
@@ -45,6 +46,7 @@ from .messages import (
     ZEROED_BEFORE_THE_BUDGET_STOP,
     GpuAttestationIdentityMessages,
     GpuLossHoldMessages,
+    NodeAccountMessages,
     PostRentalGpuRecheckMessages,
     TenantEnforcementMessages,
     render_message,
@@ -239,6 +241,10 @@ async def finish_pipeline_result(
     result.tee_type = host_policy.tee_type
     result.gpu_attestation_passed = host_policy.gpu_attestation_passed
     result.ssh_host_key_verified = host_policy.known_hosts is not None
+    result.node_account_passed = last_context.node_account_passed and any(
+        event.reason_code in (NodeAccountMessages.MATCH.reason, NodeAccountMessages.SKIPPED.reason)
+        for event in events
+    )
     await settle_availability_errors(result, ok, events, last_context, checks, executor_info.uuid)
     last_event = events[-1]
     success = False if not ok else last_context.success
@@ -296,6 +302,10 @@ async def settle_availability_errors(
         result.availability_errors = await with_the_unproven_hold(
             last_context, checks, events, result.availability_errors
         )
+    # only on a full report: a partial one (a lost session, an early stop, a keep-stored ending) replaces just the codes
+    # it names, so the marked entry would replace a stored hold of its code, and an early stop's None must stay None
+    if not (session_lost or stopped_before_the_rereads or last_event.reason_code in REASONS_THAT_KEEP_STORED):
+        result.availability_errors = with_the_hold_when_free(last_context, checks, result.availability_errors)
     # the validator reached the node and its run ended on a check of its own: a None here still counts as
     # a reading in the cycle's outage share. A lost session is left out, as it may be the outage itself
     result.reached_the_node = not session_lost

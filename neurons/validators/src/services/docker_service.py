@@ -843,6 +843,11 @@ _FRESH_SIZING_HEADROOM_GB = 10   # min free space left on the fs after volume al
 _FRESH_SIZING_GB_BYTES = 1024 ** 3
 # The loopback plugin backs a volume with one sparse file and ext4 caps a file at 16 TiB.
 _FRESH_SIZING_MAX_VOLUME_GB = 16 * 1024 - 1
+
+
+def rental_volume_is_sparse(disk_share: float | None, storage_limit_gb: int | None) -> bool:
+    """A rental's loop volume is sparse only for a full-node rental whose container disk has a limit."""
+    return disk_share is not None and disk_share >= 1.0 and storage_limit_gb is not None
 _VOLUME_SIZE_OPTION_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kmgt]?)b?", re.IGNORECASE)
 _VOLUME_SIZE_SUFFIX_MULTIPLIERS = {
     "": 1,
@@ -951,6 +956,29 @@ class VolumeHostProbe:
     loopback_plugin_enabled: bool       # `docker plugin inspect --format {{.Enabled}}` said true (v3: and its probe marker is there)
     loopback_plugin_installed: bool = False  # said true or false (installed, maybe disabled)
     root_error: str = ""  # why `docker info` gave no root, when docker_root_dir is ""
+    docker_root_fs_type: str = ""  # `stat -f -c %T` of the root ("ext2/ext3", "xfs", "btrfs", ...), "" when unknown
+    docker_root_free_bytes: int | None = None  # free disk of that filesystem, None when unknown
+
+
+# DAH-7683: a loop volume needs this under it. On btrfs a full host disk shuts down the volume's filesystem;
+# ZFS refuses the plugin's direct I/O, so the volume does not mount.
+_LOOP_VOLUME_DOCKER_ROOT_FS_TYPES = ("ext2/ext3", "xfs")
+# Free disk that stays beside a preallocated volume: the backend's own system reserve in calc_volume_storage_limit.
+_FREE_GB_BESIDE_PREALLOCATED_VOLUME = 20
+
+
+def docker_disk_takes_preallocated_loop_volume(
+    host_probe: VolumeHostProbe | None, volume_limit_gb: int, flatten_copy_bytes: int | None
+) -> bool:
+    """DAH-7683: True when the Docker root is on ext4 or XFS and has room for the whole volume file beside the system
+    reserve and the one-layer copy that a many-layer image on Sysbox needs (`flatten_copy_bytes`). The backend sized
+    the volume before the image pull; the probe reads the disk after it."""
+    if host_probe is None or host_probe.docker_root_fs_type not in _LOOP_VOLUME_DOCKER_ROOT_FS_TYPES:
+        return False
+    if host_probe.docker_root_free_bytes is None:
+        return False
+    needed_bytes = (volume_limit_gb + _FREE_GB_BESIDE_PREALLOCATED_VOLUME) * 1024**3 + (flatten_copy_bytes or 0)
+    return host_probe.docker_root_free_bytes >= needed_bytes
 
 
 @dataclass
@@ -1116,6 +1144,8 @@ def _volume_host_probe_command(*, with_df: bool) -> str:
         f"{df_part}"
         "/usr/bin/docker volume ls --format 'VOL\\t{{.Name}}\\t{{.Driver}}'; "
         "printf 'VOLS\\t%s\\n' \"$?\"; "
+        # the executor shares the host's PIDs: pid 1's root is the host's filesystem
+        "case \"$root\" in /*) printf 'ROOTFS\\t%s\\n' \"$(stat -f -c '%T %a %S' \"/proc/1/root$root\" 2>/dev/null)\" ;; esac; "
         # the space keeps `$( (` from reading as arithmetic `$((`
         f"printf 'PLUGIN\\t%s\\n' \"$( {_current_loopback_plugin_state_command()})\""
     )
@@ -1128,6 +1158,8 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
     volume_names: list[str] = []
     volume_ls_status: str | None = None
     plugin_state: str | None = None
+    docker_root_fs_type = ""
+    docker_root_free_bytes: int | None = None
     # the echoed output is host-controlled: cap what reaches the log
     shown = stdout[:_PROBE_OUTPUT_LOG_CAP]
     # split on "\n" only: str.splitlines() would also split at the "\r" the DF record uses
@@ -1151,6 +1183,13 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
             volume_ls_status = rest.strip()
         elif tag == "PLUGIN":
             plugin_state = rest.strip()
+        elif tag == "ROOTFS":
+            # "<type> <free blocks> <block size>"; the type of an unknown filesystem has a space in it
+            fs_type, _, block_size = rest.strip().rpartition(" ")
+            fs_type, _, free_blocks = fs_type.rpartition(" ")
+            if free_blocks.isdigit() and block_size.isdigit():
+                docker_root_fs_type = fs_type[:_PROBE_OUTPUT_LOG_CAP]
+                docker_root_free_bytes = int(free_blocks) * int(block_size)
     if docker_root_dir is None:
         raise Exception(f"volume host probe: no ROOT line in {shown!r}")
     # an empty root is an answer (docker info gave none, root_error says why): re-asking would cost its time again
@@ -1169,6 +1208,8 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
         loopback_plugin_enabled=plugin_state == "true",
         loopback_plugin_installed=plugin_state in ("true", "false"),
         root_error=root_error,
+        docker_root_fs_type=docker_root_fs_type,
+        docker_root_free_bytes=docker_root_free_bytes,
     )
 
 
@@ -1540,7 +1581,9 @@ def _flatten_reserved_bytes(
     if disk_share is None:
         return None
     if disk_share >= 1.0:
-        return ((storage_limit_gb or 0) + (volume_limit_gb or 0)) * 1024**3
+        # DAH-7683: a volume beside an uncapped container is preallocated: it has taken its disk already
+        sparse_volume_gb = (volume_limit_gb or 0) if rental_volume_is_sparse(disk_share, storage_limit_gb) else 0
+        return ((storage_limit_gb or 0) + sparse_volume_gb) * 1024**3
     if storage_limit_gb is None:
         return None
     return storage_limit_gb * 1024**3
@@ -3388,9 +3431,11 @@ def _is_filler_create_beside_customer_create(payload: ContainerCreateRequest) ->
 
 class _RentalEgressRulesMissing(ContainerCreateRefused):
     """The rental network's isolation rules were read back missing on the node: the container is never created, or
-    an existing one never started; ``pod_running`` as on :class:`RentalEgressGuardRefused`."""
+    an existing one never started; ``pod_running`` as on :class:`RentalEgressGuardRefused`. ``read`` is the
+    confirmed read that found them missing."""
 
     pod_running = False
+    read: dict | None = None
 
 
 # a pre-start guard's own refusal: refused, or a capable executor's rules read back missing; the pod is never started
@@ -3490,7 +3535,9 @@ async def require_rental_egress_rules(
     if error is None and found is not None and (
         found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
     ):
-        raise _RentalEgressRulesMissing(f"rental egress rules missing after the write: {found!r}")
+        missing = _RentalEgressRulesMissing(f"rental egress rules missing after the write: {found!r}")
+        missing.read = found
+        raise missing
     if error is not None and (not applied or edit):
         raise RentalEgressGuardRefused(f"rental egress rules not read: {error}")
     return executor_apply
@@ -10604,7 +10651,12 @@ class DockerService:
         sparse: bool = False,
         host_probe: VolumeHostProbe | None = None,
         labels: dict[str, str] | None = None,
+        folder_volume_without_loop_plugin: bool = False,
     ):
+        """Returns the volume's driver, None for a folder volume.
+
+        `folder_volume_without_loop_plugin` (DAH-7683, an uncapped container): a host with no usable loop plugin
+        gets a folder volume with no size, as before the sized volume, in place of a failed rent."""
         if limit is not None and limit > _FRESH_SIZING_MAX_VOLUME_GB:
             raise ValueError(
                 f"New local volume size {limit} GB exceeds the "
@@ -10616,10 +10668,16 @@ class DockerService:
             field_name="local_volume",
         )
         if limit:
-            loopback_plugin_name = await self._pick_loopback_driver_for_new_volume(
-                ssh_client, requested_timeout, log_extra, host_probe
-            )
-
+            try:
+                loopback_plugin_name = await self._pick_loopback_driver_for_new_volume(
+                    ssh_client, requested_timeout, log_extra, host_probe
+                )
+            except NoUsableLoopbackPluginError as exc:
+                if not folder_volume_without_loop_plugin:
+                    raise
+                logger.warning(_m("folder_volume_without_loop_plugin", extra=get_extra_info({**log_extra, "error": str(exc)})))
+                limit = None
+        if limit:
             # DAH-2265 Plan 3: the loopback plugin preallocates the whole backing file
             # by default (creation time scales with size). `sparse=true` writes a sparse
             # file (creation ~flat) while still capping the volume at `size`. Gated to
@@ -10804,6 +10862,8 @@ class DockerService:
                     "df_avail_bytes": probe.df_avail_bytes,
                     "vloopback_volumes": len(probe.vloopback_volume_names),
                     "loopback_plugin_enabled": probe.loopback_plugin_enabled,
+                    "docker_root_fs_type": probe.docker_root_fs_type,
+                    "docker_root_free_bytes": probe.docker_root_free_bytes,
                     "probe_ms": now_ms() - started,
                 }),
             )
@@ -10855,6 +10915,15 @@ class DockerService:
         the run with "supported only for overlay over xfs with 'pquota'".
         """
         if not self.measures_host_for_volume_sizing(payload):
+            if (
+                payload.storage_limit_gb is None
+                and payload.volume_limit_gb
+                and not docker_disk_takes_preallocated_loop_volume(host_probe, payload.volume_limit_gb, flatten_copy_bytes)
+            ):
+                # DAH-7683: no loop volume on such a disk; the folder volume works as before the sized volume
+                return VolumeSizingResult(
+                    volume_limit_gb=None, storage_limit_gb=None, path="storage_opt_unsupported_folder_volume"
+                )
             return VolumeSizingResult(
                 volume_limit_gb=payload.volume_limit_gb,
                 storage_limit_gb=payload.storage_limit_gb,
@@ -12888,13 +12957,24 @@ class DockerService:
                 current_step = "rental_egress"
                 if synthetic_probe:
                     _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
-                executor_apply = await require_rental_egress_rules(
-                    partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
-                    executor_info,
-                    keypair,
-                    payload.miner_hotkey,
-                    edit=bool(local_volume),
-                )
+                try:
+                    executor_apply = await require_rental_egress_rules(
+                        partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                        executor_info,
+                        keypair,
+                        payload.miner_hotkey,
+                        edit=bool(local_volume),
+                    )
+                except _RentalEgressRulesMissing as missing:
+                    # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read
+                    from services.task.checks.rental_egress_guard import hold_create_miss
+
+                    await hold_create_miss(
+                        self.redis_service,
+                        (payload.miner_hotkey, executor_info.uuid, executor_info.address, executor_info.ssh_port),
+                        missing.read,
+                    )
+                    raise
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
                 profilers.append(ProfilerStep.since(ProfilerStepName.RENTAL_EGRESS, prev_timestamp))
                 prev_timestamp = now_ms()
@@ -13632,8 +13712,9 @@ class DockerService:
                             )
 
                     flatten_copy: int | None = None
+                    preallocates_beside_uncapped_container = payload.storage_limit_gb is None and bool(payload.volume_limit_gb)
                     if (
-                        measures_host
+                        (measures_host or preallocates_beside_uncapped_container)
                         and payload.is_sysbox
                         and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
                         # a full node's grant can take the whole disk; a split pod's share leaves the rest
@@ -13679,9 +13760,10 @@ class DockerService:
                     # nothing to overcommit against; partial (< 1.0) and legacy (None)
                     # rentals must stay preallocated to keep the DAH-2183 fresh-sizing
                     # math (df_avail + existing declared sizes) balanced.
-                    full_node_rental = (
-                        payload.disk_share is not None and payload.disk_share >= 1.0
-                    )
+                    # DAH-7683: and only beside a capped container disk. Beside an uncapped one the volume and
+                    # the container together can take the host disk to zero: the loop device loses writes,
+                    # Docker stops and the pod cannot start again. A preallocated volume holds its space.
+                    sparse_volume = rental_volume_is_sparse(payload.disk_share, effective_storage_limit_gb)
                     local_volume_driver = await self.create_local_volume(
                         ssh_client=ssh_client,
                         docker_client=docker_client,
@@ -13690,10 +13772,13 @@ class DockerService:
                         log_text=f"Creating docker volume {local_volume}",
                         log_extra=default_extra,
                         limit=effective_volume_limit_gb,
-                        sparse=full_node_rental,
+                        sparse=sparse_volume,
                         host_probe=volume_probe,
                         labels=FILLER_VOLUME_LABELS if payload.workload_kind == WorkloadKind.FILLER else None,
+                        folder_volume_without_loop_plugin=effective_storage_limit_gb is None,
                     )
+                    if local_volume_driver is None:
+                        effective_volume_limit_gb = None
                     created_local_volume = True
 
                     # DAH-1524: profile local volume sizing + creation on its own;

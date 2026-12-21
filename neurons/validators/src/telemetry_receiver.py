@@ -1,38 +1,107 @@
-"""Standalone, single-worker receiver for a manually pinned test executor."""
+"""Standalone, single-worker receiver for signed observations."""
 
 import asyncio
 import base64
 import logging
 import os
+import re
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import NamedTuple
 from uuid import UUID
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_ssh_public_key
 from datura.telemetry import MAX_BYTES, REPORT_PATH, Report, key_id, signing_bytes, validate_origin
 from fastapi import FastAPI, Request, Response
 from pydantic import ValidationError
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from starlette.requests import ClientDisconnect
+
+from services.telemetry_registry import READER, TelemetryRegistry
 
 logger = logging.getLogger("uvicorn.error")
 
 
+class AcceptedReport(NamedTuple):
+    measured_ms: int
+    received: float
+
+
 def create_app() -> FastAPI:
-    origin = os.environ["LIUMD_REPORT_ORIGIN"]
-    validate_origin(origin)
+    # A pinned key is used only by the isolated GPU copy.
     executor = UUID(os.environ["LIUMD_EXECUTOR_UUID"])
     public_key = load_ssh_public_key(os.environ["LIUMD_PUBLIC_KEY"].encode())
     if not isinstance(public_key, Ed25519PublicKey):
         raise ValueError("expected Ed25519")
     fingerprint = key_id(public_key)
-    app = FastAPI(openapi_url=None, redirect_slashes=False)
-    last_sample = 0
+
+    async def lookup(candidate: str) -> tuple[UUID, Ed25519PublicKey] | None:
+        return (executor, public_key) if candidate == fingerprint else None
+
+    return receiver(lookup, min_interval=0)
+
+
+def create_registered_app() -> FastAPI:
+    # The public service has no validator wallet or general-purpose Redis account.
+    redis = Redis(
+        host=os.environ["REDIS_HOST"],
+        port=int(os.environ["REDIS_PORT"]),
+        username=READER,
+        password=os.environ["TELEMETRY_READER_PASSWORD"],
+        socket_connect_timeout=1,
+        socket_timeout=1,
+        max_connections=32,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        try:
+            yield
+        finally:
+            await redis.aclose()
+
+    return receiver(TelemetryRegistry(redis).lookup, min_interval=25, lifespan=lifespan)
+
+
+def receiver(
+    lookup: Callable[[str], Awaitable[tuple[UUID, Ed25519PublicKey] | None]],
+    min_interval: float,
+    lifespan=None,
+) -> FastAPI:
+    # One worker owns admission state. No observation body is retained.
+    origin = os.environ["LIUMD_REPORT_ORIGIN"]
+    validate_origin(origin)
+    app = FastAPI(openapi_url=None, redirect_slashes=False, lifespan=lifespan)
+    last_reports: dict[UUID | str, AcceptedReport] = {}
+    next_cleanup = time.monotonic() + 100
+
+    def record_report(executor: UUID, fingerprint: str, measured: int) -> int:
+        # A key can move to a new registration and a registration can rotate keys.
+        nonlocal next_cleanup, last_reports
+        received = time.monotonic()
+        if received >= next_cleanup:
+            last_reports = {
+                identity: entry for identity, entry in last_reports.items() if received - entry.received < 100
+            }
+            next_cleanup = received + 100
+        for identity in (executor, fingerprint):
+            previous = last_reports.get(identity)
+            if previous and measured <= previous.measured_ms:
+                return 409
+        previous = last_reports.get(executor)
+        if previous and received - previous.received < min_interval:
+            return 429
+        last_reports[executor] = last_reports[fingerprint] = AcceptedReport(measured, received)
+        return 204
 
     @app.post(REPORT_PATH)
     async def receive(request: Request) -> Response:
-        # A configured public key binds the sender to the operator-selected executor.
-        nonlocal last_sample
+        # Resolve identity before reading a potentially large request.
+        executor = None
         start = time.monotonic()
         raw = bytearray()
         verified = False
@@ -56,17 +125,30 @@ def create_app() -> FastAPI:
         ):
             return finish(415)
         signature = request.headers.get("x-lium-signature", "")
-        if request.headers.get("x-lium-key") != fingerprint or len(signature) != 88:
+        fingerprint = request.headers.get("x-lium-key", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or len(signature) != 88:
             return finish(401)
+        try:
+            signature_bytes = base64.b64decode(signature, validate=True)
+        except ValueError:
+            return finish(401)
+        if len(signature_bytes) != 64:
+            return finish(401)
+        try:
+            async with asyncio.timeout(1):
+                binding = await lookup(fingerprint)
+        except (RedisError, TimeoutError, ValueError, UnsupportedAlgorithm):
+            return finish(503)
+        if binding is None:
+            return finish(401)
+        executor, public_key = binding
         try:
             async with asyncio.timeout(5):
                 async for chunk in request.stream():
                     if len(raw) + len(chunk) > MAX_BYTES:
                         return finish(413)
                     raw.extend(chunk)
-            public_key.verify(
-                base64.b64decode(signature, validate=True), signing_bytes(origin, bytes(raw))
-            )
+            public_key.verify(signature_bytes, signing_bytes(origin, bytes(raw)))
             verified = True
             report = Report.model_validate_json(raw)
         except ValidationError:
@@ -79,9 +161,6 @@ def create_app() -> FastAPI:
         now = time.time_ns() // 1_000_000
         if not now - 90_000 < measured <= now + 5000:
             return finish(422)
-        if measured <= last_sample:
-            return finish(409)
-        last_sample = measured
-        return finish(204)
+        return finish(record_report(executor, fingerprint, measured))
 
     return app

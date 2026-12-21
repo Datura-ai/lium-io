@@ -14,75 +14,80 @@ from .task_time import task_seconds_left
 
 COMMAND_TIMEOUT_SECONDS = 5
 
+# Runs in the executor container, which shares the host PID namespace. A BPF program on the kernel's setsockopt
+# security hook refuses every TCP upper-layer protocol (tls, smc, espintcp); kernel modules and drivers are left alone.
+# The link is pinned in the host's bpffs, so it outlives this command and is gone after a reboot.
 HOST = r"""
-set -e
-file=/etc/modprobe.d/lium-disable-ktls.conf
-marker='# Written by Lium'
-rule='install tls /bin/false'
-[[ $EUID == 0 ]] || { echo not_root >&2; exit 1; }
-[[ ! -L $file && ( ! -e $file || -f $file ) && -d /sys/module ]]
-matches() {
-    "$@" && return 0
-    [[ $? == 1 ]] || exit 1
-    return 1
-}
-probe() {
-    loaded=0
-    holders=
-    if matches grep -q '^tls ' /proc/modules; then
-        loaded=1
-        holders=$(ls /sys/module/tls/holders)
-        holders=${holders//$'\n'/,}
-    fi
-}
-probe
+import ctypes, os, platform, struct, sys
+
+mode = sys.argv[1]
+root = "/proc/1/root"
+pin = root + "/sys/fs/bpf/lium_no_ktls"
+libc = ctypes.CDLL(None, use_errno=True)
+number = {"x86_64": 321, "aarch64": 280}.get(platform.machine()) or sys.exit("unsupported arch")
+
+
+def bpf(cmd, attr, fail=True):
+    buf = ctypes.create_string_buffer(attr, 160)
+    res = libc.syscall(number, cmd, buf, 160)
+    if res < 0 and fail:
+        sys.exit("bpf %d: %s" % (cmd, os.strerror(ctypes.get_errno())))
+    return res
+
+
+def hook_id():
+    btf = open(root + "/sys/kernel/btf/vmlinux", "rb").read()
+    hdr_len, type_off, type_len, str_off = struct.unpack_from("<IIII", btf, 4)
+    extra = {1: 4, 3: 12, 14: 4, 17: 4}
+    per_member = {4: 12, 5: 12, 6: 8, 13: 8, 15: 12, 19: 12}
+    pos, end, index = hdr_len + type_off, hdr_len + type_off + type_len, 1
+    while pos < end:
+        name, info = struct.unpack_from("<II", btf, pos)
+        kind = info >> 24 & 31
+        start = hdr_len + str_off + name
+        if kind == 12 and btf[start : btf.index(b"\0", start)] == b"security_socket_setsockopt":
+            return index
+        pos += 12 + extra.get(kind, 0) + per_member.get(kind, 0) * (info & 0xFFFF)
+        index += 1
+    sys.exit("no hook in BTF")
+
+
+def insn(code, dst, src, off, imm):
+    return struct.pack("<BBhi", code, dst | src << 4, off, imm)
+
+
+# log loads the program and drops it: a host that would refuse the filter reports why before all is switched on
+if mode != "remove" and not os.path.exists(pin):
+    # level == SOL_TCP and optname == TCP_ULP: return -EPERM, anything else: 0 (run the hook as usual)
+    code = insn(0x79, 2, 1, 8, 0) + insn(0x56, 2, 0, 4, 6) + insn(0x79, 2, 1, 16, 0) + insn(0x56, 2, 0, 2, 31)
+    code += insn(0xB7, 0, 0, 0, -1) + insn(0x95, 0, 0, 0, 0) + insn(0xB7, 0, 0, 0, 0) + insn(0x95, 0, 0, 0, 0)
+    insns = ctypes.create_string_buffer(code, len(code))
+    gpl = ctypes.create_string_buffer(b"GPL")
+    load = struct.pack("<IIQQ24x16sII36xI", 26, 8, ctypes.addressof(insns), ctypes.addressof(gpl), b"lium_no_ktls", 0, 26, hook_id())
+    prog = bpf(5, load)
+    if mode == "all":
+        link = bpf(17, struct.pack("<QI", 0, prog))
+        path = ctypes.create_string_buffer(pin.encode())
+        attr = struct.pack("<QI", ctypes.addressof(path), link)
+        # some hosts have no bpffs on /sys/fs/bpf (pin fails with ENOENT): mount it in PID 1's namespace, as systemd does
+        if bpf(6, attr, fail=False) < 0:
+            # not os.path.ismount: its realpath turns /proc/1/root into this container's own /
+            if ctypes.get_errno() != 2 or any(line.split()[4] == "/sys/fs/bpf" for line in open("/proc/1/mountinfo")):
+                sys.exit("bpf 6: %s" % os.strerror(ctypes.get_errno()))
+            if libc.setns(os.open("/proc/1/ns/mnt", os.O_RDONLY), 0x20000) or libc.mount(b"bpf", b"/sys/fs/bpf", b"bpf", 0, None):
+                sys.exit("bpffs: %s" % os.strerror(ctypes.get_errno()))
+            bpf(6, attr)
+if mode == "remove" and os.path.exists(pin):
+    os.unlink(pin)
+loaded = any(line.startswith("tls ") for line in open("/proc/modules"))
+try:
+    holders = sorted(os.listdir(root + "/sys/module/tls/holders")) if loaded else []
+except FileNotFoundError:
+    holders = []
+state = "filtered" if os.path.exists(pin) else "not_filtered"
+print(state, int(loaded), ",".join(holders))
 """
-# A module that depends on tls (mlx5_core, bonding) keeps it loaded, and with the rule in place that module
-# fails to load after a reboot, so such a host is left alone and only reported.
-INSTALL = r"""
-if [[ -z $holders ]]; then
-printf -v content '%s\n%s' "$marker" "$rule"
-if [[ ! -f $file ]] || ! matches cmp -s - "$file" <<< "$content"; then
-    mkdir -p /etc/modprobe.d
-    tmp=$(mktemp "$file.XXXXXX")
-    trap 'rm -f "$tmp"' EXIT
-    printf '%s\n' "$content" > "$tmp"
-    chmod 644 "$tmp"
-    mv -T "$tmp" "$file"
-    trap - EXIT
-fi
-if [[ $loaded == 1 ]] && ! error=$(LC_ALL=C rmmod tls 2>&1); then
-    case "$error" in
-        *"in use"*|*"Device or resource busy"*|*"Resource temporarily unavailable"*) ;;
-        *) echo "$error" >&2; exit 1 ;;
-    esac
-fi
-probe
-fi
-if [[ -n $holders && -f $file ]] && matches grep -Fxq "$marker" "$file"; then
-    rm "$file"
-fi
-"""
-REMOVE = r"""
-if [[ -f $file ]] && matches grep -Fxq "$marker" "$file"; then
-    rm "$file"
-fi
-"""
-READ = r"""
-probe
-state=blocked
-if [[ $loaded == 1 ]]; then
-    state=blocked_in_use
-elif [[ -d /sys/module/tls ]]; then
-    echo builtin
-    exit 0
-fi
-if [[ ! -f $file ]] || ! matches grep -Fxq "$rule" "$file"; then
-    state=not_blocked
-fi
-echo "$state $loaded $holders"
-"""
-ANSWER = re.compile(r"builtin|(blocked|blocked_in_use|not_blocked) ([01])(?: ([\w,-]{1,150}))?")
+ANSWER = re.compile(r"(filtered|not_filtered) ([01])(?: ([\w,-]{1,150}))?")
 
 
 class HostKtlsBlockCheck:
@@ -118,25 +123,22 @@ class HostKtlsBlockCheck:
         elif task_seconds_left(ctx) <= COMMAND_TIMEOUT_SECONDS + _OWN_SSH_CONNECTION_MARGIN_SEC:
             what["reason"] = "insufficient task time"
         else:
-            script = HOST + {"all": INSTALL, "remove": REMOVE}.get(mode, "") + READ
             try:
                 shell = ctx.services.shell
                 pkey = asyncssh.import_private_key(shell.private_key)
                 res = await _run_on_own_ssh_connection(
                     partial(_connect_own_ssh, ctx.executor, pkey, shell.known_hosts),
-                    f"nsenter -t 1 -m -- bash -c {shlex.quote(script)}",
+                    f"python3 -c {shlex.quote(HOST)} {mode}",
                     COMMAND_TIMEOUT_SECONDS,
                 )
                 answer = ANSWER.fullmatch((res.stdout or "").strip())
                 if res.exit_status != 0:
                     reason = (res.stderr or "").strip() or "host command failed"
                     what["reason"] = _printable(reason, 200)
-                elif answer and answer[1]:
+                elif answer:
                     what["state"] = answer[1]
                     what["tls_loaded"] = answer[2] == "1"
                     what["held_by"] = answer[3] or ""
-                elif answer:
-                    what["state"] = "builtin"
                 else:
                     what["reason"] = "invalid host response"
             except Exception as exc:
