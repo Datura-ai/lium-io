@@ -360,7 +360,9 @@ PROTOCOLS = ("tcp", "udp")
 NEW_CONN_RATE = "200/sec"
 NEW_CONN_BURST = 1000
 _RATE_MATCH = (
-    f"-m conntrack --ctstate NEW -m hashlimit --hashlimit-above {NEW_CONN_RATE} --hashlimit-burst {NEW_CONN_BURST}"
+    # not CONFIRMED: a one-way udp flow's later packets stay NEW (no reply seen), but its conntrack entry is confirmed
+    # once its first packet leaves, so only first packets are counted
+    f"-m conntrack --ctstate NEW ! --ctstatus CONFIRMED -m hashlimit --hashlimit-above {NEW_CONN_RATE} --hashlimit-burst {NEW_CONN_BURST}"
 )
 # An iptables without the conntrack or hashlimit match keeps its link-local drops: the limit is logged, never fatal
 RATE_FAILED = "new connection limit not applied"
@@ -637,6 +639,8 @@ def _boot_read(bridges: list[str], host_root: str, i: int) -> str:
     # (no iptables verb in what a read greps: the read stays free of anything that looks like a write)
     drop, protos = (shlex.quote(t) for t in (_LOOP_DROP, f"for T in {' '.join(PROTOCOLS)}; do "))
     loop = f"grep -qF -- {drop} {script} && grep -qF -- {protos} {script}"
+    if what:  # the FORWARD copy's loop must append to $FNEW
+        loop += f" && grep -qF -- {shlex.quote('$FNEW:f; do C=')} {script}"
     lacks = "; ".join(
         f"grep -qF -- {shlex.quote(held.format(drop_rule(bridge, proto)))} {script} || "
         f"{{ grep -qF -- {shlex.quote(f' {bridge}:')} {script} && {loop}; }} || "

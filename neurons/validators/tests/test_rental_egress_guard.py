@@ -158,7 +158,8 @@ def test_each_pod_bridge_gets_a_new_connection_limit_in_both_guards_a_shared_bri
     for iface in pods:
         for guard in ("d", "f"):
             rule = rental_egress.rate_rule(iface, guard)
-            assert f"-i {iface} -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " in rule
+            # a one-way udp flow's later packets stay NEW but are CONFIRMED: only a flow's first packet is counted
+            assert f"-i {iface} -m conntrack --ctstate NEW ! --ctstatus CONFIRMED -m hashlimit --hashlimit-above " in rule
             assert "--hashlimit-mode" not in rule  # one bucket per bridge, never per source address
             name = rule.split("--hashlimit-name ")[1].split()[0]
             assert len(name) <= 15
@@ -2928,6 +2929,17 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
         f"boot restore not installed: boot rules lack the {p} drop of {bridges[1]}" for p in ("tcp", "udp")
     ]
     boot.write_text(full)
+    # the FORWARD copy's loop appending to a chain other than $FNEW restores no FORWARD drop
+    fwd = root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")
+    fwd_full = fwd.read_text()
+    assert "$FNEW:f; do C=" in fwd_full
+    fwd.write_text(fwd_full.replace("$FNEW:f; do C=", "$NEW:f; do C="))
+    assert boot_read() == [
+        f"boot restore not installed: boot rules lack the {p} drop of {b}{rental_egress.FORWARD_COPY}"
+        for b in bridges
+        for p in ("tcp", "udp")
+    ]
+    fwd.write_text(fwd_full)
     (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).unlink()
     assert boot_read() == ["boot restore not installed: drop-in not written"]
     assert (state / "reloads").read_text() == reloads  # nothing written or reloaded by the read
