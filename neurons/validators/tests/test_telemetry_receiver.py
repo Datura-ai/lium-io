@@ -94,7 +94,18 @@ def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
         "clock_mhz": 139,
         "clocks_event_reasons": 1,
     }
-    body = report(gpu={"count": 1, "incomplete": False, "devices": [gpu]})
+    body = report(
+        docker_disk={"free_bytes": 4096, "free_inodes": 10, "read_only": False},
+        network={
+            "rx_bytes_s": 113.5,
+            "tx_bytes_s": 65.5,
+            "rx_errors": 0,
+            "tx_errors": 0,
+            "rx_drops": 0,
+            "tx_drops": 0,
+        },
+        gpu={"count": 1, "incomplete": False, "devices": [gpu]},
+    )
     signed = headers(key, body)
     caplog.set_level(logging.INFO, logger="telemetry_receiver")
 
@@ -109,9 +120,9 @@ def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
     assert accepted["readings"] == {
         "cpu_busy_pct": 0.0,
         "ram_available_bytes": 2048,
-        "docker_disk": None,
+        "docker_disk": {"free_bytes": 4096},
         "disk_io": {"read_bytes_s": 0.0, "write_bytes_s": 1024.0, "write_await_ms": 0.5},
-        "network": None,
+        "network": {"rx_bytes_s": 113.5, "tx_bytes_s": 65.5},
         "gpu": {
             "count": 1,
             "devices": [
@@ -202,20 +213,25 @@ def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body
     )
 
 
-def test_repeated_report_is_rejected_until_retention_ends(receiver, monkeypatch):
-    base, key, _ = receiver
-    accepted_at = time.monotonic()
-    clock = SimpleNamespace(now=accepted_at)
+@pytest.fixture
+def clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(
         "telemetry_receiver.time",
         SimpleNamespace(monotonic=lambda: clock.now, time_ns=time.time_ns),
     )
+    return clock
+
+
+# clock comes first: the receiver schedules its first cleanup when it is created
+def test_repeated_report_is_rejected_until_retention_ends(clock, receiver):
+    base, key, _ = receiver
     measured = time.time_ns() // 1_000_000
     assert submit(base, key, measured) == 204
 
-    clock.now = accepted_at + REPLAY_RETENTION_SECONDS - 1
+    clock.now = REPLAY_RETENTION_SECONDS - 1
     assert submit(base, key, measured) == 409
-    clock.now = accepted_at + REPLAY_RETENTION_SECONDS
+    clock.now = REPLAY_RETENTION_SECONDS
     assert submit(base, key, measured) == 204
 
 
