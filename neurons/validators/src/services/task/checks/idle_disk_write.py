@@ -43,8 +43,8 @@ _SUSTAINED_SCRIPT = (
     f"[ $c -gt {SUSTAINED_MAX_MIB} ] && c={SUSTAINED_MAX_MIB}; "
     f'if [ $c -lt {SUSTAINED_MIN_MIB} ]; then echo "{SUSTAINED_MARKER} skipped=low_space"; else '
     f"s=$(up); timeout {SUSTAINED_SECONDS} dd if=/dev/zero of=$f bs=1M count=$c oflag=direct 2>/dev/null & p=$!; "
-    f"sleep {SUSTAINED_SECONDS // 2}; m=$(up); h=$(wc -c 2>/dev/null <$f || echo 0); "
-    "wait $p; rc=$?; e=$(up); n=$(wc -c 2>/dev/null <$f || echo 0); rm -f $f; "
+    f"sleep {SUSTAINED_SECONDS // 2}; m=$(up); h=$(stat -c %s $f 2>/dev/null || echo 0); "
+    "wait $p; rc=$?; e=$(up); n=$(stat -c %s $f 2>/dev/null || echo 0); rm -f $f; "
     f'echo "{SUSTAINED_MARKER} bytes=$n start=$s mid=$m mid_bytes=$h end=$e rc=$rc"; fi; '
 )
 # container start, the O_DIRECT write, the buffered retry and the sustained write
