@@ -960,6 +960,8 @@ class VolumeHostProbe:
 # DAH-7683: a loop volume needs this under it. On btrfs a full host disk shuts down the volume's filesystem;
 # ZFS refuses the plugin's direct I/O, so the volume does not mount.
 _LOOP_VOLUME_DOCKER_ROOT_FS_TYPES = ("ext2/ext3", "xfs")
+# Free disk that stays beside a preallocated volume: the backend's own system reserve in calc_volume_storage_limit.
+_FREE_GB_BESIDE_PREALLOCATED_VOLUME = 20
 
 
 @dataclass
@@ -1555,7 +1557,9 @@ def _flatten_reserved_bytes(
     if disk_share is None:
         return None
     if disk_share >= 1.0:
-        return ((storage_limit_gb or 0) + (volume_limit_gb or 0)) * 1024**3
+        # DAH-7683: a volume beside an uncapped container is preallocated: it has taken its disk already
+        sparse_volume_gb = (volume_limit_gb or 0) if rental_volume_is_sparse(disk_share, storage_limit_gb) else 0
+        return ((storage_limit_gb or 0) + sparse_volume_gb) * 1024**3
     if storage_limit_gb is None:
         return None
     return storage_limit_gb * 1024**3
@@ -10594,7 +10598,12 @@ class DockerService:
         sparse: bool = False,
         host_probe: VolumeHostProbe | None = None,
         labels: dict[str, str] | None = None,
+        folder_volume_without_loop_plugin: bool = False,
     ):
+        """Returns the volume's driver, None for a folder volume.
+
+        `folder_volume_without_loop_plugin` (DAH-7683, an uncapped container): a host with no usable loop plugin
+        gets a folder volume with no size, as before the sized volume, in place of a failed rent."""
         if limit is not None and limit > _FRESH_SIZING_MAX_VOLUME_GB:
             raise ValueError(
                 f"New local volume size {limit} GB exceeds the "
@@ -10606,10 +10615,16 @@ class DockerService:
             field_name="local_volume",
         )
         if limit:
-            loopback_plugin_name = await self._pick_loopback_driver_for_new_volume(
-                ssh_client, requested_timeout, log_extra, host_probe
-            )
-
+            try:
+                loopback_plugin_name = await self._pick_loopback_driver_for_new_volume(
+                    ssh_client, requested_timeout, log_extra, host_probe
+                )
+            except NoUsableLoopbackPluginError as exc:
+                if not folder_volume_without_loop_plugin:
+                    raise
+                logger.warning(_m("folder_volume_without_loop_plugin", extra=get_extra_info({**log_extra, "error": str(exc)})))
+                limit = None
+        if limit:
             # DAH-2265 Plan 3: the loopback plugin preallocates the whole backing file
             # by default (creation time scales with size). `sparse=true` writes a sparse
             # file (creation ~flat) while still capping the volume at `size`. Gated to
@@ -10659,6 +10674,26 @@ class DockerService:
             timeout_seconds=timeout,
         )
         return volume_driver
+
+    async def _docker_disk_takes_preallocated_loop_volume(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        host_probe: VolumeHostProbe | None,
+        volume_limit_gb: int,
+        log_extra: dict,
+    ) -> bool:
+        """DAH-7683: True when the Docker root is on ext4 or XFS and, after the image pull, has room for the whole
+        volume file beside the system reserve. The backend sized the volume before the pull."""
+        if host_probe is None or host_probe.docker_root_fs_type not in _LOOP_VOLUME_DOCKER_ROOT_FS_TYPES:
+            return False
+        try:
+            free_bytes = await self._get_fs_available_bytes(ssh_client, host_probe.docker_root_dir)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(_m("preallocated_volume_free_disk_unread", extra=get_extra_info({**log_extra, "error": str(exc)})))
+            return False
+        return free_bytes >= (volume_limit_gb + _FREE_GB_BESIDE_PREALLOCATED_VOLUME) * 1024**3
 
     async def _get_fs_available_bytes(
         self,
@@ -10849,7 +10884,9 @@ class DockerService:
             if (
                 payload.storage_limit_gb is None
                 and payload.volume_limit_gb
-                and (host_probe is None or host_probe.docker_root_fs_type not in _LOOP_VOLUME_DOCKER_ROOT_FS_TYPES)
+                and not await self._docker_disk_takes_preallocated_loop_volume(
+                    ssh_client, host_probe, payload.volume_limit_gb, log_extra
+                )
             ):
                 # DAH-7683: no loop volume on such a disk; the folder volume works as before the sized volume
                 return VolumeSizingResult(
@@ -13686,7 +13723,10 @@ class DockerService:
                         sparse=sparse_volume,
                         host_probe=volume_probe,
                         labels=FILLER_VOLUME_LABELS if payload.workload_kind == WorkloadKind.FILLER else None,
+                        folder_volume_without_loop_plugin=effective_storage_limit_gb is None,
                     )
+                    if local_volume_driver is None:
+                        effective_volume_limit_gb = None
                     created_local_volume = True
 
                     # DAH-1524: profile local volume sizing + creation on its own;
