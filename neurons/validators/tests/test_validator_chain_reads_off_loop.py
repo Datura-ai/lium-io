@@ -2,6 +2,7 @@
 other tasks (Redis pool waits among them), and the websocket the calls share is never used by two at once."""
 
 import asyncio
+import contextlib
 import threading
 import time
 from types import SimpleNamespace
@@ -152,4 +153,36 @@ async def test_the_validators_chain_calls_never_share_the_websocket(monkeypatch,
     )
 
     assert chain.most_at_once == 1
+    assert stall < CALL_SECONDS / 2
+
+
+@pytest.mark.asyncio
+async def test_the_connectors_redial_to_a_hanging_endpoint_does_not_stall_the_event_loop(monkeypatch, neurons):
+    """21 Dec P0: the warm-up dialled a stalled archive proxy on the loop for 64 s, so the backend's pings and the
+    connector lead renewal could not run; the connector lost its lead and exited."""
+    chain = _SlowChain(neurons)
+    client = _validator_client(monkeypatch, chain, neurons)
+    monkeypatch.setattr(SubtensorClient, "_subtensor", None)
+    client._endpoint_cursor = MagicMock(**{"move_to_first_ready_endpoint.return_value": False})
+    client.sync_evm_address_maps = AsyncMock()
+
+    def hanging_dial():
+        time.sleep(CALL_SECONDS)
+        SubtensorClient._subtensor = chain
+
+    client.initialize_subtensor = hanging_dial
+
+    async def warm_up_until_dialled():
+        warm_up = asyncio.create_task(client._warm_up_subtensor())
+        try:
+            async with asyncio.timeout(5):
+                while not client.get_miners.await_count:
+                    await asyncio.sleep(0.01)
+        finally:
+            warm_up.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await warm_up
+
+    _, stall = await _longest_loop_stall(warm_up_until_dialled())
+
     assert stall < CALL_SECONDS / 2
