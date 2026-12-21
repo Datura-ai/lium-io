@@ -635,18 +635,19 @@ def _boot_read(bridges: list[str], host_root: str, i: int) -> str:
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
     # the FORWARD copy's drop as its script appends it to the FORWARD chain: as an older release wrote it, rule by rule,
     # or as _rules_step does: the bridge's word in the loop's list (its guards always hold $FNEW) and the loop's drop
-    held = "{}" if not what else "$FNEW {}"
+    held = "{}" if not what else "\\$FNEW {}"
     # (no iptables verb in what a read greps: the read stays free of anything that looks like a write)
     drop, protos = (shlex.quote(t) for t in (_LOOP_DROP, f"for T in {' '.join(PROTOCOLS)}; do "))
     loop = f"grep -qF -- {drop} {script} && grep -qF -- {protos} {script}"
     if what:  # the FORWARD copy's loop must append to $FNEW
         loop += f" && grep -qF -- {shlex.quote('$FNEW:f; do C=')} {script}"
-    lacks = "; ".join(
-        f"grep -qF -- {shlex.quote(held.format(drop_rule(bridge, proto)))} {script} || "
-        f"{{ grep -qF -- {shlex.quote(f' {bridge}:')} {script} && {loop}; }} || "
-        f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge}{what}')}"
-        for bridge in bridges
-        for proto in PROTOCOLS
+    # the loop form is read once, and the bridges are a shell loop: per-bridge text would put the command past the
+    # kernel's one-argument cap (E2BIG) well below the bridge count the apply command takes
+    lacks = bridges and (
+        f"L=; if {loop}; then L=1; fi; for B in {' '.join(shlex.quote(b) for b in bridges)}; do "
+        f'if [ -n "$L" ] && grep -qF -- " $B:" {script}; then continue; fi; for T in {" ".join(PROTOCOLS)}; do '
+        f'grep -qF -- "{held.format(drop_rule("$B", "$T"))}" {script} || '
+        f'echo "boot restore not installed: boot rules lack the $T drop of $B{what}"; done; done'
     )
     return (
         f"if [ ! -f {script} ]; then echo 'boot restore not installed: boot rules not written{what}'; "

@@ -2620,6 +2620,16 @@ def test_the_apply_command_for_many_pod_bridges_still_starts(n):
     subprocess.run(["/bin/true", command], check=True)  # what the kernel takes as one argument
 
 
+@pytest.mark.parametrize("n", [44, 120])
+def test_the_boot_read_for_many_pod_bridges_still_starts(n):
+    # the read-back is built from the same bridges as the apply, so it must take as many
+    bridges = [f"br-{i:012x}" for i in range(n)]
+    command = rental_egress._helper(rental_egress.boot_restore_read_script(bridges))
+
+    assert len(command.encode()) < 131072
+    subprocess.run(["/bin/true", command], check=True)
+
+
 @pytest.mark.parametrize("script", ["apply", "cleanup"])
 def test_chains_another_iptables_build_wrote_never_fail_the_guard(tmp_path, script):
     # DAH-6737: an older release's chains, written by a newer iptables-nft, are unreadable for the host's own; the
