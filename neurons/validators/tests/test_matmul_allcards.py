@@ -740,3 +740,12 @@ def test_a_sealed_blob_that_cannot_encode_fails_authentication_instead_of_raisin
     wrapper = mvs.DMCompVerifyWrapper.__new__(mvs.DMCompVerifyWrapper)
     wrapper._has_sealed, wrapper._lib = True, MagicMock(**{"unsealResult.return_value": None})
     assert wrapper.unsealResult(None, json.loads('"\\ud800"')) == ""
+
+
+def test_a_sealed_blob_that_unseals_to_invalid_utf8_does_not_raise():
+    import ctypes
+
+    inner = ctypes.create_string_buffer(b'{"uuid": "\xff"}')
+    wrapper = mvs.DMCompVerifyWrapper.__new__(mvs.DMCompVerifyWrapper)
+    wrapper._has_sealed, wrapper._lib = True, MagicMock(**{"unsealResult.return_value": ctypes.addressof(inner)})
+    assert wrapper.unsealResult(None, "00") == '{"uuid": "\N{REPLACEMENT CHARACTER}"}'
