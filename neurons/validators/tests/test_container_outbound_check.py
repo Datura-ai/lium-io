@@ -620,3 +620,23 @@ async def test_a_stopped_rental_missing_from_the_rented_list_keeps_its_stored_ho
         assert json.loads(redis.store[key])["networks"] == {own: 2}
     else:
         assert errors == [] and len(runner.commands) == 1
+
+
+async def test_a_slow_rental_lookup_never_runs_past_the_task_budget():
+    import asyncio
+
+    own = "lium-rentals-pod_9b49c020-6d25-43bf-8b08-c8d23ec74b4a"
+
+    async def slow(pod_id):
+        await asyncio.sleep(30)
+
+    redis, runner = FleetRedis(), FakeRunner(UP)
+    budget = module.command_timeout_seconds(1) + module._RESERVE_SECONDS + 0.2
+    with flags() as clock, patch.object(module, "task_seconds_left", lambda ctx: budget):
+        ctx = make_ctx(runner, redis)
+        key = f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        redis.store[key] = json.dumps({"at": clock.now, "networks": {own: 2}, "seen": {own: clock.now}})
+        ctx.services.backend.get_pod_rental_active.side_effect = slow
+        # only the 0.2 s the probe leaves over goes to the lookup; then the cycle runs as on an idle node
+        result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
+    assert result.passed and len(runner.commands) == 1

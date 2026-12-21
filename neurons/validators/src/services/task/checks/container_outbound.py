@@ -18,6 +18,7 @@ returns no probe output (a dropped session), is no reading: it keeps each networ
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shlex
@@ -183,17 +184,23 @@ class ContainerOutboundCheck:
             no_verdict = f"the rental's pods run on no network yet: {pods}"
             unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
             return self._keep_hold(ctx, unmeasured, list(dict.fromkeys(own)), before)
-        if networks == [RENTAL_NETWORK_NAME] and (stopped := await self._stopped_pod_networks(ctx, before)):
-            # a stopped pod is not in the rented list, so the node looks idle; its rental is still open, and a pass on
-            # the idle bridge says nothing about the pod's own network, so its confirmed outage stays held unprobed
-            no_verdict = f"a stopped rental's pod network keeps its confirmed outage: {stopped}"
-            unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
-            return self._keep_hold(ctx, unmeasured, stopped, before)
         timeout = command_timeout_seconds(len(networks))
 
-        if task_seconds_left(ctx) < timeout + _RESERVE_SECONDS:
+        if (spare := task_seconds_left(ctx) - timeout - _RESERVE_SECONDS) < 0:
             skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
             return self._keep_hold(ctx, skipped, networks, before)
+        if networks == [RENTAL_NETWORK_NAME]:
+            # the lookup gets only the time the probe would leave over, so the probe still fits after it
+            try:
+                stopped = await asyncio.wait_for(self._stopped_pod_networks(ctx, before), timeout=spare)
+            except TimeoutError:  # unknown this cycle: the probe runs as on an idle node
+                stopped = []
+            if stopped:
+                # a stopped pod is not in the rented list, so the node looks idle; its rental is still open, and a pass
+                # on the idle bridge says nothing about the pod's own network, so its confirmed outage stays held
+                no_verdict = f"a stopped rental's pod network keeps its confirmed outage: {stopped}"
+                unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
+                return self._keep_hold(ctx, unmeasured, stopped, before)
 
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
