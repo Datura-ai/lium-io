@@ -447,7 +447,10 @@ async def test_a_live_rental_of_another_node_is_an_orphan_the_provider_must_not_
     assert result.passed is False
     assert result.event.reason_code == Msg.ORPHANED_CONTAINER.reason
     assert result.event.what_we_saw["rental_status"] == "its rental is live but registered to another node"
-    assert "Do not stop or remove it: contact Lium support" in result.event.remediation
+    # the provider is told the GPU is listed twice, and which listing to remove, not sent to support first
+    assert "the same physical GPU is listed as two nodes" in result.event.remediation
+    assert "Remove this node's listing and keep the rented one" in result.event.remediation
+    assert "Do not stop or remove the container" in result.event.remediation
     assert "docker rm" not in result.event.remediation
 
 
@@ -2092,6 +2095,7 @@ async def test_unlisted_process_in_a_filler_on_its_own_image(context_factory, ca
     [
         ("daturaai/pearl-miner", "peakminer --coin pearl --url prl.kryptex.network:7048 --user w.x"),
         ("daturaai/pearl-miner", "/var/lib/pearl/bin/peakminer --coin pearl"),
+        ("daturaai/pearl-miner", "/opt/krig/krig-miner --no-tui --api-port 4068 --coin pearl"),
         ("daturaai/dolphin", "/opt/dolphinpod/dolphinpod-worker start"),
         ("daturaai/dolphin", "/root/.venv/bin/python3 /root/.venv/bin/vllm serve model --uds /tmp/e.sock"),
         ("daturaai/dolphin", "VLLM::EngineCore"),

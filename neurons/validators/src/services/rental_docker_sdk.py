@@ -23,7 +23,7 @@ import urllib3
 from core.utils import _m, get_extra_info
 from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rental_network  # noqa: F401 - re-exported
 from datura.requests.miner_requests import ExecutorSSHInfo
-from services.const import RENTAL_CPU_COUNT_LABEL
+from services.const import RENTAL_CPU_COUNT_LABEL, RENTAL_MEMORY_GB_LABEL
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
 from services.static_sshd import ENVIRONMENT_SCRIPT
 
@@ -137,6 +137,11 @@ class RentalDockerConnectionError(RuntimeError):
     """Raised when Docker SDK over SSH cannot be constructed safely."""
 
 
+class HostDockerUnresponsive(RentalDockerConnectionError):
+    """The host's dockerd gave no answer over a live SSH session (its version request at connect, or a
+    `docker version` once a filler's rm timed out): a host fault, never retried on the same host."""
+
+
 class ContainerCreateRefused(Exception):
     """Raised by a run spec's `before_create` (nothing was created; on the resume after a dropped create, created
     and never started), `before_start` or `before_start_call` (created, never started)."""
@@ -245,7 +250,7 @@ def is_rental_docker_transport_error(exc: BaseException) -> bool:
     too. A Docker daemon answer (409, 500, no such image) is never a transport error.
     """
     for item in _iter_exception_chain(exc):
-        if isinstance(item, (RentalDockerTransportDropped, *_TRANSPORT_ERROR_TYPES)):
+        if isinstance(item, _TRANSPORT_DROP_TYPES):
             return True
         # urllib3/requests raise these when the reply over the SSH channel is cut off mid-body
         # ("Connection broken: IncompleteRead", "Response ended prematurely"); by type, as a container's
@@ -713,25 +718,42 @@ class RentalDockerSdkClient:
         drop reaches the caller as a transport failure.
         """
 
+        credentialed: list[Exception] = []
+
         async def digest(auth: dict[str, str]) -> str:
             distribution = await _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth)
             return distribution["Descriptor"]["digest"]
 
         async def ask() -> str:
+            credentialed.clear()
             if auth_config:
                 try:
                     return await digest(auth_config)
                 except Exception as exc:
                     if is_rental_docker_transport_error(exc):
                         raise
-            return await digest({})
+                    credentialed.append(exc)
+            try:
+                return await digest({})
+            except Exception as anonymous:
+                # a connection lost on the anonymous ask is the host's fault whatever the credentialed ask got
+                if not credentialed or is_rental_docker_transport_error(anonymous):
+                    raise
+            # both failed: the registry's answer to this rent's credentials names the cause, never the anonymous one
+            raise credentialed[0]
+
+        async def attempt() -> str:
+            try:
+                return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                # the fallback ran out of time: what the registry said to this rent's credentials still names the cause
+                if credentialed:
+                    raise credentialed[0] from None
+                raise
 
         try:
             # the deadline bounds each attempt, never the re-open between them: a cut re-open would read as the registry's
-            return await self._retry_once_on_transport_drop(
-                operation="registry digest",
-                attempt=lambda: asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS),
-            )
+            return await self._retry_once_on_transport_drop(operation="registry digest", attempt=attempt)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
@@ -1339,6 +1361,8 @@ class RentalDockerSdkClient:
                     labels={
                         **spec.labels,
                         **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
+                        # with the create token: an image LABEL of this key cannot hold it, so the check tells ours apart
+                        **({RENTAL_MEMORY_GB_LABEL: f"{spec.memory_gb}:{spec.create_token}"} if spec.memory_gb else {}),
                         RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
                     },
                 )
@@ -1769,6 +1793,8 @@ class RentalDockerSdkClientFactory:
             try:
                 try:
                     api_client = await create()
+                except HostDockerUnresponsive:
+                    raise
                 except Exception as exc:
                     # the client asks the daemon for its version: a drop there costs one more
                     # connect (nothing on the host has changed yet), never a third
@@ -1787,6 +1813,8 @@ class RentalDockerSdkClientFactory:
                         )
                     )
                     api_client = await create()
+            except HostDockerUnresponsive:
+                raise
             except Exception as exc:
                 raise RentalDockerConnectionError(
                     _wrap_error_message("Docker SDK client construction failed", exc)
@@ -2051,12 +2079,35 @@ def _create_docker_api_client_with_rental_ssh_adapter(
             # same errors as before (paramiko's own auth/connect failure), just outside the lock
             adapter.connect_deferred()
         if resolve_version:
-            api_client._version = api_client._retrieve_server_version()
+            try:
+                api_client._version = api_client._retrieve_server_version()
+            except Exception as exc:
+                if isinstance(adapter, adapter_class) and _daemon_gave_no_answer(adapter, exc):
+                    raise HostDockerUnresponsive(
+                        f"the host's Docker daemon did not answer its version request: {_error_text(exc)}"
+                    ) from exc
+                raise
     except BaseException:
         with suppress(Exception):
             api_client.close()
         raise
     return api_client
+
+
+def _daemon_gave_no_answer(adapter, exc: BaseException) -> bool:
+    # the SSH session is still up and the failure is not the channel's: the request reached
+    # `docker system dial-stdio` and dockerd did not answer it within the client's timeout, or is down
+    import paramiko
+
+    transport = adapter.ssh_client.get_transport() if adapter.ssh_client else None
+    return (
+        transport is not None
+        and transport.is_active()
+        and not any(
+            isinstance(item, (paramiko.SSHException, RentalDockerTransportDropped))
+            for item in _iter_exception_chain(exc)
+        )
+    )
 
 
 # The Docker SDK SSH session idles through a long build, so it needs a keepalive.

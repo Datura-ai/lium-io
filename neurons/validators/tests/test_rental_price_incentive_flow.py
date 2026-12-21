@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from core.config import settings
-from core.validator import SettledWave
+from core.miner_wave import SettledWave
 from incentive.config import DEFAULT_PRICE, IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
@@ -936,8 +936,8 @@ async def test_a_cycle_with_a_missing_rate_still_sends_the_reports_kept_from_ear
     # review lio#2625: a kept report held back past its window's freeze counts in no window
     validator = validator_with_rental_price
     monkeypatch.setattr(settings, "SETTLEMENT_MODE", "enforce")
-    validator.report_cycle_scores = AsyncMock()
-    validator._deliver_kept_settlement_reports = AsyncMock()
+    validator.settlement.report_cycle_scores = AsyncMock()
+    validator.settlement._deliver_kept_settlement_reports = AsyncMock()
     getattr(mock_price_provider, missing_rate).return_value = None
     miners = [
         create_neuron_info(uid=100, hotkey="burner1"),
@@ -951,14 +951,15 @@ async def test_a_cycle_with_a_missing_rate_still_sends_the_reports_kept_from_ear
 
     await _run_sync_with_jobs(validator, miners, all_job_results)
 
-    validator.report_cycle_scores.assert_not_awaited()
-    validator._deliver_kept_settlement_reports.assert_awaited_once()
+    validator.settlement.report_cycle_scores.assert_not_awaited()
+    validator.settlement._deliver_kept_settlement_reports.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_scoring_a_split_node_twice_preserves_settled_inputs_and_does_not_book_weights(
-    validator_with_rental_price, create_job_result, create_neuron_info
+    validator_with_rental_price, create_job_result, create_neuron_info, mock_price_provider
 ):
+    mock_price_provider.get_miner_pool_ratio.return_value = 0.455
     validator = validator_with_rental_price
     validator.publish_gpu_estimates = AsyncMock()
     node = _job(create_job_result, executor_id="split", gpu_model="H100", gpu_count=8, is_rented=True)
@@ -976,7 +977,10 @@ async def test_scoring_a_split_node_twice_preserves_settled_inputs_and_does_not_
     saved = inputs.model_dump_json()
 
     first = calculate_incentive(inputs)
+    mock_price_provider.get_miner_pool_ratio.return_value = 0.60
     second = calculate_incentive(ScoringInputs.model_validate_json(saved))
+    assert inputs.rates.miner_pool_ratio == 0.455
+    mock_price_provider.get_miner_pool_ratio.assert_awaited_once()
 
     assert inputs.model_dump_json() == saved
 
@@ -1044,7 +1048,7 @@ async def test_cycle_books_both_portions_before_a_failed_publish(
 ):
     validator = validator_with_rental_price
     monkeypatch.setattr(settings, "SETTLEMENT_MODE", mode)
-    validator.report_cycle_scores = AsyncMock()
+    validator.settlement.report_cycle_scores = AsyncMock()
     validator.publish_gpu_estimates = AsyncMock()
     validator.miner_scores = {"miner": 0.25}
     miners = [create_neuron_info(100, "burner1"), create_neuron_info(2, "miner")]
@@ -1059,7 +1063,7 @@ async def test_cycle_books_both_portions_before_a_failed_publish(
         if rows:
             raise RuntimeError("publication failed")
 
-    validator.miner_service.publish_machine_specs.side_effect = fail_for_paid_rows
+    validator.miner_service.spec_publisher.publish_machine_specs.side_effect = fail_for_paid_rows
 
     with caplog.at_level(logging.INFO, logger="incentive.utils"):
         published = await _run_sync_with_jobs(validator, miners, {"miner": [split, idle]})
@@ -1079,10 +1083,10 @@ async def test_cycle_books_both_portions_before_a_failed_publish(
     weight = paid.incentive_rented + free.incentive_idle + paid.incentive_idle
     assert validator.miner_scores["miner"] == 0.25 + weight
     if mode == "off":
-        validator.report_cycle_scores.assert_not_awaited()
+        validator.settlement.report_cycle_scores.assert_not_awaited()
         return
-    validator.report_cycle_scores.assert_awaited_once()
-    scores, shares, _, batch, _, scored_at = validator.report_cycle_scores.await_args.args
+    validator.settlement.report_cycle_scores.assert_awaited_once()
+    scores, shares, _, batch, _, scored_at = validator.settlement.report_cycle_scores.await_args.args
     assert scores["miner"] == weight
     assert (batch, scored_at) == (split.job_batch_id, paid.scored_at)
     assert shares == [

@@ -10,6 +10,7 @@ import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 
 from core.config import shared_client
+from incentive import rental_limits
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
@@ -74,7 +75,7 @@ def test_is_over_soft_price_limit_above_threshold(monkeypatch):
     incentive = _build_incentive()
 
     # Act
-    over = incentive._is_over_soft_price_limit(_make_job(2.3))
+    over = rental_limits.is_over_soft_price_limit(incentive.policy, _make_job(2.3))
 
     # Assert
     assert over is True
@@ -86,7 +87,7 @@ def test_is_over_soft_price_limit_at_threshold_is_not_over(monkeypatch):
     incentive = _build_incentive()
 
     # Act
-    over = incentive._is_over_soft_price_limit(_make_job(2.2))
+    over = rental_limits.is_over_soft_price_limit(incentive.policy, _make_job(2.2))
 
     # Assert
     assert over is False
@@ -103,9 +104,9 @@ def test_the_threshold_is_the_served_soft_limit_price_rate(monkeypatch):
     _set_soft_rate(monkeypatch, 1.5)
     incentive = _build_incentive()
 
-    assert incentive._is_over_soft_price_limit(_make_job(2.3)) is False
-    assert incentive._is_over_soft_price_limit(_make_job(3.0)) is False
-    assert incentive._is_over_soft_price_limit(_make_job(3.01)) is True
+    assert rental_limits.is_over_soft_price_limit(incentive.policy, _make_job(2.3)) is False
+    assert rental_limits.is_over_soft_price_limit(incentive.policy, _make_job(3.0)) is False
+    assert rental_limits.is_over_soft_price_limit(incentive.policy, _make_job(3.01)) is True
 
 
 def test_enforced_log_quotes_the_served_rate(monkeypatch):
@@ -127,7 +128,7 @@ def test_is_over_soft_price_limit_no_market_data(monkeypatch):
     incentive = _build_incentive()
 
     # Act
-    over = incentive._is_over_soft_price_limit(_make_job(99.0))
+    over = rental_limits.is_over_soft_price_limit(incentive.policy, _make_job(99.0))
 
     # Assert
     assert over is False
@@ -139,7 +140,7 @@ def test_is_over_soft_price_limit_no_price(monkeypatch):
     incentive = _build_incentive()
 
     # Act
-    over = incentive._is_over_soft_price_limit(_make_job(None))
+    over = rental_limits.is_over_soft_price_limit(incentive.policy, _make_job(None))
 
     # Assert
     assert over is False

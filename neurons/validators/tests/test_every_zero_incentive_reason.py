@@ -191,6 +191,34 @@ def test_driver_and_sysbox_are_recorded_on_a_node_blocked_before_pricing(
     assert result.zero_incentive_reasons[1].context["driver_multiplier"] == 0.0
 
 
+@pytest.mark.parametrize(
+    "reported, required",
+    [("580.95.05", "580.178.04"), ("595.84", "595.91.07"), ("610.43.02", "610.57.04"), ("575.57.08", "580.178.04")],
+)
+def test_the_driver_reason_names_the_floor_of_the_nodes_own_branch(monkeypatch, reported, required):
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
+    result = _incentive().calculate_executor_score(
+        _idle_full_8x(gpu_count=4, provider_discord_connected=False, nvidia_driver_version=reported)
+    )
+
+    driver = result.zero_incentive_reasons[_codes(result).index("nvidia_driver_below_minimum")]
+    assert driver.context["required_nvidia_driver_version"] == required
+    assert required in driver.message_for_miner
+
+
+def test_the_driver_reason_of_a_split_remainder_names_the_network_minimum(monkeypatch):
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
+
+    result = _incentive().calculate_executor_score(
+        _idle_full_8x(
+            gpu_count=4, provider_discord_connected=False, nvidia_driver_version="575.57.08", is_split_remainder=True
+        )
+    )
+
+    driver = result.zero_incentive_reasons[_codes(result).index("nvidia_driver_below_minimum")]
+    assert driver.context["required_nvidia_driver_version"] == settings.MIN_NVIDIA_DRIVER_VERSION
+
+
 def test_an_eligible_node_whose_rate_collapses_on_two_factors_gets_both(monkeypatch):
     incentive = _incentive()
     job = _idle_full_8x(gpu_count=1)
@@ -290,7 +318,7 @@ async def test_a_full_cycle_publishes_the_failed_node_reason_once(monkeypatch):
     service = MinerService(
         ssh_service=MagicMock(), task_service=MagicMock(), redis_service=redis_service, attestation_service=MagicMock()
     )
-    await service.publish_machine_specs([failed], miner_hotkey="hk", miner_coldkey="ck")
+    await service.spec_publisher.publish_machine_specs([failed], miner_hotkey="hk", miner_coldkey="ck")
 
     _, payload = redis_service.publish.await_args.args
     assert [reason["reason"] for reason in payload["incentive_reasons"]] == ["validation_failed"]

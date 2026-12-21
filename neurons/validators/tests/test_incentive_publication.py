@@ -10,12 +10,12 @@ import pytest
 
 from clients.compute_client import ComputeClient
 from core.config import settings
-from core.validator import FAILED_MINER_EXECUTOR_UUID, Validator
+from core.wave_publisher import FAILED_MINER_EXECUTOR_UUID, WavePublisher
 from incentive.policy import ScoringPolicy
 from incentive.rates import ScoringRates
 from incentive.scoring import ScoringInputs, calculate_incentive, prepare_mining_scores
-from protocol.vc_protocol.validator_requests import ExecutorSpecRequest, PodContainerState, PodSshObservation
-from services.miner_service import MinerService
+from protocol.vc_protocol.validator_requests import ExecutorSpecRequest, PodContainerState, PodSshObservation, PodStatesReport
+from services.machine_spec_publisher import MachineSpecPublisher
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL
 from tests.test_incentive_flow import _run_sync_with_jobs
 from tests.test_spot_node_pay import H100, _config, _node, _spot
@@ -32,15 +32,9 @@ def _publisher(monkeypatch):
     monkeypatch.setattr(settings, "BITTENSOR_NETUID", 51)
     monkeypatch.setattr(settings, "SCORING_EXCLUDED_HOTKEYS", "excluded")
     monkeypatch.setattr(settings, "IDLE_INCENTIVE_EXCLUDED_HOTKEYS", "")
-    monkeypatch.setattr("services.miner_service.time", SimpleNamespace(time=SCORED_AT.timestamp))
-    service = MinerService.__new__(MinerService)
-    service.redis_service = AsyncMock()
+    monkeypatch.setattr("services.machine_spec_publisher.time", SimpleNamespace(time=SCORED_AT.timestamp))
+    service = MachineSpecPublisher(AsyncMock())
     service.redis_service.publish.return_value = 1
-    service.express_published = {}
-    service.express_published_miner = {}
-    service.express_passed_at = {}
-    service.cycle_published_availability = {}
-    service.published_gpu_uuids = {}
     return service
 
 
@@ -52,7 +46,7 @@ async def _queued_specs(service, messages):
 
     service.redis_service.subscribe.return_value = SimpleNamespace(listen=listen, aclose=AsyncMock())
     client = ComputeClient.__new__(ComputeClient)
-    client.miner_service = service
+    client.container_service = service
     client.my_hotkey = lambda: "synthetic-validator"
     client.logging_extra = {}
     client.lock = asyncio.Lock()
@@ -125,7 +119,7 @@ async def _publish_examples(service):
     await service.publish_machine_specs(unpriced[MINER], MINER, COLDKEY)
     early_unreachable_node = _machine(13, score=0, job_score=0, availability_errors=[{"reason_code": "EXECUTOR_UNREACHABLE_BY_MINER"}])
     ssh_only_node = _node(str(UUID(int=14)), score=0, job_score=0, gpu_count=0, gpu_model=None,
-                pod_ssh=[PodSshObservation(pod_id=str(UUID(int=15)), result="timeout")])
+                pod_ssh=[PodSshObservation(pod_id=str(UUID(int=15)), result="timeout", observed_at=SCORED_AT.replace(minute=1))])
     placeholder = _node(FAILED_MINER_EXECUTOR_UUID, score=0, job_score=0, gpu_count=0, gpu_model=None)
     await service.publish_machine_specs([early_unreachable_node], MINER, COLDKEY, is_whole_miner_batch=False, published_early=True)
     await service.publish_machine_specs([ssh_only_node], MINER, COLDKEY, is_whole_miner_batch=False)
@@ -181,7 +175,7 @@ async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_pub
     validator = validator_with_mocks
     validator.redis_service.hgetall.return_value = {}
     service = _publisher(monkeypatch)
-    validator.miner_service.publish_machine_specs = AsyncMock(wraps=service.publish_machine_specs)
+    validator.miner_service.spec_publisher.publish_machine_specs = AsyncMock(wraps=service.publish_machine_specs)
     first, reset, changed, duplicate, stale, last, placeholder = _cycle_rows(service)
     rows = [first, reset, changed, duplicate, stale, last, placeholder]
     inputs = _scoring_inputs({MINER: rows})
@@ -208,13 +202,13 @@ async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_pub
 
 @pytest.mark.asyncio
 async def test_only_visible_rows_count_towards_the_batch_but_carried_nodes_keep_their_credit(monkeypatch):
-    validator = Validator()
-    service = validator.miner_service = _publisher(monkeypatch)
+    service = _publisher(monkeypatch)
+    publisher = WavePublisher(service, {})
     first, reset, changed, duplicate, stale, last, placeholder = _cycle_rows(service)
     jobs = {MINER: [first, reset, changed, duplicate, stale, last, placeholder]}
     publication = _score(jobs)
 
-    handled = await validator.publish_cycle_specs(publication, {MINER: COLDKEY})
+    handled = await publisher.publish_cycle_specs(publication, {MINER: COLDKEY})
 
     assert reset.incentive is changed.incentive is None
     assert publication[MINER][1].incentive > 0 and publication[MINER][2].incentive > 0
@@ -229,9 +223,13 @@ async def test_only_visible_rows_count_towards_the_batch_but_carried_nodes_keep_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("receivers", [ConnectionError("offline"), 0, 1])
-async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeypatch, receivers):
+@pytest.mark.parametrize("container_state", ["running", "absent"])
+async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeypatch, receivers, container_state):
     service = _publisher(monkeypatch)
-    state = PodContainerState(pod_id=str(UUID(int=20)), container_state="running", observed_at=SCORED_AT)
+    rental_id = str(UUID(int=21)) if container_state == "absent" else None
+    state = PodContainerState(
+        pod_id=str(UUID(int=20)), container_state=container_state, observed_at=SCORED_AT, cleanup_rental_id=rental_id
+    )
     node = _machine(1, pod_states=[state], availability_errors=[])
     other = _machine(2)
     key = (MINER, node.executor_info.uuid)
@@ -250,4 +248,28 @@ async def test_pod_follow_up_and_availability_follow_the_publish_outcome(monkeyp
     else:
         assert [channel for channel, _ in attempts] == [MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, MACHINE_SPEC_CHANNEL]
         assert attempts[1][1]["pod_states"] == attempts[0][1]["pod_states"]
+        for model, (_, message) in zip((ExecutorSpecRequest, PodStatesReport), attempts[:2], strict=True):
+            wire = model(**message, validator_hotkey="synthetic-validator").model_dump(mode="json")
+            if rental_id:
+                assert wire["pod_states"][0]["cleanup_rental_id"] == rental_id
+            else:
+                assert "cleanup_rental_id" not in wire["pod_states"][0]
         assert service.cycle_published_availability == ({key: []} if receivers else {})
+
+
+@pytest.mark.asyncio
+async def test_the_spec_and_every_pod_states_chunk_of_one_check_carry_the_same_check_start(monkeypatch):
+    service = _publisher(monkeypatch)
+    started = datetime(2026, 9, 28, 0, 3, 17, tzinfo=UTC)
+    states = [
+        PodContainerState(pod_id=str(UUID(int=30 + index)), container_state="running", observed_at=SCORED_AT)
+        for index in range(3)
+    ]
+    node = _machine(1, pod_states=states, check_started_at=started)
+
+    await service.publish_machine_specs([node], MINER, COLDKEY)
+
+    sent = [call.args for call in service.redis_service.publish.await_args_list]
+    assert [channel for channel, _ in sent][0] == MACHINE_SPEC_CHANNEL
+    assert POD_STATES_CHANNEL in [channel for channel, _ in sent]
+    assert {data["check_started_at"] for _, data in sent} == {started.isoformat()}

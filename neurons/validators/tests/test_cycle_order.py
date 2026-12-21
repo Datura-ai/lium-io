@@ -51,7 +51,7 @@ async def test_descriptor_read_error_stops_the_cycle_before_booking_or_publishin
     filesystem.listdir.assert_called_once_with("/proc/self/fd")
     assert validator.live_cycle_ids == []
     assert validator.completed_cycles_since_start == 0
-    validator.miner_service.publish_machine_specs.assert_not_awaited()
+    validator.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
     validator.redis_service.mark_executors_validated.assert_not_awaited()
 
 
@@ -68,7 +68,7 @@ async def test_missing_descriptor_directory_still_finishes_the_cycle(
         await _run_sync_with_jobs(validator, [miner], {})
 
     assert validator.completed_cycles_since_start == 1
-    validator.miner_service.publish_machine_specs.assert_awaited_once()
+    validator.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
     finished = [record.msg for record in caplog.records if record.getMessage() == "[sync] All Jobs finished"]
     assert [message.extra["open_fd_count"] for message in finished] == [-1]
 
@@ -133,11 +133,10 @@ async def test_operator_can_repeat_a_completed_cycle(validator_with_mocks, creat
 async def test_interrupted_publication_does_not_mark_the_cycle_complete(validator_with_mocks, create_neuron_info):
     validator = validator_with_mocks
     validator.redis_service.hgetall.return_value = {}
-    validator.publish_cycle = AsyncMock(side_effect=ConnectionError("publication interrupted"))
+    with patch("core.validator.WavePublisher.publish_cycle", side_effect=ConnectionError("publication interrupted")) as publish:
+        await _run_sync_with_jobs(validator, [create_neuron_info(uid=2, hotkey="miner")], {})
 
-    await _run_sync_with_jobs(validator, [create_neuron_info(uid=2, hotkey="miner")], {})
-
-    validator.publish_cycle.assert_awaited_once()
+    publish.assert_awaited_once()
     assert validator.live_cycle_ids
     saved, = validator.redis_service.mset.await_args.args
     assert validator.completed_job_block_key not in saved
@@ -186,3 +185,65 @@ async def test_a_failed_restore_cannot_overwrite_saved_scores(validator_with_moc
     assert json.loads(saved[MINER_SCORES_KEY]) == {"earlier": 0.25}
     assert json.loads(saved[LIVE_CYCLE_IDS_KEY]) == ["earlier-cycle"]
     assert validator.completed_job_block_key not in saved
+
+
+@pytest.mark.asyncio
+async def test_cycle_saves_the_check_schedule_store_once_at_its_end(validator_with_mocks, create_neuron_info):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    await _run_sync_with_jobs(validator, [miner], {})
+
+    validator.snapshot_backup.save_store_to_redis.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cycle_saves_its_scores_before_the_check_schedule_store(validator_with_mocks, create_neuron_info):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    writes_in_order: list[str] = []
+    validator.redis_service.mset.side_effect = lambda state: writes_in_order.append("scores")
+    validator.snapshot_backup.save_store_to_redis.side_effect = lambda: writes_in_order.append("check schedule store")
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    await _run_sync_with_jobs(validator, [miner], {})
+
+    assert writes_in_order[:2] == ["scores", "check schedule store"]
+
+
+@pytest.mark.asyncio
+async def test_cycle_that_raises_still_saves_the_check_schedule_store(validator_with_mocks, create_neuron_info):
+    validator = validator_with_mocks
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    with patch("core.validator.os") as filesystem:
+        filesystem.listdir.side_effect = PermissionError("access denied")
+        await _run_sync_with_jobs(validator, [miner], {})
+
+    assert validator.completed_cycles_since_start == 0
+    validator.snapshot_backup.save_store_to_redis.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dry_run_cycle_does_not_replace_the_saved_check_schedule_store(
+    validator_with_mocks, create_neuron_info, monkeypatch
+):
+    validator = validator_with_mocks
+    validator.redis_service.hgetall.return_value = {}
+    monkeypatch.setattr("core.validator.settings.DRY_RUN", True)
+    miner = create_neuron_info(uid=2, hotkey="miner")
+
+    await _run_sync_with_jobs(validator, [miner], {})
+
+    validator.snapshot_backup.save_store_to_redis.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_saves_the_check_schedule_store(validator_with_mocks):
+    validator = validator_with_mocks
+
+    with patch("core.validator.SubtensorClient.shutdown", new=AsyncMock()):
+        await validator.stop()
+
+    validator.snapshot_backup.save_store_to_redis.assert_awaited_once()

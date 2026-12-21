@@ -44,6 +44,7 @@ from .messages import (
     REASON_CODE_DOCS_URL,
     ZEROED_BEFORE_THE_BUDGET_STOP,
     GpuLossHoldMessages,
+    NodeAccountMessages,
     PostRentalGpuRecheckMessages,
     TenantEnforcementMessages,
     render_message,
@@ -237,6 +238,10 @@ async def finish_pipeline_result(
     result.tee_type = host_policy.tee_type
     result.gpu_attestation_passed = host_policy.gpu_attestation_passed
     result.ssh_host_key_verified = host_policy.known_hosts is not None
+    result.node_account_passed = last_context.node_account_passed and any(
+        event.reason_code in (NodeAccountMessages.MATCH.reason, NodeAccountMessages.SKIPPED.reason)
+        for event in events
+    )
     await settle_availability_errors(result, ok, events, last_context, checks, executor_info.uuid)
     last_event = events[-1]
     success = False if not ok else last_context.success

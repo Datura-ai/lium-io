@@ -1,11 +1,13 @@
+import asyncio
 import json
 import shlex
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import pytest
@@ -505,14 +507,19 @@ def test_a_dispatch_with_no_live_run_removes_the_stale_helper_then_hands_the_run
 
 
 def test_a_launch_marker_that_cannot_be_written_aborts_the_launch_and_reports_it(node: Path) -> None:
+    async def sleep_without_marker_delay(delay: float) -> None:
+        # The directory blocking the marker cannot disappear between polls.
+        await asyncio.sleep(0 if delay == 0.25 else delay)
+
     runs = node / "runs"
     _runner(node, f"open({str(runs)!r}, 'a').write('run\\n')\n")
     files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
     Path(str(files.spec)).mkdir()
-    with pytest.raises(RuntimeError):
-        _dispatch()
+    with patch.object(storage_operations, "asyncio", wraps=asyncio) as launch_asyncio:
+        launch_asyncio.sleep = sleep_without_marker_delay
+        with pytest.raises(RuntimeError):
+            _dispatch()
     storage_operations.report_launch_failure.assert_awaited_once()
-    import time
 
     time.sleep(0.5)
     assert not runs.exists() and _staged(node) == []
