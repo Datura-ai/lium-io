@@ -207,6 +207,7 @@ class JobResult(IncentiveFields):
     # True only when this cycle opened the shell with known_hosts pinned to executor_info.ssh_host_key,
     # so the node proved it holds that key. Results for nodes the cycle never reached stay False.
     ssh_host_key_verified: bool = False
+    node_account_passed: bool = Field(default=False, exclude=True)
 
     inspector_outcome: str = "SKIPPED"
 
