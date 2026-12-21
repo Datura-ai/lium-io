@@ -8752,7 +8752,7 @@ async def test_resolve_volume_sizing_fresh_caps_volume_at_ext4_file_limit(docker
 
 
 @pytest.mark.asyncio
-async def test_resolve_volume_sizing_storage_opt_unsupported_short_circuits(docker_service, monkeypatch):
+async def test_resolve_volume_sizing_storage_opt_unsupported_short_circuits(docker_service):
     # Arrange: backend signals the host can't enforce --storage-opt by sending
     # storage_limit_gb=None (mirrors calc_volume_storage_limit's (None, None)
     # return when executor.is_storage_limit_supported is False). The validator
@@ -8763,8 +8763,9 @@ async def test_resolve_volume_sizing_storage_opt_unsupported_short_circuits(dock
     payload = _make_sizing_payload(disk_share=0.5, volume_limit_gb=100, storage_limit_gb=None)
     ssh_client = Mock()
     ssh_client.run = AsyncMock()
-    probe = VolumeHostProbe("/var/lib/docker", None, [], True, docker_root_fs_type="ext2/ext3")
-    monkeypatch.setattr(docker_service, "_get_fs_available_bytes", AsyncMock(return_value=500 * 1024**3))
+    probe = VolumeHostProbe(
+        "/var/lib/docker", None, [], True, docker_root_fs_type="ext2/ext3", docker_root_free_bytes=500 * 1024**3
+    )
 
     # Act
     result = await docker_service.resolve_volume_sizing(ssh_client, payload, "tag", {}, host_probe=probe)
@@ -8778,32 +8779,43 @@ async def test_resolve_volume_sizing_storage_opt_unsupported_short_circuits(dock
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("fs_type", "with_probe", "free_gb", "expected_volume_gb", "expected_path"),
+    ("fs_type", "with_probe", "free_gb", "flatten_copy_gb", "expected_volume_gb", "expected_path"),
     [
-        ("ext2/ext3", True, 500, 100, "storage_opt_unsupported"),
-        ("xfs", True, 500, 100, "storage_opt_unsupported"),
+        ("ext2/ext3", True, 500, None, 100, "storage_opt_unsupported"),
+        ("xfs", True, 500, None, 100, "storage_opt_unsupported"),
         # DAH-7683: btrfs shuts down the volume's filesystem on a full host disk, ZFS refuses its direct I/O
-        ("btrfs", True, 500, None, "storage_opt_unsupported_folder_volume"),
-        ("zfs", True, 500, None, "storage_opt_unsupported_folder_volume"),
-        ("", True, 500, None, "storage_opt_unsupported_folder_volume"),
-        ("ext2/ext3", False, 500, None, "storage_opt_unsupported_folder_volume"),
+        ("btrfs", True, 500, None, None, "storage_opt_unsupported_folder_volume"),
+        ("zfs", True, 500, None, None, "storage_opt_unsupported_folder_volume"),
+        ("", True, 500, None, None, "storage_opt_unsupported_folder_volume"),
+        ("ext2/ext3", False, 500, None, None, "storage_opt_unsupported_folder_volume"),
         # the whole volume file is written at the create: it must fit beside the system reserve after the pull
-        ("ext2/ext3", True, 120, 100, "storage_opt_unsupported"),
-        ("ext2/ext3", True, 119, None, "storage_opt_unsupported_folder_volume"),
-        ("ext2/ext3", True, None, None, "storage_opt_unsupported_folder_volume"),  # the free disk is not readable
+        ("ext2/ext3", True, 120, None, 100, "storage_opt_unsupported"),
+        ("ext2/ext3", True, 119, None, None, "storage_opt_unsupported_folder_volume"),
+        ("ext2/ext3", True, None, None, None, "storage_opt_unsupported_folder_volume"),  # the free disk is not read
+        # and beside the one-layer copy of a many-layer image on Sysbox
+        ("ext2/ext3", True, 160, 40, 100, "storage_opt_unsupported"),
+        ("ext2/ext3", True, 159, 40, None, "storage_opt_unsupported_folder_volume"),
     ],
 )
 async def test_a_sized_volume_beside_an_uncapped_container_needs_an_ext4_or_xfs_docker_disk_with_room(
-    docker_service, monkeypatch, fs_type, with_probe, free_gb, expected_volume_gb, expected_path
+    docker_service, fs_type, with_probe, free_gb, flatten_copy_gb, expected_volume_gb, expected_path
 ):
     payload = _make_sizing_payload(disk_share=1.0, volume_limit_gb=100, storage_limit_gb=None)
-    probe = VolumeHostProbe("/var/lib/docker", None, [], True, docker_root_fs_type=fs_type) if with_probe else None
-    read_free_bytes = (
-        AsyncMock(side_effect=RuntimeError("df failed")) if free_gb is None else AsyncMock(return_value=free_gb * 1024**3)
+    free_bytes = None if free_gb is None else free_gb * 1024**3
+    probe = (
+        VolumeHostProbe("/var/lib/docker", None, [], True, docker_root_fs_type=fs_type, docker_root_free_bytes=free_bytes)
+        if with_probe
+        else None
     )
-    monkeypatch.setattr(docker_service, "_get_fs_available_bytes", read_free_bytes)
 
-    result = await docker_service.resolve_volume_sizing(Mock(), payload, "tag", {}, host_probe=probe)
+    result = await docker_service.resolve_volume_sizing(
+        Mock(),
+        payload,
+        "tag",
+        {},
+        host_probe=probe,
+        flatten_copy_bytes=None if flatten_copy_gb is None else flatten_copy_gb * 1024**3,
+    )
 
     assert (result.volume_limit_gb, result.storage_limit_gb, result.path) == (expected_volume_gb, None, expected_path)
 

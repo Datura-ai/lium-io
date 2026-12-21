@@ -955,6 +955,7 @@ class VolumeHostProbe:
     loopback_plugin_installed: bool = False  # said true or false (installed, maybe disabled)
     root_error: str = ""  # why `docker info` gave no root, when docker_root_dir is ""
     docker_root_fs_type: str = ""  # `stat -f -c %T` of the root ("ext2/ext3", "xfs", "btrfs", ...), "" when unknown
+    docker_root_free_bytes: int | None = None  # free disk of that filesystem, None when unknown
 
 
 # DAH-7683: a loop volume needs this under it. On btrfs a full host disk shuts down the volume's filesystem;
@@ -962,6 +963,20 @@ class VolumeHostProbe:
 _LOOP_VOLUME_DOCKER_ROOT_FS_TYPES = ("ext2/ext3", "xfs")
 # Free disk that stays beside a preallocated volume: the backend's own system reserve in calc_volume_storage_limit.
 _FREE_GB_BESIDE_PREALLOCATED_VOLUME = 20
+
+
+def docker_disk_takes_preallocated_loop_volume(
+    host_probe: VolumeHostProbe | None, volume_limit_gb: int, flatten_copy_bytes: int | None
+) -> bool:
+    """DAH-7683: True when the Docker root is on ext4 or XFS and has room for the whole volume file beside the system
+    reserve and the one-layer copy that a many-layer image on Sysbox needs (`flatten_copy_bytes`). The backend sized
+    the volume before the image pull; the probe reads the disk after it."""
+    if host_probe is None or host_probe.docker_root_fs_type not in _LOOP_VOLUME_DOCKER_ROOT_FS_TYPES:
+        return False
+    if host_probe.docker_root_free_bytes is None:
+        return False
+    needed_bytes = (volume_limit_gb + _FREE_GB_BESIDE_PREALLOCATED_VOLUME) * 1024**3 + (flatten_copy_bytes or 0)
+    return host_probe.docker_root_free_bytes >= needed_bytes
 
 
 @dataclass
@@ -1128,7 +1143,7 @@ def _volume_host_probe_command(*, with_df: bool) -> str:
         "/usr/bin/docker volume ls --format 'VOL\\t{{.Name}}\\t{{.Driver}}'; "
         "printf 'VOLS\\t%s\\n' \"$?\"; "
         # the executor shares the host's PIDs: pid 1's root is the host's filesystem
-        "case \"$root\" in /*) printf 'ROOTFS\\t%s\\n' \"$(stat -f -c %T \"/proc/1/root$root\" 2>/dev/null)\" ;; esac; "
+        "case \"$root\" in /*) printf 'ROOTFS\\t%s\\n' \"$(stat -f -c '%T %a %S' \"/proc/1/root$root\" 2>/dev/null)\" ;; esac; "
         # the space keeps `$( (` from reading as arithmetic `$((`
         f"printf 'PLUGIN\\t%s\\n' \"$( {_current_loopback_plugin_state_command()})\""
     )
@@ -1142,6 +1157,7 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
     volume_ls_status: str | None = None
     plugin_state: str | None = None
     docker_root_fs_type = ""
+    docker_root_free_bytes: int | None = None
     # the echoed output is host-controlled: cap what reaches the log
     shown = stdout[:_PROBE_OUTPUT_LOG_CAP]
     # split on "\n" only: str.splitlines() would also split at the "\r" the DF record uses
@@ -1166,7 +1182,12 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
         elif tag == "PLUGIN":
             plugin_state = rest.strip()
         elif tag == "ROOTFS":
-            docker_root_fs_type = rest.strip()[:_PROBE_OUTPUT_LOG_CAP]
+            # "<type> <free blocks> <block size>"; the type of an unknown filesystem has a space in it
+            fs_type, _, block_size = rest.strip().rpartition(" ")
+            fs_type, _, free_blocks = fs_type.rpartition(" ")
+            if free_blocks.isdigit() and block_size.isdigit():
+                docker_root_fs_type = fs_type[:_PROBE_OUTPUT_LOG_CAP]
+                docker_root_free_bytes = int(free_blocks) * int(block_size)
     if docker_root_dir is None:
         raise Exception(f"volume host probe: no ROOT line in {shown!r}")
     # an empty root is an answer (docker info gave none, root_error says why): re-asking would cost its time again
@@ -1186,6 +1207,7 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
         loopback_plugin_installed=plugin_state in ("true", "false"),
         root_error=root_error,
         docker_root_fs_type=docker_root_fs_type,
+        docker_root_free_bytes=docker_root_free_bytes,
     )
 
 
@@ -10675,26 +10697,6 @@ class DockerService:
         )
         return volume_driver
 
-    async def _docker_disk_takes_preallocated_loop_volume(
-        self,
-        ssh_client: asyncssh.SSHClientConnection,
-        host_probe: VolumeHostProbe | None,
-        volume_limit_gb: int,
-        log_extra: dict,
-    ) -> bool:
-        """DAH-7683: True when the Docker root is on ext4 or XFS and, after the image pull, has room for the whole
-        volume file beside the system reserve. The backend sized the volume before the pull."""
-        if host_probe is None or host_probe.docker_root_fs_type not in _LOOP_VOLUME_DOCKER_ROOT_FS_TYPES:
-            return False
-        try:
-            free_bytes = await self._get_fs_available_bytes(ssh_client, host_probe.docker_root_dir)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(_m("preallocated_volume_free_disk_unread", extra=get_extra_info({**log_extra, "error": str(exc)})))
-            return False
-        return free_bytes >= (volume_limit_gb + _FREE_GB_BESIDE_PREALLOCATED_VOLUME) * 1024**3
-
     async def _get_fs_available_bytes(
         self,
         ssh_client: asyncssh.SSHClientConnection,
@@ -10830,6 +10832,7 @@ class DockerService:
                     "vloopback_volumes": len(probe.vloopback_volume_names),
                     "loopback_plugin_enabled": probe.loopback_plugin_enabled,
                     "docker_root_fs_type": probe.docker_root_fs_type,
+                    "docker_root_free_bytes": probe.docker_root_free_bytes,
                     "probe_ms": now_ms() - started,
                 }),
             )
@@ -10884,9 +10887,7 @@ class DockerService:
             if (
                 payload.storage_limit_gb is None
                 and payload.volume_limit_gb
-                and not await self._docker_disk_takes_preallocated_loop_volume(
-                    ssh_client, host_probe, payload.volume_limit_gb, log_extra
-                )
+                and not docker_disk_takes_preallocated_loop_volume(host_probe, payload.volume_limit_gb, flatten_copy_bytes)
             ):
                 # DAH-7683: no loop volume on such a disk; the folder volume works as before the sized volume
                 return VolumeSizingResult(
@@ -13663,8 +13664,9 @@ class DockerService:
                             )
 
                     flatten_copy: int | None = None
+                    preallocates_beside_uncapped_container = payload.storage_limit_gb is None and bool(payload.volume_limit_gb)
                     if (
-                        measures_host
+                        (measures_host or preallocates_beside_uncapped_container)
                         and payload.is_sysbox
                         and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
                         # a full node's grant can take the whole disk; a split pod's share leaves the rest
