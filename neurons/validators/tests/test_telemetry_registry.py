@@ -1,5 +1,3 @@
-import hashlib
-import secrets
 import shutil
 import subprocess
 import time
@@ -25,6 +23,9 @@ from services.telemetry_registry import (
 from tests.test_incentive_flow import _run_sync_with_jobs
 
 pytest_plugins = ["fixtures.incentive_fixtures"]
+
+# Redis ACL digest for the literal "test" on the temporary Unix socket.
+TEST_ACL_HASH = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 
 
 def checked_node(key, *, executor=None, verified=True):
@@ -81,7 +82,7 @@ async def test_registry_failure_does_not_stop_validation(caplog):
     redis.acl_setuser.side_effect = TimeoutError("unavailable")
     registry = TelemetryRegistry(redis)
 
-    await registry.publish({}, hashlib.sha256(b"test").hexdigest())
+    await registry.publish({}, TEST_ACL_HASH)
 
     assert "telemetry registry" in caplog.text.lower()
 
@@ -111,18 +112,16 @@ def redis_socket(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_rotation_removal_and_scoped_reader_on_real_redis(redis_socket):
-    password = secrets.token_hex(24)
-    digest = hashlib.sha256(password.encode()).hexdigest()
     key = Ed25519PrivateKey.generate().public_key()
     replacement = Ed25519PrivateKey.generate().public_key()
     executor = uuid4()
     async with (
         Redis(unix_socket_path=redis_socket) as writer,
-        Redis(unix_socket_path=redis_socket, username=READER, password=password) as reader,
+        Redis(unix_socket_path=redis_socket, username=READER, password="test") as reader,
     ):
         registry = TelemetryRegistry(writer)
         resolver = TelemetryRegistry(reader)
-        await registry.publish({"miner": [checked_node(key, executor=executor)]}, digest)
+        await registry.publish({"miner": [checked_node(key, executor=executor)]}, TEST_ACL_HASH)
 
         assert 0 < await writer.ttl(REGISTRY) <= REGISTRY_TTL_SECONDS
         assert await resolver.lookup(key_id(key)) == (executor, key)
@@ -130,10 +129,12 @@ async def test_rotation_removal_and_scoped_reader_on_real_redis(redis_socket):
             await reader.hget("another-key", "field")
         with pytest.raises(NoPermissionError):
             await reader.hset(REGISTRY, "field", "value")
-        await registry.publish({"miner": [checked_node(replacement, executor=executor)]}, digest)
+        await registry.publish(
+            {"miner": [checked_node(replacement, executor=executor)]}, TEST_ACL_HASH
+        )
         assert await resolver.lookup(key_id(key)) is None
         assert await resolver.lookup(key_id(replacement)) == (executor, replacement)
-        await registry.publish({}, digest)
+        await registry.publish({}, TEST_ACL_HASH)
         assert await resolver.lookup(key_id(replacement)) is None
 
 
@@ -158,7 +159,7 @@ async def test_only_configured_live_wave_registers_its_verified_node(
     ).decode()
     node.ssh_host_key_verified = True
     mock_settings.DRY_RUN = dry_run
-    digest = hashlib.sha256(b"test").hexdigest() if configured else None
+    digest = TEST_ACL_HASH if configured else None
     monkeypatch.setattr(mock_settings, "TELEMETRY_READER_PASSWORD_HASH", digest)
     publish = AsyncMock()
     monkeypatch.setattr(TelemetryRegistry, "publish", publish)
