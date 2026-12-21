@@ -116,6 +116,9 @@ class IncentiveFields(BaseModel):
 
 class JobResult(IncentiveFields):
     spec: dict | None = None
+    # the GPU anchor refused the scraped set: specs are published as None (the backend keeps the stored node and its
+    # rentals, and no GPU sync runs on the refused set); `spec` stays the scrape for scoring and the checks that read it
+    specs_withheld: bool = False
     executor_info: ExecutorSSHInfo
     score: float
     job_score: float
