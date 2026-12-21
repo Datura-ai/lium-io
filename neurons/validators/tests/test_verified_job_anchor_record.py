@@ -20,6 +20,7 @@ from neurons.validators.src.services.task.messages import GpuAttestationIdentity
 from neurons.validators.src.services.task.pipeline import CheckResult, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 from neurons.validators.src.services.task.result_handler import ResultHandler
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.redis_service import (
     VERIFIED_JOB_COUNT_KEY,
     RedisService,
@@ -570,6 +571,35 @@ async def test_a_first_anchor_publishes_its_specs_only_when_the_anchor_can_take_
 
     assert anchor_uuids(await _record(service)) == (["gpu-005"] if published else [])
     assert (published_spec(result) is not None) is published
+
+
+@pytest.mark.asyncio
+async def test_a_failed_scrape_on_an_unanchored_node_still_publishes_its_spot_listing(context_factory):
+    """A scrape that returned nothing lists no cards, so there is no refused set to hold back: the report's other
+    fields (the Spot listing) still reach the platform."""
+    from services.machine_spec_publisher import published_spec
+
+    service = _redis_service()
+    service.publish = AsyncMock()
+    ctx = context_factory(
+        executor=default_executor().model_copy(update={"uuid": EXECUTOR}),
+        miner_hotkey="hk",
+        state=build_state(
+            specs=None,
+            rented_data=RentedExecutorsResponse(executors={}, spot_executor_ids=[EXECUTOR]),
+        ),
+    )
+
+    result = await ResultHandler(redis_service=service, dry_run=False).handle_result(
+        context=ctx,
+        miner_info=SimpleNamespace(miner_hotkey="hk", job_batch_id="batch-1"),
+        executor_info=ctx.executor,
+        verified_job_info={},
+        log_text="x",
+        success=False,
+    )
+
+    assert published_spec(result)["is_spot"] is True
 
 
 @pytest.mark.asyncio

@@ -198,9 +198,11 @@ class ResultHandler:
                 bool(context.gpu_reanchor)
                 and not (context.gpu_reanchor_identity_cleared and context.gpu_reanchor_hardware_cleared)
             )
-            # a first anchor: the anchor write's own test (an identity pass that read the cards, both verdicts positive)
+            # a first anchor: the anchor write's own test (an identity pass that read the cards, both verdicts positive);
+            # a failed scrape lists no cards, so it has no set to hold back and its other fields (Spot) still publish
             or (
-                not context.gpu_reanchor
+                bool(context.state.specs)
+                and not context.gpu_reanchor
                 and not ((verified_job_info or {}).get(GPU_ANCHOR_KEY) or "").strip()
                 and not (
                     context.gpu_anchor_holders_seen is not None
