@@ -22,7 +22,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from starlette.requests import ClientDisconnect
 
-from services.telemetry_registry import READER, TelemetryRegistry
+from services.telemetry_registry import READER, TelemetryRegistry, VerifiedHost
 
 LOGGER = "telemetry_receiver"
 # writes its message as the whole line: the shared JSON formatter imports the validator settings
@@ -45,6 +45,9 @@ LOGGED_READINGS = {
     "docker_info_ok": True,
 }
 
+# must outlast the measurement time window, or a repeated report would pass again
+REPLAY_RETENTION_SECONDS = 100
+
 
 class AcceptedReport(NamedTuple):
     measured_ms: int
@@ -59,8 +62,8 @@ def create_app() -> FastAPI:
         raise ValueError("expected Ed25519")
     fingerprint = key_id(public_key)
 
-    async def lookup(candidate: str) -> tuple[UUID, Ed25519PublicKey] | None:
-        return (executor, public_key) if candidate == fingerprint else None
+    async def lookup(candidate: str) -> VerifiedHost | None:
+        return VerifiedHost(executor, public_key) if candidate == fingerprint else None
 
     return receiver(lookup, min_interval=0)
 
@@ -88,7 +91,7 @@ def create_registered_app() -> FastAPI:
 
 
 def receiver(
-    lookup: Callable[[str], Awaitable[tuple[UUID, Ed25519PublicKey] | None]],
+    lookup: Callable[[str], Awaitable[VerifiedHost | None]],
     min_interval: float,
     lifespan=None,
 ) -> FastAPI:
@@ -97,7 +100,7 @@ def receiver(
     validate_origin(origin)
     app = FastAPI(openapi_url=None, redirect_slashes=False, lifespan=lifespan)
     last_reports: dict[UUID | str, AcceptedReport] = {}
-    next_cleanup = time.monotonic() + 100
+    next_cleanup = time.monotonic() + REPLAY_RETENTION_SECONDS
 
     def record_report(executor: UUID, fingerprint: str, measured: int) -> int:
         # A key can move to a new registration and a registration can rotate keys.
@@ -105,9 +108,11 @@ def receiver(
         received = time.monotonic()
         if received >= next_cleanup:
             last_reports = {
-                identity: entry for identity, entry in last_reports.items() if received - entry.received < 100
+                identity: entry
+                for identity, entry in last_reports.items()
+                if received - entry.received < REPLAY_RETENTION_SECONDS
             }
-            next_cleanup = received + 100
+            next_cleanup = received + REPLAY_RETENTION_SECONDS
         for identity in (executor, fingerprint):
             previous = last_reports.get(identity)
             if previous and measured <= previous.measured_ms:
@@ -166,19 +171,19 @@ def receiver(
             return finish(401)
         try:
             async with asyncio.timeout(1):
-                binding = await lookup(fingerprint)
+                verified_host = await lookup(fingerprint)
         except (RedisError, TimeoutError, ValueError, UnsupportedAlgorithm):
             return finish(503)
-        if binding is None:
+        if verified_host is None:
             return finish(401)
-        executor, public_key = binding
+        executor = verified_host.executor
         try:
             async with asyncio.timeout(5):
                 async for chunk in request.stream():
                     if len(raw) + len(chunk) > MAX_BYTES:
                         return finish(413)
                     raw.extend(chunk)
-            public_key.verify(signature_bytes, signing_bytes(origin, bytes(raw)))
+            verified_host.public_key.verify(signature_bytes, signing_bytes(origin, bytes(raw)))
             verified = True
             report = Report.model_validate_json(raw)
         except ValidationError:

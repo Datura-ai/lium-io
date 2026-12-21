@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -16,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from datura.telemetry import MAX_BYTES, REPORT_PATH, key_id, signing_bytes
 from redis.exceptions import ConnectionError as RedisConnectionError
-from telemetry_receiver import create_app, create_registered_app
+from telemetry_receiver import REPLAY_RETENTION_SECONDS, create_app, create_registered_app
 
 from services.telemetry_registry import REGISTRY
 
@@ -199,6 +200,23 @@ def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body
         ).status_code
         == 204
     )
+
+
+def test_repeated_report_is_rejected_until_retention_ends(receiver, monkeypatch):
+    base, key, _ = receiver
+    accepted_at = time.monotonic()
+    clock = SimpleNamespace(now=accepted_at)
+    monkeypatch.setattr(
+        "telemetry_receiver.time",
+        SimpleNamespace(monotonic=lambda: clock.now, time_ns=time.time_ns),
+    )
+    measured = time.time_ns() // 1_000_000
+    assert submit(base, key, measured) == 204
+
+    clock.now = accepted_at + REPLAY_RETENTION_SECONDS - 1
+    assert submit(base, key, measured) == 409
+    clock.now = accepted_at + REPLAY_RETENTION_SECONDS
+    assert submit(base, key, measured) == 204
 
 
 def test_limits_and_route(receiver):

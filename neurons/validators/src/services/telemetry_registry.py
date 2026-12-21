@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -20,6 +20,11 @@ logger = logging.getLogger(__name__)
 REGISTRY = "telemetry:verified-hosts"
 READER = "liumd-telemetry-reader"
 REGISTRY_TTL_SECONDS = 3600
+
+
+class VerifiedHost(NamedTuple):
+    executor: UUID
+    public_key: Ed25519PublicKey
 
 
 def verified_bindings(
@@ -99,7 +104,7 @@ class TelemetryRegistry:
         except Exception as error:
             logger.error("Could not publish telemetry registry (%s)", type(error).__name__)
 
-    async def lookup(self, fingerprint: str) -> tuple[UUID, Ed25519PublicKey] | None:
+    async def lookup(self, fingerprint: str) -> VerifiedHost | None:
         # The request supplies only a fingerprint. The validator supplies both identity and key.
         binding = await self.redis.hget(REGISTRY, fingerprint)
         if not binding:
@@ -108,4 +113,4 @@ class TelemetryRegistry:
         key = load_ssh_public_key(public)
         if not isinstance(key, Ed25519PublicKey) or key_id(key) != fingerprint:
             raise ValueError("Invalid telemetry registry entry")
-        return UUID(executor.decode()), key
+        return VerifiedHost(UUID(executor.decode()), key)
