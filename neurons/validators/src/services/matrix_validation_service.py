@@ -136,7 +136,8 @@ class DMCompVerifyWrapper:
         """
         if not getattr(self, "_has_sealed", False) or not sealed_hex:
             return ""
-        result_ptr = self._lib.unsealResult(verifier_ptr, sealed_hex.encode('utf-8'))
+        # executor-controlled: a string that cannot encode must fail authentication, not raise
+        result_ptr = self._lib.unsealResult(verifier_ptr, sealed_hex.encode('utf-8', 'replace'))
         if result_ptr:
             value = c_char_p(result_ptr).value
             return value.decode('utf-8') if value else ""

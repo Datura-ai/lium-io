@@ -734,3 +734,9 @@ async def test_local_card_fault_in_shadow_does_not_change_primary(svc, monkeypat
     monkeypatch.setattr(svc, "evaluate_matmul_output", MagicMock(return_value=mvs.ValidationResult(success=True)))
     result = await svc.validate_gpu_model_and_process_job(_ssh(2), _executor(), {}, _spec(2))
     assert result.success and not result.validator_local_error
+
+
+def test_a_sealed_blob_that_cannot_encode_fails_authentication_instead_of_raising():
+    wrapper = mvs.DMCompVerifyWrapper.__new__(mvs.DMCompVerifyWrapper)
+    wrapper._has_sealed, wrapper._lib = True, MagicMock(**{"unsealResult.return_value": None})
+    assert wrapper.unsealResult(None, json.loads('"\\ud800"')) == ""
