@@ -22,6 +22,7 @@ from ..messages import ContainerDownloadSpeedMessages as Msg
 from ..messages import container_network_remediation, render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
+from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
 
@@ -541,14 +542,17 @@ class ContainerDownloadSpeedCheck:
         await self._save(ctx, key, state)
         return self._verdict(ctx, state, probed=True)
 
-    async def _measure(self, ctx: Context) -> tuple[list[EndpointReading], dict[str, Any]]:
+    async def _measure(self, ctx: Context) -> tuple[list[EndpointReading], dict[str, Any] | None]:
+        # DAH-7387: the record-only path read only when the cycle has its seconds on top of the fetches; else the
+        # reading runs without it (path None), so it never delays the cycle's result
+        path_read = task_seconds_left(ctx) >= COMMAND_TIMEOUT_SECONDS + path_seconds()
         result = await ctx.runner.run(
-            download_speed_command(bool(ctx.state.sysbox_runtime), network_script()),
-            timeout=COMMAND_TIMEOUT_SECONDS + path_seconds(),
+            download_speed_command(bool(ctx.state.sysbox_runtime), network_script(path=path_read)),
+            timeout=COMMAND_TIMEOUT_SECONDS + (path_seconds() if path_read else 0),
             retryable=False,
         )
         readings = parse_download_speed(result.stdout or "")
-        path = parse_path(result.stdout or "")
+        path = parse_path(result.stdout or "") if path_read else None
         if result.error_type is not None or all(r.error == "no_output" for r in readings):
             detail = f"{result.error_type or 'exit ' + str(result.exit_code)}: {(result.error_message or result.stderr or '')}"
             return [

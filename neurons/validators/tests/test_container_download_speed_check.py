@@ -489,6 +489,15 @@ async def test_the_idle_check_runs_the_path_read_and_logs_it():
     assert logged["path"]["loss"][0]["loss_pct"] == 2.0 and logged["path"]["long_rtt_upload"]["mbps"] == 8.0
 
 
+@pytest.mark.parametrize("seconds_left, path_read", [(10_000, True), (1, False)])
+async def test_the_idle_path_read_runs_only_when_the_cycle_has_its_seconds_too(seconds_left, path_read):
+    with flags(), patch.object(module, "task_seconds_left", lambda ctx: seconds_left):
+        ctx, runner, _ = make_ctx(FAST + PATH_OUT)
+        readings, path = await ContainerDownloadSpeedCheck()._measure(ctx)
+    assert ("ping -q -c 50" in runner.commands[0]) is path_read
+    assert (path is not None) is path_read and readings
+
+
 def test_the_upload_posts_the_capped_body_to_the_speed_test_sink():
     cmd = download_speed_command(True)
     assert "--post-file=/tmp/u" in cmd and "https://speed.cloudflare.com/__up" in cmd
