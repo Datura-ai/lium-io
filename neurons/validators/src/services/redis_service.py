@@ -561,6 +561,18 @@ def _current_dispatch(order: list[list]) -> str:
     return order[-1][0] if order else ""
 
 
+def _kept_failure(raw: str | bytes) -> dict | None:
+    """a kept host-fault failure entry, or None when it is not one ({"at": seconds, "responses": [str, ...]})"""
+    try:
+        entry = json.loads(raw)
+        at, responses = float(entry["at"]), entry["responses"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(responses, list) or not all(isinstance(r, str) for r in responses):
+        return None
+    return {"at": at, "responses": responses}
+
+
 def _saved_command_id(saved: str) -> str:
     """the command_id of a saved ContainerCreated report; "" when unreadable (never resent anyway)"""
     try:
@@ -1330,32 +1342,39 @@ class RedisService:
 
     async def saved_command_failures(self, command_id: str, max_age_seconds: float) -> list[str]:
         raw = await self.hget(HOST_FAULT_FAILURES_KEY, command_id)
-        if not raw:
+        entry = _kept_failure(raw) if raw else None
+        if entry is None:
             return []
-        entry = json.loads(raw)
         return entry["responses"] if time.time() - entry["at"] <= max_age_seconds else []
 
     async def recent_host_fault_failures(self, max_age_seconds: float) -> list[str]:
-        """The kept replies younger than `max_age_seconds`, oldest command first; older ones are dropped."""
+        """The kept replies younger than `max_age_seconds`, oldest command first; older ones are dropped, and so is
+        an unreadable one: left in place it would fail every read and hold back every valid one with it."""
         kept, now = [], time.time()
         for command_id, raw in (await self.hgetall(HOST_FAULT_FAILURES_KEY)).items():
-            entry = json.loads(raw)
-            if now - entry["at"] > max_age_seconds:
+            entry = _kept_failure(raw)
+            if entry is None:
+                logger.error(_m("Dropping an unreadable kept host-fault create failure", extra={"command_id": str(command_id)}))
+                await self.hdel(HOST_FAULT_FAILURES_KEY, command_id)
+            elif now - entry["at"] > max_age_seconds:
                 await self.hdel(HOST_FAULT_FAILURES_KEY, command_id)
             else:
                 kept.append(entry)
         return [response for entry in sorted(kept, key=lambda e: e["at"]) for response in entry["responses"]]
 
     async def add_rented_pod(self, executor: ExecutorSSHInfo, pod_id: str, container_name: str, miner_hotkey: str = ""):
+        # The rental's identity goes on its own container: writing it on the entry would re-attribute the
+        # entry's other pods (and legacy containers that carry none) to this one's executor and miner.
+        container = {"name": container_name, "pod_id": pod_id, "executor_id": str(executor.uuid)}
+        if miner_hotkey:
+            container["miner_hotkey"] = miner_hotkey
         rented_machine = await self.get_rented_machine(executor)
         if not rented_machine:
-            rented_machine = {"owner_flag": False, "containers": [{"name": container_name, "pod_id": pod_id}]}
+            rented_machine = {"owner_flag": False, "containers": [container], "executor_id": container["executor_id"]}
+            if miner_hotkey:
+                rented_machine["miner_hotkey"] = miner_hotkey
         else:
-            rented_machine["containers"].append({"name": container_name, "pod_id": pod_id})
-        
-        rented_machine["executor_id"] = str(executor.uuid)
-        if miner_hotkey:
-            rented_machine["miner_hotkey"] = miner_hotkey
+            rented_machine["containers"].append(container)
         await self.hset(RENTED_MACHINE_PREFIX, f"{executor.address}:{executor.port}", json.dumps(rented_machine))
 
     async def remove_rented_machine(self, executor: ExecutorSSHInfo, container_name: str | None = None):
@@ -1421,8 +1440,10 @@ class RedisService:
                 if not isinstance(container, dict):
                     continue
                 if container.get("pod_id") and str(container.get("name", "")).strip():
+                    # a container's own identity (add_rented_pod) wins; the entry's is only for ones that carry none
+                    source = container if "executor_id" in container else machine
                     locations.setdefault(container["pod_id"], set()).add(
-                        (str(machine.get("miner_hotkey") or ""), str(machine.get("executor_id") or ""))
+                        (str(source.get("miner_hotkey") or ""), str(source.get("executor_id") or ""))
                     )
         return locations
 
@@ -1635,11 +1656,20 @@ class RedisService:
                         saved_id = _saved_command_id(saved) if saved else ""
                         if saved and (not command or not saved_id or command == saved_id):
                             retire.hdel(UNACKED_CONTAINER_CREATED_KEY, pod)
-                        if command or saved_id:
-                            retire.hdel(
-                                INFLIGHT_BACKEND_CREATES_KEY,
-                                _inflight_create_field(pod, f"reboot:{command or saved_id}"),
-                            )
+                        if command:
+                            reboot_ids = {command}
+                        else:
+                            # an id-less receipt answers the pod's create as a whole and clears every pending mark
+                            # of the pod above, so every reboot record of the pod goes with them, not only the one
+                            # a saved success names (it may be gone or carry no id)
+                            prefix = _inflight_create_field(pod, "reboot:")
+                            fields = [
+                                f.decode() if isinstance(f, bytes) else f
+                                for f in await pipe.hkeys(INFLIGHT_BACKEND_CREATES_KEY)
+                            ]
+                            reboot_ids = {saved_id} | {f.removeprefix(prefix) for f in fields if f.startswith(prefix)}
+                        for reboot_id in sorted(reboot_ids - {""}):
+                            retire.hdel(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod, f"reboot:{reboot_id}"))
                     pipe.multi()
                     for write in retire.ops:
                         getattr(pipe, write.command)(*write.args, **write.kwargs)

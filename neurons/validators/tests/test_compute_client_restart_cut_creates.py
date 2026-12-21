@@ -2635,6 +2635,60 @@ async def test_removing_a_sibling_keeps_the_rented_executor_key():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("sibling_hotkey", "sibling_executor"), [("other-hk", "exec-1"), ("miner-hk", "exec-2"), ("other-hk", "exec-2")])
+async def test_a_sibling_rental_never_re_attributes_a_finished_create(sibling_hotkey, sibling_executor):
+    service = _redis_service()
+    await service.add_rented_pod(MagicMock(address="1.2.3.4", port=22, uuid="exec-1"), "pod-1", "pod_pod-1", "miner-hk")
+    await service.add_rented_pod(
+        MagicMock(address="1.2.3.4", port=22, uuid=sibling_executor), "pod-2", "pod_pod-2", sibling_hotkey
+    )
+    await service.add_inflight_backend_create(
+        "pod-1", "miner-hk", "exec-1", WorkloadKind.CUSTOMER_RENTAL, resume_on_restart=True
+    )
+    client = _client(service)
+
+    await client.fail_creates_cut_off_by_restart()
+
+    assert (await service.rented_pod_executors())["pod-1"] == {("miner-hk", "exec-1")}
+    assert client.resumed_creates_report.pod_ids == []
+    assert "pod-1" not in client.resume_by_pod_id
+    assert await service.inflight_backend_creates() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_without_a_command_id_retires_every_reboot_record_of_the_pod():
+    service = _redis_service()
+    for pod_id, create_id in [("pod-1", "reboot:cmd-1"), ("pod-1", "reboot:cmd-2"), ("pod-10", "reboot:cmd-3")]:
+        await service.add_inflight_backend_create(pod_id, "miner-hk", "exec-1", WorkloadKind.CUSTOMER_RENTAL, create_id)
+
+    await service.remove_pending_pod("miner-hk", "exec-1", "pod-1", created=True)
+
+    assert not await service.accepted_reboot("pod-1", "cmd-1")
+    assert not await service.accepted_reboot("pod-1", "cmd-2")
+    assert await service.accepted_reboot("pod-10", "cmd-3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["not json", json.dumps({"responses": ["x"]}), json.dumps({"at": 1, "responses": "x"})])
+async def test_an_unreadable_kept_failure_never_holds_back_a_valid_one(bad):
+    service = _redis_service()
+    client = _client(service)
+    client.lock = asyncio.Lock()
+    failure = FailedContainerRequest(
+        pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", command_id="cmd-g1",
+        msg="kept", error_code=FailedContainerErrorCodes.ExecutorUnreachable,
+    )
+    await service.hset(redis_service_module.HOST_FAULT_FAILURES_KEY, "cmd-bad", bad)
+    await service.keep_host_fault_failure(failure.command_id, [failure.model_dump_json()])
+
+    await client._resend_host_fault_failures(set())
+
+    assert client.message_queue == [failure]
+    assert await service.saved_command_failures("cmd-bad", 3600) == []
+    assert list(await service.hgetall(redis_service_module.HOST_FAULT_FAILURES_KEY)) == ["cmd-g1"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("saved_command", ["cmd-1", "older"])
 async def test_reboot_success_after_startup_wipes_pending_mark(saved_command):
     service = _redis_service()
