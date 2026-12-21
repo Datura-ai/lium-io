@@ -80,6 +80,7 @@ from datura.rental_egress import (  # noqa: F401
 from datura import rental_egress
 from datura.rental_egress import error_of as _error
 from services.executor_api_client import ExecutorApiClient, applies_rental_egress
+from services.redis_service import REDIS_POOL_WAIT_TIMEOUT_SECONDS
 from services.rental_docker_sdk import POD_NETWORK_LABEL, parse_host_ipv4_networks
 
 from core.config import settings
@@ -103,8 +104,11 @@ BUDGET_MARGIN_SECONDS = 30
 # unreadable (or whose write failed) lose its hold on the next restart. A node that is never checked again keeps one
 # small key.
 _MISSING_REDIS_PREFIX = "rental_egress_missing"
-# each Redis call, inside the guard's own budget: the pool's own wait for a connection is far longer than a cycle
+# each Redis write, inside the guard's own budget: a write that misses is made again by the next check
 _REDIS_TIMEOUT_SECONDS = 5
+# the read of the stored miss waits as long as the pool does: a wave's burst queues there for a connection, and a read
+# cut sooner ends the node's whole run
+_REDIS_READ_TIMEOUT_SECONDS = REDIS_POOL_WAIT_TIMEOUT_SECONDS
 
 
 def _missing_redis_key(key: tuple) -> str:
@@ -172,9 +176,9 @@ class RentalEgressGuardCheck:
         )
 
     @staticmethod
-    def _redis_timeout(ctx: Context) -> asyncio.Timeout:
+    def _redis_timeout(ctx: Context, seconds: float) -> asyncio.Timeout:
         # at least 1 s: a check near the task's deadline still reads the stored miss rather than run without it
-        return asyncio.timeout(max(1, min(_REDIS_TIMEOUT_SECONDS, task_seconds_left(ctx) - BUDGET_MARGIN_SECONDS)))
+        return asyncio.timeout(max(1, min(seconds, task_seconds_left(ctx) - BUDGET_MARGIN_SECONDS)))
 
     async def _restore_miss(self, ctx: Context, key: tuple) -> None:
         """The stored miss, read on every check: one confirmed before a validator restart, or by a refused create in
@@ -182,7 +186,7 @@ class RentalEgressGuardCheck:
         which withholds the cycle's availability: the stored miss may be there, so the cycle never sends a list without
         it. With a miss held here, that one is reported."""
         try:
-            async with self._redis_timeout(ctx):
+            async with self._redis_timeout(ctx, _REDIS_READ_TIMEOUT_SECONDS):
                 stored = await ctx.services.redis.get(_missing_redis_key(key))
         except Exception as exc:  # noqa: BLE001 - whatever left it unread, the stored miss is not known
             if key in self._missing:
@@ -195,7 +199,7 @@ class RentalEgressGuardCheck:
     async def _persist_miss(self, ctx: Context, key: tuple, read: dict) -> None:
         """Written on every check that ends with the miss held, so a write that failed is made by the next check."""
         try:
-            async with self._redis_timeout(ctx):
+            async with self._redis_timeout(ctx, _REDIS_TIMEOUT_SECONDS):
                 await ctx.services.redis.set(_missing_redis_key(key), json.dumps(read))
         except Exception as exc:  # noqa: BLE001 - held in memory still; the next check writes it again
             logger.warning(_m("Rental egress guard: held miss not written to Redis", extra={"error": repr(exc)[:300]}))
@@ -203,7 +207,7 @@ class RentalEgressGuardCheck:
     async def _clear_miss(self, ctx: Context, key: tuple) -> None:
         self._missing.pop(key, None)
         try:
-            async with self._redis_timeout(ctx):
+            async with self._redis_timeout(ctx, _REDIS_TIMEOUT_SECONDS):
                 await ctx.services.redis.delete(_missing_redis_key(key))
         except Exception as exc:  # noqa: BLE001 - a stale entry is read again and cleared by the next definite read
             logger.warning(_m("Rental egress guard: held miss not cleared in Redis", extra={"error": repr(exc)[:300]}))
