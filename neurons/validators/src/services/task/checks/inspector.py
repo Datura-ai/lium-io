@@ -48,6 +48,8 @@ _MAX_POD_LOOKUPS = 20
 _OWNERSHIP_DECISION_SECONDS = 30
 _LATER_CHECKS_RESERVE_SECONDS = 180
 _MIN_OWNERSHIP_DECISION_SECONDS = 1
+# a reconnect after a stalled read ends this long before the task is cancelled, so the run's result is kept
+_RECONNECT_RESULT_MARGIN_SECONDS = 5
 
 
 class InspectorRentedCheck:
@@ -150,15 +152,15 @@ class InspectorRentedCheck:
         try:
             off_platform_names = await _off_platform_names(ctx, names, rented_pods)
         except SshSessionMayStillBeTakenError as exc:
-            off_platform_names, transport_error, session = await _off_platform_names_on_fresh_session(
-                ctx, names, rented_pods, exc
-            )
+            off_platform_names = set()
+            transport_error, session = await _fresh_session_after_stall(ctx, exc)
         verdict = build_verdict(
             report,
             findings,
             rented_pod_ids=rented_pod_ids,
             sensor_attested=sensor_attested,
             off_platform_names=off_platform_names,
+            rented_container_ids={p.container_id: p.pod_id for p in rented_pods if p.container_id},
         )
         if verdict.provider_origin:
             # a finding seen while the canary failed or the collector was down or just started
@@ -362,28 +364,23 @@ async def _off_platform_names(ctx: Context, names: set[str], rented_pods: list[R
         return set()
 
 
-async def _off_platform_names_on_fresh_session(
-    ctx: Context, names: set[str], rented_pods: list[RentedPod], stalled: Exception
-) -> tuple[set[str], str | None, dict[str, Any]]:
+async def _fresh_session_after_stall(ctx: Context, stalled: Exception) -> tuple[str | None, dict[str, Any]]:
     """A presence read stalled with its channel maybe still open, so this connection (MaxSessions=1) may refuse every
-    later channel. The stuck connection is closed and the decision read once more on a fresh one, which the checks
-    after this one use too. Only a reconnect or re-read that fails as well is the transport failure the run ends on.
-    Returns the names, the transport error (None when the re-read answered) and the session updates."""
-    from services.docker_service import SshSessionMayStillBeTakenError
-
-    if ctx.reconnect is None:
-        return set(), str(stalled), {}
+    later channel. The stuck connection is closed and the checks after this one run on a fresh one. The optional
+    decision is not read again there: a second stall could take that session too, so the findings stay provider
+    findings, as for any unclear answer. Only a reconnect that fails, or finds no task time left, ends the run, and
+    then on a closed connection, so no later step waits on the stuck channel.
+    Returns the transport error (None once reconnected) and the session updates."""
     ctx.ssh.close()
+    if ctx.reconnect is None:
+        return str(stalled), {}
     try:
-        fresh = await ctx.reconnect()
-    except (asyncssh.Error, OSError) as exc:
-        return set(), f"{stalled}; reconnect failed: {type(exc).__name__}", {}
-    session = {"ssh": fresh, "runner": SSHCommandRunner(fresh, max_retries=1)}
-    logger.warning(_m("INSPECTOR_OWNERSHIP_READ_ON_FRESH_SESSION", extra=get_extra_info(ctx.default_extra)))
-    try:
-        return await _off_platform_names(ctx.model_copy(update=session), names, rented_pods), None, session
-    except SshSessionMayStillBeTakenError as exc:
-        return set(), str(exc), session
+        async with asyncio.timeout(task_seconds_left(ctx) - _RECONNECT_RESULT_MARGIN_SECONDS):
+            fresh = await ctx.reconnect()
+    except (asyncssh.Error, OSError) as exc:  # TimeoutError is an OSError
+        return f"{stalled}; reconnect failed: {type(exc).__name__}", {}
+    logger.warning(_m("INSPECTOR_OWNERSHIP_READ_STALLED_FRESH_SESSION", extra=get_extra_info(ctx.default_extra)))
+    return None, {"ssh": fresh, "runner": SSHCommandRunner(fresh, max_retries=1)}
 
 
 async def _never_lium_pods(ctx: Context, names: set[str]) -> set[str]:

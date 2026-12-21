@@ -372,10 +372,11 @@ def _off_platform_case(
     probe_ids: tuple[str, ...] = (),
     redis_failing: bool = False,
     container_id: str | None = RENTED_CONTAINER_ID,
+    command: str = "docker run alpine",
 ):
     report = {
         **_healthy_report(),
-        "findings": [{"kind": "DockerRun", "host": True, "container": container, "command": "docker run alpine"}],
+        "findings": [{"kind": "DockerRun", "host": True, "container": container, "command": command}],
         "summary": {"findings": 1},
     }
     redis = FakeRedis(failing=redis_failing)
@@ -557,6 +558,7 @@ async def test_the_ownership_decision_ends_within_the_task_budget_and_keeps_the_
 async def test_an_unconfirmed_ssh_session_stops_later_checks_and_keeps_the_finding(context_factory, monkeypatch, stalled):
     ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", presence="stalled")
     monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.5)
+    ctx.ssh.close = MagicMock()
     process = ctx.ssh.create_process.return_value
     opened = asyncio.Event()
     closed = asyncio.Event()
@@ -579,35 +581,78 @@ async def test_an_unconfirmed_ssh_session_stops_later_checks_and_keeps_the_findi
     assert result.extra_events[0].reason_code == Msg.MALICIOUS_FINDINGS.reason
     assert result.updates["state"].inspector_event["outcome"] == "MALICIOUS"
     process.close.assert_called_once()
+    # the steps that still run after a fatal result never wait on the stuck channel
+    ctx.ssh.close.assert_called_once()
+    assert "ssh" not in result.updates
     services.backend.get_pod_existed_on_executor.assert_not_awaited()
 
 
-@pytest.mark.parametrize("reconnect", ["answers", "refused"])
+@pytest.mark.parametrize("fresh_presence", ["present", "stalled"])
 @pytest.mark.asyncio
-async def test_an_unconfirmed_ssh_session_is_read_again_on_a_fresh_connection(context_factory, monkeypatch, reconnect):
+async def test_after_an_unconfirmed_ssh_session_the_checks_go_on_on_a_fresh_connection(
+    context_factory, monkeypatch, fresh_presence
+):
     ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", presence="stalled")
     monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.5)
     ctx.ssh.create_process.return_value.wait_closed.side_effect = _never_answers
     ctx.ssh.close = MagicMock()
-    fresh = _ssh("present")
-    ctx = ctx.model_copy(
-        update={"reconnect": AsyncMock(return_value=fresh, side_effect=None if reconnect == "answers" else OSError())}
-    )
+    # a fresh connection whose read would stall too must not end the run before the rented node is scored
+    fresh = _ssh(fresh_presence)
+    fresh.create_process.return_value.wait_closed.side_effect = _never_answers
+    ctx = ctx.model_copy(update={"reconnect": AsyncMock(return_value=fresh)})
 
-    result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=4)
+    result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=6)
 
     ctx.ssh.close.assert_called_once()
     ctx.reconnect.assert_awaited_once()
-    if reconnect == "answers":
-        # the decision is read on the new connection and the checks after this one run on it
-        assert result.passed and result.event.reason_code == Msg.CLEAN.reason
-        assert result.event.what_we_saw["verdict"]["off_platform_containers"] == [f"pod_{NEVER_A_POD}"]
-        assert result.updates["ssh"] is fresh and result.updates["runner"].ssh is fresh
-    else:
-        assert not result.passed and result.fatal
-        assert result.event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
-        assert result.extra_events[0].reason_code == Msg.MALICIOUS_FINDINGS.reason
-        assert "ssh" not in result.updates
+    # the optional decision is not read again, so the finding stays a provider finding
+    assert result.passed and not result.fatal
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == []
+    assert result.updates["ssh"] is fresh and result.updates["runner"].ssh is fresh
+    fresh.create_process.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reconnect", ["refused", "never-answers"])
+@pytest.mark.asyncio
+async def test_a_failed_or_stalled_reconnect_ends_the_run_within_the_task_budget(context_factory, monkeypatch, reconnect):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", presence="stalled")
+    monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.5)
+    monkeypatch.setattr(
+        inspector_check, "task_seconds_left", lambda _ctx: inspector_check._LATER_CHECKS_RESERVE_SECONDS + 1.5
+    )
+    # the reconnect gets about half a second of the task's time here
+    monkeypatch.setattr(
+        inspector_check, "_RECONNECT_RESULT_MARGIN_SECONDS", inspector_check._LATER_CHECKS_RESERVE_SECONDS + 1.0,
+        raising=False,
+    )
+    ctx.ssh.create_process.return_value.wait_closed.side_effect = _never_answers
+    ctx.ssh.close = MagicMock()
+    ctx = ctx.model_copy(
+        update={"reconnect": AsyncMock(side_effect=OSError() if reconnect == "refused" else _never_answers)}
+    )
+
+    result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=6)
+
+    ctx.reconnect.assert_awaited_once()
+    ctx.ssh.close.assert_called_once()
+    assert not result.passed and result.fatal
+    assert result.event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
+    assert result.extra_events[0].reason_code == Msg.MALICIOUS_FINDINGS.reason
+    assert "ssh" not in result.updates
+
+
+@pytest.mark.asyncio
+async def test_a_command_on_a_rented_pods_raw_container_id_keeps_the_finding_on_that_pod(context_factory):
+    ctx, _ = _off_platform_case(
+        context_factory, f"pod_{NEVER_A_POD}", command=f"docker cp {RENTED_CONTAINER_ID}:/root/x /tmp/x"
+    )
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    verdict = result.event.what_we_saw["verdict"]
+    assert (verdict["affected_pod_ids"], verdict["off_platform_containers"]) == (["pod-1"], [])
 
 
 @pytest.mark.asyncio

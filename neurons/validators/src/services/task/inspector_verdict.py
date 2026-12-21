@@ -290,16 +290,27 @@ def _named_resource(finding: dict[str, Any]) -> str | None:
     return None
 
 
-def _touches_a_rented_pod(finding: dict[str, Any], rented: set[str]) -> bool:
+def _pods_by_container_id_in_command(finding: dict[str, Any], container_ids: dict[str, str]) -> set[str]:
+    """The rented pods whose recorded container ID appears in the command, in full or as Docker's 12-character
+    short form (`docker cp <id>:/x …`)."""
+    command = finding.get("command")
+    if not isinstance(command, str):
+        return set()
+    return {pod_id for container_id, pod_id in container_ids.items() if container_id and container_id[:12] in command}
+
+
+def _touches_a_rented_pod(finding: dict[str, Any], rented: set[str], container_ids: dict[str, str]) -> bool:
     """One named container does not bound what an action reached: Docker's resolved name, a volume in its path, or
-    a rented pod's container or volume name anywhere in its command counts too. A name that merely contains one
-    (`pod_x` in `pod_x1`) also counts, which only ever keeps a finding a provider finding."""
+    a rented pod's container or volume name or container ID anywhere in its command counts too. A name that merely
+    contains one (`pod_x` in `pod_x1`) also counts, which only ever keeps a finding a provider finding."""
     docker = finding.get("docker")
     names = [finding.get("container"), docker.get("resolved_name") if isinstance(docker, dict) else None]
     command = finding.get("command")
     if isinstance(command, str):
         names.append(volume_name_from_path(command))
     if any(isinstance(name, str) and pod_id_of(name) in rented for name in names):
+        return True
+    if _pods_by_container_id_in_command(finding, container_ids):
         return True
     return isinstance(command, str) and any(
         f"{prefix}{pod_id}" in command for pod_id in rented for prefix in (POD_CONTAINER_PREFIX, VOLUME_CONTAINER_PREFIX)
@@ -357,17 +368,22 @@ def build_verdict(
     rented_pod_ids: list[str],
     sensor_attested: bool,
     off_platform_names: set[str] = frozenset(),
+    rented_container_ids: dict[str, str] | None = None,
 ) -> InspectorVerdict:
     """`off_platform_names`: pod-named containers the caller showed were never a Lium pod; a finding on
-    one is recorded apart and is not a provider finding."""
+    one is recorded apart and is not a provider finding. `rented_container_ids`: each rented pod's recorded
+    container ID mapped to its pod ID; a provider finding whose command carries one affects that pod."""
     provider: list[dict[str, Any]] = []
     platform: list[dict[str, Any]] = []
     off_platform: list[dict[str, Any]] = []
     rented = set(rented_pod_ids)
+    container_ids = rented_container_ids or {}
     for finding in findings:
         if is_platform_origin(finding):
             platform.append(finding)
-        elif _named_resource(finding) in off_platform_names and not _touches_a_rented_pod(finding, rented):
+        elif _named_resource(finding) in off_platform_names and not _touches_a_rented_pod(
+            finding, rented, container_ids
+        ):
             off_platform.append(finding)
         else:
             provider.append(finding)
@@ -376,6 +392,7 @@ def build_verdict(
     unmatched: set[str] = set()
     unnamed = 0
     for finding in provider:
+        affected |= _pods_by_container_id_in_command(finding, container_ids)
         name = _named_resource(finding)
         pod_id = pod_id_of(name) if name else None
         if name is None:

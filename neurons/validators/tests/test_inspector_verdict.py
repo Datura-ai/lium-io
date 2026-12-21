@@ -644,10 +644,31 @@ def test_an_off_platform_container_that_reaches_a_rented_pod_stays_a_provider_fi
     assert verdict.off_platform_findings == 0
 
 
+RENTED_CONTAINER_ID = "f00dfacecafe0123456789abcdef0123456789abcdef0123456789abcdef0123"
+
+
+@pytest.mark.parametrize("shown_id", [RENTED_CONTAINER_ID, RENTED_CONTAINER_ID[:12]], ids=["full-id", "short-id"])
+def test_an_off_platform_container_copying_from_a_rented_pods_raw_container_id_affects_that_pod(shown_id):
+    finding = {"kind": "DockerExec", "host": True, "container": OFF_PLATFORM,
+               "command": f"docker cp {shown_id}:/root/data /tmp/x"}
+
+    verdict = build_verdict(
+        {}, [finding], rented_pod_ids=[POD], sensor_attested=False, off_platform_names={OFF_PLATFORM},
+        rented_container_ids={RENTED_CONTAINER_ID: POD},
+    )
+
+    assert verdict.provider_findings == [finding]
+    assert verdict.off_platform_findings == 0
+    assert verdict.affected_pod_ids == [POD]
+
+
 def test_an_off_platform_container_that_reaches_no_rented_pod_is_recorded_apart():
     finding = {"kind": "DockerRun", "host": True, "container": OFF_PLATFORM, "command": "docker run alpine"}
 
-    verdict = build_verdict({}, [finding], rented_pod_ids=[POD], sensor_attested=False, off_platform_names={OFF_PLATFORM})
+    verdict = build_verdict(
+        {}, [finding], rented_pod_ids=[POD], sensor_attested=False, off_platform_names={OFF_PLATFORM},
+        rented_container_ids={RENTED_CONTAINER_ID: POD},
+    )
 
     assert verdict.provider_findings == []
     assert verdict.off_platform_findings == 1
