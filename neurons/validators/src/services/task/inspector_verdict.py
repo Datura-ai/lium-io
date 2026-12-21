@@ -290,6 +290,22 @@ def _named_resource(finding: dict[str, Any]) -> str | None:
     return None
 
 
+def _touches_a_rented_pod(finding: dict[str, Any], rented: set[str]) -> bool:
+    """One named container does not bound what an action reached: Docker's resolved name, a volume in its path, or
+    a rented pod's container or volume name anywhere in its command counts too. A name that merely contains one
+    (`pod_x` in `pod_x1`) also counts, which only ever keeps a finding a provider finding."""
+    docker = finding.get("docker")
+    names = [finding.get("container"), docker.get("resolved_name") if isinstance(docker, dict) else None]
+    command = finding.get("command")
+    if isinstance(command, str):
+        names.append(volume_name_from_path(command))
+    if any(isinstance(name, str) and pod_id_of(name) in rented for name in names):
+        return True
+    return isinstance(command, str) and any(
+        f"{prefix}{pod_id}" in command for pod_id in rented for prefix in (POD_CONTAINER_PREFIX, VOLUME_CONTAINER_PREFIX)
+    )
+
+
 def _platform_exec_commands(platform: list[dict[str, Any]]) -> list[str]:
     commands: list[str] = []
     for finding in platform:
@@ -347,15 +363,15 @@ def build_verdict(
     provider: list[dict[str, Any]] = []
     platform: list[dict[str, Any]] = []
     off_platform: list[dict[str, Any]] = []
+    rented = set(rented_pod_ids)
     for finding in findings:
         if is_platform_origin(finding):
             platform.append(finding)
-        elif _named_resource(finding) in off_platform_names:
+        elif _named_resource(finding) in off_platform_names and not _touches_a_rented_pod(finding, rented):
             off_platform.append(finding)
         else:
             provider.append(finding)
 
-    rented = set(rented_pod_ids)
     affected: set[str] = set()
     unmatched: set[str] = set()
     unnamed = 0

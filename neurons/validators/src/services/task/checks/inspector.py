@@ -7,6 +7,8 @@ import time
 from dataclasses import replace
 from typing import Any
 
+import asyncssh
+
 from core.utils import _m, get_extra_info
 from services.const import SECONDS_PER_BLOCK
 from services.inspector_validation_service import InspectorValidationResponse
@@ -25,6 +27,7 @@ from ..messages import InspectorMessages as Msg
 from ..messages import TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
 from ..models import ValidationEvent
+from ..runner import SSHCommandRunner
 from .task_time import task_seconds_left
 from protocol.vc_protocol.compute_requests import RentedPod
 
@@ -142,11 +145,14 @@ class InspectorRentedCheck:
         warnings = _collector_start_warnings(report)
         rented_pod_ids = [p.pod_id for p in rented_pods]
         transport_error = None
+        session: dict[str, Any] = {}
+        names = unmatched_pod_names(findings, rented_pod_ids)
         try:
-            off_platform_names = await _off_platform_names(ctx, unmatched_pod_names(findings, rented_pod_ids), rented_pods)
+            off_platform_names = await _off_platform_names(ctx, names, rented_pods)
         except SshSessionMayStillBeTakenError as exc:
-            off_platform_names = set()
-            transport_error = str(exc)
+            off_platform_names, transport_error, session = await _off_platform_names_on_fresh_session(
+                ctx, names, rented_pods, exc
+            )
         verdict = build_verdict(
             report,
             findings,
@@ -167,15 +173,16 @@ class InspectorRentedCheck:
                 result=result,
                 extra=extra,
             )
+            updates = {**finding.updates, **session}
             if transport_error is None:
-                return finding
+                return finding.model_copy(update={"updates": updates})
             event = render_message(
                 TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE,
                 ctx=ctx,
                 check_id=self.check_id,
                 what={"executor_uuid": ctx.executor.uuid, "transport_error": transport_error},
             )
-            return CheckResult(passed=False, fatal=True, event=event, extra_events=[finding.event], updates=finding.updates)
+            return CheckResult(passed=False, fatal=True, event=event, extra_events=[finding.event], updates=updates)
 
         clean_what: dict[str, Any] = {
             "summary": report.get("summary", {}),
@@ -248,6 +255,7 @@ class InspectorRentedCheck:
             updates={
                 "default_extra": extra,
                 "state": replace(ctx.state, inspector_event=inspector_event),
+                **session,
             },
         )
 
@@ -352,6 +360,30 @@ async def _off_platform_names(ctx: Context, names: set[str], rented_pods: list[R
     except TimeoutError:
         logger.warning(_m("INSPECTOR_OWNERSHIP_DECISION_TIMED_OUT", extra=get_extra_info(ctx.default_extra)))
         return set()
+
+
+async def _off_platform_names_on_fresh_session(
+    ctx: Context, names: set[str], rented_pods: list[RentedPod], stalled: Exception
+) -> tuple[set[str], str | None, dict[str, Any]]:
+    """A presence read stalled with its channel maybe still open, so this connection (MaxSessions=1) may refuse every
+    later channel. The stuck connection is closed and the decision read once more on a fresh one, which the checks
+    after this one use too. Only a reconnect or re-read that fails as well is the transport failure the run ends on.
+    Returns the names, the transport error (None when the re-read answered) and the session updates."""
+    from services.docker_service import SshSessionMayStillBeTakenError
+
+    if ctx.reconnect is None:
+        return set(), str(stalled), {}
+    ctx.ssh.close()
+    try:
+        fresh = await ctx.reconnect()
+    except (asyncssh.Error, OSError) as exc:
+        return set(), f"{stalled}; reconnect failed: {type(exc).__name__}", {}
+    session = {"ssh": fresh, "runner": SSHCommandRunner(fresh, max_retries=1)}
+    logger.warning(_m("INSPECTOR_OWNERSHIP_READ_ON_FRESH_SESSION", extra=get_extra_info(ctx.default_extra)))
+    try:
+        return await _off_platform_names(ctx.model_copy(update=session), names, rented_pods), None, session
+    except SshSessionMayStillBeTakenError as exc:
+        return set(), str(exc), session
 
 
 async def _never_lium_pods(ctx: Context, names: set[str]) -> set[str]:

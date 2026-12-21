@@ -620,3 +620,34 @@ async def test_a_passed_attestation_without_the_whitelist_leaves_the_sensor_unat
 
     assert service.sensor_attested is False
     assert result.updates["state"].inspector_event["context"]["verdict"]["sensor"] == SENSOR_UNATTESTED
+
+
+OFF_PLATFORM = "pod_9a9a9a9a-0000-4000-8000-000000000000"
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        {"kind": "DockerRun", "host": True, "container": OFF_PLATFORM,
+         "command": f"docker run -v volume_{POD}:/mnt alpine"},
+        {"kind": "DockerRun", "host": True, "container": OFF_PLATFORM,
+         "command": f"docker run --volumes-from pod_{POD} alpine"},
+        {"kind": "DockerRun", "host": True, "container": OFF_PLATFORM, "command": "docker run alpine",
+         "docker": {"resolved_name": f"pod_{POD}"}},
+    ],
+    ids=["mounts-a-rented-pods-volume", "names-a-rented-pod-in-its-command", "docker-resolved-a-rented-pod"],
+)
+def test_an_off_platform_container_that_reaches_a_rented_pod_stays_a_provider_finding(finding):
+    verdict = build_verdict({}, [finding], rented_pod_ids=[POD], sensor_attested=False, off_platform_names={OFF_PLATFORM})
+
+    assert verdict.provider_findings == [finding]
+    assert verdict.off_platform_findings == 0
+
+
+def test_an_off_platform_container_that_reaches_no_rented_pod_is_recorded_apart():
+    finding = {"kind": "DockerRun", "host": True, "container": OFF_PLATFORM, "command": "docker run alpine"}
+
+    verdict = build_verdict({}, [finding], rented_pod_ids=[POD], sensor_attested=False, off_platform_names={OFF_PLATFORM})
+
+    assert verdict.provider_findings == []
+    assert verdict.off_platform_findings == 1

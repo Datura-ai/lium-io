@@ -113,6 +113,35 @@ def _reconnect(sessions: list[MagicMock]):
     return reconnect, calls
 
 
+class _ReconnectsItself:
+    """Opens its own fresh session, as the inspector does after a read left its channel taken."""
+
+    check_id = "executor.validate.inspector_rented"
+    fatal = False
+    replays_after_session_drop = False
+
+    def __init__(self):
+        self.outcomes: list[object] = []
+
+    async def run(self, ctx: Context) -> CheckResult:
+        for _ in range(2):
+            try:
+                self.outcomes.append(await ctx.reconnect())
+            except asyncssh.Error as exc:
+                self.outcomes.append(exc)
+        return CheckResult(passed=True, event=_event("CLEAN"))
+
+
+async def test_a_checks_own_reconnect_spends_the_runs_one_reconnect():
+    check, fresh = _ReconnectsItself(), _session()
+    reconnect, calls = _reconnect([fresh])
+
+    ok, _, _ = await Pipeline([check], _NullSink(), reconnect=reconnect).run(_ctx(_session()))
+
+    assert ok and len(calls) == 1
+    assert check.outcomes[0] is fresh and isinstance(check.outcomes[1], asyncssh.ConnectionLost)
+
+
 @pytest.mark.parametrize("raises", [False, True])
 async def test_a_check_whose_session_dropped_runs_again_on_a_new_session(raises):
     check = _Check(drops=1, raises=raises)

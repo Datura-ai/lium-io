@@ -582,6 +582,34 @@ async def test_an_unconfirmed_ssh_session_stops_later_checks_and_keeps_the_findi
     services.backend.get_pod_existed_on_executor.assert_not_awaited()
 
 
+@pytest.mark.parametrize("reconnect", ["answers", "refused"])
+@pytest.mark.asyncio
+async def test_an_unconfirmed_ssh_session_is_read_again_on_a_fresh_connection(context_factory, monkeypatch, reconnect):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", presence="stalled")
+    monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.5)
+    ctx.ssh.create_process.return_value.wait_closed.side_effect = _never_answers
+    ctx.ssh.close = MagicMock()
+    fresh = _ssh("present")
+    ctx = ctx.model_copy(
+        update={"reconnect": AsyncMock(return_value=fresh, side_effect=None if reconnect == "answers" else OSError())}
+    )
+
+    result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=4)
+
+    ctx.ssh.close.assert_called_once()
+    ctx.reconnect.assert_awaited_once()
+    if reconnect == "answers":
+        # the decision is read on the new connection and the checks after this one run on it
+        assert result.passed and result.event.reason_code == Msg.CLEAN.reason
+        assert result.event.what_we_saw["verdict"]["off_platform_containers"] == [f"pod_{NEVER_A_POD}"]
+        assert result.updates["ssh"] is fresh and result.updates["runner"].ssh is fresh
+    else:
+        assert not result.passed and result.fatal
+        assert result.event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
+        assert result.extra_events[0].reason_code == Msg.MALICIOUS_FINDINGS.reason
+        assert "ssh" not in result.updates
+
+
 @pytest.mark.asyncio
 async def test_no_second_ssh_read_starts_below_the_minimum_ownership_budget(context_factory, monkeypatch):
     ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}")

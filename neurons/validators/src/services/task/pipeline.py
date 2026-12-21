@@ -334,6 +334,8 @@ class Context(BaseModel):
     miner_port: int
     ssh: asyncssh.SSHClientConnection
     runner: SSHCommandRunner
+    # opens a fresh session to the node for a check whose read left `ssh` unusable; spends the run's one reconnect
+    reconnect: Callable[[], Awaitable[asyncssh.SSHClientConnection]] | None = None
     verified: dict = {}
     settings: dict = {}
     encrypt_key: str | None = None
@@ -936,7 +938,16 @@ class Pipeline:
             updates["state"] = merge_state(current_ctx.state, ran.before_state, updates["state"])
         return current_ctx.model_copy(update=updates)
 
+    async def _reconnect_once(self) -> asyncssh.SSHClientConnection:
+        # a check's own reconnect and a dropped session's share the run's one reconnect
+        if self.reconnect is None or self.reconnected:
+            raise asyncssh.ConnectionLost("the run's one reconnect is already spent")
+        self.reconnected = True
+        return await self.reconnect()
+
     async def run(self, ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:
+        if self.reconnect is not None:
+            ctx = ctx.model_copy(update={"reconnect": self._reconnect_once})
         passed, events, end_ctx = await self._run_checks(ctx)
         # another account's machine answered, or the machine could not be confirmed as the account's (a read that
         # still failed after the reconnect, which a relay can cause): no completion step touches it (DAH-6539)
