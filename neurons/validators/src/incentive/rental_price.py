@@ -45,9 +45,11 @@ logger = logging.getLogger(__name__)
 # Two constants on purpose: the owner sets each on its own, so changing one must not move the other.
 # Spot is paid 0.9x what Default Jobs earn (DAH-6328), per node and for a GPU model's spot nodes together.
 FILLER_REVENUE_PAY_FACTOR = 0.9
-SECURE_FILLER_REVENUE_FLOOR_FACTOR = 1.0
-# The share of an idle secure node's rate that an idle spot node of the same configuration earns at most
+# DAH-8593: 0.8, so that Lium keeps at least 20% of what Default Jobs earn on a floored secure node (was 1.0).
+SECURE_FILLER_REVENUE_FLOOR_FACTOR = 0.8
+# The share of an idle secure node's pay that an idle spot node of the same configuration earns at most
 # (Fish, 6 Nov 2026, DAH-5930): spot idle pay stays below secure idle pay, to keep secure supply worth offering.
+# DAH-8593: the secure pay after its bucket cap and its floor, not the listed rate.
 SPOT_IDLE_SECURE_RATE_SHARE = 0.8
 # The share of the secure rental incentive that a rented spot node earns (ENABLE_SPOT_RENTAL_INCENTIVE).
 SPOT_RENTAL_INCENTIVE_FACTOR = 0.5
@@ -107,6 +109,8 @@ class RentalPriceIncentive(DefaultIncentive):
         self.spot_count_by_bucket: dict[tuple[str, int], int] = {}
         # every Spot node counted there, diluted by _dilute_spot_pay_over_cap whichever pay list it is on
         self._spot_cap_members: list[tuple[str, JobResult]] = []
+        # Idle FLEX nodes: their spot half is priced once the secure cap multipliers are known.
+        self._flex_nodes: list[JobResult] = []
         # Idle secure nodes the secure floor may lift once the cap multipliers are known.
         self._secure_floor_candidates: list[tuple[str, JobResult]] = []
         self.total_rental_cost = 0.0
@@ -258,8 +262,7 @@ class RentalPriceIncentive(DefaultIncentive):
             result.count_bucket = bucket
             result.max_cap = max_cap
             if result.is_flex:
-                result.flex_spot_half_rate = self._flex_spot_half_rate(result) if max_cap > 0 else 0.0
-                self._unbucketed_rental_cost += result.gpu_count * result.flex_spot_half_rate
+                self._flex_nodes.append(result)
 
             # accumulate raw unrented GPU count and weighted rate sum per bucket
             if result.hourly_rate > 0 and max_cap > 0:
@@ -359,6 +362,7 @@ class RentalPriceIncentive(DefaultIncentive):
         for key, weighted_sum in self._weighted_rate_sum_by_bucket.items():
             cap_mult = self.cap_multiplier_by_bucket.get(key, 0.0)
             self.total_rental_cost += cap_mult * weighted_sum
+        self._cap_spot_rates_at_secure_pay()
         self._dilute_spot_pay_over_cap()
         self._unbucketed_rental_cost += self._spot_pay_within_filler_earnings()
         self._unbucketed_rental_cost += self._secure_floor_top_up()
@@ -479,6 +483,7 @@ class RentalPriceIncentive(DefaultIncentive):
                         paid_fraction=self.unbucketed_paid_fraction,
                         pay_factor=FILLER_REVENUE_PAY_FACTOR,
                         secure_share=SPOT_IDLE_SECURE_RATE_SHARE,
+                        floor_factor=SECURE_FILLER_REVENUE_FLOOR_FACTOR,
                     )
                 )
             self.miner_incentives[hotkey] = self.miner_incentives.get(hotkey, 0.0) + result.incentive
@@ -638,10 +643,11 @@ class RentalPriceIncentive(DefaultIncentive):
 
     def _price_spot_node(self, result: JobResult) -> None:
         """Spot rate per GPU = min(FILLER_REVENUE_PAY_FACTOR x filler average,
-        SPOT_IDLE_SECURE_RATE_SHARE x the secure rate for this node).
+        SPOT_IDLE_SECURE_RATE_SHARE x the secure pay for this node).
 
-        The secure rate is what an idle secure node with this node's GPUs, split setting, sysbox
-        runtime and driver is listed at, before secure bucket-cap dilution. It is 0 where a secure
+        The secure pay is what an idle secure node with this node's GPUs, split setting, sysbox
+        runtime and driver is paid after the secure bucket cap and the secure floor (_spot_secure_rate);
+        here the cap is not known yet, _cap_spot_rates_at_secure_pay applies it. It is 0 where a secure
         node of this configuration earns no idle pay, so the min() pays 0 there. Spot GPUs are
         then capped per (GPU model, bucket) at the secure caps, in a pool of their own
         (_dilute_spot_pay_over_cap, DAH-5944).
@@ -678,6 +684,15 @@ class RentalPriceIncentive(DefaultIncentive):
             self.spot_count_by_bucket[key] = self.spot_count_by_bucket.get(key, 0) + result.gpu_count
             self._spot_cap_members.append((base_model, result))
         self._spot_pay_candidates.append((base_model, result))
+
+    def _cap_spot_rates_at_secure_pay(self) -> None:
+        """DAH-8593: the secure cap multipliers are known only now, so the secure side of each spot rate and of
+        each FLEX spot half is applied here, before the spot cap and pool."""
+        for _, result in self._spot_pay_candidates:
+            result.effective_rate = min(result.effective_rate, self._spot_secure_rate(result))
+        for result in self._flex_nodes:
+            result.flex_spot_half_rate = self._flex_spot_half_rate(result) if result.max_cap else 0.0
+            self._unbucketed_rental_cost += result.gpu_count * result.flex_spot_half_rate
 
     def _dilute_spot_pay_over_cap(self) -> None:
         """DAH-5944 (Fish): idle spot GPUs of a GPU model and bucket are capped at the secure cap, in a
@@ -725,10 +740,19 @@ class RentalPriceIncentive(DefaultIncentive):
             total += result.gpu_count * result.effective_rate
         return total
 
-    @staticmethod
-    def _spot_secure_rate(result: JobResult) -> float:
-        """The ceiling of a spot node's rate: SPOT_IDLE_SECURE_RATE_SHARE of what an idle secure node like it is paid."""
-        return SPOT_IDLE_SECURE_RATE_SHARE * result.hourly_rate * result.sysbox_multiplier * result.driver_multiplier
+    def _spot_secure_rate(self, result: JobResult) -> float:
+        """The ceiling of a spot rate: SPOT_IDLE_SECURE_RATE_SHARE of what an idle secure node like it is paid,
+        after the secure cap of its bucket and the secure floor. A bucket with no idle secure node has no cap
+        multiplier and reads as not diluted."""
+        key: tuple[str, int | None] = (self.get_base_model_for_gpu(result.gpu_model), result.count_bucket)
+        secure_rate: float = (result.hourly_rate or 0.0) * self.cap_multiplier_by_bucket.get(key, 1.0)
+        # the floor a secure node gets: from the average at the Secure sample size, and none on a split remainder
+        secure_sample_average: float | None = (
+            result.filler_revenue_per_gpu_hour_at_secure_sample if result.is_spot else result.filler_revenue_per_gpu_hour
+        )
+        if secure_rate > 0 and secure_sample_average is not None and not result.is_split_remainder:
+            secure_rate = max(secure_rate, SECURE_FILLER_REVENUE_FLOOR_FACTOR * secure_sample_average)
+        return SPOT_IDLE_SECURE_RATE_SHARE * secure_rate * result.sysbox_multiplier * result.driver_multiplier
 
     def _flex_spot_half_rate(self, result: JobResult) -> float:
         """The spot half of an idle FLEX rate per GPU: FLEX_MIDPOINT_WEIGHT x the spot rate of _price_spot_node
