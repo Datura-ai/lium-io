@@ -2863,6 +2863,84 @@ async def test_an_unanswered_rental_egress_read_never_holds_up_the_create(docker
 
 
 @pytest.mark.asyncio
+@pytest.mark.real_first_rules_read
+async def test_a_node_whose_create_was_refused_on_missing_rules_is_not_rentable_on_its_next_cycle(
+    docker_service, monkeypatch, context_factory
+):
+    # DAH-8207, through the public paths only: the create reads the executor's rules back missing and is refused; the
+    # node's next guard cycle must keep it off the rent list, even though the validator's own write reads clean
+    from helpers import build_services
+    from services.task.checks.rental_egress_guard import RentalEgressGuardCheck
+    from test_rental_egress_guard import _capable, _executor, _listed, _missing_codes, _reads, _reported, _ssh
+    from datura.rental_egress import CHAINS
+
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_run_inspector_collector_lifecycle", AsyncMock())
+    monkeypatch.setattr(
+        "services.docker_service.apply_host_memory_guard", AsyncMock(return_value={"set": [], "failed": []})
+    )
+    monkeypatch.setattr(docker_service_module, "ExecutorApiClient", _executor([], True))
+    monkeypatch.setattr(docker_service_module, "HELPER_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service_module, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
+    missing_rules = _reads([], False)  # the pod's own bridge has no rules after the executor's write
+    monkeypatch.setattr(docker_service_module, "_connect_own_ssh", lambda *args: missing_rules())
+    # the validation process: its own guard and memory, one Redis with the create's process; it read the node already
+    services = build_services()
+    docker_service.redis_service.set = services.redis.set
+    _capable(monkeypatch)
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    guard = RentalEgressGuardCheck(on_completion=False)
+
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/dlph:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=2,
+        storage_limit_gb=1,
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+    def cycle(stdout):
+        return guard.run(context_factory(
+            executor=executor_info, miner_hotkey=payload.miner_hotkey, ssh=_ssh(helper_stdout=stdout), services=services,
+        ))
+
+    assert _reported(await cycle(present)) == []
+    result = await asyncio.wait_for(
+        docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=Mock(ss58_address="validator-hotkey"),
+            private_key="encrypted",
+        ),
+        10,
+    )
+    await _drain_create_steps_after_reply(payload)
+    assert isinstance(result, FailedContainerRequest)  # the create was refused
+
+    # the node's next cycle: its rules still missing on the read, then present once the validator writes them
+    next_cycle = await cycle(["", "", present])
+
+    assert _reported(next_cycle) == _missing_codes(), "node still rentable after the refused create"
+
+
+@pytest.mark.asyncio
 @pytest.mark.real_egress_guard
 async def test_a_create_outliving_its_ssh_key_still_guards_its_pod_bridge(docker_service, monkeypatch):
     # 8 Dec (5e0e8399): the executor purges the validator's key 15 min after its upload. A create whose image step ran
