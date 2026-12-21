@@ -28,6 +28,7 @@ from ..messages import TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
 from ..models import ValidationEvent
 from ..runner import SSHCommandRunner
+from .node_account import NodeAccountCheck
 from .task_time import task_seconds_left
 from protocol.vc_protocol.compute_requests import RentedPod
 
@@ -148,12 +149,13 @@ class InspectorRentedCheck:
         rented_pod_ids = [p.pod_id for p in rented_pods]
         transport_error = None
         session: dict[str, Any] = {}
+        account_events: list[ValidationEvent] = []
         names = unmatched_pod_names(findings, rented_pod_ids)
         try:
             off_platform_names = await _off_platform_names(ctx, names, rented_pods)
         except SshSessionMayStillBeTakenError as exc:
             off_platform_names = set()
-            transport_error, session = await _fresh_session_after_stall(ctx, exc)
+            transport_error, session, account_events = await _fresh_session_after_stall(ctx, exc)
         verdict = build_verdict(
             report,
             findings,
@@ -184,7 +186,9 @@ class InspectorRentedCheck:
                 check_id=self.check_id,
                 what={"executor_uuid": ctx.executor.uuid, "transport_error": transport_error},
             )
-            return CheckResult(passed=False, fatal=True, event=event, extra_events=[finding.event], updates=updates)
+            return CheckResult(
+                passed=False, fatal=True, event=event, extra_events=[finding.event, *account_events], updates=updates
+            )
 
         clean_what: dict[str, Any] = {
             "summary": report.get("summary", {}),
@@ -364,23 +368,32 @@ async def _off_platform_names(ctx: Context, names: set[str], rented_pods: list[R
         return set()
 
 
-async def _fresh_session_after_stall(ctx: Context, stalled: Exception) -> tuple[str | None, dict[str, Any]]:
+async def _fresh_session_after_stall(
+    ctx: Context, stalled: Exception
+) -> tuple[str | None, dict[str, Any], list[ValidationEvent]]:
     """A presence read stalled with its channel maybe still open, so this connection (MaxSessions=1) may refuse every
     later channel. The stuck connection is closed and the checks after this one run on a fresh one. The optional
     decision is not read again there: a second stall could take that session too, so the findings stay provider
-    findings, as for any unclear answer. Only a reconnect that fails, or finds no task time left, ends the run, and
-    then on a closed connection, so no later step waits on the stuck channel.
-    Returns the transport error (None once reconnected) and the session updates."""
+    findings, as for any unclear answer. Only a reconnect that fails, finds no task time left, or reaches a machine
+    the account check refuses ends the run, and then on a closed connection, so no later step waits on the stuck
+    channel or runs on another account's machine.
+    Returns the transport error (None once reconnected), the session updates and any event to keep."""
     ctx.ssh.close()
     if ctx.reconnect is None:
-        return str(stalled), {}
+        return str(stalled), {}, []
     try:
         async with asyncio.timeout(task_seconds_left(ctx) - _RECONNECT_RESULT_MARGIN_SECONDS):
             fresh = await ctx.reconnect()
     except (asyncssh.Error, OSError) as exc:  # TimeoutError is an OSError
-        return f"{stalled}; reconnect failed: {type(exc).__name__}", {}
+        return f"{stalled}; reconnect failed: {type(exc).__name__}", {}, []
+    session = {"ssh": fresh, "runner": SSHCommandRunner(fresh, max_retries=1)}
+    # a relay could send the second dial to another machine: the fresh session is verified like the first one
+    account = await NodeAccountCheck().run(ctx.model_copy(update=session))
+    if not account.passed:
+        fresh.close()
+        return f"{stalled}; reconnect failed the node account check", account.updates, [account.event]
     logger.warning(_m("INSPECTOR_OWNERSHIP_READ_STALLED_FRESH_SESSION", extra=get_extra_info(ctx.default_extra)))
-    return None, {"ssh": fresh, "runner": SSHCommandRunner(fresh, max_retries=1)}
+    return None, session, []
 
 
 async def _never_lium_pods(ctx: Context, names: set[str]) -> set[str]:

@@ -14,6 +14,7 @@ from neurons.validators.src.services.inspector_validation_service import (
 from neurons.validators.src.services.task.checks import inspector as inspector_check
 from neurons.validators.src.services.task.checks.inspector import InspectorRentedCheck
 from neurons.validators.src.services.task.messages import InspectorMessages as Msg
+from neurons.validators.src.services.task.messages import NodeAccountMessages
 from neurons.validators.src.services.task.messages import TenantEnforcementMessages
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
@@ -611,6 +612,37 @@ async def test_after_an_unconfirmed_ssh_session_the_checks_go_on_on_a_fresh_conn
     assert result.event.what_we_saw["verdict"]["off_platform_containers"] == []
     assert result.updates["ssh"] is fresh and result.updates["runner"].ssh is fresh
     fresh.create_process.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_connection_that_reaches_another_accounts_machine_ends_the_run(context_factory, monkeypatch):
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}", presence="stalled")
+    monkeypatch.setattr(inspector_check, "_OWNERSHIP_DECISION_SECONDS", 1.5)
+    ctx.ssh.create_process.return_value.wait_closed.side_effect = _never_answers
+    ctx.ssh.close = MagicMock()
+    # the second dial lands on a machine holding another host key than the one the portal recorded
+    fresh = _ssh("present")
+    fresh.close = MagicMock()
+    other_key = MagicMock(export_public_key=MagicMock(return_value=b"ssh-ed25519 AAAAother"))
+    fresh.get_server_host_key = MagicMock(return_value=other_key)
+    executor = ctx.executor.model_copy(
+        update={"address": "node.example.com", "expected_ssh_host_key": "ssh-ed25519 AAAAours"}
+    )
+    ctx = ctx.model_copy(update={"executor": executor, "reconnect": AsyncMock(return_value=fresh)})
+
+    result = await asyncio.wait_for(InspectorRentedCheck().run(ctx), timeout=6)
+
+    ctx.reconnect.assert_awaited_once()
+    assert not result.passed and result.fatal
+    assert result.event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
+    assert [e.reason_code for e in result.extra_events] == [
+        Msg.MALICIOUS_FINDINGS.reason,
+        NodeAccountMessages.MISMATCH.reason,
+    ]
+    assert result.updates["node_account_passed"] is False
+    # no later check runs on the other machine
+    assert "ssh" not in result.updates and "runner" not in result.updates
+    fresh.close.assert_called_once()
 
 
 @pytest.mark.parametrize("reconnect", ["refused", "never-answers"])
