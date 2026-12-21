@@ -314,3 +314,51 @@ def test_an_unknown_docker_root_keeps_the_host_setting(root: Path, failing_docke
     assert completed.returncode == 1
     assert disk_limit(root) == (0, 300 * GB)
     assert "cannot read the Docker root" in completed.stdout
+
+
+def mark(root: Path) -> Path:
+    return root / "proc/1/root/run/lium-dirty-limit"
+
+
+def test_a_host_that_left_the_release_gets_its_disk_setting_back(root: Path) -> None:
+    run(root)
+    assert disk_limit(root) == (1, 2 * GB)
+
+    completed = run(root, host_id=HOST_ID_IN_GROUP_1)
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert disk_limit(root) == (0, 300 * GB)
+    assert "per-disk limit removed" in completed.stdout
+    assert not mark(root).exists()
+
+
+def test_a_step_back_gives_the_node_setting_back(root: Path) -> None:
+    (root / "proc/sys/vm/dirty_bytes").write_text(f"{100 * GB}\n")
+    (root / "proc/sys/vm/dirty_background_bytes").write_text(f"{50 * GB}\n")
+    run(root, **OLD_XFS)
+    assert node_limit(root) == (10 * GB, 5 * GB)
+
+    completed = run(root, fs="xfs", kernel="6.8.0-155-generic")  # release step 1 again
+
+    assert node_limit(root) == (100 * GB, 50 * GB)
+    assert "node limit removed" in completed.stdout
+    assert not mark(root).exists()
+
+
+def test_a_limit_that_the_provider_changed_after_us_is_not_removed(root: Path) -> None:
+    run(root)
+    (root / f"sys/class/bdi/{DISK}/max_bytes").write_text(f"{512 * MB}\n")
+
+    completed = run(root, host_id=HOST_ID_IN_GROUP_1)
+
+    assert disk_limit(root) == (1, 512 * MB)
+    assert "removed" not in completed.stdout
+
+
+def test_the_values_before_our_first_write_are_kept_over_the_next_starts(root: Path) -> None:
+    run(root, mb_per_s=100)
+    run(root, mb_per_s=1000)
+
+    run(root, host_id=HOST_ID_IN_GROUP_1)
+
+    assert disk_limit(root) == (0, 300 * GB)

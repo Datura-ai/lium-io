@@ -15,13 +15,14 @@
 # the node limit did not shorten the Docker wait (113 s with and without it).
 # A node with a rental on a folder volume is skipped until that rental ends: its saves go to the Docker disk.
 # A lower limit that the provider set is kept. The values reset at reboot; the executor sets them again at start.
+# Rollback: lower ALLOWED_GROUP (-1 = no host). At its next start a host out of the release gets its values back.
 #
 # Fail-open: a failure logs a warning and the host keeps its current setting.
 
 SYS_ROOT=${DIRTY_LIMIT_SYS_ROOT:-}   # test-only prefix for /proc and /sys
 VM="$SYS_ROOT/proc/sys/vm"
 HOST="$SYS_ROOT/proc/1/root"         # the host's filesystem, seen from this pid-host container
-MARK="$HOST/run/lium-dirty-limit"    # the values we wrote ("-" for none); /run is cleared at reboot, as the limits are
+MARK="$HOST/run/lium-dirty-limit"    # line 1: the values we wrote ("-" for none); line 2: the values before them. /run is cleared at reboot, as the limits are
 MB=1000000
 # Release in steps: each host is in one of 8 groups by its machine id; groups 0..ALLOWED_GROUP get the limit
 # (the same sha256 split as the validator's Sysbox upgrade). -1 = no host, 7 = each host.
@@ -34,6 +35,26 @@ clamp() { local value=$1 floor=$2 ceiling=$3; [ "$value" -gt "$ceiling" ] && val
 min() { [ "$1" -lt "$2" ] && echo "$1" || echo "$2"; }
 # $1 is within 1 % of the value we marked in $2: the kernel keeps max_bytes as a ratio, so the value read back moves
 near_ours() { [[ "$2" =~ ^[0-9]+$ ]] && local diff=$(($1 - $2)) && [ "${diff#-}" -le $(($2 / 100)) ]; }
+
+# A host that left the release (ALLOWED_GROUP lowered, or the step moved back) gets back the values it had
+# before our first write (line 2 of the mark). A value that changed after our write is the provider's: kept.
+remove_ours() {
+    local node_ours disk_ours bdi strict max node background ratio background_ratio
+    { read -r node_ours disk_ours; read -r bdi strict max node background ratio background_ratio; } 2>/dev/null < "$MARK" || return 0
+    [ -n "$background_ratio" ] || return 0
+    if near_ours "$(cat "$bdi/max_bytes" 2>/dev/null)" "$disk_ours"; then
+        # the kernel can refuse the old max_bytes after memory changed; 100 % is its default
+        echo "$strict" > "$bdi/strict_limit" && { echo "$max" > "$bdi/max_bytes" || echo 100 > "$bdi/max_ratio"; } 2>/dev/null \
+            && log "per-disk limit removed"
+    fi
+    if [ "$(cat "$VM/dirty_bytes" 2>/dev/null)" = "$node_ours" ]; then
+        # the kernel refuses dirty_bytes=0; a ratio write sets the bytes to 0
+        if [ "$node" = 0 ]; then echo "$ratio" > "$VM/dirty_ratio" && echo "$background_ratio" > "$VM/dirty_background_ratio"
+        else echo "$node" > "$VM/dirty_bytes" && echo "$background" > "$VM/dirty_background_bytes"
+        fi && log "node limit removed"
+    fi
+    rm -f "$MARK"
+}
 
 kernel_at_least_6_16() {
     local major minor
@@ -72,11 +93,13 @@ host_id=${DIRTY_LIMIT_HOST_ID:-$(cat "$HOST/etc/machine-id" 2>/dev/null)}
 group=$(( 0x$(printf %s "$host_id" | sha256sum | cut -c1-8) % 8 ))
 if [ "$group" -gt "$ALLOWED_GROUP" ]; then
     log "host group $group is not in the release yet (groups 0..$ALLOWED_GROUP); host setting kept"
+    remove_ours
     exit 0
 fi
 kernel=${DIRTY_LIMIT_KERNEL:-$(uname -r)}
 if [ "$RELEASE_STEP" = 1 ] && ! kernel_at_least_6_16 "$kernel"; then
     log "kernel $kernel is older than 6.16: not in the first step of the release; host setting kept"
+    remove_ours
     exit 0
 fi
 
@@ -107,6 +130,8 @@ mb_per_s=${DIRTY_LIMIT_MB_S:-$(measure_mb_per_s "$HOST$docker_root")}
 node_mb=$(clamp $((mb_per_s * 10)) 1000 "$(min $((ram_bytes / MB / 10)) 32000)")
 disk_mb=$(clamp $((mb_per_s * 2)) 256 "$(min 2000 $((node_mb / 2)))")
 read -r node_ours disk_ours 2>/dev/null < "$MARK"
+before=$(sed -n 2p "$MARK" 2>/dev/null)
+[ -n "$before" ] || before="$bdi $(cat "$bdi/strict_limit") $(cat "$bdi/max_bytes") $node_now $(cat "$VM/dirty_background_bytes") $ratio $(cat "$VM/dirty_background_ratio")"
 
 node_written=${node_ours:--} disk_written=${disk_ours:--}
 
@@ -145,5 +170,5 @@ if [ "$disk_target" = 0 ]; then
     fi
 fi
 
-echo "$node_written $disk_written" > "$MARK" 2>/dev/null || log "cannot write $MARK"
+printf '%s\n%s\n' "$node_written $disk_written" "$before" > "$MARK" 2>/dev/null || log "cannot write $MARK"
 log "set fs=$fs kernel=$kernel device=$dev disk_mb_per_s=$mb_per_s dirty_bytes=$node_target disk_max_bytes=$disk_target"
