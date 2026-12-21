@@ -27,7 +27,7 @@ def test_executor_answers_version():
     assert body["version"] and body["version"] != "unknown", body
     # the executor always serves the one-call /verify (DAH-4912) and applies the rental egress rules (DAH-6855);
     # membership, so the contract is still checked when the list grows
-    assert {"local_verify/1", "rental_egress/2"} <= set(body["capabilities"]), body
+    assert {"local_verify/1", "rental_egress/1"} <= set(body["capabilities"]), body
 
 
 def test_miner_lists_the_executor_for_its_validator():
