@@ -355,7 +355,7 @@ _HOST_MARK = "# forward listing"
 _UNREAD = "# unread"
 PROTOCOLS = ("tcp", "udp")
 # New outbound connections (tcp and udp flows) a pod bridge may open: about 24,000 unanswered states at most per pod
-# under a 120 s SYN timeout, where the 21 Dec scan held 571,663 of a provider's 801,200
+# under a 120 s SYN timeout, against a provider NAT table of a few hundred thousand
 NEW_CONN_RATE = "200/sec"
 NEW_CONN_BURST = 1000
 # An iptables without the conntrack or hashlimit match keeps its link-local drops: the limit is logged, never fatal
