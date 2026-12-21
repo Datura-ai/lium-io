@@ -15,6 +15,7 @@ GB = 1000 * MB
 HOST_ID_IN_GROUP_0 = "00000000000000000000000000000002"
 HOST_ID_IN_GROUP_1 = "0000000000000000000000000000000f"
 DISK = "259:0"
+NO_DISK_LIMIT_RATIO = 1_000_000  # max_ratio_fine of a disk with no limit: 100 % in parts per million
 PARTITION = "259:1"
 
 
@@ -45,6 +46,7 @@ def root(tmp_path: Path) -> Path:
     bdi.mkdir(parents=True)
     (bdi / "strict_limit").write_text("0\n")
     (bdi / "max_bytes").write_text(f"{300 * GB}\n")
+    (bdi / "max_ratio_fine").write_text(f"{NO_DISK_LIMIT_RATIO}\n")
     return tmp_path
 
 
@@ -261,14 +263,28 @@ def test_a_kept_provider_limit_stays_kept_on_the_next_start(root: Path) -> None:
     assert node_limit(root) == (0, 0)
 
 
-def test_our_own_disk_limit_is_replaced_after_the_kernel_moved_it_a_little(root: Path) -> None:
-    # the kernel keeps max_bytes as a ratio, so the value read back moves with memory (AWS 7.0: 255.99 -> 256.26 MB)
+def test_our_own_disk_limit_is_replaced_after_free_memory_moved_its_bytes(root: Path) -> None:
+    # the kernel keeps the limit as a ratio of the memory that can be dirty, so max_bytes read back moves with it
     run(root, mb_per_s=100)
-    (root / f"sys/class/bdi/{DISK}/max_bytes").write_text(f"{255_700_000}\n")
+    kernel_keeps_our_disk_limit_as(root, ratio=826)
+    (root / f"sys/class/bdi/{DISK}/max_bytes").write_text(f"{128 * MB}\n")
 
     run(root, mb_per_s=1000)
 
     assert disk_limit(root) == (1, 2 * GB)
+
+
+def test_a_later_start_does_not_lift_the_limit_over_the_one_the_provider_had(root: Path) -> None:
+    (root / f"sys/class/bdi/{DISK}/strict_limit").write_text("1\n")
+    (root / f"sys/class/bdi/{DISK}/max_bytes").write_text(f"{512 * MB}\n")
+    (root / f"sys/class/bdi/{DISK}/max_ratio_fine").write_text("1700\n")
+    run(root, mb_per_s=100)
+    assert disk_limit(root) == (1, 256 * MB)
+    kernel_keeps_our_disk_limit_as(root, ratio=850)
+
+    run(root, mb_per_s=1000)
+
+    assert disk_limit(root) == (1, 512 * MB)
 
 
 def test_a_rental_with_a_folder_volume_keeps_the_host_setting(root: Path) -> None:
@@ -320,14 +336,25 @@ def mark(root: Path) -> Path:
     return root / "proc/1/root/run/lium-dirty-limit"
 
 
+def disk_ratio(root: Path) -> tuple[int, int]:
+    return read(root, f"sys/class/bdi/{DISK}/strict_limit"), read(root, f"sys/class/bdi/{DISK}/max_ratio_fine")
+
+
+def kernel_keeps_our_disk_limit_as(root: Path, ratio: int) -> None:
+    """What a real kernel does at our max_bytes write and the fixture files cannot: it stores the limit as a ratio."""
+    (root / f"sys/class/bdi/{DISK}/max_ratio_fine").write_text(f"{ratio}\n")
+    ours, before = mark(root).read_text().splitlines()
+    mark(root).write_text(f"{ours.split()[0]} {ratio}\n{before}\n")
+
+
 def test_a_host_that_left_the_release_gets_its_disk_setting_back(root: Path) -> None:
     run(root)
-    assert disk_limit(root) == (1, 2 * GB)
+    kernel_keeps_our_disk_limit_as(root, ratio=826)
 
     completed = run(root, host_id=HOST_ID_IN_GROUP_1)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert disk_limit(root) == (0, 300 * GB)
+    assert disk_ratio(root) == (0, NO_DISK_LIMIT_RATIO)
     assert "per-disk limit removed" in completed.stdout
     assert not mark(root).exists()
 
@@ -345,20 +372,58 @@ def test_a_step_back_gives_the_node_setting_back(root: Path) -> None:
     assert not mark(root).exists()
 
 
+def test_the_node_setting_goes_back_in_the_unit_that_each_of_its_two_limits_had(root: Path) -> None:
+    # the provider had the default dirty_ratio and its own background limit in bytes
+    (root / "proc/sys/vm/dirty_background_bytes").write_text(f"{100 * MB}\n")
+    (root / "proc/sys/vm/dirty_background_ratio").write_text("0\n")
+    run(root, **OLD_XFS)
+    assert node_limit(root) == (10 * GB, 5 * GB)
+
+    run(root, fs="xfs", kernel="6.8.0-155-generic")
+
+    assert read(root, "proc/sys/vm/dirty_ratio") == 20
+    assert read(root, "proc/sys/vm/dirty_background_bytes") == 100 * MB
+    assert read(root, "proc/sys/vm/dirty_background_ratio") == 0
+
+
 def test_a_limit_that_the_provider_changed_after_us_is_not_removed(root: Path) -> None:
     run(root)
-    (root / f"sys/class/bdi/{DISK}/max_bytes").write_text(f"{512 * MB}\n")
+    kernel_keeps_our_disk_limit_as(root, ratio=826)
+    (root / f"sys/class/bdi/{DISK}/max_ratio_fine").write_text("1700\n")
 
     completed = run(root, host_id=HOST_ID_IN_GROUP_1)
 
-    assert disk_limit(root) == (1, 512 * MB)
+    assert disk_ratio(root) == (1, 1700)
     assert "removed" not in completed.stdout
 
 
 def test_the_values_before_our_first_write_are_kept_over_the_next_starts(root: Path) -> None:
     run(root, mb_per_s=100)
+    kernel_keeps_our_disk_limit_as(root, ratio=826)
     run(root, mb_per_s=1000)
 
     run(root, host_id=HOST_ID_IN_GROUP_1)
 
-    assert disk_limit(root) == (0, 300 * GB)
+    assert disk_ratio(root) == (0, NO_DISK_LIMIT_RATIO)
+
+
+def test_a_folder_volume_rental_that_came_after_the_limit_gets_the_host_setting_back(root: Path) -> None:
+    run(root)
+    kernel_keeps_our_disk_limit_as(root, ratio=826)
+
+    completed = run(root, volume_mounts="local volume_0a1b\n")
+
+    assert disk_ratio(root) == (0, NO_DISK_LIMIT_RATIO)
+    assert "per-disk limit removed" in completed.stdout
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read-only file")
+def test_a_failed_removal_keeps_the_mark_for_the_next_start(root: Path) -> None:
+    run(root)
+    kernel_keeps_our_disk_limit_as(root, ratio=826)
+    (root / f"sys/class/bdi/{DISK}/max_ratio_fine").chmod(0o444)
+
+    completed = run(root, host_id=HOST_ID_IN_GROUP_1)
+
+    assert "cannot remove the per-disk limit" in completed.stdout
+    assert mark(root).exists()
