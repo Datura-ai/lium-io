@@ -110,6 +110,17 @@ def _helper_calls(ssh) -> list[str]:
     return [c for c in ssh.calls if "nsenter -t 1 " in c and not _is_generation_read(c)]
 
 
+def _guard(*bridges: str, guard: str = "d") -> list[str]:
+    """What the apply leaves in one guard's chain (``d`` DOCKER-USER's, ``f`` FORWARD's): per bridge its two link-local
+    drops, then its new connection limit."""
+    return [
+        rule
+        for b in bridges
+        for rule in [f"-i {b} -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+        + [rental_egress.rate_rule(b, guard)]
+    ]
+
+
 def _in_helper(command: str, helper: str) -> bool:
     """``command`` as a helper run holds it: once, single-quoted in its INNER variable."""
     return command.removeprefix("exec ").replace("'", "'\"'\"'") in helper
@@ -139,6 +150,24 @@ def test_script_rebuilds_the_rules_in_a_fresh_chain_and_swaps_it_in():
     # each drop in both guards; FORWARD's chain never jumps to DOCKER-USER
     assert script.count(" -d ") == 8 and script.count(f"-d {LINK_LOCAL_CIDR} ") == 8
     assert "-A $FNEW" not in script.replace("-A $FNEW -i ", "")
+
+
+def test_each_pod_bridge_gets_a_new_connection_limit_in_both_guards_that_never_fails_the_drops():
+    full = link_local_drop_script("br-0123456789ab", ["docker0"])
+    script = full[: full.index("if [ ! -d ")]
+    names = set()
+    for iface in ("br-0123456789ab", "docker0"):
+        for chain in ("$NEW", "$FNEW"):
+            rule = rental_egress.rate_rule(iface, "f" if chain == "$FNEW" else "d")
+            assert f'$IPT -A {chain} {rule} || echo "{rental_egress.RATE_FAILED}: {iface}"' in script
+            assert f"-i {iface} -m conntrack --ctstate NEW -m hashlimit --hashlimit-above " in rule
+            assert "--hashlimit-mode" not in rule  # one bucket per bridge, never per source address
+            name = rule.split("--hashlimit-name ")[1].split()[0]
+            assert len(name) <= 15
+            names.add(name)
+    assert len(names) == 4  # per bridge and guard: a packet crossing both guards is counted once in each
+    # the forward-only boot copy carries the limit too
+    assert f"-A $FNEW {rental_egress.rate_rule('docker0', 'f')}" in full[full.index("if [ ! -d ") :]
 
 
 def test_an_ended_legacy_pod_or_a_recreated_network_leaves_no_rule():
@@ -718,7 +747,33 @@ def test_a_host_iptables_without_the_nft_or_legacy_names_is_used(tmp_path, scrip
     assert done.returncode == 0, done.stderr
     if script == "apply":
         [(_, rules)] = _jumps_and_rules(state)
-        assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+        assert rules == _guard("br-0123456789ab")
+
+
+def test_an_iptables_without_hashlimit_keeps_the_drops_and_the_run_passes(tmp_path):
+    bin_dir, state = tmp_path / "bin", tmp_path / "state"
+    bin_dir.mkdir()
+    state.mkdir()
+    (bin_dir / "real-iptables").write_text(_IPTABLES_STUB)
+    no_hashlimit = (
+        f'#!/bin/sh\ncase "$*" in *hashlimit*) echo "No such module" >&2; exit 2 ;; esac\n'
+        f'exec {bin_dir}/real-iptables "$@"\n'
+    )
+    for name in ("iptables-nft", "iptables-legacy"):
+        (bin_dir / name).write_text(no_hashlimit)
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    (state / "DOCKER-USER").write_text("RETURN\n")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}
+
+    script = link_local_drop_script("br-0123456789ab", [])
+
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert f"{rental_egress.RATE_FAILED}: br-0123456789ab" in done.stdout
+    [(_, rules)] = _jumps_and_rules(state)
+    assert rules == [rental_egress.drop_rule("br-0123456789ab", p) for p in ("tcp", "udp")]
 
 
 def _jumps_and_rules(state) -> list[tuple[str, list[str]]]:
@@ -726,7 +781,7 @@ def _jumps_and_rules(state) -> list[tuple[str, list[str]]]:
     return [(j, (state / j).read_text().splitlines()) for j in jumps]
 
 
-@pytest.mark.parametrize("die_after", range(1, 11))
+@pytest.mark.parametrize("die_after", range(1, 13))
 def test_a_swap_killed_after_any_mutation_is_recovered_without_flushing_the_protection_in_force(tmp_path, die_after):
     """A is in force for the old bridge; a swap to the recreated bridge dies after its n-th mutation, then the next
     run completes. No run may flush a chain DOCKER-USER still jumps to, and the end state is one jump to a chain
@@ -738,8 +793,8 @@ def test_a_swap_killed_after_any_mutation_is_recovered_without_flushing_the_prot
         (bin_dir / name).write_text(_IPTABLES_STUB)
         (bin_dir / name).chmod(0o755)
     a, b = CHAINS
-    old_rules = [f"-i br-aaaaaaaaaaaa -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
-    new_rules = [f"-i br-bbbbbbbbbbbb -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+    old_rules = _guard("br-aaaaaaaaaaaa")
+    new_rules = _guard("br-bbbbbbbbbbbb")
     (state / "DOCKER-USER").write_text(f"{a}\nRETURN\n")
     (state / a).write_text("".join(f"{r}\n" for r in old_rules))
     (state / b).write_text("")
@@ -761,7 +816,7 @@ def test_a_swap_killed_after_any_mutation_is_recovered_without_flushing_the_prot
 
 
 @pytest.mark.parametrize("ahead", ["ACCEPT -i eth9", "ACCEPT"])
-@pytest.mark.parametrize("die_after", range(1, 9))
+@pytest.mark.parametrize("die_after", range(1, 11))
 def test_a_swap_behind_a_rule_ahead_of_our_jump_never_leaves_the_host_without_one(tmp_path, ahead, die_after):
     """stand check 2544-15: a rule ahead of the jump in force (scoped to another interface, or not) does not make the
     apply take that jump out before the other chain is ready: after any mutation one of our jumps is still there."""
@@ -772,7 +827,7 @@ def test_a_swap_behind_a_rule_ahead_of_our_jump_never_leaves_the_host_without_on
         (bin_dir / name).write_text(_IPTABLES_STUB)
         (bin_dir / name).chmod(0o755)
     a, _b = CHAINS
-    rules = [f"-i br-bbbbbbbbbbbb -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+    rules = _guard("br-bbbbbbbbbbbb")
     (state / "DOCKER-USER").write_text(f"{ahead}\n{a}\nRETURN\n")
     (state / a).write_text("".join(f"{r}\n" for r in rules))
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}
@@ -930,7 +985,7 @@ def test_the_helper_runs_only_iptables_in_the_host_root(tmp_path, monkeypatch, s
     assert set((state / "host_exec").read_text().split()) == {"iptables-nft"}
     if script == "apply":
         [(_, rules)] = _jumps_and_rules(state)
-        assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+        assert rules == _guard("br-0123456789ab")
 
 
 # DAH-6855: an executor that applies the rules itself; the validator only reads them back.
@@ -2486,7 +2541,7 @@ def test_an_executor_not_running_as_root_gets_the_guard_through_the_privileged_h
     assert set((state / "host_exec").read_text().split()) == {"iptables-nft"}
     if script == "apply":
         [(_, rules)] = _jumps_and_rules(state)
-        assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+        assert rules == _guard("br-0123456789ab")
 
 
 @pytest.mark.parametrize("missing", ["host-pid1", "timeout"])
@@ -2701,7 +2756,7 @@ def test_a_root_executor_whose_pid1_reaches_no_iptables_falls_back_to_the_helper
     assert (state / "docker_run").read_text().split() == ["run"]
     if script == "apply":
         [(_, rules)] = _jumps_and_rules(state)
-        assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+        assert rules == _guard("br-0123456789ab")
 
 
 @pytest.mark.parametrize("script", ["apply", "cleanup"])
@@ -2808,8 +2863,8 @@ def test_forward_always_jumps_to_our_chain_whoever_made_docker_user(tmp_path, do
     [(_, rules)] = _jumps_and_rules(state)
     [ours, docker_user] = (state / "FORWARD").read_text().split()  # stand 2678-04: DOCKER-USER's own rules see traffic
     assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
-    assert (state / ours).read_text().splitlines() == rules
-    assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+    assert (state / ours).read_text().splitlines() == _guard("br-0123456789ab", guard="f")
+    assert rules == _guard("br-0123456789ab")
 
 
 def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
@@ -2877,10 +2932,8 @@ def test_the_rules_are_back_before_dockerd_starts_a_container_after_a_reboot(tmp
     [(_, rules)] = _jumps_and_rules(state)
     [ours, docker_user] = (state / "FORWARD").read_text().split()
     assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
-    assert (state / ours).read_text().splitlines() == rules
-    assert rules == [
-        f"-i {i} -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for i in ("br-0123456789ab", "docker0") for p in ("tcp", "udp")
-    ]
+    assert (state / ours).read_text().splitlines() == _guard("br-0123456789ab", "docker0", guard="f")
+    assert rules == _guard("br-0123456789ab", "docker0")
 
 
 def test_a_release_without_the_forward_guard_rewriting_the_boot_copy_never_takes_it_out_of_the_reboot(tmp_path):
@@ -2910,8 +2963,7 @@ def test_a_release_without_the_forward_guard_rewriting_the_boot_copy_never_takes
 
     [ours, docker_user] = (state / "FORWARD").read_text().split()
     assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
-    drops = [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
-    assert (state / ours).read_text().splitlines() == drops
+    assert (state / ours).read_text().splitlines() == _guard("br-0123456789ab", guard="f")
 
 
 def test_a_stale_forward_copy_never_replaces_newer_rules_the_first_copy_put_back(tmp_path):
@@ -2936,7 +2988,7 @@ def test_a_stale_forward_copy_never_replaces_newer_rules_the_first_copy_put_back
         assert booted.returncode == 0, booted.stderr
 
     [(_, rules)] = _jumps_and_rules(state)
-    assert rules == [rental_egress.drop_rule(b, p) for b in newer for p in ("tcp", "udp")]
+    assert rules == _guard(*newer)
 
 
 def test_the_boot_read_reports_a_forward_copy_without_the_forward_guard(tmp_path):
@@ -2994,7 +3046,7 @@ def test_a_boot_copy_holds_the_docker_start_until_the_rules_are_back(tmp_path):
     finally:
         restoring.kill()
     [(_, rules)] = _jumps_and_rules(state)
-    assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+    assert rules == _guard("br-0123456789ab")
     assert not (root / rental_egress_guard.BOOT_LATE.lstrip("/")).exists()
 
 

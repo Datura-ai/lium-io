@@ -32,6 +32,7 @@ container's network namespace and some hosts use a link-local resolver.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import re
@@ -353,11 +354,29 @@ _MARKS_MARK = "# marks"
 _HOST_MARK = "# forward listing"
 _UNREAD = "# unread"
 PROTOCOLS = ("tcp", "udp")
+# New outbound connections (tcp and udp flows) a pod bridge may open: about 24,000 unanswered states at most per pod
+# under a 120 s SYN timeout, where the 21 Dec scan held 571,663 of a provider's 801,200
+NEW_CONN_RATE = "200/sec"
+NEW_CONN_BURST = 1000
+# An iptables without the conntrack or hashlimit match keeps its link-local drops: the limit is logged, never fatal
+RATE_FAILED = "new connection limit not applied"
 
 
 def drop_rule(iface: str, proto: str) -> str:
     """One rule of the set: ``proto`` from bridge ``iface`` to link-local, other than DNS, is dropped."""
     return f"-i {iface} -d {LINK_LOCAL_CIDR} -p {proto} ! --dport 53 -j DROP"
+
+
+def rate_rule(iface: str, guard: str) -> str:
+    """New outbound connections from bridge ``iface`` above ``NEW_CONN_RATE`` are dropped, so one pod's scan cannot fill
+    the provider's NAT state table (DAH-8584: one pod's scan took a provider's whole network offline). One bucket per
+    bridge and guard (``d`` DOCKER-USER's pair, ``f`` FORWARD's): a packet crosses both guards, so a shared bucket would
+    count it twice. Per bridge, never per source address: a renter with NET_ADMIN can add addresses."""
+    name = f"lr{hashlib.sha1(iface.encode()).hexdigest()[:8]}{guard}"  # within the 15 characters old kernels take
+    return (
+        f"-i {iface} -m conntrack --ctstate NEW -m hashlimit --hashlimit-above {NEW_CONN_RATE} "
+        f"--hashlimit-burst {NEW_CONN_BURST} --hashlimit-name {name} -j DROP"
+    )
 
 
 def ssh_count_rules(bridge: str) -> tuple[str, str]:
@@ -438,6 +457,9 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
         for proto in PROTOCOLS:
             for chain in chains:
                 steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
+        for chain in chains:
+            rule = rate_rule(match, "f" if chain == "$FNEW" else "d")
+            steps.append(("rate", f'$IPT -A {chain} {rule} || echo "{RATE_FAILED}: {match}"'))
     if forward_only:
         return steps + [
             ("forward-jump", _FORWARD_JUMP),
@@ -1121,6 +1143,8 @@ async def apply_rules(
             guarded["forward_unlisted"] = True
     if uncounted := [line for line in lines if line.startswith(COUNT_FAILED)]:
         logger.warning(f"Rental egress: SSH counting rules not reconciled: {uncounted}")
+    if unlimited := [line for line in lines if line.startswith(RATE_FAILED)]:
+        logger.warning(f"Rental egress: {unlimited}")
     if left := [line for line in lines if line.startswith("old jump")]:
         logger.warning(f"Rental egress: an old release's jump was not detached: {left}")
         if guarded is not None:
