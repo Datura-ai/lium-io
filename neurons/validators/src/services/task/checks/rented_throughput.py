@@ -29,16 +29,17 @@ from ..messages import render_message, rented_throughput_remediation
 from ..pipeline import CheckResult, Context
 from ..runner import SSHCommandResult
 from .container_download_speed import (
-    _DOWNLOAD_SCRIPT,
-    _FETCH_SCRIPT,
     _TIMEOUT_EXITS,
     _UPLOAD_NAMES,
     FETCH_TIMEOUT_SECONDS,
+    PATH_SECONDS,
     UPLOAD_HTTP_ERROR_READINGS_HELD,
     ContainerDownloadSpeedCheck,
     _is_slow,
     download_speed_command,
+    network_script,
     parse_download_speed,
+    parse_path,
 )
 from .rented_gpu_drop import POD_STATUS_RUNNING
 from .task_time import task_seconds_left
@@ -48,8 +49,8 @@ logger = logging.getLogger(__name__)
 DISK_PROBE_BYTES = 256 * 1024 * 1024
 DISK_TIMEOUT_SECONDS = 60
 # the 2 s busy window, the disk-pressure reading (2 s snapshots, syncfs poll cap), the disk probe (direct, then
-# buffered), both fetches and a second container start
-COMMAND_TIMEOUT_SECONDS = 270 + SNAPSHOT_SECONDS + SYNCFS_POLL_SECONDS
+# buffered), both fetches and a second container start, and that container's path read (DAH-7387)
+COMMAND_TIMEOUT_SECONDS = 270 + SNAPSHOT_SECONDS + SYNCFS_POLL_SECONDS + PATH_SECONDS
 # the upload's own fetch time; it runs only while the fleet rule is enforced, so record-only it costs no cycle time
 UPLOAD_SECONDS = 30
 PROBE_SKIPPED_MARKER = "lium_dp_skipped"
@@ -183,7 +184,7 @@ def throughput_command(
     probe = (
         download_speed_command(sysbox, _DISK_SCRIPT)
         + "; snap; "
-        + download_speed_command(sysbox, _FETCH_SCRIPT if _with_upload() else _DOWNLOAD_SCRIPT)
+        + download_speed_command(sysbox, network_script(upload=_with_upload()))
         + "; snap"
     )
     if not read_pressure:
@@ -762,6 +763,8 @@ class RentedThroughputCheck:
             "min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
             "min_upload_mbps": settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS,
             "disk_min_mb_per_s": settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S,
+            # DAH-7387: the idle check's own path read, recorded only
+            "path": parse_path(stdout),
         }
         if net == "fail":
             # what _judge confirmed, reused: no second control request to any endpoint

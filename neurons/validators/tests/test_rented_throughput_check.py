@@ -148,6 +148,7 @@ def flags(*, read_pressure: bool = True, enforce_pressure: bool = False, reachab
         CONTAINER_DOWNLOAD_SPEED_MIN_MBPS=10.0,
         CONTAINER_SPEED_FLEET_RULE_ENFORCED=enforced,
         CONTAINER_UPLOAD_SPEED_MIN_MBPS=10.0,
+        CONTAINER_LONG_RTT_SINK="",
         DISK_PRESSURE_CHECK_ENABLED=read_pressure,
         DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED=enforce_pressure,
     )
@@ -632,8 +633,19 @@ async def test_the_rented_upload_and_its_time_come_only_with_the_enforced_rule(e
         assert module.min_task_seconds_left() == module.MIN_TASK_SECONDS_LEFT + (module.UPLOAD_SECONDS if enforced else 0)
         command = throughput_command(False, ["c"])
     assert ("upl cf_up" in command) is enforced
+    # DAH-7387: the rented reading runs the idle check's own path read, never a measurement of its own
+    assert "ping -q -c 50 -i 0.2 1.1.1.1" in command
     # enforced, the missing upload line is a probe that died early; record-only nothing was asked of it
     assert net == ("inconclusive" if enforced else "pass")
+
+
+async def test_the_rented_reading_records_the_path_read():
+    downloads = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0) + UP
+    path = "lium_path_loss target=1.1.1.1 50 packets transmitted, 40 packets received, 20% packet loss\n"
+    with flags():
+        ctx = make_ctx(snaps() + disk() + downloads + path)[0]
+        reading, _, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+    assert reading["path"]["loss"][0]["loss_pct"] == 20.0 and reading["path"]["long_rtt_upload"] is None
 
 
 # a fetch cut mid-transfer (BusyBox wget's premature-EOF exit 1) is the node's when the validator reaches the endpoint

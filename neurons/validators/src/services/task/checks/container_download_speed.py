@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import shlex
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -88,8 +89,76 @@ _UPLOAD_PROBES = (
     f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} /tmp/e | tr '\\n' ' ')\"; }}; "
     + "; ".join(f"upl {name} {shlex.quote(url)}" for name, url in UPLOAD_ENDPOINTS)
 )
-_DOWNLOAD_SCRIPT = _DOWNLOAD_PROBES + "; exit 0"
 _FETCH_SCRIPT = _DOWNLOAD_PROBES + _UPLOAD_PROBES + "; exit 0"
+
+# DAH-7387: a short burst to the nearby anycast edge passed while a renter lost 1.3-1.7% at 63 KB/s on long paths.
+# The pod path's packet loss and one long-RTT flow are recorded with every reading; no verdict reads them yet.
+LOSS_TARGETS = ("1.1.1.1", "8.8.8.8")
+LOSS_PACKETS = 50
+LONG_RTT_SECONDS = 10
+# the flow, its warm-up excluded from the rate, and the pings still running after fast fetches
+PATH_SECONDS = LONG_RTT_SECONDS + LOSS_PACKETS // 5 + 5
+PATH_MARKER = "lium_path"
+_LOSS_RX = re.compile(r"(\d+) packets transmitted, (\d+) (?:packets )?received")
+_TX_BYTES = "cat /sys/class/net/eth0/statistics/tx_bytes"
+
+
+def network_script(upload: bool = True) -> str:
+    """The fetches (and the upload), with the pings to LOSS_TARGETS running alongside them, then each target's loss and,
+    when CONTAINER_LONG_RTT_SINK (host:port) is set, one TCP flow to it for LONG_RTT_SECONDS. Its rate is the container's
+    own tx counter over the last seconds of the flow (busybox has no client that reports what it sent)."""
+    pings = "".join(
+        f"ping -q -c {LOSS_PACKETS} -i 0.2 {t} >/tmp/p{i} 2>&1 & " for i, t in enumerate(LOSS_TARGETS)
+    )
+    loss = "; ".join(
+        f"l=$(grep 'packets transmitted' /tmp/p{i} || tail -n 1 /tmp/p{i}); "
+        f'echo "{PATH_MARKER}_loss target={t} $l"'
+        for i, t in enumerate(LOSS_TARGETS)
+    )
+    host, _, port = settings.CONTAINER_LONG_RTT_SINK.rpartition(":")
+    flow = ""
+    if host and port.isdigit():
+        warm = 2
+        flow = (
+            f"; (timeout {LONG_RTT_SECONDS + 1} nc {shlex.quote(host)} {port} </dev/zero >/dev/null 2>/tmp/le &); "
+            f"sleep {warm}; a=$({_TX_BYTES}); sleep {LONG_RTT_SECONDS - warm}; b=$({_TX_BYTES}); "
+            f'echo "{PATH_MARKER}_rtt bytes=$((b-a)) seconds={LONG_RTT_SECONDS - warm}"; '
+            f"echo \"{PATH_MARKER}_rtt_err $(head -c {_TAIL_CHARS} /tmp/le | tr '\\n' ' ')\""
+        )
+    return pings + _DOWNLOAD_PROBES + (_UPLOAD_PROBES if upload else "") + "; wait; " + loss + flow + "; exit 0"
+
+
+def parse_path(stdout: str) -> dict[str, Any]:
+    """Each target's loss (None with the ping's own last line when it gave no count) and the long-RTT flow's rate."""
+    loss: list[dict[str, Any]] = []
+    flow: dict[str, Any] | None = None
+    err = None
+    for line in (stdout or "").splitlines():
+        if line.startswith(f"{PATH_MARKER}_loss target="):
+            target, _, text = line[len(f"{PATH_MARKER}_loss target=") :].partition(" ")
+            m = _LOSS_RX.search(text)
+            sent, received = (int(m[1]), int(m[2])) if m else (None, None)
+            loss.append(
+                {
+                    "target": target,
+                    "sent": sent,
+                    "received": received,
+                    "loss_pct": round((sent - received) * 100 / sent, 1) if sent else None,
+                    "detail": None if sent else text.strip()[:_TAIL_CHARS] or None,
+                }
+            )
+        elif line.startswith(f"{PATH_MARKER}_rtt_err"):
+            err = line[len(f"{PATH_MARKER}_rtt_err") :].strip() or None
+        elif line.startswith(f"{PATH_MARKER}_rtt "):
+            tokens = dict(t.partition("=")[::2] for t in line[len(f"{PATH_MARKER}_rtt") :].split())
+            try:
+                got, seconds = int(tokens["bytes"]), float(tokens["seconds"])
+            except (KeyError, ValueError):
+                continue
+            flow = {"bytes": got, "seconds": seconds, "mbps": round(got * 8 / max(seconds, 0.01) / 1e6, 3)}
+    if flow is not None:
+        flow["detail"] = err
+    return {"loss": loss, "long_rtt_upload": flow}
 
 
 def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT) -> str:
@@ -405,7 +474,7 @@ class ContainerDownloadSpeedCheck:
         anchor = state.interval_anchor()
         keep_schedule = not due or (state.failures_in_a_row > 0 and anchor < state.at)
 
-        readings = await self._measure(ctx)
+        readings, path = await self._measure(ctx)
         judgement = await self._judge(ctx, readings)
         failing, no_verdict = judgement.is_failing, judgement.has_no_verdict
         unmeasured = [r for r in readings if r.judged_mbps is None]
@@ -444,6 +513,7 @@ class ContainerDownloadSpeedCheck:
                         "would_fail": [r.endpoint for r in judgement.would_fail],
                         "failures_in_a_row": failures,
                         "upload_http_errors_in_a_row": upload_http_errors,
+                        "path": path,
                     }
                 ),
             )
@@ -451,20 +521,21 @@ class ContainerDownloadSpeedCheck:
         await self._save(ctx, key, state)
         return self._verdict(ctx, state, probed=True)
 
-    async def _measure(self, ctx: Context) -> list[EndpointReading]:
+    async def _measure(self, ctx: Context) -> tuple[list[EndpointReading], dict[str, Any]]:
         result = await ctx.runner.run(
-            download_speed_command(bool(ctx.state.sysbox_runtime)),
-            timeout=COMMAND_TIMEOUT_SECONDS,
+            download_speed_command(bool(ctx.state.sysbox_runtime), network_script()),
+            timeout=COMMAND_TIMEOUT_SECONDS + PATH_SECONDS,
             retryable=False,
         )
         readings = parse_download_speed(result.stdout or "")
+        path = parse_path(result.stdout or "")
         if result.error_type is not None or all(r.error == "no_output" for r in readings):
             detail = f"{result.error_type or 'exit ' + str(result.exit_code)}: {(result.error_message or result.stderr or '')}"
             return [
                 EndpointReading(name, error="no_output", detail=detail[-_TAIL_CHARS:])
                 for name, _ in ENDPOINTS + UPLOAD_ENDPOINTS
-            ]
-        return readings
+            ], path
+        return readings, path
 
     async def _judge(
         self, ctx: Context, readings: list[EndpointReading], *, fleet: list[EndpointReading] | None = None
