@@ -67,6 +67,7 @@ from services.rented_pod_watch import RentedPodWatch
 from services.task.availability import RunningOutageTally
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
+from services.task.snapshot_backup import SnapshotBackup
 from services.task_service import JobResult, TaskService
 from services.verifyx_validation_service import NETWORK_GATE_TALLY, VerifyXValidationService
 
@@ -207,6 +208,7 @@ class Validator:
             attestation_service=self.attestation_service,
             pod_recovery=self.docker_service,
         )
+        self.snapshot_backup = SnapshotBackup(self.redis_service, task_service.pipeline_factory.snapshot_store)
         self.miner_service = MinerService(
             ssh_service=ssh_service,
             task_service=task_service,
@@ -230,6 +232,7 @@ class Validator:
             self.backend_client, self.redis_service, self.subtensor_client, self.default_extra
         )
         await self.restore_miner_scores()
+        await self.snapshot_backup.restore_store_from_redis()
         try:
             await self.redis_service.delete(PENDING_PODS_PREFIX)
         except Exception as e:
@@ -475,6 +478,11 @@ class Validator:
             # it knew at start; nothing of this cycle is left for the next one. A no-op once the withhold ran.
             await self.rollout.send_held_verified_job_resets(job_batch_id, rollout_window, job_block)
             await self.miner_wave.stop_early_publishes()
+            # a dry run measures nothing: its empty store must not replace the copy a real validator left
+            if not settings.DRY_RUN:
+                # scores first: a slow write of the copy must not hold them back
+                await self.persist_miner_scores()
+                await self.snapshot_backup.save_store_to_redis()
 
     async def open_cycle(
         self, miners: list[bittensor.NeuronInfo], current_block: int, cycle_asked_for_now: bool
@@ -1036,3 +1044,6 @@ class Validator:
             await SubtensorClient.shutdown()
 
         await self.persist_miner_scores()
+        # the express lane drops measurements between cycles; a stop in that gap must not bring them back
+        if getattr(self, "snapshot_backup", None) is not None and not settings.DRY_RUN:
+            await self.snapshot_backup.save_store_to_redis()

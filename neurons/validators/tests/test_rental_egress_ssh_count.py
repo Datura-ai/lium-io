@@ -58,12 +58,25 @@ def test_each_pod_bridge_gets_its_two_counting_rules_behind_the_egress_jump(tmp_
 
     _run(link_local_drop_script("br-0123456789ab", ["docker0", A], root, counted=[A]), env)
 
-    assert _rules(state) == list(rental_egress.ssh_count_rules(A))
+    assert _rules(state) == list(rental_egress._count_rules(A))
     # counting only: no target, and the shared and docker0 bridges get none
     assert all("-j" not in rule for rule in _rules(state))
     docker_user = _rules(state, "DOCKER-USER")
     assert docker_user[0] in (f"-j {chain}" for chain in rental_egress.CHAINS)
     assert docker_user[1] == f"-j {COUNT_CHAIN}"
+
+
+def test_each_pod_bridge_counts_its_new_outbound_connections_without_dropping_any(tmp_path):
+    env, state, root = _host(tmp_path)
+
+    _run(link_local_drop_script("br-0123456789ab", ["docker0", A], root, counted=[A]), env)
+
+    rule = rental_egress.new_connection_count_rule(A)
+    assert rule in _rules(state)
+    # leaving the pod's bridge, first packet of a flow only; no target, and nothing a reader of the SSH pair matches
+    assert rule.startswith(f"-i {A} -m conntrack --ctstate NEW ! --ctstatus CONFIRMED")
+    assert "-j" not in rule and ":22" not in rule and " 22" not in rule
+    assert not [r for r in _rules(state) if "docker0" in r]
 
 
 def test_a_second_apply_never_flushes_the_counting_chain_or_adds_a_second_copy(tmp_path):
@@ -73,7 +86,7 @@ def test_a_second_apply_never_flushes_the_counting_chain_or_adds_a_second_copy(t
 
     ops = (state / "ops").read_text().splitlines()
     assert not [op for op in ops if op.startswith(f"-F {COUNT_CHAIN}")]
-    assert _rules(state) == list(rental_egress.ssh_count_rules(A))
+    assert _rules(state) == list(rental_egress._count_rules(A))
     assert _rules(state, "DOCKER-USER").count(f"-j {COUNT_CHAIN}") == 1
     assert _rules(state, "DOCKER-USER")[0] != f"-j {COUNT_CHAIN}"  # the swap's jump stays first
 
@@ -81,11 +94,11 @@ def test_a_second_apply_never_flushes_the_counting_chain_or_adds_a_second_copy(t
 def test_a_bridge_that_left_loses_its_rules_and_a_new_one_gets_them(tmp_path):
     env, state, root = _host(tmp_path)
     _run(link_local_drop_script("br-0123456789ab", [A, B], root, counted=[A, B]), env)
-    assert _rules(state) == [*rental_egress.ssh_count_rules(A), *rental_egress.ssh_count_rules(B)]
+    assert _rules(state) == [*rental_egress._count_rules(A), *rental_egress._count_rules(B)]
 
     _run(link_local_drop_script("br-0123456789ab", [B], root, counted=[B]), env)
 
-    assert _rules(state) == list(rental_egress.ssh_count_rules(B))
+    assert _rules(state) == list(rental_egress._count_rules(B))
 
     _run(link_local_drop_script("br-0123456789ab", [], root, counted=[]), env)
     assert _rules(state) == []
@@ -111,7 +124,7 @@ def test_a_check_that_errors_adds_no_second_copy(tmp_path):
 
     out = _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), {**env, "FAIL_ON": f"-C {COUNT_CHAIN}"})
 
-    assert _rules(state) == list(rental_egress.ssh_count_rules(A))
+    assert _rules(state) == list(rental_egress._count_rules(A))
     assert any(line.startswith(COUNT_FAILED) for line in out.splitlines())
 
 

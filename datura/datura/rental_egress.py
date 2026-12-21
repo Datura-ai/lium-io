@@ -91,8 +91,9 @@ FORWARD_CHAINS = ("LIUM-EGRESS-FWD2-A", "LIUM-EGRESS-FWD2-B")
 # An older executor may still apply its own pair. Retire that state only after its replacement is in force.
 _PREVIOUS_FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
 _PREVIOUS_FORWARD_BOOT = "/etc/lium/rental-egress-forward-boot.sh"
-# Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
-# swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule by ``ssh_count_step``
+# Counting only (no target): each pod-own bridge's SSH bytes and its new outbound connections, read by liumd for the
+# node scrape. Never flushed or swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule
+# by ``ssh_count_step``
 COUNT_CHAIN = "LIUM-SSH-COUNT"
 COUNT_FAILED = "ssh count not applied"
 BRIDGE_NAME_OPTION = "com.docker.network.bridge.name"
@@ -373,6 +374,17 @@ def ssh_count_rules(bridge: str) -> tuple[str, str]:
     return f"-o {bridge} -p tcp -m tcp --dport 22", f"-i {bridge} -p tcp -m tcp --sport 22"
 
 
+def new_connection_count_rule(bridge: str) -> str:
+    """Counts each new outbound connection (any protocol) a pod-own bridge opens, as ``-S`` prints it; measurement
+    only, nothing is dropped or slowed. Only a flow's first packet: a one-way udp flow's later packets stay NEW (no
+    reply seen), but its conntrack entry is CONFIRMED once that first packet leaves."""
+    return f"-i {bridge} -m conntrack --ctstate NEW ! --ctstatus CONFIRMED"
+
+
+def _count_rules(bridge: str) -> tuple[str, ...]:
+    return (*ssh_count_rules(bridge), new_connection_count_rule(bridge))
+
+
 def ssh_count_step(bridges: list[str]) -> str:
     """Reconcile ``COUNT_CHAIN`` to exactly the rules of ``bridges``: add the missing ones, delete those of bridges that
     left, never flush (a flush zeroes the counters liumd reads). Its jump goes right behind the egress jump the swap
@@ -388,9 +400,9 @@ def ssh_count_step(bridges: list[str]) -> str:
     # Pass each counter rule as arguments once. Repeating the check, append and diagnostic
     # per rule can push the nested helper command over the kernel's single-argument limit.
     counter = ensure(COUNT_CHAIN, '"$@"', f"-A {COUNT_CHAIN}", "$*")
-    rx, tx = ssh_count_rules('"$COUNT_BRIDGE"')
+    per_bridge = "; ".join(f"ensure_count {r}" for r in _count_rules('"$COUNT_BRIDGE"'))
     jump = f"-j {COUNT_CHAIN}"
-    keep = "".join(f"*' {r} '*) continue ;; " for b in bridges for r in ssh_count_rules(b))
+    keep = "".join(f"*' {r} '*) continue ;; " for b in bridges for r in _count_rules(b))
     return "; ".join(
         [
             f"$IPT -N {COUNT_CHAIN} 2>/dev/null",
@@ -400,7 +412,7 @@ def ssh_count_step(bridges: list[str]) -> str:
             f'[ "$OP" = -A ] || continue; case " $RULE " in {keep}esac; '
             f'$IPT -D {COUNT_CHAIN} $RULE || echo "{COUNT_FAILED}: $RULE"; done; '
             f'else echo "{COUNT_FAILED}: chain not listed"; fi',
-            f"for COUNT_BRIDGE in {shlex.join(bridges)}; do ensure_count {rx}; ensure_count {tx}; done",
+            f"for COUNT_BRIDGE in {shlex.join(bridges)}; do {per_bridge}; done",
         ]
     )
 
