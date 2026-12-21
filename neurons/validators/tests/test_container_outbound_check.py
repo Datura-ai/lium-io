@@ -593,3 +593,30 @@ async def test_a_stopped_pod_keeps_its_confirmed_hold_until_its_own_network_pass
         assert [error["reason_code"] for error in held] == [NO_OUTBOUND_INTERNET]
     assert run_availability_errors(True, [*passed.extra_events, passed.event]) == []
     assert len(runner.commands) == 4  # the stopped cycles probe nothing
+
+
+@pytest.mark.parametrize("status, held", [("STOPPED", True), ("RUNNING", False)])
+async def test_a_stopped_rental_missing_from_the_rented_list_keeps_its_stored_hold_unprobed(status, held):
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+    from services.task.availability import run_availability_errors
+
+    # the rented list leaves stopped pods out, so the node looks idle; only the stored outage and the backend's
+    # record of the pod's rental know about it
+    pod_id = "9b49c020-6d25-43bf-8b08-c8d23ec74b4a"
+    own = f"lium-rentals-pod_{pod_id}"
+    redis, runner = FleetRedis(), FakeRunner(UP)
+    with flags() as clock:
+        ctx = make_ctx(runner, redis)
+        key = f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        stored = {"at": clock.now, "networks": {own: 2}, "seen": {own: clock.now}}
+        redis.store[key] = json.dumps(stored)
+        ctx.services.backend.get_pod_rental_active.return_value = PodRentalActiveResponse(active=True, status=status)
+        result = await ContainerOutboundCheck().run(ctx)
+    errors = run_availability_errors(True, [*result.extra_events, result.event])
+    assert result.passed and not result.fatal
+    if held:
+        assert [error["reason_code"] for error in errors] == [NO_OUTBOUND_INTERNET]
+        assert runner.commands == []  # no probe on a node whose rental is only stopped
+        assert json.loads(redis.store[key])["networks"] == {own: 2}
+    else:
+        assert errors == [] and len(runner.commands) == 1

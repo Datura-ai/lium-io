@@ -45,6 +45,7 @@ from .outbound_internet import EGRESS_NETWORK_MARKER, egress_probe_script, parse
 from .rental_owner import rental_of_this_node
 from .rented_gpu_drop import POD_STATUS_RUNNING
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
+from .stale_container_cleanup import pod_id_of_container
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -182,6 +183,12 @@ class ContainerOutboundCheck:
             no_verdict = f"the rental's pods run on no network yet: {pods}"
             unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
             return self._keep_hold(ctx, unmeasured, list(dict.fromkeys(own)), before)
+        if networks == [RENTAL_NETWORK_NAME] and (stopped := await self._stopped_pod_networks(ctx, before)):
+            # a stopped pod is not in the rented list, so the node looks idle; its rental is still open, and a pass on
+            # the idle bridge says nothing about the pod's own network, so its confirmed outage stays held unprobed
+            no_verdict = f"a stopped rental's pod network keeps its confirmed outage: {stopped}"
+            unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
+            return self._keep_hold(ctx, unmeasured, stopped, before)
         timeout = command_timeout_seconds(len(networks))
 
         if task_seconds_left(ctx) < timeout + _RESERVE_SECONDS:
@@ -265,6 +272,26 @@ class ContainerOutboundCheck:
                 impact="New rentals remain paused until the affected network passes an outbound check",
             ))
         return result
+
+    async def _stopped_pod_networks(self, ctx: Context, before: dict[str, int]) -> list[str]:
+        """Stored confirmed pod networks whose rental the backend still keeps open with the pod STOPPED."""
+        stopped = []
+        for name, count in before.items():
+            pod_id = pod_id_of_container(name.removeprefix(f"{RENTAL_NETWORK_NAME}-"))
+            if count < READINGS_BEFORE_VERDICT or pod_id is None:
+                continue
+            try:
+                record = await ctx.services.backend.get_pod_rental_active(pod_id)
+            except Exception:  # noqa: BLE001 — unknown: the probe runs as on an idle node
+                continue
+            if (
+                record is not None
+                and record.active
+                and record.status == "STOPPED"
+                and record.executor_id in (None, str(ctx.executor.uuid))
+            ):
+                stopped.append(name)
+        return stopped
 
     def _failed(self, ctx: Context, what: dict[str, Any]) -> CheckResult:
         # the rental probe's egress failure: one reason code and one fix for providers, whichever check found it. Here
