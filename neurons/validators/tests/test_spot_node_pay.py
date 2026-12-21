@@ -77,6 +77,7 @@ def _node(uuid: str, **overrides) -> JobResult:
         gpu_count=8,
         collateral_deposited=True,
         sysbox_runtime=True,
+        has_lium_filler=True,
     )
     fields.update(overrides)
     return JobResult(**fields)
@@ -844,6 +845,20 @@ def test_a_floored_node_below_the_minimum_driver_adds_no_floor_cost():
     assert _paid_rate(full) == pytest.approx(FLOOR_FACTOR * 8.0)
     assert incentive._unbucketed_rental_cost == pytest.approx(8 * (FLOOR_FACTOR * 8.0 - HOURLY_RATE * 0.5))
     _assert_pool_pays_exactly(incentive)
+
+
+def test_a_secure_node_with_no_default_job_on_it_gets_no_floor():
+    # DAH-8593: the floor pays for what the Default Job earns on the node, so a node with none keeps its rate
+    with_job, without_job = (
+        _node(f"secure-{i}", has_lium_filler=has_job, filler_revenue_per_gpu_hour=2 * HOURLY_RATE)
+        for i, has_job in enumerate((True, False))
+    )
+
+    incentive = _run([with_job, without_job])
+
+    assert with_job.floor_top_up_rate > 0
+    assert not without_job.floor_top_up_rate
+    assert incentive._unbucketed_rental_cost == pytest.approx(8 * with_job.floor_top_up_rate)
 
 
 def test_floor_lifts_the_free_remainder_of_a_partially_rented_split_node(
