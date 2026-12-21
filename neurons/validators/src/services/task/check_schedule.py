@@ -57,7 +57,7 @@ class CheckSchedule:
 
 
 class SnapshotStore:
-    # In process for the observation phase: a restart only makes every check run as never measured.
+    # In process: no check waits on Redis. SnapshotBackup copies it to Redis between cycles for a restart.
     # A measurement is saved when its run ends, so the front holds about the oldest and expires first.
     def __init__(self, ttl: timedelta = SNAPSHOT_TTL):
         self.ttl_seconds = ttl.total_seconds()

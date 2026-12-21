@@ -46,12 +46,17 @@ class CheckRunner:
         self.log = StructuredLogger(logger)
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
-        if not isinstance(check, ScheduledCheck) or ctx.config.first_pass:
+        if not isinstance(check, ScheduledCheck):
             return await check.run(ctx)
 
         check_id = check.check_id
         # one snapshot per node and check; a skip keeps it untouched until its window expires
         key = f"{_node_key(ctx)}:{check_id}"
+        if ctx.config.first_pass:
+            # live with right-sized probes, so nothing is saved; what an earlier cycle saved must not outlive
+            # a pass that may have found the node worse, so the next cycle measures it again
+            self.store.drop(key)
+            return await check.run(ctx)
         previous = self.store.last_snapshot(key)
         now = time.time()
         reused = self._result_from_measurement(check, ctx, previous) if previous else None
