@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
@@ -23,7 +24,26 @@ from starlette.requests import ClientDisconnect
 
 from services.telemetry_registry import READER, TelemetryRegistry
 
-logger = logging.getLogger("uvicorn.error")
+LOGGER = "telemetry_receiver"
+# writes its message as the whole line: the shared JSON formatter imports the validator settings
+logger = logging.getLogger(LOGGER)
+logger.setLevel(logging.INFO)
+handler = logging.StreamHandler()
+handler.setFormatter(logging.Formatter("%(message)s"))
+logger.addHandler(handler)
+
+LOGGED_READINGS = {
+    "cpu_busy_pct": True,
+    "ram_available_bytes": True,
+    "disk_io": {"read_bytes_s", "write_bytes_s", "write_await_ms"},
+    "docker_disk": {"free_bytes"},
+    "network": {"rx_bytes_s", "tx_bytes_s"},
+    "gpu": {
+        "count": True,
+        "devices": {"__all__": {"uuid", "utilization_pct", "temperature_c", "vram_used_mib"}},
+    },
+    "docker_info_ok": True,
+}
 
 
 class AcceptedReport(NamedTuple):
@@ -72,7 +92,7 @@ def receiver(
     min_interval: float,
     lifespan=None,
 ) -> FastAPI:
-    # One worker owns admission state. No observation body is retained.
+    # One worker owns admission state. Only LOGGED_READINGS of an accepted report are kept, in the log.
     origin = os.environ["LIUMD_REPORT_ORIGIN"]
     validate_origin(origin)
     app = FastAPI(openapi_url=None, redirect_slashes=False, lifespan=lifespan)
@@ -106,17 +126,27 @@ def receiver(
         raw = bytearray()
         verified = False
         measured = None
+        report = None
 
         def finish(status: int) -> Response:
-            logger.info(
-                "telemetry received_ms=%d executor=%s measured_ms=%s status=%d bytes=%d processing_ms=%.2f",
-                time.time_ns() // 1_000_000,
-                executor if verified else "-",
-                measured,
-                status,
-                len(raw),
-                (time.monotonic() - start) * 1000,
-            )
+            accepted = status == 204
+            line = {
+                "level": "INFO",
+                "logger": LOGGER,
+                "message": "Telemetry report accepted" if accepted else "Telemetry report rejected",
+                "extra": {
+                    "executor_uuid": str(executor) if verified else None,
+                    "status": status,
+                    "received_ms": time.time_ns() // 1_000_000,
+                    "measured_ms": measured,
+                    "bytes": len(raw),
+                    "processing_ms": round((time.monotonic() - start) * 1000, 2),
+                    "readings": report.observation.model_dump(mode="json", include=LOGGED_READINGS)
+                    if accepted
+                    else None,
+                },
+            }
+            logger.info(json.dumps(line, separators=(",", ":")))
             return Response(status_code=status)
 
         if (
