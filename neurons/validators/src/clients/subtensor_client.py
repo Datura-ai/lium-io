@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import functools
 import json
 import time
 from collections.abc import Callable, Sequence
@@ -881,18 +880,14 @@ class SubtensorClient:
         message = {"normalized_scores": normalized_scores}
         await self.redis_service.publish(NORMALIZED_SCORE_CHANNEL, message)
 
-        # Process weights for blockchain
-        # reads the subnet's weight limits from the chain
-        processed_uids, processed_weights = await self.run_chain_read(
-            functools.partial(
-                process_weights_for_netuid,
-                uids=uids,
-                weights=weights,
-                netuid=self.netuid,
-                subtensor=self.subtensor,
-                metagraph=metagraph,
+        # Process weights for blockchain: reads the subnet's weight limits from the chain. The client is read inside
+        # the chain read, since a redial running in a thread leaves none until it connects
+        def process_weights():
+            return process_weights_for_netuid(
+                uids=uids, weights=weights, netuid=self.netuid, subtensor=self.subtensor, metagraph=metagraph
             )
-        )
+
+        processed_uids, processed_weights = await self.run_chain_read(process_weights)
 
         logger.info(
             _m(
