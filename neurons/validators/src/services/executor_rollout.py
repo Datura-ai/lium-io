@@ -31,6 +31,7 @@ from core.utils import _m
 from incentive.config import BASE_GPU_MAP
 from incentive.estimates import score_added_result
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
+from services.const import MAX_ROLLOUT_GRACE_CYCLES
 from services.executor_image_policy import normalize_sha256_digest
 from services.redis_service import (
     LAST_SCORED_RESULT_TTL_SECONDS,
@@ -39,7 +40,7 @@ from services.redis_service import (
     last_scored_result_key,
     last_scored_result_vouch_key,
 )
-from services.task.availability import AvailabilityErrorCode, _is_the_nodes_own_fault
+from services.task.availability import APPLIES_WHEN_FREE, AvailabilityErrorCode, _is_the_nodes_own_fault
 from services.task.checks.rental_owner import listed_under_another_miner, rental_owned_by
 from services.task.checks.executor_image import observed_executor_digest
 from services.task.messages import (
@@ -75,8 +76,7 @@ ROLLOUT_GRACE = "ROLLOUT_GRACE"
 # the next scored cycle is not shorter than the last (3600 s + d_next − d_last), and the hourly
 # sweep catches it whenever it runs inside the excess, so the cap stays at 2. A new window may open
 # only once one uncovered cycle has published (`cycles_seen >= grace_cycles + 2`), so two pushes
-# back to back cannot chain windows either.
-MAX_ROLLOUT_GRACE_CYCLES = 2
+# back to back cannot chain windows either. MAX_ROLLOUT_GRACE_CYCLES (services/const.py) is that cap.
 # DAH-6560: how long the release just replaced still reads CURRENT, counted like the window (the cycle
 # the change is seen is cycle 1) and restarted by every change, a second push inside the window too.
 # Separate from the window: it changes only the image verdict, never withholds a result, so it has no
@@ -675,7 +675,11 @@ def _rental_change(
     if result.validation_event and _is_the_nodes_own_fault(result.validation_event.model_dump()):
         return None
     # an earlier check's finding (a GPU fault) hides the node and must be published
-    if any(error.get("reason_code") != reason for error in result.availability_errors or []):
+    # an entry the node takes only once free (DAH-8541) is no finding of this cycle
+    if any(
+        error.get("reason_code") != reason and error.get(APPLIES_WHEN_FREE) is not True
+        for error in result.availability_errors or []
+    ):
         return None
     before, after = node_rentals(at_start, miner_hotkey, result), node_rentals(at_end, miner_hotkey, result)
     return None if before == after else (before, after)

@@ -128,6 +128,16 @@ version3_ge() {
         exit 0 }'
 }
 
+driver_required_version() {
+    # the validators' rule (core/nvidia_driver.py): the floor of the lowest listed branch at or above the driver's own,
+    # the highest floor above them all, and never below MIN_NVIDIA_DRIVER
+    local major=${1%%.*} floor
+    for floor in $NVIDIA_DRIVER_BRANCH_FLOORS; do
+        [ "${floor%%.*}" -ge "$major" ] && break
+    done
+    if version3_ge "$floor" "$MIN_NVIDIA_DRIVER"; then echo "$floor"; else echo "$MIN_NVIDIA_DRIVER"; fi
+}
+
 kernel_supports_idmapped() {
     # overlayfs over ID-mapped mounts landed in 5.19; without it sysbox falls back to shiftfs
     version_ge "$(uname -r)" 5 19
@@ -296,7 +306,8 @@ fail_no_idmapped() {
 # sysbox. `--check` runs them all plus the checks on what this script installs. Paths under
 # SYSBOX_SETUP_HOST_ROOT so tests can point them at a fixture tree; commands are stubbed on PATH.
 
-MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: an idle node below it earns nothing after the cutoff
+MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: a node below this minimum already fails the listing check
+NVIDIA_DRIVER_BRANCH_FLOORS="580.178.04 595.91.07 610.57.04 615.71.09"   # validators' NVIDIA_DRIVER_BRANCH_FLOORS (ascending)
 MIN_DISK_TO_VRAM_RATE="1.5"     # validators' MIN_DISK_TO_VRAM_RATE (rental_price.py): idle pay needs total disk >= 1.5x total VRAM
 MIN_FREE_STORAGE_GB=100         # VerifyX storage challenge: "Insufficient storage: N GB allocated, 100 GB required"
 NODE_IMAGES_GB=40               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
@@ -1512,11 +1523,29 @@ nvidia_driver_package() {
     fi
 }
 
+driver_fix_lines() {
+    # $1 the validators' minimum. A newer driver of another branch can still be below its own branch's floor, so the fix
+    # names the minimum's branch, and offers apt's package only when the version apt would install reaches the minimum.
+    local required=$1 branch=${1%%.*} pkg candidate
+    pkg=$(nvidia_driver_package)
+    pkg=${pkg/580/$branch}
+    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
+    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
+    candidate=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null \
+        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }')
+    if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
+        echo "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; apt installs $candidate"
+    else
+        echo "Install NVIDIA's $branch-branch driver $required or later from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+    fi
+    echo "After the reboot: $(self_cmd --check)"
+}
+
 check_nvidia_driver() {
-    local driver
+    local driver required fix
     if ! command -v nvidia-smi &>/dev/null; then
-        pf_fix "nvidia-smi not found — no NVIDIA driver installed." \
-            "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # Ubuntu; or your vendor's driver package"
+        mapfile -t fix < <(driver_fix_lines "$(driver_required_version 0)")
+        pf_fix "nvidia-smi not found — no NVIDIA driver installed." "${fix[@]}"
         return 1
     fi
     # nvidia-smi prints its errors on stdout ("Failed to initialize NVML: Driver/library version mismatch"), so only a
@@ -1527,12 +1556,14 @@ check_nvidia_driver() {
             "sudo reboot   # then check 'nvidia-smi'; if it still fails: sudo dkms autoinstall && sudo reboot"
         return 1
     fi
-    if version3_ge "$driver" "$MIN_NVIDIA_DRIVER"; then
+    required=$(driver_required_version "$driver")
+    if version3_ge "$driver" "$required"; then
         pf_pass "NVIDIA driver $driver ($(nvidia-smi --list-gpus 2>/dev/null | grep -c '^GPU') GPU(s))."
         return 0
     fi
-    pf_fix "NVIDIA driver $driver is below $MIN_NVIDIA_DRIVER, the validators' minimum — an idle node below it earns nothing." \
-        "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # stop rentals first"
+    mapfile -t fix < <(driver_fix_lines "$required")
+    pf_fix "NVIDIA driver $driver is below $required, the validators' minimum for its branch — an idle node below it is held and earns nothing." \
+        "${fix[@]}"
 }
 
 check_nvidia_toolkit() {

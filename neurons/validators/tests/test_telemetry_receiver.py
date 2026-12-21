@@ -3,8 +3,10 @@ import json
 import logging
 import socket
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -13,7 +15,10 @@ import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from datura.telemetry import MAX_BYTES, REPORT_PATH, key_id, signing_bytes
-from telemetry_receiver import create_app
+from redis.exceptions import ConnectionError as RedisConnectionError
+from telemetry_receiver import create_app, create_registered_app
+
+from services.telemetry_registry import REGISTRY
 
 ORIGIN = "https://telemetry.example"
 
@@ -26,7 +31,13 @@ def receiver(monkeypatch):
     monkeypatch.setenv("LIUMD_REPORT_ORIGIN", ORIGIN)
     monkeypatch.setenv("LIUMD_PUBLIC_KEY", public)
     monkeypatch.setenv("LIUMD_EXECUTOR_UUID", executor)
-    config = uvicorn.Config(create_app(), log_config=None, access_log=False, lifespan="off")
+    with running_receiver(create_app()) as base:
+        yield base, key, executor
+
+
+@contextmanager
+def running_receiver(app):
+    config = uvicorn.Config(app, log_config=None, access_log=False, lifespan="on")
     server = uvicorn.Server(config)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -34,7 +45,7 @@ def receiver(monkeypatch):
         thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{listener.getsockname()[1]}", key, executor
+            yield f"http://127.0.0.1:{listener.getsockname()[1]}"
         finally:
             server.should_exit = True
             thread.join(timeout=5)
@@ -169,3 +180,101 @@ def test_limits_and_route(receiver):
     assert requests.get(base + "/docs", timeout=3).status_code == 404
     assert requests.get(base + REPORT_PATH, timeout=3).status_code == 405
     assert requests.post(base + REPORT_PATH + "/", timeout=3).status_code == 404
+
+
+@pytest.fixture
+def registered_receiver(monkeypatch):
+    redis = AsyncMock()
+    monkeypatch.setenv("LIUMD_REPORT_ORIGIN", ORIGIN)
+    monkeypatch.setenv("REDIS_HOST", "redis.example")
+    monkeypatch.setenv("REDIS_PORT", "6379")
+    monkeypatch.setenv("TELEMETRY_READER_PASSWORD", "test")
+    monkeypatch.setattr("telemetry_receiver.Redis", lambda **kwargs: redis)
+    with running_receiver(create_registered_app()) as client:
+        yield client, redis
+    redis.aclose.assert_awaited_once()
+
+
+def binding(executor, key):
+    return (
+        str(executor).encode()
+        + b" "
+        + key.public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH)
+    )
+
+
+def submit(client, key, measured, *, tamper=False):
+    observation = json.loads(
+        (Path(__file__).resolve().parents[3] / "datura/tests/telemetry.json").read_text()
+    )
+    body = json.dumps(
+        dict(version=1, measured_at_ms=measured, collection_ms=1000, observation=observation)
+    ).encode()
+    signed = headers(key, body)
+    return requests.post(
+        client + REPORT_PATH, timeout=3, headers=signed, data=body + (b" " if tamper else b"")
+    ).status_code
+
+
+def test_verified_key_is_required_and_rate_is_per_executor(registered_receiver, caplog):
+    client, redis = registered_receiver
+    key, another = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    executor = uuid4()
+    now = time.time_ns() // 1_000_000
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+
+    redis.hget.return_value = None
+    assert submit(client, key, now) == 401
+    redis.hget.return_value = binding(executor, key)
+    assert submit(client, key, now, tamper=True) == 401
+    assert str(executor) not in caplog.text
+    assert submit(client, key, now) == 204
+    redis.hget.assert_called_with(REGISTRY, key_id(key.public_key()))
+    assert str(executor) in caplog.text
+    assert submit(client, key, now) == 409
+    assert submit(client, key, now + 1) == 429
+    redis.hget.return_value = binding(uuid4(), another)
+    assert submit(client, another, now) == 204
+    redis.hget.return_value = None
+    assert submit(client, key, now + 2) == 401
+
+
+def test_same_measurement_stays_rejected_after_reregistration(registered_receiver):
+    client, redis = registered_receiver
+    key = Ed25519PrivateKey.generate()
+    measured = time.time_ns() // 1_000_000
+    redis.hget.return_value = binding(uuid4(), key)
+    assert submit(client, key, measured) == 204
+
+    redis.hget.return_value = binding(uuid4(), key)
+
+    assert submit(client, key, measured) == 409
+    assert submit(client, key, measured + 1) == 204
+
+
+def test_registry_outage_and_mismatched_binding_fail_closed(registered_receiver):
+    client, redis = registered_receiver
+    now = time.time_ns() // 1_000_000
+    key = Ed25519PrivateKey.generate()
+
+    redis.hget.side_effect = RedisConnectionError()
+    assert submit(client, key, now) == 503
+    redis.hget.side_effect = None
+    redis.hget.return_value = binding(uuid4(), Ed25519PrivateKey.generate())
+    assert submit(client, key, now) == 503
+
+
+@pytest.mark.parametrize("fingerprint", ["Z" * 64, "0" * 64])
+def test_malformed_headers_do_not_read_redis(registered_receiver, fingerprint):
+    client, redis = registered_receiver
+    headers = {
+        "Content-Type": "application/json",
+        "X-Lium-Key": fingerprint,
+        "X-Lium-Signature": "!" * 88,
+    }
+
+    assert (
+        requests.post(client + REPORT_PATH, timeout=3, data=b"{}", headers=headers).status_code
+        == 401
+    )
+    redis.hget.assert_not_called()

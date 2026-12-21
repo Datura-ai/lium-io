@@ -204,6 +204,13 @@ async def test_an_earlier_gpu_finding_stands_with_the_failure():
 
 
 @pytest.mark.asyncio
+async def test_dah8541_an_entry_the_node_takes_once_free_does_not_stop_the_withhold():
+    hold = {"reason_code": "VERIFICATION_FAILED", "applies_when_free": True}
+    _, withheld = await _rule([_fail(RENTAL, availability_errors=[hold])], _listed(pods={NODE: ["p1"]}), _listed())
+    assert len(withheld) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_failure_published_early_stands():
     _, withheld = await _rule([_fail(PORTS)], _listed(), _listed(fillers={NODE: ["f"]}), published_early={NODE})
     assert withheld == []

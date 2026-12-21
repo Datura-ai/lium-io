@@ -1,14 +1,14 @@
 {
   "schema": "liumd.binary-manifest/1",
-  "build_sha": "a2a86b4a8af3",
+  "build_sha": "4e6d559d7cce",
   "binaries": {
     "x86_64": {
       "file": "liumd-amd64",
-      "sha256": "f6253e5bddac175d650338ca4c75936e9eac59407ea73fb4ec3f221c9feb964e"
+      "sha256": "acbdd9886a7bb748a4fdfb6b5ea8ce419bf073cfea9af4da2dd5341b9b51ece6"
     },
     "aarch64": {
       "file": "liumd-arm64",
-      "sha256": "94c70a80fbf3abd170b95597ce07b7f421c686e80b273ec287be252a5722a4ab"
+      "sha256": "a5c57e769fbef328c039956db8ef88471af4a088a491b43d929ceab0eb84fdfb"
     }
   }
 }
