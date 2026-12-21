@@ -27,10 +27,10 @@ libc = ctypes.CDLL(None, use_errno=True)
 number = {"x86_64": 321, "aarch64": 280}.get(platform.machine()) or sys.exit("unsupported arch")
 
 
-def bpf(cmd, attr):
+def bpf(cmd, attr, fail=True):
     buf = ctypes.create_string_buffer(attr, 160)
     res = libc.syscall(number, cmd, buf, 160)
-    if res < 0:
+    if res < 0 and fail:
         sys.exit("bpf %d: %s" % (cmd, os.strerror(ctypes.get_errno())))
     return res
 
@@ -68,7 +68,15 @@ if mode != "remove" and not os.path.exists(pin):
     if mode == "all":
         link = bpf(17, struct.pack("<QI", 0, prog))
         path = ctypes.create_string_buffer(pin.encode())
-        bpf(6, struct.pack("<QI", ctypes.addressof(path), link))
+        attr = struct.pack("<QI", ctypes.addressof(path), link)
+        # some hosts have no bpffs on /sys/fs/bpf (pin fails with ENOENT): mount it in PID 1's namespace, as systemd does
+        if bpf(6, attr, fail=False) < 0:
+            # not os.path.ismount: its realpath turns /proc/1/root into this container's own /
+            if ctypes.get_errno() != 2 or any(line.split()[4] == "/sys/fs/bpf" for line in open("/proc/1/mountinfo")):
+                sys.exit("bpf 6: %s" % os.strerror(ctypes.get_errno()))
+            if libc.setns(os.open("/proc/1/ns/mnt", os.O_RDONLY), 0x20000) or libc.mount(b"bpf", b"/sys/fs/bpf", b"bpf", 0, None):
+                sys.exit("bpffs: %s" % os.strerror(ctypes.get_errno()))
+            bpf(6, attr)
 if mode == "remove" and os.path.exists(pin):
     os.unlink(pin)
 loaded = any(line.startswith("tls ") for line in open("/proc/modules"))
