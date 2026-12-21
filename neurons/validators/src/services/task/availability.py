@@ -119,8 +119,8 @@ NODE_GPU_FAULT_CODES = frozenset(
 )
 
 
-# DAH-8541: an entry the node takes once free (the driver hold of a rented node below the floor). The backend's listing
-# and rent guard skip it while a pod holds the node, so the node is held the moment its last rental ends.
+# DAH-8541: the driver hold of a rented node below the floor. The backend refuses new rentals on it at once and leaves
+# the running ones, their score and the node's heartbeat alone.
 APPLIES_WHEN_FREE = "applies_when_free"
 
 

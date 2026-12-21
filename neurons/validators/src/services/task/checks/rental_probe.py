@@ -863,7 +863,10 @@ def with_the_hold_when_free(ctx: Context, checks: list, errors: list[dict] | Non
     hold = availability_errors([failed_check_event(False, [event])])[0].model_dump(mode="json")
     # the probe event a free node gets is never sent for a rented one: the entry carries its version and fix
     hold["what_we_saw"] |= {"driver": driver, "required": minimum}
-    hold["remediation"] = event.remediation
+    hold["remediation"] = (
+        f"Wait until every rental on the node ends: the reboot a driver upgrade needs stops every pod on the host. "
+        f"{event.remediation}"
+    )
     return [*errors, {**hold, APPLIES_WHEN_FREE: True}]
 
 

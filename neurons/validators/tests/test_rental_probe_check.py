@@ -2995,6 +2995,7 @@ async def test_dah8541_a_rented_node_below_the_floor_sends_the_hold_it_takes_onc
     ]
     assert errors[0]["what_we_saw"] | {"driver": "580.159.03", "required": "580.178.04"} == errors[0]["what_we_saw"]
     assert "580.178.04" in errors[0]["remediation"]
+    assert errors[0]["remediation"].startswith("Wait until every rental on the node ends")
     # serialized like every other entry, so the backend reads its message rather than calling the node unreachable
     assert errors[0]["message"] and "reach_source" in errors[0] and "event" not in errors[0]
     # the node's own driver: never counted as our outage or silenced with one
