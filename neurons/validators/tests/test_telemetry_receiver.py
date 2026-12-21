@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -16,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from datura.telemetry import MAX_BYTES, REPORT_PATH, key_id, signing_bytes
 from redis.exceptions import ConnectionError as RedisConnectionError
-from telemetry_receiver import create_app, create_registered_app
+from telemetry_receiver import REPLAY_RETENTION_SECONDS, create_app, create_registered_app
 
 from services.telemetry_registry import REGISTRY
 
@@ -60,7 +61,7 @@ def headers(key, body, origin=ORIGIN):
     }
 
 
-def report(offset=0):
+def report(offset=0, **readings):
     observation = json.loads(
         (Path(__file__).resolve().parents[3] / "datura/tests/telemetry.json").read_text()
     )
@@ -69,28 +70,75 @@ def report(offset=0):
             version=1,
             measured_at_ms=time.time_ns() // 1_000_000 + offset,
             collection_ms=1000,
-            observation=observation,
+            observation=observation | readings,
         ),
         separators=(",", ":"),
     ).encode()
 
 
-def test_accept_once_and_log_only_metadata(receiver, caplog):
+def logged_requests(caplog):
+    lines = [record.getMessage() for record in caplog.records if record.name == "telemetry_receiver"]
+    return [json.loads(line)["extra"] for line in lines]
+
+
+def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
     base, key, executor = receiver
-    body = report()
+    gpu = {
+        "uuid": "GPU-00000000-0000-4000-8000-000000000001",
+        "vram_total_mib": 8192.0,
+        "vram_used_mib": 87.0,
+        "utilization_pct": 42.0,
+        "temperature_c": 61,
+        "power_mw": 7764,
+        "power_limit_w": 180.0,
+        "clock_mhz": 139,
+        "clocks_event_reasons": 1,
+    }
+    body = report(
+        docker_disk={"free_bytes": 4096, "free_inodes": 10, "read_only": False},
+        network={
+            "rx_bytes_s": 113.5,
+            "tx_bytes_s": 65.5,
+            "rx_errors": 0,
+            "tx_errors": 0,
+            "rx_drops": 0,
+            "tx_drops": 0,
+        },
+        gpu={"count": 1, "incomplete": False, "devices": [gpu]},
+    )
     signed = headers(key, body)
-    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    caplog.set_level(logging.INFO, logger="telemetry_receiver")
 
     response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=signed)
+    repeated = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=signed)
 
     assert response.status_code == 204 and not response.content
-    assert executor in caplog.text and f"bytes={len(body)}" in caplog.text
-    assert "dirty_bytes" not in caplog.text
+    assert repeated.status_code == 409
+    accepted, rejected = logged_requests(caplog)
+    assert accepted["executor_uuid"] == rejected["executor_uuid"] == executor
+    assert accepted["status"] == 204 and accepted["bytes"] == len(body)
+    assert accepted["readings"] == {
+        "cpu_busy_pct": 0.0,
+        "ram_available_bytes": 2048,
+        "docker_disk": {"free_bytes": 4096},
+        "disk_io": {"read_bytes_s": 0.0, "write_bytes_s": 1024.0, "write_await_ms": 0.5},
+        "network": {"rx_bytes_s": 113.5, "tx_bytes_s": 65.5},
+        "gpu": {
+            "count": 1,
+            "devices": [
+                {
+                    "uuid": gpu["uuid"],
+                    "vram_used_mib": 87.0,
+                    "utilization_pct": 42.0,
+                    "temperature_c": 61,
+                }
+            ],
+        },
+        "docker_info_ok": False,
+    }
+    assert rejected["status"] == 409 and rejected["readings"] is None
     assert signed["x-lium-signature"] not in caplog.text
     assert signed["x-lium-key"] not in caplog.text
-    assert (
-        requests.post(base + REPORT_PATH, timeout=3, data=body, headers=signed).status_code == 409
-    )
 
 
 @pytest.mark.parametrize(
@@ -101,7 +149,7 @@ def test_missing_credentials_cannot_claim_a_sample(receiver, caplog, missing):
     body = report()
     signed = headers(key, body)
     incomplete = {name: value for name, value in signed.items() if name not in missing}
-    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    caplog.set_level(logging.INFO, logger="telemetry_receiver")
 
     response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=incomplete)
 
@@ -125,12 +173,14 @@ def test_unverified_request_has_no_executor_identity(receiver, caplog, failure):
         signed = headers(key, body, "https://other.example")
     else:
         signed["x-lium-signature"] = "!" * 88
-    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    caplog.set_level(logging.INFO, logger="telemetry_receiver")
 
     response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=signed)
 
     assert response.status_code == 401
-    assert executor not in caplog.text and "executor=-" in caplog.text
+    assert executor not in caplog.text
+    (rejected,) = logged_requests(caplog)
+    assert rejected["executor_uuid"] is None and rejected["readings"] is None
 
 
 @pytest.mark.parametrize(
@@ -161,6 +211,28 @@ def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body
         ).status_code
         == 204
     )
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        "telemetry_receiver.time",
+        SimpleNamespace(monotonic=lambda: clock.now, time_ns=time.time_ns),
+    )
+    return clock
+
+
+# clock comes first: the receiver schedules its first cleanup when it is created
+def test_repeated_report_is_rejected_until_retention_ends(clock, receiver):
+    base, key, _ = receiver
+    measured = time.time_ns() // 1_000_000
+    assert submit(base, key, measured) == 204
+
+    clock.now = REPLAY_RETENTION_SECONDS - 1
+    assert submit(base, key, measured) == 409
+    clock.now = REPLAY_RETENTION_SECONDS
+    assert submit(base, key, measured) == 204
 
 
 def test_limits_and_route(receiver):
@@ -221,7 +293,7 @@ def test_verified_key_is_required_and_rate_is_per_executor(registered_receiver, 
     key, another = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
     executor = uuid4()
     now = time.time_ns() // 1_000_000
-    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    caplog.set_level(logging.INFO, logger="telemetry_receiver")
 
     redis.hget.return_value = None
     assert submit(client, key, now) == 401
