@@ -26,11 +26,19 @@ UNACKED_CYCLE_REPORTS_MAX = 200
 # cycle reports scored while no burner was verified: never sent as they are, moved to the replay list with the next
 # verified burner, so a burner check failing for a while delays those cycles' settlement instead of dropping them
 PARKED_CYCLE_REPORTS_KEY = "settlement_burnerless_cycle_reports"
+PARKED_UNBURNED_FIELD = "unburned_share"
 # one cycle's settlement HTTP (kept reports, pending inclusions, this cycle's report) is cut off past this, retries
 # included, so a slow backend cannot hold up the cycle; what was not delivered stays in Redis for the next cycle
 SETTLEMENT_REPORTING_BUDGET_SECONDS = 60
 # the shadow comparison runs after the live weights; this caps how long it can hold up the rest of the tick
 SHADOW_COMPARISON_BUDGET_SECONDS = 30
+
+
+def _with_burn(hotkey_scores: dict[str, float], burner_hotkey: str, unburned_share: float) -> dict[str, float]:
+    # the burn no burner took in its cycle goes to the verified burner, so it never lands on the miners
+    if unburned_share <= 0:
+        return hotkey_scores
+    return {**hotkey_scores, burner_hotkey: hotkey_scores.get(burner_hotkey, 0.0) + unburned_share}
 
 
 class SettlementService:
@@ -55,6 +63,7 @@ class SettlementService:
         job_batch_id: str,
         job_block: int,
         scored_at: datetime,
+        unburned_share: float = 0.0,
     ) -> None:
         """DAH-4001: hand the cycle's vector and per-node rows to the backend for delayed settlement. Never fails
         the cycle.
@@ -79,9 +88,10 @@ class SettlementService:
         }
         if burner_hotkey is None:
             # withheld shares have nowhere safe to go and a substitute recipient is worse than a late cycle: parked
-            # unsent until a burner is verified again
-            await self._park_cycle_report(payload)
+            # unsent until a burner is verified again, with the burn no burner took, so the replay keeps the cycle's burn
+            await self._park_cycle_report({**payload, PARKED_UNBURNED_FIELD: unburned_share})
             return
+        payload["hotkey_scores"] = _with_burn(cycle_scores, burner_hotkey, unburned_share)
         await self._unpark_cycle_reports(burner_hotkey)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + SETTLEMENT_REPORTING_BUDGET_SECONDS
@@ -181,7 +191,10 @@ class SettlementService:
             self.log.warning("[settlement] could not read parked cycle reports", error=str(exc))
             return
         for raw in reversed(parked):
-            payload = {**json.loads(raw), "burn_hotkey": burner_hotkey}
+            payload = json.loads(raw)
+            unburned_share = payload.pop(PARKED_UNBURNED_FIELD, 0.0)  # parking-only field, never sent to the backend
+            payload["burn_hotkey"] = burner_hotkey
+            payload["hotkey_scores"] = _with_burn(payload["hotkey_scores"], burner_hotkey, unburned_share)
             try:
                 await self.redis_service.lpush(UNACKED_CYCLE_REPORTS_KEY, json.dumps(payload).encode())
                 await self.redis_service.lrem(PARKED_CYCLE_REPORTS_KEY, raw)

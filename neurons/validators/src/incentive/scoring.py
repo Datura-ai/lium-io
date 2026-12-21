@@ -76,6 +76,7 @@ class ScoredWave:
     total_executors: int
     successful_executors: int
     failed_executors: int
+    unburned_share: float = 0.0
 
     def publication_results(self, scored_at: datetime | None) -> dict[str, list[JobResult]]:
         return {
@@ -133,4 +134,5 @@ def build_scored_wave(
         total_executors=incentive.total_executors,
         successful_executors=incentive.successful_executors,
         failed_executors=incentive.failed_executors,
+        unburned_share=incentive.unburned_share,
     )

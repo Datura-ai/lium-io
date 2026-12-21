@@ -414,6 +414,25 @@ async def test_cycles_without_a_verified_burner_are_reported_with_the_next_verif
     assert queue.lists[PARKED_CYCLE_REPORTS_KEY] == [] and queue.items == []
 
 
+@pytest.mark.asyncio
+async def test_a_parked_cycle_keeps_its_burn_for_the_burner_on_replay():
+    # a burnerless cycle scored no burn; its replay must give that burn to the burner, not leave miners a larger share
+    validator = _validator(window=None, accepted=True)
+    _with_report_queue(validator)
+    scored_at = datetime(2026, 12, 16, 18, 0, tzinfo=UTC)
+    await validator.settlement.report_cycle_scores(
+        {"hk": 0.2}, [], None, "2026-12-16 18:00:00", 500, scored_at, unburned_share=0.8
+    )
+    validator.backend_client.report_cycle_scores = AsyncMock(return_value=MagicMock(cycle_id="any", created=True))
+    await validator.settlement.report_cycle_scores(
+        {"hk": 0.2, "burn": 0.8}, [], "burn", "2026-12-18 09:00:00", 600, scored_at
+    )
+
+    sent = [call.args[0] for call in validator.backend_client.report_cycle_scores.await_args_list]
+    assert [p["hotkey_scores"] for p in sent] == [{"hk": 0.2, "burn": 0.8}, {"hk": 0.2, "burn": 0.8}]
+    assert all("unburned_share" not in p for p in sent)
+
+
 def test_our_hotkey_stands_in_for_the_burner_on_a_test_network_never_on_mainnet(monkeypatch):
     validator = _validator(window=None, accepted=True)
     monkeypatch.setattr("core.settlement_service.verified_burner_hotkey", lambda miners: None)

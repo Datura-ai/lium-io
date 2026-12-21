@@ -287,6 +287,7 @@ class DefaultIncentive(BaseIncentive):
             burn_share=self.burn_share,  # burn-emission share sourced from shared config (DAH-2274)
         )
         cycle_scores = dict(burn_scores)
+        self.unburned_share = 0.0 if burn_scores else max(self.burn_share, 0.0)
         for miner in miners:
             # Check if miner is a burner
             if miner.hotkey in cycle_scores:
@@ -325,6 +326,7 @@ class DefaultIncentive(BaseIncentive):
         )
         burn_total: float = sum(burn_scores.values())
         if burn_total <= 0:
+            self.unburned_share += freed
             return
         for burner, score in burn_scores.items():
             cycle_scores[burner] += freed * score / burn_total

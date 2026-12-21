@@ -52,6 +52,9 @@ class BaseIncentive(ABC):
         self.total_gpu_model_count_map = total_gpu_model_count_map
         # set when the cycle has no TAO price to score with: the cycle then changes no weights
         self.price_missing = False
+        # the burn no burner could take this cycle (no burner passed its coldkey check); settlement gives it to the
+        # next verified burner, so the cycle's burn is kept instead of spread over the miners
+        self.unburned_share = 0.0
 
     def calculate_mining_scores(self, observe_portions: PortionObserver | None = None) -> None:
         self.prepare_mining_scores()

@@ -837,6 +837,7 @@ class Validator:
                 job_batch_id,
                 start.inputs.job_block,
                 scored_at,
+                unburned_share=scored.unburned_share,
             )
 
     async def mark_executors_validated(self, published_executor_ids: list[str]) -> None:

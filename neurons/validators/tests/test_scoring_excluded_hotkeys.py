@@ -188,6 +188,21 @@ def test_a_score_left_on_an_excluded_hotkey_moves_to_burn(burn_env, exclude, min
     assert sum(scores.values()) == pytest.approx(TOTAL_BURN_EMISSION + 0.08 + 0.05)
 
 
+def test_a_cycle_whose_burner_fails_its_coldkey_check_records_the_burn_it_dropped(
+    burn_env, exclude, miners, monkeypatch
+):
+    monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.0)
+    monkeypatch.setattr(settings, "BURNER_COLDKEYS", {BURN_UID: "not-the-burners-coldkey"})
+    incentive = DefaultIncentive(IncentiveConfig(), scoring_rates(), {}, {}, policy=ScoringPolicy.current())
+    incentive.miner_incentives = {"miner_a": 0.08, EXCLUDED: 0.05}
+
+    scores = incentive.calculate_final_weights(miners)
+
+    assert BURN_HOTKEY not in scores or scores[BURN_HOTKEY] == 0
+    assert incentive.unburned_share == pytest.approx(TOTAL_BURN_EMISSION + 0.05)
+    assert sum(scores.values()) + incentive.unburned_share == pytest.approx(TOTAL_BURN_EMISSION + 0.08 + 0.05)
+
+
 def test_an_excluded_hotkey_is_never_a_referral_recipient(burn_env, exclude, miners, monkeypatch):
     monkeypatch.setattr(settings, "REFERRAL_EMISSION_SHARE", 0.1)
     incentive = DefaultIncentive(
