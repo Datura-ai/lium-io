@@ -15,7 +15,7 @@ from .task_time import task_seconds_left
 COMMAND_TIMEOUT_SECONDS = 5
 
 # Runs in the executor container, which shares the host PID namespace. A BPF program on the kernel's setsockopt
-# security hook refuses the TLS upper-layer protocol on TCP sockets; kernel modules and drivers are left alone.
+# security hook refuses every TCP upper-layer protocol (tls, smc, espintcp); kernel modules and drivers are left alone.
 # The link is pinned in the host's bpffs, so it outlives this command and is gone after a reboot.
 HOST = r"""
 import ctypes, os, platform, struct, sys

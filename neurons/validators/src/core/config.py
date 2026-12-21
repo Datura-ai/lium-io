@@ -447,7 +447,7 @@ class Settings(BaseSettings):
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(
         env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default=""
     )
-    # log (default) = changes nothing, also reports a host that would refuse the filter; all = a BPF filter on the host refuses the TLS upper-layer protocol on TCP sockets
+    # log (default) = changes nothing, also reports a host that would refuse the filter; all = a BPF filter on the host refuses every TCP upper-layer protocol (tls, smc, espintcp)
     # (gone after a reboot, put back on the next cycle); remove = take the filter off. The security owner switches it
     # to all in lium-io-deployment after a run on a real host.
     HOST_KTLS_BLOCK: Literal["off", "log", "all", "remove"] = Field(
