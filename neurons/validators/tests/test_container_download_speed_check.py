@@ -456,7 +456,8 @@ def test_parse_path_reads_each_targets_loss_and_the_long_rtt_rate():
     assert path["loss"][1]["loss_pct"] is None and "permission denied" in path["loss"][1]["detail"]
     assert path["long_rtt_upload"] == {"bytes": 8000000, "seconds": 8.0, "mbps": 8.0, "detail": None}
     refused = module.parse_path("lium_path_rtt bytes=0 seconds=8\nlium_path_rtt_err nc: can't connect\n")
-    assert refused["long_rtt_upload"]["mbps"] == 0.0 and refused["long_rtt_upload"]["detail"] == "nc: can't connect"
+    # a refused connection measured no rate, so it is not a 0 Mbps flow
+    assert refused["long_rtt_upload"]["mbps"] is None and refused["long_rtt_upload"]["detail"] == "nc: can't connect"
     assert module.parse_path("") == {"loss": [], "long_rtt_upload": None}
 
 

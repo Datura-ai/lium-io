@@ -96,17 +96,33 @@ _FETCH_SCRIPT = _DOWNLOAD_PROBES + _UPLOAD_PROBES + "; exit 0"
 LOSS_TARGETS = ("1.1.1.1", "8.8.8.8")
 LOSS_PACKETS = 50
 LONG_RTT_SECONDS = 10
-# the flow, its warm-up excluded from the rate, and the pings still running after fast fetches
-PATH_SECONDS = LONG_RTT_SECONDS + LOSS_PACKETS // 5 + 5
+# the pings still running after fast fetches
+PING_SECONDS = LOSS_PACKETS // 5 + 5
 PATH_MARKER = "lium_path"
+# printed once the fetches are done, before the path read waits on the pings and runs the flow
+PATH_BEGIN = f"{PATH_MARKER}_begin"
 _LOSS_RX = re.compile(r"(\d+) packets transmitted, (\d+) (?:packets )?received")
 _TX_BYTES = "cat /sys/class/net/eth0/statistics/tx_bytes"
 
 
-def network_script(upload: bool = True) -> str:
+def _sink() -> tuple[str, str] | None:
+    host, _, port = settings.CONTAINER_LONG_RTT_SINK.rpartition(":")
+    return (host, port) if host and port.isdigit() else None
+
+
+def path_seconds() -> int:
+    """What the path read adds to a reading: the pings, and the flow (its warm-up included) only when a sink is set."""
+    return PING_SECONDS + (LONG_RTT_SECONDS if _sink() else 0)
+
+
+def network_script(upload: bool = True, path: bool = True) -> str:
     """The fetches (and the upload), with the pings to LOSS_TARGETS running alongside them, then each target's loss and,
     when CONTAINER_LONG_RTT_SINK (host:port) is set, one TCP flow to it for LONG_RTT_SECONDS. Its rate is the container's
-    own tx counter over the last seconds of the flow (busybox has no client that reports what it sent)."""
+    own tx counter over the last seconds of the flow (busybox has no client that reports what it sent).
+    path=False: the fetches alone."""
+    fetches = _DOWNLOAD_PROBES + (_UPLOAD_PROBES if upload else "")
+    if not path:
+        return fetches + "; exit 0"
     pings = "".join(
         f"ping -q -c {LOSS_PACKETS} -i 0.2 {t} >/tmp/p{i} 2>&1 & " for i, t in enumerate(LOSS_TARGETS)
     )
@@ -115,9 +131,10 @@ def network_script(upload: bool = True) -> str:
         f'echo "{PATH_MARKER}_loss target={t} $l"'
         for i, t in enumerate(LOSS_TARGETS)
     )
-    host, _, port = settings.CONTAINER_LONG_RTT_SINK.rpartition(":")
+    sink = _sink()
     flow = ""
-    if host and port.isdigit():
+    if sink:
+        host, port = sink
         warm = 2
         flow = (
             f"; (timeout {LONG_RTT_SECONDS + 1} nc {shlex.quote(host)} {port} </dev/zero >/dev/null 2>/tmp/le &); "
@@ -125,7 +142,7 @@ def network_script(upload: bool = True) -> str:
             f'echo "{PATH_MARKER}_rtt bytes=$((b-a)) seconds={LONG_RTT_SECONDS - warm}"; '
             f"echo \"{PATH_MARKER}_rtt_err $(head -c {_TAIL_CHARS} /tmp/le | tr '\\n' ' ')\""
         )
-    return pings + _DOWNLOAD_PROBES + (_UPLOAD_PROBES if upload else "") + "; wait; " + loss + flow + "; exit 0"
+    return pings + fetches + f'; echo "{PATH_BEGIN}"; wait; ' + loss + flow + "; exit 0"
 
 
 def parse_path(stdout: str) -> dict[str, Any]:
@@ -158,6 +175,9 @@ def parse_path(stdout: str) -> dict[str, Any]:
             flow = {"bytes": got, "seconds": seconds, "mbps": round(got * 8 / max(seconds, 0.01) / 1e6, 3)}
     if flow is not None:
         flow["detail"] = err
+        if err:
+            # the client failed (a refused or dropped connection): no rate was measured
+            flow["mbps"] = None
     return {"loss": loss, "long_rtt_upload": flow}
 
 
@@ -524,7 +544,7 @@ class ContainerDownloadSpeedCheck:
     async def _measure(self, ctx: Context) -> tuple[list[EndpointReading], dict[str, Any]]:
         result = await ctx.runner.run(
             download_speed_command(bool(ctx.state.sysbox_runtime), network_script()),
-            timeout=COMMAND_TIMEOUT_SECONDS + PATH_SECONDS,
+            timeout=COMMAND_TIMEOUT_SECONDS + path_seconds(),
             retryable=False,
         )
         readings = parse_download_speed(result.stdout or "")

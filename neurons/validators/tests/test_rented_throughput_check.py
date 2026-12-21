@@ -648,6 +648,34 @@ async def test_the_rented_reading_records_the_path_read():
     assert reading["path"]["loss"][0]["loss_pct"] == 20.0 and reading["path"]["long_rtt_upload"] is None
 
 
+# DAH-7387 review: the record-only path read never turns a due reading into a late skip; with only the reading's own
+# budget left the reading runs without it
+@pytest.mark.parametrize("extra, with_path", [(1, False), (download_module.PING_SECONDS, True)])
+async def test_the_path_read_runs_only_when_the_cycle_has_its_seconds_too(extra, with_path):
+    with flags():
+        ctx, runner = make_ctx(GOOD)
+        with patch.object(module, "task_seconds_left", lambda ctx: module.min_task_seconds_left() + extra):
+            result = await RentedThroughputCheck().run(ctx)
+    assert result.passed and len(runner.commands) == 1 and stored(ctx)["late_skips"] == 0
+    assert ("ping -q -c 50" in runner.commands[0]) is with_path
+    assert (stored(ctx)["reading"]["path"] is not None) is with_path
+
+
+# DAH-7387 review: the network side's counters end when the fetches end, not after the path read's pings and flow
+def test_the_network_snapshot_is_taken_when_the_fetches_end():
+    out = subprocess.run(
+        ["sh", "-c", "snap() { echo SNAP; }; printf 'a\\nlium_path_begin\\nloss\\nlast' " + module.SNAP_AT_PATH],
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert out.splitlines() == ["a", "lium_path_begin", "SNAP", "loss", "last"]
+    cmd = throughput_command(True, ["c"])
+    fetch_run = cmd.split("/usr/bin/docker run")[2]
+    assert fetch_run.index("; wait;") > fetch_run.index('echo "lium_path_begin"') and module.SNAP_AT_PATH in fetch_run
+    assert module.SNAP_AT_PATH not in throughput_command(True, ["c"], path=False)
+    assert subprocess.run(["sh", "-n", "-c", cmd], capture_output=True).returncode == 0
+
+
 # a fetch cut mid-transfer (BusyBox wget's premature-EOF exit 1) is the node's when the validator reaches the endpoint
 @pytest.mark.parametrize("reachable, verdict", [(True, "fail"), (False, "none")])
 async def test_a_cut_fetch_fails_only_when_the_validator_reaches_it(reachable, verdict):
