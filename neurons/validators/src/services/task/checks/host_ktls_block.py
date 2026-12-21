@@ -1,3 +1,4 @@
+import base64
 import re
 import shlex
 from functools import partial
@@ -16,8 +17,9 @@ COMMAND_TIMEOUT_SECONDS = 5
 
 # Runs in the executor container, which shares the host PID namespace. A BPF program on the kernel's setsockopt
 # security hook refuses every TCP upper-layer protocol (tls, smc, espintcp); kernel modules and drivers are left alone.
-# The link is pinned in the host's bpffs, so it outlives this command and is gone after a reboot.
-HOST = r"""
+# The link is pinned in the host's bpffs, so it outlives this command and is gone after a reboot: with `all` a systemd
+# unit pins the same filter at boot, before Docker starts the renters' containers.
+FILTER = r"""
 import ctypes, os, platform, struct, sys
 
 mode = sys.argv[1]
@@ -79,15 +81,62 @@ if mode != "remove" and not os.path.exists(pin):
             bpf(6, attr)
 if mode == "remove" and os.path.exists(pin):
     os.unlink(pin)
+"""
+UNIT = """[Unit]
+Description=Lium: refuse the TCP upper-layer protocol before containers start
+Before=docker.service containerd.service
+ConditionPathExists=/usr/bin/python3
+
+[Service]
+Type=oneshot
+TimeoutStartSec=15s
+ExecStart=/usr/bin/python3 -I /usr/local/lib/lium/no_ktls.py all
+
+[Install]
+WantedBy=multi-user.target
+"""
+REPORT = r"""
+loader = root + "/usr/local/lib/lium/no_ktls.py"
+unit = root + "/etc/systemd/system/lium-no-ktls.service"
+wants = root + "/etc/systemd/system/multi-user.target.wants/lium-no-ktls.service"
+files = {loader: FILTER, unit: UNIT}
+if mode == "all":
+    try:
+        for path, text in files.items():
+            if not os.path.isfile(path) or open(path).read() != text:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path + ".new", "w") as f:
+                    f.write(text)
+                os.replace(path + ".new", path)
+        if not os.path.islink(wants):
+            os.makedirs(os.path.dirname(wants), exist_ok=True)
+            os.symlink("/etc/systemd/system/lium-no-ktls.service", wants)
+    except OSError:
+        pass  # a read-only /etc: the filter stays on until a reboot, and the next cycle pins it again
+if mode == "remove":
+    for path in (wants, *files):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+boot = os.path.islink(wants) and os.path.isfile(unit) and os.path.isfile(loader)
 loaded = any(line.startswith("tls ") for line in open("/proc/modules"))
 try:
     holders = sorted(os.listdir(root + "/sys/module/tls/holders")) if loaded else []
 except FileNotFoundError:
     holders = []
 state = "filtered" if os.path.exists(pin) else "not_filtered"
-print(state, int(loaded), ",".join(holders))
+print(state, int(loaded), int(boot), ",".join(holders))
 """
-ANSWER = re.compile(r"(filtered|not_filtered) ([01])(?: ([\w,-]{1,150}))?")
+# base64 is imported before FILTER runs: once FILTER enters the host's mount namespace, imports read the host's disk
+HOST = (
+    "import base64\n"
+    + FILTER
+    + f"FILTER = base64.b64decode('{base64.b64encode(FILTER.encode()).decode()}').decode()\n"
+    + f"UNIT = {UNIT!r}\n"
+    + REPORT
+)
+ANSWER = re.compile(r"(filtered|not_filtered) ([01]) ([01])(?: ([\w,-]{1,150}))?")
 
 
 class HostKtlsBlockCheck:
@@ -138,7 +187,8 @@ class HostKtlsBlockCheck:
                 elif answer:
                     what["state"] = answer[1]
                     what["tls_loaded"] = answer[2] == "1"
-                    what["held_by"] = answer[3] or ""
+                    what["held_by"] = answer[4] or ""
+                    what["at_boot"] = answer[3] == "1"
                 else:
                     what["reason"] = "invalid host response"
             except Exception as exc:
