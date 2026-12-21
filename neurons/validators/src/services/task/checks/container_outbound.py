@@ -332,7 +332,9 @@ class ContainerOutboundCheck:
 
     async def _load(self, ctx: Context, key: str) -> dict[str, Any]:
         try:
-            raw = await ctx.services.redis.get(key)
+            # the read runs before the budget guard, so it gets only the time above the reserve
+            budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS)
+            raw = await asyncio.wait_for(ctx.services.redis.get(key), timeout=budget)
             data = json.loads(raw.decode() if isinstance(raw, bytes) else raw) if raw is not None else {}
             return data if isinstance(data, dict) else {}
         except Exception:  # noqa: BLE001 — no streak known: this reading starts one

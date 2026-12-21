@@ -640,3 +640,18 @@ async def test_a_slow_rental_lookup_never_runs_past_the_task_budget():
         # only the 0.2 s the probe leaves over goes to the lookup; then the cycle runs as on an idle node
         result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
     assert result.passed and len(runner.commands) == 1
+
+
+async def test_a_slow_state_read_never_runs_past_the_task_budget():
+    import asyncio
+
+    class SlowRedis(FleetRedis):
+        async def get(self, key):
+            await asyncio.sleep(30)
+
+    redis, runner = SlowRedis(), FakeRunner(UP)
+    with flags(), patch.object(module, "task_seconds_left", lambda ctx: module._RESERVE_SECONDS + 0.2):
+        ctx = make_ctx(runner, redis)
+        # the state read gets only the time above the reserve; then too little is left to probe
+        result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
+    assert result.passed and runner.commands == []
