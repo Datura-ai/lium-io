@@ -472,11 +472,54 @@ def test_the_path_read_pings_alongside_the_fetches_and_flows_to_the_sink_only_wh
     assert "upl cf_up" in script and " nc " not in script
     with patch.object(module.settings, "CONTAINER_LONG_RTT_SINK", "sink.example:9"):
         with_sink = module.network_script()
-    assert " nc sink.example 9 </dev/zero" in with_sink and "/sys/class/net/eth0/statistics/tx_bytes" in with_sink
+    assert " nc sink.example 9 </dev/zero" in with_sink and "/proc/net/dev" in with_sink and "/sys/" not in with_sink
     for s in (script, no_upload, with_sink):
         assert subprocess.run(["sh", "-n", "-c", s], capture_output=True).returncode == 0  # parses in a POSIX shell
     with patch.object(module.settings, "CONTAINER_LONG_RTT_SINK", "no-port"):
         assert " nc " not in module.network_script()
+
+
+# /proc/net/dev as sysbox-runc shows it: the namespace's own interface is not called eth0
+PROC_NET_DEV = (
+    "Inter-|   Receive                                                |  Transmit\n"
+    " face |bytes    packets errs drop fifo frame compressed multicast"
+    "|bytes    packets errs drop fifo colls carrier compressed\n"
+    "    lo:  900 9 0 0 0 0 0 0  900 9 0 0 0 0 0 0\n"
+    "  veth1a2b: 5000 50 0 0 0 0 0 0 5502025728 70 0 0 0 0 0 0\n"
+)
+
+
+def test_the_flow_counter_reads_the_namespaces_own_interfaces_without_eth0(tmp_path):
+    import subprocess
+
+    dev = tmp_path / "dev"
+    dev.write_text(PROC_NET_DEV)
+    out = subprocess.run(["sh", "-c", module._tx_bytes_cmd(str(dev))], capture_output=True, text=True).stdout
+    assert out.strip() == "5502025728"  # lo left out
+
+
+@pytest.mark.parametrize(
+    "rc, stderr, err",
+    [
+        ("1", "", "nc exited rc=1"),  # busybox nc to a closed port: rc 1 and no message
+        ("1", "nc: can't connect", "nc: can't connect"),
+        ("143", "", None),  # ran its full time and timeout ended it
+        ("0", "", None),  # the sink closed it
+        (None, "", None),  # still running when the counter was read
+    ],
+)
+def test_a_flow_that_failed_without_a_word_still_reports_an_error(tmp_path, rc, stderr, err):
+    import subprocess
+
+    rc_file, err_file = tmp_path / "rc", tmp_path / "err"
+    err_file.write_text(stderr)
+    if rc is not None:
+        rc_file.write_text(rc + "\n")
+    cmd = module._rtt_err_cmd(str(rc_file), str(err_file))
+    out = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True).stdout
+    path = module.parse_path("lium_path_rtt bytes=0 seconds=8\n" + out)
+    assert path["long_rtt_upload"]["detail"] == err
+    assert (path["long_rtt_upload"]["mbps"] is None) == (err is not None)
 
 
 async def test_the_idle_check_runs_the_path_read_and_logs_it():

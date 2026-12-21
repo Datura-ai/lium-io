@@ -103,7 +103,25 @@ PATH_MARKER = "lium_path"
 # printed once the fetches are done, before the path read waits on the pings and runs the flow
 PATH_BEGIN = f"{PATH_MARKER}_begin"
 _LOSS_RX = re.compile(r"(\d+) packets transmitted, (\d+) (?:packets )?received")
-_TX_BYTES = "cat /sys/class/net/eth0/statistics/tx_bytes"
+# exit codes of a flow that ran its full time: timeout's kill (busybox 143, coreutils 124) or the sink closing it (0)
+_FLOW_RAN_RCS = ("0", "124", "143")
+
+
+def _tx_bytes_cmd(dev: str = "/proc/net/dev") -> str:
+    """Bytes the container's own network namespace has sent, summed over its interfaces but lo. /proc/net/dev is the
+    process's namespace; /sys/class/net under sysbox-runc lists the host's interfaces and has no eth0."""
+    return f"sed 's/:/ /' {dev} | awk 'NR>2 && $1!=\"lo\" {{s+=$10}} END {{print s+0}}'"
+
+
+def _rtt_err_cmd(rc_file: str = "/tmp/lrc", err_file: str = "/tmp/le") -> str:
+    """The flow's error: the client's stderr, or its exit code when it failed without a word (busybox nc to a closed
+    port exits 1 silently). A flow still running, or one that ran its full time, has none."""
+    ran = "|".join(_FLOW_RAN_RCS)
+    return (
+        f"r=$(cat {rc_file} 2>/dev/null); e=$(head -c {_TAIL_CHARS} {err_file} 2>/dev/null | tr '\\n' ' '); "
+        f'case "$r" in ""|{ran}) ;; *) [ -n "$e" ] || e="nc exited rc=$r" ;; esac; '
+        f'echo "{PATH_MARKER}_rtt_err $e"'
+    )
 
 
 def _sink() -> tuple[str, str] | None:
@@ -119,7 +137,7 @@ def path_seconds() -> int:
 def network_script(upload: bool = True, path: bool = True) -> str:
     """The fetches (and the upload), with the pings to LOSS_TARGETS running alongside them, then each target's loss and,
     when CONTAINER_LONG_RTT_SINK (host:port) is set, one TCP flow to it for LONG_RTT_SECONDS. Its rate is the container's
-    own tx counter over the last seconds of the flow (busybox has no client that reports what it sent).
+    own namespace tx counter over the last seconds of the flow (busybox has no client that reports what it sent).
     path=False: the fetches alone."""
     fetches = _DOWNLOAD_PROBES + (_UPLOAD_PROBES if upload else "")
     if not path:
@@ -137,11 +155,13 @@ def network_script(upload: bool = True, path: bool = True) -> str:
     if sink:
         host, port = sink
         warm = 2
+        tx = _tx_bytes_cmd()
         flow = (
-            f"; (timeout {LONG_RTT_SECONDS + 1} nc {shlex.quote(host)} {port} </dev/zero >/dev/null 2>/tmp/le &); "
-            f"sleep {warm}; a=$({_TX_BYTES}); sleep {LONG_RTT_SECONDS - warm}; b=$({_TX_BYTES}); "
+            f"; rm -f /tmp/lrc; (timeout {LONG_RTT_SECONDS + 1} nc {shlex.quote(host)} {port} </dev/zero >/dev/null "
+            f"2>/tmp/le; echo $? >/tmp/lrc) & "
+            f"sleep {warm}; a=$({tx}); sleep {LONG_RTT_SECONDS - warm}; b=$({tx}); "
             f'echo "{PATH_MARKER}_rtt bytes=$((b-a)) seconds={LONG_RTT_SECONDS - warm}"; '
-            f"echo \"{PATH_MARKER}_rtt_err $(head -c {_TAIL_CHARS} /tmp/le | tr '\\n' ' ')\""
+            + _rtt_err_cmd()
         )
     return pings + fetches + f'; echo "{PATH_BEGIN}"; wait; ' + loss + flow + "; exit 0"
 
