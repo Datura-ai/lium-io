@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
 
+from .invalidation import InvalidateRule, InvalidationReason, NodeState
+
 # A node nobody validated for a week is gone; its snapshot is not kept.
 SNAPSHOT_TTL = timedelta(days=7)
 
@@ -37,20 +39,26 @@ class Snapshot:
 @dataclass(frozen=True)
 class Decision:
     action: Action
-    reason: Reason
+    reason: Reason | InvalidationReason
 
 
 @dataclass(frozen=True)
 class CheckSchedule:
     # how long a measured pass stands for the check
     interval: timedelta
+    # what ends it earlier
+    invalidate_rule: InvalidateRule
 
-    def decide(self, previous: Snapshot | None, now: float, reusable: bool) -> Decision:
+    def decide(
+        self, previous: Snapshot | None, now: float, invalidated: InvalidationReason | None, reusable: bool
+    ) -> Decision:
         # only a fresh measurement the check can publish on this cycle's context may stand for this run
         if previous is None:
             return Decision(Action.RUN, Reason.NOTHING_TO_REUSE)
         if now - previous.measured_at >= self.interval.total_seconds():
             return Decision(Action.RUN, Reason.INTERVAL_EXPIRED)
+        if invalidated:
+            return Decision(Action.RUN, invalidated)
         if not reusable:
             return Decision(Action.RUN, Reason.NOT_REUSABLE_THIS_CYCLE)
         return Decision(Action.SKIP, Reason.FRESH_SUCCESS)
@@ -62,6 +70,7 @@ class SnapshotStore:
     def __init__(self, ttl: timedelta = SNAPSHOT_TTL):
         self.ttl_seconds = ttl.total_seconds()
         self.snapshots: dict[str, Snapshot] = {}
+        self.node_states: dict[str, NodeState] = {}
 
     def last_snapshot(self, key: str) -> Snapshot | None:
         return self.snapshots.get(key)

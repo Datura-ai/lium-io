@@ -20,6 +20,7 @@ from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UU
 
 from ..availability import ReachSource, ReachTarget
 from ..check_schedule import CheckSchedule, Measurement
+from ..invalidation import CAPABILITY_RULE
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .gpu_model_truth import (
@@ -87,7 +88,7 @@ class CapabilityCheck:
 
     check_id = "gpu.validate.capability"
     fatal = True
-    schedule = CheckSchedule(interval=timedelta(hours=2))
+    schedule = CheckSchedule(interval=timedelta(hours=2), invalidate_rule=CAPABILITY_RULE)
 
     def updates_from_measurement(self, ctx: Context, measurement: CapabilityMeasurement) -> dict[str, Any]:
         if measurement.gpu_metrics is None:

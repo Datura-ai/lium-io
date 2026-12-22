@@ -24,6 +24,7 @@ from neurons.validators.src.services.task.checks.port_connectivity import (
 )
 from neurons.validators.src.services.task.checks.port_count import PortCountCheck
 from neurons.validators.src.services.task.checks.verifyx import VerifyXCheck
+from neurons.validators.src.services.task.invalidation import InvalidationReason
 from neurons.validators.src.services.task.messages import CheckScheduleMessages
 from neurons.validators.src.services.task.pipeline import ParallelStage, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
@@ -48,7 +49,7 @@ from tests.test_verifyx_check import DummyVerifyXService
 
 def idle_context(services):
     ctx = make_context(services=services)
-    state = replace(ctx.state, rented_data=RentedExecutorsResponse(executors={}))
+    state = replace(ctx.state, specs={"boot_id": "boot-1"}, rented_data=RentedExecutorsResponse(executors={}))
     return ctx.model_copy(update={"state": state})
 
 
@@ -140,9 +141,11 @@ def test_a_pass_stands_until_its_interval_ends_or_the_check_cannot_publish_it():
     previous = saved_pass(100)
 
     for check in (PortConnectivityCheck, VerifyXCheck, CapabilityCheck):
-        assert check.schedule.decide(previous, 100 + 60, reusable=True).action == Action.SKIP
-        assert check.schedule.decide(previous, 100 + 7200, reusable=True).reason == Reason.INTERVAL_EXPIRED
-        assert check.schedule.decide(previous, 100 + 60, reusable=False).reason == Reason.NOT_REUSABLE_THIS_CYCLE
+        assert check.schedule.decide(previous, 100 + 60, None, reusable=True).action == Action.SKIP
+        assert check.schedule.decide(previous, 100 + 7200, None, reusable=True).reason == Reason.INTERVAL_EXPIRED
+        assert check.schedule.decide(previous, 100 + 60, None, reusable=False).reason == Reason.NOT_REUSABLE_THIS_CYCLE
+        invalidated = check.schedule.decide(previous, 100 + 60, InvalidationReason.GPUS_CHANGED, reusable=True)
+        assert (invalidated.action, invalidated.reason) == (Action.RUN, InvalidationReason.GPUS_CHANGED)
 
 
 def verifyx_context(network_ema):
@@ -180,7 +183,89 @@ async def test_verifyx_runs_live_while_the_backend_holds_no_ema(caplog):
     await runner.run(VerifyXCheck(), ctx)
 
     assert decisions(caplog)[-1]["action"] == Action.RUN
-    assert decisions(caplog)[-1]["reason"] == Reason.NOT_REUSABLE_THIS_CYCLE
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.NO_SAVED_DOWNLOAD_SPEED
+
+
+def with_gpus(ctx, gpu_uuids):
+    return ctx.model_copy(update={"state": replace(ctx.state, gpu_uuids=gpu_uuids)})
+
+
+def verifyx_context_with_saved_speed():
+    return verifyx_context(lambda uuid: {uuid: NetworkEMA(ema_verifyx_download_speed=900, ema_verifyx_upload_speed=50)})
+
+
+@pytest.mark.asyncio
+async def test_verifyx_runs_live_once_the_node_reports_other_gpus_and_then_skips_again(caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = verifyx_context_with_saved_speed()
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-b"))
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-b"))
+
+    assert [line["reason"] for line in decisions(caplog)] == [
+        Reason.NOTHING_TO_REUSE, InvalidationReason.GPUS_CHANGED, Reason.FRESH_SUCCESS,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_card_read_twice_or_in_another_order_is_no_change_of_gpus(caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = verifyx_context_with_saved_speed()
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a,GPU-b"))
+
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-b,GPU-a,GPU-a"))
+
+    assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
+
+
+@pytest.mark.asyncio
+async def test_a_change_seen_only_by_a_run_that_stopped_early_still_voids_the_measurement(caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = verifyx_context_with_saved_speed()
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+    await runner.run(PortCountCheck(), with_gpus(ctx, "GPU-b"))
+
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.GPUS_CHANGED
+
+
+@pytest.mark.asyncio
+async def test_a_check_before_the_scrape_is_no_change_of_the_node(caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = verifyx_context_with_saved_speed()
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+    not_scraped_yet = ctx.model_copy(update={"state": replace(ctx.state, specs={}, gpu_uuids=None)})
+    await runner.run(PortCountCheck(), not_scraped_yet)
+
+    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+
+    assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
+
+
+@pytest.mark.parametrize("broken_step", ["invalidation_reason", "updated_node_state"])
+@pytest.mark.asyncio
+async def test_invalidation_that_fails_runs_the_check_live(monkeypatch, caplog, broken_step):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    ctx.services.connectivity.called_with = None
+    monkeypatch.setattr(
+        f"neurons.validators.src.services.task.check_runner.{broken_step}", MagicMock(side_effect=TypeError("broken")),
+    )
+
+    passed = (await run_pipeline(ports(store), ctx))[0]
+
+    assert passed
+    assert ctx.services.connectivity.called_with is not None
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.RULE_FAILED
 
 
 def capability_context(gpu_count):
@@ -275,6 +360,23 @@ async def test_enabled_skip_publishes_the_saved_ports_without_probing(monkeypatc
     assert events[0].pipeline_id == "later-cycle"
     assert stored_snapshot(store) == saved
     assert decisions(caplog)[-1]["skipped"] is True
+
+
+@pytest.mark.parametrize("changed_setup", [{"address": "203.0.113.7"}, {"port_range": "8000-40050"}])
+@pytest.mark.asyncio
+async def test_enabled_skip_probes_the_ports_again_once_their_setup_changes(monkeypatch, caplog, changed_setup):
+    caplog.set_level(logging.INFO)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    ctx.services.connectivity.called_with = None
+    changed = ctx.model_copy(update={"executor": ctx.executor.model_copy(update=changed_setup)})
+
+    await run_pipeline(ports(store), changed)
+
+    assert ctx.services.connectivity.called_with is not None
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.PORTS_CHANGED
 
 
 
@@ -550,28 +652,18 @@ def test_measurement_counts_a_filler_held_port_as_free_but_keeps_it_from_the_ren
     assert updates["state"].verified_port_pairs == [(8000, 8000)]
 
 
-def test_measurement_is_not_republished_once_the_node_stops_declaring_a_saved_port():
-    ctx = port_context()
-    narrowed = ctx.executor.model_copy(update={"port_range": "8000-8000"})
-    measurement = PortsMeasurement(((8000, 8000), (8001, 8001)), 2, 2, False)
-
-    updates = PortConnectivityCheck().updates_from_measurement(
-        ctx.model_copy(update={"executor": narrowed}), measurement
-    )
-
-    assert updates is None
-
-
-def test_measurement_is_not_republished_on_a_rented_node_whose_scrape_saw_sysbox_down():
-    ctx = rented_port_context()
+@pytest.mark.parametrize("context", [port_context, rented_port_context])
+@pytest.mark.asyncio
+async def test_ports_run_live_while_the_scrape_sees_sysbox_down(context, caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = context()
+    await runner.run(PortConnectivityCheck(), ctx)
     specs = {**ctx.state.specs, "sysbox_runtime_scrape_error": "sysbox-fs is not running"}
-    measurement = PortsMeasurement(((8000, 8000),), 1, 1, True)
 
-    updates = PortConnectivityCheck().updates_from_measurement(
-        ctx.model_copy(update={"state": replace(ctx.state, specs=specs)}), measurement
-    )
+    await runner.run(PortConnectivityCheck(), ctx.model_copy(update={"state": replace(ctx.state, specs=specs)}))
 
-    assert updates is None
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.SYSBOX_DOWN
 
 
 def first_pass_of(ctx):

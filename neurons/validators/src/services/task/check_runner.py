@@ -19,6 +19,10 @@ from .check_schedule import (
     Snapshot,
     SnapshotStore,
 )
+from .checks.gpu_fingerprint import split_uuids
+from .checks.port_connectivity import PortConnectivityCheck, scrape_measured_sysbox_down
+from .checks.verifyx import stored_network_ema
+from .invalidation import CycleFacts, InvalidationReason, NodeState, invalidation_reason, updated_node_state
 from .messages import CheckScheduleMessages, render_message
 from .pipeline import Check, CheckResult, Context, ContextState
 
@@ -31,13 +35,32 @@ class ScheduledCheck(Protocol):
 
     async def run(self, ctx: Context) -> CheckResult: ...
 
-    def updates_from_measurement(self, ctx: Context, measurement: Measurement) -> dict[str, Any] | None:
-        """The updates a pass with this measurement makes to this cycle's context; None when it cannot stand now."""
+    def updates_from_measurement(self, ctx: Context, measurement: Measurement) -> dict[str, Any]:
+        """The updates a pass with this measurement makes to this cycle's context."""
         ...
 
 
 def _node_key(ctx: Context) -> str:
     return f"{ctx.miner_hotkey}:{ctx.executor.uuid}"
+
+
+def _node_state_seen_now(ctx: Context, last_seen: NodeState | None, now: float) -> NodeState:
+    return updated_node_state(
+        last_seen,
+        # the scrape may read a card twice or in another order: that is no change of cards
+        gpu_uuids=",".join(split_uuids(ctx.state.gpu_uuids or "")),
+        port_setup=PortConnectivityCheck.port_setup_fingerprint(ctx),
+        boot_id=str((ctx.state.specs or {}).get("boot_id") or ""),
+        now=now,
+    )
+
+
+def _cycle_facts(ctx: Context) -> CycleFacts:
+    network_ema = stored_network_ema(ctx)
+    return CycleFacts(
+        sysbox_down=scrape_measured_sysbox_down(ctx.state.specs),
+        saved_download_speed=network_ema.ema_verifyx_download_speed if network_ema else None,
+    )
 
 
 class CheckRunner:
@@ -46,6 +69,8 @@ class CheckRunner:
         self.log = StructuredLogger(logger)
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
+        # before every check: a run that stops ahead of the scheduled ones has seen the node too
+        self._remember_node_state(check, ctx)
         if not isinstance(check, ScheduledCheck):
             return await check.run(ctx)
 
@@ -59,8 +84,9 @@ class CheckRunner:
             return await check.run(ctx)
         previous = self.store.last_snapshot(key)
         now = time.time()
+        invalidated = self._invalidation_reason(check, ctx, previous) if previous else None
         reused = self._result_from_measurement(check, ctx, previous) if previous else None
-        decision = check.schedule.decide(previous, now, reusable=reused is not None)
+        decision = check.schedule.decide(previous, now, invalidated, reusable=reused is not None)
 
         # a skip is decided only with both at hand; naming them narrows their types
         if decision.action == Action.SKIP and previous and reused:
@@ -82,13 +108,32 @@ class CheckRunner:
         self._log(ctx, check_id, decision, passed=actual.passed, measured=actual.measurement is not None)
         return actual
 
+    def _remember_node_state(self, check: Check, ctx: Context) -> None:
+        if not ctx.state.specs:
+            return  # the scrape has not read the node yet
+        node_key = _node_key(ctx)
+        try:
+            last_seen = self.store.node_states.get(node_key)
+            self.store.node_states[node_key] = _node_state_seen_now(ctx, last_seen, time.time())
+        except Exception as exc:  # the schedule's own code never fails the live check
+            self.store.node_states.pop(node_key, None)
+            self._log_failure(ctx, check.check_id, "remember_node_state", exc)
+
+    def _invalidation_reason(
+        self, check: ScheduledCheck, ctx: Context, saved: Snapshot
+    ) -> InvalidationReason | None:
+        try:
+            node = self.store.node_states[_node_key(ctx)]
+            return invalidation_reason(check.schedule.invalidate_rule, saved.measured_at, node, _cycle_facts(ctx))
+        except Exception as exc:  # the schedule's own code never fails the live check
+            self._log_failure(ctx, check.check_id, "invalidation_reason", exc)
+            return InvalidationReason.RULE_FAILED
+
     def _result_from_measurement(self, check: ScheduledCheck, ctx: Context, saved: Snapshot) -> CheckResult | None:
         # The pass a skip returns: the check's updates on this cycle's context, under an event of this cycle.
         # The schedule's own code never fails the check it wraps: a measurement that cannot be published runs live.
         try:
             updates = check.updates_from_measurement(ctx, saved.measurement)
-            if updates is None:
-                return None
             event = render_message(
                 CheckScheduleMessages.MEASUREMENT_REUSED,
                 ctx=ctx,
