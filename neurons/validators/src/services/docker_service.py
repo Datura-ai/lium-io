@@ -6428,15 +6428,11 @@ class DockerService:
             return available_ports
         own = {mapping["external_port"] for mapping in pod_mapping.values()}
         claims = [(port, pod) for port, pod in claims if pod != pod_id and port in available_ports and port not in own]
-        closed: set[str] = set()
         siblings = sorted({f"{POD_CONTAINER_PREFIX}{pod}" for _, pod in claims if pod})
-        if siblings:
-            try:
-                # short: the executor lock is held here, and another create waits 10 s for it
-                async with asyncio.timeout(_PORT_CLAIM_RENTAL_READ_SECONDS):
-                    closed = await self._pods_with_closed_rental(siblings, {"executor_uuid": executor_id})
-            except TimeoutError:
-                logger.warning(f"executor {executor_id}: rentals of the pods holding ports not read in time")
+        # short: the executor lock is held here, and another create waits 10 s for it
+        closed = await self._pods_with_closed_rental(
+            siblings, {"executor_uuid": executor_id}, timeout_seconds=_PORT_CLAIM_RENTAL_READ_SECONDS
+        )
         held = {port for port, pod in claims if f"{POD_CONTAINER_PREFIX}{pod}" not in closed}
         free = {port: mapping for port, mapping in available_ports.items() if port not in held}
         if len(free) < len(available_ports):
@@ -7267,7 +7263,9 @@ class DockerService:
             return stale_containers
         return []
 
-    async def _pods_with_closed_rental(self, names: list[str], default_extra: dict) -> set[str]:
+    async def _pods_with_closed_rental(
+        self, names: list[str], default_extra: dict, timeout_seconds: float | None = None
+    ) -> set[str]:
         """The ``names`` whose rental the backend confirms closed, plus names that are not `pod_<uuid>` (the
         backend names every pod it creates after the pod's uuid, so such a name is no newer create's pod).
         No backend client, no answer, an error or a timeout keeps the pod: a removal cannot be undone.
@@ -7275,7 +7273,7 @@ class DockerService:
         lookups = skipped = 0
 
         # one deadline for the whole sweep, so a long list never multiplies a stalled backend's wait on the create
-        deadline = asyncio.get_running_loop().time() + _POD_RENTAL_ACTIVE_TIMEOUT_SECONDS
+        deadline = asyncio.get_running_loop().time() + (timeout_seconds or _POD_RENTAL_ACTIVE_TIMEOUT_SECONDS)
 
         async def closed(name: str) -> bool:
             nonlocal lookups, skipped
