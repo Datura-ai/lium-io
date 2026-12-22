@@ -12391,7 +12391,7 @@ def test_a_failed_gocryptfs_mount_keeps_its_exit_code_and_adds_what_the_containe
     stub.write_text("#!/bin/sh\necho 'fusermount3: fuse device not found' >&2\nexit 5\n")
     stub.chmod(0o755)
     script = _build_gocryptfs_setup_and_mount_script(
-        "/workspace", pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
+        str(tmp_path), pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
     )
     mount_step = "set -e\n" + script[script.index("if ! awk") :]
 
