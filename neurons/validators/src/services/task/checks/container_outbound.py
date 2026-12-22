@@ -188,6 +188,7 @@ class ContainerOutboundCheck:
         stopped = await self._stopped_pod_networks(ctx, before, {*networks, *own}, spare)
         if len(before) < counted_before:  # saved now: a cycle that judges nothing saves no reading below
             await self._save(ctx, key, {**state, "networks": before})
+            spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow save leaves no time for the probe
         if networks == [RENTAL_NETWORK_NAME] and pods:
             # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
             # the pod's network, so a reading here would judge a renter's node on a network the renter does not use.
@@ -368,8 +369,10 @@ class ContainerOutboundCheck:
 
     async def _save(self, ctx: Context, key: str, state: dict[str, Any]) -> None:
         try:
-            await ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS)
-        except Exception:  # noqa: BLE001
+            # the save may use half of the reserve, the checks after this one keep the rest
+            budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS / 2)
+            await asyncio.wait_for(ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS), timeout=budget)
+        except Exception:  # noqa: BLE001 — includes the timeout
             logger.warning(_m("Container outbound: could not record the reading", extra=get_extra_info(ctx.default_extra)))
 
     def _result(self, ctx: Context, template, what: dict[str, Any]) -> CheckResult:

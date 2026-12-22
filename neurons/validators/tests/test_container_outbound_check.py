@@ -758,6 +758,29 @@ async def test_a_slow_state_read_never_runs_past_the_task_budget():
     assert result.passed and runner.commands == []
 
 
+async def test_a_stalled_save_of_a_dropped_count_never_runs_past_the_task_budget():
+    import asyncio
+
+    class StalledRedis(FleetRedis):
+        async def set(self, key, value, ex=None):
+            await asyncio.sleep(30)
+
+    left = [10_000.0]
+
+    async def closed_after_a_long_wait(pod_id):
+        left[0] = module._RESERVE_SECONDS / 2 + 0.2
+        return await _closed_lookup(pod_id)
+
+    redis, runner = StalledRedis(), FakeRunner(UP)
+    with flags() as clock, patch.object(module, "task_seconds_left", lambda ctx: left[0]):
+        ctx = make_ctx(runner, redis)
+        stored = {"at": clock.now, "networks": {_STOPPED_NET: 2}, "seen": {_STOPPED_NET: clock.now}}
+        redis.store[f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"] = json.dumps(stored)
+        ctx.services.backend.get_pod_rental_active.side_effect = closed_after_a_long_wait
+        result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
+    assert result.passed and runner.commands == []  # too little time is left to probe
+
+
 @pytest.mark.parametrize("unread", ["slow", "error"])
 @pytest.mark.parametrize("stopped_in_list", [True, False])
 async def test_a_state_read_that_gives_nothing_keeps_the_stored_hold(unread, stopped_in_list):
