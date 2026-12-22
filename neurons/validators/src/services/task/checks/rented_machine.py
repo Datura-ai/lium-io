@@ -1248,6 +1248,22 @@ async def _no_create_in_flight(ctx: Context, pod_id: str, pod_status: str | None
                 await lock.release()
 
 
+async def _left_stopped_by_a_host_reboot(ctx: Context, diagnostics: dict[str, object]) -> bool:
+    """True when the pod exited before the host's last boot and Docker recorded no start error since.
+
+    Docker does not start an `unless-stopped` container at boot if it was stopped by hand before (node eee94abf,
+    21 Dec 2026): the renter's pod stayed down until the backend's reboot 54 min after the node was back."""
+    finished_at = diagnostics.get("container_finished_at")
+    if diagnostics.get("container_status") != "exited" or diagnostics.get("container_error") or not finished_at:
+        return False
+    # epoch seconds: `uptime -s` in the host context is in the host's own time zone
+    boot = await ctx.ssh.run("awk '/^btime /{print $2}' /proc/stat")
+    try:
+        return datetime.fromisoformat(str(finished_at)).timestamp() < int(boot.stdout)
+    except (TypeError, ValueError):
+        return False
+
+
 async def _recover_parked_pod_container(
     ctx: Context,
     container_name: str,
@@ -1267,10 +1283,11 @@ async def _recover_parked_pod_container(
     stopped_by_recovery = False
     if not (diagnostics.get("container_missing") is True if name_free is None else name_free):
         # a stopped <name> is started only when a recovery of ours stopped it (an unremountable pod)
-        # or renamed it back and lost the answer; a pod stopped by anyone else stays as it is
+        # or renamed it back and lost the answer, or when the host rebooted since it stopped;
+        # any other stopped pod stays as it is
         with contextlib.suppress(Exception):
             stopped_by_recovery = await ctx.services.redis.get(f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}") is not None
-        if not stopped_by_recovery:
+        if not stopped_by_recovery and not await _left_stopped_by_a_host_reboot(ctx, diagnostics):
             return False
     # out of the cycle's time: a recovery outliving the task drops its verdict
     budget = task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS - _PARKED_RECOVERY_CLEANUP_RESERVE_SEC
@@ -1290,7 +1307,7 @@ async def _recover_parked_pod_container(
                     pod_id=pod_id,
                     local_volume_path=local_volume_path,
                     default_extra=ctx.default_extra,
-                    stopped_by_recovery=stopped_by_recovery,
+                    stopped_by_recovery=True,  # or no <name> at all, where it changes nothing
                     recorded_id=recorded_id,
                 )
         except TimeoutError as exc:  # before OSError: a missed deadline is not a dead transport
