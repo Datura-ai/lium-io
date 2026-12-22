@@ -42,7 +42,8 @@ TOPO_PAIR02 = TOPO_PCIE.replace("GPU0\t X \tSYS\tSYS", "GPU0\t X \tSYS\tNV12").r
 
 
 def _first_attempt(reset_command: str) -> str:
-    return reset_command.split(" || { sleep ")[0]
+    found = re.match(r"\( o=\$\((nvidia-smi -r.*?) 2>&1\);", reset_command)
+    return found.group(1) if found else reset_command
 
 
 class FakeHost:
@@ -131,7 +132,8 @@ class FakeHost:
         self.fm_log: list[tuple[str, str]] = []
 
     async def run(self, cmd: str, *, timeout: int = 60, retryable: bool = True, **_):
-        self.commands.append(_first_attempt(cmd))
+        cmd = _first_attempt(cmd)
+        self.commands.append(cmd)
         if cmd == gpu_reset.DOCKER_PS_COMMAND:
             return make_command_result(True, self.ps)
         if cmd.startswith(gpu_reset.CONTAINER_STATE_COMMAND):
@@ -185,7 +187,7 @@ class FakeHost:
                 self.active[unit] = False
                 self.fm_log.append(("stop", unit))
             self.stopped_file += units + [gpu_reset.LATE_MARK + u for u in self.late_units]
-            self.commands.append(_first_attempt(re.search(r"\{ (nvidia-smi -r\b.*?); rc=", script).group(1)))
+            self.commands.append(_first_attempt(re.search(r"\{ (\( o=.*? \)); rc=", script).group(1)))
             self.active_during_reset = dict(self.active)
             if self.reset_hangs:
                 # the SSH timeout fires while the host unit still holds the fabric down
@@ -1609,23 +1611,42 @@ def test_reset_command_always_names_its_gpus_and_only_the_pods():
 
 
 @pytest.mark.parametrize(
-    "refusals, attempts, exit_code", [(0, 1, 0), (1, 2, 0), (9, 2, 1)], ids=["works", "refused once", "always refused"]
+    "answers, exit_code",
+    [
+        (["ok"], 0),
+        (["GPU 1 is currently in use by another process.", "ok"], 0),
+        (["In use by another client", "Unknown Error"], 1),
+        (["1 device is currently being used by one or more other processes", "In use by another client"], 1),
+        (["Unknown Error"], 1),
+    ],
+    ids=["works", "in use once", "in use, then another failure", "stays in use", "another failure"],
 )
 @pytest.mark.parametrize("in_host_unit", [False, True])
-def test_a_refused_reset_is_tried_once_more(tmp_path, monkeypatch, refusals, attempts, exit_code, in_host_unit):
-    monkeypatch.setattr(gpu_reset, "_REFUSED_RESET_RETRY_SECONDS", 0)
+def test_only_a_reset_refused_for_a_gpu_in_use_is_tried_once_more(
+    tmp_path, monkeypatch, answers, exit_code, in_host_unit
+):
+    # Arrange: nvidia-smi gives the answers in turn, on stderr, and works only on "ok"
+    monkeypatch.setattr(gpu_reset, "_GPU_IN_USE_RETRY_SECONDS", 0)
     command = build_reset_command([U[0]], container_uuids=U, pod_gpu_uuids=U)
     if in_host_unit:
         unit_script = shlex.split(build_fabric_reset_command([], command))[-1]
-        command = "rc=0; " + re.search(r"\{ nvidia-smi -r.*?; rc=\$\?;", unit_script).group(0) + " }; exit $rc"
+        command = re.search(r"\{ \( o=.*? \); rc=\$\?;", unit_script).group(0) + " }; exit $rc"
     log = tmp_path / "log"
-    (tmp_path / "nvidia-smi").write_text(f'#!/bin/sh\necho "$*" >> {log}\n[ $(wc -l < {log}) -gt {refusals} ]\n')
+    for number, answer in enumerate(answers, start=1):
+        (tmp_path / f"answer{number}").write_text(answer)
+    (tmp_path / "nvidia-smi").write_text(
+        f'#!/bin/sh\necho "$*" >> {log}\na=$(cat {tmp_path}/answer$(grep -c . {log}))\necho "$a" >&2\n[ "$a" = ok ]\n'
+    )
     (tmp_path / "nvidia-smi").chmod(0o755)
 
-    done = subprocess.run(["/bin/sh", "-c", command], env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    # Act
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    done = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True)
 
+    # Assert
     assert done.returncode == exit_code
-    assert log.read_text().splitlines() == [f"-r -i {U[0]}"] * attempts
+    assert done.stdout.strip() == answers[-1]
+    assert log.read_text().splitlines() == [f"-r -i {U[0]}"] * len(answers)
 
 
 def test_topology_parse_reads_nvlink_cells_only():

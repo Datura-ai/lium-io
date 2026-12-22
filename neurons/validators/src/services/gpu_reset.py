@@ -247,8 +247,10 @@ EXIT_WAIT_SECONDS = 90
 KILL_WAIT_SECONDS = 30
 _QUERY_TIMEOUT_SECONDS = 30
 _RESET_TIMEOUT_SECONDS = 120
+# nvidia-smi's words for a GPU another process has open; any other failure is not tried again
+_GPU_IN_USE = "in use by another|being used by"
 # a process that only reads the GPUs (nvidia-smi, a liumd report) has closed them again by then
-_REFUSED_RESET_RETRY_SECONDS = 2
+_GPU_IN_USE_RETRY_SECONDS = 2
 # how often the validator reads a host unit that outlived the reset's wait
 UNIT_POLL_SECONDS = 10
 _DETAIL_TAIL_CHARS = 300
@@ -398,7 +400,7 @@ def build_reset_command(
 
     whole_fabric (the pod owns every host GPU and the host unit stops Fabric Manager): no `-i`, so the NVSwitches
     reset with the GPUs, as NVIDIA's Fabric Manager guide resets an HGX H100-or-later baseboard.
-    A refused reset is tried once more."""
+    A reset refused because a GPU is in use is tried once more; the output is the last attempt's."""
     if not uuids:
         raise ValueError("refusing nvidia-smi -r without -i: no GPU to reset")
     if not set(uuids) <= set(container_uuids) or not set(uuids) <= set(pod_gpu_uuids):
@@ -409,7 +411,12 @@ def build_reset_command(
         reset = "nvidia-smi -r"
     else:
         reset = f"nvidia-smi -r -i {shlex.quote(','.join(uuids))}"
-    return f"{reset} || {{ sleep {_REFUSED_RESET_RETRY_SECONDS}; {reset}; }}"
+    return (
+        f"( o=$({reset} 2>&1); r=$?; "
+        f"if [ $r -ne 0 ] && printf '%s' \"$o\" | grep -qiE '{_GPU_IN_USE}'; then "
+        f"sleep {_GPU_IN_USE_RETRY_SECONDS}; o=$({reset} 2>&1); r=$?; fi; "
+        "printf '%s\\n' \"$o\"; exit $r )"
+    )
 
 
 def resets_whole_fabric(owns_host: bool, host_services: list[str]) -> bool:
