@@ -1087,6 +1087,41 @@ async def test_a_card_that_fails_again_before_the_fault_is_recorded_keeps_both_i
 
 
 @pytest.mark.asyncio
+async def test_a_fault_that_changes_while_the_backend_is_down_is_replayed_change_by_change(context_factory):
+    times = [f"2026-11-02T10:{minute}:00+00:00" for minute in ("00", "05", "10", "15")]
+    services = _services(answer=None)
+    report = services.backend.report_rented_gpu_drop
+    clock = _at(*times)
+    try:
+        for listed in (UUIDS[:7], UUIDS[:7], UUIDS[:6]):
+            await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=listed, count=len(listed)))
+        report.reset_mock()
+        report.return_value = NOTIFIED
+        await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS[:6], count=6))
+    finally:
+        clock.stop()
+
+    assert [(c.kwargs["observed_at"], c.kwargs["visible_gpu_count"]) for c in report.await_args_list] == [
+        (times[0], 7),
+        (times[2], 6),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_during_the_first_fault_post_keeps_the_fault(context_factory):
+    services = _services()
+    report = services.backend.report_rented_gpu_drop
+    report.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS[:7], count=7))
+    _restart_validator()
+    report.reset_mock(side_effect=True)
+    await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS))
+
+    assert _states(services) == ["fault", "recovered"]
+
+
+@pytest.mark.asyncio
 async def test_a_held_fault_that_heals_leaves_only_the_earlier_incident_to_deliver(context_factory):
     services = _services(answer=None)
     report = services.backend.report_rented_gpu_drop

@@ -316,9 +316,9 @@ class DropMark:
     observed_at: str | None = None
     # latest fault observation: first_seen_at stays the incident's identity, so it cannot fence a renewed loss
     fault_seen_at: str | None = None
-    # the latest fault report while the backend has not recorded it: a recovery delivers it first, or the backend would
-    # never credit an incident that healed before the next faulty cycle
-    unsent: dict[str, Any] | None = None
+    # the fault reports the backend has not recorded, oldest first, one per change of the fault: each is delivered in
+    # order before the recovery, so every part of the incident is credited at its own lost count
+    unsent: list[dict[str, Any]] = field(default_factory=list)
     # the mark of this pod's previous incident when its card failed again before the backend recorded that one's fault:
     # its fault and recovery are delivered before anything of this incident
     earlier: dict[str, Any] | None = None
@@ -343,7 +343,7 @@ class DropMark:
     def last_seen(self) -> str:
         return self.fault_seen_at or self.first_seen_at
 
-    def after_answer(self, answer: RentedGpuDropResponse | None, evidence: list[Any]) -> DropMark:
+    def after_answer(self, answer: RentedGpuDropResponse | None, evidence: list[Any] | None) -> DropMark:
         if answer is None:
             return replace(self, reported=False, unanswered=True)
         reported = answer.delivery in _NO_RETRY_DELIVERIES
@@ -352,7 +352,7 @@ class DropMark:
             reported=reported,
             recorded=self.recorded or answer.delivery not in _NOT_RECORDED_DELIVERIES,
             evidence=evidence if reported else self.evidence,
-            unsent=None if _taken(answer) else self.unsent,
+            unsent=self.unsent[1:] if _taken(answer) else self.unsent,
         )
 
 
@@ -804,23 +804,26 @@ class RentedGpuDropCheck:
             evidence = drop.evidence(rented_total, pod.gpu_count)
             due = not mark.reported or mark.evidence != evidence
             if due and not held:
-                mark = replace(mark, unsent={**asdict(drop), "observed_at": now_iso})
-                if redis_required:
-                    # the cycle that posts the recovery runs in another process and finds the incident only in Redis
+                report = {**asdict(drop), "observed_at": now_iso}
+                if not mark.unsent or {**mark.unsent[-1], "observed_at": now_iso} != report:
+                    mark = replace(mark, unsent=[*mark.unsent, report])
+                if redis_ok:
+                    # saved before the post: a restart during it, or the recovery's cycle in another process, finds the
+                    # incident only in Redis
                     try:
                         await ctx.services.redis.set(
                             key, replace(mark, unanswered=True).dump(), ex=settings.RENTED_GPU_DROP_STATE_TTL_SECONDS
                         )
                     except GPU_DROP_REDIS_ERRORS:
                         self._log_redis_unavailable(ctx, pod.pod_id, "write")
-                        return None
+                        if redis_required:
+                            return None
                 mark = await self._deliver_earlier(ctx, pod, mark, rented_total, nvml_count)
-                if not mark.earlier:
-                    answer = await self._post(
-                        ctx, pod, STATE_FAULT, mark, drop, rented_total, nvml_count, now_iso
-                    )
+                if mark.earlier:
+                    mark = mark.after_answer(None, evidence)
+                else:
+                    mark, answer = await self._deliver_unsent(ctx, pod, mark, rented_total, evidence)
                     posted = True
-                mark = mark.after_answer(answer, evidence)
             await self._save(ctx, pod.pod_id, mark, redis_ok)
             return {
                 "pod_id": pod.pod_id,
@@ -881,17 +884,27 @@ class RentedGpuDropCheck:
         owed = await self._deliver_earlier(ctx, pod, owed, rented_total, nvml_count)
         if owed.earlier:
             return owed, None
+        owed, answer = await self._deliver_unsent(ctx, pod, owed, rented_total, owed.evidence)
         if owed.unsent:
-            fault = dict(owed.unsent)
-            seen_at = fault.pop("observed_at")
-            drop = GpuDrop(**fault)
-            answer = await self._post(ctx, pod, STATE_FAULT, owed, drop, rented_total, drop.nvml_count, seen_at)
-            if not _taken(answer):
-                return owed, answer
-            owed = replace(owed, unsent=None)
+            return owed, answer
         return owed, await self._post(
             ctx, pod, STATE_RECOVERED, owed, None, rented_total, nvml_count, owed.observed_at
         )
+
+    async def _deliver_unsent(
+        self, ctx: Context, pod: RentedPod, mark: DropMark, rented_total: int | None, evidence: list[Any] | None
+    ) -> tuple[DropMark, RentedGpuDropResponse | None]:
+        """Post the owed fault reports, oldest first, up to the first one the backend did not take."""
+        answer = None
+        for report in mark.unsent:
+            fault = dict(report)
+            seen_at = fault.pop("observed_at")
+            drop = GpuDrop(**fault)
+            answer = await self._post(ctx, pod, STATE_FAULT, mark, drop, rented_total, drop.nvml_count, seen_at)
+            mark = mark.after_answer(answer, evidence)
+            if not _taken(answer):
+                break
+        return mark, answer
 
     async def _deliver_earlier(
         self, ctx: Context, pod: RentedPod, mark: DropMark, rented_total: int | None, nvml_count: int
