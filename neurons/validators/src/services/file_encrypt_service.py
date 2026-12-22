@@ -638,7 +638,7 @@ class FileEncryptService:
 
     def ecrypt_miner_job_files(self, keep_directories: Iterable[str] = ()):
         """
-        Encrypts and obfuscates miner job files for secure execution.
+        Builds this cycle's job files: the scrape source with its names replaced, and the binary frozen from it.
 
         This function performs the following steps:
         1. Makes a fresh directory for this cycle's files and removes the earlier cycles' directories
@@ -646,7 +646,7 @@ class FileEncryptService:
         2. Defines file paths for the machine scrape script and its obfuscator.
         3. Runs the obfuscator script to generate an obfuscated version of the machine scrape script.
         4. Replaces dictionary keys in the obfuscated script with randomly generated names.
-        5. Compiles the obfuscated script into a binary using Nuitka or another method.
+        5. Freezes the obfuscated script into one binary with PyInstaller.
 
         Returns: MinerJobEnryptedFiles
         """
