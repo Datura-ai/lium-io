@@ -60,6 +60,10 @@ READINGS_BEFORE_VERDICT = 2
 UPLOAD_HTTP_ERROR_READINGS_HELD = 3
 MARKER = "lium_dl"
 _REDIS_PREFIX = "container_download_speed"
+# DAH-7387: the slow download sent in the specs, which caps the speed the listing shows
+SPECS_KEY = "container_download_mbps"
+# a fetch this long is mostly transfer; in a shorter one the lookup and the connection setup make a fast node read slow
+SLOW_DOWNLOAD_SECONDS = 5
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
 _CONTROL_TIMEOUT_SECONDS = 10
 _TAIL_CHARS = 200
@@ -454,6 +458,39 @@ async def rented_reading_failed_since(ctx: Context, since: float) -> bool:
     )
 
 
+async def slow_download_mbps(ctx: Context) -> float | None:
+    """The best download of the node's newest reading, idle or rented, when it is slow; None when it is not, or when
+    nothing was read. The listing never shows a node faster than this. A rented reading taken while anything else used
+    the link is left out: it says what was left over, not what the link carries."""
+    # imported here: rented_throughput imports this module
+    from .rented_throughput import _REDIS_PREFIX as RENTED_PREFIX
+    from .rented_throughput import DURING_NET_MBPS
+    from .rented_throughput import _State as RentedState
+
+    try:
+        idle_raw = await ctx.services.redis.get(f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}")
+        rented_raw = await ctx.services.redis.get(f"{RENTED_PREFIX}:{ctx.executor.uuid}")
+    except Exception:
+        return None
+    readings: list[tuple[float, list[dict[str, Any]]]] = []
+    if (idle := _State.from_raw(idle_raw)) is not None:
+        readings.append((idle.at, [asdict(r) for r in idle.readings]))
+    if (rented := RentedState.from_raw(rented_raw)) is not None:
+        other_traffic = [rented.reading.get("other_net_mbps"), rented.reading.get("during_net_mbps")]
+        if all(mbps is not None and mbps < DURING_NET_MBPS for mbps in other_traffic):
+            readings.append((rented.at, rented.reading.get("endpoints") or []))
+    downloads = [
+        (at, r["mbps"], r["seconds"])
+        for at, endpoints in readings
+        for r in endpoints
+        if r["endpoint"] not in _UPLOAD_NAMES and r["mbps"] is not None
+    ]
+    if not downloads:
+        return None
+    _, mbps, seconds = max(downloads)
+    return round(mbps, 1) if seconds >= SLOW_DOWNLOAD_SECONDS else None
+
+
 class ContainerDownloadSpeedCheck:
     """Measure what a renter's container gets from PyPI and Hugging Face, not what the host gets (CONTAINER_DOWNLOAD_SLOW).
 
@@ -482,6 +519,13 @@ class ContainerDownloadSpeedCheck:
     fatal = True
 
     async def run(self, ctx: Context) -> CheckResult:
+        result = await self._check(ctx)
+        # every cycle, rented and filler nodes too: the backend keeps only the latest specs
+        specs = {**ctx.state.specs, SPECS_KEY: await slow_download_mbps(ctx)}
+        result.updates = {"state": replace(ctx.state, specs=specs)}
+        return result
+
+    async def _check(self, ctx: Context) -> CheckResult:
         if not settings.CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED:
             return self._skipped(ctx, "CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED is off")
         rented_data = ctx.state.rented_data
