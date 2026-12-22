@@ -247,6 +247,21 @@ def test_adopt_path_hardens_config_for_key_only_auth(harness):
     assert "no sshd pidfile to reload" in result.stdout
 
 
+@pytest.mark.parametrize(
+    "image_line, max_startups", [("#MaxStartups 10:30:100", "60:30:200"), ("MaxStartups 500", "500")]
+)
+def test_scanners_cannot_fill_the_login_slots(harness, image_line, max_startups):
+    harness.mark_sshd_running()
+    harness.sshd_config.write_text(f"{image_line}\nMatch User user\n  X11Forwarding no\n")
+
+    assert harness.run().returncode == 0
+    assert harness.run().returncode == 0
+
+    before_match = harness.sshd_config.read_text().split("Match User")[0].splitlines()
+    assert [line for line in before_match if line.startswith("MaxStartups")] == [f"MaxStartups {max_startups}"]
+    assert before_match.count("LoginGraceTime 30") == 1
+
+
 def test_adopts_sshd_that_appears_during_grace(harness):
     harness.set_pgrep_countdown(3)
     harness.install_sshd_bin(SSHD_STARTS)
@@ -787,6 +802,7 @@ def test_an_image_without_sshd_gets_the_pinned_build_and_no_package_manager(harn
     assert _lines(harness.state / "static_sshd_started") == [f"-f {static_dir}/sshd_config"]
     config = (static_dir / "sshd_config").read_text()
     for line in ("AuthenticationMethods publickey", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
+                 "LoginGraceTime 30", "MaxStartups 60:30:200",
                  f"Subsystem sftp {static_dir}/sftp-server", f"PidFile {harness.run_dir}/sshd.pid",
                  "PermitUserEnvironment yes"):
         assert f"\n{line}\n" in config

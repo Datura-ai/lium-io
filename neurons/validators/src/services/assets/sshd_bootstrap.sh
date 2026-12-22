@@ -381,6 +381,12 @@ harden_sshd_config() {
         log "Could not harden sshd config (read-only?); skipping"
         return 0
     fi
+    # Port 22 is public: by default sshd drops logins at random once ten scanner connections are open, and keeps each 120 s.
+    # First line of the file: neither option is allowed inside a Match block. A value the image sets itself stays.
+    for limit in "LoginGraceTime 30" "MaxStartups 60:30:200"; do
+        grep -qiE "^[[:space:]]*${limit%% *}[[:space:]=]" "$sshd_config" ||
+            sed -i "1i $limit" "$sshd_config" 2>/dev/null || log "Could not set sshd $limit"
+    done
     if ! printf '\n# lium-hardened\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\n' >> "$sshd_config" 2>/dev/null; then
         log "Could not append hardened sshd config; skipping"
         return 0
@@ -424,6 +430,8 @@ write_static_sshd_config() {
     cat > "$STATIC_DIR/sshd_config" << EOF
 # written by the Lium SSH bootstrap for the pinned static OpenSSH
 Port 22
+LoginGraceTime 30
+MaxStartups 60:30:200
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ed25519_key
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ecdsa_key
 HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_rsa_key
