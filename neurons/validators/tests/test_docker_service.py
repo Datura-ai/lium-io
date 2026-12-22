@@ -9746,6 +9746,93 @@ async def test_create_container_encrypted_local_volume_docker_run_flags(
     assert result.volume_encryption_status == VolumeEncryptionStatus.ENABLED
 
 
+@pytest.mark.parametrize("on_volume", [True, False])
+def test_a_start_command_on_the_encrypted_volume_waits_for_the_mount(tmp_path, on_volume):
+    volume, mounts = tmp_path / "root", tmp_path / "mounts"
+    volume.mkdir()
+    mounts.write_text("")
+    script = volume / "launch.sh"
+    if not on_volume:  # the image ships it: the mount would hide it, so it starts at once
+        script.write_text("echo started")
+    argv = ["sh", str(script)]
+    wait = docker_service_module._start_after_mount(str(volume), " ".join(argv), str(mounts))
+    started = subprocess.Popen([*wait, *argv], stdout=subprocess.PIPE, text=True)
+    if on_volume:
+        with pytest.raises(subprocess.TimeoutExpired):
+            started.wait(timeout=0.5)
+        script.write_text("echo started")
+        mounts.write_text(f"{_LIUM_CIPHER_MOUNT} {volume} fuse.gocryptfs rw 0 0\n")
+    assert started.communicate(timeout=10)[0] == "started\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("startup_commands", "entrypoint", "environment", "wrapped"),
+    [
+        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",)),
+        ("/root/app/launch.sh", "bash", {}, ("bash",)),
+        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None),
+        ("bash /opt/launch.sh", None, {}, None),
+    ],
+)
+async def test_create_container_holds_only_a_start_command_on_the_encrypted_volume(
+    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
+    monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
+    client = docker_service.rental_docker_client_factory.client
+    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)))
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/dlph:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=2,
+        storage_limit_gb=1,
+        is_sysbox=True,
+        enable_volume_encryption=True,
+        custom_options=CustomOptions(
+            startup_commands=startup_commands, entrypoint=entrypoint, environment=environment
+        ),
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+    await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    run_spec = client.run_specs[-1]
+    assert run_spec.command == tuple(startup_commands.split())
+    if wrapped is None:
+        assert run_spec.entrypoint == entrypoint
+    else:
+        assert run_spec.entrypoint[:2] == ("sh", "-c")
+        assert run_spec.entrypoint[3:] == ("sh", *wrapped)
+
+
 @pytest.mark.asyncio
 async def test_create_container_uses_plain_volume_when_encrypted_label_missing(
     docker_service,
