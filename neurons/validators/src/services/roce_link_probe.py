@@ -43,8 +43,6 @@ from services.task.models import JobResult
 logger = logging.getLogger(__name__)
 
 PROBE_IMAGE = "daturaai/lium-rdma-probe:0.0.1"
-# The image's own entrypoint, named again because the server run replaces it with `timeout`.
-PROBE_ENTRYPOINT = "/usr/local/bin/lium-roce-probe"
 # Both sides open this for the out-of-band handshake; the data path is card to card and never
 # touches it. Well above the ephemeral range so it cannot collide with a renter's published port.
 PROBE_HANDSHAKE_PORT = 18515
@@ -52,6 +50,8 @@ PROBE_HANDSHAKE_PORT = 18515
 # cycle has seconds for a miner's whole segment, not minutes. 1000 writes of 64 KiB finish in well
 # under a second on any wire worth selling; the reported rate is a side effect kept for the logs.
 PROBE_ITERATIONS = 1000
+# One queue pair stays on one cable, so on a bond of two active cables it shows half the speed (DAH-8447).
+PROBE_QUEUE_PAIRS = 4
 # Covers the one slow step — the first pull of the 38 MB image on a host that has never seen it.
 PROBE_TIMEOUT_SECONDS = 120
 # The whole sweep's ceiling. The real budget is whatever the cycle still has left (see
@@ -252,6 +252,23 @@ def attach_measurement(
     result.spec[spec_key] = kept + [measurement.model_dump(mode="json")]
 
 
+# The entrypoint of image 0.0.1 takes no queue pair count, so this script picks the rail and GID the same way.
+# "$@" is the server address on the client and empty on the server.
+_BANDWIDTH_SCRIPT = f"""
+set -euo pipefail
+fabric=$(python3 /usr/local/bin/lium-fabric-env)
+rails=$(sed -n 's/^NCCL_IB_HCA==*//p' <<< "$fabric")
+gid_index=$(sed -n 's/^NCCL_IB_GID_INDEX=//p' <<< "$fabric")
+if [[ -z "$rails" || -z "$gid_index" ]]; then
+    echo "this host names no single RoCE rail, nothing to measure" >&2
+    exit 1
+fi
+rail=${{rails%%,*}}
+exec ib_write_bw -d "${{rail%%:*}}" -i "${{rail##*:}}" -x "$gid_index" -p {PROBE_HANDSHAKE_PORT} \
+    -n {PROBE_ITERATIONS} -q {PROBE_QUEUE_PAIRS} --report_gbits "$@"
+"""
+
+
 def _server_command() -> str:
     # `timeout` in front of the probe, because the server waits for a client forever and the
     # cleanup below can be cancelled with the sweep. A container that outlives its measurement
@@ -260,40 +277,16 @@ def _server_command() -> str:
         f"docker rm -f {PROBE_CONTAINER_NAME} >/dev/null 2>&1; "
         f"docker run --rm -d --name {PROBE_CONTAINER_NAME} --network host --device /dev/infiniband "
         f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {PROBE_IMAGE} {PROBE_TIMEOUT_SECONDS} "
-        f"{PROBE_ENTRYPOINT} server {PROBE_HANDSHAKE_PORT} {PROBE_ITERATIONS}"
+        f"bash -c {shlex.quote(_BANDWIDTH_SCRIPT)}"
     )
 
 
 def _client_command(server_roce_address: str) -> str:
     return (
-        f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} {PROBE_IMAGE} "
-        f"client {PROBE_HANDSHAKE_PORT} {PROBE_ITERATIONS} {shlex.quote(server_roce_address)}"
+        f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} "
+        f"--entrypoint bash {PROBE_IMAGE} "
+        f"-c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {shlex.quote(server_roce_address)}"
     )
-
-
-# The 0.0.1 entrypoint has no queue-count option. Read the same first rail and
-# GID from its fabric helper. Pass the peer as an argument, never as shell code.
-_FOUR_QP_SCRIPT = """
-set -euo pipefail
-fabric=$(python3 /usr/local/bin/lium-fabric-env)
-rails=$(sed -n 's/^NCCL_IB_HCA==*//p' <<< "$fabric")
-gid=$(sed -n 's/^NCCL_IB_GID_INDEX=//p' <<< "$fabric")
-[[ -n "$rails" && -n "$gid" ]] || exit 1
-rail=${rails%%,*}
-exec ib_write_bw -d "${rail%%:*}" -i "${rail##*:}" -x "$gid" -p "$1" -n "$2" --report_gbits -q 4 "${@:3}"
-"""
-
-
-def _four_qp_command(peer: str | None = None) -> str:
-    name = f"-d --name {PROBE_CONTAINER_NAME} " if peer is None else ""
-    command = (
-        f"docker run --rm {name}--network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} "
-        f"--entrypoint timeout {PROBE_IMAGE} {PROBE_TIMEOUT_SECONDS} "
-        f"bash -c {shlex.quote(_FOUR_QP_SCRIPT)} probe {PROBE_HANDSHAKE_PORT} {PROBE_ITERATIONS}"
-    )
-    if peer is None:
-        return f"docker rm -f {PROBE_CONTAINER_NAME} >/dev/null 2>&1; {command}"
-    return f"{command} {shlex.quote(peer)}"
 
 
 async def _measure_pair(
@@ -301,8 +294,6 @@ async def _measure_pair(
     client: JobResult,
     decrypted_private_key: str,
     log_extra: dict,
-    *,
-    four_qp: bool = False,
 ) -> float | None:
     """Run the probe across one pair and return the bandwidth the client saw."""
     server_host = roce_fabric_host_of(server)
@@ -311,17 +302,11 @@ async def _measure_pair(
 
     pkey = asyncssh.import_private_key(decrypted_private_key)
     async with _connected(server.executor_info, pkey) as server_ssh:
-        await server_ssh.run(
-            _four_qp_command() if four_qp else _server_command(),
-            check=False,
-            timeout=PROBE_TIMEOUT_SECONDS,
-        )
+        await server_ssh.run(_server_command(), check=False, timeout=PROBE_TIMEOUT_SECONDS)
         try:
             async with _connected(client.executor_info, pkey) as client_ssh:
                 completed = await client_ssh.run(
-                    _four_qp_command(server_host.roce_address)
-                    if four_qp
-                    else _client_command(server_host.roce_address),
+                    _client_command(server_host.roce_address),
                     check=False,
                     timeout=PROBE_TIMEOUT_SECONDS,
                 )
@@ -334,8 +319,6 @@ async def _measure_pair(
                 timeout=PROBE_TIMEOUT_SECONDS,
             )
 
-    if four_qp and completed.exit_status != 0:
-        return None
     gigabits = measured_gigabits_per_second(str(completed.stdout or ""))
     if gigabits is None:
         logger.info(
@@ -384,7 +367,7 @@ def budget_left_for_probe(job_started_at: float) -> float:
 
 async def measure_and_attach(
     results: list[JobResult], decrypted_private_key: str, log_extra: dict, job_started_at: float
-) -> list[list[tuple[JobResult, JobResult]]] | None:
+) -> None:
     """Measure every free RoCE pair of this miner and record each result in both hosts' specs.
 
     Best effort throughout. The whole sweep sits inside one `asyncio.wait_for`, because the caller's
@@ -430,7 +413,6 @@ async def measure_and_attach(
             _measure_every_round(rounds, decrypted_private_key, log_extra),
             timeout=budget_seconds,
         )
-        return rounds
     except asyncio.TimeoutError:
         logger.warning(
             _m(
@@ -445,24 +427,17 @@ async def measure_and_attach(
 
 
 async def _measure_every_round(
-    rounds: list[list[tuple[JobResult, JobResult]]],
-    decrypted_private_key: str,
-    log_extra: dict,
-    *,
-    four_qp: bool = False,
+    rounds: list[list[tuple[JobResult, JobResult]]], decrypted_private_key: str, log_extra: dict
 ) -> None:
     """Run the rounds in turn and the pairs of one round together."""
     concurrent_pairs = asyncio.Semaphore(PROBE_CONCURRENT_PAIRS)
 
     async def measure_within_the_limit(server: JobResult, client: JobResult) -> None:
         async with concurrent_pairs:
-            measure = _compare_pair if four_qp else _measure_and_record_pair
-            await measure(server, client, decrypted_private_key, log_extra)
+            await _measure_and_record_pair(server, client, decrypted_private_key, log_extra)
 
     for pairs in rounds:
-        await asyncio.gather(
-            *(measure_within_the_limit(server, client) for server, client in pairs)
-        )
+        await asyncio.gather(*(measure_within_the_limit(server, client) for server, client in pairs))
 
 
 async def _measure_and_record_pair(
@@ -525,64 +500,4 @@ async def _measure_and_record_pair(
                 }
             ),
         ),
-    )
-
-
-async def compare_four_qp(
-    rounds: list[list[tuple[JobResult, JobResult]]],
-    decrypted_private_key: str,
-    log_extra: dict,
-    deadline: float,
-) -> None:
-    """Compare free pairs only after the normal RoCE and EFA checks finish."""
-    try:
-        budget = deadline - time.monotonic()
-        if budget < PROBE_MINIMUM_BUDGET_SECONDS:
-            return
-        if rounds:
-            await asyncio.wait_for(
-                _measure_every_round(rounds, decrypted_private_key, log_extra, four_qp=True),
-                timeout=budget,
-            )
-    except Exception as error:
-        logger.warning("RoCE four-QP comparison incomplete: %s", type(error).__name__)
-
-
-async def _compare_pair(
-    server: JobResult, client: JobResult, decrypted_private_key: str, log_extra: dict
-) -> None:
-    # Never create or refresh evidence of connectivity in the diagnostic pass.
-    entries = []
-    for host, peer in ((server, client), (client, server)):
-        entry = next(
-            (
-                m
-                for m in (host.spec or {}).get(SPEC_KEY, [])
-                if m.get("peer_executor_uuid") == peer.executor_info.uuid
-            ),
-            None,
-        )
-        if entry is None or entry.get("gigabits_per_second") is None:
-            return
-        entries.append(entry)
-    try:
-        rate = await _measure_pair(server, client, decrypted_private_key, log_extra, four_qp=True)
-    except Exception as error:
-        logger.warning("RoCE four-QP measurement failed: %s", type(error).__name__)
-        rate = None
-    for entry in entries:
-        entry["four_qp_gigabits_per_second"] = rate
-    logger.info(
-        _m(
-            "RoCE link comparison",
-            extra=get_extra_info(
-                {
-                    **log_extra,
-                    "server_executor": server.executor_info.uuid,
-                    "client_executor": client.executor_info.uuid,
-                    "gigabits_per_second": entries[0]["gigabits_per_second"],
-                    "four_qp_gigabits_per_second": rate,
-                }
-            ),
-        )
     )

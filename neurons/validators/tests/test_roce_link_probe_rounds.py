@@ -1,4 +1,7 @@
 import asyncio
+import os
+import shlex
+import subprocess
 import time
 from itertools import combinations
 
@@ -133,77 +136,35 @@ async def test_no_more_pairs_run_at_once_than_the_limit(monkeypatch):
     assert all(len(host.spec["roce_link_measurements"]) == 11 for host in hosts[:12])
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("secondary", [19.4, None, TimeoutError()])
-async def test_four_qp_is_diagnostic_only(monkeypatch, secondary, caplog):
-    hosts = [roce_host("a", "192.0.2.1"), roce_host("b", "192.0.2.2")]
-    calls = []
-
-    async def measure(server, client, key, extra, *, four_qp=False):
-        calls.append(four_qp)
-        if four_qp and isinstance(secondary, Exception):
-            raise secondary
-        return secondary if four_qp else 9.8
-
-    monkeypatch.setattr(roce_link_probe, "_measure_pair", measure)
-    started = time.monotonic()
-    rounds = await roce_link_probe.measure_and_attach(hosts, "key", {}, started)
-    assert calls == [False]
-    with caplog.at_level("INFO", logger=roce_link_probe.logger.name):
-        await roce_link_probe.compare_four_qp(rounds, "key", {}, started + 120)
-    assert calls == [False, True]
-    (comparison,) = [r.msg for r in caplog.records if str(r.msg) == "RoCE link comparison"]
-    assert {comparison.extra["server_executor"], comparison.extra["client_executor"]} == {"a", "b"}
-    assert comparison.extra["gigabits_per_second"] == 9.8
-    assert comparison.extra["four_qp_gigabits_per_second"] == (
-        None if isinstance(secondary, Exception) else secondary
-    )
-    for host in hosts:
-        (entry,) = host.spec["roce_link_measurements"]
-        assert entry["gigabits_per_second"] == 9.8
-        assert entry["four_qp_gigabits_per_second"] == (
-            None if isinstance(secondary, Exception) else secondary
-        )
-        assert host.score == host.job_score == 0
-
-
-@pytest.mark.asyncio
-async def test_comparison_needs_successful_baseline_and_time(monkeypatch):
-    hosts = [roce_host("a", "192.0.2.1"), roce_host("b", "192.0.2.2")]
-
-    async def measure(*args, **kwargs):
-        assert not kwargs.get("four_qp") or pytest.fail("unexpected comparison")
-        return None
-
-    monkeypatch.setattr(roce_link_probe, "_measure_pair", measure)
-    started = time.monotonic()
-    rounds = await roce_link_probe.measure_and_attach(hosts, "key", {}, started)
-    await roce_link_probe.compare_four_qp(rounds, "key", {}, started + 120)
-    for host in hosts:
-        host.spec["roce_link_measurements"][0]["gigabits_per_second"] = 9.8
-    await roce_link_probe.compare_four_qp(rounds, "key", {}, started)
-
-
-@pytest.mark.parametrize("peer", [None, "192.0.2.2"])
-def test_both_endpoints_use_four_queue_pairs_on_first_rail(tmp_path, peer):
-    import os
-    import shlex
-    import subprocess
-
+@pytest.mark.parametrize(
+    ("command", "address"),
+    [
+        (roce_link_probe._server_command(), ""),
+        (roce_link_probe._client_command("192.0.2.2"), " 192.0.2.2"),
+    ],
+    ids=["server", "client"],
+)
+def test_both_sides_measure_the_first_rail_with_four_queue_pairs(tmp_path, command, address):
     for name, script in {
         "python3": "echo NCCL_IB_HCA==mlx5_2:1,mlx5_3:1; echo NCCL_IB_GID_INDEX=3",
         "ib_write_bw": 'echo "$@"',
     }.items():
         path = tmp_path / name
-        path.write_text("#!/bin/sh\n" + script + "\n")
+        path.write_text(f"#!/bin/sh\n{script}\n")
         path.chmod(0o700)
-    argv = shlex.split(roce_link_probe._four_qp_command(peer))
-    result = subprocess.run(
-        argv[argv.index("bash") :],
+    argv = shlex.split(command)
+    script_arguments = argv[argv.index("-c") :]
+    probe = subprocess.run(
+        ["bash", *script_arguments],
         env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
         check=True,
         capture_output=True,
         text=True,
     )
-    expected = "-d mlx5_2 -i 1 -x 3 -p 18515 -n 1000 --report_gbits -q 4"
-    assert result.stdout.strip() == (f"{expected} {peer}" if peer else expected)
+    assert probe.stdout.strip() == f"-d mlx5_2 -i 1 -x 3 -p 18515 -n 1000 -q 4 --report_gbits{address}"
+
+
+def test_the_rate_of_a_run_with_four_queue_pairs_is_read():
+    # printed by two bonded hosts, two 25 Gb/s cables each
+    output = " 65536      4000             46.25              46.23  \t\t   0.088183\n"
+    assert roce_link_probe.measured_gigabits_per_second(output) == 46.23
