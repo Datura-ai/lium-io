@@ -89,31 +89,37 @@ _SECTION_MARKER = "@@@"
 # half its rows would look like a clean reading with Lium's containers missing - and their CPU
 # would land on the provider. It reports its own failure instead.
 _STATS_FAILED_MARKER = "STATS_FAILED"
-# `pid starttime jiffies name` of every process, after the host's uptime. The name is /proc's comm,
-# never the command line, which can hold a secret; it may contain spaces and brackets.
+# Each of the two process snapshots is cut off after this. They are evidence only: a slow one is left
+# out, it never uses up CPU_RESAMPLE_TIMEOUT_SECONDS and with it the reading the verdict rests on.
+_PROCESS_SNAPSHOT_TIMEOUT_SECONDS = 2
+# `pid starttime jiffies name` of every process, then `up` and the host's uptime. The uptime is read
+# last, so a snapshot that was cut off has none. The name is /proc's comm, never the command line,
+# which can hold a secret; it may contain spaces and brackets.
 _PROCESS_SNAPSHOT = (
-    r"""process_snapshot() { cat /proc/uptime /proc/[0-9]*/stat 2>/dev/null | LC_ALL=C awk '"""
-    r"""NR==1{print "up", $1; next} """
-    r"""{f=$0; sub(/.*\) /, "", f); split(f, v, " "); """
-    r"""c=$0; sub(/^[0-9]+ \(/, "", c); sub(/\) [^)]*$/, "", c); print $1, v[20], v[12]+v[13], c}'; }"""
+    f"process_snapshot() {{ timeout {_PROCESS_SNAPSHOT_TIMEOUT_SECONDS} "
+    r"""cat /proc/[0-9]*/stat /proc/uptime 2>/dev/null | LC_ALL=C awk '"""
+    r"""!/^[0-9]+ \(/{last=$1; next} """
+    r"""{last=""; f=$0; sub(/.*\) /, "", f); split(f, v, " "); """
+    r"""c=$0; sub(/^[0-9]+ \(/, "", c); sub(/\) [^)]*$/, "", c); print $1, v[20], v[12]+v[13], c} """
+    r"""END{if(last!="") print "up", last}'; }"""
 )
 # `cores|container id|name` of the busiest processes between the two snapshots, same-named ones of one
-# container added up. The executor's own container has our cgroup and is left out; no id means the
-# host itself. mawk has no {64}, so the id pattern is built by doubling.
-# shortcut: the node sends 20 because only the validator knows which containers are Lium's; raise it
-# if Lium's own ever fill all 20.
+# container added up. `self` is the executor's own container (our cgroup), no id the host itself.
+# mawk has no {64}, so the id pattern is built by doubling. Only the validator knows which rows are
+# excused, so the node sends enough of every container: the five it reports and the two docker daemons.
 # `tr` keeps it ASCII: a name cut inside a UTF-8 character would fail the decode of the whole output.
 _TOP_PROCESSES = (
-    r"""{ printf '%s\n' "$before"; process_snapshot; } | LC_ALL=C awk '"""
+    r"""{ printf '%s\n' "$before"; process_snapshot; } | """
+    f"LC_ALL=C timeout {_PROCESS_SNAPSHOT_TIMEOUT_SECONDS} awk '"
     r"""function cgroup(pid,  f, l, all) {f="/proc/" pid "/cgroup"; all=""; """
     r"""while ((getline l < f) > 0) all=all l "\n"; close(f); return all} """
     r"""BEGIN{id="[0-9a-f]"; for(i=0;i<6;i++) id=id id; own=cgroup("self")} """
-    r"""$1=="up"{t[++n]=$2; next} n==1{old[$1 " " $2]=$3; next} """
-    r"""{d=$3-old[$1 " " $2]; if(d<=0) next; g=cgroup($1); if(g=="" || g==own) next; """
-    r"""c=match(g, id) ? substr(g, RSTART, 12) : ""; """
+    r"""$1=="up"{t[++n]=$2; next} !n{old[$1 " " $2]=$3; next} """
+    r"""{d=$3-old[$1 " " $2]; if(d<=0) next; g=cgroup($1); if(g=="") next; """
+    r"""c=(g==own) ? "self" : match(g, id) ? substr(g, RSTART, 12) : ""; """
     r"""name=$0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", name); used[c "|" name]+=d} """
     r"""END{if(t[2]>t[1]) for(k in used) printf "%.2f|%s\n", used[k]/100/(t[2]-t[1]), k}' """
-    r"""| sort -rn | head -n 20 | LC_ALL=C tr -c '\n -~' '?'"""
+    r"""| sort -rn | awk -F'|' '++sent[$2]<=7' | head -n 1000 | LC_ALL=C tr -c '\n -~' '?'"""
 )
 # The process snapshots sit outside the host samples, so they add nothing to the bracket.
 CPU_RESAMPLE_COMMAND = (
@@ -126,6 +132,7 @@ CPU_RESAMPLE_COMMAND = (
     f"echo {_SECTION_MARKER}; {_TOP_PROCESSES}"
 )
 TOP_PROVIDER_PROCESSES = 5
+_DOCKER_DAEMONS = ("dockerd", "containerd")  # what _HOST_SAMPLE counts as docker's own work
 
 
 @dataclass(frozen=True)
@@ -199,12 +206,22 @@ def provider_cores_outside_lium(
 
 
 def top_provider_processes(
-    section: str, rows: list[ContainerRow], lium_container_keys: set[str]
+    section: str,
+    rows: list[ContainerRow],
+    lium_container_keys: set[str],
+    executor_id: str,
+    dockerd_cores: float,
 ) -> list[dict[str, object]]:
-    """The busiest processes outside Lium's containers. Evidence only: a line that does not parse
-    is dropped and never touches the verdict."""
+    """The busiest processes among those the verdict counts: not Lium's containers, and not a storage
+    helper or the docker daemons while their load is within its cap. Evidence only: a line that does
+    not parse is dropped and never touches the verdict."""
     names = {row.container_id[:12]: row.name for row in rows}
-    lium_ids = {row.container_id[:12] for row in lium_rows(rows, lium_container_keys)}
+    excused = lium_rows(rows, lium_container_keys)
+    helpers = [row for row in excused if _is_started_helper(row, lium_container_keys)]
+    if sum(row.measured_cpu_percent for row in helpers) > STORAGE_HELPER_EXCUSE_CORES * 100:
+        excused = [row for row in excused if row not in helpers]
+    excused_ids = {row.container_id[:12] for row in excused}
+    excused_names = _DOCKER_DAEMONS if dockerd_cores <= CLAIMED_EXCUSE_CORES else ()
     top: list[dict[str, object]] = []
     for line in section.splitlines():
         raw_cores, _, rest = line.partition("|")
@@ -213,7 +230,11 @@ def top_provider_processes(
             cores = round(float(raw_cores), 1)
         except ValueError:
             continue
-        if not separator or container_id in lium_ids or not 0 < cores < math.inf:
+        if container_id == "self":
+            container_id = executor_id[:12] or "executor"
+        if not separator or container_id in excused_ids or name in excused_names:
+            continue
+        if not 0 < cores < math.inf:
             continue
         container = names.get(container_id, container_id) if container_id else "host"
         top.append({"name": name[:64], "cores": cores, "container": container[:64]})
@@ -531,7 +552,9 @@ def lium_named_cores_outside_snapshot(
     return round(cores / 100, 1)
 
 
-def parse_second_look(stdout: str, lium_container_keys: set[str]) -> SecondLook | None:
+def parse_second_look(
+    stdout: str, lium_container_keys: set[str], executor_id: str = ""
+) -> SecondLook | None:
     """The second reading, or None if it is not readable.
 
     Host busy time comes from the /proc/stat jiffies taken on either side of `docker stats`, so
@@ -577,7 +600,7 @@ def parse_second_look(stdout: str, lium_container_keys: set[str]) -> SecondLook 
         lium_container_cores=round(lium_cores(stats_rows, lium_container_keys), 1),
         dockerd_cores=round(dockerd_cores, 1),
         top_provider_processes=top_provider_processes(
-            "".join(processes), stats_rows, lium_container_keys
+            "".join(processes), stats_rows, lium_container_keys, executor_id, dockerd_cores
         ),
     )
 
@@ -618,7 +641,9 @@ class ProviderSideLoadCheck:
         )
         if not result.success:
             return None
-        return parse_second_look(result.stdout, lium_container_keys)
+        docker_info = (ctx.state.specs or {}).get("docker")
+        executor_id = docker_info.get("container_id") if isinstance(docker_info, dict) else None
+        return parse_second_look(result.stdout, lium_container_keys, str(executor_id or ""))
 
     def _what_we_saw(
         self,

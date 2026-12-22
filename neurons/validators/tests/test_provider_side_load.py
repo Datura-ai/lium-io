@@ -1,5 +1,6 @@
 """DAH-2734: provider-side CPU/disk gate — the twin of the DAH-2735 foreign-GPU gate."""
 import asyncio
+import os
 import subprocess
 import sys
 import time
@@ -547,6 +548,69 @@ def test_the_second_look_command_runs_in_a_plain_shell():
     assert "awk" not in result.stderr
     assert len(before.split()) == len(after.split()) == 4
     assert all(line.count("|") >= 2 for line in processes.strip().splitlines())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_the_process_snapshot_reads_the_right_proc_fields():
+    snapshot = subprocess.run(
+        ["sh", "-c", f"{provider_side_load_module._PROCESS_SNAPSHOT}; process_snapshot"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout.splitlines()
+    cpu = os.times()
+    with open("/proc/self/stat") as stat, open("/proc/self/comm") as comm:
+        start, name = stat.read().rpartition(") ")[2].split()[19], comm.read().strip()
+
+    [row] = [line for line in snapshot if line.startswith(f"{os.getpid()} {start} ")]
+    _, _, jiffies, seen_name = row.split(" ", 3)
+    assert seen_name == name
+    assert abs(int(jiffies) / 100 - (cpu.user + cpu.system)) < 0.5
+    assert snapshot[-1].startswith("up ")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_a_slow_process_snapshot_is_cut_off_and_the_reading_stands(tmp_path):
+    # the first processes arrive, the rest never does: a cut list would bill a lifetime of CPU to the window
+    slow_cat = tmp_path / "cat"
+    slow_cat.write_text(
+        '#!/bin/sh\ncase "$*" in *uptime*) /bin/cat /proc/[0-9]*/stat 2>/dev/null; exec sleep 60;; esac\n'
+        'exec /bin/cat "$@"\n'
+    )
+    slow_cat.chmod(0o755)
+    started = time.monotonic()
+
+    result = subprocess.run(
+        ["sh", "-c", provider_side_load_module.CPU_RESAMPLE_COMMAND],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True, text=True, timeout=60,
+    )
+
+    before, _, after, processes = result.stdout.split("@@@", 3)
+    assert len(before.split()) == len(after.split()) == 4
+    assert processes.strip() == ""
+    assert time.monotonic() - started < provider_side_load_module.CPU_RESAMPLE_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("helper_percent", "dockerd_cores", "excused", "expected"),
+    [
+        (800.0, 2.0, {"executor0000", "pod_renter"}, ["miner"]),
+        (900.0, 2.1, {"pod_renter"}, ["restic", "dockerd", "python3", "containerd", "miner"]),
+    ],
+    ids=["within-the-caps", "over-the-caps"],
+)
+def test_only_the_load_the_verdict_counts_is_named(helper_percent, dockerd_cores, excused, expected):
+    rows = [
+        ContainerRow("executor0000", "executor", cpu_percent=1.0),
+        ContainerRow("c1", "pod_renter", cpu_percent=1.0),
+        ContainerRow("bacbacbacbac", BACKUP_HELPER, cpu_percent=helper_percent),
+    ]
+    section = "9|bacbacbacbac|restic\n5||dockerd\n4|self|python3\n3|c1|job\n2||containerd\n1||miner"
+
+    top = provider_side_load_module.top_provider_processes(
+        section, rows, {*excused, storage_helper_key(OPERATION)}, "executor0000ffff", dockerd_cores
+    )
+
+    assert [process["name"] for process in top] == expected
 
 
 @pytest.mark.asyncio
