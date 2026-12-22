@@ -174,6 +174,44 @@ async def test_a_cluster_rent_removes_the_probe_before_it_checks_the_port():
     assert command.index("docker rm -f lium_roce_probe_overlay") < command.index("docker ps")
 
 
+def test_a_rent_waits_until_a_removal_in_progress_ends(tmp_path):
+    """Docker refuses a second `rm` of a container that is being removed, and the port is still held then."""
+    calls = tmp_path / "calls"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$1" >> {calls}\n[ "$1" = rm ] && exit 1\n[ $(grep -c container {calls}) -lt 3 ]\n'
+    )
+    docker.chmod(0o755)
+
+    subprocess.run(
+        ["/bin/sh", "-c", overlay_path_probe.REMOVE_CONTAINER_AND_WAIT],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, check=True, timeout=10,
+    )
+
+    assert calls.read_text().split() == ["rm", "container"] * 3
+
+
+@pytest.mark.parametrize("slow_call", ["renting_in_progress", "release"])
+def test_a_slow_redis_neither_outlives_the_lock_nor_holds_the_sweep(monkeypatch, slow_call):
+    monkeypatch.setattr(overlay_path_probe, "REDIS_TIMEOUT_SECONDS", 0.01)
+
+    async def hang(*_):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(FakeRedis if slow_call == "renting_in_progress" else FakeCreateLock, slow_call, hang)
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+    began = time.monotonic()
+
+    if slow_call == "release":
+        assert _probe(monkeypatch, server, client).replies == 5
+    else:
+        with pytest.raises(TimeoutError):
+            _probe(monkeypatch, server, client)
+        assert _container_starts(server) == 0
+
+    assert time.monotonic() - began < 5
+
+
 def test_the_container_name_is_excused_by_the_provider_load_gate():
     assert overlay_path_probe.OVERLAY_PROBE_CONTAINER_NAME.startswith(LIUM_INFRA_CONTAINER_PREFIXES)
 

@@ -10,6 +10,7 @@ Nothing is written into the specs: the log shows how many hosts a gate would tak
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import shlex
@@ -43,7 +44,9 @@ DATAGRAMS = 5
 CONTAINER_LIFETIME_SECONDS = 15
 COMMAND_TIMEOUT_SECONDS = 20
 # The longest a renter's create waits if the lock is never released.
-CREATE_LOCK_TTL_SECONDS = COMMAND_TIMEOUT_SECONDS + 10
+CREATE_LOCK_TTL_SECONDS = COMMAND_TIMEOUT_SECONDS + 15
+# A slow Redis must not delay the start past the lock's TTL, nor hold a cancelled sweep.
+REDIS_TIMEOUT_SECONDS = 5
 
 _ECHO_SERVER = f"""
 import socket
@@ -68,8 +71,13 @@ for number in range({DATAGRAMS}):
 print("replies=%d" % replies)
 """
 _REPLIES = re.compile(r"^replies=(\d+)$", re.MULTILINE)
-# A cluster rent runs this too, before it checks that the port is free (docker_service).
 REMOVE_CONTAINER = f"docker rm -f {OVERLAY_PROBE_CONTAINER_NAME} >/dev/null 2>&1"
+# A cluster rent runs this before it checks that the port is free (docker_service). `docker rm` returns at once
+# when another removal is in progress, so it waits until the container is gone, at most about 5 s.
+REMOVE_CONTAINER_AND_WAIT = (
+    f"for _ in $(seq 25); do {REMOVE_CONTAINER}; "
+    f"docker container inspect {OVERLAY_PROBE_CONTAINER_NAME} >/dev/null 2>&1 || break; sleep 0.2; done"
+)
 # PID 1 is the host's: its table also lists a port that no container holds, such as a WireGuard of the provider.
 _OVERLAY_PORT_STATE = (
     "[ /proc/1/root/ -ef / ] && echo unknown || "
@@ -127,14 +135,18 @@ async def _start(
     for the lock removes the probe container itself.
     """
     lock = redis_service.executor_create_lock(executor_uuid, ttl_seconds=CREATE_LOCK_TTL_SECONDS)
-    if not await lock.acquire(blocking=False):
-        return None
-    try:
-        if await _taken_by_a_renter(redis_service, miner_hotkey, executor_uuid):
+    async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+        if not await lock.acquire(blocking=False):
             return None
+    try:
+        async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+            if await _taken_by_a_renter(redis_service, miner_hotkey, executor_uuid):
+                return None
         return await ssh.run(f"{REMOVE_CONTAINER}; {command}", check=False, timeout=COMMAND_TIMEOUT_SECONDS)
     finally:
-        await lock.release()
+        with contextlib.suppress(Exception):  # the lock ends at its TTL
+            async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+                await lock.release()
 
 
 async def _probe_pair(

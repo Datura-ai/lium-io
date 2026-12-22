@@ -214,7 +214,7 @@ from services.nvidia_devices import (
     parse_complete_counted_gpu_list,
 )
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
-from services.overlay_path_probe import REMOVE_CONTAINER as REMOVE_OVERLAY_PROBE
+from services.overlay_path_probe import REMOVE_CONTAINER_AND_WAIT as REMOVE_OVERLAY_PROBE
 from services.redis_service import (
     GPU_CLOCKS_PENDING_KIND,
     GPU_RESET_PENDING_KIND,
