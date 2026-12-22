@@ -30,6 +30,7 @@ from services.verifyx_validation_service import (
 )
 
 from ..check_schedule import CheckSchedule, Measurement
+from ..invalidation import VERIFYX_RULE
 from ..messages import VerifyXMessages as Msg, render_message, shown
 from ..pipeline import CheckResult, Context
 from .disk_space import DiskSpaceCheck
@@ -257,14 +258,10 @@ class VerifyXCheck:
     # a replay would advance this cycle's counters a second time
     replays_after_session_drop = False
     fatal = True
-    schedule = CheckSchedule(interval=timedelta(hours=2))
+    schedule = CheckSchedule(interval=timedelta(hours=2), invalidate_rule=VERIFYX_RULE)
 
-    def updates_from_measurement(self, ctx: Context, measurement: VerifyxMeasurement) -> dict[str, Any] | None:
-        # without an EMA at the backend the node would be scored as never measured: only a live run seeds one
-        stored_ema = _stored_network_ema(ctx)
-        if stored_ema is None or stored_ema.ema_verifyx_download_speed is None:
-            return None
-        return {"state": replace(ctx.state, specs=specs_with_last_known_verifyx_ema(ctx, stored_ema))}
+    def updates_from_measurement(self, ctx: Context, measurement: VerifyxMeasurement) -> dict[str, Any]:
+        return {"state": replace(ctx.state, specs=specs_with_last_known_verifyx_ema(ctx))}
 
     def _no_task_time(self, ctx: Context, what: dict) -> CheckResult:
         return CheckResult(
@@ -295,7 +292,7 @@ class VerifyXCheck:
 
         await _reap_stale_runs(ctx)
         filler_container = _get_filler_only_container(ctx)
-        stored_ema = _stored_network_ema(ctx)
+        stored_ema = stored_network_ema(ctx)
         await _keep_ema_copy(ctx, stored_ema)
         seen = (stored_ema.ema_verifyx_download_speed, stored_ema.ema_verifyx_upload_speed) if stored_ema else ()
         await _mark_unseeded(ctx, seen or (None, None))
@@ -1001,13 +998,13 @@ def verifyx_ema_hold_reason(ctx: Context, failed_check_id: str | None) -> str | 
             return f"cycle failed {failed_check_id}"
         return None
     if ctx.state.recommended_image_cached is False:
-        prev_ema = _stored_network_ema(ctx)
+        prev_ema = stored_network_ema(ctx)
         if prev_ema is None or prev_ema.ema_verifyx_download_speed is None:
             return "never-measured node, image not cached yet"
     return None
 
 
-def _stored_network_ema(ctx: Context) -> NetworkEMA | None:
+def stored_network_ema(ctx: Context) -> NetworkEMA | None:
     rented_data = ctx.state.rented_data
     return rented_data.network_ema.get(ctx.executor.uuid) if rented_data else None
 
@@ -1041,7 +1038,7 @@ def hold_verifyx_ema(ctx: Context, specs: dict[str, Any]) -> dict[str, Any]:
     network = specs.get("network")
     if not isinstance(network, dict) or not any(key in network for key in _EMA_KEYS):
         return specs
-    prev_ema = _stored_network_ema(ctx)
+    prev_ema = stored_network_ema(ctx)
     held = dict(network)
     for key in _EMA_KEYS:
         if key not in held:
@@ -1150,7 +1147,7 @@ def _get_filler_only_container(ctx: Context) -> str | None:
 
 def specs_with_last_known_verifyx_ema(ctx: Context, network_ema: NetworkEMA | None = None) -> dict:
     specs = dict(ctx.state.specs or {})
-    network_ema = network_ema or _stored_network_ema(ctx)
+    network_ema = network_ema or stored_network_ema(ctx)
     if not network_ema or network_ema.ema_verifyx_download_speed is None:
         return specs
 

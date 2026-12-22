@@ -194,6 +194,36 @@ async def test_the_liumd_document_replaces_the_python_scrape(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_passed_scrape_remembers_the_node_it_read(monkeypatch):
+    _liumd_on(monkeypatch)
+    _start_reading(monkeypatch, _answer({**copy.deepcopy(LIUMD_SPECS), "boot_id": "boot-1"}))
+    ctx = _ctx(DummySSHCommandRunner(result=make_command_result(success=False)))
+
+    result = await MachineSpecScrapeCheck().run(ctx)
+
+    assert result.passed
+    (node, state), = ctx.services.node_states.by_node.items()
+    assert node == f"{ctx.miner_hotkey}:{ctx.executor.uuid}"
+    assert (state.gpu_uuids, state.boot_id) == ("GPU-1,GPU-2", "boot-1")
+    assert state.port_setup.startswith(f"{ctx.executor.address}|")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_scrape_leaves_the_remembered_node_as_it_was(monkeypatch):
+    _liumd_on(monkeypatch)
+    _start_reading(monkeypatch, LiumdUnavailable("timeout"))
+    ctx = _ctx(DummySSHCommandRunner(result=make_command_result(success=False)))
+    node = f"{ctx.miner_hotkey}:{ctx.executor.uuid}"
+    ctx.services.node_states.remember(node, gpu_uuids="GPU-1", port_setup="ports", boot_id="boot-1")
+    remembered = dict(ctx.services.node_states.by_node)
+
+    result = await MachineSpecScrapeCheck().run(ctx)
+
+    assert not result.passed
+    assert ctx.services.node_states.by_node == remembered
+
+
+@pytest.mark.asyncio
 async def test_the_raw_a10_name_survives_for_the_native_challenge(monkeypatch):
     _liumd_on(monkeypatch)
     _start_reading(monkeypatch, _answer(LIUMD_SPECS))
