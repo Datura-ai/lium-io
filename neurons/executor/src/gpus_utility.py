@@ -13,9 +13,12 @@ from services.dial import trusted_session
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+# a pull holds the lock the executor's own refresh needs; ended well inside the 3 h a node has to take a new default
+PULL_TIMEOUT_SECONDS = 2 * 60 * 60
 
-def _local_tag_matches_digest(template: str, expected_digest: str) -> bool:
-    # True when the locally cached template already carries the expected RepoDigest
+
+def _local_tag_is_current(template: str, expected_digest: str | None) -> bool:
+    # True when the template is cached with the expected RepoDigest, or cached at all when the backend names none
     inspect_result = subprocess.run(
         ['docker', 'image', 'inspect', '--format', '{{json .RepoDigests}}', template],
         capture_output=True,
@@ -23,7 +26,7 @@ def _local_tag_matches_digest(template: str, expected_digest: str) -> bool:
     )
     if inspect_result.returncode != 0:
         return False
-    return expected_digest in inspect_result.stdout
+    return not expected_digest or expected_digest in inspect_result.stdout
 
 
 def _pull_template_image(docker_image: str, docker_image_tag: str, expected_digest: str | None) -> bool:
@@ -36,7 +39,8 @@ def _pull_template_image(docker_image: str, docker_image_tag: str, expected_dige
         pull_result = subprocess.run(
             ['docker', 'pull', pinned_ref],
             capture_output=True,
-            text=True
+            text=True,
+            timeout=PULL_TIMEOUT_SECONDS
         )
         if pull_result.returncode != 0:
             logger.error(f"Failed to pull {pinned_ref}: {pull_result.stderr}")
@@ -55,7 +59,8 @@ def _pull_template_image(docker_image: str, docker_image_tag: str, expected_dige
     pull_result = subprocess.run(
         ['docker', 'pull', template],
         capture_output=True,
-        text=True
+        text=True,
+        timeout=PULL_TIMEOUT_SECONDS
     )
     if pull_result.returncode != 0:
         logger.error(f"Failed to pull {template}: {pull_result.stderr}")
@@ -196,12 +201,12 @@ async def manage_docker_images(
                         keep_tags = pre_pull_tags | {docker_image_tag}
                         logger.info(f"Processing template: {template}")
 
-                        # DAH-2461: with a backend digest, skip pulling when the local tag
-                        # already matches — otherwise this loop's unconditional tag pull
+                        # DAH-2461: skip pulling when the local tag matches the backend digest, or is cached
+                        # and the backend names none — otherwise this loop's unconditional tag pull
                         # would re-poison the tag on hosts behind a stale registry mirror.
-                        if expected_digest and _local_tag_matches_digest(template, expected_digest):
+                        if _local_tag_is_current(template, expected_digest):
                             logger.info(
-                                f"Template {template} already at backend digest ({expected_digest}); skipping pull"
+                                f"Template {template} already cached (backend digest: {expected_digest}); skipping pull"
                             )
                             _remove_other_tags(docker_image, keep_tags)
                             continue
@@ -245,6 +250,10 @@ async def manage_docker_images(
             except aiohttp.ClientError as e:
                 logger.error(f"Network error: {e}")
                 await asyncio.sleep(first_interval)
+            except subprocess.TimeoutExpired as e:
+                # the long wait: the executor's own refresh gets the lock before this loop tries again
+                logger.error(f"Docker command timed out: {e}")
+                await asyncio.sleep(success_interval)
             except subprocess.CalledProcessError as e:
                 logger.error(f"Docker command failed: {e.stderr}")
                 await asyncio.sleep(first_interval)

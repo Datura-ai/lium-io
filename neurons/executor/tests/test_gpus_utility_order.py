@@ -117,3 +117,46 @@ def test_a_short_docker_disk_alone_never_skips_the_pull(monkeypatch, tmp_path):
 def test_a_busy_node_keeps_the_previous_default_and_skips_a_pull_that_cannot_fit(monkeypatch):
     # a rental being created may have just found :lium5 locally
     assert _sweep(monkeypatch, [5 * 1024**3, 5 * 1024**3], pods="pod_x\n") == []
+
+
+def test_a_cached_default_the_backend_names_no_digest_for_is_not_pulled_again(monkeypatch):
+    cached = SimpleNamespace(returncode=0, stdout='["daturaai/pytorch@sha256:old"]', stderr="")
+    monkeypatch.setattr(gu.subprocess, "run", lambda argv, **kwargs: cached)
+    assert gu._local_tag_is_current("daturaai/pytorch:lium1", None)
+    assert not gu._local_tag_is_current("daturaai/pytorch:lium1", "sha256:aaa")
+
+    cached.returncode = 1  # not on the node yet
+    assert not gu._local_tag_is_current("daturaai/pytorch:lium1", None)
+
+
+def test_a_stalled_pull_gives_the_lock_back_and_waits_the_long_interval(monkeypatch):
+    held, slept = [], []
+
+    def run(argv, **kwargs):
+        if argv[1] == "pull":
+            raise gu.subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    @contextmanager
+    def lock():
+        held.append(True)
+        try:
+            yield True
+        finally:
+            held.pop()
+
+    async def stop(seconds):
+        slept.append((seconds, bool(held)))
+        raise _Stop
+
+    monkeypatch.setattr(gu.subprocess, "run", run)
+    monkeypatch.setattr("psutil.disk_usage", lambda p: SimpleNamespace(free=500 * 1024**3))
+    monkeypatch.setattr(gu.pynvml, "nvmlInit", lambda: (_ for _ in ()).throw(RuntimeError("no gpu")))
+    monkeypatch.setattr(gu, "trusted_session", lambda: _Session())
+    monkeypatch.setattr(gu, "cache_pull_lock", lock)
+    monkeypatch.setattr(gu.asyncio, "sleep", stop)
+    try:
+        asyncio.run(gu.manage_docker_images("http://backend", success_interval=7200))
+    except _Stop:
+        pass
+    assert slept == [(7200, False)]
