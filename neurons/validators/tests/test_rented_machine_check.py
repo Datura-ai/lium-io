@@ -1532,6 +1532,8 @@ async def test_tenant_enforcement_defers_a_pod_its_own_restore_stopped_to_the_ne
     docker.recover_parked_pod_container.assert_not_awaited()
     assert result.updates["default_extra"]["pods_stopped_by_validator"] == ["pod-1"]
     assert _pod_states(result)["pod-1"] == "exited"
+    # DAH-8642: named in the report, or the backend reads a passing node with a pod its renter let exit, and charges it
+    assert result.updates["state"].rented_pod_faults == {"pod-1": ["RENTED_POD_STOPPED_BY_VALIDATOR"]}
 
 
 @pytest.mark.asyncio
@@ -1579,6 +1581,7 @@ async def test_tenant_enforcement_defers_only_a_confirmed_stop_of_an_unmounted_p
 
     docker.recover_parked_pod_container.assert_not_awaited()
     assert "pods_stopped_by_validator" not in result.updates["default_extra"]
+    assert not result.updates["state"].rented_pod_faults
     if stop_outcome == "failed":
         assert not result.passed
         assert result.event.reason_code == Msg.POD_NOT_RUNNING.reason
@@ -1733,6 +1736,7 @@ async def test_tenant_enforcement_starts_next_cycle_a_pod_it_stopped_while_the_b
         assert first.event.reason_code == Msg.ALREADY_RENTED.reason
         assert not any(key.startswith("clear_verified_job") for key in first.updates)
         assert first.updates["default_extra"]["pods_stopped_by_validator"] == ["pod-1"]
+        assert first.updates["state"].rented_pod_faults == {"pod-1": ["RENTED_POD_STOPPED_BY_VALIDATOR"]}
     else:
         # the backend did not answer whether the rental is still open, so the verdict waits for the next cycle
         assert not any(key.startswith("clear_verified_job") for key in first.updates)

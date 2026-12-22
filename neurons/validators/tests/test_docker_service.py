@@ -12385,6 +12385,32 @@ def test_gocryptfs_mount_keeps_the_page_cache_on_open():
     assert "-kernel_cache" in script
 
 
+def test_a_failed_gocryptfs_mount_keeps_its_exit_code_and_adds_what_the_container_sees_of_fuse(tmp_path):
+    # Arrange
+    stub = tmp_path / "gocryptfs"
+    stub.write_text("#!/bin/sh\necho 'fusermount3: fuse device not found' >&2\nexit 5\n")
+    stub.chmod(0o755)
+    script = _build_gocryptfs_setup_and_mount_script(
+        "/workspace", pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
+    )
+    mount_step = "set -e\n" + script[script.index("if ! awk") :]
+
+    # Act
+    completed = subprocess.run(
+        ["sh", "-c", mount_step],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    # Assert
+    assert completed.returncode == 5
+    assert "fuse device not found" in completed.stderr
+    assert "/dev/fuse" in completed.stderr
+    assert "/proc/misc" in completed.stderr
+
+
 def test_gocryptfs_setup_script_creates_the_plain_model_cache_dir():
     script = _build_gocryptfs_setup_and_mount_script(
         "/workspace", pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
