@@ -52,6 +52,8 @@ PROBE_HANDSHAKE_PORT = 18515
 PROBE_ITERATIONS = 1000
 # One queue pair stays on one cable, so on a bond of two active cables it shows half the speed (DAH-8447).
 PROBE_QUEUE_PAIRS = 4
+# What the pair is measured with again when a bad cable stopped only some of the queue pairs.
+FALLBACK_QUEUE_PAIRS = 1
 # Covers the one slow step — the first pull of the 38 MB image on a host that has never seen it.
 PROBE_TIMEOUT_SECONDS = 120
 # The whole sweep's ceiling. The real budget is whatever the cycle still has left (see
@@ -82,6 +84,7 @@ ROCE_LINK_LAYER = "ethernet"
 ROCE_SEGMENT_PREFIX_LENGTH = 24
 # `ib_write_bw --report_gbits` prints one data row: bytes, iterations, peak, average, message rate.
 _BANDWIDTH_ROW = re.compile(r"^\s*\d+\s+\d+\s+[\d.]+\s+([\d.]+)\s+[\d.]+\s*$", re.MULTILINE)
+_WRITES_FINISHED_BEFORE_THE_ERROR = re.compile(r"Completion with error at client.*?\bccnt=(\d+)", re.DOTALL)
 
 
 class RoceLinkMeasurement(BaseModel):
@@ -231,6 +234,16 @@ def measured_gigabits_per_second(ib_write_bw_output: str) -> float | None:
     return float(match.group(1))
 
 
+def only_some_queue_pairs_arrived(ib_write_bw_errors: str) -> bool:
+    """Whether the link lost some queue pairs and carried others, as a bond with one bad cable does.
+
+    `ccnt` counts the finished writes. It is 0 on a pair that carries nothing, and a second run
+    there would only take time from the other pairs of the sweep.
+    """
+    match = _WRITES_FINISHED_BEFORE_THE_ERROR.search(ib_write_bw_errors)
+    return match is not None and int(match.group(1)) > 0
+
+
 def attach_measurement(
     result: JobResult, measurement: RoceLinkMeasurement, spec_key: str = SPEC_KEY
 ) -> None:
@@ -253,9 +266,11 @@ def attach_measurement(
 
 
 # The entrypoint of image 0.0.1 takes no queue pair count, so this script picks the rail and GID the same way.
-# "$@" is the server address on the client and empty on the server.
+# $1 is the queue pair count. The rest is the server address on the client and empty on the server.
 _BANDWIDTH_SCRIPT = f"""
 set -euo pipefail
+queue_pairs=$1
+shift
 fabric=$(python3 /usr/local/bin/lium-fabric-env)
 rails=$(sed -n 's/^NCCL_IB_HCA==*//p' <<< "$fabric")
 gid_index=$(sed -n 's/^NCCL_IB_GID_INDEX=//p' <<< "$fabric")
@@ -265,11 +280,11 @@ if [[ -z "$rails" || -z "$gid_index" ]]; then
 fi
 rail=${{rails%%,*}}
 exec ib_write_bw -d "${{rail%%:*}}" -i "${{rail##*:}}" -x "$gid_index" -p {PROBE_HANDSHAKE_PORT} \
-    -n {PROBE_ITERATIONS} -q {PROBE_QUEUE_PAIRS} --report_gbits "$@"
+    -n {PROBE_ITERATIONS} -q "$queue_pairs" --report_gbits "$@"
 """
 
 
-def _server_command() -> str:
+def _server_command(queue_pairs: int) -> str:
     # `timeout` in front of the probe, because the server waits for a client forever and the
     # cleanup below can be cancelled with the sweep. A container that outlives its measurement
     # holds a card a renter is about to take, so it ends itself even if nobody comes back for it.
@@ -277,15 +292,15 @@ def _server_command() -> str:
         f"docker rm -f {PROBE_CONTAINER_NAME} >/dev/null 2>&1; "
         f"docker run --rm -d --name {PROBE_CONTAINER_NAME} --network host --device /dev/infiniband "
         f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {PROBE_IMAGE} {PROBE_TIMEOUT_SECONDS} "
-        f"bash -c {shlex.quote(_BANDWIDTH_SCRIPT)}"
+        f"bash -c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {queue_pairs}"
     )
 
 
-def _client_command(server_roce_address: str) -> str:
+def _client_command(server_roce_address: str, queue_pairs: int) -> str:
     return (
         f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} "
         f"--entrypoint bash {PROBE_IMAGE} "
-        f"-c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {shlex.quote(server_roce_address)}"
+        f"-c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {queue_pairs} {shlex.quote(server_roce_address)}"
     )
 
 
@@ -295,21 +310,45 @@ async def _measure_pair(
     decrypted_private_key: str,
     log_extra: dict,
 ) -> float | None:
-    """Run the probe across one pair and return the bandwidth the client saw."""
+    """Run the probe across one pair and return the bandwidth the client saw.
+
+    A bond with one bad cable fails the run on all queue pairs, and the pair would leave cluster
+    sale. It is then measured again with one queue pair, which stays on one cable.
+    """
     server_host = roce_fabric_host_of(server)
     if server_host is None:
         return None
 
+    pair_log_extra = {
+        **log_extra,
+        "server_executor": server.executor_info.uuid,
+        "client_executor": client.executor_info.uuid,
+    }
     pkey = asyncssh.import_private_key(decrypted_private_key)
     async with _connected(server.executor_info, pkey) as server_ssh:
-        await server_ssh.run(_server_command(), check=False, timeout=PROBE_TIMEOUT_SECONDS)
+        await server_ssh.run(_server_command(PROBE_QUEUE_PAIRS), check=False, timeout=PROBE_TIMEOUT_SECONDS)
         try:
             async with _connected(client.executor_info, pkey) as client_ssh:
                 completed = await client_ssh.run(
-                    _client_command(server_host.roce_address),
+                    _client_command(server_host.roce_address, PROBE_QUEUE_PAIRS),
                     check=False,
                     timeout=PROBE_TIMEOUT_SECONDS,
                 )
+                if only_some_queue_pairs_arrived(str(completed.stderr or "")):
+                    logger.warning(
+                        _m(
+                            "RoCE pair lost some queue pairs, measuring it with one",
+                            extra=get_extra_info({**pair_log_extra, "stderr": str(completed.stderr or "")[:500]}),
+                        ),
+                    )
+                    await server_ssh.run(
+                        _server_command(FALLBACK_QUEUE_PAIRS), check=False, timeout=PROBE_TIMEOUT_SECONDS
+                    )
+                    completed = await client_ssh.run(
+                        _client_command(server_host.roce_address, FALLBACK_QUEUE_PAIRS),
+                        check=False,
+                        timeout=PROBE_TIMEOUT_SECONDS,
+                    )
         finally:
             # The server holds a card until it is stopped, and a probe must never outlive its own
             # measurement on a host a renter is about to take.
@@ -324,14 +363,7 @@ async def _measure_pair(
         logger.info(
             _m(
                 "RoCE link probe measured nothing",
-                extra=get_extra_info(
-                    {
-                        **log_extra,
-                        "server_executor": server.executor_info.uuid,
-                        "client_executor": client.executor_info.uuid,
-                        "stderr": str(completed.stderr or "")[:500],
-                    }
-                ),
+                extra=get_extra_info({**pair_log_extra, "stderr": str(completed.stderr or "")[:500]}),
             ),
         )
     return gigabits
