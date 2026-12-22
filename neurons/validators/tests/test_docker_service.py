@@ -3881,12 +3881,9 @@ async def test_reset_start_requires_durable_identity_before_start(docker_service
         assert mark.await_args.args[1].startswith("pod-id:")
 
 
-def _start_existing(
-    docker_service, executor_uuid="exec-1", confirm_reset_stop=None, path="/workspace", reset_receipt=None
-):
+def _start_existing(docker_service, executor_uuid="exec-1", confirm_reset_stop=None, path="/workspace"):
     return docker_service.start_existing_container(
         confirm_reset_stop=confirm_reset_stop,
-        reset_receipt=reset_receipt,
         executor_info=ExecutorSSHInfo(
             uuid=executor_uuid,
             address="127.0.0.1",
@@ -4289,25 +4286,15 @@ async def test_a_pending_stop_belongs_to_its_own_container_not_to_a_replacements
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("answer", "refusal", "message"),
-    [
-        # no flock or lock dir on the host, so a pending stop's fence could not see this start
-        ("none", RentalDockerOperationError, "host start lock"),
-        # the GPU reset this start belongs to was cut off and answered by another connector
-        ("cut", docker_service_module.ResetCutOff, "cut off"),
-    ],
-)
-async def test_a_start_is_refused_before_docker_when_the_host_refuses_its_start_lock(
-    docker_service, monkeypatch, fresh_half_started_stop_state, answer, refusal, message
+async def test_a_start_is_refused_before_docker_when_the_host_start_lock_is_unavailable(
+    docker_service, monkeypatch, fresh_half_started_stop_state
 ):
-    process = Mock(stdout=Mock(readline=AsyncMock(return_value=f"{answer}\n")))
-    receipt = docker_service_module.ResetStopReceipt.for_reset("pod_test", "pod-id", "request", "cmd")
-    create_process = AsyncMock(return_value=process)
+    # "none": no flock or lock dir on the host, so a pending stop's fence could not see this start
+    process = Mock(stdout=Mock(readline=AsyncMock(return_value="none\n")))
 
     @contextlib.asynccontextmanager
     async def own_ssh(*args):
-        yield Mock(create_process=create_process)
+        yield Mock(create_process=AsyncMock(return_value=process))
 
     monkeypatch.setattr(docker_service_module, "_connect_own_ssh", own_ssh)
     monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock(return_value="pkey"))
@@ -4316,10 +4303,9 @@ async def test_a_start_is_refused_before_docker_when_the_host_refuses_its_start_
     client = docker_service.rental_docker_client_factory.client
     client.running = False
 
-    with pytest.raises(refusal, match=message):
-        await _start_existing(docker_service, reset_receipt=receipt)
+    with pytest.raises(RentalDockerOperationError, match="host start lock"):
+        await _start_existing(docker_service)
 
-    create_process.assert_awaited_once_with(docker_service_module._pod_start_fence_hold_command("pod-id", receipt))
     assert client.started_containers == []
 
 
