@@ -1,4 +1,5 @@
-"""The validator-launched template loop keeps the previous default until the new one is pulled."""
+"""The validator-launched template loop keeps the previous default until the new one is pulled, and never removes or
+pulls a pre-pull image, which the executor's own loop looks after."""
 
 import asyncio
 from contextlib import contextmanager
@@ -14,6 +15,9 @@ TEMPLATE = {
 }
 
 
+PRE_PULL = {**TEMPLATE, "docker_image_tag": "lium6", "docker_image_digest": "sha256:bbb", "pre_pull": True}
+
+
 class _Stop(BaseException):
     """Ends the loop at its first sleep (the loop catches Exception)."""
 
@@ -21,8 +25,11 @@ class _Stop(BaseException):
 class _Response:
     status = 200
 
+    def __init__(self, url=""):
+        self.url = url
+
     async def json(self):
-        return [TEMPLATE]
+        return [TEMPLATE, PRE_PULL] if "include_pre_pull=true" in self.url else [TEMPLATE]
 
     async def __aenter__(self):
         return self
@@ -33,11 +40,11 @@ class _Response:
 
 class _Session(_Response):
     def get(self, url):
-        return _Response()
+        return _Response(url)
 
 
 def _sweep(monkeypatch, frees, docker_root=None, pods=""):
-    """One sweep with :lium5 cached and :lium1 the default; returns the docker steps in order.
+    """One sweep with :lium5 and the pre-pulled :lium6 cached and :lium1 the default; returns the docker steps in order.
     ``frees``: what each free-space read answers, in order ("/" first, then ``docker_root`` when given)."""
     steps = []
     free = iter(frees)
@@ -46,8 +53,8 @@ def _sweep(monkeypatch, frees, docker_root=None, pods=""):
         if argv[1] == "info":
             return SimpleNamespace(returncode=0 if docker_root else 1, stdout=f"{docker_root}\n", stderr="")
         if argv[1] == "images":
-            cached = "" if "rmi daturaai/pytorch:lium5" in steps else "daturaai/pytorch:lium5\n"
-            return SimpleNamespace(returncode=0, stdout=cached, stderr="")
+            cached = [t for t in ("lium5", "lium6") if f"rmi daturaai/pytorch:{t}" not in steps]
+            return SimpleNamespace(returncode=0, stdout="".join(f"daturaai/pytorch:{t}\n" for t in cached), stderr="")
         if argv[1] == "ps":
             return SimpleNamespace(returncode=0, stdout=pods, stderr="")
         if argv[1] == "image":  # inspect: the new tag is not here yet
