@@ -43,27 +43,32 @@ _RESERVE_SECONDS = (
 # This write runs past that cache and logs the rate over its second half, the drive's own speed. Shadow only.
 SUSTAINED_SECONDS = 30
 SUSTAINED_MAX_MIB = 16 * 1024
-# a quarter of the free space at most; under this much room it does not run
-SUSTAINED_MIN_MIB = 1024
+# written over and over: a rent that starts meanwhile is sized on the free disk, so the write must not take much of it
+SUSTAINED_FILE_MIB = 1024
+SUSTAINED_CHUNK_MIB = 64
+SUSTAINED_MIN_FREE_MIB = 4 * SUSTAINED_FILE_MIB
 SUSTAINED_MARKER = "lium_disk_sustained"
-# shortcut: O_DIRECT only (a buffered write's size grows at page-cache speed), so a filesystem that refuses it logs
+# shortcut: O_DIRECT only (a buffered write would measure the page cache), so a filesystem that refuses it logs
 # direct_refused; add a dsync fallback if those nodes turn out to matter
 _SUSTAINED_SCRIPT = (
-    "up() { cut -d' ' -f1 /proc/uptime; }; "
-    "f=/root/lium_sus; h=/tmp/lium_sus_half; rm -f $f $h; a=$(df -Pk /root | awk 'NR==2{print $4}'); c=$(( ${a:-0} / 4096 )); "
-    f"[ $c -gt {SUSTAINED_MAX_MIB} ] && c={SUSTAINED_MAX_MIB}; "
-    f'if [ $c -lt {SUSTAINED_MIN_MIB} ]; then echo "{SUSTAINED_MARKER} skipped=low_space"; else '
-    f'(sleep {SUSTAINED_SECONDS // 2}; echo "mid=$(up) mid_bytes=$(stat -c %s $f)" >$h) & p=$!; '
-    f"s=$(up); timeout {SUSTAINED_SECONDS} dd if=/dev/zero of=$f bs=1M count=$c oflag=direct 2>/dev/null; "
-    "rc=$?; e=$(up); kill $p 2>/dev/null; n=$(stat -c %s $f 2>/dev/null || echo 0); "
-    f'echo "{SUSTAINED_MARKER} bytes=$n start=$s end=$e rc=$rc $(cat $h 2>/dev/null)"; rm -f $f $h; fi; '
+    "up() { cut -d' ' -f1 /proc/uptime; }; f=/root/lium_sus; rm -f $f; "
+    "a=$(df -Pk /root | awk 'NR==2{print $4}'); "
+    f'if [ $(( ${{a:-0}} / 1024 )) -lt {SUSTAINED_MIN_FREE_MIB} ]; then echo "{SUSTAINED_MARKER} skipped=low_space"; else '
+    "s=$(up); e=$s; i=0; rc=0; m=; "
+    f"while [ $i -lt {SUSTAINED_MAX_MIB // SUSTAINED_CHUNK_MIB} ]; do "
+    f"left=$(( ${{s%.*}} + {SUSTAINED_SECONDS} - ${{e%.*}} )); [ $left -gt 0 ] || break; "
+    f"timeout $left dd if=/dev/zero of=$f bs=1M count={SUSTAINED_CHUNK_MIB} "
+    f"seek=$(( i % {SUSTAINED_FILE_MIB // SUSTAINED_CHUNK_MIB} * {SUSTAINED_CHUNK_MIB} )) conv=notrunc oflag=direct 2>/dev/null; "
+    "rc=$?; e=$(up); [ $rc = 0 ] || break; i=$(( i + 1 )); "
+    f'if [ -z "$m" ] && [ $(( ${{e%.*}} - ${{s%.*}} )) -ge {SUSTAINED_SECONDS // 2} ]; then '
+    f'm="mid=$e mid_bytes=$(( i * {SUSTAINED_CHUNK_MIB * 1024 * 1024} ))"; fi; done; '
+    f'echo "{SUSTAINED_MARKER} bytes=$(( i * {SUSTAINED_CHUNK_MIB * 1024 * 1024} )) start=$s end=$e rc=$rc $m"; rm -f $f; fi; '
 )
 # container start and the write
 SUSTAINED_TIMEOUT_SECONDS = SUSTAINED_SECONDS + 45
-# the egress guard (120) and the sysbox upgrade (150) still run after this and must keep their full time
-_SUSTAINED_RESERVE_SECONDS = (
-    RENTAL_STATE_TIMEOUT_SECONDS + SUSTAINED_TIMEOUT_SECONDS + 120 + 150 + _AFTER_CHECK_SLACK_SECONDS
-)
+# only a node that got here early (9 of 10 do): the liumd shadow, the egress guard and the sysbox upgrade still run
+# after this, and the batch's GPU migration retries wait for its slowest node
+_SUSTAINED_RESERVE_SECONDS = 540
 _REDIS_PREFIX = "idle_disk_write"
 # DAH-5385: the last reading and when it was taken (epoch seconds), sent in the specs every cycle (the backend keeps
 # only the latest specs) for filler start
@@ -170,7 +175,7 @@ class IdleDiskWriteCheck:
         if task_seconds_left(ctx) < _SUSTAINED_RESERVE_SECONDS:
             return
         # also sees a rent that was created and finished its create during the short write
-        busy, _ = await _not_idle_now(ctx, RENTAL_STATE_TIMEOUT_SECONDS, created_since=idle_since)
+        busy, _ = await _not_idle_now(ctx, RENTAL_STATE_TIMEOUT_SECONDS, backend=False, created_since=idle_since)
         if busy is not None:
             return
         result = await ctx.runner.run(
@@ -252,8 +257,11 @@ def parse_sustained(stdout: str) -> dict:
         h, mid = int(t.get("mid_bytes", n)), float(t.get("mid", end))
     except (KeyError, ValueError):
         return {"sustained_error": "no_output"}
-    if rc not in (0, 124, 137, 143) or n == 0:
-        return {"sustained_error": "direct_refused" if n == 0 else "write_failed"}
+    timed_out = rc in (124, 137, 143)
+    if n == 0:
+        return {"sustained_error": "stalled" if timed_out else "direct_refused"}
+    if rc != 0 and not timed_out:
+        return {"sustained_error": "write_failed"}
     tail = (n - h) / (end - mid) / 1e6 if end - mid > 1 else None
     return {
         "sustained_mb_per_s": n / max(end - start, 0.01) / 1e6,

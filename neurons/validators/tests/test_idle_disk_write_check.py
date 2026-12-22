@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -308,6 +310,7 @@ async def test_a_write_cut_by_the_task_end_is_retried_within_the_hour_not_the_da
 
 
 GIB = 1024**3
+NO_RENTS = RentedExecutorsResponse(executors={})
 # the 256 MiB write reads ~3 GB/s, the drive then holds ~90 MB/s once its cache is full
 SUSTAINED = f"lium_disk_sustained bytes={4 * GIB} start=10.00 end=40.00 rc=124 mid=25.00 mid_bytes={int(2.65 * GIB)}\n"
 
@@ -318,7 +321,7 @@ def sustained_writes(runner) -> int:
 
 async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_short_write(caplog):
     with flags() as clock, caplog.at_level("INFO"):
-        ctx, runner, _ = make_ctx(clock, IDLE, write(2982), SUSTAINED)
+        ctx, runner, _ = make_ctx(clock, IDLE, write(2982), SUSTAINED, rented_data=NO_RENTS)
         res = await IdleDiskWriteCheck().run(ctx)
     extra = next(r for r in caplog.records if r.getMessage() == "IDLE_DISK_WRITE_SUSTAINED").msg.extra
     assert res.passed and writes(runner) == 1 and sustained_writes(runner) == 1
@@ -329,7 +332,7 @@ async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_
 
 async def test_a_sustained_write_that_fails_keeps_the_short_reading():
     with flags() as clock:
-        ctx, runner, redis = make_ctx(clock, IDLE, write(400))
+        ctx, runner, redis = make_ctx(clock, IDLE, write(400), rented_data=NO_RENTS)
         run = runner.run
 
         async def ssh_drops_on_the_sustained_write(cmd, **kwargs):
@@ -345,7 +348,7 @@ async def test_a_sustained_write_that_fails_keeps_the_short_reading():
 
 async def test_the_sustained_write_leaves_the_task_time_to_a_pending_cold_retry():
     with flags() as clock:
-        ctx, runner, _ = make_ctx(clock, IDLE, write(400), SUSTAINED)
+        ctx, runner, _ = make_ctx(clock, IDLE, write(400), SUSTAINED, rented_data=NO_RENTS)
         ctx = ctx.model_copy(update={"state": replace(ctx.state, verifyx_cold_retry=object())})
         await IdleDiskWriteCheck().run(ctx)
     assert writes(runner) == 1 and sustained_writes(runner) == 0
@@ -353,7 +356,7 @@ async def test_the_sustained_write_leaves_the_task_time_to_a_pending_cold_retry(
 
 async def test_no_sustained_write_once_a_rent_started_during_the_short_one():
     with flags() as clock:
-        ctx, runner, redis = make_ctx(clock, IDLE, write(400), SUSTAINED)
+        ctx, runner, redis = make_ctx(clock, IDLE, write(400), SUSTAINED, rented_data=NO_RENTS)
         run = runner.run
 
         async def rent_created_during_the_short_write(cmd, **kwargs):
@@ -366,10 +369,10 @@ async def test_no_sustained_write_once_a_rent_started_during_the_short_one():
     assert writes(runner) == 1 and sustained_writes(runner) == 0
 
 
-@pytest.mark.parametrize(("seconds_left", "runs"), [(435, 1), (434, 0)])
+@pytest.mark.parametrize(("seconds_left", "runs"), [(540, 1), (539, 0)])
 async def test_the_sustained_write_runs_only_while_it_fits(seconds_left, runs):
     with flags() as clock:
-        ctx, runner, _ = make_ctx(clock, IDLE, write(400), SUSTAINED)
+        ctx, runner, _ = make_ctx(clock, IDLE, write(400), SUSTAINED, rented_data=NO_RENTS)
         run = runner.run
 
         async def slow_short_write(cmd, **kwargs):
@@ -388,6 +391,7 @@ async def test_the_sustained_write_runs_only_while_it_fits(seconds_left, runs):
         ("", "no_output"),
         ("lium_disk_sustained skipped=low_space\n", "low_space"),
         ("lium_disk_sustained bytes=0 start=1 end=1 rc=1 \n", "direct_refused"),
+        ("lium_disk_sustained bytes=0 start=1 end=31 rc=143 \n", "stalled"),
     ],
 )
 def test_an_unmeasured_sustained_write_logs_why(line, error):
@@ -402,3 +406,26 @@ def test_a_write_done_before_the_half_way_sample_logs_its_own_speed_and_no_tail(
 def test_a_disk_that_stalls_after_the_half_way_sample_logs_a_zero_tail():
     line = f"lium_disk_sustained bytes={GIB} start=0 end=30 rc=124 mid=15 mid_bytes={GIB}\n"
     assert module.parse_sustained(line)["sustained_tail_mb_per_s"] == 0
+
+
+@pytest.mark.parametrize(("free_kib", "error"), [(4 * 1024**2, None), (4 * 1024**2 - 1024, "low_space")])
+def test_the_sustained_script_writes_16_gib_over_one_gib_and_removes_the_file(tmp_path, free_kib, error):
+    calls = tmp_path / "calls"
+    for name, script in {
+        "df": f"echo header; echo disk 0 0 {free_kib}",
+        "cut": "echo 100.00",
+        "timeout": f'shift; echo "$@" >> {calls}',
+    }.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{script}\n")
+        (tmp_path / name).chmod(0o700)
+    probe_file = tmp_path / "lium_sus"
+    probe_file.write_text("left by an earlier run")
+    script = module._SUSTAINED_SCRIPT.replace("/root/lium_sus", str(probe_file))
+    out = subprocess.run(
+        ["sh", "-c", script], env={"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True, text=True, check=True
+    ).stdout
+    assert not probe_file.exists() and module.parse_sustained(out).get("sustained_error") == error
+    if error is None:
+        seeks = [int(line.split("seek=")[1].split()[0]) for line in calls.read_text().splitlines()]
+        assert len(seeks) * 64 == 16 * 1024 and max(seeks) + 64 == 1024
+        assert module.parse_sustained(out)["sustained_bytes"] == 16 * GIB
