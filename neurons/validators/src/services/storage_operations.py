@@ -355,19 +355,34 @@ async def supports_workspace_field(
     )
 
 
-# exit status of a launch that found another launch of the same operation holding its lock
+# exit status of a step that found another launch of the same operation holding its lock, or its state changed
 _LAUNCH_LOCK_HELD = 75
 
 
 def _operation_lock(operation_id: UUID) -> str:
-    """Shell that takes the operation's lock on fd 9 or exits 75. The launched wrapper inherits fd 9 and holds the lock
+    """Shell that takes the operation's lock on fd 9 or exits 75; a lock that cannot be tried exits with its own error,
+    never 75. The launched wrapper inherits fd 9 and holds the lock
     until its runner returns, whatever happens to the connection that started it. With "detach" the runner returns
     right after the helper starts (storage_runner.py), so from then on the lock is free and only the launch's state
     re-read (RUNNING, not what the dispatcher saw) refuses a second launch: the re-read is not redundant with the
     lock. The lock file is never unlinked: a second launch could otherwise lock a new inode while the first still holds
     the old one."""
     lock = shlex.quote(str(REMOTE_OPERATION_DIRECTORY / f"{operation_id}.lock"))
-    return f"( umask 077; : >> {lock} ) && exec 9>>{lock} || exit 1; flock -n 9 || exit {_LAUNCH_LOCK_HELD}; "
+    return f"( umask 077; : >> {lock} ) && exec 9>>{lock} || exit 1; flock -n -E {_LAUNCH_LOCK_HELD} 9 || exit $?; "
+
+
+def _operation_guard(operation_id: UUID, files: StorageOperationFiles, seen_state: str) -> str:
+    """The lock, then exit 75 unless the operation's state is still what the dispatcher saw."""
+    return (
+        f"{_operation_lock(operation_id)}"
+        f's=$({_operation_state_command(files)}); [ "$s" = {shlex.quote(seen_state)} ] || exit {_LAUNCH_LOCK_HELD}; '
+    )
+
+
+def _stood_down(operation_id: UUID, seen_state: str) -> None:
+    logger.info(
+        "Storage operation %s: launch stood down (lock held or state changed from %s)", operation_id, seen_state
+    )
 
 
 async def start_storage_operation(
@@ -406,25 +421,32 @@ async def start_storage_operation(
             await report_killed_helper(
                 operation_id, spec
             )  # a killed helper could not report for itself
-        # what this dispatch saw; the launch re-reads it under the operation's lock and stands down if it changed
+        # what this dispatch saw; the cleanup below re-reads it under the operation's lock and stands down if it changed
         observed_state = existing_state
         if existing_state.startswith("STATUS:") and not retain_terminal_artifacts:
             # an online job's finished helper (its files are gone already): a new dispatch runs it again
             existing_state = "STARTING"
-            remove_artifacts = True
-        else:
-            remove_artifacts = False
         if existing_state == "RUNNING" or existing_state.startswith("STATUS:"):
             return files
         if await _runner_alive(ssh_client, files):
             # an earlier dispatch's runner is still working, even before it wrote its PID or started
             # its helper; a second runner would interrupt it.
-            # A helper whose runner died is an orphan: the launch removes it and runs the operation again.
+            # A helper whose runner died is an orphan: it is removed below and the run relaunched.
             return files
-        if existing_state in {"EXITED", "INVALID"} or await _remote_file_exists(
-            ssh_client, files.spec
-        ):
-            remove_artifacts = True
+        # before anything below can fail: the leftovers of a dead attempt would hold the pod's volume against its delete
+        cleaned = await ssh_client.run(
+            f"{_operation_guard(operation_id, files, observed_state)}"
+            f"{_remove_operation_artifacts_command(files)}; {_operation_state_command(files)}",
+            check=False,
+        )
+        if cleaned.exit_status == _LAUNCH_LOCK_HELD:
+            _stood_down(operation_id, observed_state)
+            return files
+        if cleaned.exit_status != 0:
+            raise StorageOperationLaunchError(
+                f"storage launch could not be prepared on the executor (exit {cleaned.exit_status})"
+            )
+        observed_state = (cleaned.stdout or "").strip()
 
         workspace = spec.get("workspace")
         volume = workspace.get("volume_name") if isinstance(workspace, Mapping) else None
@@ -487,13 +509,10 @@ async def start_storage_operation(
         # launch so the restart checks never see a runner with no marker
         volume_marker = f"printf '%s\\n' {shlex.quote(str(volume))} > {shlex.quote(str(files.volume))} || exit 1; " if volume else ""
         launcher = (
-            # one step on the node: the lock, the re-read and the cleanup of an earlier dead attempt happen only
-            # while no live launch of this operation holds the lock. The wrapper started below holds it until its
-            # runner returns (right after the helper starts, with detach); after that the re-read is the guard
-            f"{_operation_lock(operation_id)}"
-            f's=$({_operation_state_command(files)}); [ "$s" = {shlex.quote(observed_state)} ] || exit {_LAUNCH_LOCK_HELD}; '
-            f"{_remove_operation_artifacts_command(files) + '; ' if remove_artifacts else ''}"
-            f"/usr/bin/docker rm -f -- {shlex.quote(storage_helper_name(operation_id))} >/dev/null 2>&1 || true; "
+            # one step on the node, while no live launch of this operation holds the lock. The wrapper started below
+            # holds it until its runner returns (right after the helper starts, with detach); after that the re-read
+            # is the guard
+            f"{_operation_guard(operation_id, files, observed_state)}"
             "IFS= read -r S || exit 1; "
             f"( umask 077; : > {shlex.quote(str(files.spec))} ) || exit 1; "
             f"{volume_marker}"
@@ -507,10 +526,7 @@ async def start_storage_operation(
         if launched.exit_status == _LAUNCH_LOCK_HELD:
             # another launch of this operation is live or changed its state first: it owns the operation, and this
             # launch stopped before starting anything from its own staging directory
-            logger.info(
-                "Storage operation %s: launch stood down (lock held or state changed from %s)",
-                operation_id, observed_state,
-            )
+            _stood_down(operation_id, observed_state)
             await ssh_client.run(f"rm -rf -- {shlex.quote(stage_dir)}", check=False)
             return files
         if launched.exit_status is None:
@@ -521,8 +537,10 @@ async def start_storage_operation(
         return files
     except Exception as error:
         if stage_dir is not None:
-            # only under the lock: a launch whose result never arrived may have started the wrapper that runs from it
-            await ssh_client.run(f"{_operation_lock(operation_id)}rm -rf -- {shlex.quote(stage_dir)}", check=False)
+            # a launch that answered with an error started nothing; one whose result never arrived may have started the
+            # wrapper that runs from this directory, so there only under the lock
+            lock = "" if isinstance(error, StorageOperationLaunchError) else _operation_lock(operation_id)
+            await ssh_client.run(f"{lock}rm -rf -- {shlex.quote(stage_dir)}", check=False)
         await report_launch_failure(operation_id, spec, error)
         raise
 
