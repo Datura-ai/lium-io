@@ -315,7 +315,7 @@ class DropMark:
     observed_at: str | None = None
     # latest fault observation: first_seen_at stays the incident's identity, so it cannot fence a renewed loss
     fault_seen_at: str | None = None
-    # the latest fault report while the backend has not answered it: a recovery delivers it first, or the backend would
+    # the latest fault report while the backend has not recorded it: a recovery delivers it first, or the backend would
     # never credit an incident that healed before the next faulty cycle
     unsent: dict[str, Any] | None = None
 
@@ -348,7 +348,7 @@ class DropMark:
             reported=reported,
             recorded=self.recorded or answer.delivery not in _NOT_RECORDED_DELIVERIES,
             evidence=evidence if reported else self.evidence,
-            unsent=None,
+            unsent=None if reported or answer.recorded else self.unsent,
         )
 
 
@@ -847,7 +847,7 @@ class RentedGpuDropCheck:
             seen_at = fault.pop("observed_at")
             drop = GpuDrop(**fault)
             answer = await self._post(ctx, pod, STATE_FAULT, mark, drop, rented_total, drop.nvml_count, seen_at)
-            if answer is not None:
+            if answer is not None and (answer.recorded or answer.delivery in _NO_RETRY_DELIVERIES):
                 owed = replace(owed, unsent=None)
         if not owed.unsent:
             answer = await self._post(

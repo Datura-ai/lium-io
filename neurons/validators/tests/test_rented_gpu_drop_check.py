@@ -1028,14 +1028,15 @@ async def test_reports_carry_the_observation_time_and_a_retried_recovery_keeps_i
 
 
 @pytest.mark.asyncio
-async def test_a_fault_never_answered_is_delivered_before_the_recovery(context_factory):
+@pytest.mark.parametrize("answer", [None, RentedGpuDropResponse(recorded=False, delivery="notify_failed")])
+async def test_a_fault_never_recorded_is_delivered_before_the_recovery(context_factory, answer):
     # lio#2765 review: the card healed before the next faulty cycle, and a lone recovery credits nothing
     times = [f"2026-11-02T10:{minute}:00+00:00" for minute in ("00", "05", "10")]
     services = _services()
     report = services.backend.report_rented_gpu_drop
     clock = _at(*times)
     try:
-        report.return_value = None
+        report.return_value = answer
         await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS[:7], count=7))
         await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS))
         report.return_value = NOTIFIED
@@ -1046,7 +1047,7 @@ async def test_a_fault_never_answered_is_delivered_before_the_recovery(context_f
     sent = [c.kwargs for c in report.await_args_list]
     assert [(k["state"], k["first_seen_at"], k["observed_at"]) for k in sent] == [
         ("fault", times[0], times[0]),
-        ("fault", times[0], times[0]),  # still no answer, so the recovery waits
+        ("fault", times[0], times[0]),  # still not recorded, so the recovery waits
         ("fault", times[0], times[0]),
         ("recovered", times[0], times[1]),
     ]
