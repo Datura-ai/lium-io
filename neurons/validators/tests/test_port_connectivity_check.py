@@ -40,6 +40,8 @@ from neurons.validators.src.services.task.pipeline import CheckResult, Pipeline
 from neurons.validators.src.services.task.service import TaskService
 
 from core.config import settings
+from incentive import rental_limits
+from incentive.split_portions import expand_split_portions
 from tests.helpers import build_context_config, build_services, build_state
 from tests.test_container_download_speed_check import FakeRunner
 from tests.test_host_disk import output as pressure_output
@@ -58,6 +60,9 @@ class DummyRedis:
         self.cleared_misses: list[tuple[str, str]] = []
         # ticket-0494: executors whose last DinD probe that reached the container found sysbox
         self.sysbox_verified: dict[tuple[str, str], int] = {}
+
+    async def get(self, key: str) -> None:
+        return None
 
     async def record_sysbox_verified(self, miner_hotkey: str, executor_id: str, ttl_seconds: int) -> None:
         self.sysbox_verified[(miner_hotkey, executor_id)] = ttl_seconds
@@ -672,6 +677,71 @@ async def test_rented_node_keeps_verified_sysbox_when_the_sysbox_test_timed_out(
     assert ("miner-hotkey", "executor-123") in redis_service.sysbox_verified
 
 
+SYSBOX_FS_DOWN_SPECS = {
+    "sysbox_runtime": False,
+    "sysbox_runtime_scrape_error": (
+        "Sysbox runtime does not support GPU access. docker: Error response from daemon: failed to create task for "
+        "container: failed to create shim task: OCI runtime create failed: failed to get config from sysbox-fs: rpc "
+        "error: code = Unavailable desc = connection error: dial unix /run/sysbox/sysfs.sock: connect: connection "
+        "refused"
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dind_ok", [False, True])
+async def test_rented_node_whose_scrape_saw_sysbox_fs_down_keeps_its_pass_and_reports_the_daemon_down(
+    context_factory, dind_ok
+):
+    """The scrape's sysbox-runc run was refused by a dead sysbox-fs: a failure observed, not nothing measured. The node
+    keeps its last verified Sysbox, as a false would start the backend's next rental on it under runc, and the failure
+    reaches the backend as sysbox_daemon_down on a passing report, never as host_runtime_fault (which stops billing).
+    Before, it was dropped: the report looked healthy."""
+    redis_service = DummyRedis()
+    redis_service.sysbox_verified[("miner-hotkey", "executor-123")] = 86400
+    state = replace(_rented_state(), specs=SYSBOX_FS_DOWN_SPECS)
+    ctx = _verified_ctx(context_factory, redis_service=redis_service, state=state, dind_ok=dind_ok, sysbox_measured=None)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    assert result.updates["state"].sysbox_runtime is True
+    assert result.updates["state"].specs["sysbox_runtime"] is True
+    assert result.passed is True
+    assert result.updates["state"].sysbox_daemon_down is True
+    assert result.updates["state"].host_runtime_fault is False
+    assert "sysbox-fs" in result.updates["state"].specs["sysbox_runtime_scrape_error"]
+
+
+@pytest.mark.asyncio
+async def test_rented_node_with_nothing_measured_reports_no_daemon_down(context_factory):
+    # a refused probe after a plain scrape miss keeps the last verified Sysbox, as before, and reports no daemon down
+    redis_service = DummyRedis()
+    redis_service.sysbox_verified[("miner-hotkey", "executor-123")] = 86400
+    ctx = _verified_ctx(
+        context_factory, redis_service=redis_service, state=_rented_state(), dind_ok=False, sysbox_measured=None
+    )
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    assert result.updates["state"].sysbox_runtime is True
+    assert result.updates["state"].sysbox_daemon_down is False
+    assert result.updates["state"].host_runtime_fault is False
+
+
+@pytest.mark.asyncio
+async def test_rented_node_with_an_unconfirmed_timeout_reports_no_daemon_down(context_factory):
+    redis_service = DummyRedis()
+    redis_service.sysbox_verified[("miner-hotkey", "executor-123")] = 86400
+    state = replace(_rented_state(), specs=TIMED_OUT_SPECS)
+    ctx, _connectivity = _probe_ctx(context_factory, redis_service, state, dind_ok=False, sysbox=False, measured=None)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    assert result.updates["state"].sysbox_runtime is True
+    assert result.updates["state"].sysbox_daemon_down is False
+    assert result.updates["state"].host_runtime_fault is False
+
+
 @pytest.mark.asyncio
 async def test_rented_node_without_a_verified_sysbox_keeps_the_current_behaviour(context_factory):
     """No pass on record: a refused probe on a rented node still records no sysbox."""
@@ -805,7 +875,7 @@ def _gate_ctx(
 def _remember(redis_service, ctx, pairs=MEMORY_PAIRS):
     # a completed check this validator process saved: the memory in Redis and the readiness to republish it
     redis_service.verified_ports[(ctx.miner_hotkey, "executor-123")] = {
-        "identity": PortConnectivityCheck._port_setup_fingerprint(ctx),
+        "identity": PortConnectivityCheck.port_setup_fingerprint(ctx),
         "pairs": pairs,
         "ttl": 86400,
     }
@@ -833,11 +903,37 @@ async def test_enforced_pressure_republishes_the_last_verified_ports_without_a_c
     assert state.verified_port_count == 3 and state.verified_port_pairs == MEMORY_PAIRS
     assert state.specs["verified_ports"] == [40020, 40021, 40022]
     assert state.sysbox_runtime is True and state.specs["sysbox_runtime"] is True  # the remembered sysbox
-    assert state.specs["disk_pressure"]["pressure"] is True and state.specs["disk_pressure"]["syncfs_timed_out"] is True
+    assert result.event.what_we_saw["disk_pressure"]["pressure"] is True
+    assert result.event.what_we_saw["disk_pressure"]["syncfs_timed_out"] is True
     # the disk-pressure control: its structured fields name disk pressure (DAH-7833 review 5)
     assert result.event.what_we_saw["disk_pressure_would_defer"] is True
     assert result.updates["default_extra"]["disk_pressure_deferred"] is True
     assert result.updates["default_extra"]["port_check_deferred_cause"] == "disk_pressure"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remembered", [True, False], ids=["deferred", "checked"])
+async def test_the_published_reading_is_the_machine_specs_one_never_the_port_checks(
+    context_factory, monkeypatch, remembered
+):
+    # DAH-8401: liumd reads the disk into the machine specs every cycle; the port check keeps its own reading
+    # for its decision and its event
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    redis_service = DummyRedis()
+    liumd_reading = {"syncfs_seconds": 0.08, "syncfs_timed_out": False, "pressure": False, "reason": None, "error": None}
+    rented = _rented_state()
+    state = replace(rented, specs={**rented.specs, "disk_pressure": liumd_reading})
+    ctx, connectivity = _gate_ctx(context_factory, redis_service=redis_service, state=state, reading=STALLED)
+    if remembered:
+        _remember(redis_service, ctx)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    assert (connectivity.called_with is None) is remembered
+    assert result.updates["state"].specs["disk_pressure"] == liumd_reading
+    # a deferral's event shows the reading, a completed check's carries it with its log fields
+    event_fields = result.event.what_we_saw if remembered else result.event.context
+    assert event_fields["disk_pressure"]["pressure"] is True
 
 
 class HungStartConnectivityService(DummyConnectivityService):
@@ -1110,7 +1206,7 @@ async def test_enforced_gate_runs_the_check_when_not_eligible_or_nothing_to_repu
 
     assert result.passed and result.event.reason_code == Msg.VERIFY_OK.reason
     assert connectivity.called_with is not None
-    assert result.updates["state"].specs["disk_pressure"]["pressure"] is (reading is STALLED)
+    assert result.event.context["disk_pressure"]["pressure"] is (reading is STALLED)
     # the completed check is the new memory and the streak is over
     assert redis_service.verified_ports[("miner-hotkey", "executor-123")]["pairs"] == [
         (8000 + i, 8000 + i) for i in range(100)
@@ -1154,7 +1250,6 @@ async def test_an_idle_node_defers_once_in_a_row(context_factory, monkeypatch):
 async def test_a_replayed_memory_keeps_the_listing_but_never_pays_free_gpus_across_the_deferral_cadence(context_factory, monkeypatch):
     """Review on #1964: three deferrals then one briefly healthy forced check, repeated. Only the forced
     check's own measurement reaches the free GPUs' idle pay; the rental stays, and so does the listing (DAH-5851)."""
-    from incentive.rental_price import RentalPriceIncentive
 
     from neurons.validators.src.services.task.checks.port_count import PortCountCheck
     from tests.test_split_remainder_port_floor import MINER_HOTKEY, _build_incentive, _make_job
@@ -1174,8 +1269,8 @@ async def test_a_replayed_memory_keeps_the_listing_but_never_pays_free_gpus_acro
         incentive = _build_incentive(
             _make_job(spec=counted.updates["state"].specs, gpu_count=8, rented_gpu_count=1, is_rented=True)
         )
-        incentive._expand_partially_rented_split_results()
-        limited = RentalPriceIncentive._port_limited_remainder(incentive.job_results[MINER_HOTKEY][1])
+        expand_split_portions(incentive.job_results)
+        limited = rental_limits.port_limited_remainder(incentive.job_results[MINER_HOTKEY][1])
         unpaid.append(limited.unpaid_gpu_count if limited else 0)
         flagged.append(limited.port_check_deferred if limited else None)
 
@@ -1240,7 +1335,7 @@ async def test_shadow_runs_the_check_and_simulates_the_deferrals(context_factory
         result = await PortConnectivityCheck().run(ctx)
         assert result.passed and result.event.reason_code == Msg.VERIFY_OK.reason
         assert connectivity.called_with is not None
-        would_defer.append(result.updates["state"].specs["disk_pressure"]["pressure"])
+        would_defer.append(result.event.context["disk_pressure"]["pressure"])
     # the simulated streak: three "would defer", the forced fourth cycle clears it, then it starts again
     assert would_defer == [True] * 5
     assert redis_service.deferrals[("miner-hotkey", "executor-123", True)] == 1
@@ -1298,7 +1393,7 @@ async def test_a_reading_that_fails_is_not_pressure(context_factory, monkeypatch
     result = await PortConnectivityCheck().run(ctx)
 
     assert connectivity.called_with is not None
-    assert result.updates["state"].specs["disk_pressure"] == {**result.updates["state"].specs["disk_pressure"], "error": "no_output", "pressure": False}
+    assert result.event.context["disk_pressure"] == {**result.event.context["disk_pressure"], "error": "no_output", "pressure": False}
 
 
 @pytest.mark.asyncio

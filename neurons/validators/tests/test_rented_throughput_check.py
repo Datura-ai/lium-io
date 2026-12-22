@@ -9,7 +9,7 @@ import re
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
@@ -1190,8 +1190,8 @@ async def test_a_throughput_failed_node_earns_from_neither_pool(
     job = _make_job(gpu_count=8, rented_gpu_count=rented_gpus)
     job.score, job.job_score = score, job_score
     incentive = _build_incentive(job)
-    incentive._calculate_rental_share = AsyncMock(return_value=0.1)
-    await incentive.calculate_mining_scores()
+    incentive._calculate_rental_share = Mock(return_value=0.1)
+    incentive.calculate_mining_scores()
 
     idle = job.incentive_idle or 0.0
     assert ((job.incentive or 0.0) - idle > 0) is earns  # mining (rented) pool
@@ -1559,6 +1559,8 @@ def test_a_standing_disk_verdict_names_only_a_write_this_reading_judged_failing(
             ["pypi 1.5 Mbps", "cf_up 3.0 Mbps"],
             "network: pypi 1.5 Mbps, cf_up 3.0 Mbps measured, 10 Mbps download, 5 Mbps upload required",
         ),
+        # an upload that did not finish names no rate (ticket 1623)
+        (["cf_up did not finish in 30 s"], "network: cf_up did not finish in 30 s, 5 Mbps required"),
     ],
 )
 def test_a_failed_upload_is_shown_against_the_upload_minimum(failed, detail):

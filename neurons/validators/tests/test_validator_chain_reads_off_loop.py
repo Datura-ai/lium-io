@@ -2,6 +2,7 @@
 other tasks (Redis pool waits among them), and the websocket the calls share is never used by two at once."""
 
 import asyncio
+import contextlib
 import threading
 import time
 from types import SimpleNamespace
@@ -15,9 +16,10 @@ CALL_SECONDS = 0.3
 
 
 class _SlowChain:
-    """Every chain call blocks for CALL_SECONDS and records how many calls ran at once."""
+    """Simulate chain latency and record how many calls ran at once."""
 
-    def __init__(self, neurons):
+    def __init__(self, neurons, *, call_seconds: float = CALL_SECONDS):
+        self._call_seconds = call_seconds
         self._guard = threading.Lock()
         self._running = 0
         self.most_at_once = 0
@@ -36,7 +38,8 @@ class _SlowChain:
                 self._running += 1
                 self.most_at_once = max(self.most_at_once, self._running)
             try:
-                time.sleep(CALL_SECONDS)
+                if self._call_seconds:
+                    time.sleep(self._call_seconds)
                 return result(*args, **kwargs)
             finally:
                 with self._guard:
@@ -110,14 +113,14 @@ async def test_a_chain_that_moves_on_after_the_submission_does_not_date_its_incl
     that had moved on by then (a queued read ran first, or blocks passed) put the epoch on the previous submission."""
     from tests.test_settlement_submission import WINDOW, _validator
 
-    chain = _SlowChain(neurons)
+    chain = _SlowChain(neurons, call_seconds=0)
     chain.block, chain.last_update = 115920, 115000
     storage = {"Uids": lambda: 2, "LastUpdate": lambda: [0, 0, chain.last_update]}
     chain.substrate.query = chain._slow(
         lambda _module, name, _params: SimpleNamespace(value=storage.get(name, lambda: chain.block)())
     )
     validator = _validator(window=WINDOW, accepted=True)
-    validator.subtensor_client = _validator_client(monkeypatch, chain, neurons)
+    validator.settlement.subtensor_client = _validator_client(monkeypatch, chain, neurons)
     landed_at = chain.block
 
     def submit(**_):
@@ -127,7 +130,7 @@ async def test_a_chain_that_moves_on_after_the_submission_does_not_date_its_incl
 
     chain.set_weights = chain._slow(submit)
 
-    await validator.submit_settled_window()
+    await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     _, reported_block = validator.backend_client.report_settled_weights_result.await_args.args
     assert reported_block == landed_at
@@ -150,4 +153,68 @@ async def test_the_validators_chain_calls_never_share_the_websocket(monkeypatch,
     )
 
     assert chain.most_at_once == 1
+    assert stall < CALL_SECONDS / 2
+
+
+@pytest.mark.asyncio
+async def test_weights_prepared_during_a_redial_go_through_the_replacement_client(monkeypatch, neurons):
+    """Review on lio#2868: a redial in a thread leaves no client until it connects, so weight preparation must
+    read the client inside its own chain read (behind the redial), not before it."""
+    chain = _SlowChain(neurons)
+    client = _validator_client(monkeypatch, chain, neurons)
+    seen = []
+    monkeypatch.setattr(
+        "clients.subtensor_client.process_weights_for_netuid",
+        lambda *, uids, weights, subtensor, **_: (seen.append(subtensor), (uids, weights))[1],
+    )
+
+    def redial():
+        SubtensorClient._subtensor = None
+        time.sleep(CALL_SECONDS)
+        SubtensorClient._subtensor = chain
+
+    redials = []
+
+    async def publish_while_the_client_is_replaced(*_):
+        redials.append(asyncio.create_task(client.run_chain_read(redial)))
+        await asyncio.sleep(CALL_SECONDS / 3)
+
+    client.redis_service.publish = publish_while_the_client_is_replaced
+
+    accepted, _ = await client.set_weights(miner_scores={"hk": 1.0})
+    await redials[0]
+
+    assert accepted is True
+    assert seen == [chain]
+
+
+@pytest.mark.asyncio
+async def test_the_connectors_redial_to_a_hanging_endpoint_does_not_stall_the_event_loop(monkeypatch, neurons):
+    """21 Dec P0: the warm-up dialled a stalled archive proxy on the loop for 64 s, so the backend's pings and the
+    connector lead renewal could not run; the connector lost its lead and exited."""
+    chain = _SlowChain(neurons)
+    client = _validator_client(monkeypatch, chain, neurons)
+    monkeypatch.setattr(SubtensorClient, "_subtensor", None)
+    client._endpoint_cursor = MagicMock(**{"move_to_first_ready_endpoint.return_value": False})
+    client.sync_evm_address_maps = AsyncMock()
+
+    def hanging_dial():
+        time.sleep(CALL_SECONDS)
+        SubtensorClient._subtensor = chain
+
+    client.initialize_subtensor = hanging_dial
+
+    async def warm_up_until_dialled():
+        warm_up = asyncio.create_task(client._warm_up_subtensor())
+        try:
+            async with asyncio.timeout(5):
+                while not client.get_miners.await_count:
+                    await asyncio.sleep(0.01)
+        finally:
+            warm_up.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await warm_up
+
+    _, stall = await _longest_loop_stall(warm_up_until_dialled())
+
     assert stall < CALL_SECONDS / 2

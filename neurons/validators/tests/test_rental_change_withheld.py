@@ -204,6 +204,13 @@ async def test_an_earlier_gpu_finding_stands_with_the_failure():
 
 
 @pytest.mark.asyncio
+async def test_dah8541_an_entry_the_node_takes_once_free_does_not_stop_the_withhold():
+    hold = {"reason_code": "VERIFICATION_FAILED", "applies_when_free": True}
+    _, withheld = await _rule([_fail(RENTAL, availability_errors=[hold])], _listed(pods={NODE: ["p1"]}), _listed())
+    assert len(withheld) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_failure_published_early_stands():
     _, withheld = await _rule([_fail(PORTS)], _listed(), _listed(fillers={NODE: ["f"]}), published_early={NODE})
     assert withheld == []
@@ -292,15 +299,12 @@ async def test_no_rule_failure_and_no_reset_hold_reads_no_second_list():
 
 @pytest.mark.asyncio
 async def test_the_cycle_end_takes_the_withheld_result_out_and_it_keeps_no_miner_active():
-    validator_process = _validator_process(ExecutorRolloutTracker(redis_service=MagicMock(), grace_cycles=0))
-    validator_process.fetch_executor_digest_or_none = AsyncMock(return_value=None)
-    validator_process.observe_executor_rollout = AsyncMock(return_value=MagicMock(covers=lambda _: False))
-    validator_process.redis_service = _redis_service()
-    validator_process.miner_service = MagicMock(outage_tally=None)
+    validator_process = _validator_process(ExecutorRolloutTracker(redis_service=_redis_service(), grace_cycles=0))
+    window = MagicMock(covers=lambda _: False)
     failed, healthy = _fail(PORTS), _scored("node-2")
 
-    kept, withheld = await validator_process.withhold_verdicts_for_rollout(
-        {MINER: [failed, healthy]}, 7500, "batch-1", MagicMock(), _listed(pods={NODE: ["p1"]}), _listed()
+    kept, withheld = await validator_process.rollout.withhold_verdicts_for_rollout(
+        {MINER: [failed, healthy]}, 7500, "batch-1", window, _listed(pods={NODE: ["p1"]}), _listed()
     )
 
     assert kept == {MINER: [healthy]}

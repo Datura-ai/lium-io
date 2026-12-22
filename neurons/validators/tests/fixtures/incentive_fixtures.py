@@ -7,7 +7,10 @@ import bittensor
 
 from core.config import settings
 from core.miner_wave import MinerWave
+from core.settlement_service import SettlementService
 from core.validator import Validator
+from core.wave_rollout import WaveRollout
+from services.executor_rollout import ExecutorRolloutTracker
 from incentive.config import IncentiveConfig
 from services.task_service import JobResult
 
@@ -151,9 +154,13 @@ def validator_with_mocks(incentive_redis_service, mock_subtensor_client, mock_se
     validator.file_encrypt_service = MagicMock()
     validator.file_encrypt_service.prepare_cycle_job_files = MagicMock(return_value={})
     validator.miner_service = MagicMock()
+    validator.snapshot_backup = AsyncMock()
+    validator.rollout = WaveRollout(
+        ExecutorRolloutTracker(validator.redis_service), validator.miner_service.task_service, validator.default_extra
+    )
     validator.miner_wave = MinerWave(validator.miner_service, validator.default_extra)
     validator.miner_service.request_job_to_miner = AsyncMock()
-    validator.miner_service.publish_machine_specs = AsyncMock()
+    validator.miner_service.spec_publisher.publish_machine_specs = AsyncMock()
     validator.miner_service.publish_new_executors_at_pass = AsyncMock()
     validator.miner_service.publish_unreachable_early = AsyncMock()
     # sync() asks the express lane (built in initiate_services) which job-file directories to keep
@@ -161,5 +168,8 @@ def validator_with_mocks(incentive_redis_service, mock_subtensor_client, mock_se
     validator.express_lane.directories_in_use = MagicMock(return_value=())
     validator.backend_client = MagicMock()
     validator.backend_client.get_all_rented_executors = AsyncMock(return_value=[])
+    validator.settlement = SettlementService(
+        validator.backend_client, validator.redis_service, validator.subtensor_client, validator.default_extra
+    )
     validator.last_job_run_blocks = 0
     return validator

@@ -63,6 +63,9 @@ class RentedPod(BaseModel):
     # the id of the container this validator reported creating for the pod. None = not reported yet or an
     # older backend; the pod is then known by its name alone.
     container_id: str | None = None
+    # the open SSH outage the backend holds; only the light list (RentedPodTarget) carries it, the rented pod watch
+    # resumes it after a restart
+    ssh_unreachable_since: datetime | None = None
 
     @field_validator("container_name", mode="before")
     @classmethod
@@ -266,6 +269,8 @@ class RentedExecutorsResponse(BaseModel):
     # executor_id -> [{pod_id, container_name}] of its pods being deleted. The executors map leaves them out, so the
     # rented halt reads their containers from here. An older backend names none.
     deleting_pods_by_executor: dict[str, list[dict[str, str]]] = {}
+    # Rentals awaiting a fresh container check. This list does not establish tenancy.
+    cleanup_pending_by_executor: dict[str, list[dict[str, str]]] = {}
 
     def get_filler_revenue_per_gpu_hour(
         self, base_model: str | None, gpu_count: int, min_gpu_hours: float
@@ -406,6 +411,9 @@ class RentedExecutorsResponse(BaseModel):
         containers = self.get_filler_containers(executor_uuid)
         return containers[0] if containers else None
 
+    def get_filler_gpu_uuids(self, executor_uuid: str) -> list[str]:
+        return self.filler_gpu_uuids_by_executor.get(str(executor_uuid), [])
+
     def get_filler_ports(self, executor_uuid: str) -> list[int]:
         return self.filler_ports_by_executor.get(str(executor_uuid), [])
 
@@ -433,9 +441,18 @@ class PodRentalActiveResponse(BaseModel):
     # it revives a pod. Absent — an older backend, or a pod it does not know — means recovery of an
     # encrypted volume must stand down rather than guess a path.
     local_volume_path: str | None = None
-    # DAH-7635: the backend lets the container go before the rental closes: its delete can no longer be cancelled,
-    # and the reap is what closes that delete as done. Absent (an older backend) means wait for the close.
+    # An older backend also grants cleanup_allowed on ordinary deletes. Only a balance stop
+    # can permit early cleanup, and without cleanup_allowed it must keep the volume.
     cleanup_allowed: bool = False
+    balance_cleanup_allowed: bool = False
+
+    def allows_container_cleanup(self, *, keep_volume: bool = False) -> bool:
+        # active=False also covers an open deletion whose renter can still cancel.
+        if self.active:
+            return False
+        if self.rental_closed_at is not None:
+            return True
+        return self.status == "DELETING" and self.balance_cleanup_allowed and (keep_volume or self.cleanup_allowed)
 
 
 class PodHostRebootRecoveredResponse(BaseModel):
@@ -488,6 +505,8 @@ class RentedPodTarget(BaseModel):
     miner_hotkey: str = ""  # the probe's per-miner DNS quota; "" from an older backend
     port: int | None = None  # the pod's mapped SSH port
     status: str | None = None
+    # the backend's open SSH outage of the pod, however stale its last report; None from an older backend
+    ssh_unreachable_since: datetime | None = None
 
 
 class RentedPodTargets(RootModel[list[RentedPodTarget] | RentedExecutorsResponse]):
