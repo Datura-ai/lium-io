@@ -84,6 +84,14 @@ class Inventory(Reading):
         return self
 
 
+class Container(Reading):
+    name: str = Field(pattern=r"^(pod|filler)_[A-Za-z0-9_.-]+$", max_length=128)
+    state: Literal["created", "running", "paused", "restarting", "removing", "exited", "dead"]
+    # unix seconds: the start of a running container, the end of a stopped one
+    since: Count
+    exit_code: int | None = None
+
+
 class Observation(Reading):
     boot_id: UUID
     sample_interval_ms: Number = Field(gt=0)
@@ -103,6 +111,8 @@ class Observation(Reading):
     gpu: Inventory | None
     docker_info_ok: bool
     managed_running: Count | None
+    # None: Docker did not answer, or liumd is older than this field
+    containers: list[Container] | None = None
 
 
 class Report(Reading):

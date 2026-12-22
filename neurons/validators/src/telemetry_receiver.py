@@ -43,6 +43,7 @@ LOGGED_READINGS = {
         "devices": {"__all__": {"uuid", "utilization_pct", "temperature_c", "vram_used_mib"}},
     },
     "docker_info_ok": True,
+    "containers": True,
 }
 
 # must outlast the measurement time window, or a repeated report would pass again

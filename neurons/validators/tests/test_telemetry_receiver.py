@@ -105,6 +105,10 @@ def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
             "tx_drops": 0,
         },
         gpu={"count": 1, "incomplete": False, "devices": [gpu]},
+        containers=[
+            {"name": "pod_1", "state": "running", "since": 1797896100},
+            {"name": "filler_2", "state": "exited", "since": 1797897677, "exit_code": 137},
+        ],
     )
     signed = headers(key, body)
     caplog.set_level(logging.INFO, logger="telemetry_receiver")
@@ -135,6 +139,10 @@ def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
             ],
         },
         "docker_info_ok": False,
+        "containers": [
+            {"name": "pod_1", "state": "running", "since": 1797896100, "exit_code": None},
+            {"name": "filler_2", "state": "exited", "since": 1797897677, "exit_code": 137},
+        ],
     }
     assert rejected["status"] == 409 and rejected["readings"] is None
     assert signed["x-lium-signature"] not in caplog.text
@@ -211,6 +219,18 @@ def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body
         ).status_code
         == 204
     )
+
+
+@pytest.mark.parametrize(
+    "change", [{"name": "postgres"}, {"state": "gone"}, {"since": -1}, {"exit_code": "137"}, {"image": "private"}]
+)
+def test_only_our_containers_in_a_known_state_are_accepted(receiver, change):
+    base, key, _ = receiver
+    body = report(containers=[{"name": "pod_1", "state": "exited", "since": 1797897677, "exit_code": 0} | change])
+
+    response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=headers(key, body))
+
+    assert response.status_code == 422
 
 
 @pytest.fixture
