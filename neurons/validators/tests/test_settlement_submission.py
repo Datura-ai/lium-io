@@ -57,7 +57,7 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
         get_current_block=MagicMock(return_value=123456),
         get_tempo=MagicMock(return_value=360),
         get_last_update=MagicMock(return_value=50),
-        get_last_update_block=MagicMock(return_value=120000),
+        get_my_last_update_block=MagicMock(return_value=120000),
         get_weights_rate_limit=MagicMock(return_value=100),
         # the real client runs the read in a thread, one at a time; here it runs inline
         run_chain_read=AsyncMock(side_effect=lambda chain_read, *args: chain_read(*args)),
@@ -161,6 +161,17 @@ async def test_shadow_reads_the_window_and_submits_nothing_itself():
 
     validator.backend_client.get_settled_weights.assert_awaited_once_with(342, 360)
     validator.subtensor_client.set_weights.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shadow_does_not_read_a_later_window_while_one_waits_to_land():
+    # the backend would move the waiting window's refunds to the later one, and enforce would then pay both
+    validator = _validator(window=WINDOW, accepted=True)
+    validator.settlement._unlanded_window = (341, None)
+
+    await validator.settlement.shadow_settled_window({"hk": 0.5, "burn": 0.5})
+
+    validator.backend_client.get_settled_weights.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -533,7 +544,7 @@ async def test_a_window_that_landed_while_the_client_saw_an_error_has_its_inclus
     await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.subtensor_client.set_weights = AsyncMock(return_value=(True, 123456 + 360))
-    validator.subtensor_client.get_last_update_block.return_value = 123460
+    validator.subtensor_client.get_my_last_update_block.return_value = 123460
     validator.subtensor_client.get_current_block.return_value = 123456 + 360
     validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=1))
     validator.backend_client.get_settled_weights = AsyncMock(return_value=WINDOW.model_copy(update={"tempo_index": 343}))
@@ -551,7 +562,7 @@ async def test_a_window_that_never_landed_is_sent_in_the_next_tempo_and_not_skip
     await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
     validator.subtensor_client.set_weights = AsyncMock(return_value=(True, 123456 + 360))
-    validator.subtensor_client.get_last_update_block.return_value = 120000
+    validator.subtensor_client.get_my_last_update_block.return_value = 120000
     validator.subtensor_client.get_current_block.return_value = 123456 + 360
     validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=1))
     await validator.settlement.submit_settled_window(validator.active_hotkeys)
@@ -572,7 +583,7 @@ async def test_a_failed_window_is_kept_across_a_restart_and_waits_while_the_chai
     validator.redis_service.get = AsyncMock(
         side_effect=lambda key: json.dumps([341, 123000]) if key == UNLANDED_WINDOW_KEY else None
     )
-    validator.subtensor_client.get_last_update_block.side_effect = RuntimeError("rpc down")
+    validator.subtensor_client.get_my_last_update_block.side_effect = RuntimeError("rpc down")
 
     settled = await validator.settlement.submit_settled_window(validator.active_hotkeys)
 
@@ -850,7 +861,7 @@ def _restart_with_window(store, calls, *, block=123816, landed=123460, acknowled
     validator.completed_cycles_since_start = 1
     validator.subtensor_client.should_set_weights = AsyncMock(return_value=True)
     validator.subtensor_client.get_current_block.return_value = block
-    validator.subtensor_client.get_last_update_block.return_value = landed
+    validator.subtensor_client.get_my_last_update_block.return_value = landed
     validator.redis_service.get.side_effect = store.get
 
     async def save(key, value):

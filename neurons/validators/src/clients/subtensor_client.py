@@ -468,10 +468,6 @@ class SubtensorClient:
             node = self.get_node()
             return node.query("SubtensorModule", "WeightsSetRateLimit", [self.netuid]).value
 
-    def get_uid_for_hotkey(self, hotkey):
-        metagraph = self.get_metagraph()
-        return metagraph.hotkeys.index(hotkey)
-
     def get_evm_address_for_hotkey(self, hotkey):
         return self.hotkey_to_evm_address.get(hotkey, None)
 
@@ -519,9 +515,6 @@ class SubtensorClient:
                 }),
             ),
         )
-
-    def get_my_uid(self):
-        return self.get_uid_for_hotkey(self.wallet.hotkey.ss58_address)
 
     def get_tempo(self):
         return self.subtensor.tempo(self.netuid)
@@ -1012,13 +1005,9 @@ class SubtensorClient:
         uid = node.query("SubtensorModule", "Uids", [self.netuid, self.wallet.hotkey.ss58_address]).value
         return int(node.query("SubtensorModule", "LastUpdate", [self.netuid]).value[uid])
 
-    def get_last_update_block(self) -> int:
-        """The block our weights last landed at; raises when it cannot be read."""
-        return int(self.get_node().query("SubtensorModule", "LastUpdate", [self.netuid]).value[self.get_my_uid()])
-
     def get_last_update(self, block):
         try:
-            last_update_blocks = block - self.get_last_update_block()
+            last_update_blocks = block - self.get_my_last_update_block()
         except Exception as e:
             logger.error(
                 _m(

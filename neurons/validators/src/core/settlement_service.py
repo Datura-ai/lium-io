@@ -473,7 +473,7 @@ class SettlementService:
             if str(index) in pending:
                 return await self._handoff_landing(index, int(pending[str(index)]))
         try:
-            landed = await self.subtensor_client.run_chain_read(self.subtensor_client.get_last_update_block)
+            landed = await self.subtensor_client.run_chain_read(self.subtensor_client.get_my_last_update_block)
         except Exception as exc:
             self.log.error("[settlement] cannot read where weights landed", tempo_index=index, error=str(exc))
             return False
@@ -552,6 +552,10 @@ class SettlementService:
     async def _log_settled_window_against_live(self, live_scores: dict[str, float]) -> None:
         index, tempo, _ = await self.current_tempo()
         if index == getattr(self, "_settled_tempo_done", None):
+            return
+        if self._unlanded_window is not None:
+            # a later window fetched now would take over the refunds this one still pays when enforce retries it
+            self.log.warning("[settlement] shadow: a settled window waits to land; not compared", tempo_index=index)
             return
         window = await self._fetch_settled_window(index, tempo)
         if window is None:
