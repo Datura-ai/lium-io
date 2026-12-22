@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
@@ -83,28 +84,29 @@ async def probe_rented_pods(
     limit = asyncio.Semaphore(concurrency)
     owners = {str(uuid).lower(): executor.miner_hotkey for uuid, executor in rented.executors.items()}
 
-    async def probe(executor_uuid: str, host: str, port: int) -> ConnectOutcome:
+    async def probe(executor_uuid: str, host: str, port: int) -> tuple[ConnectOutcome, datetime]:
         async with limit:
             with node_owner(owners.get(executor_uuid)):  # a hostname node's DNS counts against its miner
-                return await tcp_connect_fault(host, port, timeout)
+                outcome = await tcp_connect_fault(host, port, timeout)
+                return outcome, datetime.now(UTC)
 
     outcomes = await asyncio.gather(
         *(probe(executor_uuid, host, port) for executor_uuid, _, host, port, _ in targets)
     )
     fleet_ok = fleet_is_ok(
         outcome.result
-        for (*_, status), outcome in zip(targets, outcomes, strict=True)
+        for (*_, status), (outcome, _) in zip(targets, outcomes, strict=True)
         if status in (POD_STATUS_RUNNING, None)
     )
     observations: dict[str, list[PodSshObservation]] = {}
-    for (executor_uuid, pod_id, _, _, _), outcome in zip(targets, outcomes, strict=True):
+    for (executor_uuid, pod_id, _, _, _), (outcome, observed_at) in zip(targets, outcomes, strict=True):
         observations.setdefault(executor_uuid, []).append(
             PodSshObservation(
-                pod_id=pod_id, result=outcome.result, errno=outcome.errno, fleet_ok=fleet_ok
+                pod_id=pod_id, result=outcome.result, errno=outcome.errno, fleet_ok=fleet_ok, observed_at=observed_at
             )
         )
     counts: dict[str, int] = {}
-    for outcome in outcomes:
+    for outcome, _ in outcomes:
         counts[outcome.result.value] = counts.get(outcome.result.value, 0) + 1
     log = logger.info if fleet_ok else logger.warning
     log(

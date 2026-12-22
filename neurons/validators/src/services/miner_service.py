@@ -623,8 +623,11 @@ class MinerService:
                 )
                 # DAH-3019: one start report for the whole miner, as its executors are launched.
                 self.task_service.report_verification_started(payload, executors)
-                def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
-                    return asyncio.wait_for(
+                async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
+                    # each node check's own start dates its published result; the filler re-check inside the run keeps
+                    # the answer time, the newest moment the node's address is known
+                    check_started_at = datetime.now(UTC)
+                    result = await asyncio.wait_for(
                         self.task_service.create_task(
                             miner_info=payload,
                             executor_info=executor_info,
@@ -644,6 +647,9 @@ class MinerService:
                         ),
                         timeout=timeout,
                     )
+                    if isinstance(result, JobResult):
+                        result.check_started_at = check_started_at
+                    return result
 
                 try:
                     tasks = [asyncio.create_task(run(executor_info)) for executor_info in executors]

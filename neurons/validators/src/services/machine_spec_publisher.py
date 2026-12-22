@@ -7,6 +7,8 @@ from protocol.vc_protocol.validator_requests import bound_pod_states, chunk_pod_
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.task.availability import (
     AvailabilityErrorCode,
+    is_partial_report,
+    list_after_report,
 )
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.task.models import JobResult
@@ -17,6 +19,16 @@ log = StructuredLogger(logging.getLogger("services.miner_service"))
 MINER_ANSWER_REASON_CODES = frozenset(
     {AvailabilityErrorCode.EXECUTOR_UNREACHABLE_BY_MINER, AvailabilityErrorCode.RENTED_EXECUTOR_NOT_LISTED}
 )
+
+
+def published_spec(result: JobResult) -> dict | None:
+    """The spec as published to the backend: the scrape, or None when the GPU anchor refused the scraped set."""
+    return None if result.specs_withheld else result.spec
+
+
+def _check_started_at(result: JobResult) -> str | None:
+    """The one value every report of a node check carries (its spec and each pod-states chunk), so they never differ."""
+    return result.check_started_at.isoformat() if result.check_started_at else None
 
 
 def build_machine_spec(
@@ -31,7 +43,7 @@ def build_machine_spec(
 ) -> dict[str, object]:
     # One executor's Redis message, including unscored reports and explicit null fields.
     return {
-        "specs": result.spec,
+        "specs": published_spec(result),
         "miner_hotkey": miner_hotkey,
         "miner_coldkey": miner_coldkey,
         "executor_uuid": result.executor_info.uuid,
@@ -84,15 +96,14 @@ def build_machine_spec(
             else None
         ),
         "host_runtime_fault": result.host_runtime_fault,
+        "kernel_gpu_uuids_read": result.kernel_gpu_uuids_read,
         "sysbox_daemon_down": result.sysbox_daemon_down,
         "rented_pod_faults": result.rented_pod_faults,
         "rental_held_failures": [
             event.model_dump(mode="json") for event in result.rental_held_failures
         ],
         "idle_checks_passed": result.idle_checks_passed,
-        "check_started_at": (
-            result.check_started_at.isoformat() if result.check_started_at else None
-        ),
+        "check_started_at": _check_started_at(result),
     }
 
 
@@ -185,16 +196,24 @@ class MachineSpecPublisher:
             # review 4510532986: recorded only once published, so a failed publish leaves the backend's list in place
             published_key = (miner_hotkey, str(result.executor_info.uuid).lower())
             if (is_whole_miner_batch or remember_availability) and result.availability_errors is not None:
-                if receivers:
-                    self.cycle_published_availability[published_key] = list(result.availability_errors)
+                after = list_after_report(
+                    result.availability_errors,
+                    self.cycle_published_availability.get(published_key),
+                    is_partial_report(result),
+                )
+                if receivers and after is not None:
+                    # what the backend now holds, not only what was sent: a partial report leaves the codes it lacks
+                    self.cycle_published_availability[published_key] = after
                 else:
-                    # review 4523252153: no connector listening, so the backend's list is unknown
+                    # review 4523252153: no connector listening, or a partial report on a list this process never
+                    # published, so the backend's list is unknown
                     # shortcut: a receiver is not a backend ack; restore from backend state if one is ever exposed
                     self.cycle_published_availability.pop(published_key, None)
             elif result.availability_errors and not published_early:
                 self.cycle_published_availability.pop(published_key, None)
             # only a passed spec moves the backend to these UUIDs; a failed one must not hide the recovery
-            if result.is_successful and (gpu_uuids := _gpu_uuids(result)):
+            # a withheld spec sent no cards, so the backend did not move to these UUIDs
+            if result.is_successful and not result.specs_withheld and (gpu_uuids := _gpu_uuids(result)):
                 self.published_gpu_uuids[str(result.executor_info.uuid).lower()] = set(gpu_uuids)
             await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, miner_log=miner_log)
 
@@ -245,6 +264,7 @@ class MachineSpecPublisher:
                         "chunk_index": index,
                         "chunk_total": len(chunks),
                         "pod_states": [state.model_dump(mode="json") for state in chunk],
+                        "check_started_at": _check_started_at(result),
                         "sent_at": time.time(),
                     },
                 )

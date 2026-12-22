@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from dataclasses import replace
 from datetime import timedelta
@@ -28,7 +29,12 @@ from neurons.validators.src.services.task.pipeline import ParallelStage, Pipelin
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from core.config import settings
-from protocol.vc_protocol.compute_requests import NetworkEMA, RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import (
+    NetworkEMA,
+    RentedExecutor,
+    RentedExecutorsResponse,
+    RentedPod,
+)
 from services.const import MIN_PORT_COUNT
 from services.matrix_validation_service import ValidationResult
 from tests.helpers import build_services, make_context
@@ -47,10 +53,12 @@ def idle_context(services):
 
 
 def port_context(count=MIN_PORT_COUNT):
-    return idle_context(services=build_services(
+    ctx = idle_context(services=build_services(
         redis=DummyRedis(), backend=DummyBackendService(),
         connectivity=DummyConnectivityService(success=True, verified_port_count=count),
     ))
+    # declares the ports the dummy probe answers on (8000 up) and the pod and filler ports below
+    return ctx.model_copy(update={"executor": ctx.executor.model_copy(update={"port_range": "8000-40099"})})
 
 
 def ports(store):
@@ -413,3 +421,172 @@ async def test_comparison_that_fails_still_returns_the_live_result(monkeypatch, 
     assert passed
     assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
     assert any(record.getMessage() == "Check schedule failed" for record in caplog.records)
+
+
+def rented_port_context(pod_ports=(40010, 40011)):
+    ctx = port_context()
+    rental = RentedExecutor(
+        miner_hotkey="miner-hotkey",
+        executor_ip_address="127.0.0.1",
+        executor_ip_port="22",
+        pods=[RentedPod(pod_id="pod-1", container_name="container_pod-1", rented_ports=list(pod_ports))],
+    )
+    state = replace(ctx.state, rented_data=RentedExecutorsResponse(executors={"executor-123": rental}))
+    return ctx.model_copy(update={"state": state})
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_lists_and_saves_the_pod_ports_but_counts_only_the_free_ones():
+    store = SnapshotStore()
+
+    live = await CheckRunner(store).run(PortConnectivityCheck(), rented_port_context())
+
+    state = live.updates["state"]
+    assert state.specs["verified_ports"][-2:] == [40010, 40011]
+    assert state.verified_port_count == MIN_PORT_COUNT
+    assert (40010, 40010) not in state.verified_port_pairs
+    assert (40010, 40010) in stored_snapshot(store).measurement.verified_port_pairs
+
+
+@pytest.mark.asyncio
+async def test_measurement_saved_during_a_rental_publishes_the_pod_ports_as_free_once_it_ends():
+    store = SnapshotStore()
+    await CheckRunner(store).run(PortConnectivityCheck(), rented_port_context())
+
+    updates = PortConnectivityCheck().updates_from_measurement(port_context(), stored_snapshot(store).measurement)
+
+    assert updates["state"].verified_port_count == MIN_PORT_COUNT + 2
+    assert (40011, 40011) in updates["state"].verified_port_pairs
+    assert updates["state"].specs["verified_ports"][-2:] == [40010, 40011]
+
+
+def test_measurement_publishes_its_list_as_is_and_keeps_a_later_pods_ports_out_of_the_free_ones():
+    measurement = PortsMeasurement(((8000, 8000), (40010, 40010)), 2, 2, False)
+
+    updates = PortConnectivityCheck().updates_from_measurement(rented_port_context(), measurement)
+
+    assert updates["state"].verified_port_pairs == [(8000, 8000)]
+    assert updates["state"].verified_port_count == 1
+    assert updates["state"].specs["verified_ports"] == [8000, 40010]
+
+
+@pytest.mark.asyncio
+async def test_idle_pass_short_of_the_port_floor_is_not_saved():
+    store = SnapshotStore()
+
+    live = await CheckRunner(store).run(PortConnectivityCheck(), port_context(count=MIN_PORT_COUNT - 1))
+
+    assert live.passed
+    assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_measurement_saved_beside_a_filler_publishes_its_ports_as_free_once_it_ends():
+    store = SnapshotStore()
+    ctx = port_context()
+    with_filler = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={}, filler_ports_by_executor={"executor-123": [40020, 40021]},
+    ))
+    live = await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"state": with_filler}))
+
+    updates = PortConnectivityCheck().updates_from_measurement(ctx, stored_snapshot(store).measurement)
+
+    assert 40020 not in live.updates["state"].specs["verified_ports"]
+    assert updates["state"].verified_port_count == MIN_PORT_COUNT + 2
+    assert updates["state"].specs["verified_ports"][-2:] == [40020, 40021]
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_on_a_nat_node_saves_the_pod_ports_with_their_mapped_internal_ports():
+    store = SnapshotStore()
+    ctx = rented_port_context()
+    nat = ctx.executor.model_copy(update={"port_mappings": json.dumps([[9010, 40010], [9011, 40011]])})
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"executor": nat}))
+
+    saved = stored_snapshot(store).measurement.verified_port_pairs
+    assert (9010, 40010) in saved and (9011, 40011) in saved
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_short_of_free_ports_is_saved_when_the_pod_ports_make_up_the_floor():
+    store = SnapshotStore()
+    ctx = rented_port_context()
+    ctx.services.connectivity.verified_port_count = MIN_PORT_COUNT - 2
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx)
+
+    assert len(stored_snapshot(store).measurement.verified_port_pairs) == MIN_PORT_COUNT
+
+
+@pytest.mark.asyncio
+async def test_a_filler_listed_under_another_miner_neither_joins_the_measurement_nor_lifts_it_over_the_floor():
+    store = SnapshotStore()
+    ctx = port_context(count=MIN_PORT_COUNT - 1)
+    foreign = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={},
+        filler_ports_by_executor={"executor-123": [40020, 40021]},
+        executor_owner_hotkeys={"executor-123": "another-miner"},
+    ))
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"state": foreign}))
+
+    assert not store.snapshots
+
+
+def test_measurement_counts_a_filler_held_port_as_free_but_keeps_it_from_the_rental_probe():
+    ctx = port_context()
+    with_filler = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={}, filler_ports_by_executor={"executor-123": [8001]},
+    ))
+    measurement = PortsMeasurement(((8000, 8000), (8001, 8001)), 2, 2, False)
+
+    updates = PortConnectivityCheck().updates_from_measurement(
+        ctx.model_copy(update={"state": with_filler}), measurement
+    )
+
+    assert updates["state"].specs["verified_ports"] == [8000, 8001]
+    assert updates["state"].verified_port_count == 2
+    assert updates["state"].verified_port_pairs == [(8000, 8000)]
+
+
+def test_measurement_is_not_republished_once_the_node_stops_declaring_a_saved_port():
+    ctx = port_context()
+    narrowed = ctx.executor.model_copy(update={"port_range": "8000-8000"})
+    measurement = PortsMeasurement(((8000, 8000), (8001, 8001)), 2, 2, False)
+
+    updates = PortConnectivityCheck().updates_from_measurement(
+        ctx.model_copy(update={"executor": narrowed}), measurement
+    )
+
+    assert updates is None
+
+
+def test_measurement_is_not_republished_on_a_rented_node_whose_scrape_saw_sysbox_down():
+    ctx = rented_port_context()
+    specs = {**ctx.state.specs, "sysbox_runtime_scrape_error": "sysbox-fs is not running"}
+    measurement = PortsMeasurement(((8000, 8000),), 1, 1, True)
+
+    updates = PortConnectivityCheck().updates_from_measurement(
+        ctx.model_copy(update={"state": replace(ctx.state, specs=specs)}), measurement
+    )
+
+    assert updates is None
+
+
+def first_pass_of(ctx):
+    return ctx.model_copy(update={"config": replace(ctx.config, first_pass=True)})
+
+
+@pytest.mark.asyncio
+async def test_first_pass_runs_live_and_drops_the_measurement_an_earlier_cycle_saved(monkeypatch):
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    ctx.services.connectivity.called_with = None
+
+    await run_pipeline(ports(store), first_pass_of(ctx))
+
+    assert ctx.services.connectivity.called_with is not None
+    assert store.snapshots == {}
