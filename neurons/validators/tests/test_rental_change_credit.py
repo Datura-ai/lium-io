@@ -206,7 +206,7 @@ async def test_a_lium_filler_started_on_a_spot_node_is_on_the_credited_row():
 
 
 @pytest.mark.asyncio
-async def test_the_credited_row_of_a_flex_node_reads_the_filler_average_of_this_cycle():
+async def test_the_credited_row_of_a_flex_node_reads_the_filler_average_at_both_sample_sizes():
     service = _redis_service()
     passed = _idle_pass()
     passed.gpu_model = "NVIDIA H100 80GB HBM3"
@@ -214,6 +214,7 @@ async def test_the_credited_row_of_a_flex_node_reads_the_filler_average_of_this_
     start, end = _filler_started()
     start.spot_executor_ids = end.spot_executor_ids = end.provider_spot_executor_ids = [NODE]
     end.executor_configs = {NODE: ExecutorConfig(tier="flex")}
+    # enough filler GPU-hours for the Spot sample only
     end.filler_revenue_by_gpu_config = [
         FillerRevenueByGpuConfig(
             base_model="H100",
@@ -225,7 +226,8 @@ async def test_the_credited_row_of_a_flex_node_reads_the_filler_average_of_this_
 
     [credited] = await _carry([_fail(GPU_USAGE)], start, end, service)
 
-    assert (credited.is_flex, credited.filler_revenue_per_gpu_hour) == (True, 2.5)
+    averages = (credited.filler_revenue_per_gpu_hour, credited.filler_revenue_per_gpu_hour_at_spot_sample)
+    assert (credited.is_flex, averages) == (True, (None, 2.5))
 
 
 @pytest.mark.asyncio

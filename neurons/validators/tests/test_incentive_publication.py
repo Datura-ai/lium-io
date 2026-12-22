@@ -105,7 +105,7 @@ async def _publish_examples(service):
         "zero": _machine(4, is_in_maintenance=True, is_new_rentals_paused=True),
         "mixed": _machine(5, **split),
         "mixed_zero_idle": _machine(6, **split, is_new_rentals_paused=True),
-        "flex": _machine(7, is_flex=True, has_lium_filler=True, filler_revenue_per_gpu_hour=3.0),
+        "flex": _machine(7, is_flex=True, has_lium_filler=True, filler_revenue_per_gpu_hour_at_spot_sample=3.0),
         "floor": _machine(8, filler_revenue_per_gpu_hour=14.0),
         "outdated": _machine(9, executor_image_report={"status": "OUTDATED", "expected_ref": "example:v2"}),
         "failed": _machine(10, score=0, job_score=0, log_status="error"),

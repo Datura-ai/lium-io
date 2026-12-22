@@ -746,17 +746,21 @@ class RentalPriceIncentive(DefaultIncentive):
         multiplier and reads as not diluted."""
         key: tuple[str, int | None] = (self.get_base_model_for_gpu(result.gpu_model), result.count_bucket)
         secure_rate: float = (result.hourly_rate or 0.0) * self.cap_multiplier_by_bucket.get(key, 1.0)
-        if secure_rate > 0:
-            secure_rate = max(secure_rate, SECURE_FILLER_REVENUE_FLOOR_FACTOR * (result.filler_revenue_per_gpu_hour or 0.0))
+        # the floor a secure node gets: from the average at the Secure sample size
+        secure_sample_average: float | None = (
+            result.filler_revenue_per_gpu_hour_at_secure_sample if result.is_spot else result.filler_revenue_per_gpu_hour
+        )
+        if secure_rate > 0 and secure_sample_average is not None:
+            secure_rate = max(secure_rate, SECURE_FILLER_REVENUE_FLOOR_FACTOR * secure_sample_average)
         return SPOT_IDLE_SECURE_RATE_SHARE * secure_rate * result.sysbox_multiplier * result.driver_multiplier
 
     def _flex_spot_half_rate(self, result: JobResult) -> float:
         """The spot half of an idle FLEX rate per GPU: FLEX_MIDPOINT_WEIGHT x the spot rate of _price_spot_node
         before the spot cap and pool, which a FLEX node is in neither of. 0 where a spot node is paid 0."""
-        if not result.has_lium_filler or result.filler_revenue_per_gpu_hour is None:
+        if not result.has_lium_filler or result.filler_revenue_per_gpu_hour_at_spot_sample is None:
             return 0.0
         return FLEX_MIDPOINT_WEIGHT * min(
-            FILLER_REVENUE_PAY_FACTOR * result.filler_revenue_per_gpu_hour,
+            FILLER_REVENUE_PAY_FACTOR * result.filler_revenue_per_gpu_hour_at_spot_sample,
             self._spot_secure_rate(result),
         )
 
