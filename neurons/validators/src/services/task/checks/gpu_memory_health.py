@@ -415,8 +415,9 @@ class GpuMemoryHealthCheck:
     a GPU ban: verified job info is cleared, so it is not rented again until the host resets or
     replaces the card, and the failure is fatal only when no renter's pod is running (a live rental
     keeps being verified and billed). Under a live rental the verified job is cleared only when no
-    listed card still works (the reset sets the node inactive, which stops the rental's billing);
-    otherwise the renter pays for the working cards through the rented GPU-drop share credit. DAH-4683: the failure is also a GPU_MEMORY_HEALTH_FAILED
+    listed card still works, and only if the cycle fails (ResultHandler): the reset sets the node
+    inactive, which stops the rental's billing. Otherwise the renter pays for the working cards through
+    the rented GPU-drop share credit. DAH-4683: the failure is also a GPU_MEMORY_HEALTH_FAILED
     availability entry, so the backend hides the node and refuses new rentals while leaving a rental
     already on it alone: a split-rented node with one live pod otherwise kept its broken free card
     listed. A node NVML could not read passes. A card flagged under a live rental
@@ -476,19 +477,17 @@ class GpuMemoryHealthCheck:
                 what["reach_target"] = str(ReachTarget.GPU)
                 failure_message = Msg.FAILED if status == "flagged" else Msg.RESET_REQUIRED_FAILED
                 rented = has_live_rental(ctx)
-                # the reset makes the backend set the node inactive, which stops a live rental's billing: under a
-                # rental it is sent only when no listed card still works (or a failure names no card), else the
-                # node stays hidden (the availability entry) and the renter pays for the working cards
-                # (rented_gpu_drop share credit). Decided from the report's full flags: what["flags"] is display-capped
-                # (MAX_FAULT_LINES), so a capped list would count faulty cards past the cap as working
+                # ResultHandler sends this reset only when the cycle fails. The backend then sets the node inactive, which
+                # stops a live rental's billing, so under a rental it is withheld while a listed card still works: the
+                # renter pays for the working cards (rented_gpu_drop share credit). what["flags"] is display-capped, so
+                # this reads the report's full flags; "None" is a flag naming no card
                 full = report.get("flags") if status == "flagged" and isinstance(report.get("flags"), list) else []
-                broken = {m.group(1) if (m := _FLAG_UUID.match(str(f))) else "None" for f in full} | set(failing)
+                named = {m.group(1) if (m := _FLAG_UUID.match(str(f))) else "None" for f in full}
+                broken = named | set(failing) | set(card_fault_uuids(report) or [])
                 listed = {g.get("uuid") for g in (report.get("nvml") or {}).get("gpus") or [] if isinstance(g, dict)}
-                # the share credit only credits the cards reset_required_uuids reports (a CARD_RECOVERY_ACTIONS run
-                # at the limit, counted above): a failing card asking any other action is never credited, so it keeps
-                # the reset, or the renter would pay for it
+                # a failing card the share credit does not report keeps the reset, or the renter would pay for it
                 credited = {c for c, n in _card_recovery_runs.get(key, {}).items() if n >= RESET_REQUIRED_STREAK_LIMIT}
-                uncredited = set(failing) - credited
+                uncredited = set(failing) - credited - set(flagged_uuids(report))
                 working = set() if "None" in broken or uncredited else listed - {None} - broken
                 if rented and working:
                     what["working_cards"] = len(working)

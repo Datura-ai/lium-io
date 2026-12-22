@@ -1028,6 +1028,32 @@ async def test_reports_carry_the_observation_time_and_a_retried_recovery_keeps_i
 
 
 @pytest.mark.asyncio
+async def test_a_fault_never_answered_is_delivered_before_the_recovery(context_factory):
+    # lio#2765 review: the card healed before the next faulty cycle, and a lone recovery credits nothing
+    times = [f"2026-11-02T10:{minute}:00+00:00" for minute in ("00", "05", "10")]
+    services = _services()
+    report = services.backend.report_rented_gpu_drop
+    clock = _at(*times)
+    try:
+        report.return_value = None
+        await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS[:7], count=7))
+        await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS))
+        report.return_value = NOTIFIED
+        await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS))
+    finally:
+        clock.stop()
+
+    sent = [c.kwargs for c in report.await_args_list]
+    assert [(k["state"], k["first_seen_at"], k["observed_at"]) for k in sent] == [
+        ("fault", times[0], times[0]),
+        ("fault", times[0], times[0]),  # still no answer, so the recovery waits
+        ("fault", times[0], times[0]),
+        ("recovered", times[0], times[1]),
+    ]
+    assert sent[0] == sent[1] == sent[2]
+
+
+@pytest.mark.asyncio
 async def test_the_backend_client_posts_observed_at():
     from unittest.mock import AsyncMock
 

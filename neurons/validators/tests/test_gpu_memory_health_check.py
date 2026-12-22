@@ -223,32 +223,28 @@ async def test_a_broken_card_under_a_live_rental_fails_without_stopping_verifica
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "rented, gpus, flags, reset",
+    "gpus, flags, xid_faults, reset",
     [
-        # a working card under a rental: no reset (it would set the node inactive and stop the rental's billing)
-        (True, [HEALTHY, BROKEN], FLAGS, False),
-        # every listed card broken: the whole workload stopped, so the reset stands
-        (True, [BROKEN], FLAGS, True),
+        ([HEALTHY, BROKEN], FLAGS, [], False),
+        ([BROKEN], FLAGS, [], True),
         # a failure that names no card proves no card works
-        (True, [HEALTHY, BROKEN], ["1 uncorrected ECC error(s) since the driver loaded"], True),
-        # an idle node is reset as before
-        (False, [HEALTHY, BROKEN], FLAGS, True),
-        # 8 cards all faulty, 3 flag lines each (24 lines, past the 16-line display cap): no card works, so the reset
-        # stands; the decision reads the full flags, not the capped evidence
-        (True, CARDS8, _flags8(range(8)), True),
-        # 7 of 8 faulty (21 lines, past the cap): card 7 still works, so no reset
-        (True, CARDS8, _flags8(range(7)), False),
+        ([HEALTHY, BROKEN], ["1 uncorrected ECC error(s) since the driver loaded"], [], True),
+        # the other card is held for a hardware Xid, so no card works
+        ([HEALTHY, BROKEN], FLAGS, ["gpu 0 (GPU-0): new NVRM Xid on a probed GPU: NVRM: Xid (PCI:0000:01:00): 62"], True),
+        # 3 flag lines a card: 24 and 21 lines, past the 16-line display cap
+        (CARDS8, _flags8(range(8)), [], True),
+        (CARDS8, _flags8(range(7)), [], False),
     ],
 )
 async def test_under_a_live_rental_a_broken_card_resets_only_when_no_card_works(
-    context_factory, rented, gpus, flags, reset
+    context_factory, gpus, flags, xid_faults, reset
 ):
-    stdout = _report("flagged", flags=flags, nvml={"available": True, "gpus": gpus})
-    ctx = make_ctx(context_factory, FakeRunner(stdout), **({"rented_data": _live_rental()} if rented else {}))
+    stdout = _report("flagged", flags=flags, nvml={"available": True, "gpus": gpus}, xid_faults=xid_faults)
+    ctx = make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental())
 
     result = await GpuMemoryHealthCheck().run(ctx)
 
-    assert (result.passed, result.fatal) == (False, not rented)
+    assert (result.passed, result.fatal) == (False, False)
     assert result.updates == ({"clear_verified_job_info": True} if reset else {})
     # the node stays hidden from new rentals either way; the renter pays for the working cards (share credit)
     [entry] = availability_errors([result.event])
@@ -349,18 +345,16 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "action, reset",
+    "action, flags, reset",
     [
-        # a CARD_RECOVERY_ACTIONS run is credited by the share credit (reset_required_uuids): the working card keeps
-        # the rental running, so no reset
-        ("GPU_RESET", False),
-        # review on lio#2765: any other action is never credited, so the reset stands or the renter pays for the card
-        ("BUS_RESET", True),
-        ("DRAIN_P2P", True),
+        ("GPU_RESET", [], False),
+        # not a CARD_RECOVERY_ACTIONS action: credited only when the card is flagged too
+        ("BUS_RESET", [], True),
+        ("BUS_RESET", ["gpu 4 (GPU-4): row remap failed"], False),
     ],
 )
 async def test_under_a_live_rental_a_reset_required_card_the_share_credit_skips_keeps_the_reset(
-    context_factory, action, reset
+    context_factory, action, flags, reset
 ):
     from neurons.validators.src.services.task.checks import gpu_memory_health
 
@@ -368,8 +362,8 @@ async def test_under_a_live_rental_a_reset_required_card_the_share_credit_skips_
     gpu_memory_health._card_recovery_runs.clear()
     gpus = [HEALTHY, {"index": 4, "uuid": "GPU-4", "recovery_action": 1}]
     stdout = _report(
-        "ok", flags=[], warnings=[f"gpu 4 (GPU-4): NVML recovery action {action} required"],
-        nvml={"available": True, "gpus": gpus},
+        "flagged" if flags else "ok", flags=flags, nvml={"available": True, "gpus": gpus},
+        warnings=[f"gpu 4 (GPU-4): NVML recovery action {action} required"],
     )
     check = GpuMemoryHealthCheck()
     for _ in range(gpu_memory_health.RESET_REQUIRED_STREAK_LIMIT - 1):

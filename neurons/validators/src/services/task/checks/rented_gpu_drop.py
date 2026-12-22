@@ -49,7 +49,7 @@ renter's card can go next). A fault that rests only on detail rows cut short by 
 while the driver's count still covers the rental and the anchor, or on an anchored UUID missing from a
 scrape that lists another card twice while its rows still cover every card (`confirm_first`), posts from
 its second consecutive cycle instead. The first clean cycle after an incident the backend recorded or
-never answered posts `state=recovered` and deletes the mark once the backend answered with a delivery
+never answered posts `state=recovered` (after the unanswered fault, when there is one) and deletes the mark once the backend answered with a delivery
 that needs no retry; a fault after a posted recovery starts a new incident that still owes the recovery
 the backend did not acknowledge. A mark nothing was posted
 for is deleted without a post. A backend that is down or older (404) is no answer: the next cycle asks
@@ -315,6 +315,9 @@ class DropMark:
     observed_at: str | None = None
     # latest fault observation: first_seen_at stays the incident's identity, so it cannot fence a renewed loss
     fault_seen_at: str | None = None
+    # the latest fault report while the backend has not answered it: a recovery delivers it first, or the backend would
+    # never credit an incident that healed before the next faulty cycle
+    unsent: dict[str, Any] | None = None
 
     @classmethod
     def load(cls, raw: object) -> DropMark | None:
@@ -345,6 +348,7 @@ class DropMark:
             reported=reported,
             recorded=self.recorded or answer.delivery not in _NOT_RECORDED_DELIVERIES,
             evidence=evidence if reported else self.evidence,
+            unsent=None,
         )
 
 
@@ -790,6 +794,7 @@ class RentedGpuDropCheck:
             evidence = drop.evidence(rented_total, pod.gpu_count)
             due = not mark.reported or mark.evidence != evidence
             if due and not held:
+                mark = replace(mark, unsent={**asdict(drop), "observed_at": now_iso})
                 if redis_required:
                     # the cycle that posts the recovery runs in another process and finds the incident only in Redis
                     try:
@@ -837,9 +842,17 @@ class RentedGpuDropCheck:
             recovering=True,
             observed_at=(mark.recovering and mark.observed_at) or now_iso,
         )
-        answer = await self._post(
-            ctx, pod, STATE_RECOVERED, mark, None, rented_total, nvml_count, owed.observed_at
-        )
+        if owed.unsent:
+            fault = dict(owed.unsent)
+            seen_at = fault.pop("observed_at")
+            drop = GpuDrop(**fault)
+            answer = await self._post(ctx, pod, STATE_FAULT, mark, drop, rented_total, drop.nvml_count, seen_at)
+            if answer is not None:
+                owed = replace(owed, unsent=None)
+        if not owed.unsent:
+            answer = await self._post(
+                ctx, pod, STATE_RECOVERED, mark, None, rented_total, nvml_count, owed.observed_at
+            )
         done = answer is not None and answer.delivery in _NO_RETRY_DELIVERIES
         if done:
             await self._forget(ctx, pod.pod_id, mark)
