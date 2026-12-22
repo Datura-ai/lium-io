@@ -6125,8 +6125,8 @@ class DockerService:
 
         The reserve is the backend's measured one for this host (`host_ram_reserve_kib`: what the host itself used
         over the last week, plus a margin), so listing and limit use one figure; without it (an older backend, a
-        host with no history yet, or a value below the smallest reserve the backend sends or not below host RAM)
-        it is max(8 GiB, 10%).
+        host with no history yet, or a value below the smallest reserve the backend sends) it is max(8 GiB, 10%),
+        and it is never more than that: the host can have less RAM now than when the backend measured it.
 
         The backend's limit is clamped to the rental's GPU share of host RAM less the reserve: it is sized
         from the specs the pod row was saved with, so a host whose RAM reads lower now would get a limit at
@@ -6144,8 +6144,9 @@ class DockerService:
         """
         if not host_ram_kib:
             return memory_gb
-        if reserve_kib is None or not _MIN_MEASURED_HOST_RAM_RESERVE_KIB <= reserve_kib < host_ram_kib:
-            reserve_kib = host_ram_reserve_kib(host_ram_kib)
+        flat_reserve_kib = host_ram_reserve_kib(host_ram_kib)
+        if reserve_kib is None or not _MIN_MEASURED_HOST_RAM_RESERVE_KIB <= reserve_kib < flat_reserve_kib:
+            reserve_kib = flat_reserve_kib
         share = min(max(gpu_share, 0.0), 1.0)
         ceiling_gb = max(int(((host_ram_kib - reserve_kib) * share) // _KIB_PER_GIB), 1)
         return min(memory_gb, ceiling_gb) if memory_gb else ceiling_gb

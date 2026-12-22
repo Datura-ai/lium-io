@@ -305,6 +305,11 @@ def test_a_missing_or_impossible_host_reserve_keeps_the_flat_one():
         assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, reserve_kib) == 56
 
 
+def test_a_reserve_measured_when_the_host_had_more_ram_never_exceeds_the_flat_one():
+    gib = 1024 * 1024
+    assert DockerService._rental_memory_gb(450, 512 * gib, 1.0, 80 * gib) == 450  # the flat 10% leaves 460, not 432
+
+
 def test_a_measured_host_reserve_at_the_floor_is_used():
     gib = 1024 * 1024
     assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 4 * gib) == 60
