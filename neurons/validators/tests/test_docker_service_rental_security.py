@@ -928,20 +928,20 @@ class InstallFailsSSHClient(RecordingSSHClient):
         return SimpleNamespace(stdout="", stderr="", exit_status=0)
 
 
-def _s3fs_install_count(ssh_client) -> int:
-    return sum("plugin install" in command for command in ssh_client.commands)
+def _s3fs_installed_images(ssh_client) -> list[str]:
+    return [command.split()[3] for command in ssh_client.commands if "plugin install" in command]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("install_failures", "install_stderr", "expected_installs"),
+    ("install_failures", "install_stderr", "expected_images"),
     [
-        # a Docker Hub TLS timeout on the plugin pull (node 72d90b60, 15 Nov) is tried again
-        (1, 'failed to do request: Get "https://registry-1.docker.io/v2/": net/http: TLS handshake timeout', 2),
-        # the retries stop after two
-        (5, "net/http: TLS handshake timeout", 3),
+        # Docker Hub's 429 lasts up to an hour for the node's address, so the first retry asks the mirror
+        (1, "unexpected status from HEAD request to https://registry-1.docker.io/v2/: 429 Too Many Requests", ["hub", "mirror"]),
+        # the retries stop after two; the last one asks Docker Hub again, for a node that cannot reach the mirror
+        (5, "net/http: TLS handshake timeout", ["hub", "mirror", "hub"]),
         # an instance already installed for this volume is not pulled again
-        (1, "Error response from daemon: plugin s3fs-celium-volume-safe:latest already exists", 1),
+        (1, "Error response from daemon: plugin s3fs-celium-volume-safe:latest already exists", ["hub"]),
     ],
 )
 async def test_create_s3fs_volume_retries_a_failed_plugin_install(
@@ -949,7 +949,7 @@ async def test_create_s3fs_volume_retries_a_failed_plugin_install(
     monkeypatch,
     install_failures,
     install_stderr,
-    expected_installs,
+    expected_images,
 ):
     ssh_client = InstallFailsSSHClient(install_failures, install_stderr)
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
@@ -964,7 +964,11 @@ async def test_create_s3fs_volume_retries_a_failed_plugin_install(
     )
 
     assert result == (True, "")
-    assert _s3fs_install_count(ssh_client) == expected_installs
+    images = {
+        "hub": docker_service_module.S3FS_PLUGIN_IMAGE,
+        "mirror": f"mirror.gcr.io/{docker_service_module.S3FS_PLUGIN_IMAGE}",
+    }
+    assert _s3fs_installed_images(ssh_client) == [images[name] for name in expected_images]
     # the instance is still configured and enabled after the retried install
     assert any("plugin enable s3fs-celium-volume-safe" in command for command in ssh_client.commands)
 
@@ -1005,6 +1009,7 @@ class InstalledPluginSSHClient(RecordingSSHClient):
         (f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", True),
         # `docker plugin create` records the name without the registry
         (docker_service_module.S3FS_PLUGIN_IMAGE, True),
+        (docker_service_module.S3FS_PLUGIN_MIRROR_IMAGE, True),
         (f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}-old", False),
     ],
 )
@@ -1194,6 +1199,7 @@ def test_only_v2_is_installed_or_enabled_and_only_s3fs_instances_are_disabled_re
     installed_or_enabled = re.findall(r"""docker plugin (?:install|enable) ([^\s"']+)""", source)
     assert set(installed_or_enabled) == {
         "{S3FS_PLUGIN_IMAGE}",
+        "{image}",
         "{plugin_alias}",
         "{LEGACY_S3FS_PLUGIN_ALIAS}",
     }

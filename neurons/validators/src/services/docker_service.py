@@ -425,7 +425,8 @@ IMAGE_JUPYTER_DOCKER_PORT = 8888
 # mochoa/s3fs-volume-plugin carries s3fs 1.86, whose retried requests go out unsigned, so S3 refuses a renter's read
 # after a network blip and it fails with an I/O error
 S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
-S3FS_PLUGIN_INSTALL_RETRIES = 2
+# Google's copy of Docker Hub: it does not count against the node address's anonymous Docker Hub pull limit
+S3FS_PLUGIN_MIRROR_IMAGE = f"mirror.gcr.io/{S3FS_PLUGIN_IMAGE}"
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 
 
@@ -455,7 +456,7 @@ def _published_ports(
 
 def _s3fs_plugin_is_current(reference: str) -> bool:
     # `docker plugin create` records the name without the registry, a pull with it
-    return reference.removeprefix("docker.io/") == S3FS_PLUGIN_IMAGE
+    return reference.removeprefix("docker.io/") in (S3FS_PLUGIN_IMAGE, S3FS_PLUGIN_MIRROR_IMAGE)
 
 
 def _s3fs_plugin_alias(volume_name: str) -> str:
@@ -10195,17 +10196,14 @@ class DockerService:
         log_extra: dict,
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
-        install_command: str = (
-            f"/usr/bin/docker plugin install {S3FS_PLUGIN_IMAGE} "
-            f"--alias {plugin_alias} --grant-all-permissions --disable"
-        )
-        # the install pulls the plugin from Docker Hub every time; one TLS timeout there failed the whole rental
-        install_result = await ssh_client.run(install_command)
-        for _ in range(S3FS_PLUGIN_INSTALL_RETRIES):
+        options: str = f"--alias {plugin_alias} --grant-all-permissions --disable"
+        # the install pulls the plugin from Docker Hub every time; one TLS timeout or 429 there failed the whole rental
+        install_result = await ssh_client.run(f"/usr/bin/docker plugin install {S3FS_PLUGIN_IMAGE} {options}")
+        for image in (S3FS_PLUGIN_MIRROR_IMAGE, S3FS_PLUGIN_IMAGE):
             if install_result.exit_status == 0 or "already exists" in (install_result.stderr or ""):
                 break
             await asyncio.sleep(S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS)
-            install_result = await ssh_client.run(install_command)
+            install_result = await ssh_client.run(f"/usr/bin/docker plugin install {image} {options}")
         commands: list[str] = [
             f"/usr/bin/docker plugin disable {plugin_alias} -f",
             # backend-sent keys and options: each assignment is one quoted word
