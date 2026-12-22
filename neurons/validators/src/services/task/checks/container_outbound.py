@@ -179,32 +179,31 @@ class ContainerOutboundCheck:
             for name, n in (state.get("networks") or {}).items()
             if not (now - seen.get(name, at) > STREAK_GAP_SECONDS and int(n) < READINGS_BEFORE_VERDICT)
         }
-        if networks == [RENTAL_NETWORK_NAME] and rental is not None and rental.pods:
+        pods = rental.pods if rental else []
+        own = list(dict.fromkeys(rental_network_for(p.docker_container_name) for p in pods if p.docker_container_name))
+        timeout = command_timeout_seconds(len(networks))
+        spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS
+        # confirmed outages on networks this cycle does not read: only their own pass or their rental's end clears them
+        stopped = await self._stopped_pod_networks(ctx, before, {*networks, *own}, spare)
+        if networks == [RENTAL_NETWORK_NAME] and pods:
             # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
             # the pod's network, so a reading here would judge a renter's node on a network the renter does not use.
             # A stopped pod's confirmed outage stays held on its own network: nothing has passed there yet
-            pods = {p.pod_id: p.status for p in rental.pods}
-            own = [rental_network_for(p.docker_container_name) for p in rental.pods if p.docker_container_name]
-            no_verdict = f"the rental's pods run on no network yet: {pods}"
+            statuses = {p.pod_id: p.status for p in pods}
+            no_verdict = f"the rental's pods run on no network yet: {statuses}"
             unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
-            return self._keep_hold(ctx, unmeasured, list(dict.fromkeys(own)), before)
-        timeout = command_timeout_seconds(len(networks))
+            return self._keep_hold(ctx, unmeasured, [*own, *stopped], before)
+        hold_on = list(dict.fromkeys([*networks, *own, *stopped]))
 
-        if (spare := task_seconds_left(ctx) - timeout - _RESERVE_SECONDS) < 0:
+        if spare < 0:
             skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
-            return self._keep_hold(ctx, skipped, networks, before)
-        if networks == [RENTAL_NETWORK_NAME]:
-            # the lookup gets only the time the probe would leave over, so the probe still fits after it
-            try:
-                stopped = await asyncio.wait_for(self._stopped_pod_networks(ctx, before), timeout=spare)
-            except TimeoutError:  # unknown this cycle: the probe runs as on an idle node
-                stopped = []
-            if stopped:
-                # a stopped pod is not in the rented list, so the node looks idle; its rental is still open, and a pass
-                # on the idle bridge says nothing about the pod's own network, so its confirmed outage stays held
-                no_verdict = f"a stopped rental's pod network keeps its confirmed outage: {stopped}"
-                unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
-                return self._keep_hold(ctx, unmeasured, stopped, before)
+            return self._keep_hold(ctx, skipped, hold_on, before)
+        if networks == [RENTAL_NETWORK_NAME] and stopped:
+            # a stopped pod is not in the rented list, so the node looks idle; its rental is still open, and a pass
+            # on the idle bridge says nothing about the pod's own network, so its confirmed outage stays held
+            no_verdict = f"a stopped rental's pod network keeps its confirmed outage: {stopped}"
+            unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
+            return self._keep_hold(ctx, unmeasured, hold_on, before)
 
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
@@ -236,7 +235,7 @@ class ContainerOutboundCheck:
             # is no verdict and no streak
             if pod := await renter_pod_created_since_cycle_start(ctx):
                 what["no_verdict"] = f"a renter's create started during the probe: {pod}"
-                return self._result(ctx, Msg.UNMEASURED, what)
+                return self._keep_hold(ctx, self._result(ctx, Msg.UNMEASURED, what), hold_on, before)
         # per network: another pod's failure never extends this one's streak; a network with no reading keeps its count.
         # Each network's own reading counts even when another network gave none; a cycle where nobody is judged
         # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
@@ -266,7 +265,7 @@ class ContainerOutboundCheck:
         if failing:
             return self._failed(ctx, what)
         message = Msg.NO_OUTBOUND_ONCE if counted == "no_egress" else Msg.OK if counted == "ok" else Msg.UNMEASURED
-        return self._keep_hold(ctx, self._result(ctx, message, what), networks, failures)
+        return self._keep_hold(ctx, self._result(ctx, message, what), hold_on, failures)
 
     def _keep_hold(self, ctx: Context, result: CheckResult, networks: list[str], failures: dict[str, int]) -> CheckResult:
         # A pass removed its own count above. Keep only current networks with a confirmed outage.
@@ -284,23 +283,33 @@ class ContainerOutboundCheck:
             ))
         return result
 
-    async def _stopped_pod_networks(self, ctx: Context, before: dict[str, int]) -> list[str]:
-        """Stored confirmed pod networks whose rental the backend still keeps open with the pod STOPPED."""
+    async def _stopped_pod_networks(
+        self, ctx: Context, before: dict[str, int], known: set[str], spare: float
+    ) -> list[str]:
+        """Stored confirmed pod networks outside ``known`` whose rental is open with the pod STOPPED, or for which the
+        backend gave no answer within ``spare`` seconds (unknown is never taken as ended). A closed rental's count is
+        dropped from ``before``, so a later lookup without an answer cannot hold the node on it."""
+        pod_ids = {
+            name: pod_id
+            for name, count in before.items()
+            if name not in known
+            and count >= READINGS_BEFORE_VERDICT
+            and (pod_id := pod_id_of_container(name.removeprefix(f"{RENTAL_NETWORK_NAME}-"))) is not None
+        }
+        if not pod_ids:
+            return []
+        lookups = [ctx.services.backend.get_pod_rental_active(pod_id) for pod_id in pod_ids.values()]
+        try:
+            records = await asyncio.wait_for(asyncio.gather(*lookups, return_exceptions=True), timeout=spare)
+        except TimeoutError:
+            records = [None] * len(pod_ids)
         stopped = []
-        for name, count in before.items():
-            pod_id = pod_id_of_container(name.removeprefix(f"{RENTAL_NETWORK_NAME}-"))
-            if count < READINGS_BEFORE_VERDICT or pod_id is None:
-                continue
-            try:
-                record = await ctx.services.backend.get_pod_rental_active(pod_id)
-            except Exception:  # noqa: BLE001 — unknown: the probe runs as on an idle node
-                continue
-            if (
-                record is not None
-                and record.active
-                and record.status == "STOPPED"
-                and record.executor_id in (None, str(ctx.executor.uuid))
-            ):
+        for name, record in zip(pod_ids, records):
+            if record is None or isinstance(record, BaseException):
+                stopped.append(name)
+            elif record.rental_closed_at is not None:
+                before.pop(name)
+            elif record.active and record.status == "STOPPED" and record.executor_id in (None, str(ctx.executor.uuid)):
                 stopped.append(name)
         return stopped
 
