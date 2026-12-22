@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
@@ -88,13 +89,43 @@ _SECTION_MARKER = "@@@"
 # half its rows would look like a clean reading with Lium's containers missing - and their CPU
 # would land on the provider. It reports its own failure instead.
 _STATS_FAILED_MARKER = "STATS_FAILED"
+# `pid starttime jiffies name` of every process, after the host's uptime. The name is /proc's comm,
+# never the command line, which can hold a secret; it may contain spaces and brackets.
+_PROCESS_SNAPSHOT = (
+    r"""process_snapshot() { cat /proc/uptime /proc/[0-9]*/stat 2>/dev/null | LC_ALL=C awk '"""
+    r"""NR==1{print "up", $1; next} """
+    r"""{f=$0; sub(/.*\) /, "", f); split(f, v, " "); """
+    r"""c=$0; sub(/^[0-9]+ \(/, "", c); sub(/\) [^)]*$/, "", c); print $1, v[20], v[12]+v[13], c}'; }"""
+)
+# `cores|container id|name` of the busiest processes between the two snapshots, same-named ones of one
+# container added up. The executor's own container has our cgroup and is left out; no id means the
+# host itself. mawk has no {64}, so the id pattern is built by doubling.
+# shortcut: the node sends 20 because only the validator knows which containers are Lium's; raise it
+# if Lium's own ever fill all 20.
+# `tr` keeps it ASCII: a name cut inside a UTF-8 character would fail the decode of the whole output.
+_TOP_PROCESSES = (
+    r"""{ printf '%s\n' "$before"; process_snapshot; } | LC_ALL=C awk '"""
+    r"""function cgroup(pid,  f, l, all) {f="/proc/" pid "/cgroup"; all=""; """
+    r"""while ((getline l < f) > 0) all=all l "\n"; close(f); return all} """
+    r"""BEGIN{id="[0-9a-f]"; for(i=0;i<6;i++) id=id id; own=cgroup("self")} """
+    r"""$1=="up"{t[++n]=$2; next} n==1{old[$1 " " $2]=$3; next} """
+    r"""{d=$3-old[$1 " " $2]; if(d<=0) next; g=cgroup($1); if(g=="" || g==own) next; """
+    r"""c=match(g, id) ? substr(g, RSTART, 12) : ""; """
+    r"""name=$0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", name); used[c "|" name]+=d} """
+    r"""END{if(t[2]>t[1]) for(k in used) printf "%.2f|%s\n", used[k]/100/(t[2]-t[1]), k}' """
+    r"""| sort -rn | head -n 20 | LC_ALL=C tr -c '\n -~' '?'"""
+)
+# The process snapshots sit outside the host samples, so they add nothing to the bracket.
 CPU_RESAMPLE_COMMAND = (
+    f"{_PROCESS_SNAPSHOT}; before=$(process_snapshot); "
     f"{_HOST_SAMPLE}; echo {_SECTION_MARKER}; "
     "{ timeout 30 /usr/bin/docker stats --no-stream "
     "--format '{{.ID}}|{{.Name}}|{{.CPUPerc}}' "
     f"|| echo {_STATS_FAILED_MARKER}; }}; "
-    f"echo {_SECTION_MARKER}; {_HOST_SAMPLE}"
+    f"echo {_SECTION_MARKER}; {_HOST_SAMPLE}; "
+    f"echo {_SECTION_MARKER}; {_TOP_PROCESSES}"
 )
+TOP_PROVIDER_PROCESSES = 5
 
 
 @dataclass(frozen=True)
@@ -124,10 +155,12 @@ class ContainerRow:
         return self.cpu_percent
 
 
-def provider_cores_outside_lium(
-    host_cores: float, rows: list[ContainerRow], lium_container_keys: set[str]
-) -> float:
-    """The host's cores minus the containers Lium itself put there.
+def _is_started_helper(row: ContainerRow, lium_container_keys: set[str]) -> bool:
+    return f"{STORAGE_HELPER_KEY_MARK}{row.name}" in lium_container_keys
+
+
+def lium_rows(rows: list[ContainerRow], lium_container_keys: set[str]) -> list[ContainerRow]:
+    """The containers Lium itself put there.
 
     Matching by both id and name, because the scrape reports full ids and `docker stats`
     reports the first 12 characters.
@@ -135,18 +168,68 @@ def provider_cores_outside_lium(
     lium_short_ids: set[str] = {
         key[:12] for key in lium_container_keys if not key.startswith(STORAGE_HELPER_KEY_MARK)
     }
+    return [
+        row
+        for row in rows
+        if row.name in lium_container_keys
+        or row.container_id[:12] in lium_short_ids
+        or _is_started_helper(row, lium_container_keys)
+    ]
+
+
+def lium_cores(rows: list[ContainerRow], lium_container_keys: set[str]) -> float:
     lium_percent = helper_percent = 0.0
-    for row in rows:
-        if f"{STORAGE_HELPER_KEY_MARK}{row.name}" in lium_container_keys:
+    for row in lium_rows(rows, lium_container_keys):
+        if _is_started_helper(row, lium_container_keys):
             # a helper this validator started: excused up to the cap below
             helper_percent += row.measured_cpu_percent
-        elif row.name in lium_container_keys or row.container_id[:12] in lium_short_ids:
+        else:
             lium_percent += row.measured_cpu_percent
-    lium_percent += min(helper_percent, STORAGE_HELPER_EXCUSE_CORES * 100)
+    return (lium_percent + min(helper_percent, STORAGE_HELPER_EXCUSE_CORES * 100)) / 100
+
+
+def provider_cores_outside_lium(
+    host_cores: float, rows: list[ContainerRow], lium_container_keys: set[str]
+) -> float:
+    """The host's cores minus the containers Lium itself put there."""
     # Floor, not round: 1.96 cores must not become 2.0 and cross the limit on its own. The
     # inner round absorbs float noise first, so an exact 1.6 does not floor to 1.5.
-    provider_cores = max(0.0, host_cores - lium_percent / 100)
+    provider_cores = max(0.0, host_cores - lium_cores(rows, lium_container_keys))
     return math.floor(round(provider_cores, 3) * 10) / 10
+
+
+def top_provider_processes(
+    section: str, rows: list[ContainerRow], lium_container_keys: set[str]
+) -> list[dict[str, object]]:
+    """The busiest processes outside Lium's containers. Evidence only: a line that does not parse
+    is dropped and never touches the verdict."""
+    names = {row.container_id[:12]: row.name for row in rows}
+    lium_ids = {row.container_id[:12] for row in lium_rows(rows, lium_container_keys)}
+    top: list[dict[str, object]] = []
+    for line in section.splitlines():
+        raw_cores, _, rest = line.partition("|")
+        container_id, separator, name = rest.partition("|")
+        try:
+            cores = round(float(raw_cores), 1)
+        except ValueError:
+            continue
+        if not separator or container_id in lium_ids or not 0 < cores < math.inf:
+            continue
+        container = names.get(container_id, container_id) if container_id else "host"
+        top.append({"name": name[:64], "cores": cores, "container": container[:64]})
+    return top[:TOP_PROVIDER_PROCESSES]
+
+
+@dataclass(frozen=True)
+class SecondLook:
+    """What the ssh reading measured: `provider_cores` is `host_cores` less Lium's containers and
+    the excused part of dockerd."""
+
+    provider_cores: float
+    host_cores: float
+    lium_container_cores: float
+    dockerd_cores: float
+    top_provider_processes: list[dict[str, object]]
 
 
 @dataclass(frozen=True)
@@ -156,6 +239,8 @@ class ProviderSideLoad:
     None means that part was not measurable this cycle (scrape input missing or non-numeric).
     """
 
+    # what the ssh reading saw; None while only the scrape has been read
+    second_look: SecondLook | None = field(default=None, kw_only=True)
     cpu_cores: float | None
     disk_kb: int | None
 
@@ -446,19 +531,16 @@ def lium_named_cores_outside_snapshot(
     return round(cores / 100, 1)
 
 
-def parse_resampled_cpu_cores(
-    sample_before: str,
-    container_rows: str,
-    sample_after: str,
-    lium_container_keys: set[str],
-) -> float | None:
-    """Provider-side cores from the second reading, or None if it is not readable.
+def parse_second_look(stdout: str, lium_container_keys: set[str]) -> SecondLook | None:
+    """The second reading, or None if it is not readable.
 
     Host busy time comes from the /proc/stat jiffies taken on either side of `docker stats`, so
     both cover the same seconds - the pairing the whole subtraction rests on. Out of that come
     the containers Lium runs and dockerd's own work, and what is left is the provider's.
+    The process section comes last and is optional: without it the reading still stands.
     """
     try:
+        sample_before, container_rows, sample_after, *processes = stdout.split(_SECTION_MARKER, 3)
         first_total, first_idle, _, first_dockerd = (int(part) for part in sample_before.split())
         last_total, last_idle, kernel_cores, last_dockerd = (
             int(part) for part in sample_after.split()
@@ -487,8 +569,16 @@ def parse_resampled_cpu_cores(
     # `dockerd` is a process name anyone can copy, so its excuse is capped like the name tier
     excused_dockerd_cores = min(max(0.0, dockerd_cores), CLAIMED_EXCUSE_CORES)
     host_cores = (total_delta - (last_idle - first_idle)) / total_delta * kernel_cores
-    return provider_cores_outside_lium(
-        host_cores - excused_dockerd_cores, stats_rows, lium_container_keys
+    return SecondLook(
+        provider_cores=provider_cores_outside_lium(
+            host_cores - excused_dockerd_cores, stats_rows, lium_container_keys
+        ),
+        host_cores=round(host_cores, 1),
+        lium_container_cores=round(lium_cores(stats_rows, lium_container_keys), 1),
+        dockerd_cores=round(dockerd_cores, 1),
+        top_provider_processes=top_provider_processes(
+            "".join(processes), stats_rows, lium_container_keys
+        ),
     )
 
 
@@ -513,9 +603,9 @@ class ProviderSideLoadCheck:
     check_id = "host.validate.provider_side_load"
     fatal = False
 
-    async def _resample_cpu_cores(
+    async def _take_second_look(
         self, ctx: Context, lium_container_keys: set[str] | None
-    ) -> float | None:
+    ) -> SecondLook | None:
         """Read the load once more over ssh. None on anything unreadable, which withholds nothing.
 
         Through `ctx.runner`, like the twin gate's second look at the card: the runner owns the
@@ -528,13 +618,7 @@ class ProviderSideLoadCheck:
         )
         if not result.success:
             return None
-        sections = result.stdout.split(_SECTION_MARKER)
-        if len(sections) != 3:
-            return None
-        jiffies_before, container_rows, jiffies_after = sections
-        return parse_resampled_cpu_cores(
-            jiffies_before, container_rows, jiffies_after, lium_container_keys
-        )
+        return parse_second_look(result.stdout, lium_container_keys)
 
     def _what_we_saw(
         self,
@@ -542,12 +626,13 @@ class ProviderSideLoadCheck:
         provider_side_load: ProviderSideLoad,
         lium_container_keys: set[str] | None,
     ) -> dict[str, object]:
-        """The event payload: the readings, the floors they were judged against, and the race
-        metric the shadow week needs."""
+        """The event payload: the readings, the floors they were judged against, the race metric
+        the shadow week needs, and what held the CPU during the second look."""
         # Same rented-status pattern as port_count.py / sysbox_required.py.
         rented_data = ctx.state.rented_data
         rented_executor = rented_data.executors.get(ctx.executor.uuid) if rented_data else None
         is_rented: bool = rented_executor is not None and len(rented_executor.pods) > 0
+        second_look = provider_side_load.second_look
         stack_containers, stack_cores = executor_stack_excuse(ctx.state.specs or {})
         if stack_excuse_is_over_its_cap(ctx.state.specs or {}):
             logger.warning(
@@ -580,6 +665,16 @@ class ProviderSideLoadCheck:
             "lium_named_outside_snapshot_cores": lium_named_cores_outside_snapshot(
                 ctx.state.specs or {}, lium_container_keys
             ),
+            **(
+                {
+                    "host_cores": second_look.host_cores,
+                    "lium_container_cores": second_look.lium_container_cores,
+                    "dockerd_cores": second_look.dockerd_cores,
+                    "top_provider_processes": second_look.top_provider_processes,
+                }
+                if second_look
+                else {}
+            ),
         }
 
     async def measure_provider_side_load(
@@ -598,9 +693,11 @@ class ProviderSideLoadCheck:
             lium_container_keys = {
                 key for key in lium_container_keys if not key.startswith(STORAGE_HELPER_KEY_MARK)
             } | await excused_storage_helper_keys(ctx)
+        second_look = await self._take_second_look(ctx, lium_container_keys)
         return replace(
             measured,
-            cpu_cores=await self._resample_cpu_cores(ctx, lium_container_keys),
+            cpu_cores=second_look.provider_cores if second_look else None,
+            second_look=second_look,
         )
 
     @staticmethod
