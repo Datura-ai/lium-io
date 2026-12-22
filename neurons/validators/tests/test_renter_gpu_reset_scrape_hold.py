@@ -44,6 +44,7 @@ from services.redis_service import (
     BACKEND_COMMAND_PREFIX,
     BackendCommand,
     GPU_RESET_PENDING_KIND,
+    KEPT_RESET_ANSWERS_PREFIX,
     LAST_SCORED_RESULT_TTL_SECONDS,
     RESET_VERIFIED_JOB_CHANNEL,
     last_scored_result_key,
@@ -2129,6 +2130,29 @@ async def test_a_reset_answered_elsewhere_writes_no_recent_mark_of_its_own(claim
         await _run_reset(service, command_id="op", return_value=connection)
 
     assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR) is not None) is marked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim", ["blanked_by_the_pods_delete", "unreadable"])
+async def test_a_reset_nobody_else_answered_keeps_its_recent_mark(claim):
+    service = _redis_service()
+    running = BackendCommand(state="finished", owner="run", kept=True, active_reset=True)
+    await service.set(BACKEND_COMMAND_PREFIX + "op", running.model_dump_json())
+    await service.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{POD_ID}", "op")
+
+    async def operate(*args, **kwargs):
+        await kwargs["before_stop"](["GPU-1"])
+        if claim == "unreadable":
+            service.get_backend_command = AsyncMock(side_effect=ConnectionError("down"))
+        else:
+            await service.drop_kept_reset_answers_of_pod(POD_ID)
+        return GpuResetReport(ok=True, pod_stopped=True)
+
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    with patch("services.docker_service.reset_pod_gpus", operate):
+        await _run_reset(service, command_id="op", return_value=connection)
+
+    assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)).gpu_uuids == ["GPU-1"]
 
 
 @pytest.mark.asyncio

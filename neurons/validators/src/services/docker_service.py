@@ -18289,8 +18289,14 @@ class DockerService:
             try:
                 if payload.answer_until_receipt and payload.command_id:
                     claim = await self.redis_service.get_backend_command(payload.command_id)
-                    if claim is None or not claim.kept or claim.responses:
+                    # a claim blanked by the pod's delete has no answer: nobody else wrote its mark
+                    if claim is None or claim.responses:
                         return  # answered elsewhere: the connector that answered wrote the marks of that state
+            except Exception as exc:
+                logger.warning(
+                    _m("Reset pod GPUs: claim not read", extra=get_extra_info({**default_extra, "error": str(exc)}))
+                )
+            try:
                 if report is None or report.pod_stopped:
                     await self.redis_service.mark_gpu_reset_recent(
                         payload.miner_hotkey,
