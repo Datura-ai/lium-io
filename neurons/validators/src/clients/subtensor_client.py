@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import functools
 import json
 import time
 from collections.abc import Callable, Sequence
@@ -491,9 +490,9 @@ class SubtensorClient:
             read_in_thread.add_done_callback(lambda _: self._chain_read_lock.release())
             return await asyncio.shield(read_in_thread)
 
-    def _pause_chain_reads_in_thread(self) -> contextlib.AbstractAsyncContextManager:
-        # the loop-side redial closes or replaces the websocket a chain read thread may be using
-        return self._chain_read_lock if self._chain_reads_in_thread else contextlib.nullcontext()
+    def _redial(self) -> None:
+        self._return_to_first_endpoint()
+        self.set_subtensor()
 
     def _read_uid_to_evm_address(self) -> dict[int, str]:
         with _log_sync_block("sync_evm_address_maps", extra=self.default_extra):
@@ -881,18 +880,14 @@ class SubtensorClient:
         message = {"normalized_scores": normalized_scores}
         await self.redis_service.publish(NORMALIZED_SCORE_CHANNEL, message)
 
-        # Process weights for blockchain
-        # reads the subnet's weight limits from the chain
-        processed_uids, processed_weights = await self.run_chain_read(
-            functools.partial(
-                process_weights_for_netuid,
-                uids=uids,
-                weights=weights,
-                netuid=self.netuid,
-                subtensor=self.subtensor,
-                metagraph=metagraph,
+        # Process weights for blockchain: reads the subnet's weight limits from the chain. The client is read inside
+        # the chain read, since a redial running in a thread leaves none until it connects
+        def process_weights():
+            return process_weights_for_netuid(
+                uids=uids, weights=weights, netuid=self.netuid, subtensor=self.subtensor, metagraph=metagraph
             )
-        )
+
+        processed_uids, processed_weights = await self.run_chain_read(process_weights)
 
         logger.info(
             _m(
@@ -1122,9 +1117,9 @@ class SubtensorClient:
         backoff = SUBTENSOR_BACKOFF_INITIAL
         while True:
             try:
-                async with self._pause_chain_reads_in_thread():
-                    self._return_to_first_endpoint()
-                    self.set_subtensor()
+                # the dial blocks on the endpoint: on the loop, a stalled proxy froze the connector's pings and lead
+                # renewal for 64 s and it lost its lead (21 Dec), so it runs as a chain read
+                await self.run_chain_read(self._redial)
 
                 if SubtensorClient._subtensor is None:
                     raise RuntimeError("subtensor is not initialized")
@@ -1157,8 +1152,7 @@ class SubtensorClient:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, SUBTENSOR_BACKOFF_MAX)
             except Exception as e:
-                async with self._pause_chain_reads_in_thread():
-                    self._switch_endpoint_after_read_failure(e)
+                await self.run_chain_read(self._switch_endpoint_after_read_failure, e)
                 logger.error(
                     _m(
                         "[_warm_up_subtensor] Failed to connect into subtensor",
