@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
@@ -21,8 +22,10 @@ REGISTRY = "telemetry:verified-hosts"
 READER = "liumd-telemetry-reader"
 REGISTRY_TTL_SECONDS = 3600
 LATEST_REPORT = "telemetry:latest:"
-# three missed reports: after that the readings are unknown, not old
-LATEST_REPORT_TTL_SECONDS = 90
+# keeps the last readings of a silent executor; how old they are is measured_at_ms, not the presence of the key
+LATEST_REPORT_TTL_SECONDS = 3600
+# three missed reports
+FRESH_REPORT_SECONDS = 90
 
 
 class VerifiedHost(NamedTuple):
@@ -77,6 +80,11 @@ def verified_bindings(
     return bindings
 
 
+def count_fresh_reports(reports: list[bytes | None]) -> int:
+    oldest_fresh_ms = (time.time() - FRESH_REPORT_SECONDS) * 1000
+    return sum(Report.model_validate_json(report).measured_at_ms >= oldest_fresh_ms for report in reports if report)
+
+
 def latest_report_key(executor: UUID | str) -> str:
     return f"{LATEST_REPORT}{executor}"
 
@@ -112,8 +120,9 @@ class TelemetryRegistry:
                 logger.info("Published %d verified telemetry keys", len(bindings))
                 if bindings:
                     executors = [binding.split(" ", 1)[0] for binding in bindings.values()]
-                    reporting = await self.redis.exists(*map(latest_report_key, executors))
-                    logger.info("%d of %d verified executors have a fresh report", reporting, len(executors))
+                    reports = await self.redis.mget(map(latest_report_key, executors))
+                    fresh = await asyncio.to_thread(count_fresh_reports, reports)
+                    logger.info("%d of %d verified executors have a fresh report", fresh, len(executors))
         except Exception as error:
             logger.error("Telemetry registry update failed (%s)", type(error).__name__)
 
@@ -132,6 +141,6 @@ class TelemetryRegistry:
         await self.redis.set(latest_report_key(executor), report, ex=LATEST_REPORT_TTL_SECONDS)
 
     async def get_latest_report(self, executor: UUID) -> Report | None:
-        # None when the executor sent nothing for LATEST_REPORT_TTL_SECONDS
+        # can be up to LATEST_REPORT_TTL_SECONDS old: the caller judges measured_at_ms
         report = await self.redis.get(latest_report_key(executor))
         return Report.model_validate_json(report) if report else None

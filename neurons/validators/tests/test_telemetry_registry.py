@@ -186,15 +186,20 @@ async def test_receiver_saves_the_latest_report_and_cannot_touch_other_keys(redi
         await validator.publish(wave, TEST_ACL_HASH)
         assert await validator.get_latest_report(executor) is None
 
-        await receiver.save_latest_report(executor, report(1))
-        await receiver.save_latest_report(executor, report(2))
+        now = time.time_ns() // 1_000_000
+        await receiver.save_latest_report(executor, report(now - 91_000))
+        caplog.clear()
         await validator.publish(wave, TEST_ACL_HASH)
+        assert "0 of 1 verified executors have a fresh report" in caplog.text
+        assert (await validator.get_latest_report(executor)).measured_at_ms == now - 91_000
+
+        await receiver.save_latest_report(executor, report(now))
+        await validator.publish(wave, TEST_ACL_HASH)
+        assert "1 of 1 verified executors have a fresh report" in caplog.text
 
         latest = await validator.get_latest_report(executor)
-        assert latest.measured_at_ms == 2 and latest.observation.ram_available_bytes == 2048
-        assert 85 < await writer.ttl(latest_report_key(executor)) <= 90
-        assert "0 of 1 verified executors have a fresh report" in caplog.text
-        assert "1 of 1 verified executors have a fresh report" in caplog.text
+        assert latest.measured_at_ms == now and latest.observation.ram_available_bytes == 2048
+        assert 3595 < await writer.ttl(latest_report_key(executor)) <= 3600
         for forbidden in (REGISTRY, "another-key"):
             with pytest.raises(NoPermissionError):
                 await reader.set(forbidden, "value")
