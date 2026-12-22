@@ -513,7 +513,10 @@ async def start_storage_operation(
             )
             await ssh_client.run(f"rm -rf -- {shlex.quote(stage_dir)}", check=False)
             return files
-        if launched.exit_status != 0:
+        if launched.exit_status is None:
+            # unknown, not failed: the wrapper may be running, and the backend drops its result after a FAILED report
+            logger.warning("Storage operation %s: the launch's exit status never arrived", operation_id)
+        elif launched.exit_status != 0:
             raise StorageOperationLaunchError(f"storage launch failed on the executor (exit {launched.exit_status})")
         return files
     except Exception as error:

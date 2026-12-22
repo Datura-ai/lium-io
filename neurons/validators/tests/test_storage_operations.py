@@ -5,6 +5,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -757,7 +758,8 @@ def test_a_bootstrap_wait_on_a_cancelled_operation_ends_cancelled_not_failed(
 
 
 def _lock_is_free(node: Path) -> bool:
-    return subprocess.run(["flock", "-n", str(node / f"{OPERATION_ID}.lock"), "true"]).returncode == 0
+    # -w: the wrapper removes its pid file a moment before it exits and frees the lock
+    return subprocess.run(["flock", "-w", "2", str(node / f"{OPERATION_ID}.lock"), "true"]).returncode == 0
 
 
 def test_a_second_launch_refuses_while_the_first_runs_even_from_a_dispatcher_that_lost_sight_of_it(
@@ -815,7 +817,10 @@ def test_a_launch_that_finds_the_state_changed_under_a_free_lock_stands_down_wit
     assert _lock_is_free(node)
 
 
-def test_a_launch_whose_exit_status_never_arrives_leaves_the_started_run_its_staging(node: Path) -> None:
+@pytest.mark.parametrize("connection_lost", [False, True])
+def test_a_launch_whose_exit_status_never_arrives_leaves_the_started_run_its_staging(
+    node: Path, connection_lost: bool
+) -> None:
     import asyncio as aio
 
     release = node / "release"
@@ -824,14 +829,18 @@ def test_a_launch_whose_exit_status_never_arrives_leaves_the_started_run_its_sta
     async def run(command: str, check: bool = False, input: str | None = None) -> SimpleNamespace:
         result = await _run_locally(command, check, input)
         if "IFS= read -r S" in command:
-            return SimpleNamespace(exit_status=None, stdout="", stderr="")  # the connection closed first
+            if connection_lost:
+                raise ConnectionError("connection lost")
+            return SimpleNamespace(exit_status=None, stdout="", stderr="")  # the channel closed first
         return result
 
-    with pytest.raises(storage_operations.StorageOperationLaunchError):
-        aio.run(storage_operations.start_storage_operation(
+    files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+    # an unknown status is not a failure: only the lost connection raises and is reported
+    with pytest.raises(ConnectionError) if connection_lost else nullcontext():
+        assert files == aio.run(storage_operations.start_storage_operation(
             _node_client(run), sys.executable, OPERATION_ID, {"engine": "restic"}, retain_terminal_artifacts=False
         ))
-    files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+    assert storage_operations.report_launch_failure.await_count == connection_lost
     _wait_for(Path(str(files.pid)))
     assert len(_staged(node)) == 1 and not _lock_is_free(node)
     release.touch()
