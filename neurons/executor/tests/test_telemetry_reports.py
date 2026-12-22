@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 
 import pytest
 
@@ -53,12 +54,16 @@ def test_a_report_without_a_receipt_raises(fake_liumd):
         asyncio.run(telemetry_reports.send_report("https://lium.io"))
 
 
-def test_a_hung_liumd_is_killed(fake_liumd, monkeypatch):
-    fake_liumd("exec sleep 30")
-    monkeypatch.setattr(telemetry_reports, "SEND_TIMEOUT_SECONDS", 0.2)
+def test_a_hung_liumd_is_killed(fake_liumd, monkeypatch, tmp_path):
+    pid_file = tmp_path / "pid"
+    fake_liumd(f"echo $$ > {pid_file}; exec sleep 30")
+    monkeypatch.setattr(telemetry_reports, "SEND_TIMEOUT_SECONDS", 1)
 
     with pytest.raises(TimeoutError):
-        asyncio.run(asyncio.wait_for(telemetry_reports.send_report("https://lium.io"), timeout=5))
+        asyncio.run(telemetry_reports.send_report("https://lium.io"))
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
 
 
 @pytest.mark.parametrize(
