@@ -18,6 +18,7 @@ from services.heartbeat_service import run_node_heartbeat
 from services.pod_ssh_recovery_service import start_pod_ssh_recovery_watcher
 from services.rental_egress_service import start_rental_egress_rules
 from services.ssh_service import run_ssh_sources_refresh, run_uploaded_key_purge
+from services.telemetry_reports import run_telemetry_reports
 from services.validator_trust_service import run_validator_trust_refresh, validator_trust
 
 # Set up logging
@@ -48,6 +49,7 @@ async def lifespan(app: FastAPI):
     # DAH-3394: ssh keys the validator uploaded and never removed expire (EXECUTOR_UPLOADED_KEY_TTL_S)
     key_purge_task = asyncio.create_task(run_uploaded_key_purge())
     heartbeat_task = asyncio.create_task(run_node_heartbeat())
+    telemetry_reports_task = asyncio.create_task(run_telemetry_reports())
     # DAH-4631: the signed list uploads are pinned to, fetched off the upload path
     ssh_sources_task = asyncio.create_task(run_ssh_sources_refresh())
     # DAH-6590: the validator named in the subnet owner's signed message, loaded before the first request
@@ -64,6 +66,7 @@ async def lifespan(app: FastAPI):
             ("cache template pre-pull", prefetch_task),
             ("uploaded ssh key purge", key_purge_task),
             ("node heartbeat", heartbeat_task),
+            ("telemetry reports", telemetry_reports_task),
             ("ssh sources refresh", ssh_sources_task),
             ("validator trust refresh", validator_trust_task),
         ):
