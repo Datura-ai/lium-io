@@ -14054,6 +14054,7 @@ class DockerService:
                 if use_encrypted_volume and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in run_spec.environment):
                     start = " ".join((run_spec.entrypoint or "", *run_spec.command))
                     if wait := _start_after_mount(local_volume_path, start):
+                        current_step = "encrypted_volume_image_inspect"
                         entrypoint = (run_spec.entrypoint,) if run_spec.entrypoint else (
                             await docker_client.image_default_command(image=payload.docker_image)
                         )[0]

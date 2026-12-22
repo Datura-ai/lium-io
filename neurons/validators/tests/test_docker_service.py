@@ -9786,23 +9786,24 @@ def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("startup_commands", "entrypoint", "environment", "wrapped"),
+    ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error"),
     [
-        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",)),
-        ("/root/app/launch.sh", "bash", {}, ("bash",)),
-        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None),
-        ("bash /opt/launch.sh", None, {}, None),
+        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None),
+        ("/root/app/launch.sh", "bash", {}, ("bash",), None),
+        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None, None),
+        ("bash /opt/launch.sh", None, {}, None, None),
+        ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed")),
     ],
 )
 async def test_create_container_holds_only_a_start_command_on_the_encrypted_volume(
-    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped
+    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error
 ):
     monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
     monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
     client = docker_service.rental_docker_client_factory.client
-    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)))
+    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)), side_effect=inspect_error)
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
         executor_id=str(uuid4()),
@@ -9836,13 +9837,16 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
         ssh_host_key=FAKE_SSH_HOST_KEY,
     )
 
-    await docker_service.create_container(
+    result = await docker_service.create_container(
         payload=payload,
         executor_info=executor_info,
         keypair=Mock(ss58_address="validator-hotkey"),
         private_key="encrypted",
     )
 
+    if inspect_error:  # its own step: under the step before it, the node was blamed for its GPU settings
+        assert result.failure_step == "encrypted_volume_image_inspect"
+        return
     run_spec = client.run_specs[-1]
     assert run_spec.command == tuple(startup_commands.split())
     if wrapped is None:
