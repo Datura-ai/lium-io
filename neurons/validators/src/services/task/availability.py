@@ -92,6 +92,8 @@ class AvailabilityErrorCode(StrEnum):
     SYSBOX_BELOW_MINIMUM_VERSION = "SYSBOX_BELOW_MINIMUM_VERSION"
     # a confirmed outbound outage from a container on the node's own rental network (ContainerOutboundCheck)
     NO_OUTBOUND_INTERNET = "NO_OUTBOUND_INTERNET"
+    # two idle write tests in a row under the disk minimum (IdleDiskWriteCheck)
+    IDLE_DISK_WRITE_SLOW = "IDLE_DISK_WRITE_SLOW"
 
 
 # Faults the node itself proved: never a sign of our own outage, and never silenced with one.
@@ -114,6 +116,8 @@ NODE_GPU_FAULT_CODES = frozenset(
         AvailabilityErrorCode.HOST_IP_FORWARD_DISABLED,
         # the Sysbox version the node itself reported
         AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION,
+        # written and timed on the node itself
+        AvailabilityErrorCode.IDLE_DISK_WRITE_SLOW,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe
         AvailabilityErrorCode.VERIFICATION_FAILED,
     }

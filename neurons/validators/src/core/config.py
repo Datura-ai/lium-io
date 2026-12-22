@@ -736,11 +736,11 @@ class Settings(BaseSettings):
 
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
     # once a day per node (skipped while the docker root disk already moves DISK_BUSY_MB_PER_S) and logs
-    # IDLE_DISK_WRITE with a shadow verdict against DISK_MIN_MB_PER_S. Logged only; ENFORCE_ENABLED is read by nothing
-    # yet (the follow-up zeroes the score on a slow disk).
+    # IDLE_DISK_WRITE with a verdict against DISK_MIN_MB_PER_S. With ENFORCE_ENABLED two slow readings in a row, an hour
+    # apart, hide the node from new rentals until a reading passes.
     IDLE_DISK_WRITE_CHECK_ENABLED: bool = Field(env="IDLE_DISK_WRITE_CHECK_ENABLED", default=True)
     IDLE_DISK_WRITE_ENFORCE_ENABLED: bool = Field(
-        env="IDLE_DISK_WRITE_ENFORCE_ENABLED", default=False
+        env="IDLE_DISK_WRITE_ENFORCE_ENABLED", default=True
     )
     # a node running a filler is busy from this rate of sectors read plus written on the docker root disks: a filler
     # moving less than DISK_BUSY_MB_PER_S would otherwise share the disk with the probe and lower the reading

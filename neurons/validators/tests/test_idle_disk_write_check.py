@@ -95,9 +95,10 @@ class Clock:
 
 
 @contextmanager
-def flags(enabled=True):
+def flags(enabled=True, enforce=True):
     fake = SimpleNamespace(
         IDLE_DISK_WRITE_CHECK_ENABLED=enabled,
+        IDLE_DISK_WRITE_ENFORCE_ENABLED=enforce,
         RENTED_THROUGHPUT_DISK_MIN_MB_PER_S=50.0,
         RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S=200.0,
         IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S=5.0,
@@ -132,14 +133,52 @@ def writes(runner) -> int:
 
 
 @pytest.mark.parametrize(("mb_per_s", "verdict"), [(12.8, "fail"), (400, "pass")])
-async def test_logs_the_write_speed_card_and_provider_and_always_passes(caplog, mb_per_s, verdict):
+async def test_logs_the_write_speed_card_and_provider_and_one_reading_passes(caplog, mb_per_s, verdict):
     with flags() as clock, caplog.at_level("INFO"):
         ctx, runner, _ = make_ctx(clock, IDLE, write(mb_per_s))
         res = await IdleDiskWriteCheck().run(ctx)
     assert res.passed and not IdleDiskWriteCheck.fatal and writes(runner) == 1
     extra = next(r for r in caplog.records if r.getMessage() == "IDLE_DISK_WRITE").msg.extra
     assert extra["shadow_verdict"] == verdict and extra["mb_per_s"] == pytest.approx(mb_per_s, rel=0.01)
-    assert extra["gpu_model"] == "NVIDIA B200" and extra["miner_hotkey"] == "miner-hotkey" and not extra["enforced"]
+    assert extra["gpu_model"] == "NVIDIA B200" and extra["miner_hotkey"] == "miner-hotkey" and extra["enforced"]
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+async def test_the_second_slow_reading_an_hour_later_hides_the_node_until_one_passes(enforce):
+    with flags(enforce=enforce) as clock:
+        ctx, runner, _ = make_ctx(clock, IDLE, write(13))
+        assert (await IdleDiskWriteCheck().run(ctx)).passed
+        clock.now += module.SLOW_RETRY_SECONDS - 1
+        assert (await IdleDiskWriteCheck().run(ctx)).passed and writes(runner) == 1
+
+        clock.now += 1
+        runner.answers = [IDLE, write(13)]
+        slow = await IdleDiskWriteCheck().run(ctx)
+        assert writes(runner) == 2
+        clock.now += 900  # not due: the last reading still holds
+        held = await IdleDiskWriteCheck().run(ctx)
+        assert writes(runner) == 2
+        for res in (slow, held):
+            assert res.passed != enforce and res.event.is_availability_error == enforce
+            assert not res.fatal and res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(13, rel=0.01)
+
+        clock.now += module.SLOW_RETRY_SECONDS
+        runner.answers = [IDLE, write(400)]
+        res = await IdleDiskWriteCheck().run(ctx)
+        assert writes(runner) == 3 and res.passed and not res.event.is_availability_error
+        clock.now += module.SLOW_RETRY_SECONDS
+        await IdleDiskWriteCheck().run(ctx)
+        assert writes(runner) == 3  # back to once a day
+
+
+async def test_a_fast_reading_between_two_slow_ones_starts_the_count_again():
+    with flags() as clock:
+        ctx, runner, _ = make_ctx(clock)
+        for mb_per_s, wait in ((13, 3600), (400, 86400), (13, 3600)):
+            runner.answers = [IDLE, write(mb_per_s)]
+            assert (await IdleDiskWriteCheck().run(ctx)).passed
+            clock.now += wait
+    assert writes(runner) == 3
 
 
 async def test_measures_a_filler_node_but_not_while_its_docker_root_disk_is_busy():
