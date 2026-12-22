@@ -1347,11 +1347,11 @@ def _service_on(host, redis, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_pearl_on_a_gpu_without_a_power_limit_runs_under_a_clock_lock_its_delete_resets(monkeypatch):
-    host, redis = FakeHost(), FakeRedis()
+    host, redis = FakeHost(supported="[N/A]\n"), FakeRedis()  # a GB10 lists no supported clocks
 
     await _service_on(host, redis, monkeypatch)._lock_clocks_of_uncapped_filler_gpus(None, _filler_payload())
 
-    assert [c for c in host.commands if " -lgc " in c] == [f"nvidia-smi -i {U[0]} -lgc 0,1800"]
+    assert [c for c in host.commands if " -lgc " in c] == [f"nvidia-smi -i {U[0]} -lgc 300,1800"]
     assert await reset_pod_clock_locks(host, redis, "run1", "hk", "ex") == 1
     assert _reset_uuids(host.commands[-1]) == [U[0]] and redis.store == {}
 
@@ -1391,7 +1391,7 @@ async def test_a_running_fillers_lock_is_kept_and_set_again_once_a_reboot_droppe
     redis, host = FakeRedis(), FakeHost()
     key = f"gpu_clock_lock:{U[0]}"
     redis.store[key] = record = json.dumps(
-        {"pod_id": "run1", "miner_hotkey": "hk", "executor_id": "ex", "locked_at": 0, "min_mhz": 0, "max_mhz": 1800}
+        {"pod_id": "run1", "miner_hotkey": "hk", "executor_id": "ex", "locked_at": 0, "min_mhz": 300, "max_mhz": 1800}
     )
 
     def ctx():
@@ -1403,7 +1403,7 @@ async def test_a_running_fillers_lock_is_kept_and_set_again_once_a_reboot_droppe
         )
 
     assert (await GpuClockLockCheck().run(ctx())).passed
-    assert (f"nvidia-smi -i {U[0]} -lgc 0,1800" in host.commands) is relocked
+    assert (f"nvidia-smi -i {U[0]} -lgc 300,1800" in host.commands) is relocked
     assert not any("-rgc" in c for c in host.commands) and redis.store[key] == record
 
 
@@ -1411,7 +1411,7 @@ async def test_a_running_fillers_lock_is_kept_and_set_again_once_a_reboot_droppe
 async def test_a_relock_that_meets_a_customers_create_is_reset_again():
     host, redis = FakeHost(), FakeRedis()
     key = f"gpu_clock_lock:{U[0]}"
-    redis.store[key] = raw = json.dumps({"pod_id": "run1", "executor_id": "ex", "min_mhz": 0, "max_mhz": 1800})
+    redis.store[key] = raw = json.dumps({"pod_id": "run1", "executor_id": "ex", "min_mhz": 300, "max_mhz": 1800})
     run = host.run
 
     async def customer_create_drops_the_record(cmd, **kw):

@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 CLOCK_LOCK_KEY_PREFIX = "gpu_clock_lock:"
 # DAH-8763: the graphics clocks of a PEARL filler's GPU without a settable power limit (GB10). Measured on prod GB10s:
 # 81-91 C at the default clock, 69-77 C at 1770-1795 MHz with 86 % of the hashrate.
-FILLER_CLOCK_RANGE_MHZ = (0, 1800)
+FILLER_CLOCK_RANGE_MHZ = (300, 1800)
 # each nvidia-smi of a reset (-rgc, -rac, -rmc) is killed on the host past this, so every GPU answers in time
 PER_RESET_TIMEOUT_SECONDS = 15
 _APP_MEM_FLAGS = ("-rac", "-rmc")
