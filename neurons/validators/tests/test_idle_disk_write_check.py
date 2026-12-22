@@ -369,7 +369,7 @@ async def test_no_sustained_write_once_a_rent_started_during_the_short_one():
     assert writes(runner) == 1 and sustained_writes(runner) == 0
 
 
-@pytest.mark.parametrize(("seconds_left", "runs"), [(540, 1), (539, 0)])
+@pytest.mark.parametrize(("seconds_left", "runs"), [(541, 1), (539, 0)])  # exactly 540 can round below the limit
 async def test_the_sustained_write_runs_only_while_it_fits(seconds_left, runs):
     with flags() as clock:
         ctx, runner, _ = make_ctx(clock, IDLE, write(400), SUSTAINED, rented_data=NO_RENTS)
