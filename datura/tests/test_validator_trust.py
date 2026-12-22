@@ -38,7 +38,7 @@ def _override(tmp_path, monkeypatch, name, text):
 
 
 def test_override_trust_release_build_staging_owner_and_plain_non_prod(tmp_path, monkeypatch):
-    assert override_trust("no_such_override_module_6670") == {}   # release build: unchanged
+    assert override_trust("no_such_override_module_6670") == {"read_chain": False}   # release build: no chain read
     _override(tmp_path, monkeypatch, "plain_override_6670", '_VALIDATOR_HOTKEY_SS58 = "x"\n')
     assert override_trust("plain_override_6670") == {"enabled": False}   # non-prod without an owner: as before
     staging, validator = Keypair.create_from_uri("//StagingOwner6670"), Keypair.create_from_uri("//StagingValidator6670")
