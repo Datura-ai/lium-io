@@ -49,8 +49,8 @@ renter's card can go next). A fault that rests only on detail rows cut short by 
 while the driver's count still covers the rental and the anchor, or on an anchored UUID missing from a
 scrape that lists another card twice while its rows still cover every card (`confirm_first`), posts from
 its second consecutive cycle instead. The first clean cycle after an incident the backend recorded or
-never answered posts `state=recovered` (after the unanswered fault, when there is one) and deletes the mark once the backend answered with a delivery
-that needs no retry; a fault after a posted recovery starts a new incident that still owes the recovery
+never answered posts `state=recovered` (after the unanswered fault, when there is one) and deletes the
+mark once the backend answered with a delivery that needs no retry; a fault after a posted recovery starts a new incident that still owes the recovery
 the backend did not acknowledge. A mark nothing was posted
 for is deleted without a post. A backend that is down or older (404) is no answer: the next cycle asks
 again. A dry run judges and logs only: it

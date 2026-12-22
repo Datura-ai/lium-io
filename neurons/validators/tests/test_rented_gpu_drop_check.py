@@ -1050,7 +1050,9 @@ async def test_a_fault_never_answered_is_delivered_before_the_recovery(context_f
         ("fault", times[0], times[0]),
         ("recovered", times[0], times[1]),
     ]
-    assert sent[0] == sent[1] == sent[2]
+    # gpu_details is always the cards the node lists now
+    facts = [{k: v for k, v in kwargs.items() if k != "gpu_details"} for kwargs in sent[:3]]
+    assert facts[0] == facts[1] == facts[2]
 
 
 @pytest.mark.asyncio
