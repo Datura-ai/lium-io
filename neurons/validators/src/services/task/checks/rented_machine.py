@@ -1280,14 +1280,15 @@ async def _recover_parked_pod_container(
     # name_free: nothing under <name>; by default what name-read diagnostics say
     if not ctx.executor_ssh_private_key:
         return False
-    stopped_by_recovery = False
+    start_stopped = False
     if not (diagnostics.get("container_missing") is True if name_free is None else name_free):
         # a stopped <name> is started only when a recovery of ours stopped it (an unremountable pod)
         # or renamed it back and lost the answer, or when the host rebooted since it stopped;
         # any other stopped pod stays as it is
         with contextlib.suppress(Exception):
-            stopped_by_recovery = await ctx.services.redis.get(f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}") is not None
-        if not stopped_by_recovery and not await _left_stopped_by_a_host_reboot(ctx, diagnostics):
+            start_stopped = await ctx.services.redis.get(f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}") is not None
+        start_stopped = start_stopped or await _left_stopped_by_a_host_reboot(ctx, diagnostics)
+        if not start_stopped:
             return False
     # out of the cycle's time: a recovery outliving the task drops its verdict
     budget = task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS - _PARKED_RECOVERY_CLEANUP_RESERVE_SEC
@@ -1307,7 +1308,7 @@ async def _recover_parked_pod_container(
                     pod_id=pod_id,
                     local_volume_path=local_volume_path,
                     default_extra=ctx.default_extra,
-                    start_stopped=True,  # with no <name> at all it changes nothing
+                    start_stopped=start_stopped,
                     recorded_id=recorded_id,
                 )
         except TimeoutError as exc:  # before OSError: a missed deadline is not a dead transport

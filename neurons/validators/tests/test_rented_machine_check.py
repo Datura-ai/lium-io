@@ -1353,6 +1353,7 @@ async def test_tenant_enforcement_renames_back_a_stranded_parked_container(
         assert result.updates["default_extra"]["recovered_pods"] == ["pod_pod-1"]
         kwargs = docker.recover_parked_pod_container.await_args.kwargs
         assert (kwargs["container_name"], kwargs["local_volume_path"]) == ("pod_pod-1", "/workspace")
+        assert kwargs["start_stopped"] is False  # a stopped pod that takes the name back meanwhile stays stopped
         lock.release.assert_awaited_once()
 
 
