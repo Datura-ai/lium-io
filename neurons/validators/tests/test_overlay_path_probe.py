@@ -8,6 +8,7 @@ from services import overlay_path_probe
 from services.const import LIUM_INFRA_CONTAINER_PREFIXES
 from services.docker_service import DockerService
 from services.overlay_path_probe import OverlayPath
+from services.redis_service import create_started_at_key
 
 from tests.test_roce_link_probe_rounds import roce_host
 
@@ -36,20 +37,44 @@ class FakeSSH:
         return SimpleNamespace(stdout="", stderr="", exit_status=0)
 
 
+class FakeCreateLock:
+    def __init__(self, redis: "FakeRedis", executor_id: str):
+        self.redis = redis
+        self.executor_id = executor_id
+
+    async def acquire(self, blocking: bool) -> bool:
+        assert not blocking
+        if self.executor_id in self.redis.locked:
+            return False
+        self.redis.locked.add(self.executor_id)
+        return True
+
+    async def release(self) -> None:
+        self.redis.locked.remove(self.executor_id)
+
+
 class FakeRedis:
-    def __init__(self, *renting: str):
+    def __init__(self, renting: str = "", just_rented: str = "", locked: str = ""):
         self.renting = renting
+        self.just_rented = just_rented
+        self.locked = {locked} - {""}
+
+    def executor_create_lock(self, executor_id: str, ttl_seconds: float) -> FakeCreateLock:
+        return FakeCreateLock(self, executor_id)
 
     async def renting_in_progress(self, miner_hotkey: str, executor_id: str) -> bool:
-        return executor_id in self.renting
+        return executor_id == self.renting
+
+    async def get(self, key: str) -> bytes | None:
+        return b"1.0" if key == create_started_at_key("miner", self.just_rented) else None
 
 
-def _probe(monkeypatch, server: FakeSSH, client: FakeSSH, redis: FakeRedis = FakeRedis()) -> OverlayPath:
+def _probe(monkeypatch, server: FakeSSH, client: FakeSSH, redis: FakeRedis | None = None) -> OverlayPath:
     connections = {"a": server, "b": client}
     monkeypatch.setattr(overlay_path_probe, "_connected", lambda info, pkey: connections[info.uuid])
     return asyncio.run(
         overlay_path_probe._probe_pair(
-            roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2"), "10.0.1.1", None, redis, "miner"
+            roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2"), "10.0.1.1", None, redis or FakeRedis(), "miner"
         )
     )
 
@@ -93,16 +118,44 @@ def test_a_held_overlay_port_is_left_alone(monkeypatch, busy_side):
     assert _container_starts(server) == _container_starts(client) == 0
 
 
-@pytest.mark.parametrize("renting, server_starts", [("a", 0), ("b", 1)])
-def test_no_container_starts_on_a_host_that_is_being_rented(monkeypatch, renting, server_starts):
+@pytest.mark.parametrize("taken_by", ["renting", "just_rented", "locked"])
+@pytest.mark.parametrize("host, server_starts", [("a", 0), ("b", 1)])
+def test_no_container_starts_on_a_host_that_a_renter_took(monkeypatch, taken_by, host, server_starts):
     server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
 
-    path = _probe(monkeypatch, server, client, FakeRedis(renting))
+    path = _probe(monkeypatch, server, client, FakeRedis(**{taken_by: host}))
 
     assert path.replies is None
     assert _container_starts(server) == server_starts and _container_starts(client) == 0
     if server_starts:
         assert server.commands[-1] == overlay_path_probe.REMOVE_CONTAINER
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_container_starts_only_under_the_create_lock_of_its_host(monkeypatch, fails):
+    redis = FakeRedis()
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+    held_at_start: list[set[str]] = []
+    for ssh in (server, client):
+        run = ssh.run
+
+        async def watched(command, check, timeout, run=run):
+            if " run --rm " in command:
+                held_at_start.append(set(redis.locked))
+                if fails:
+                    raise OSError("connection lost")
+            return await run(command, check, timeout)
+
+        ssh.run = watched
+
+    if fails:
+        with pytest.raises(OSError):
+            _probe(monkeypatch, server, client, redis)
+    else:
+        _probe(monkeypatch, server, client, redis)
+
+    assert held_at_start == ([{"a"}] if fails else [{"a"}, {"b"}])
+    assert redis.locked == set()
 
 
 @pytest.mark.asyncio

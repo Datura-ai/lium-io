@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from core.utils import _m, get_extra_info
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT
 from services.const import PROBE_CONTAINER_NAME
-from services.redis_service import RedisService
+from services.redis_service import RedisService, create_started_at_key
 from services.roce_link_probe import (
     PROBE_CONCURRENT_PAIRS,
     PROBE_IMAGE,
@@ -42,6 +42,8 @@ OVERLAY_PROBE_ROUNDS = 2
 DATAGRAMS = 5
 CONTAINER_LIFETIME_SECONDS = 15
 COMMAND_TIMEOUT_SECONDS = 20
+# The longest a renter's create waits if the lock is never released.
+CREATE_LOCK_TTL_SECONDS = COMMAND_TIMEOUT_SECONDS + 10
 
 _ECHO_SERVER = f"""
 import socket
@@ -108,13 +110,31 @@ async def _overlay_port_state(ssh: asyncssh.SSHClientConnection) -> str:
     return str(completed.stdout or "").strip() or "unknown"
 
 
+async def _taken_by_a_renter(redis_service: RedisService, miner_hotkey: str, executor_uuid: str) -> bool:
+    """A create that runs now, or one that began in the last 15 minutes: its pod is not in this cycle's rented list."""
+    return (
+        await redis_service.renting_in_progress(miner_hotkey, executor_uuid)
+        or await redis_service.get(create_started_at_key(miner_hotkey, executor_uuid)) is not None
+    )
+
+
 async def _start(
     ssh: asyncssh.SSHClientConnection, executor_uuid: str, command: str, redis_service: RedisService, miner_hotkey: str
 ) -> asyncssh.SSHCompletedProcess | None:
-    """Run a probe container, unless a rent of the host has begun: a cluster pod needs the same port."""
-    if await redis_service.renting_in_progress(miner_hotkey, executor_uuid):
+    """Run a probe container, unless a renter took the host: a cluster pod needs the same port.
+
+    A renter's create holds the same lock, so none can begin between the check and the start. One that waited
+    for the lock removes the probe container itself.
+    """
+    lock = redis_service.executor_create_lock(executor_uuid, ttl_seconds=CREATE_LOCK_TTL_SECONDS)
+    if not await lock.acquire(blocking=False):
         return None
-    return await ssh.run(f"{REMOVE_CONTAINER}; {command}", check=False, timeout=COMMAND_TIMEOUT_SECONDS)
+    try:
+        if await _taken_by_a_renter(redis_service, miner_hotkey, executor_uuid):
+            return None
+        return await ssh.run(f"{REMOVE_CONTAINER}; {command}", check=False, timeout=COMMAND_TIMEOUT_SECONDS)
+    finally:
+        await lock.release()
 
 
 async def _probe_pair(
