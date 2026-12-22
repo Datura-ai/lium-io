@@ -28,7 +28,6 @@ from ..messages import RentedThroughputMessages as Msg
 from ..messages import render_message, rented_throughput_remediation
 from ..pipeline import CheckResult, Context
 from ..runner import SSHCommandResult
-from .container_download_speed import _REDIS_PREFIX as _IDLE_REDIS_PREFIX
 from .container_download_speed import (
     _TIMEOUT_EXITS,
     _UPLOAD_NAMES,
@@ -42,8 +41,8 @@ from .container_download_speed import (
     parse_download_speed,
     parse_path,
     path_seconds,
+    record_download,
 )
-from .container_download_speed import _State as _IdleState
 from .rented_gpu_drop import POD_STATUS_RUNNING
 from .task_time import task_seconds_left
 
@@ -90,10 +89,6 @@ BUSY_WINDOW_SECONDS = 2
 DISK_MARKER = "lium_disk"
 SNAP_MARKER = "lium_tp"
 _REDIS_PREFIX = "rented_throughput"
-# DAH-7387: the node's last slow download inside a container, sent in the specs for the listing
-SPECS_KEY = "container_download_mbps"
-# a fetch this long is mostly transfer; in a shorter one the lookup and the connection setup make a fast node read slow
-SLOW_DOWNLOAD_SECONDS = 5
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
 # renamed from "disk_failures" (still read once), so a revert starts the disk streak at zero
 _DISK_STREAK_FIELD = "disk_strikes"
@@ -501,38 +496,6 @@ class _State:
             return None
 
 
-def _best_download(endpoints: list[dict[str, Any]]) -> tuple[float, float] | None:
-    """(Mbps, seconds) of a reading's fastest download, None when it has none."""
-    downloads = [
-        (r["mbps"], r["seconds"]) for r in endpoints if r["endpoint"] not in _UPLOAD_NAMES and r["mbps"] is not None
-    ]
-    return max(downloads, default=None)
-
-
-async def slow_download_mbps(ctx: Context) -> float | None:
-    """The best download of the node's newest usable reading, idle or rented, when it is slow; None when it is not.
-    Traffic beside a download can only lower it: a fast rented reading always counts, a slow one only when the link
-    was otherwise quiet."""
-    try:
-        idle_raw = await ctx.services.redis.get(f"{_IDLE_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}")
-        rented_raw = await ctx.services.redis.get(f"{_REDIS_PREFIX}:{ctx.executor.uuid}")
-    except Exception:
-        return None
-    readings = []
-    idle, rented = _IdleState.from_raw(idle_raw), _State.from_raw(rented_raw)
-    if idle is not None and (best := _best_download([asdict(r) for r in idle.readings])):
-        readings.append((idle.at, best))
-    # as for the verdict, a default-bridge reading beside a rental says nothing about the renter's path
-    endpoints = (rented.reading.get("endpoints") or []) if rented is not None else []
-    if best := _best_download([r for r in endpoints if r.get("network") == RENTAL_NETWORK_NAME]):
-        if best[1] < SLOW_DOWNLOAD_SECONDS or rented.reading.get("link_quiet"):
-            readings.append((rented.at, best))
-    if not readings:
-        return None
-    _, (mbps, seconds) = max(readings)
-    return round(mbps, 1) if seconds >= SLOW_DOWNLOAD_SECONDS else None
-
-
 class RentedThroughputCheck:
     """What a renter's pod gets from the network and the disk on a rented node (a renter saw 0.7-2 MB/s downloads
     and a crawling disk on a node listed at ~3 Gbps). ContainerDownloadSpeedCheck measures idle nodes only, so a
@@ -574,14 +537,6 @@ class RentedThroughputCheck:
     fatal = False
 
     async def run(self, ctx: Context) -> CheckResult:
-        result = await self._check(ctx)
-        # every cycle, idle and filler nodes too (the backend keeps only the latest specs), and here because the idle
-        # check has run and a rented node's cycle ends soon after
-        specs = {**ctx.state.specs, SPECS_KEY: await slow_download_mbps(ctx)}
-        result.updates = {**result.updates, "state": replace(ctx.state, specs=specs)}
-        return result
-
-    async def _check(self, ctx: Context) -> CheckResult:
         if not settings.RENTED_THROUGHPUT_CHECK_ENABLED:
             return self._skipped(ctx, "RENTED_THROUGHPUT_CHECK_ENABLED is off")
         rented_data = ctx.state.rented_data
@@ -745,6 +700,15 @@ class RentedThroughputCheck:
         # a bridge fallback (rentals network not inspectable) did not measure the renter's path
         off_rentals = not endpoints or any(r.network != RENTAL_NETWORK_NAME for r in endpoints)
         net_unsure = net_busy or net_mbps is None or off_rentals
+        # DAH-7387: quiet = nothing else is known to have used the link, so a slow download is the link's own speed
+        record_download(
+            ctx,
+            [r for r in endpoints if r.network == RENTAL_NETWORK_NAME],
+            link_quiet=not (net_unsure or net_incomplete)
+            and net_mbps < DURING_NET_MBPS
+            and during_net is not None
+            and during_net < DURING_NET_MBPS,
+        )
 
         def net_load(during: tuple[Any, Any]) -> bool:
             return during[0] is not None and during[0] >= DURING_NET_MBPS
@@ -815,11 +779,6 @@ class RentedThroughputCheck:
             "other_net_mbps": net_mbps,
             "other_disk_mb_per_s": disk_busy,
             "during_net_mbps": during_net,
-            # nothing else is known to have used the link: a slow download is then the link's own speed
-            "link_quiet": not (net_unsure or net_incomplete)
-            and net_mbps < DURING_NET_MBPS
-            and during_net is not None
-            and during_net < DURING_NET_MBPS,
             "during_disk_mb_per_s": during_disk,
             "during_disk_iops": during_iops,
             "pod_provenance": [net_provenance, disk_provenance],
