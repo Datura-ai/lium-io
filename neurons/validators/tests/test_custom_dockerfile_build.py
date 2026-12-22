@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, Mock
 from ssh_channel_double import create_process_answering_through
 from uuid import uuid4
 
+import asyncssh
 import pytest
 import pytest_asyncio
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -707,13 +708,24 @@ async def test_A6b_a_lost_node_connection_mid_build_says_so(svc, monkeypatch):
     assert (ok, step, tail) == (False, "build_ssh_lost", "the connection to the node was lost during the build; please retry")
 
 
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (OSError("exec failed"), (False, "build_exec", "build command could not be run on the executor")),
+        (
+            asyncssh.ProtocolError("invalid start byte"),
+            (False, "docker_build", "the build printed output that is not valid UTF-8"),
+        ),
+    ],
+    ids=["never_started", "ran_with_undecodable_output"],
+)
 @pytest.mark.asyncio
-async def test_A6c_a_build_command_the_node_could_not_run_is_not_the_dockerfile(svc, monkeypatch):
-    """The build never ran, so the renter's Dockerfile is not the cause: its own step, not docker_build."""
+async def test_A6c_only_a_build_that_never_ran_is_not_the_dockerfile(svc, monkeypatch, error, expected):
+    """A build the node could not start gets its own step; one that ran stays the renter's docker_build."""
 
     async def _esl(**kwargs):
         if "docker build" in kwargs.get("command", ""):
-            raise OSError("exec failed")
+            raise error
         return (True, "")
 
     monkeypatch.setattr(svc, "execute_and_stream_logs", _esl)
@@ -723,7 +735,7 @@ async def test_A6c_a_build_command_the_node_could_not_run_is_not_the_dockerfile(
     ok, step, tail = await svc._custom_build_image(
         ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
     )
-    assert (ok, step, tail) == (False, "build_exec", "build command could not be run on the executor")
+    assert (ok, step, tail) == expected
 
 
 # ------------------------------------------------------------------
