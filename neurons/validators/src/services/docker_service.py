@@ -11672,11 +11672,11 @@ class DockerService:
                     ),
                     exc_info=True,
                 )
-                if isinstance(exc, asyncssh.ConnectionLost):
-                    return CustomBuildOutcome(False, "build_ssh_lost", CUSTOM_BUILD_SSH_LOST_REASON)
                 # asyncssh reports output it cannot decode this way: the build did run
-                if isinstance(exc, asyncssh.ProtocolError):
+                if isinstance(exc, asyncssh.ProtocolError) and "codec can't decode" in str(exc):
                     return CustomBuildOutcome(False, "docker_build", "the build printed output that is not valid UTF-8")
+                if isinstance(exc, asyncssh.ConnectionLost | asyncssh.ProtocolError):
+                    return CustomBuildOutcome(False, "build_ssh_lost", CUSTOM_BUILD_SSH_LOST_REASON)
                 # the build never started, so the renter's Dockerfile is not the cause: docker_build would tell them so
                 return CustomBuildOutcome(False, "build_exec", "build command could not be run on the executor")
             if not ok:
