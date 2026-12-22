@@ -9765,6 +9765,25 @@ def test_a_start_command_on_the_encrypted_volume_waits_for_the_mount(tmp_path, o
     assert started.communicate(timeout=10)[0] == "started\n"
 
 
+def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path):
+    slept = tmp_path / "slept"
+    sleep = tmp_path / "sleep"  # takes whole seconds only, as in some images
+    sleep.write_text(f'#!/bin/sh\ncase "$1" in *[!0-9]*) exit 1 ;; esac\necho "$1" >> {slept}\n')
+    sleep.chmod(0o755)
+    wait = docker_service_module._start_after_mount("/no-volume", "sh /no-volume/launch.sh", "/dev/null")
+
+    started = subprocess.run(
+        [*wait, "echo", "started"],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert started.stdout == "started\n"
+    assert sum(map(int, slept.read_text().split())) == 90
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("startup_commands", "entrypoint", "environment", "wrapped"),

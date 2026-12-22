@@ -4574,7 +4574,8 @@ def _start_after_mount(plaintext_path: str, start: str, mounts_file: str = "/pro
         "sh",
         "-c",
         f"i=0; until {in_image} || {_gocryptfs_mount_listed(plaintext_path, mounts_file)} "
-        f"|| [ $i -ge {5 * _START_AFTER_MOUNT_LIMIT_SECONDS} ]; do i=$((i + 1)); sleep 0.2 2>/dev/null || sleep 1; done; "
+        # whole seconds: some images' sleep refuses 0.2
+        f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]; do i=$((i + 1)); sleep 1; done; "
         # the working directory may be on the volume: enter it again, now mounted
         'cd "$PWD"; exec "$@"',
         "sh",
