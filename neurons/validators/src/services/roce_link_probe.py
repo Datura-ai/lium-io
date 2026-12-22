@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import secrets
 import shlex
 import time
 from collections.abc import AsyncIterator
@@ -36,6 +37,7 @@ from pydantic import BaseModel
 
 from core.config import settings
 from core.utils import _m, get_extra_info
+from services.cluster_fabric import WIREGUARD_LISTEN_PORT
 from services.const import PROBE_CONTAINER_NAME
 from services.node_host import node_ssh_connect
 from services.task.models import JobResult
@@ -74,6 +76,31 @@ PROBE_CONCURRENT_PAIRS = 16
 # registration fails and no pair ever measures (DAH-2571). Soft-RoCE does not need them,
 # which is why an emulated device hides the gap.
 RDMA_DOCKER_FLAGS = "--cap-add IPC_LOCK --ulimit memlock=-1:-1"
+# DAH-8657: how long each side sends and listens on the overlay's port. Both containers start
+# together, so a working pair needs about a second; the rest is slack for a slow container start.
+OVERLAY_PROBE_SECONDS = 6
+# Sends until the peer's token arrives, then a few times more: a token from the peer means the peer
+# is listening by now, and an earlier one of ours may have been sent before it was.
+OVERLAY_PROBE_SCRIPT = """
+import socket, sys, time
+peer, port, seconds, own_token, peer_token = sys.argv[1:]
+link = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+link.bind(("", int(port)))
+link.settimeout(0.3)
+deadline = time.monotonic() + float(seconds)
+while time.monotonic() < deadline:
+    link.sendto(own_token.encode(), (peer, int(port)))
+    try:
+        arrived = link.recv(256) == peer_token.encode()
+    except OSError:
+        continue
+    if arrived:
+        for _ in range(3):
+            link.sendto(own_token.encode(), (peer, int(port)))
+            time.sleep(0.1)
+        sys.exit(0)
+sys.exit("nothing arrived from the peer on UDP " + port)
+"""
 SPEC_KEY = "roce_link_measurements"
 
 ROCE_LINK_LAYER = "ethernet"
@@ -271,16 +298,78 @@ def _client_command(server_roce_address: str) -> str:
     )
 
 
+def _overlay_command(peer_roce_address: str, own_token: str, peer_token: str) -> str:
+    # Bridged and published 1:1 like a cluster pod, not on the host network like the RDMA run.
+    return (
+        f"docker rm -f {PROBE_CONTAINER_NAME} >/dev/null 2>&1; "
+        f"docker run --rm --name {PROBE_CONTAINER_NAME} "
+        f"-p {WIREGUARD_LISTEN_PORT}:{WIREGUARD_LISTEN_PORT}/udp "
+        f"--entrypoint python3 {PROBE_IMAGE} -c {shlex.quote(OVERLAY_PROBE_SCRIPT)} "
+        f"{shlex.quote(peer_roce_address)} {WIREGUARD_LISTEN_PORT} {OVERLAY_PROBE_SECONDS} "
+        f"{own_token} {peer_token}"
+    )
+
+
+async def _overlay_port_carries(
+    server_ssh: asyncssh.SSHClientConnection,
+    client_ssh: asyncssh.SSHClientConnection,
+    server_host: RoceFabricHost,
+    client_host: RoceFabricHost,
+    log_extra: dict,
+) -> bool:
+    """Whether two cluster pods on this pair could reach each other for the WireGuard overlay.
+
+    The RDMA run cannot tell: it uses the host network. A host process that holds the overlay's port
+    fails the create, and a host that drops traffic from a bridged container leaves a cluster whose
+    pods never meet.
+    """
+    server_token = secrets.token_hex(16)
+    client_token = secrets.token_hex(16)
+    server_run, client_run = await asyncio.gather(
+        server_ssh.run(
+            _overlay_command(client_host.roce_address, server_token, client_token),
+            check=False,
+            timeout=PROBE_TIMEOUT_SECONDS,
+        ),
+        client_ssh.run(
+            _overlay_command(server_host.roce_address, client_token, server_token),
+            check=False,
+            timeout=PROBE_TIMEOUT_SECONDS,
+        ),
+    )
+    if server_run.exit_status == 0 and client_run.exit_status == 0:
+        return True
+    logger.info(
+        _m(
+            "RoCE pair cannot carry the cluster overlay",
+            extra=get_extra_info(
+                {
+                    **log_extra,
+                    "server_stderr": str(server_run.stderr or "")[-500:],
+                    "client_stderr": str(client_run.stderr or "")[-500:],
+                }
+            ),
+        ),
+    )
+    return False
+
+
 async def _measure_pair(
     server: JobResult,
     client: JobResult,
     decrypted_private_key: str,
     log_extra: dict,
 ) -> float | None:
-    """Run the probe across one pair and return the bandwidth the client saw."""
+    """The bandwidth the client saw across one pair, None unless a cluster could also run on it."""
     server_host = roce_fabric_host_of(server)
-    if server_host is None:
+    client_host = roce_fabric_host_of(client)
+    if server_host is None or client_host is None:
         return None
+    log_extra = {
+        **log_extra,
+        "server_executor": server.executor_info.uuid,
+        "client_executor": client.executor_info.uuid,
+    }
 
     pkey = asyncssh.import_private_key(decrypted_private_key)
     async with _connected(server.executor_info, pkey) as server_ssh:
@@ -292,6 +381,11 @@ async def _measure_pair(
                     check=False,
                     timeout=PROBE_TIMEOUT_SECONDS,
                 )
+                gigabits = measured_gigabits_per_second(str(completed.stdout or ""))
+                if gigabits is not None and not await _overlay_port_carries(
+                    server_ssh, client_ssh, server_host, client_host, log_extra
+                ):
+                    return None
         finally:
             # The server holds a card until it is stopped, and a probe must never outlive its own
             # measurement on a host a renter is about to take.
@@ -301,19 +395,11 @@ async def _measure_pair(
                 timeout=PROBE_TIMEOUT_SECONDS,
             )
 
-    gigabits = measured_gigabits_per_second(str(completed.stdout or ""))
     if gigabits is None:
         logger.info(
             _m(
                 "RoCE link probe measured nothing",
-                extra=get_extra_info(
-                    {
-                        **log_extra,
-                        "server_executor": server.executor_info.uuid,
-                        "client_executor": client.executor_info.uuid,
-                        "stderr": str(completed.stderr or "")[:500],
-                    }
-                ),
+                extra=get_extra_info({**log_extra, "stderr": str(completed.stderr or "")[:500]}),
             ),
         )
     return gigabits

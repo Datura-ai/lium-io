@@ -1,6 +1,12 @@
 import asyncio
+import shlex
+import socket
+import subprocess
+import sys
 import time
+from contextlib import asynccontextmanager
 from itertools import combinations
+from types import SimpleNamespace
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -131,3 +137,111 @@ async def test_no_more_pairs_run_at_once_than_the_limit(monkeypatch):
 
     assert most_pairs_at_once == 3
     assert all(len(host.spec["roce_link_measurements"]) == 11 for host in hosts[:12])
+
+
+BANDWIDTH_ROW = " 65536      1000             9.52               9.41                0.017\n"
+
+
+class FakeHost:
+    """One host's SSH session: every command is recorded, the two probe runs answer as told."""
+
+    def __init__(self, bandwidth: str = BANDWIDTH_ROW, overlay_exit_status: int = 0):
+        self.commands: list[str] = []
+        self.bandwidth = bandwidth
+        self.overlay_exit_status = overlay_exit_status
+
+    @property
+    def overlay_commands(self) -> list[str]:
+        return [command for command in self.commands if "-p 51820:51820/udp" in command]
+
+    async def run(self, command: str, **kwargs) -> SimpleNamespace:
+        self.commands.append(command)
+        if command in self.overlay_commands:
+            return SimpleNamespace(exit_status=self.overlay_exit_status, stdout="", stderr="overlay stderr")
+        return SimpleNamespace(exit_status=0, stdout=self.bandwidth, stderr="")
+
+
+async def measured_pair(monkeypatch, server_ssh: FakeHost, client_ssh: FakeHost) -> list[float | None]:
+    hosts = [roce_host("server", "192.0.2.1"), roce_host("client", "192.0.2.2")]
+
+    @asynccontextmanager
+    async def connected(executor_info, pkey):
+        yield {"server": server_ssh, "client": client_ssh}[executor_info.uuid]
+
+    monkeypatch.setattr(roce_link_probe, "_connected", connected)
+    monkeypatch.setattr(roce_link_probe.asyncssh, "import_private_key", lambda key: key)
+
+    await roce_link_probe.measure_and_attach(hosts, "key", {}, time.monotonic())
+
+    return [host.spec["roce_link_measurements"][0]["gigabits_per_second"] for host in hosts]
+
+
+@pytest.mark.asyncio
+async def test_a_pair_whose_overlay_port_carries_keeps_its_bandwidth(monkeypatch):
+    server_ssh, client_ssh = FakeHost(), FakeHost()
+
+    gigabits = await measured_pair(monkeypatch, server_ssh, client_ssh)
+
+    assert gigabits == [9.41, 9.41]
+    [server_command], [client_command] = server_ssh.overlay_commands, client_ssh.overlay_commands
+    # Each side talks to the other's card address, and listens for the token the other one sends.
+    server_arguments, client_arguments = shlex.split(server_command)[-5:], shlex.split(client_command)[-5:]
+    assert (server_arguments[0], client_arguments[0]) == ("192.0.2.2", "192.0.2.1")
+    server_token, client_token = server_arguments[3:]
+    assert client_arguments[3:] == [client_token, server_token]
+    # A cluster pod sits on a bridge, so a probe on the host network would prove nothing.
+    assert "--network host" not in server_command + client_command
+
+
+@pytest.mark.parametrize("server_status, client_status", [(125, 1), (0, 1), (1, 0)])
+@pytest.mark.asyncio
+async def test_a_pair_whose_overlay_port_does_not_carry_is_not_proven(monkeypatch, server_status, client_status):
+    server_ssh = FakeHost(overlay_exit_status=server_status)
+    client_ssh = FakeHost(overlay_exit_status=client_status)
+
+    gigabits = await measured_pair(monkeypatch, server_ssh, client_ssh)
+
+    assert gigabits == [None, None]
+    assert server_ssh.commands[-1].startswith("docker rm -f lium_roce_probe")
+
+
+@pytest.mark.asyncio
+async def test_the_overlay_is_not_tried_on_a_pair_without_rdma(monkeypatch):
+    server_ssh, client_ssh = FakeHost(), FakeHost(bandwidth="Couldn't connect to 192.0.2.1:18515\n")
+
+    gigabits = await measured_pair(monkeypatch, server_ssh, client_ssh)
+
+    assert gigabits == [None, None]
+    assert server_ssh.overlay_commands == client_ssh.overlay_commands == []
+
+
+@pytest.mark.parametrize("peer_token, reached", [("own", True), ("other", False)])
+def test_the_overlay_script_needs_the_peers_own_token(peer_token, reached):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as free:
+        free.bind(("", 0))
+        port = free.getsockname()[1]
+
+    # Sent to itself over loopback, so what arrives is its own token.
+    run = subprocess.run(
+        [sys.executable, "-c", roce_link_probe.OVERLAY_PROBE_SCRIPT, "127.0.0.1", str(port), "0.5", "own", peer_token],
+        capture_output=True,
+        text=True,
+    )
+
+    assert (run.returncode == 0) is reached
+    assert ("nothing arrived from the peer" in run.stderr) is not reached
+
+
+def test_the_overlay_script_fails_on_a_port_another_process_holds():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as holder:
+        holder.bind(("", 0))
+        port = holder.getsockname()[1]
+
+        run = subprocess.run(
+            [sys.executable, "-c", roce_link_probe.OVERLAY_PROBE_SCRIPT, "127.0.0.1", str(port), "0.5", "own", "own"],
+            capture_output=True,
+            text=True,
+        )
+
+    assert run.returncode != 0
+    assert "Address already in use" in run.stderr
