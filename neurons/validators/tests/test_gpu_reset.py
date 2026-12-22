@@ -41,6 +41,10 @@ TOPO_PAIR02 = TOPO_PCIE.replace("GPU0\t X \tSYS\tSYS", "GPU0\t X \tSYS\tNV12").r
 )
 
 
+def _first_attempt(reset_command: str) -> str:
+    return reset_command.split(" || { sleep ")[0]
+
+
 class FakeHost:
     """Answers the commands the reset runs, by what they start with; records every command."""
 
@@ -127,7 +131,7 @@ class FakeHost:
         self.fm_log: list[tuple[str, str]] = []
 
     async def run(self, cmd: str, *, timeout: int = 60, retryable: bool = True, **_):
-        self.commands.append(cmd)
+        self.commands.append(_first_attempt(cmd))
         if cmd == gpu_reset.DOCKER_PS_COMMAND:
             return make_command_result(True, self.ps)
         if cmd.startswith(gpu_reset.CONTAINER_STATE_COMMAND):
@@ -181,7 +185,7 @@ class FakeHost:
                 self.active[unit] = False
                 self.fm_log.append(("stop", unit))
             self.stopped_file += units + [gpu_reset.LATE_MARK + u for u in self.late_units]
-            self.commands.append(re.search(r"\{ (nvidia-smi -r\b[^;]*);", script).group(1))
+            self.commands.append(_first_attempt(re.search(r"\{ (nvidia-smi -r\b.*?); rc=", script).group(1)))
             self.active_during_reset = dict(self.active)
             if self.reset_hangs:
                 # the SSH timeout fires while the host unit still holds the fabric down
@@ -435,7 +439,8 @@ def test_a_whole_fabric_reset_refuses_a_partial_gpu_set():
         build_reset_command(U[:2], container_uuids=U, pod_gpu_uuids=U, whole_fabric=True)
     with pytest.raises(ValueError):
         build_reset_command(U[:2], container_uuids=U[:2], pod_gpu_uuids=U, whole_fabric=True)
-    assert build_reset_command(U, container_uuids=U, pod_gpu_uuids=U, whole_fabric=True) == "nvidia-smi -r"
+    command = build_reset_command(U, container_uuids=U, pod_gpu_uuids=U, whole_fabric=True)
+    assert _first_attempt(command) == "nvidia-smi -r"
 
 
 @pytest.mark.asyncio
@@ -1599,7 +1604,28 @@ def test_reset_command_always_names_its_gpus_and_only_the_pods():
         build_reset_command([U[2]], container_uuids=U[:2], pod_gpu_uuids=U)
     with pytest.raises(ValueError):  # in the container but not the backend's list
         build_reset_command([U[2]], container_uuids=U, pod_gpu_uuids=U[:2])
-    assert build_reset_command([U[0]], container_uuids=U, pod_gpu_uuids=U) == f"nvidia-smi -r -i {U[0]}"
+    command = build_reset_command([U[0]], container_uuids=U, pod_gpu_uuids=U)
+    assert _first_attempt(command) == f"nvidia-smi -r -i {U[0]}"
+
+
+@pytest.mark.parametrize(
+    "refusals, attempts, exit_code", [(0, 1, 0), (1, 2, 0), (9, 2, 1)], ids=["works", "refused once", "always refused"]
+)
+@pytest.mark.parametrize("in_host_unit", [False, True])
+def test_a_refused_reset_is_tried_once_more(tmp_path, monkeypatch, refusals, attempts, exit_code, in_host_unit):
+    monkeypatch.setattr(gpu_reset, "_REFUSED_RESET_RETRY_SECONDS", 0)
+    command = build_reset_command([U[0]], container_uuids=U, pod_gpu_uuids=U)
+    if in_host_unit:
+        unit_script = shlex.split(build_fabric_reset_command([], command))[-1]
+        command = "rc=0; " + re.search(r"\{ nvidia-smi -r.*?; rc=\$\?;", unit_script).group(0) + " }; exit $rc"
+    log = tmp_path / "log"
+    (tmp_path / "nvidia-smi").write_text(f'#!/bin/sh\necho "$*" >> {log}\n[ $(wc -l < {log}) -gt {refusals} ]\n')
+    (tmp_path / "nvidia-smi").chmod(0o755)
+
+    done = subprocess.run(["/bin/sh", "-c", command], env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+
+    assert done.returncode == exit_code
+    assert log.read_text().splitlines() == [f"-r -i {U[0]}"] * attempts
 
 
 def test_topology_parse_reads_nvlink_cells_only():
