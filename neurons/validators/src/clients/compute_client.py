@@ -539,7 +539,8 @@ class ComputeClient:
         reboot) goes out on this socket within HOST_FAULT_RECONCILE_SECONDS, read from the kept record itself, not
         after the backend's reboot timeout left the pod billed. A failed read is retried next round."""
         while True:
-            await asyncio.sleep(HOST_FAULT_RECONCILE_SECONDS)
+            # shorter than the time a failure is kept, so none ages out between two re-reads
+            await asyncio.sleep(min(HOST_FAULT_RECONCILE_SECONDS, settings.HOST_FAULT_FAILURE_RESEND_SECONDS / 2))
             try:
                 await self._resend_host_fault_failures(sent)
             except Exception:

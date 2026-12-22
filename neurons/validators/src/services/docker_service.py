@@ -173,10 +173,12 @@ from services.gpu_reset import (
     RECENT_RENTER_GPU_RESET_SECONDS,
     GpuResetRefused,
     GpuResetReport,
+    ResetCutOff,
     ResetRunCheck,
     ResetStopReceipt,
     container_gpu_uuids,
     interrupted_reset_state,
+    pod_start_fence_lock,
     reset_pod_gpus,
 )
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
@@ -3938,20 +3940,15 @@ def _encrypted_mount_probe(container_id: str, plaintext_path: str) -> str:
     )
 
 
-def _pod_start_fence_lock(pod_id: str) -> str:
-    """The host-side lock file every start/remount of the pod holds shared and its pending stop's fence takes
-    exclusively: exclusion on the host itself, so it holds whether or not either side reached Redis."""
-    return shlex.quote(f"/run/lock/lium-pod-start.{pod_id}")
-
-
-def _pod_start_fence_hold_command(pod_id: str) -> str:
+def _pod_start_fence_hold_command(pod_id: str, reset: ResetStopReceipt | None = None) -> str:
     """Held for a whole start/remount (the process lives until the SSH session closes, a dead validator's included):
     prints "held" once the shared lock is taken, "none" on a host without flock or the lock dir, where the fence
-    stops nothing (exit 3) either and so no start is let in."""
+    stops nothing (exit 3) either and so no start is let in, "cut" for the start of a `reset` run already cut off."""
+    refuse_cut_off = reset.unless_cut_off("{ echo cut; exit; }") if reset else ""
     return (
-        f"l={_pod_start_fence_lock(pod_id)}; "
+        f"l={pod_start_fence_lock(pod_id)}; "
         'if command -v flock >/dev/null 2>&1 && touch "$l" 2>/dev/null; then '
-        f'exec 9>>"$l"; flock -s -w {_FENCED_STOP_TIMEOUT_SEC + 10} 9 || exit 1; echo held; '
+        f'exec 9>>"$l"; flock -s -w {_FENCED_STOP_TIMEOUT_SEC + 10} 9 || exit 1; {refuse_cut_off}echo held; '
         "else echo none; fi; exec cat >/dev/null"
     )
 
@@ -3977,7 +3974,7 @@ def _fenced_stop_command(
     )
     running = '"{{.State.Running}}"'
     return (
-        f"l={_pod_start_fence_lock(pod_id)}; "
+        f"l={pod_start_fence_lock(pod_id)}; "
         'command -v flock >/dev/null 2>&1 && touch "$l" 2>/dev/null || exit 3; '
         'exec 9>>"$l"; flock -n -x 9 || exit 4; '
         f"d=/usr/bin/docker; id={shlex.quote(container_id)}; "
@@ -15390,6 +15387,7 @@ class DockerService:
         miner_hotkey: str,
         expected_id: str | None = None,
         confirm_reset_stop: Callable[[], Awaitable[bool]] | None = None,
+        reset_receipt: ResetStopReceipt | None = None,
     ) -> None:
         # start a container that already exists and restore the two things a bare `docker start`
         # drops: the gocryptfs plaintext mount of an encrypted rental volume, and the sshd the
@@ -15406,7 +15404,9 @@ class DockerService:
         # DAH-6737: the pod bridge is kept from every reaper from its guard until the started container references it
         guard_ssh = partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy)
         async with _pod_bridge_held(rental_network_for(container_name), guard_ssh) as bridge_hold:
-            async with self._pod_start_exclusion(executor_info, private_key, pod_id), self.rental_docker_client_factory.connect(
+            async with self._pod_start_exclusion(
+                executor_info, private_key, pod_id, None, reset_receipt
+            ), self.rental_docker_client_factory.connect(
                 executor_info=executor_info,
                 private_key=private_key,
             ) as docker_client:
@@ -15770,6 +15770,7 @@ class DockerService:
         private_key: str | None,
         pod_id: str,
         connect: Callable[[], Any] | None = None,
+        reset: ResetStopReceipt | None = None,
     ):
         """Held by every start and remount of the pod: the Redis pod lock (orders the two processes' work), and the
         pod's host start lock, held shared over its own SSH session (_pod_start_fence_hold_command). A start goes
@@ -15779,15 +15780,16 @@ class DockerService:
             if not private_key:  # nothing can be started without the key
                 yield
                 return
-            async with self._hold_pod_start_host_lock(executor_info, private_key, pod_id, connect):
+            async with self._hold_pod_start_host_lock(executor_info, private_key, pod_id, connect, reset):
                 yield
 
     @contextlib.asynccontextmanager
     async def _hold_pod_start_host_lock(
-        self, executor_info: ExecutorSSHInfo, private_key: str, pod_id: str, connect: Callable[[], Any] | None = None
+        self, executor_info: ExecutorSSHInfo, private_key: str, pod_id: str, connect: Callable[[], Any] | None = None,
+        reset: ResetStopReceipt | None = None,
     ):
         """``connect``: a connection opened earlier (a create's, while its uploaded key was still there), used instead
-        of dialling one now."""
+        of dialling one now. ``reset``: the GPU reset run that starts its pod again, refused once it was cut off."""
         if connect is None:
             policy = await self._prepare_known_hosts_policy(executor_info, None, {"pod_id": pod_id})
             if policy is None:
@@ -15798,8 +15800,10 @@ class DockerService:
             try:
                 # bounded only while waiting: a pending stop's fence holds the lock for at most its host timeout
                 async with asyncio.timeout(_FENCED_STOP_TIMEOUT_SEC + 10 + _OWN_SSH_CONNECTION_MARGIN_SEC):
-                    process = await own_ssh.create_process(_pod_start_fence_hold_command(pod_id))
+                    process = await own_ssh.create_process(_pod_start_fence_hold_command(pod_id, reset))
                     taken = (await process.stdout.readline()).strip()
+                if taken == "cut":
+                    raise ResetCutOff()
                 # "none" (no flock or lock dir) holds nothing a pending stop's fence would see: no start goes ahead
                 if taken != "held":
                     raise RentalDockerOperationError("the pod's host start lock could not be taken")
@@ -18283,6 +18287,10 @@ class DockerService:
             # a scrape that ends just after the reset can still miss cards: keep a short mark past the pending one;
             # a reset refused before the pod stopped never took the cards out (None: cancelled mid-reset)
             try:
+                if payload.answer_until_receipt and payload.command_id:
+                    claim = await self.redis_service.get_backend_command(payload.command_id)
+                    if claim is None or not claim.kept or claim.responses:
+                        return  # answered elsewhere: the connector that answered wrote the marks of that state
                 if report is None or report.pod_stopped:
                     await self.redis_service.mark_gpu_reset_recent(
                         payload.miner_hotkey,
@@ -18336,6 +18344,7 @@ class DockerService:
                 try:
                     await self.start_existing_container(
                         confirm_reset_stop=confirm_reset_stop if receipt else None,
+                        reset_receipt=receipt,
                         executor_info=executor_info,
                         private_key=private_key,
                         known_hosts_policy=known_hosts_policy,
@@ -18412,8 +18421,8 @@ class DockerService:
         private_key: str,
     ) -> ResetRunCheck | None:
         """A kept reset a connector start cut off: the container's state once the host shows no step of that run still
-        active, else None. Reads only, under the same pod lock as a reset; only a conclusive check removes the run's
-        gpu_reset mark."""
+        active, else None. It runs no step of the reset, only has the host refuse the run's later ones, under the same
+        pod lock as a reset; only a conclusive check removes the run's gpu_reset mark."""
 
         # The original reset's finally can still clear its own request during handoff.
         recovery_id = f"{GPU_RESET_RECOVERY_PREFIX}{payload.command_id}"
@@ -18421,16 +18430,19 @@ class DockerService:
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
             nonlocal mount_missing
-            running = await interrupted_reset_state(runner, payload.container_name, payload.gpu_uuids)
+            receipt = ResetStopReceipt.for_reset(
+                payload.container_name, payload.pod_id, payload.request_id, payload.command_id
+            ) if payload.command_id else None
+            running = await interrupted_reset_state(
+                runner, payload.container_name, payload.gpu_uuids, receipt=receipt
+            )
             if running is None:
                 return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
             stopped = False
-            if payload.command_id:
+            if receipt:
                 # Even an empty outcome list confirms this stop. Only earlier interruptions need the host receipt.
                 progress = await self.redis_service.get(f"reset_progress:{payload.command_id}")
-                stopped = progress is not None or await ResetStopReceipt.for_reset(
-                    payload.container_name, payload.pod_id, payload.request_id, payload.command_id
-                ).confirmed(runner)
+                stopped = progress is not None or await receipt.confirmed(runner)
             # a run cut off between its start and its remount leaves the pod up without its encrypted mount: never
             # answered as restarted; the start's pending half-started stop puts it down and the next check reads that
             if running:

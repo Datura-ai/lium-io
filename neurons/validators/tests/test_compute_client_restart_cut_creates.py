@@ -39,6 +39,7 @@ from services.redis_service import (
     renter_create_id,
     resumed_create,
 )
+from services.task.checks.rented_machine import _no_create_in_flight
 
 
 class _FakeRedis(FakeRedis):
@@ -2656,16 +2657,83 @@ async def test_a_sibling_rental_never_re_attributes_a_finished_create(sibling_ho
 
 
 @pytest.mark.asyncio
-async def test_a_receipt_without_a_command_id_retires_every_reboot_record_of_the_pod():
+async def test_a_receipt_without_a_command_id_retires_only_the_finished_reboots_of_the_pod():
     service = _redis_service()
-    for pod_id, create_id in [("pod-1", "reboot:cmd-1"), ("pod-1", "reboot:cmd-2"), ("pod-10", "reboot:cmd-3")]:
-        await service.add_inflight_backend_create(pod_id, "miner-hk", "exec-1", WorkloadKind.CUSTOMER_RENTAL, create_id)
+    for pod_id, command_id, completed in [
+        ("pod-1", "cmd-1", True), ("pod-1", "cmd-2", True), ("pod-1", "cmd-3", False), ("pod-10", "cmd-4", True),
+    ]:
+        await _record_reboot(service, pod_id, command_id, completed=completed)
 
     await service.remove_pending_pod("miner-hk", "exec-1", "pod-1", created=True)
 
     assert not await service.accepted_reboot("pod-1", "cmd-1")
     assert not await service.accepted_reboot("pod-1", "cmd-2")
-    assert await service.accepted_reboot("pod-10", "cmd-3")
+    assert await service.accepted_reboot("pod-1", "cmd-3")  # accepted, still running
+    assert await service.accepted_reboot("pod-10", "cmd-4")
+    client = _client(service)
+    await client.fail_creates_cut_off_by_restart()
+    assert client.resume_by_pod_id == {} and client.resumed_creates_report.pod_ids == []
+    assert not client.message_queue
+
+
+async def _record_reboot(service, pod_id, command_id, *, completed):
+    record = InflightBackendCreate(
+        miner_hotkey="miner-hk", executor_id="exec-1", workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        started_at_unix_seconds=int(time.time()), create_id=f"reboot:{command_id}", completed=completed,
+    )
+    await service.hset(
+        redis_service_module.INFLIGHT_BACKEND_CREATES_KEY, f"{pod_id}|{record.create_id}", record.model_dump_json()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_completed", "saved", "cleared"),
+    [
+        (True, "cmd-2", True),  # cmd-1's success was replaced by the later reboot's: no receipt of its own comes
+        (False, "cmd-2", False),  # cmd-1 still runs
+        (True, "cmd-1", False),  # cmd-1's success is the saved one, still to be answered
+    ],
+)
+async def test_a_receipt_clears_the_mark_of_a_finished_reboot_a_later_one_replaced(other_completed, saved, cleared):
+    service = _redis_service()
+    await _record_reboot(service, "pod-1", "cmd-1", completed=other_completed)
+    await _record_reboot(service, "pod-1", "cmd-2", completed=True)
+    for command_id in ("cmd-1", "cmd-2"):
+        await service.add_pending_pod("miner-hk", "exec-1", "pod-1", command_id=command_id)
+    await service.add_pending_pod("miner-hk", "exec-1", "pod-2", command_id="cmd-1")
+    await service.add_unacked_container_created("pod-1", _success(saved).model_dump_json())
+
+    await service.remove_pending_pod("miner-hk", "exec-1", "pod-1", command_id="cmd-2", created=True)
+
+    left = [(m["pod_id"], m["command_id"]) for m in await service.get_pending_pods("miner-hk", "exec-1")]
+    assert left == ([] if cleared else [("pod-1", "cmd-1")]) + [("pod-2", "cmd-1")]
+    ctx = MagicMock(miner_hotkey="miner-hk", executor=MagicMock(uuid="exec-1"))
+    ctx.services.redis = service
+    async with _no_create_in_flight(ctx, "pod-1", "RUNNING") as clear:
+        assert clear is cleared
+
+
+@pytest.mark.asyncio
+async def test_a_failure_kept_for_less_than_a_re_read_round_still_goes_out(monkeypatch):
+    monkeypatch.setattr("clients.compute_client.settings.HOST_FAULT_FAILURE_RESEND_SECONDS", 1)
+    service = _redis_service()
+    client = _client(service)
+    client.lock = asyncio.Lock()
+    failure = FailedContainerRequest(
+        pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", command_id="cmd-w1",
+        msg="kept", error_code=FailedContainerErrorCodes.ExecutorUnreachable,
+    )
+    reconcile = asyncio.create_task(client._reconcile_host_fault_failures(set()))
+    try:
+        await asyncio.sleep(0)
+        await service.keep_host_fault_failure(failure.command_id, [failure.model_dump_json()])
+        async with asyncio.timeout(3):
+            while not client.message_queue:
+                await asyncio.sleep(0.05)
+    finally:
+        reconcile.cancel()
+    assert client.message_queue == [failure]
 
 
 @pytest.mark.asyncio

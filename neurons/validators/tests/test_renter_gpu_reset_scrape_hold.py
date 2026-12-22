@@ -36,6 +36,7 @@ from services.gpu_reset import (
     RECENT_RENTER_GPU_RESET_SECONDS,
     GpuResetReport,
     ResetRunCheck,
+    ResetStopReceipt,
     renter_gpu_reset_recent,
 )
 from services.docker_service import POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
@@ -2104,3 +2105,39 @@ async def test_live_reset_holds_only_resolved_targets(command):
     with patch("services.docker_service.reset_pod_gpus", operate):
         await _run_reset(service, command_id=command, gpu_uuids=["GPU-1", "GPU-2"], return_value=connection)
     assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)).gpu_uuids == ["GPU-2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claim", "marked"),
+    [
+        (BackendCommand(state="finished", owner="run", kept=True, active_reset=True), True),
+        # cut off, not answered yet: until the check answers, this mark is the only one that covers the scrape
+        (BackendCommand(state="finished", owner="cut-off", kept=True), True),
+        (BackendCommand(state="finished", owner="cut-off", kept=True, responses=["answer"]), False),
+        (None, False),
+    ],
+)
+async def test_a_reset_answered_elsewhere_writes_no_recent_mark_of_its_own(claim, marked):
+    service = _redis_service()
+    if claim:
+        await service.set(BACKEND_COMMAND_PREFIX + "op", claim.model_dump_json())
+    report = GpuResetReport(ok=False, pod_stopped=True)
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    with patch("services.docker_service.reset_pod_gpus", AsyncMock(return_value=report)):
+        await _run_reset(service, command_id="op", return_value=connection)
+
+    assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR) is not None) is marked
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_check_cuts_off_the_run_of_its_own_command():
+    service = _redis_service()
+    await service.set("reset_progress:op", "[]")
+    state = AsyncMock(return_value=False)
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    await _check_interrupted(state, service=service, command_id="op", return_value=connection)
+
+    assert state.await_args.kwargs["receipt"] == ResetStopReceipt.for_reset("c", POD_ID, "r1", "op")

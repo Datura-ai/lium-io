@@ -475,6 +475,15 @@ def _pod_of_inflight_create_field(field: str | bytes) -> str:
     return field.split("|", 1)[0]
 
 
+def _completed_reboot_command(raw: str | bytes) -> str:
+    """The command of a recorded reboot that completed; "" for any other record, an unreadable one included."""
+    try:
+        record = InflightBackendCreate.model_validate_json(raw)
+    except ValidationError:
+        return ""
+    return record.reboot_command if record.completed else ""
+
+
 class RedisWrite(NamedTuple):
     """One queued write of a `RedisWrites` batch."""
 
@@ -1656,18 +1665,24 @@ class RedisService:
                         saved_id = _saved_command_id(saved) if saved else ""
                         if saved and (not command or not saved_id or command == saved_id):
                             retire.hdel(UNACKED_CONTAINER_CREATED_KEY, pod)
+                        completed = {
+                            _completed_reboot_command(record)
+                            for f, record in (await pipe.hgetall(INFLIGHT_BACKEND_CREATES_KEY)).items()
+                            if _pod_of_inflight_create_field(f) == pod
+                        }
                         if command:
                             reboot_ids = {command}
-                        else:
-                            # an id-less receipt answers the pod's create as a whole and clears every pending mark
-                            # of the pod above, so every reboot record of the pod goes with them, not only the one
-                            # a saved success names (it may be gone or carry no id)
-                            prefix = _inflight_create_field(pod, "reboot:")
-                            fields = [
-                                f.decode() if isinstance(f, bytes) else f
-                                for f in await pipe.hkeys(INFLIGHT_BACKEND_CREATES_KEY)
+                            # a completed reboot whose success a later one replaced has nothing left to deliver: no
+                            # receipt of its own comes, and its mark would hold the pod's repair off until it expires
+                            replaced = completed - {saved_id, ""}
+                            pending_pods = [
+                                item for item in pending_pods
+                                if item.get("pod_id") != pod or item.get("kind") or item.get("command_id") not in replaced
                             ]
-                            reboot_ids = {saved_id} | {f.removeprefix(prefix) for f in fields if f.startswith(prefix)}
+                        else:
+                            # an id-less receipt answers the pod's finished reboots, not only the one a saved success
+                            # names (it may be gone or carry no id); one accepted and still running keeps its record
+                            reboot_ids = {saved_id} | completed
                         for reboot_id in sorted(reboot_ids - {""}):
                             retire.hdel(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod, f"reboot:{reboot_id}"))
                     pipe.multi()

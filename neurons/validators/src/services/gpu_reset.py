@@ -234,6 +234,7 @@ FABRIC_RESET_UNIT_PROCS = "nsenter -t 1 -m -- sh -c " + shlex.quote(
     '[ -f "$f" ] || continue; n=$(wc -l < "$f") || exit 1; echo "$n"; exit 0; done; exit 1'
 )
 _FABRIC_STOP_FAILED_EXIT = 97
+_CUT_OFF_EXIT = 98
 STOP_GRACE_SECONDS = 10
 # process deadline (plus a 2s kill) on each docker CLI call of the host unit beyond its own grace or wait: a
 # stalled dockerd cannot hold the unit forever. Worst case of the unit's docker calls with one holder container:
@@ -270,6 +271,13 @@ class GpuResetRefused(Exception):
 class ContainerNotRunning(GpuResetRefused):
     def __init__(self):
         super().__init__(GpuResetErrorCode.ResetNotSupported, "the container is not running")
+
+
+class ResetCutOff(GpuResetRefused):
+    """The host refused a step of this run: another connector closed the run and answers for it."""
+
+    def __init__(self):
+        super().__init__(GpuResetErrorCode.ExecutorUnreachable, "the reset was cut off, another connector answers for it")
 
 
 @dataclass
@@ -929,19 +937,52 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
     return [f"{name} (pid {pid})" for pid, name in sorted(held.items())]
 
 
+def pod_start_fence_lock(pod_id: str) -> str:
+    """The host-side lock file every start/remount of the pod holds shared and its pending stop's fence takes
+    exclusively: exclusion on the host itself, so it holds whether or not either side reached Redis."""
+    return shlex.quote(f"/run/lock/lium-pod-start.{pod_id}")
+
+
 @dataclass(frozen=True)
 class ResetStopReceipt:
-    """One replaceable receipt per container on the executor, independent of connector lifetime."""
+    """One replaceable receipt per container on the executor, independent of connector lifetime. Beside it, the tokens
+    of the container's cut-off runs: the host itself refuses their next step, however late a frozen run resumes."""
 
     path: str
     token: str
+    lock: str
 
     @classmethod
     def for_reset(cls, container: str, pod_id: str, request_id: str, command_id: str) -> ResetStopReceipt:
         slot = hashlib.sha256(container.encode()).hexdigest()
         token = hashlib.sha256(json.dumps([container, pod_id, request_id, command_id]).encode()).hexdigest()
         # The executor's reserve_data volume survives container recreation.
-        return cls(f"/var/lium-reserve/lium-reset-stop-{slot}", token)
+        return cls(f"/var/lium-reserve/lium-reset-stop-{slot}", token, pod_start_fence_lock(pod_id))
+
+    def _cut_off_files(self) -> str:
+        path = f"{self.path}.cut"
+        return f'{shlex.quote(path)} {shlex.quote(path.replace("/var/lium-reserve/", "/run/", 1))}'
+
+    def unless_cut_off(self, otherwise: str) -> str:
+        """Shell run before a step, under the pod's host start lock: `otherwise` when this run was cut off."""
+        return f"grep -qsxF {self.token} {self._cut_off_files()} && {otherwise}; "
+
+    def step(self, command: str) -> str:
+        """A host-changing step of this run: it holds the lock shared until it ends, so cut_off() waits it out, and
+        it never begins once the run is cut off. 125: not begun, the lock was not taken."""
+        return (
+            f'l={self.lock}; touch "$l" && exec 9>>"$l" && flock -s -w 10 9 || exit 125; '
+            f"{self.unless_cut_off(f'exit {_CUT_OFF_EXIT}')}{command}"
+        )
+
+    def cut_off(self) -> str:
+        """Exit 0 once the host refuses every later step and start of this run; fails while one is in progress."""
+        return (
+            f'l={self.lock}; touch "$l" && exec 9>>"$l" && flock -n -x 9 || exit 1; '
+            f'for f in {self._cut_off_files()}; do grep -qsxF {self.token} "$f" || '
+            # the leading newline ends a line a full disk cut short
+            f"printf '\\n%s\\n' {self.token} >>\"$f\"; grep -qsxF {self.token} \"$f\" && exit 0; done 2>/dev/null; exit 1"
+        )
 
     @staticmethod
     def stop_request(container: str) -> str:
@@ -980,6 +1021,20 @@ class ResetStopReceipt:
         if result.exit_code != 0:
             raise RuntimeError("Could not read reset stop receipt")
         return self.token in (result.stdout or "").splitlines()
+
+
+@dataclass(frozen=True)
+class _FencedSteps:
+    """A runner for a run's host-changing steps: each goes through the run's fence (ResetStopReceipt.step)."""
+
+    runner: SSHCommandRunner
+    receipt: ResetStopReceipt
+
+    async def run(self, command: str, **kwargs):
+        result = await self.runner.run(self.receipt.step(command), **kwargs)
+        if result.exit_code == _CUT_OFF_EXIT:
+            raise ResetCutOff()
+        return result
 
 
 async def reset_pod_gpus(
@@ -1092,7 +1147,8 @@ async def reset_pod_gpus(
                 ]
             )
             return report
-    stop_failed = False
+    steps = _FencedSteps(runner, stop_receipt) if stop_receipt else runner
+    stop_failed = cut_off = False
     preparation_failed = True
     try:
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
@@ -1104,7 +1160,7 @@ async def reset_pod_gpus(
         preparation_failed = False
         # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
         report.stopped_during_reset = True if report.stopped_during_reset else None
-        stopped = await _run(runner, command, timeout=60)
+        stopped = await _run(steps, command, timeout=60)
         if stop_receipt and stopped.exit_code == 125:
             preparation_failed = True
             report.stopped_during_reset = bool(report.stopped_during_reset)
@@ -1151,13 +1207,13 @@ async def reset_pod_gpus(
                 ) for u in plan.targets],
             ))
         if not plan.owns_host:
-            reset = await _run(runner, command, timeout=_RESET_TIMEOUT_SECONDS)
+            reset = await _run(steps, command, timeout=_RESET_TIMEOUT_SECONDS)
         else:
             # the driver refuses -r while Fabric Manager or another host client holds the GPUs; the pod owns them all
             reset = None
             try:
                 reset = await _run(
-                    runner,
+                    steps,
                     build_fabric_reset_command(plan.host_services, command, plan.holder_containers),
                     timeout=_RESET_TIMEOUT_SECONDS + 120,
                 )
@@ -1220,7 +1276,7 @@ async def reset_pod_gpus(
             # least clears the DAH-2427 latch, on the pod's GPUs only
             report.error_code = GpuResetErrorCode.ResetNotSupported
             notes.append(f"nvidia-smi -r refused, the GPUs were not reset: {_head(reset.stdout or reset.stderr)}")
-            for cure in await cure_wedged_gpus(runner, plan.targets):
+            for cure in await cure_wedged_gpus(steps, plan.targets):
                 report.gpus.append(
                     GpuResetOutcome(
                         index=plan.index_by_uuid[cure.gpu_uuid],
@@ -1235,6 +1291,7 @@ async def reset_pod_gpus(
         if save_progress:
             await save_progress(report)
     except GpuResetRefused as refused:
+        cut_off = isinstance(refused, ResetCutOff)
         report.error_code = refused.code
         notes.append(refused.detail)
     except Exception:  # the start below must still run
@@ -1249,6 +1306,8 @@ async def reset_pod_gpus(
             notes.append("the container was not started again while the GPU reset still runs")
         elif pod_left_to_its_delete:
             notes.append("the container was not started again: its delete waits for the pod")
+        elif cut_off:
+            notes.append("the container was not started again: its state was already answered")
         else:
             # a stop without an exit event leaves the container dying: `docker start` is then a no-op,
             # the remount's exec fails on setns and the pod exits seconds later. Wait for the exit, then start; a
@@ -1259,6 +1318,10 @@ async def reset_pod_gpus(
                         await _wait_exited(runner, container_name)
                     await start_container()
                     report.container_restarted = True
+                    break
+                except ResetCutOff as cut:
+                    report.ok, report.container_restarted, report.error_code = False, False, cut.code
+                    notes.append(cut.detail)
                     break
                 except Exception as exc:
                     if attempt:
@@ -1323,15 +1386,23 @@ INTERRUPTED_RESET_SETTLE_SECONDS = STOP_GRACE_SECONDS + 20
 async def interrupted_reset_state(
     runner: SSHCommandRunner, container_name: str, gpu_uuids: list[str],
     settle_seconds: float = INTERRUPTED_RESET_SETTLE_SECONDS,
+    receipt: ResetStopReceipt | None = None,
 ) -> bool | None:
     """Whether the container runs, once two host reads settle_seconds apart agree and each shows no step of a reset run
-    of it still active; None while one may be, or when the host could not be read."""
+    of it still active; None while one may be, or when the host could not be read. A run frozen between two steps shows
+    none either: with its receipt the run is cut off on the host, and only a read after that is the answer."""
     if not gpu_uuids:
         return None
     first = await _interrupted_reset_read(runner, container_name, gpu_uuids)
     if first is None:
         return None
     await asyncio.sleep(settle_seconds)
+    if await _interrupted_reset_read(runner, container_name, gpu_uuids) != first:
+        return None
+    if receipt is None:
+        return first
+    if (await _run(runner, receipt.cut_off())).exit_code != 0:
+        return None
     return first if await _interrupted_reset_read(runner, container_name, gpu_uuids) == first else None
 
 
