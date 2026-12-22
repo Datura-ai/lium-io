@@ -58,9 +58,8 @@ s.settimeout(1)
 replies = 0
 for number in range({DATAGRAMS}):
     try:
-        s.sendto(b"%d" % number, (sys.argv[1], {OVERLAY_PROBE_PORT}))
-        s.recvfrom(64)
-        replies += 1
+        s.sendto(b"lium-overlay-%d" % number, (sys.argv[1], {OVERLAY_PROBE_PORT}))
+        replies += s.recvfrom(64)[0].startswith(b"lium-overlay-")
     except OSError:
         pass
 print("replies=%d" % replies)
@@ -114,25 +113,18 @@ async def _probe_pair(server: JobResult, client: JobResult, server_address: str,
         server_overlay_port, client_overlay_port = await asyncio.gather(
             _overlay_port_state(server_ssh), _overlay_port_state(client_ssh)
         )
-        try:
-            started = await server_ssh.run(
-                f"{_REMOVE_CONTAINER}; {_container_command('-d', _ECHO_SERVER)}",
-                check=False,
-                timeout=COMMAND_TIMEOUT_SECONDS,
-            )
-            completed = await client_ssh.run(
-                f"{_REMOVE_CONTAINER}; {_container_command('', _ECHO_CLIENT, server_address)}",
-                check=False,
-                timeout=COMMAND_TIMEOUT_SECONDS,
-            )
-        finally:
-            await asyncio.gather(
-                *(
-                    ssh.run(_REMOVE_CONTAINER, check=False, timeout=COMMAND_TIMEOUT_SECONDS)
-                    for ssh in (server_ssh, client_ssh)
-                ),
-                return_exceptions=True,
-            )
+        started = await server_ssh.run(
+            f"{_REMOVE_CONTAINER}; {_container_command('-d', _ECHO_SERVER)}",
+            check=False,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+        )
+        completed = await client_ssh.run(
+            f"{_REMOVE_CONTAINER}; {_container_command('', _ECHO_CLIENT, server_address)}",
+            check=False,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+        )
+        # Not in a `finally`: a cancelled sweep must return at once, and `timeout` ends both containers anyway.
+        await server_ssh.run(_REMOVE_CONTAINER, check=False, timeout=COMMAND_TIMEOUT_SECONDS)
     return OverlayPath(
         replies=replies_of(str(completed.stdout or "")) if started.exit_status == 0 else None,
         server_overlay_port=server_overlay_port,

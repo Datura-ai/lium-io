@@ -55,14 +55,15 @@ def test_a_server_container_that_did_not_start_says_nothing_of_the_path(monkeypa
     assert path.replies is None
 
 
-def test_both_containers_are_removed_and_none_takes_the_overlay_port(monkeypatch):
+def test_both_containers_end_by_themselves_and_none_takes_the_overlay_port(monkeypatch):
     server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
 
     _probe(monkeypatch, server, client)
 
+    assert server.commands[-1] == overlay_path_probe._REMOVE_CONTAINER
     for ssh in (server, client):
-        assert ssh.commands[-1] == overlay_path_probe._REMOVE_CONTAINER
-        assert not any("51820" in command for command in ssh.commands)
+        [run] = [command for command in ssh.commands if " run --rm " in command]
+        assert "--entrypoint timeout" in run and "51820" not in run
 
 
 def test_the_container_name_is_excused_by_the_provider_load_gate():
