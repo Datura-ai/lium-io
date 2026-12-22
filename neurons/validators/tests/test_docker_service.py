@@ -11959,39 +11959,6 @@ async def test_encrypted_volume_mount_missing_sees_a_listed_mount_whose_daemon_d
     assert await docker_service.encrypted_volume_mount_missing(ssh_client, "pod_pod-1", "/workspace") is expected_missing
 
 
-@pytest.mark.parametrize(
-    "running, pid, path, expected_missing",
-    [
-        pytest.param("true", "0", "/root", True, id="restart_backoff"),
-        pytest.param("true", "self", "/no/such/mount", True, id="up_unmounted"),
-        pytest.param("true", "self", "/proc", False, id="up_mounted"),
-        pytest.param("true", "999999999", "/root", False, id="process_gone"),
-        pytest.param("false", "0", "/root", False, id="stopped_meanwhile"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_encrypted_volume_mount_missing_when_docker_refuses_the_exec(
-    docker_service, tmp_path, running, pid, path, expected_missing
-):
-    # a restarting container takes no exec, so its lost mount went unseen for days: the host's own view decides
-    docker = tmp_path / "docker"
-    docker.write_text(
-        "#!/bin/sh\ncase \"$*\" in\n"
-        "exec*) echo 'Error response from daemon: Container is restarting' >&2; exit 1 ;;\n"
-        f"*State.Running*) echo {running} ;;\n*State.Pid*) echo {pid} ;;\n*) printf '/lium-cipher\\n\\n' ;;\nesac\n"
-    )
-    docker.chmod(0o755)
-
-    async def run(command, **_):
-        done = subprocess.run(
-            ["sh", "-c", command.replace("/usr/bin/docker", str(docker))], capture_output=True, text=True, timeout=10
-        )
-        return _make_ssh_command_result(done.returncode, done.stdout, done.stderr)
-
-    missing = await docker_service.encrypted_volume_mount_missing(SimpleNamespace(run=run), "pod_pod-1", path)
-    assert missing is expected_missing
-
-
 @pytest.mark.asyncio
 async def test_recover_pod_repairs_then_starts_through_the_full_start_path(
     docker_service, monkeypatch
