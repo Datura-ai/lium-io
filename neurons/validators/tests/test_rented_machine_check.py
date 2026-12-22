@@ -1517,6 +1517,7 @@ async def test_tenant_enforcement_defers_a_pod_its_own_restore_stopped_to_the_ne
         return False
 
     docker.restore_volume_mount_of_running_container.side_effect = cut_restore_then_stop
+    docker.unmounted_stop_outcome.return_value = "stopped"
     lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
     ctx = build_recovery_context(
         context_factory,
@@ -1558,11 +1559,12 @@ def test_pending_half_started_stops_are_retried_before_any_check_that_can_halt_t
     assert not any(isinstance(check, HalfStartedStopRetryCheck) for check in PipelineFactory.build_dry_run_checks())
 
 
-@pytest.mark.parametrize("stop_outcome", ["failed", "unknown"])
+@pytest.mark.parametrize("stop_outcome", ["failed", "unknown", None])
 @pytest.mark.asyncio
 async def test_tenant_enforcement_defers_only_a_confirmed_stop_of_an_unmounted_pod(context_factory, stop_outcome):
     # lio#1827 review: docker refusing the stop leaves the pod running without its mount, so the host fails the check;
-    # a stop it could not confirm is judged next cycle, never counted as the validator's
+    # a stop it could not confirm, or never tried (None: the Redis lock failed first), is judged next cycle, never
+    # counted as the validator's
     ssh = DummySSHClient(pod_running=True, ssh_keys=["ssh-rsa renter"])
     docker = AsyncMock()
     docker.encrypted_volume_mount_missing.return_value = True
@@ -1719,6 +1721,7 @@ async def test_tenant_enforcement_starts_next_cycle_a_pod_it_stopped_while_the_b
         return True
 
     docker.restore_volume_mount_of_running_container.side_effect = restore
+    docker.unmounted_stop_outcome.return_value = "stopped"
     docker.recover_parked_pod_container.side_effect = start_marked
     backend = DummyBackendClient(active=None)  # the backend client answers None on a failed request
 

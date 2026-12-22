@@ -475,13 +475,13 @@ class TenantEnforcementCheck:
                             self._pod_not_running_failure(ctx, pod_container_name, pod_id, diagnostics, extra)
                         )
                     # stopped by this cycle's own restore: a second recovery now would eat the result's reserve,
-                    # so the next cycle restarts it (lio#1827 review F-17); a stop it could not confirm is judged
-                    # then as well, not counted as ours
-                    if stop_outcome == "unknown":
-                        state_by_pod_id[pod_id] = ContainerState.UNKNOWN
-                    else:
+                    # so the next cycle restarts it (lio#1827 review F-17); a stop it could not confirm, or never
+                    # tried because the restore failed before it, is judged then as well, not counted as ours
+                    if stop_outcome == "stopped":
                         state_by_pod_id[pod_id] = ContainerState.EXITED
                         extra.setdefault("pods_stopped_by_validator", []).append(pod_id)
+                    else:
+                        state_by_pod_id[pod_id] = ContainerState.UNKNOWN
                     ssh_pub_keys = []
                     continue
             if pod_running:
