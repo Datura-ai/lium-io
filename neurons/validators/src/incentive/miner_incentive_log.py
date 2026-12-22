@@ -894,6 +894,7 @@ class MinerLogLine(BaseModel):
         paid_fraction: float,
         pay_factor: float,
         secure_share: float = 1.0,
+        floor_factor: float = 0.0,
     ) -> MinerLogLine:
         cap_note: str = (
             f" Spot cap dilution applied: {result.spot_gpus_in_bucket} idle Spot GPUs of this GPU model "
@@ -907,7 +908,10 @@ class MinerLogLine(BaseModel):
                 "Spot-tier incentive for executor is calculated successfully. Formula: "
                 "unbucketed_share * gpu_count * effective_rate / unbucketed_rental_cost, "
                 f"effective_rate = min({pay_factor:g} * filler_revenue_per_gpu_hour, secure_rate) "
-                f"(secure_rate = {secure_share:g} * hourly_rate * sysbox_multiplier * driver_multiplier) "
+                f"(secure_rate = {secure_share:g} * secure_pay * sysbox_multiplier * driver_multiplier; secure_pay = "
+                f"max(hourly_rate * the Secure cap multiplier of the GPU model and bucket, {floor_factor:g} * "
+                "filler_revenue_per_gpu_hour where a Secure node gets that floor: a sample at the Secure size): "
+                "what an idle Secure node of this configuration is paid) "
                 "* spot_cap_multiplier (min(spot GPUs, spot_cap) / spot GPUs: idle Spot GPUs of the "
                 "GPU model and bucket share the Secure cap, in a pool of their own) "
                 "* spot_pool_multiplier (below 1 when the GPU model's spot nodes together would be paid "
