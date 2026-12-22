@@ -92,7 +92,7 @@ def live_digest(monkeypatch):
         value = served["digest"]
         return value.pop(0) if isinstance(value, list) else value  # a list: one answer per lookup
 
-    monkeypatch.setitem(CachedTemplateVerificationCheck.run.__globals__, "fetch_docker_hub_digest", fetch)
+    monkeypatch.setitem(CachedTemplateVerificationCheck.run.__globals__, "fetch_image_digest", fetch)
     return served
 
 
