@@ -16,6 +16,7 @@ setup) is an error, not a fault: the validator does not penalise what it could n
 Prints one line `GPU_FAULT_PROBE_JSON: {...}`. Exit 0 ok, 1 fault, 2 could not run.
 `--heat-seconds` (GpuThermalThrottleCheck, DAH-6469) adds dense FMA work per card after the fault rounds
 (HEAT_PTX), compute-bound so it heats the card; the validator reads the cards with its own scrape meanwhile.
+PostRentalGpuRecheckCheck uses it as the load a node owes after a GPU dropout.
 `--nvml-only` (GpuMemoryHealthCheck) reads NVML once and runs no CUDA: status ok, flagged (see
 `flags`) or error, exit 0. It also lists, per card, the new hardware Xids since `--xid-after` (`xid_faults`),
 which do not set the status.

@@ -22,8 +22,8 @@ GPU_LOST availability entry: the backend hides the node and refuses new rentals,
 leaves `active`, billing and a rental already on the node alone.
 
 No timer ends the hold. The first unrented cycle whose scrape reads clean ends it and owes the every-card load test
-(PostRentalGpuRecheckCheck: the all-cards matmul and the kernel-fault probe), which runs later in that same cycle: a
-pass lists the node; a failure, a cycle that skips the test (a filler) or gets no verdict fails the cycle and keeps
+(PostRentalGpuRecheckCheck: the all-cards matmul, the kernel-fault probe and 30 minutes of load), which starts later in
+that same cycle and lists the node once the whole load has passed; a failure, a cycle that skips the test (a filler) or gets no verdict fails the cycle and keeps
 the test owed for the next one, and a card that drops again
 starts a new hold. A clean cycle under a live rental keeps the node hidden (the test cannot run beside the renter's
 pod) until a clean unrented cycle.

@@ -21,6 +21,10 @@ GpuLossHoldCheck sets the marker too (source `gpu_loss_hold`) on the first clean
 marker only a pass lets the node list: a failure or a cycle with no verdict (a filler that could not be removed) fails the node with a
 GPU_LOST availability entry (WAITING_AFTER_GPU_LOSS: the backend hides the node, which a failed cycle alone does not
 do while the row is still active) and keeps the marker, where a post-rental recheck lets the node proceed on no verdict.
+
+DAH-8759: a pass there needs GPU_LOSS_LOAD_SECONDS of dense load on every card at once: a card that drops out under a
+renter's load passes the short probes (15-22 Dec: 22 of 47 nodes lost a card again after they listed). One cycle has
+no room for it, so each cycle adds what fits and the marker keeps the sum; a failure starts it again from zero.
 """
 
 from __future__ import annotations
@@ -50,7 +54,7 @@ from .capability import (
     record_all_cards_pass,
     unanswered_cards_on_lium_workload,
 )
-from .gpu_fault_probe import GpuFaultProbeCheck
+from .gpu_fault_probe import PROBE_TIMEOUT_SECONDS, GpuFaultProbeCheck
 from .gpu_model_truth import (
     expected_cc_and_sm,
     gpu_model_mismatches,
@@ -59,6 +63,7 @@ from .gpu_model_truth import (
 )
 from .rental_owner import rental_of_this_node
 from .sshd_bootstrap import remove_lium_fillers
+from .task_time import task_seconds_left
 
 if TYPE_CHECKING:
     from services.matrix_validation_service import AllCardsProbe
@@ -68,6 +73,10 @@ logger = logging.getLogger(__name__)
 MAX_MARKED_CARDS = 16
 # GpuLossHoldCheck's marker: a node back from a GPU dropout lists only on a pass, never on no verdict
 SOURCE_GPU_LOSS_HOLD = "gpu_loss_hold"
+# DAH-8759: the load every card owes after a dropout, summed over cycles
+GPU_LOSS_LOAD_SECONDS = 30 * 60
+# cycle time kept after the load for the checks behind this one and the report
+LOAD_RESERVE_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -76,6 +85,7 @@ class CardProbes:
     # no all-cards verdict: skipped on a multi-card node, or lost to SSH, a timeout or the wall clock
     all_cards_inconclusive: bool
     fault_probe: CheckResult
+    load_seconds: int  # dense load every card finished in this run
 
 
 @dataclass(frozen=True)
@@ -85,6 +95,7 @@ class RecheckMarker:
     flags: list[Any] = field(default_factory=list)
     cards: list[dict[str, str]] = field(default_factory=list)
     at: str = ""  # when the marker was last written; record_marker sets it
+    load_seconds: int = 0  # load passed so far, of GPU_LOSS_LOAD_SECONDS
 
     @classmethod
     def parse(cls, raw: Any) -> RecheckMarker:
@@ -208,15 +219,19 @@ class PostRentalGpuRecheckCheck:
                 self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
                 return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
 
-        probes = await self._run_every_card_probes(ctx, what)
+        after_gpu_loss = marker.source == SOURCE_GPU_LOSS_HOLD
+        load_owed = GPU_LOSS_LOAD_SECONDS - marker.load_seconds if after_gpu_loss else 0
+        probes = await self._run_every_card_probes(ctx, what, load_owed)
         if probes.failures:
             what["error"] = "; ".join(probes.failures)
             await self._refresh_marker(ctx, key, what)
+            if marker.load_seconds:
+                await record_marker(ctx, replace(marker, load_seconds=0))
             self._log(ctx, "POST_RENTAL_GPU_RECHECK_FAILED", what, logging.WARNING)
             return CheckResult(
                 passed=False,
                 event=render_message(Msg.FAILED, ctx=ctx, check_id=self.check_id, what=what),
-                extra_events=[self._unlisted(ctx, what, Msg.FAILED)] if marker.source == SOURCE_GPU_LOSS_HOLD else [],
+                extra_events=[self._unlisted(ctx, Msg.FAILED.reason)] if after_gpu_loss else [],
             )
         if (
             probes.fault_probe.event.reason_code != GpuFaultProbeMessages.PROBE_OK.reason
@@ -227,6 +242,15 @@ class PostRentalGpuRecheckCheck:
             await self._refresh_marker(ctx, key, what)
             self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
             return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
+        if probes.load_seconds < load_owed:
+            loaded = marker.load_seconds + probes.load_seconds
+            await record_marker(ctx, replace(marker, load_seconds=loaded))
+            what["load_seconds"] = loaded
+            self._log(ctx, "POST_RENTAL_GPU_RECHECK_LOAD_OWED", what, logging.INFO)
+            progress = f"passed {loaded // 60} of {GPU_LOSS_LOAD_SECONDS // 60} minutes"
+            if heat_errors := what["fault_probe"]["heat_errors"]:
+                progress += f"; the load did not start: {heat_errors[0]}"
+            return CheckResult(passed=False, event=self._unlisted(ctx, progress))
         await self._clear_marker(ctx, key, what)
         self._log(ctx, "POST_RENTAL_GPU_RECHECK_PASSED", what, logging.INFO)
         return CheckResult(
@@ -239,9 +263,9 @@ class PostRentalGpuRecheckCheck:
         proceed; a node back from a GPU dropout stays unlisted until the test has passed on every card."""
         if marker.source != SOURCE_GPU_LOSS_HOLD:
             return CheckResult(passed=True, event=render_message(msg, ctx=ctx, check_id=self.check_id, what=what))
-        return CheckResult(passed=False, event=self._unlisted(ctx, what, msg))
+        return CheckResult(passed=False, event=self._unlisted(ctx, msg.reason))
 
-    def _unlisted(self, ctx: Context, what: dict[str, Any], msg):
+    def _unlisted(self, ctx: Context, load_test: str):
         """The GPU_LOST availability entry that keeps a node back from a dropout off the market."""
         return render_message(
             Msg.WAITING_AFTER_GPU_LOSS,
@@ -251,7 +275,7 @@ class PostRentalGpuRecheckCheck:
                 "reach_source": str(ReachSource.VALIDATOR),
                 "reach_target": str(ReachTarget.GPU),
                 "executor_uuid": ctx.executor.uuid,
-                "load_test": msg.reason,
+                "load_test": load_test,
             },
         )
 
@@ -316,8 +340,9 @@ class PostRentalGpuRecheckCheck:
             what["marker_refresh_error"] = str(exc)
 
     @staticmethod
-    async def _run_every_card_probes(ctx: Context, what: dict[str, Any]) -> CardProbes:
-        """The all-cards matmul and the kernel-fault probe, whatever their own flags say."""
+    async def _run_every_card_probes(ctx: Context, what: dict[str, Any], load_owed: int) -> CardProbes:
+        """The all-cards matmul and the kernel-fault probe, whatever their own flags say, then as much of the owed
+        load as the cycle has room for."""
         failures: list[str] = []
         all_cards_probe = await ctx.services.validation.probe_all_claimed_cards(
             ctx.ssh, ctx.executor, ctx.default_extra, ctx.state.specs or {}
@@ -359,14 +384,21 @@ class PostRentalGpuRecheckCheck:
             if mismatches:
                 what["gpu_model_mismatch"] = mismatches[0].as_dict()
                 failures.append(f"gpu model: card {mismatches[0].card_index} is below {mismatches[0].reported_gpu_model}")
-        probe = await GpuFaultProbeCheck(is_post_rental_recheck=True).run(ctx)
+        room = int(task_seconds_left(ctx)) - PROBE_TIMEOUT_SECONDS - LOAD_RESERVE_SECONDS
+        # a run that already cannot pass spends no minutes on the load
+        heat_seconds = 0 if failures or inconclusive else max(0, min(load_owed, room))
+        probe = await GpuFaultProbeCheck(is_post_rental_recheck=True, heat_seconds=heat_seconds).run(ctx)
+        devices = (probe.event.what_we_saw.get("probe") or {}).get("devices") or []
+        # a card reports heat_s only after the whole load; heat_error is a card the load never ran on
+        loaded = bool(devices) and all("heat_s" in device for device in devices)
         what["fault_probe"] = {
             "reason": probe.event.reason_code,
             "error": probe.event.what_we_saw.get("error"),
+            "heat_errors": [device["heat_error"] for device in devices if "heat_error" in device],
         }
         if not probe.passed:
             failures.append(f"fault probe: {probe.event.what_we_saw.get('error')}")
-        return CardProbes(failures, inconclusive, probe)
+        return CardProbes(failures, inconclusive, probe, heat_seconds if loaded else 0)
 
     @staticmethod
     def _log(ctx: Context, key: str, what: dict[str, Any], level: int) -> None:
