@@ -734,6 +734,7 @@ _PRERUN_HOST_PROBE_TIMEOUT_SECONDS = NVIDIA_SMI_TIMEOUT_SECONDS
 _CUSTOMER_CONTAINER_REMOVAL_TIMEOUT_SECONDS = 60
 # DAH-5392: bounds the backend's rental-active answers for a create's whole sweep of unlisted pods; no answer keeps the pod
 _POD_RENTAL_ACTIVE_TIMEOUT_SECONDS = 15
+_PORT_CLAIM_RENTAL_READ_SECONDS = 5
 # a provider could leave thousands of stopped pod_<uuid> containers: one sweep asks about at most this many,
 # and keeps the rest unchecked (a later create's sweep asks again)
 MAX_UNLISTED_POD_LOOKUPS = 20
@@ -6417,14 +6418,27 @@ class DockerService:
         """The backend's free ports less those this validator gave another pod's create on the node that has not ended.
         The backend lists a pod's ports as busy only once its create reports, so two creates on one node read the same
         offer; SSH takes the highest free port and the rest the lowest, so both would get the same host ports. Not
-        skipped when too few are left: those ports are held, and using them fails the bind."""
+        skipped when too few are left: those ports are held, and using them fails the bind.
+        A pod whose rental is closed holds none: a rent that ends a Spot pod sends no delete for it, and this create
+        removes its container before `docker run`."""
         try:
-            pending = await self.redis_service.pending_pod_ports(executor_id, exclude_pod=pod_id)
+            claims = await self.redis_service.pending_pod_port_claims(executor_id)
         except Exception as e:
             logger.warning(f"pending pod ports unknown for executor {executor_id}: {str(e)[:100]}")
             return available_ports
         own = {mapping["external_port"] for mapping in pod_mapping.values()}
-        free = {port: mapping for port, mapping in available_ports.items() if port not in pending or port in own}
+        claims = [(port, pod) for port, pod in claims if pod != pod_id and port in available_ports and port not in own]
+        closed: set[str] = set()
+        siblings = sorted({f"{POD_CONTAINER_PREFIX}{pod}" for _, pod in claims if pod})
+        if siblings:
+            try:
+                # short: the executor lock is held here, and another create waits 10 s for it
+                async with asyncio.timeout(_PORT_CLAIM_RENTAL_READ_SECONDS):
+                    closed = await self._pods_with_closed_rental(siblings, {"executor_uuid": executor_id})
+            except TimeoutError:
+                logger.warning(f"executor {executor_id}: rentals of the pods holding ports not read in time")
+        held = {port for port, pod in claims if f"{POD_CONTAINER_PREFIX}{pod}" not in closed}
+        free = {port: mapping for port, mapping in available_ports.items() if port not in held}
         if len(free) < len(available_ports):
             logger.info(
                 f"executor {executor_id}: skipping {len(available_ports) - len(free)} ports another pod's create holds"
