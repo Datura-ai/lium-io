@@ -14538,8 +14538,14 @@ async def test_a_create_gets_the_ports_of_a_pod_whose_rental_is_closed(
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
     docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
-    answer = SimpleNamespace(allows_container_cleanup=lambda: ended)
-    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=AsyncMock(return_value=answer))
+    lock = docker_service.redis_service.acquire_executor_lock.return_value
+
+    async def rental_active(pod_id):
+        # the backend can take seconds, and another create waits 10 s for the lock
+        assert lock.__aenter__.await_count == lock.__aexit__.await_count
+        return SimpleNamespace(allows_container_cleanup=lambda: ended)
+
+    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=AsyncMock(side_effect=rental_active))
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20010)]
     spot_id = uuid4()
 
@@ -14562,7 +14568,7 @@ async def test_a_slow_rental_answer_keeps_only_its_own_pods_ports(
     """Review of #2918: one answer past the deadline must not discard the rental already confirmed closed."""
     from services import docker_service as ds_module
 
-    monkeypatch.setattr(ds_module, "_PORT_CLAIM_RENTAL_READ_SECONDS", 0.05)
+    monkeypatch.setattr(ds_module, "_POD_RENTAL_ACTIVE_TIMEOUT_SECONDS", 0.05)
     closed_id, slow_id = str(uuid4()), str(uuid4())
 
     async def rental_active(pod_id):
