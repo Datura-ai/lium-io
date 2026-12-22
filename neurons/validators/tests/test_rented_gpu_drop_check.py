@@ -1057,6 +1057,53 @@ async def test_a_fault_never_recorded_is_delivered_before_the_recovery(context_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("down_cycles", [2, 3, 4])
+async def test_a_card_that_fails_again_before_the_fault_is_recorded_keeps_both_incidents(context_factory, down_cycles):
+    t_fault, t_clean, t_again, t_clean_again, t_last = times = [
+        f"2026-11-02T10:{minute}:00+00:00" for minute in ("00", "05", "10", "15", "20")
+    ]
+    services = _services()
+    report = services.backend.report_rented_gpu_drop
+    taken = []
+    clock = _at(*times)
+    try:
+        for cycle, listed in enumerate([UUIDS[:7], UUIDS, UUIDS[:6], UUIDS, UUIDS]):
+            up = cycle >= down_cycles
+            report.return_value = NOTIFIED if up else None
+            report.reset_mock()
+            _restart_validator()  # the queue is in Redis, not only in this process
+            await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=listed, count=len(listed)))
+            taken += [c.kwargs for c in report.await_args_list if up]
+    finally:
+        clock.stop()
+
+    assert [(k["state"], k["first_seen_at"], k["observed_at"], k["visible_gpu_count"]) for k in taken] == [
+        ("fault", t_fault, t_fault, 7),
+        ("recovered", t_fault, t_clean, 0),
+        ("fault", t_again, t_again, 6),
+        ("recovered", t_again, t_clean_again, 0),
+    ]
+    assert not await services.redis.get(rented_gpu_drop._key(POD_ID))
+
+
+@pytest.mark.asyncio
+async def test_a_held_fault_that_heals_leaves_only_the_earlier_incident_to_deliver(context_factory):
+    services = _services(answer=None)
+    report = services.backend.report_rented_gpu_drop
+    # one NVML error cut the rows short while the driver still counts every card: held for a second cycle
+    held = {"listed": UUIDS[:7], "scrape_error": "NVMLError: Unknown Error"}
+    for cards in ({"listed": UUIDS[:7], "count": 7}, {"listed": UUIDS}, held):
+        await RentedGpuDropCheck().run(_ctx(context_factory, services, **cards))
+    report.reset_mock()
+    report.return_value = NOTIFIED
+    await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS))
+
+    assert _states(services) == ["fault", "recovered"]
+    assert len({c.kwargs["first_seen_at"] for c in report.await_args_list}) == 1
+    assert not await services.redis.get(rented_gpu_drop._key(POD_ID))
+
+
+@pytest.mark.asyncio
 async def test_the_backend_client_posts_observed_at():
     from unittest.mock import AsyncMock
 
