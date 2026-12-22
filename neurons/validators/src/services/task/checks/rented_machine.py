@@ -1809,8 +1809,10 @@ async def _check_pod_running_and_read_authorized_keys(
     )
 
 
-# DAH-7429: the exit-code read is report-only, so it gets its own short bound and never spends the pod reads' budget
-START_COMMAND_EXIT_CODE_READ_SECONDS = 2.0
+# DAH-7429: the exit-code read is report-only, so it gets its own short bound and never spends the pod reads' budget.
+# Each host command ends itself first: giving up on the SSH side alone leaves the command running on the host.
+START_COMMAND_EXIT_CODE_READ_SECONDS = 3.0
+_START_COMMAND_READ_HOST_BOUND = "timeout -k 1 1 "
 
 
 async def _read_start_command_run(ctx: Context, container_id: str) -> StartCommandRun | None:
@@ -1823,7 +1825,9 @@ async def _read_start_command_run(ctx: Context, container_id: str) -> StartComma
         return None
     read_code = DockerCommand.exec_command(container_id, f"cat {START_COMMAND_EXIT_CODE_FILE}")
     command = (
-        f"/usr/bin/docker inspect -f '{{{{.State.StartedAt}}}}' {shlex.quote(container_id)} && {{ {read_code} || true; }}"
+        f"{_START_COMMAND_READ_HOST_BOUND}/usr/bin/docker inspect -f '{{{{.State.StartedAt}}}}' {shlex.quote(container_id)}"
+        # no file yet is an answer (the command still runs); a read cut off by the bound is none
+        f" && {{ {_START_COMMAND_READ_HOST_BOUND}{read_code}; case $? in 124|137) false;; esac; }}"
     )
     try:
         result = await asyncio.wait_for(ctx.ssh.run(command), seconds)

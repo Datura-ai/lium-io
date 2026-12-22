@@ -514,15 +514,30 @@ async def test_start_command_run_read(ssh, expected):
 
 
 @pytest.mark.asyncio
-async def test_the_run_read_is_one_valid_host_shell_command():
-    sent = []
-    ssh = SimpleNamespace(run=AsyncMock(side_effect=lambda command: sent.append(command) or SimpleNamespace(
-        stdout=f"{STARTED}\n", stderr="", exit_status=0)))
+@pytest.mark.parametrize(
+    ("exec_body", "expected"),
+    [
+        ("echo 137", StartCommandRun("cid", STARTED_AT, 137)),
+        ("exit 1", StartCommandRun("cid", STARTED_AT, None)),  # no file yet
+        ("echo $$ > {pid}; exec sleep 30", None),  # cut off on the host: unknown, not "still running"
+    ],
+)
+async def test_the_run_read_ends_on_the_host_too(tmp_path, exec_body, expected):
+    docker, pid = tmp_path / "docker", tmp_path / "pid"
+    docker.write_text(f"#!/bin/sh\n[ $1 = inspect ] && echo {STARTED} && exit 0\n{exec_body.format(pid=pid)}\n")
+    docker.chmod(0o755)
+
+    async def run(command):
+        done = subprocess.run(
+            ["/bin/sh", "-c", command.replace("/usr/bin/docker", str(docker))], capture_output=True, text=True, timeout=10
+        )
+        return SimpleNamespace(stdout=done.stdout, stderr=done.stderr, exit_status=done.returncode)
+
     with patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=600.0):
-        await _read_start_command_run(SimpleNamespace(ssh=ssh), "cid")
-    (command,) = sent
-    assert command.startswith("/usr/bin/docker inspect -f '{{.State.StartedAt}}' cid && {")
-    assert subprocess.run(["/bin/sh", "-n", "-c", command]).returncode == 0
+        assert await _read_start_command_run(SimpleNamespace(ssh=SimpleNamespace(run=run)), "cid") == expected
+    if pid.exists():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
 
 
 @pytest.mark.asyncio
