@@ -65,6 +65,9 @@ STREAK_GAP_SECONDS = 3600
 FLEET_KEY = "container_outbound"
 _REDIS_PREFIX = "container_outbound"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
+# readings whose save failed, by Redis key: newer than the stored ones, so a pass is never forgotten.
+# shortcut: a validator restart before the next save loses them, as it does any reading not saved
+_UNSAVED: dict[str, dict[str, Any]] = {}
 # cycle time kept for the checks after this one and the Redis save
 _RESERVE_SECONDS = 30
 _PROBE_SCRIPT = egress_probe_script(OUTBOUND_TARGETS)
@@ -355,6 +358,8 @@ class ContainerOutboundCheck:
 
     async def _load(self, ctx: Context, key: str) -> dict[str, Any] | None:
         """The stored readings; {} when there are none, None when they could not be read (unknown, never empty)."""
+        if key in _UNSAVED:
+            return _UNSAVED[key]
         try:
             # the read runs before the budget guard, so it gets only the time above the reserve
             budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS)
@@ -372,7 +377,9 @@ class ContainerOutboundCheck:
             # the save may use half of the reserve, the checks after this one keep the rest
             budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS / 2)
             await asyncio.wait_for(ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS), timeout=budget)
+            _UNSAVED.pop(key, None)
         except Exception:  # noqa: BLE001 — includes the timeout
+            _UNSAVED[key] = state
             logger.warning(_m("Container outbound: could not record the reading", extra=get_extra_info(ctx.default_extra)))
 
     def _result(self, ctx: Context, template, what: dict[str, Any]) -> CheckResult:

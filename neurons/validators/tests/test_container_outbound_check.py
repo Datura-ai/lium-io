@@ -86,6 +86,13 @@ class FakeRunner:
         return answer if isinstance(answer, SSHCommandResult) else result(answer)
 
 
+@pytest.fixture(autouse=True)
+def _no_unsaved_readings():
+    module._UNSAVED.clear()
+    yield
+    module._UNSAVED.clear()
+
+
 class FleetRedis:
     """Redis with the fleet window, preloaded with `bad` failing nodes out of `total` other providers' nodes."""
 
@@ -756,6 +763,30 @@ async def test_a_slow_state_read_never_runs_past_the_task_budget():
         # the state read gets only the time above the reserve; then too little is left to probe
         result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
     assert result.passed and runner.commands == []
+
+
+async def test_a_pass_whose_save_failed_still_ends_the_failure_streak():
+    class Redis(FleetRedis):
+        down = False
+
+        async def set(self, key, value, ex=None):
+            if self.down:
+                raise ConnectionError("redis down")
+            await super().set(key, value, ex)
+
+    redis = Redis()
+    with flags():
+        async def cycle(reading):
+            return await ContainerOutboundCheck().run(make_ctx(FakeRunner(reading), redis))
+
+        await cycle(DOWN)
+        assert not (await cycle(DOWN)).passed
+        redis.down = True
+        assert (await cycle(UP)).passed
+        redis.down = False
+        assert (await cycle(DOWN)).passed  # the first failure after the pass, never the third in a row
+        assert module._UNSAVED == {}
+        assert not (await cycle(DOWN)).passed
 
 
 async def test_a_stalled_save_of_a_dropped_count_never_runs_past_the_task_budget():
