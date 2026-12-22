@@ -10779,6 +10779,7 @@ def _run_gocryptfs_setup_script_in_sandbox(script: str) -> tuple[int, str, str]:
     with open(gocryptfs_stub, "w") as handle:
         handle.write(
             "#!/bin/sh\n"
+            '[ "$1" != "-init" ] || touch "$2/gocryptfs.diriv" "$2/gocryptfs.conf" || exit 1\n'
             'for arg in "$@"; do\n'
             '  [ "$arg" = "-passfile" ] && exit 0\n'
             "done\n"
@@ -12373,7 +12374,33 @@ def test_gocryptfs_script_still_initialises_at_create_time():
         passfile_path="/tmp/pf",
     )
 
-    assert "gocryptfs -init /lium-cipher -scryptn 10 " in script
+    assert 'gocryptfs -init "$_i" -scryptn 10 ' in script
+
+
+def test_a_new_volume_is_initialised_beside_files_the_start_command_already_wrote(tmp_path):
+    # -init on the volume itself failed the create: "Invalid cipherdir: directory /lium-cipher not empty"
+    volume, bin_dir = tmp_path / "cipher", tmp_path / "bin"
+    volume.mkdir()
+    bin_dir.mkdir()
+    (volume / "engine").write_text("the start command's")
+    gocryptfs = bin_dir / "gocryptfs"  # as the real -init: only an empty folder, and both files into it
+    gocryptfs.write_text(
+        '#!/bin/sh\n[ -z "$(ls -A "$2")" ] || { echo "Invalid cipherdir: directory $2 not empty" >&2; exit 6; }\n'
+        'touch "$2/gocryptfs.diriv" "$2/gocryptfs.conf"\n'
+    )
+    gocryptfs.chmod(0o755)
+    init = docker_service_module._shell_branch_when_gocryptfs_config_missing(allow_init=True)
+
+    result = subprocess.run(
+        ["sh", "-ec", init.replace("/lium-cipher", str(volume))],
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "_pf": "/dev/null"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert sorted(os.listdir(volume)) == ["engine", "gocryptfs.conf", "gocryptfs.diriv"]
 
 
 def test_gocryptfs_mount_keeps_the_page_cache_on_open():
