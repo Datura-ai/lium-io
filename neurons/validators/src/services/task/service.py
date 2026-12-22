@@ -44,7 +44,6 @@ from .messages import (
     CYCLE_END_READ_REASONS,
     REASON_CODE_DOCS_URL,
     ZEROED_BEFORE_THE_BUDGET_STOP,
-    GpuAttestationIdentityMessages,
     GpuLossHoldMessages,
     NodeAccountMessages,
     PostRentalGpuRecheckMessages,
@@ -324,7 +323,6 @@ def with_gpu_loss_wait(
     # failed already reported the GPU loss with its result
     if not (
         GpuLossHoldMessages.CLEAN_AGAIN.reason in reasons
-        and events[-1].reason_code != GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason
         and PostRentalGpuRecheckMessages.PASSED.reason not in reasons
         and not any(error.get("reason_code") == AvailabilityErrorCode.GPU_LOST for error in errors or [])
     ):
