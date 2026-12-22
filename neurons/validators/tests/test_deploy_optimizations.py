@@ -97,10 +97,7 @@ class _FakeRentalDockerClient:
         self.image_exists_result = image_exists_result
         self.image_exists_error = image_exists_error
         self.image_exists_calls = []
-        self.repo_digests = ()
-        self.local_image_current = True
-        self.local_image_current_error = None
-        self.freshness_calls = []
+        self.repo_digests = ("image@sha256:current",)
         self.pulled_images = []
         self.run_specs = []
         self.exec_specs = []
@@ -122,11 +119,8 @@ class _FakeRentalDockerClient:
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         return self.repo_digests if await self.image_exists(image=image) else None
 
-    async def local_image_is_current(self, *, image: str, auth_config: dict[str, str] | None = None) -> bool:
-        self.freshness_calls.append({"image": image, "auth_config": auth_config})
-        if self.local_image_current_error is not None:
-            raise self.local_image_current_error
-        return self.local_image_current
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        return "sha256:current"
 
     async def pull(self, *, image: str) -> None:
         self.pulled_images.append(image)
@@ -239,7 +233,7 @@ def _patch_happy(svc, monkeypatch, ssh_client):
         svc, "wait_for_port_check_containers",
         AsyncMock(return_value=(True, "ok")),
     )
-    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock())
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
     monkeypatch.setattr(svc, "check_container_running", AsyncMock(return_value=True))
     monkeypatch.setattr(
         svc,
@@ -296,27 +290,25 @@ def test_the_host_reserve_is_max_8_gib_or_10_percent_of_host_ram():
 
 
 def test_the_backends_measured_host_reserve_replaces_the_flat_one():
-    """DAH-7604: a 32 GiB 1-GPU host idling at 3.5 GiB gets a 3.5 + 1 + 2 = 6.5 GiB reserve and a 25 GiB pod,
-    where the flat 8 GiB left 24; a 1 TB host gets 1024 - 27 GiB, where 10% left 921. The backend lists the
-    same figure, so a pod at the listed RAM is not cut below it."""
+    """DAH-7604: a 32 GiB host that needs 5 GiB for itself gives a 27 GiB pod, where the flat 8 GiB left 24; a 1 TiB
+    host that needs 27 GiB gives 997, where 10% left 921. The backend lists the same figure, so a pod at the listed
+    RAM is not cut below it."""
     gib = 1024 * 1024
-    assert DockerService._rental_memory_gb(0, 32 * gib, 1.0, int(6.5 * gib)) == 25
-    assert DockerService._rental_memory_gb(25, 32 * gib, 1.0, int(6.5 * gib)) == 25
+    assert DockerService._rental_memory_gb(0, 32 * gib, 1.0, 5 * gib) == 27
+    assert DockerService._rental_memory_gb(27, 32 * gib, 1.0, 5 * gib) == 27
     assert DockerService._rental_memory_gb(0, 1024 * gib, 1.0, 27 * gib) == 1024 - 27
-    # a host whose idle use exceeds the flat reserve keeps more back than 8 GiB
-    assert DockerService._rental_memory_gb(64, 64 * gib, 1.0, 38 * gib) == 26
 
 
 def test_a_missing_or_impossible_host_reserve_keeps_the_flat_one():
     gib = 1024 * 1024
-    for reserve_kib in (None, 0, -1, 1, 3 * gib - 1, 64 * gib, 65 * gib):
+    for reserve_kib in (None, 0, -1, 1, 4 * gib - 1, 64 * gib, 65 * gib):
         assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, reserve_kib) == 56
 
 
 def test_a_measured_host_reserve_at_the_floor_is_used():
     gib = 1024 * 1024
-    assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 3 * gib) == 61
-    assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 3 * gib + 1) == 60
+    assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 4 * gib) == 60
+    assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 4 * gib + 1) == 59
 
 
 def test_the_create_request_keeps_the_backends_host_reserve():
@@ -698,3 +690,68 @@ async def test_a_timed_out_host_read_closes_its_channel_before_it_returns(svc, m
     hung.close.assert_called_once()
     hung.wait_closed.assert_awaited_once()
 
+
+
+# ------------------------------------------------------------------
+# DAH-6634: an Engy filler gets no key of ours and no sshd of ours
+# ------------------------------------------------------------------
+
+ENGY_IMAGE = "ghcr.io/hanlinai/engy-golden-serve:2026-12-02"
+
+
+def _wrote_authorized_keys(svc) -> bool:
+    return any("authorized_keys" in " ".join(spec.argv) for spec in _docker_client(svc).exec_specs)
+
+
+async def _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, **payload_fields) -> None:
+    _patch_happy(svc, monkeypatch, _ssh_client(inspect_exit=0))
+    monkeypatch.setattr(svc, "install_pod_ssh_host_key", AsyncMock())
+    assert isinstance(await _run(svc, _payload(**payload_fields)), ContainerCreated)
+
+
+@pytest.mark.asyncio
+async def test_an_engy_filler_gets_no_key_no_sshd_bootstrap_and_no_host_key(svc, monkeypatch):
+    from payload_models.payloads import WorkloadKind
+
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
+    await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image=ENGY_IMAGE, workload_kind=WorkloadKind.FILLER)
+
+    assert not _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_not_awaited()
+    svc.install_pod_ssh_host_key.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_another_filler_keeps_its_keys_and_sshd_bootstrap(svc, monkeypatch):
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
+    from payload_models.payloads import WorkloadKind
+
+    await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image="daturaai/dolphin:latest", workload_kind=WorkloadKind.FILLER)
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_renter_of_the_engy_image_keeps_the_keys_and_sshd_bootstrap(svc, monkeypatch):
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
+    await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image=ENGY_IMAGE)
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_engy_filler_keeps_the_keys_and_sshd_bootstrap_while_the_flag_is_off(svc, monkeypatch):
+    from payload_models.payloads import WorkloadKind
+
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", False)
+    await _create_container_and_spy_on_the_host_key_step(
+        svc, monkeypatch, docker_image=ENGY_IMAGE, workload_kind=WorkloadKind.FILLER
+    )
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()

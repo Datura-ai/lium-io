@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import re
 import shlex
 import time
 from types import SimpleNamespace
@@ -19,6 +21,8 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 from payload_models.payloads import ContainerCreated, ContainerWarningCode, FailedContainerRequest
 from test_deploy_optimizations import _executor_info, _patch_happy, _payload, _ssh_result
+
+from datura import rental_egress
 
 from core.docker_utils import DockerCommand
 from core.utils import retry_ssh_command
@@ -34,7 +38,9 @@ from services.docker_service import (
 from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, STOPPED_UNITS_READ_COMMAND
 from services.host_memory_guard import host_memory_guard_script
 from services.hung_gpu_reset import HUNG_GPU_QUERY_COMMAND, HungGpuResult
+from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD
 from services.redis_service import GPU_RESET_PENDING_KIND
+from services.rental_docker_sdk import build_gpu_docker_config
 from services.prerun_host_probe import prerun_host_probe_command
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
 
@@ -69,6 +75,12 @@ def _parked_at(monkeypatch):
     monkeypatch.setattr("services.docker_service.time", SimpleNamespace(time=lambda: _PARKED_AT, monotonic=time.monotonic))
 
 
+@pytest.fixture(autouse=True)
+def _rules_in_place_before_the_park(monkeypatch):
+    # the create's first rules check runs on its own connection before the park; test_rental_egress_guard.py covers it
+    monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
+
+
 def _kept(payload) -> str:
     return f"kept_unmounted_{payload.pod_id}_{_PARKED_AT}"
 
@@ -83,9 +95,13 @@ def _ssh_recording(*, container_present: bool = True, stop_exit: int = 0, rename
     client.parked_present = False
     # names of kept_unmounted_<pod id>_* containers on the host
     client.kept: list[str] = []
+    # the pre-stop volume check's answer: a pod without an encrypted volume unless a test says otherwise
+    client.volume_files = _ssh_result(stdout="plain\n")
 
     def _side(cmd, *args, **kwargs):
         client.commands.append(cmd)
+        if "gocryptfs.diriv" in cmd:
+            return client.volume_files
         if "docker ps -a" in cmd and "--filter name=" in cmd:
             names = [part.split()[0].rstrip("$").strip("'") for part in cmd.split("--filter name=^")[1:]]
             kept = [k for n in names if n.startswith("kept_unmounted_") for k in client.kept if k.startswith(n)]
@@ -379,6 +395,24 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
     assert kwargs["local_volume_path"] == "/root" and kwargs["ssh_client"] is ssh
 
 
+@pytest.mark.asyncio
+async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(svc, monkeypatch):
+    # gateway review at 37f8176: the run kept a container under the pod's name that this edit did not make; the undo
+    # has no replacement id, and must not remove that container by the pod's name
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    kept = docker_service._SameNameContainerKept("a container named the pod already exists, but this create did not make it")
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=kept))
+    name = _pod_name(payload)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert not [c for c in _docker(ssh.commands, "rm") if c.split()[-1] == name or f" {name} " in c]
+
+
 @pytest.mark.parametrize(
     ("present", "error", "restore_fails", "after_undo", "code"),
     [
@@ -408,6 +442,15 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
         # the undo's move of the stopped original onto its bridge refused by the host's Docker: the host's
         (True, "ordinary", "move", "down", "ExecutorUnreachable"),
         (True, "ordinary", "move", "running", "UnknownError"),
+        # gateway review at 27ac820: the replacement's rules read back missing before its start leave the pod down as
+        # the guard's refusal does: Docker's state is read, never UnknownError for a pod the reboot left down
+        (False, "readback", False, "down", "ExecutorUnreachable"),
+        (True, "readback", False, "running", "UnknownError"),
+        # stand 2544-31: the undo's own guard refused too and the pod is down: neutral, as after any other failure
+        (True, "readback", "guard", "down", "PodDownNotHostFault"),
+        # an edit that failed on anything, whose undo read the rules back missing: the undo's guard refusal as above
+        (True, "ordinary", "readback", "down", "PodDownNotHostFault"),
+        (True, "ordinary", "readback", "running", "UnknownError"),
     ],
     ids=[
         "absent_guard",
@@ -428,6 +471,11 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
         "bridge_gone_unreadable",
         "undo_move_refused_down",
         "undo_move_refused_running",
+        "readback_refused_absent",
+        "readback_refused_restored",
+        "readback_refused_undo_guard_refused_down",
+        "ordinary_undo_readback_missing_down",
+        "ordinary_undo_readback_missing_running",
     ],
 )
 @pytest.mark.asyncio
@@ -436,7 +484,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
 ):
     # DAH-6737 review: the code follows what Docker reports for the pod after the undo, never the undo's own steps
     from payload_models.payloads import FailedContainerErrorCodes
-    from services.docker_service import RentalEgressGuardRefused
+    from services.docker_service import RentalEgressGuardRefused, _RentalEgressRulesMissing
 
     payload = _edit_payload()
     ssh = _ssh_recording(container_present=present, after_undo=after_undo)
@@ -446,6 +494,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
     restore_error = {
         "guard": RentalEgressGuardRefused("undo not applied"),
         "move": RentalPodNetworkMoveFailed("Docker SDK move of pod_x onto network lium-rentals-pod_x failed"),
+        "readback": _RentalEgressRulesMissing("undo rules missing"),
     }.get(restore_fails, RuntimeError("sshd"))
     monkeypatch.setattr(
         svc, "_bring_up_existing_container", AsyncMock(side_effect=restore_error if restore_fails else None)
@@ -456,6 +505,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
         "guard": RentalEgressGuardRefused("not applied"),
         "bridge": RentalPodBridgeGone("Docker network lium-rentals-pod_x is gone since its egress drop was applied"),
         "drop": RentalDockerTransportDropped("ssh channel closed"),
+        "readback": _RentalEgressRulesMissing("rules missing"),
     }.get(error, RuntimeError("gocryptfs: EPERM"))
     monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=exc))
 
@@ -467,7 +517,8 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
 
     held = [c for c in svc.redis_service.set.await_args_list if str(c.args[0]).startswith(RENTAL_PROBE_FAILED_PREFIX)]
     # the node is held only for its own fault, never with the neutral code (no hold, no provider penalty)
-    if code == "PodDownNotHostFault":
+    # rules read back missing stop new rentals only: no hold on the node (stand 2544-25), whatever the code
+    if code == "PodDownNotHostFault" or error == "readback":
         assert held == []
     elif error in ("guard", "drop") or code == "ExecutorUnreachable":
         assert held
@@ -615,6 +666,74 @@ async def test_a_release_that_stalls_near_the_undos_deadline_keeps_the_undos_res
         assert not any(c.startswith("/usr/bin/docker stop") for c in undo)
 
 
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+async def test_a_failed_edit_outliving_its_ssh_key_still_restores_the_pod_under_its_start_lock(svc, monkeypatch):
+    # 8 Dec (5e0e8399; review on lium-io#2689): the executor purges the validator's key 15 min after its upload. An
+    # edit whose replacement fails after that undoes itself: its bridge guard and the pod's host start lock each run on
+    # a connection of their own, and one dialled by then is refused ("Permission denied"), leaving the pod down. Both
+    # are opened while the key is there.
+    import asyncssh
+    from services.rental_docker_sdk import ContainerStateSnapshot
+
+    payload = _edit_payload()
+    ssh = _ssh_recording(after_undo="running")
+    _patch_happy(svc, monkeypatch, ssh)
+    key = {"purged": False}
+
+    async def replacement_fails_after_the_purge(*args, **kwargs):
+        key["purged"] = True
+        raise RuntimeError("gocryptfs: EPERM")
+
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", replacement_fails_after_the_purge)
+    dials, holds, holders = [], [], []
+
+    def connection():
+        process = Mock(stdout=Mock(readline=AsyncMock(return_value="held\n")))
+        holders.append(process)
+        conn = Mock(create_process=AsyncMock(side_effect=lambda command: holds.append(command) or process))
+        conn.is_closed = Mock(return_value=False)
+        return conn
+
+    @contextlib.asynccontextmanager
+    async def own_ssh(*args, **kwargs):
+        dials.append(key["purged"])
+        if key["purged"]:
+            raise asyncssh.PermissionDenied("Permission denied for user root on host")
+        yield connection()
+
+    async def reserve(on_ssh, network, token):
+        return None
+
+    async def guard(on_ssh, attempts=None, required_network_id=None):
+        return {}, None
+
+    monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.reserve_pod_bridge", reserve)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.release_pod_bridge", AsyncMock())
+    svc._hold_pod_start_host_lock = DockerService._hold_pod_start_host_lock.__get__(svc)
+    svc._prepare_known_hosts_policy = AsyncMock(return_value=object())
+    svc._restore_mount_and_sshd_after_start = AsyncMock()
+    client = svc.rental_docker_client_factory.client
+    client.ensure_network = AsyncMock(return_value="guarded-id")
+    client.inspect_container_state = AsyncMock(return_value=ContainerStateSnapshot(
+        status="exited", running=False, restarting=False, exit_code=0, restart_count=0, error=None, oom_killed=False
+    ))
+    client.start = AsyncMock()
+    monkeypatch.setattr(docker_service._EditSwap, "_layer_safe_to_remove", AsyncMock(return_value=False))
+
+    result = await asyncio.wait_for(_run(svc, payload), 10)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert key["purged"]
+    client.start.assert_awaited_once()  # the original pod was started again
+    assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id)]  # under the pod's host start lock
+    assert True not in dials  # nothing authenticated after the purge
+    assert len(dials) == 2  # the guard's connection and the start lock's, both at the edit's start
+    assert all(p.close.called for p in holders if p.stdout.readline.await_count)  # the lock went with its hold
+
+
 @pytest.mark.parametrize(("undo", "after_undo", "code"), [
     ("guard", "down", "PodDownNotHostFault"),
     ("guard", "running", "ContainerVanished"),
@@ -649,27 +768,70 @@ async def test_a_vanished_replacement_never_masks_an_undo_guard_refusal_that_lef
     assert result.error_code == getattr(FailedContainerErrorCodes, code)
 
 
+_OLD_CARDS = [f"GPU-old-{i}" for i in range(1, 9)]
+
+
+def _gpu_request(uuids: list[str]) -> list[dict]:
+    return [{"Driver": "", "Count": 0, "DeviceIDs": uuids, "Capabilities": [["gpu"]], "Options": {}}]
+
+
+def _reads_gpu_list(cmd: str) -> bool:
+    # the undo's counted read; the pre-run probe reads the same directory without counting it
+    return "/proc/driver/nvidia/gpus" in cmd and "wc -l" in cmd
+
+
+def _answer_parked_gpus(
+    ssh, device_requests, entries: int = 0, host_rows: list[str] = (), container_rows: list[str] = (), list_exit: int = 0
+):
+    # the undo's reads: the parked container's device request, then the node's kernel GPU list (entry count, host rows)
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if ".HostConfig.DeviceRequests" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout=json.dumps(device_requests) + "\n")
+        if _reads_gpu_list(cmd):
+            ssh.commands.append(cmd)
+            # the container's own view answers only a command that falls back to it
+            rows = list(host_rows) or (list(container_rows) if HOST_PROC_GPU_INFO_CMD in cmd else [])
+            listing = f"{entries}\n" + "".join(f"{uuid}, {minor}\n" for minor, uuid in enumerate(rows))
+            return _ssh_result(exit_status=list_exit, stdout="" if list_exit else listing)
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+
+
 @pytest.mark.parametrize(
-    ("visible", "starts"),
-    [(["GPU-new"], False), (["GPU-old-2", "GPU-new"], True), ([], True)],
-    ids=["card_set_swapped", "one_card_missing", "procfs_unreadable"],
+    ("entries", "host_rows", "container_rows", "fails_at_gpu", "starts"),
+    [
+        (8, [f"GPU-new-{i}" for i in range(1, 9)], [], True, False),
+        (8, [*_OLD_CARDS[:7], "GPU-new-8"], [], True, False),
+        (8, _OLD_CARDS, [], False, True),
+        (0, [], [], False, True),
+        (8, _OLD_CARDS[:7], [], False, True),  # one entry could not be read: it may be the pod's
+        (8, [], [*_OLD_CARDS[:7], "GPU-new-8"], False, True),  # binds stale after a GPU reset name a card set that is gone
+    ],
+    ids=["card_set_swapped", "one_of_eight_missing", "all_present", "list_empty", "list_incomplete", "host_view_empty"],
 )
 @pytest.mark.asyncio
-async def test_a_failed_edit_skips_the_restore_start_only_when_all_pod_gpus_left_the_node(svc, monkeypatch, caplog, visible, starts):
-    # after a VM move swapped the whole card set, the old container's device request names cards the
-    # node no longer has, so it cannot start; it gets its name back, stopped
+async def test_a_failed_edit_skips_the_restore_start_when_any_pod_gpu_left_the_node(
+    svc, monkeypatch, caplog, entries, host_rows, container_rows, fails_at_gpu, starts
+):
+    # Docker refuses the start with `unknown device` when any one card of the device request is gone, so the old
+    # container gets its name back, stopped; a list that is not read completely keeps the start
     from services.nvidia_devices import MissingRentedGpuError
 
     payload = _edit_payload()
     ssh = _ssh_recording()
     _patch_happy(svc, monkeypatch, ssh)
+    _answer_parked_gpus(ssh, _gpu_request(_OLD_CARDS), entries, host_rows, container_rows)
     monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
-    requested = ["GPU-old-1", "GPU-old-2"]
-    missing = [u for u in requested if u not in visible]
-    monkeypatch.setattr(
-        "services.docker_service.build_gpu_docker_config_for_executor",
-        AsyncMock(side_effect=MissingRentedGpuError(requested_uuids=requested, visible_uuids=visible, missing_uuids=missing)),
-    )
+    if fails_at_gpu:
+        missing = [u for u in _OLD_CARDS if u not in host_rows]
+        error = MissingRentedGpuError(requested_uuids=_OLD_CARDS, visible_uuids=host_rows, missing_uuids=missing)
+        monkeypatch.setattr("services.docker_service.build_gpu_docker_config_for_executor", AsyncMock(side_effect=error))
+    else:
+        monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=RuntimeError("sshd install failed")))
     name, parked = _pod_name(payload), _kept(payload)
 
     result = await _run(svc, payload)
@@ -683,6 +845,70 @@ async def test_a_failed_edit_skips_the_restore_start_only_when_all_pod_gpus_left
         svc._bring_up_existing_container.assert_not_awaited()
         assert "restore skipped: pod GPUs no longer on node" in caplog.text
         assert "unknown device" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_edit_failed_at_the_kept_copy_never_starts_a_container_whose_card_left(svc, monkeypatch, caplog):
+    # the edit failed before the GPU step, so no GPU error tells the undo: it reads the node itself
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    ssh.kept = [f"kept_unmounted_{payload.pod_id}_1700000000"]
+    _report_unmounted(ssh)
+    _answer_parked_gpus(ssh, _gpu_request(_OLD_CARDS), 8, [*_OLD_CARDS[:7], "GPU-new-8"])
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker cp" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(exit_status=1, stderr="no space left on device")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "park_current_container"
+    svc._bring_up_existing_container.assert_not_awaited()
+    assert _docker(ssh.commands, "start") == []
+    assert "restore skipped: pod GPUs no longer on node" in caplog.text
+    assert "unknown device" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_gpu_list_read_that_times_out_keeps_the_restore_start_and_the_edits_own_failure(svc, monkeypatch):
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    _answer_parked_gpus(ssh, _gpu_request(_OLD_CARDS), list_exit=124)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=RuntimeError("gocryptfs: EPERM")))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "docker_run"
+    assert any(_reads_gpu_list(c) for c in ssh.commands)
+    svc._bring_up_existing_container.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_container_that_requests_all_gpus_is_started_without_reading_the_gpu_list(svc, monkeypatch):
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    _answer_parked_gpus(ssh, [{"Driver": "", "Count": -1, "DeviceIDs": None, "Capabilities": [["gpu"]]}])
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=RuntimeError("gocryptfs: EPERM")))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert any(".HostConfig.DeviceRequests" in c for c in ssh.commands)
+    assert not any(_reads_gpu_list(c) for c in ssh.commands)
+    svc._bring_up_existing_container.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -745,7 +971,7 @@ async def test_a_kill_without_an_exit_event_falls_back_to_killing_the_processes(
         if cmd.startswith("/usr/bin/docker kill"):
             ssh.commands.append(cmd)
             return _ssh_result(exit_status=1, stderr="cannot kill container: tried to kill container, but did not receive an exit event")
-        if "{{.State.Pid}}" in cmd and "mountinfo" not in cmd:  # not the layer or mount read
+        if "{{.State.Pid}}" in cmd and "echo \"killed pid=" in cmd:  # the direct kill, not the layer or mount read
             killed_directly.append(cmd)
         if "docker inspect -f '{{.State.Running}}'" in cmd and killed_directly:
             return _ssh_result(stdout="false\n" if direct_kill_stops else "true\n")
@@ -767,18 +993,24 @@ async def test_a_kill_without_an_exit_event_falls_back_to_killing_the_processes(
 
 
 @pytest.mark.parametrize(
-    ("init", "docker_catches_up_after", "step"),
+    ("init", "docker_catches_up_after", "step", "others"),
     [
-        ("gone", 3, None),  # a big sysbox pod's teardown: init is dead, dockerd reports the exit a few reads later
-        ("gone", None, "park_current_container"),  # init is dead but dockerd never catches up: not the host's fault
-        ("alive", 2, None),  # a pid-namespace init still reaping its children reads alive, then the container stops
-        ("alive", None, "container_cleanup"),  # init outlived SIGKILL (F-1633) and it never stops: the host's fault
-        ("unknown", None, "container_cleanup"),  # init unreadable and the container never stops
+        ("gone", 3, None, "killed"),  # a big sysbox pod's teardown: init is dead, dockerd reports the exit a few reads later
+        ("gone", None, "park_current_container", "killed"),  # init is dead but dockerd never catches up: not the host's fault
+        ("alive", 2, None, "killed"),  # a pid-namespace init still reaping its children reads alive, then the container stops
+        ("alive", None, "container_cleanup", "killed"),  # init outlived SIGKILL (F-1633) and it never stops: the host's fault
+        ("unknown", None, "container_cleanup", "killed"),  # init unreadable and the container never stops
+        # Docker reports it stopped, but processes of the container outlived the direct kill, or no id was verified
+        ("gone", 1, "park_current_container", "failed"),
+        ("gone", 1, "park_current_container", "skipped"),
     ],
-    ids=["slow_teardown_parks", "dockerd_lags", "reaping_init_parks", "init_survives", "unreadable_and_running"],
+    ids=["slow_teardown_parks", "dockerd_lags", "reaping_init_parks", "init_survives", "unreadable_and_running",
+         "processes_left_fail_the_park", "unverified_id_fails_the_park"],
 )
 @pytest.mark.asyncio
-async def test_only_an_init_that_outlives_sigkill_is_unkillable(svc, monkeypatch, init, docker_catches_up_after, step):
+async def test_only_an_init_that_outlives_sigkill_is_unkillable(
+    svc, monkeypatch, init, docker_catches_up_after, step, others
+):
     # DAH-7025: one State.Running read 3 s after the direct kill called a slow DinD teardown "unkillable"
     monkeypatch.setattr("services.docker_service._PARK_KILL_SETTLE_SECONDS", 0)
     monkeypatch.setattr("services.docker_service._PARK_KILL_WAIT_SECONDS", 10)
@@ -794,7 +1026,7 @@ async def test_only_an_init_that_outlives_sigkill_is_unkillable(svc, monkeypatch
         if cmd == DockerCommand.kill_container_processes(_kept(payload)):
             ssh.commands.append(cmd)
             reads_after_direct_kill.append(0)
-            return _ssh_result(stdout=f"killed pid=4242 shim=4241 init={init}\n")
+            return _ssh_result(stdout=f"killed pid=4242 shim=4241 others={others} init={init}\n")
         if "docker inspect -f '{{.State.Running}}'" in cmd and reads_after_direct_kill:
             reads_after_direct_kill[0] += 1
             caught_up = docker_catches_up_after is not None and reads_after_direct_kill[0] >= docker_catches_up_after
@@ -957,40 +1189,330 @@ def test_the_init_reread_tells_a_live_init_from_an_exited_one():
     assert subprocess.run(["sh", "-c", alive], capture_output=True, text=True).stdout.strip() == "init=gone"
 
 
-def test_the_direct_kill_reads_a_killed_init_as_gone():
-    # the script's own /proc reading, on a real process: the pid lookup stands in for docker inspect
+CID = "ab" * 32
+
+
+def _cgroup_kill(tmp_path, cid, dirs, pid=None, files=None, init_cgroup=f"0::/system.slice/docker-{CID}.scope\n",
+                 scan=None, reap=False):
+    """Run the direct kill on a real child (the init), its id lookup answering `cid`, against a fake host cgroup tree
+    (tmp_path/<dir>, with a cgroup.kill file where dirs[dir] is True, and each files[path] written as given); the
+    init's cgroup reads as `init_cgroup`, and `scan` (a format string given the init's pid) stands in for the FUSE
+    abort. Every shell `kill` is logged to tmp_path/kills. Returns (stdout, {dir: cgroup.kill text})."""
     import subprocess
+    import threading
 
-    script = DockerCommand.kill_container_processes("pod_x")
-    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
-    assert lookup in script
-    # the killed child stays a zombie until wait(): the same pid and start time, state Z, so it reads as gone
-    child = subprocess.Popen(["sleep", "60"])
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
+
+    for d, has_kill in dirs.items():
+        (tmp_path / d).mkdir(parents=True, exist_ok=True)
+        if has_kill:
+            (tmp_path / d / "cgroup.kill").write_text("")
+    for path, text in (files or {}).items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            (tmp_path / path).mkdir()   # a file the script can never write
+        else:
+            (tmp_path / path).write_text(text)
+    init = subprocess.Popen(["sleep", "60"])
     try:
-        ran = subprocess.run(
-            ["sh", "-c", script.replace(lookup, str(child.pid))],
-            capture_output=True, text=True, timeout=20,
-        )
+        script = DockerCommand.kill_container_processes("pod_x")
+        id_lookup = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"
+        pid_lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' \"$cid\" 2>/dev/null)"
+        host = "nsenter -t 1 -m -C -- "
+        assert pid_lookup in script and id_lookup in script and host in script and "/sys/fs/cgroup" in script
+        if reap:   # the init is reaped the moment it dies, so its pid is free for reuse
+            threading.Thread(target=init.wait, daemon=True).start()
+        (tmp_path / "init.cgroup").write_text(init_cgroup)
+        if scan is not None:
+            script = script.replace(shlex.quote(_FUSE_ABORT_SCRIPT), shlex.quote(scan.format(pid=init.pid)))
+        script = (script.replace(pid_lookup, str(init.pid) if pid is None else pid).replace(id_lookup, f"'{cid}'")
+                  .replace(host, "").replace("/sys/fs/cgroup", str(tmp_path))
+                  .replace("/proc/{pid}/cgroup", str(tmp_path / "init.cgroup")))
+        # A pidfd reports exit without reaping the zombie that the script must still inspect.
+        wait_for_exit = """
+import os, select, sys
+try:
+    pidfd = os.pidfd_open(int(sys.argv[1]))
+except ProcessLookupError:
+    sys.exit(0)
+exits = select.poll()
+exits.register(pidfd, select.POLLIN)
+exits.poll(3000)
+"""
+        script = script.replace("sleep 3; now=", f'python3 -c {shlex.quote(wait_for_exit)} "$pid" || exit 1; now=')
+        log = tmp_path / "kills"
+        script = f'kill() {{ echo "$*" >> {log}; command kill "$@"; }}; ' + script
+        ran = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
     finally:
-        child.kill()
-    child.wait()
-    assert ran.stdout.strip().endswith("init=gone"), ran.stdout
-    assert f"pid={child.pid}" in ran.stdout
+        init.kill()
+        init.wait()
+    return ran.stdout, {d: (tmp_path / d / "cgroup.kill").read_text() for d, has in dirs.items() if has}
 
 
-def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():
+def test_the_direct_kill_reads_a_killed_init_as_gone(tmp_path):
+    # the killed child stays a zombie until wait(): the same pid and start time, state Z, so it reads as gone
+    import re
+
+    out, _ = _cgroup_kill(tmp_path, CID, {})
+    assert re.fullmatch(r"killed pid=\d+ started=\d+ shim=none fuse_aborted=none others=none init=gone", out.strip()), out
+
+
+def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone(tmp_path):
     # Docker can still return the pid of an init that already exited and was reaped: no /proc entry is gone, not unknown
     import subprocess
 
-    script = DockerCommand.kill_container_processes("pod_x")
-    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
     child = subprocess.Popen(["true"])
     child.wait()
-    ran = subprocess.run(
-        ["sh", "-c", script.replace(lookup, str(child.pid))],
-        capture_output=True, text=True, timeout=20,
+    out, _ = _cgroup_kill(tmp_path, CID, {}, pid=str(child.pid))
+    assert out.strip().endswith("init=gone"), out
+
+
+def test_an_init_that_dies_during_the_fuse_scan_is_never_signalled_by_its_pid_number(tmp_path):
+    # the init dies and is reaped while the scan runs, so its pid may name another host process by the end of it: the
+    # init was bound (pidfd, start time) before the scan, and no signal goes to the bare number
+    scan = "kill -9 {pid}; i=0; while [ -e /proc/{pid} ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; echo none"
+    out, _ = _cgroup_kill(tmp_path, CID, {}, scan=scan, reap=True)
+    pid = re.search(r"pid=(\d+)", out).group(1)
+    assert re.fullmatch(rf"killed pid={pid} started=\d+ shim=none fuse_aborted=none others=none init=gone", out.strip()), out
+    kills = (tmp_path / "kills").read_text() if (tmp_path / "kills").exists() else ""
+    assert pid not in kills.split(), kills
+
+
+def test_a_pid_whose_cgroup_does_not_name_the_container_is_never_signalled(tmp_path):
+    # Docker's pid already names another process (the init exited and the pid was reused before the bind)
+    out, _ = _cgroup_kill(tmp_path, CID, {}, init_cgroup="0::/system.slice/cron.service\n")
+    assert re.fullmatch(r"killed pid=\d+ started= shim=none fuse_aborted=none others=none init=unknown", out.strip()), out
+    assert not (tmp_path / "kills").exists() or not (tmp_path / "kills").read_text().strip()
+
+
+def test_the_direct_kill_reads_the_container_by_its_id_after_one_name_lookup():
+    # a new container given the same name during the teardown is never read or killed: only the id lookup names it
+    script = DockerCommand.kill_container_processes("pod_x")
+    assert script.count("pod_x") == 1 and "inspect -f '{{.Id}}' pod_x" in script, script
+
+
+def test_the_direct_kill_kills_the_containers_whole_cgroup(tmp_path):
+    out, kills = _cgroup_kill(tmp_path, CID, {
+        f"system.slice/docker-{CID}.scope": True,
+        f"system.slice/docker-{'cd' * 32}.scope": True,
+    })
+    assert kills == {f"system.slice/docker-{CID}.scope": "1\n", f"system.slice/docker-{'cd' * 32}.scope": ""}, out
+    assert "others=killed " in out and out.strip().endswith("init=gone"), out
+
+
+def test_the_direct_kill_kills_the_cgroupfs_drivers_cgroup(tmp_path):
+    out, kills = _cgroup_kill(tmp_path, CID, {f"docker/{CID}": True})
+    assert kills == {f"docker/{CID}": "1\n"} and "others=killed " in out, out
+
+
+@pytest.mark.parametrize("name", [
+    f"evil-{CID}.scope", f"docker-{CID}.scope.bak", f"x{CID}", f"{CID}x", f"docker-{CID}-x.scope", f"cri-{CID}.scope",
+])
+def test_the_direct_kill_spares_a_cgroup_whose_name_only_contains_the_id(tmp_path, name):
+    # another workload's cgroup carrying the id inside its name is never the container's: its processes must live
+    out, kills = _cgroup_kill(tmp_path, CID, {f"system.slice/{name}": True, f"system.slice/docker-{CID}.scope": True})
+    assert kills == {f"system.slice/{name}": "", f"system.slice/docker-{CID}.scope": "1\n"}, out
+
+
+_SAME_NAME_ELSEWHERE = [
+    f"user.slice/user-1000.slice/docker-{CID}.scope", f"other.slice/{CID}", f"system.slice/other.service/{CID}",
+    f"system.slice/docker-{'cd' * 32}.scope/{CID}",
+]
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_the_direct_kill_spares_a_cgroup_with_the_containers_name_elsewhere_in_the_tree(tmp_path, own):
+    # only docker's own place for the container is its cgroup; the same name anywhere else is another workload's
+    dirs = {d: True for d in _SAME_NAME_ELSEWHERE}
+    if own:
+        dirs[f"system.slice/docker-{CID}.scope"] = True
+    out, kills = _cgroup_kill(tmp_path, CID, dirs)
+    assert all(kills[d] == "" for d in _SAME_NAME_ELSEWHERE), kills
+    assert (f"others={'killed' if own else 'none'} " in out), out
+    if own:
+        assert kills[f"system.slice/docker-{CID}.scope"] == "1\n", kills
+
+
+@pytest.mark.parametrize("pid", ["0", "''"])
+def test_the_cgroup_kill_runs_when_docker_reports_no_init_pid(tmp_path, pid):
+    # init already gone (pid 0) does not mean the container's other processes are: its cgroup is still killed
+    out, kills = _cgroup_kill(tmp_path, CID, {f"system.slice/docker-{CID}.scope": True}, pid=pid)
+    assert kills == {f"system.slice/docker-{CID}.scope": "1\n"}, out
+    assert out.strip() == "killed pid=none fuse_aborted=none others=killed", out
+    assert DockerCommand.init_state(out) is None
+
+
+@pytest.mark.parametrize("cgroup, freeze, thawed", [
+    # cgroup v1: the freezer tree's own cgroup for the container
+    (f"freezer/docker/{CID}", "freezer.state", "THAWED\n"),
+    (f"freezer/system.slice/docker-{CID}.scope", "freezer.state", "THAWED\n"),
+    # cgroup v2 on a kernel before 5.14: no cgroup.kill
+    (f"docker/{CID}", "cgroup.freeze", "0\n"),
+])
+def test_a_cgroup_without_cgroup_kill_signals_no_listed_pid_and_thaws(tmp_path, cgroup, freeze, thawed):
+    # a pid listed in the cgroup may name another's process by the time a signal lands (the pod can thaw its cgroup or
+    # move a task out), so none is signalled: the init's death kills the pod's pid namespace, the thaw lets those kills
+    # land, and a listed process still running reads failed
+    import subprocess
+
+    member, child = subprocess.Popen(["sleep", "60"]), subprocess.Popen(["sleep", "60"])
+    try:
+        frozen = "FROZEN\n" if thawed == "THAWED\n" else "1\n"
+        files = {
+            f"{cgroup}/cgroup.procs": f"{member.pid}\n", f"{cgroup}/{freeze}": frozen,
+            f"{cgroup}/sub/cgroup.procs": f"{child.pid}\n", f"{cgroup}/sub/{freeze}": frozen,   # the renter froze it
+        }
+        out, _ = _cgroup_kill(tmp_path, CID, {}, files=files)
+        assert "others=failed " in out and DockerCommand.processes_left(out), out
+        assert member.poll() is None and child.poll() is None
+        assert (tmp_path / cgroup / freeze).read_text() == thawed
+        assert (tmp_path / cgroup / "sub" / freeze).read_text() == thawed
+    finally:
+        for p in (member, child):
+            p.kill()
+            p.wait()
+
+
+@pytest.mark.parametrize("cgroup", [f"freezer/docker/{CID}", f"docker/{CID}"])
+def test_a_cgroup_without_cgroup_kill_whose_members_died_with_the_init_reads_killed(tmp_path, cgroup):
+    import subprocess
+
+    member = subprocess.Popen(["true"])
+    member.wait()   # gone with the pod's pid namespace
+    out, _ = _cgroup_kill(tmp_path, CID, {}, files={f"{cgroup}/cgroup.procs": f"{member.pid}\n"})
+    assert "others=killed " in out, out
+
+
+def test_a_process_that_outlives_the_kill_reads_as_failed(tmp_path):
+    # pid 1 ignores the SIGKILL (the kernel never delivers it to an init): it stands in for a task stuck in
+    # uninterruptible I/O, which no kill ends. `killed` would let the caller confirm a removal while it still runs
+    out, kills = _cgroup_kill(
+        tmp_path, CID, {f"docker/{CID}": True}, files={f"docker/{CID}/sub/cgroup.procs": "1\n"}
     )
-    assert ran.stdout.strip().endswith("init=gone"), ran.stdout
+    assert kills == {f"docker/{CID}": "1\n"}
+    assert "others=failed " in out and DockerCommand.processes_left(out), out
+
+
+def test_no_cgroup_left_reads_as_none(tmp_path):
+    out, _ = _cgroup_kill(tmp_path, CID, {"system.slice": False})
+    assert "others=none " in out, out
+
+
+_ROOT_MOUNT = "22 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+
+
+def _fuse(dev, at):
+    return f"36 25 {dev} / {at} rw,nosuid,nodev - fuse.sshfs h:/ rw,user_id=0,group_id=0\n"
+
+
+def _fuse_abort(tmp_path, tasks, threads, conns=(50, 51, 314572805), unreadable=()):
+    """Run _FUSE_ABORT_SCRIPT for CID against a fake host: tasks maps "pid/tid" to (namespace name, cgroup text,
+    mountinfo text or None for a table that does not read); threads are the container cgroup's thread ids.
+    Returns (stdout, {connection id: abort file text})."""
+    import subprocess
+
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
+
+    (tmp_path / "ns").mkdir()
+    for key, (ns, cgroup, mounts) in tasks.items():
+        pid, tid = key.split("/")
+        task = tmp_path / "proc" / pid / "task" / tid
+        (task / "ns").mkdir(parents=True)
+        (tmp_path / "ns" / ns).touch()
+        (task / "ns" / "mnt").symlink_to(tmp_path / "ns" / ns)   # one inode per namespace, as nsfs gives
+        (task / "cgroup").write_text(cgroup)
+        if mounts is not None:
+            (task / "mountinfo").write_text(mounts)
+    for key in unreadable:   # a task whose namespace cannot be stat'ed, though it has not exited (a symlink loop)
+        pid, tid = key.split("/")
+        task = tmp_path / "proc" / pid / "task" / tid
+        (task / "ns").mkdir(parents=True)
+        (task / "ns" / "mnt").symlink_to(task / "ns" / "mnt")
+    scope = tmp_path / "cg" / "system.slice" / f"docker-{CID}.scope"
+    scope.mkdir(parents=True)
+    (scope / "cgroup.threads").write_text("".join(f"{t}\n" for t in threads))
+    for c in conns:
+        (tmp_path / "conn" / str(c)).mkdir(parents=True)
+        (tmp_path / "conn" / str(c) / "abort").write_text("")
+    script = (_FUSE_ABORT_SCRIPT.replace("/sys/fs/cgroup", str(tmp_path / "cg"))
+              .replace("/sys/fs/fuse/connections", str(tmp_path / "conn")).replace("/proc/", f"{tmp_path}/proc/"))
+    ran = subprocess.run(["sh", "-c", script, "sh", CID], capture_output=True, text=True, timeout=20)
+    return ran.stdout.strip(), {c: (tmp_path / "conn" / str(c) / "abort").read_text() for c in conns}
+
+
+_POD_CGROUP = f"0::/system.slice/docker-{CID}.scope\n"
+_POD_MOUNTS = _ROOT_MOUNT + _fuse("0:50", "/mnt/own") + _fuse("0:51", "/mnt/hosts") + _fuse("300:5", "/mnt/big")
+
+
+def test_the_fuse_abort_aborts_only_the_pods_own_connections(tmp_path):
+    # 0:51 is also in the host's table: never aborted; 300:5 is major 300 (300<<20|5), printed whole
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT + _fuse("0:51", "/srv/shared")),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+        "100/101": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100, 101])
+    assert sorted(out.split(",")) == ["314572805", "50"], out
+    assert aborts == {50: "1\n", 51: "", 314572805: "1\n"}
+
+
+def test_the_fuse_abort_leaves_a_namespace_another_task_has_joined(tmp_path):
+    # a host process that entered the pod's namespace (nsenter) shares every connection in it
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "7/7": ("pod", "0::/system.slice/ssh.service\n", _POD_MOUNTS),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+@pytest.mark.parametrize(("host_mounts", "unreadable"), [
+    (None, ()),                 # another namespace's table does not read
+    (_ROOT_MOUNT, ["7/7"]),     # a task that could not be stat'ed may be the one member of another's sharing namespace
+])
+def test_the_fuse_abort_aborts_nothing_unless_every_other_namespace_is_read(tmp_path, host_mounts, unreadable):
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", host_mounts),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100], unreadable=unreadable)
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_ignores_a_task_whose_cgroup_no_longer_names_the_container(tmp_path):
+    # the thread id was read from the pod's cgroup, but the task now behind it is another's
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "100/100": ("other", "0::/system.slice/cron.service\n", _POD_MOUNTS),
+    }, threads=[100])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_aborts_nothing_when_any_task_of_a_pod_only_namespace_is_no_longer_the_pods(tmp_path):
+    # thread 102 was read from the pod's cgroup, but the task now behind it is another's: its namespace is shared
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+        "100/102": ("pod", "0::/system.slice/cron.service\n", _POD_MOUNTS),
+    }, threads=[100, 102])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_runs_before_any_kill_whatever_docker_says_of_the_init():
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
+    from core.docker_utils import _INIT_BIND_SCAN_KILL_CODE as code
+
+    script = DockerCommand.kill_container_processes("pod_x")
+    abort = script.index(shlex.quote(_FUSE_ABORT_SCRIPT))
+    assert abort < script.index("cgroup.kill") and abort < script.index("if [ -n \"$live\" ]")
+    assert "kill -9 $pid" not in script   # the init and shim only through the pidfds bound before the scan
+    assert code.index("os.pidfd_open") < code.index("subprocess.run(scan") < code.index("signal.SIGKILL")
+
+
+@pytest.mark.parametrize("cid", ["", "ab", CID[:-1], CID.upper(), "x" * 64, f"{CID[:-1]}*"])
+def test_the_direct_kill_touches_nothing_without_a_full_container_id(tmp_path, cid):
+    out, kills = _cgroup_kill(tmp_path, cid, {f"docker/{CID}": True, "docker": False})
+    assert kills == {f"docker/{CID}": ""}, out
+    assert out.strip() == "killed pid=none fuse_aborted=skipped others=skipped", out
+    assert DockerCommand.processes_left(out)   # nothing verified was killed: never counted as removed
 
 
 @pytest.mark.asyncio
@@ -1315,6 +1837,193 @@ async def test_an_edit_whose_parked_record_cannot_be_written_leaves_the_pod_as_i
     assert swap.parked_name is None
 
 
+def _mounted_pod(volume_files, **host):
+    """A host whose pod runs with its plaintext path mounted; ``volume_files`` answers the pre-stop volume check."""
+    ssh = _ssh_recording(**host)
+    ssh.volume_files = volume_files
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/proc/$p/mountinfo" in cmd and "docker diff" not in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout="mounted\n")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    return ssh
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "named", "recovered"),
+    [
+        ("missing: gocryptfs.conf\n", "gocryptfs.conf", None),
+        ("missing: gocryptfs.diriv\n", "gocryptfs.diriv", None),
+        # a crashed edit left only its kept copy, running again with the volume mounted: its stop drops that mount too
+        ("missing: gocryptfs.conf\n", "gocryptfs.conf", "kept_unmounted_abc_1700000000"),
+    ],
+    ids=["conf_missing", "diriv_missing", "recovered_kept_copy"],
+)
+async def test_an_edit_or_reboot_never_stops_a_mounted_pod_whose_encrypted_volume_could_not_be_mounted_again(
+    answer, named, recovered
+):
+    # an edit and a reboot both re-create the pod through this park. gocryptfs reads these files only at mount: the
+    # running pod works without them, and the stop would leave neither the replacement nor the undo able to mount it
+    from services.docker_service import EncryptedVolumeNotRemountable, _EditSwap
+
+    ssh = _mounted_pod(_ssh_result(stdout=answer), container_present=recovered is None)
+    ssh.kept = [recovered] if recovered else []
+    swap = _EditSwap(ssh, "pod_abc", {})
+    swap.plaintext_path = "/root"
+
+    with pytest.raises(EncryptedVolumeNotRemountable) as refused:
+        await swap.park()
+
+    assert named in refused.value.renter_sentence
+    assert "your running pod was left untouched" in refused.value.renter_sentence
+    assert any("gocryptfs.diriv" in c and (recovered or "pod_abc") in c for c in ssh.commands)
+    assert _docker(ssh.commands, "rename") == []
+    assert _docker(ssh.commands, "stop") == []
+    assert swap.parked_name is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["missing:\n", "plain\n"], ids=["both_present", "not_encrypted"])
+async def test_a_mounted_pod_whose_volume_can_be_mounted_again_is_parked(answer):
+    from services.docker_service import _EditSwap
+
+    ssh = _mounted_pod(_ssh_result(stdout=answer))
+    swap = _EditSwap(ssh, "pod_abc", {})
+    swap.plaintext_path = "/root"
+
+    assert await swap.park()
+    assert _docker(ssh.commands, "stop")
+
+
+@pytest.mark.asyncio
+async def test_a_volume_check_that_cannot_be_read_leaves_the_pod_as_it_was():
+    from services.docker_service import EncryptedVolumeNotRemountable, _EditSwap
+
+    ssh = _mounted_pod(_ssh_result(exit_status=124))
+    swap = _EditSwap(ssh, "pod_abc", {})
+    swap.plaintext_path = "/root"
+
+    with pytest.raises(EncryptedVolumeNotRemountable) as refused:
+        await swap.park()
+
+    assert "gocryptfs.conf and gocryptfs.diriv could not be checked" in refused.value.renter_sentence
+    assert "your running pod was left untouched" in refused.value.renter_sentence
+    assert _docker(ssh.commands, "stop") == []
+
+
+@pytest.mark.asyncio
+async def test_the_refused_edit_tells_the_renter_which_file_is_missing(svc, monkeypatch):
+    payload = _edit_payload()
+    ssh = _mounted_pod(_ssh_result(stdout="missing: gocryptfs.conf\n"))
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "park_current_container"
+    assert result.msg.startswith("This pod's encrypted volume is missing gocryptfs.conf")
+    assert _docker(ssh.commands, "stop") == []
+
+
+_BOTH = {"gocryptfs.conf": "file", "gocryptfs.diriv": "file"}
+
+
+@pytest.mark.parametrize(
+    ("cipher_dir", "pid", "expected"),
+    [
+        # a sysbox pod with a volume at /var/lib/docker, as on a real host: every `docker cp` from it fails
+        (_BOTH, "4242", (0, "missing:")),
+        ({"gocryptfs.diriv": "file"}, "4242", (0, "missing: gocryptfs.conf")),
+        ({"gocryptfs.conf": "file"}, "4242", (0, "missing: gocryptfs.diriv")),
+        # gocryptfs cannot read a directory as its file
+        ({**_BOTH, "gocryptfs.conf": "dir"}, "4242", (0, "missing: gocryptfs.conf")),
+        # a link would resolve against the host's root, not the pod's: no answer, the park refuses as unchecked
+        ({**_BOTH, "gocryptfs.conf": "dangling"}, "4242", (4, "")),
+        ({**_BOTH, "gocryptfs.diriv": "dir_link"}, "4242", (4, "")),
+        # a stopped pod has no root to read
+        (_BOTH, "0", (4, "")),
+        # present but its read fails: gocryptfs could not read it at mount either, so the park refuses as unchecked
+        ({**_BOTH, "gocryptfs.conf": "unreadable"}, "4242", (4, "")),
+        ({**_BOTH, "gocryptfs.diriv": "unreadable"}, "4242", (4, "")),
+    ],
+    ids=[
+        "both_present",
+        "conf_missing",
+        "diriv_missing",
+        "conf_is_directory",
+        "dangling_conf_link",
+        "diriv_is_link_to_directory",
+        "stopped",
+        "conf_unreadable",
+        "diriv_unreadable",
+    ],
+)
+def test_the_volume_check_reads_the_files_from_the_host_without_starting_anything_in_the_pod(
+    tmp_path, cipher_dir, pid, expected
+):
+    # run against a docker stand-in that answers like dockerd 29 for a sysbox pod with a /var/lib/docker volume, over a
+    # real ciphertext dir at the pod's /proc/<pid>/root; `docker exec` fails the way it does on a paused pod
+    import os
+    import subprocess
+
+    from services.docker_service import _encrypted_volume_files_check
+
+    if "unreadable" in cipher_dir.values() and os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 file, so no read error can be made here")
+    root = tmp_path / "proc" / pid / "root" / "lium-cipher"
+    root.mkdir(parents=True)
+    for name, kind in cipher_dir.items():
+        if kind == "file":
+            (root / name).write_bytes(b"x")
+        elif kind == "unreadable":
+            (root / name).write_bytes(b"x")
+            (root / name).chmod(0)
+        elif kind == "dir":
+            (root / name).mkdir()
+        elif kind == "dir_link":
+            (tmp_path / "elsewhere").mkdir()
+            (root / name).symlink_to(tmp_path / "elsewhere")
+        else:
+            (root / name).symlink_to(root / "nowhere")
+    fake = tmp_path / "docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        f'  inspect) case "$3" in *Pid*) echo {pid} ;; *) echo /lium-cipher ;; esac ;;\n'
+        '  cp) echo "Error response from daemon: mkdirat var/lib/docker: file exists" >&2; exit 1 ;;\n'
+        '  exec) echo "cannot exec in a paused container" >&2; exit 1 ;;\n'
+        "esac\n"
+    )
+    fake.chmod(0o755)
+    cmd = _encrypted_volume_files_check("pod_abc").replace("/usr/bin/docker", str(fake))
+
+    done = subprocess.run(
+        ["sh", "-c", cmd.replace("/proc/$p/root", f"{tmp_path}/proc/$p/root")],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert (done.returncode, done.stdout.strip()) == expected
+
+
+def test_the_volume_check_reads_both_files_only_on_a_pod_with_the_cipher_mount():
+    from services.docker_service import _encrypted_volume_files_check
+
+    cmd = _encrypted_volume_files_check("pod_abc")
+
+    assert "grep -qxF /lium-cipher || { echo plain; exit 0; }" in cmd
+    assert "docker exec" not in cmd
+    assert "docker cp" not in cmd
+    assert "d=/proc/$p/root/lium-cipher" in cmd
+    assert "gocryptfs.conf gocryptfs.diriv" in cmd
+
+
 @pytest.mark.asyncio
 async def test_the_undo_removes_the_replacement_by_its_id_so_a_sibling_retry_under_the_pod_name_survives():
     from services.docker_service import _EditSwap
@@ -1326,7 +2035,7 @@ async def test_the_undo_removes_the_replacement_by_its_id_so_a_sibling_retry_und
 
     await swap.restore()
 
-    assert _docker(ssh.commands, "rm -fv") == [f"/usr/bin/docker rm -fv {'a' * 64} 2>/dev/null || true"]
+    assert _docker(ssh.commands, "rm -fv") == [f"/usr/bin/docker rm -fv {'a' * 64}"]
     assert "/usr/bin/docker rm -fv pod_abc 2>/dev/null || true" not in ssh.commands
 
 
@@ -1396,7 +2105,11 @@ async def test_park_renames_back_only_when_a_last_read_says_it_still_runs(svc, m
         assert after_last_read == [f"/usr/bin/docker rename {parked} {name}"]
         svc._bring_up_existing_container.assert_not_awaited()
     else:
-        assert after_last_read == [f"/usr/bin/docker rm -fv {name} 2>/dev/null || true", f"/usr/bin/docker rename {parked} {name}"]
+        assert after_last_read == [
+            f"/usr/bin/docker inspect -f '{{{{json .HostConfig.DeviceRequests}}}}' id-{name}",  # the undo's GPU read
+            f"/usr/bin/docker rm -fv {name} 2>/dev/null || true",
+            f"/usr/bin/docker rename {parked} {name}",
+        ]
         svc._bring_up_existing_container.assert_awaited_once()
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
 
@@ -2019,6 +2732,40 @@ async def test_a_failed_copy_onto_the_kept_copy_fails_the_edit_and_keeps_both(sv
 
 
 @pytest.mark.asyncio
+async def test_an_unreadable_parked_layer_stays_as_another_kept_copy_and_the_reboot_goes_on(svc, monkeypatch, caplog):
+    # the host rebooted with a changed card set: the pod's container was already stopped, so on the containerd store
+    # its layer is never readable and its files cannot go onto the earlier kept copy
+    payload = _edit_payload(gpu_uuids=["GPU-new-1", "GPU-new-2"])
+    ssh = _ssh_recording()
+    old = f"kept_unmounted_{payload.pod_id}_1700000000"
+    ssh.kept = [old]
+    _report_unmounted(ssh)
+    _answer_parked_gpus(ssh, _gpu_request(["GPU-old-1", "GPU-old-2"]), 2, ["GPU-new-1", "GPU-new-2"])
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker cp" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(exit_status=86, stderr="the parked layer could not be read")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    _patch_happy(svc, monkeypatch, ssh)
+    gpu_config = AsyncMock(return_value=build_gpu_docker_config(["GPU-new-1", "GPU-new-2"]))
+    monkeypatch.setattr("services.docker_service.build_gpu_docker_config_for_executor", gpu_config)
+    name = _pod_name(payload)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert gpu_config.await_args.args[1] == ["GPU-new-1", "GPU-new-2"]
+    assert _docker(ssh.commands, "rename") == [f"/usr/bin/docker rename {name} {_kept(payload)}"]
+    assert [c for c in _docker(ssh.commands, "rm -fv") if f"id-{name}" in c or f"id-{old}" in c] == []
+    [record] = [r for r in caplog.records if "Parked layer unreadable" in str(r.msg)]
+    assert record.msg.extra["kept_copies"] == 2
+
+
+@pytest.mark.asyncio
 async def test_a_kept_container_left_by_a_crashed_edit_is_the_pod_and_stays_kept(svc, monkeypatch):
     payload = _edit_payload()
     ssh = _ssh_recording(container_present=False)
@@ -2034,6 +2781,59 @@ async def test_a_kept_container_left_by_a_crashed_edit_is_the_pod_and_stays_kept
     assert _docker(ssh.commands, "rename") == []
     assert _docker(ssh.commands, "stop") == [f"/usr/bin/docker stop -t 10 {old}"]
     assert _docker(ssh.commands, "rm -fv id-") == []
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_kept_container_is_never_merged_into_an_older_kept_copy(svc, monkeypatch):
+    # the recovered copy was judged with the validator start windows counted, the merge leaves them out:
+    # merged and removed, the files written in those windows would be lost
+    payload = _edit_payload()
+    ssh = _ssh_recording(container_present=False)
+    older = f"kept_unmounted_{payload.pod_id}_1700000000"
+    newest = f"kept_unmounted_{payload.pod_id}_1700000060"
+    ssh.kept = [older, newest]
+    _report_unmounted(ssh)  # both layers hold renter files
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert _docker(ssh.commands, "stop") == [f"/usr/bin/docker stop -t 10 {newest}"]  # recovered, then left as it is
+    assert _docker(ssh.commands, "cp") == []
+    assert _docker(ssh.commands, "rm -fv id-") == []
+
+
+@pytest.mark.asyncio
+async def test_the_kept_copy_exits_with_its_own_code_when_no_upper_dir_is_readable(tmp_path):
+    # a stopped container on the containerd store: no GraphDriver upper dir, no mounts, none passed in
+    import subprocess
+
+    from services.docker_service import _PARKED_LAYER_UNREADABLE_EXIT, _EditSwap
+
+    ssh = _ssh_recording()
+    swap = _EditSwap(ssh, "pod_x", {})
+    swap.plaintext_path = "/root"
+    await swap._copy_into_kept("kept_unmounted_x_2", "kept_unmounted_x_1", None)
+    [copy] = [c for c in ssh.commands if "/usr/bin/docker cp" in c]
+    # stopped: PID 0, Docker 29 names no upper dir, and the host mounts no rootfs under its id
+    proc = tmp_path / "proc"
+    (proc / "1").mkdir(parents=True)
+    (proc / "1" / "mountinfo").write_text("3 1 0:3 / /var/lib/docker/rootfs/overlayfs/othercid rw - overlay overlay rw,upperdir=/other/diff\n")
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'[ "$1" = cp ] && {{ touch {tmp_path}/copied; exit 0; }}\n'
+        'case "$3" in *UpperDir*) exit 0;; *State.Pid*) echo "0 cid"; exit 0;; esac\n'
+        "exit 2\n"
+    )
+    docker.chmod(0o755)
+    command = copy.replace("/usr/bin/docker", str(docker)).replace("/proc/", f"{proc}/")
+
+    done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+
+    assert done.returncode == _PARKED_LAYER_UNREADABLE_EXIT
+    assert "the parked layer could not be read" in done.stderr
+    assert not (tmp_path / "copied").exists()
 
 
 @pytest.mark.parametrize(
@@ -2435,6 +3235,45 @@ def test_the_mount_read_runs_in_a_real_shell(pid, path, out):
     assert (done.stdout.strip() if done.returncode == 0 else None) == out
 
 
+@pytest.mark.parametrize(
+    ("mountinfo", "out"),
+    [
+        # the workspace path is a link inside the pod: the kernel lists the encrypted mount at the link's target
+        ("40 30 0:50 / /data/ws rw,nosuid shared:9 - fuse.gocryptfs /lium-cipher rw,user_id=0\n", "mounted"),
+        ("40 30 0:50 / /workspace rw - fuse.gocryptfs /lium-cipher rw,user_id=0\n", "mounted"),
+        # a renter's own gocryptfs mount of another dir is not the pod's encrypted volume
+        ("40 30 0:50 / /data/mine rw - fuse.gocryptfs /home/me/cipher rw\n", "unmounted"),
+        ("40 30 0:50 / /data rw - ext4 /dev/sda1 rw\n", "unmounted"),
+    ],
+    ids=["linked_workspace", "workspace", "renters_own_gocryptfs", "no_encrypted_mount"],
+)
+def test_the_mount_read_finds_the_encrypted_mount_wherever_the_workspace_resolves(tmp_path, mountinfo, out):
+    import subprocess
+
+    from services.docker_service import _EditSwap
+
+    (tmp_path / "proc" / "4242").mkdir(parents=True)
+    (tmp_path / "proc" / "4242" / "mountinfo").write_text(mountinfo)
+    swap = _EditSwap(Mock(), "pod_x", {})
+    swap.plaintext_path = "/workspace"
+    commands = []
+
+    async def _record(cmd):
+        commands.append(cmd)
+        return _ssh_result(exit_status=1)
+
+    swap._run = _record
+    asyncio.run(swap._plaintext_mounted("pod_x"))
+    command = (
+        commands[0]
+        .replace("/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x", "echo 4242")
+        .replace("/proc/$p/mountinfo", f"{tmp_path}/proc/$p/mountinfo")
+    )
+    done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+
+    assert (done.returncode, done.stdout.strip()) == (0, out)
+
+
 @pytest.mark.asyncio
 async def test_a_probe_that_may_still_hold_the_session_stops_the_edit_before_it_parks(svc, monkeypatch):
     """The prerun probe runs before the park: a probe whose channel close is not confirmed (it may still hold the
@@ -2454,3 +3293,139 @@ async def test_a_probe_that_may_still_hold_the_session_stops_the_edit_before_it_
     assert _docker(ssh.commands, "rename") == []
     assert _docker(ssh.commands, "stop") == []
     svc._bring_up_existing_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [True, False])
+async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on_the_node(svc, monkeypatch, edit):
+    # stand check 2544-10: no filler removed, no edited pod parked before the refusal
+    payload = _edit_payload() if edit else _payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    remove_fillers = AsyncMock()
+    monkeypatch.setattr(svc, "remove_fillers_at_ssh_connect", remove_fillers)
+    monkeypatch.setattr(
+        docker_service,
+        "require_rental_egress_rules",
+        AsyncMock(side_effect=docker_service._RentalEgressRulesMissing("isolation not in place")),
+    )
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    remove_fillers.assert_not_awaited()
+    svc.clean_existing_containers.assert_not_awaited()
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_edit_on_a_host_whose_rules_cannot_be_read_leaves_the_running_pod_untouched(svc, monkeypatch):
+    # review on lio#2759: the executor answered its write, the read did not run; a parked pod is started again only
+    # after a read-back, so the edit is refused before the park
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", _REAL_FIRST_RULES_CHECK)
+
+    class Executor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def advertised(self, executor_info):
+            return SimpleNamespace(capabilities={rental_egress.RENTAL_EGRESS_CAPABILITY})
+
+        async def apply_rental_egress(self, executor_info, miner_hotkey):
+            return True
+
+    @contextlib.asynccontextmanager
+    async def unreadable(*args, **kwargs):
+        raise OSError("connection refused")
+        yield
+
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", Executor)
+    monkeypatch.setattr(docker_service, "_connect_own_ssh", unreadable)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
+
+
+_REAL_FIRST_RULES_CHECK = docker_service.require_rental_egress_rules
+
+
+@pytest.mark.asyncio
+async def test_a_failed_copy_whose_undo_cannot_start_the_pod_never_reads_as_restored(svc, monkeypatch):
+    # 9 Dec: the reason said "the pod was restored" before the undo ran, and the undo's start then failed
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    ssh.kept = [f"kept_unmounted_{payload.pod_id}_1700000000"]
+    _report_unmounted(ssh)
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker cp" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(exit_status=1, stderr="no space left on device")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    _patch_happy(svc, monkeypatch, ssh)
+    started = AsyncMock(side_effect=RuntimeError("unknown device"))
+    monkeypatch.setattr(docker_service._EditSwap, "restore", _restore_whose_start_fails(started))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    started.assert_awaited()
+    assert "the pod was restored" not in result.detail
+    assert '"undo_error": "RuntimeError: unknown device"' in result.detail
+
+
+def _restore_whose_start_fails(failing_start):
+    real = docker_service._EditSwap.restore
+
+    async def _restore(self, start: bool = True):
+        async def _bring_up(*_args):
+            await failing_start()
+
+        self.bring_up = _bring_up
+        await real(self, start=start)
+
+    return _restore
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("occupied", [False, True])
+async def test_failed_edit_retries_only_its_replacement_before_rename(occupied, monkeypatch):
+    from services.docker_service import _EditSwap
+
+    swap = _EditSwap(_ssh_recording(), "pod_abc", {})
+    swap.parked_name = "pod_abc" + EDIT_PARKED_SUFFIX
+    swap.replacement_id = "a" * 64
+    removed = f"/usr/bin/docker rm -fv {swap.replacement_id}"
+    attempts = []
+
+    async def run(command):
+        attempts.append(command)
+        if command.startswith("/usr/bin/docker rm"):
+            return _ssh_result(exit_status=int(len(attempts) == 1 or occupied), stderr=f"refusal {len(attempts)}")
+        if command.startswith("/usr/bin/docker rename"):
+            return _ssh_result(exit_status=int(occupied), stderr="name in use" if occupied else "")
+        return _ssh_result()
+
+    swap._run = run
+    warning = Mock()
+    monkeypatch.setattr("services.docker_service.logger.warning", warning)
+    await swap.restore()
+
+    if occupied:
+        assert warning.call_args.args[0].extra["first_error"] == "refusal 1"
+        assert warning.call_args.args[0].extra["error"] == "refusal 2"
+    else:
+        assert all("first_error" not in call.args[0].extra for call in warning.call_args_list)
+    assert attempts[:3] == [removed, removed, f"/usr/bin/docker rename {swap.parked_name} pod_abc"]
+    assert [cmd for cmd in attempts if "docker rm" in cmd] == [removed, removed]
+    assert bool(swap.undo_error) == occupied
+    assert ("/usr/bin/docker start pod_abc" in attempts) == (not occupied)

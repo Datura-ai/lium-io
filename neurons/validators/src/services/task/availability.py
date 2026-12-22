@@ -14,6 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+from services.task.messages import GpuAttestationIdentityMessages
 from services.task.models import AVAILABILITY_CATEGORY, JobResult, ValidationEvent, build_msg
 
 
@@ -37,6 +38,8 @@ class ReachTarget(StrEnum):
     EXECUTOR_PORTS = "executor_ports"
     # The node as a whole: a fatal check failed (failed_check_event).
     NODE = "node"
+    # The internet, from a container on the node (ContainerOutboundCheck).
+    INTERNET = "internet"
 
 
 # The longest peer-supplied text a reading may keep: the node writes it, the portal shows it.
@@ -79,6 +82,16 @@ class AvailabilityErrorCode(StrEnum):
     NODE_ACCOUNT_UNVERIFIED = "NODE_ACCOUNT_UNVERIFIED"
     # DAH-7041: the host answered a kernel.pid_max the create refuses every rental on (HostPidMaxCheck).
     HOST_PID_MAX_UNUSABLE = "HOST_PID_MAX_UNUSABLE"
+    # DAH-6855: an executor that applies the rental egress rules itself runs a rental network without them.
+    RENTAL_EGRESS_RULES_MISSING = "RENTAL_EGRESS_RULES_MISSING"
+    # the host's lium-rentals network is one the create refuses every rental on (RentalNetworkCheck).
+    RENTAL_NETWORK_UNUSABLE = "RENTAL_NETWORK_UNUSABLE"
+    # the host answered net.ipv4.ip_forward=0: no pod on it reaches the network (HostIpForwardCheck).
+    HOST_IP_FORWARD_DISABLED = "HOST_IP_FORWARD_DISABLED"
+    # a rented host whose Sysbox is below SYSBOX_MIN_VERSION, with the switch on (SysboxRequiredCheck)
+    SYSBOX_BELOW_MINIMUM_VERSION = "SYSBOX_BELOW_MINIMUM_VERSION"
+    # a confirmed outbound outage from a container on the node's own rental network (ContainerOutboundCheck)
+    NO_OUTBOUND_INTERNET = "NO_OUTBOUND_INTERNET"
 
 
 # Faults the node itself proved: never a sign of our own outage, and never silenced with one.
@@ -95,10 +108,21 @@ NODE_GPU_FAULT_CODES = frozenset(
         AvailabilityErrorCode.NODE_ACCOUNT_MISMATCH,
         # the host's own answer to the read, never a read that got none
         AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE,
+        # read back off the host's own iptables after the executor had to apply them (RentalEgressGuardCheck)
+        AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
+        AvailabilityErrorCode.RENTAL_NETWORK_UNUSABLE,
+        AvailabilityErrorCode.HOST_IP_FORWARD_DISABLED,
+        # the Sysbox version the node itself reported
+        AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe
         AvailabilityErrorCode.VERIFICATION_FAILED,
     }
 )
+
+
+# DAH-8541: the driver hold of a rented node below the floor. The backend refuses new rentals on it at once and leaves
+# the running ones, their score and the node's heartbeat alone.
+APPLIES_WHEN_FREE = "applies_when_free"
 
 
 def _is_the_nodes_own_fault(error: dict[str, Any]) -> bool:
@@ -348,7 +372,7 @@ def is_our_own_outage(unreachable_count: int, checked_count: int) -> bool:
     return unreachable_count / checked_count > FLEET_SHARE_THAT_MEANS_OUR_OWN_OUTAGE
 
 
-def _is_the_validators_own_reading(job_result: JobResult) -> bool:
+def _is_the_validators_own_reading(job_result: JobResult, count_kept: bool = False) -> bool:
     """False for a result the validator wrote without contacting the node.
 
     A RENTED_EXECUTOR_NOT_LISTED row (DAH-3558) is the miner's answer, not a connect the validator
@@ -358,13 +382,18 @@ def _is_the_validators_own_reading(job_result: JobResult) -> bool:
     """
     errors = job_result.availability_errors
     if errors is None:
-        return False
+        # a run that reached the node but keeps the stored list (it stopped before the hold re-reads) still read it.
+        # Counted only at cycle end (count_kept): in the early tally it would make the share look trusted during our
+        # own outage, and a node published early stays hidden after the cycle
+        return count_kept and job_result.reached_the_node
     return not errors or any(error.get("reach_source") != ReachSource.MINER for error in errors)
 
 
-def _checked_and_unreachable(job_results: list[JobResult]) -> tuple[list[JobResult], list[JobResult]]:
+def _checked_and_unreachable(
+    job_results: list[JobResult], count_kept: bool = False
+) -> tuple[list[JobResult], list[JobResult]]:
     """The two sides of the outage share: the validator's own readings, and those that failed at the connect."""
-    checked_results = [result for result in job_results if _is_the_validators_own_reading(result)]
+    checked_results = [result for result in job_results if _is_the_validators_own_reading(result, count_kept)]
     # the node's own faults are never our outage: not counted in the share
     unreachable_results = [
         result
@@ -374,6 +403,12 @@ def _checked_and_unreachable(job_results: list[JobResult]) -> tuple[list[JobResu
     return checked_results, unreachable_results
 
 
+def _has_a_finding(errors: list[dict] | None) -> bool:
+    """An entry the node takes only once free is no finding of this cycle: a list of only those must never replace the
+    stored list (DAH-8541)."""
+    return any(error.get(APPLIES_WHEN_FREE) is not True for error in errors or [])
+
+
 def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) -> int:
     """Report nothing about reachability when the cycle looks like our own outage.
 
@@ -381,7 +416,7 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
     trusted and every result keeps what it found. Only the validator's own readings count and
     are silenced (``_is_the_validators_own_reading``).
     """
-    checked_results, unreachable_results = _checked_and_unreachable(job_results)
+    checked_results, unreachable_results = _checked_and_unreachable(job_results, count_kept=True)
     if not is_our_own_outage(len(unreachable_results), len(checked_results)):
         return 0
     for result in checked_results:
@@ -390,7 +425,7 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
         own_fault_entries = [
             error for error in result.availability_errors or [] if _is_the_nodes_own_fault(error)
         ]
-        result.availability_errors = own_fault_entries or None
+        result.availability_errors = own_fault_entries if _has_a_finding(own_fault_entries) else None
     return len(checked_results)
 
 
@@ -403,8 +438,15 @@ class RunningOutageTally:
     our own outage. A result from another job_batch_id is ignored. The cycle starts a fresh one.
     """
 
-    def __init__(self, job_batch_id: str, rented_executor_ids: frozenset[str] = frozenset()):
+    def __init__(
+        self, job_batch_id: str, rented_executor_ids: frozenset[str] = frozenset(), rollout_digest: str | None = None
+    ):
         self.job_batch_id = job_batch_id
+        # DAH-6951: the executor image digest the rollout tracker knew at cycle start; a registry digest other than
+        # it means a push landed in this cycle and its end opens a rollout window. None: no digest to compare with,
+        # or the tracker would open no window on a push this cycle (one opened too recently, or grace off)
+        self.rollout_digest = rollout_digest
+        self.rollout_began = False
         # the backend's rented list at cycle start: a failure is built before the result knows its rentals
         self.rented_executor_ids = rented_executor_ids
         self.checked_count = 0
@@ -427,7 +469,7 @@ class RunningOutageTally:
         return [
             result
             for result in checked
-            if result.availability_errors
+            if _has_a_finding(result.availability_errors)
             and not result.is_successful
             and not result.is_rented
             and str(result.executor_info.uuid).lower() not in self.rented_executor_ids
@@ -454,8 +496,18 @@ class RunningOutageTally:
 
 # DAH-5395: the failure reasons that hide the node at once. Any other failed run keeps the backend's usual rule.
 # RENTAL_PROBE_NOT_YET_PROVEN (DAH-7044): a node is first listed by a rental probe that passed.
+# EXECUTOR_IMAGE_UNOFFICIAL: only a free node fails it (a rented one passes), and it must take no new rental until the
+# image can be confirmed; the backend's own rule takes a free node off only for an outdated image.
 REASONS_THAT_HIDE_AT_ONCE = frozenset(
-    {"GPU_DETAILS_MISMATCH", "GPU_UUID_CHANGED", "LOGIN_USER_NOT_ROOT", "NVLINK_FAULT", "RENTAL_PROBE_NOT_YET_PROVEN"}
+    {
+        "EXECUTOR_IMAGE_UNOFFICIAL",
+        "GPU_DETAILS_MISMATCH",
+        "GPU_UUID_CHANGED",
+        "LOGIN_USER_NOT_ROOT",
+        "NVLINK_FAULT",
+        "NVIDIA_DRIVER_BELOW_MINIMUM",
+        "RENTAL_PROBE_NOT_YET_PROVEN",
+    }
 )
 
 
@@ -464,19 +516,57 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
 # mismatch not confirmed)
 # (DAH-7044: an unreadable rental-probe record, or a probe the validator cannot run for a reason on its own side,
 # neither lists an unproven node nor hides a proven one)
+# (GPU_FOREIGN_PROCESS: the GPU usage check is fatal and runs before the later checks re-read the stored holds)
+# (GPU_LOST_CARDS_WITHHELD: a pod's new cards withheld stops the run where an unread pod does)
 REASONS_THAT_KEEP_STORED = frozenset(
-    {"GPU_LOST_POD_UNREAD", "NVML_DIGEST_UNREAD", "RENTAL_PROBE_PROOF_UNREADABLE", "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR"}
+    {
+        "GPU_FOREIGN_PROCESS",
+        "GPU_LOST_CARDS_WITHHELD",
+        "GPU_LOST_POD_UNREAD",
+        "NVML_DIGEST_UNREAD",
+        "RENTAL_PROBE_PROOF_UNREADABLE",
+        "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR",
+    }
 )
 
 
 def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
     REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored."""
+    # Until the backend merges re-anchor refusals, any list would replace restrictions we never rechecked.
+    if not ok and events and events[-1].reason_code == GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason:
+        return None
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
         return errors or None
     return errors
+
+
+def is_partial_report(result: JobResult) -> bool:
+    """The backend's test for a report whose list replaces only the reason codes it carries (its
+    is_partial_availability_report): a run ended by a reason in REASONS_THAT_KEEP_STORED, or an unscored run whose
+    own session closed in the port check."""
+    event = result.validation_event
+    if event is None:
+        return False
+    return event.reason_code in REASONS_THAT_KEEP_STORED or (
+        result.scored_at is None
+        and event.check_id == "executor.validate.port_connectivity"
+        and event.reason_code == "EXECUTOR_TRANSPORT_UNREACHABLE"
+    )
+
+
+def list_after_report(sent: list[dict], before: list[dict] | None, partial: bool) -> list[dict] | None:
+    """The node's list on the backend after this report, which is what the outage restore puts back. A partial
+    report keeps the last list's entries for every reason code it does not carry; with no last list known, the
+    backend's list is unknown (None)."""
+    if not partial:
+        return list(sent)
+    if before is None:
+        return None
+    codes = {error.get("reason_code") for error in sent}
+    return list(sent) + [error for error in before if error.get("reason_code") not in codes]
 
 
 def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEvent | None:

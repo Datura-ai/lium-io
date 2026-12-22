@@ -20,6 +20,11 @@ class HardwareUtilizationPayload(BoundSignaturePayload):
     pass
 
 
+class RentalEgressApplyPayload(BoundSignaturePayload):
+    """DAH-6855: a create asks for the rental egress rules now; the bound form only (see auth)."""
+    signature: str = ""
+
+
 class PingPayload(BoundSignaturePayload):
     """Payload for ping endpoint with signature verification"""
     pass

@@ -101,3 +101,14 @@ def test_the_validator_leaves_out_a_node_answered_with_such_a_field_and_keeps_it
     assert answer.known_executor_ids == ["node", "bad", "deep"]
     with pytest.raises(pydantic.ValidationError):
         AcceptSSHKeyRequest.model_validate({"executors": "not a list"})
+
+
+def test_one_machine_listed_under_two_spellings_of_its_id_is_scored_once():
+    from services.miner_service import MinerService
+
+    machine = "3f2c8a1e-5b7d-4c9e-a1f0-2d6b8e4c7a90"
+    node = _info(uuid=machine).model_dump(mode="json")
+    spellings = [machine, machine.upper(), "{" + machine + "}", machine.replace("-", "")]
+    answer = AcceptSSHKeyRequest.model_validate({"executors": [{**node, "uuid": s} for s in spellings]})
+    assert [e.uuid for e in answer.executors] == [machine] * 4
+    assert [e.uuid for e in MinerService._first_entry_per_uuid(answer.executors, {})] == [machine]

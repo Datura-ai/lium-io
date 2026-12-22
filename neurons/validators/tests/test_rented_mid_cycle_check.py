@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
@@ -165,13 +165,12 @@ async def test_only_a_renters_create_writes_the_marks(kwargs, renter):
 @pytest.mark.asyncio
 async def test_the_run_ended_by_a_new_pod_gets_no_verdict_this_cycle():
     validator_process = _validator_process(ExecutorRolloutTracker(redis_service=MagicMock(), grace_cycles=0))
-    validator_process.fetch_executor_digest_or_none = AsyncMock(return_value=None)
-    validator_process.observe_executor_rollout = AsyncMock(return_value=MagicMock(covers=lambda _: False))
+    window = MagicMock(covers=lambda _: False)
     held = _failed("node-1", Msg.RENTED_SINCE_CYCLE_START.reason)
     healthy = _scored("node-2")
 
-    kept, withheld = await validator_process.withhold_verdicts_for_rollout(
-        {"5Miner": [held, healthy]}, 7500, "batch-1", MagicMock()
+    kept, withheld = await validator_process.rollout.withhold_verdicts_for_rollout(
+        {"5Miner": [held, healthy]}, 7500, "batch-1", window
     )
 
     assert kept == {"5Miner": [healthy]}
@@ -179,12 +178,13 @@ async def test_the_run_ended_by_a_new_pod_gets_no_verdict_this_cycle():
 
 
 @pytest.mark.parametrize("fast_path", [False, True])
-def test_rechecked_right_before_the_gpu_and_network_tests(fast_path):
+def test_rechecked_right_before_the_gpu_and_network_tests(fast_path, monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "enforce")
     names = [type(check).__name__ for check in PipelineFactory.build_checks(fast_path=fast_path)]
     before = [names[i + 1] for i, name in enumerate(names) if name == "RentedMidCycleCheck"]
     # serial: once before the rental check and once after it, since its probe can take up to 300 s
-    serial = ["RentalVerificationCheck", "LocalVerifyCheck", "CapabilityCheck"]
-    expected = ["LocalVerifyCheck", "CapabilityCheck", "VerifyXCheck"] if fast_path else serial
+    serial = ["RentalVerificationCheck", "LiumdVerifyCheck", "CapabilityCheck"]
+    expected = ["LiumdVerifyCheck", "CapabilityCheck", "VerifyXCheck"] if fast_path else serial
     assert before == expected
     assert names.index("TenantEnforcementCheck") < names.index("RentedMidCycleCheck")
 

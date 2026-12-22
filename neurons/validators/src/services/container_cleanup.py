@@ -15,20 +15,24 @@ import asyncssh
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from core.docker_utils import ALPINE_HELPER_IMAGE, DockerCommand, df_command, parse_df_available_bytes
 from core.utils import _m
+# One pattern with the executor's rental egress rules; imported here, not in services.const (preflight image)
+from datura.rental_egress import RENTAL_CONTAINER_NAME as LEGACY_LIUM_CONTAINER_NAME
 from services.const import (
     DPHN_CACHE_LISTING_FLOOR_GB,
     CACHE_SWEEP_CONTAINER_NAME,
     PARKED_SUFFIXES,
     unparked_name,
+    DPHN_CACHE_VOLUME_PREFIX,
+    ENGY_CACHE_VOLUME_PREFIX,
     FILLER_CACHE_VOLUME_PREFIXES,
     FILLER_CONTAINER_GRACE_MINUTES,
     FILLER_CONTAINER_PREFIX,
     FILLER_LIST_READ_MARGIN_MINUTES,
-    LEGACY_LIUM_CONTAINER_NAME,
     LIUM_HEALTH_CHECK_CONTAINER_NAME,
     LIUM_POD_ID_LABEL,
     POD_CONTAINER_PREFIX,
     RENTAL_CONTAINER_PREFIXES,
+    is_cache_volume,
 )
 
 logger = logging.getLogger(__name__)
@@ -100,14 +104,22 @@ FILLER_WORKLOADS: dict[str, FillerWorkload] = {
     "daturaai/dolphin": FillerWorkload("DPHN", ("dolphinpod", "sonar", "vllm", MULTIPROCESSING_CHILD)),
     # the first Dolphin image, no longer started: no GPU process of a Lium workload runs in it
     "daturaai/dlph": FillerWorkload("DPHN", ()),
-    # small and has no cache volume, so a reclaim gains nothing from removing it
-    "daturaai/pearl-miner": FillerWorkload("PEARL", ("peakminer",), image_removed_when_idle=False),
+    # small and has no cache volume, so a reclaim gains nothing from removing it; its arm64 variant mines with
+    # KRig, as PeakMiner ships no arm64 build (DAH-7509)
+    "daturaai/pearl-miner": FillerWorkload("PEARL", ("peakminer", "krig-miner"), image_removed_when_idle=False),
 }
 
 # The images of the fillers whose caches the reclaims below give back (Engy's alone is ~32 GB). No
 # `-f`: dockerd refuses an image any container still uses, running or stopped, so a live filler keeps it.
 FILLER_IMAGE_REPOSITORIES = tuple(
     repository for repository, workload in FILLER_WORKLOADS.items() if workload.image_removed_when_idle
+)
+
+
+# DAH-6634: Engy forbids any key or login of ours in its container and records each one it finds, so the validator
+# writes no key into these fillers and runs nothing of its own sshd setup in them.
+NO_EXEC_FILLER_IMAGE_REPOSITORIES = tuple(
+    repository for repository, workload in FILLER_WORKLOADS.items() if workload.strategy == "ENGY_TEE"
 )
 
 
@@ -217,8 +229,10 @@ def listed_container_names(rented_data: Optional[RentedExecutorsResponse]) -> se
     for fillers in rented_data.all_filler_containers_by_executor.values():
         names.update(fillers)
     names.update(name for name in rented_data.filler_containers_by_executor.values() if name)
-    # DAH-5510: a moved pod's old container is kept on the node it left until the backend's removal time
-    names.update(getattr(rented_data, "retained_container_names", None) or [])
+    # a moved pod's old container is kept on the node it left until the backend's removal time,
+    # under its own name or parked by an edit or a recovery stop
+    retained = getattr(rented_data, "retained_container_names", None) or []
+    names.update(f"{name}{suffix}" for name in retained for suffix in ("", *PARKED_SUFFIXES))
     return names
 
 
@@ -418,10 +432,11 @@ class ContainerCleanup:
         ssh_client,
         rented_data: Optional[RentedExecutorsResponse],
         executor_uuid: str,
-        on_before_remove: Callable[[str], Awaitable[None]] | None = None,
         lium_workload_ended: Callable[[str], Awaitable[bool]] | None = None,
         reserve_removal: Callable[[str], bool] | None = None,
-        on_removed: Callable[[str], None] | None = None,
+        on_removed: Callable[[str], Awaitable[None]] | None = None,
+        lium_pod_inactive: Callable[[str], Awaitable[bool]] | None = None,
+        lium_pod_elsewhere: Callable[[str], bool] | None = None,
     ) -> tuple[int, list[str], list[str]]:
         """Remove Lium's containers whose pod is no longer live and that are older than threshold.
 
@@ -429,15 +444,18 @@ class ContainerCleanup:
         before the label: the backend's health_check_ probe, and a pod_/filler_<uuid> for which
         ``lium_workload_ended(container_name)`` confirms the backend's record ended (no callback:
         never). Anything else is a provider's container and is never touched, whatever it is called.
+        A pod_ container, labelled or not, goes only on that confirmation: a rented list that leaves
+        out a live pod must not cost the renter its container. A labelled one whose volume the list
+        retains goes, keeping the volume, once ``lium_pod_inactive(container_name)`` confirms the
+        backend allows cleanup with the volume kept (no callback: never): that list also names stopped
+        pods whose rental is still open. A labelled one whose record ``lium_pod_elsewhere(container_name)``
+        places on another node goes on the fixed rule (reserve_removal): a rent-retry move keeps the pod
+        id, so the copy left here would otherwise stay for good.
 
-        ``on_before_remove(container_name)`` is awaited right before each removal (DAH-3338: the
-        check queues the reap for the backend first, so a crash between the removal and the report
-        does not lose it). It must not raise; an error inside it is the caller's to swallow.
+        ``reserve_removal(container_name)`` is asked before removing a labelled filler_ container
+        past the grace; False defers it to a later cycle (the caller's per-cycle lookup budget is spent).
 
-        ``reserve_removal(container_name)`` is asked before removing a labelled pod_/filler_
-        container; False defers it to a later cycle (the caller's per-cycle lookup budget is spent).
-
-        ``on_removed(container_name)`` is called right after each successful removal, so a caller that
+        ``on_removed(container_name)`` is awaited right after each successful removal, so a caller that
         times out mid-sweep still knows what is gone.
 
         Returns:
@@ -488,18 +506,38 @@ class ContainerCleanup:
 
                 removal_age = self._removal_age_minutes_for_unlisted_container(stripped_name, rented_data)
                 if age_minutes and age_minutes > removal_age:
-                    if legacy and not await self._backend_confirms_workload_ended(lium_workload_ended, stripped_name):
-                        continue
-                    if not legacy and age_minutes <= self.stale_threshold_minutes:
+                    keep_volume = stripped_name.partition("_")[2] in kept_volumes
+                    # a rented list can leave out a live pod: its absence never proves the rental ended
+                    pod_container = stripped_name.startswith(POD_CONTAINER_PREFIX)
+                    if legacy or pod_container:
+                        # a balance stop in flight has no rental close yet, only an inactive record
+                        retained = pod_container and keep_volume and not legacy
+                        confirm = lium_pod_inactive if retained else lium_workload_ended
+                        # past the fixed grace already (a pod_ waits the full threshold): a copy a rent-retry
+                        # move left here, its record on another node, goes on the fixed rule (lium-io#2605 review)
+                        if not await self._backend_confirms_workload_ended(confirm, stripped_name) and not (
+                            pod_id
+                            and lium_pod_elsewhere is not None
+                            and lium_pod_elsewhere(stripped_name)
+                            and (reserve_removal is None or reserve_removal(stripped_name))
+                        ):
+                            if pod_container:
+                                logger.info(
+                                    _m(
+                                        "Keeping unlisted pod container: the backend has not confirmed its rental ended",
+                                        extra={**extra, "container_name": stripped_name},
+                                    )
+                                )
+                            continue
+                    elif age_minutes <= self.stale_threshold_minutes:
                         # a filler younger than the fixed grace may be a run whose create callback comes late:
                         # only the backend's record that it ended lets it go, and that one lookup also confirms
                         # the removal, so it reserves no second one; past the grace the fixed rule applies
                         if not await self._backend_confirms_workload_ended(lium_workload_ended, stripped_name):
                             continue
                     elif (
-                        not legacy
-                        and reserve_removal is not None
-                        and stripped_name.startswith((POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX))
+                        reserve_removal is not None
+                        and stripped_name.startswith(FILLER_CONTAINER_PREFIX)
                         and not reserve_removal(stripped_name)
                     ):
                         continue
@@ -517,9 +555,6 @@ class ContainerCleanup:
                         )
                         continue
 
-                    if on_before_remove is not None:
-                        await on_before_remove(stripped_name)
-                    keep_volume = stripped_name.partition("_")[2] in kept_volumes
                     if await self._remove_container(
                         ssh_client, stripped_name, on_removed, keep_volume=keep_volume
                     ):
@@ -863,7 +898,7 @@ class ContainerCleanup:
         return sorted(
             name
             for name in (line.strip() for line in (result.stdout or "").splitlines())
-            if name.startswith(name_prefixes)
+            if is_cache_volume(name, name_prefixes)
         )
 
     async def sweep_abandoned_download_temporaries(
@@ -887,7 +922,10 @@ class ContainerCleanup:
         """
         extra = {"executor_uuid": executor_uuid}
         try:
-            cache_volumes: list[str] = await self._get_cache_volumes(ssh_client, FILLER_CACHE_VOLUME_PREFIXES)
+            # Lium's own downloads only: a provider job's cache holds the provider's files (DAH-6406)
+            cache_volumes: list[str] = await self._get_cache_volumes(
+                ssh_client, (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX)
+            )
             if not cache_volumes:
                 return 0
             if self.dry_run:
@@ -1071,7 +1109,7 @@ class ContainerCleanup:
         self,
         ssh_client,
         container_name: str,
-        on_removed: Callable[[str], None] | None = None,
+        on_removed: Callable[[str], Awaitable[None]] | None = None,
         keep_volume: bool = False,
     ) -> bool:
         """Remove a container and its associated resources.
@@ -1097,8 +1135,11 @@ class ContainerCleanup:
                     )
                 )
                 killed = await ssh_client.run(DockerCommand.kill_container_processes(container_name))
-                result = await ssh_client.run(DockerCommand.remove_with_volumes(container_name))
-                if result.exit_status != 0:
+                # processes that outlived the kill keep it unremovable: an rm now would hide them, still running
+                left = DockerCommand.processes_left(getattr(killed, "stdout", "") or "")
+                if not left:
+                    result = await ssh_client.run(DockerCommand.remove_with_volumes(container_name))
+                if left or result.exit_status != 0:
                     logger.error(
                         _m(
                             f"Container {container_name} survives docker rm -f and a direct kill",
@@ -1121,7 +1162,7 @@ class ContainerCleanup:
 
         # before the volume step: a hang there must not keep the gone container's GPU processes judged
         if on_removed is not None:
-            on_removed(container_name)
+            await on_removed(container_name)
         # A create names both the container and its volume after payload.pod_id (the pod id or the
         # filler run id), so `volume_<id>` is this container's own volume and no one else's.
         for prefix in (POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX):

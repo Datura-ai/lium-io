@@ -235,7 +235,7 @@ async def test_the_result_is_scored_as_the_reference_and_keeps_the_card_name_in_
         "unknown": [_make_pcc_job("unknown", result.gpu_model, 1)],
         "honest": [_make_pcc_job("honest", reference, 1)],
     }
-    await _run_with_production_config(jobs)
+    _run_with_production_config(jobs)
     unknown, honest = jobs["unknown"][0], jobs["honest"][0]
     assert unknown.eligible_for_rental_share is honest.eligible_for_rental_share
     assert unknown.effective_rate == honest.effective_rate

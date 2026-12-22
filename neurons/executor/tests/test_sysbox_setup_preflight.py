@@ -119,7 +119,10 @@ STUBS = {
                     *" --storage-opt "*)
                         [ -z "${STUB_STORAGE_OPT_UNSUPPORTED:-}" ] || { echo "docker: Error response from daemon: --storage-opt is supported only for overlay over xfs with 'pquota' mount option." >&2; exit 125; }
                         [ "${STUB_STORAGE_OPT_PROBE:-}" != hangs ] || exit 124
-                        [ "${STUB_STORAGE_OPT_PROBE:-}" != errors ] || { echo "docker: Error response from daemon: failed to create task for container: context deadline exceeded" >&2; exit 125; } ;;
+                        [ "${STUB_STORAGE_OPT_PROBE:-}" != errors ] || { echo "docker: Error response from daemon: failed to create task for container: context deadline exceeded" >&2; exit 125; }
+                        # the root the size=1g container sees (STUB_STORAGE_ROOT_KIB: the host disk where the cap is ignored)
+                        echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+                        echo "overlay ${STUB_STORAGE_ROOT_KIB:-1048576} 8 1048568 1% /" ;;
                     *) [ -z "${STUB_SYSBOX_RUN_FAILS:-}" ] && echo ok || { echo "OCI runtime create failed" >&2; exit 125; } ;;
                 esac ;;
         esac
@@ -129,7 +132,7 @@ STUBS = {
         """\
         #!/bin/bash
         case "$1" in
-            --query-gpu=driver_version) echo "${STUB_NV_DRIVER:-580.65.06}" ;;
+            --query-gpu=driver_version) echo "${STUB_NV_DRIVER:-580.178.04}" ;;
             --query-gpu=name) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_NAME:-NVIDIA H100 80GB HBM3}"; done ;;
             --query-gpu=memory.total) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_MEM_MIB:-81559}"; done ;;
             --query-gpu=name,memory.total) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_NAME:-NVIDIA H100 80GB HBM3}, ${STUB_NV_MEM_MIB:-81559}"; done ;;
@@ -152,8 +155,18 @@ STUBS = {
     ),
     "apparmor_parser": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/apparmor"\n',
     "nvidia-container-cli": '#!/bin/bash\nprintf "cli-version: 1.17.8\\nlib-version: 1.17.8\\n"\n',
+    # `apt-cache policy PKG`: the version apt would install (STUB_APT_CANDIDATE, "(none)" when the archive has none),
+    # translated like real apt under STUB_APT_LANG=de unless LC_ALL=C
+    "apt-cache": textwrap.dedent(
+        """\
+        #!/bin/bash
+        label=Candidate
+        [ "${STUB_APT_LANG:-}" = de ] && [ "${LC_ALL:-}" != C ] && label=Installationskandidat
+        printf "%s:\\n  Installed: (none)\\n  %s: %s\\n" "$2" "$label" "${STUB_APT_CANDIDATE:-620.1.1-0ubuntu0.24.04.1}"
+        """
+    ),
     # the real `sysbox-runc --version`: the name alone on line 1, the version on line 2
-    "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.1}\\n\\tcommit:\\tabc123\\n"\n',
+    "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.2}\\n\\tcommit:\\tabc123\\n"\n',
     "fusermount3": "#!/bin/bash\nexit 0\n",
     "lspci": '#!/bin/bash\necho "${STUB_LSPCI:-17:00.0 3D controller: NVIDIA Corporation GH100 [H100 SXM5 80GB] (rev a1)}"\n',
     # loads the legacy iptables modules into the fixture /proc/modules, or fails with STUB_MODPROBE_FAILS
@@ -186,7 +199,7 @@ STUBS = {
 GOOD_FILES = {
     "etc/os-release": 'NAME="Ubuntu"\nVERSION_ID="22.04"\nID=ubuntu\n',
     "proc/modules": "ip_tables 32768 3 iptable_nat,iptable_filter\niptable_nat 16384 1\niptable_filter 16384 1\n",
-    "proc/driver/nvidia/version": "NVRM version: 580.65.06\n",
+    "proc/driver/nvidia/version": "NVRM version: 580.178.04\n",
     "var/lib/docker/.keep": "",
 }
 
@@ -317,6 +330,74 @@ def test_docker_29_1_passes_plainly(tmp_path):
 # ── nvidia ───────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize(
+    ("driver", "required"),
+    [
+        ("580.65.06", "580.178.04"),   # the old minimum is below its branch's floor
+        ("570.1.1", "580.178.04"),     # below every branch: the lowest floor
+        ("595.84", "595.91.07"),
+        ("590.48.01", "595.91.07"),    # an unlisted branch takes the next listed one up
+    ],
+)
+def test_a_driver_below_its_branch_floor_is_a_fix_naming_that_floor(tmp_path, driver, required):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": driver})
+    assert rc == 1
+    assert f"NVIDIA driver {driver} is below {required}, the validators' minimum for its branch" in out
+    assert "After the reboot: " in out and " --check" in out
+
+
+@pytest.mark.parametrize(
+    ("driver", "candidate", "branch_driver"),
+    [
+        ("590.48.01", "595.84-0ubuntu0.24.04.1", "595-branch driver 595.91.07"),   # apt's release is below the floor
+        ("570.1.1", "(none)", "580-branch driver 580.178.04"),                    # the archive has no such package
+    ],
+)
+def test_no_apt_command_when_apt_would_install_a_driver_below_the_floor(tmp_path, driver, candidate, branch_driver):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": driver, "STUB_APT_CANDIDATE": candidate})
+    assert rc == 1
+    assert "apt-get install" not in out
+    assert f"Install NVIDIA's {branch_driver} or later from your vendor" in out
+
+
+def test_apt_output_in_another_language_still_finds_the_package(tmp_path):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": "590.48.01", "STUB_APT_LANG": "de"})
+    assert rc == 1
+    assert "sudo apt-get install -y nvidia-driver-595-server && sudo reboot   # stop rentals first; apt installs 620.1.1" in out
+
+
+@pytest.mark.parametrize(
+    ("env", "without"),
+    [
+        ({"STUB_NV_DRIVER": "590.48.01", "STUB_APT_CANDIDATE": "(none)"}, ()),   # a held driver
+        ({"STUB_APT_CANDIDATE": "(none)"}, ("nvidia-smi",)),                      # no driver
+        ({"STUB_NV_DRIVER": "590.48.01"}, ("apt-cache",)),                        # no apt at all
+    ],
+)
+def test_the_whole_script_prints_the_driver_fix_lines_with_no_apt_candidate(tmp_path, env, without):
+    # the script runs under set -e, which run_check turns off: only a whole-script run shows a fix line cut short
+    proc = run_script(tmp_path, "--check", env=env, without=without)
+    assert "or later from your vendor" in proc.stdout
+    assert "After the reboot: " in proc.stdout
+
+
+def test_the_branch_list_and_minimum_match_the_validators_defaults():
+    """the preflight carries a copy of the validators' defaults; this keeps the copy from drifting"""
+    config = (Path(SCRIPT).parents[1] / "validators" / "src" / "core" / "config.py").read_text()
+    script = Path(SCRIPT).read_text()
+    floors = re.search(r'NVIDIA_DRIVER_BRANCH_FLOORS: str = Field\([^)]*default="([^"]+)"', config).group(1)
+    minimum = re.search(r'MIN_NVIDIA_DRIVER_VERSION: str = Field\([^)]*default="([^"]+)"', config).group(1)
+    assert re.search(r'^NVIDIA_DRIVER_BRANCH_FLOORS="([^"]+)"', script, re.M).group(1).split() == floors.split(",")
+    assert re.search(r'^MIN_NVIDIA_DRIVER="([^"]+)"', script, re.M).group(1) == minimum
+
+
+@pytest.mark.parametrize("driver", ["580.178.04", "595.91.07", "610.57.04", "620.1.1"])
+def test_a_driver_at_its_branch_floor_or_above_every_branch_passes(tmp_path, driver):
+    rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": driver})
+    assert rc == 0
+    assert f"PASS NVIDIA driver {driver} (8 GPU(s))." in out
+
+
 # ── iptables modules (ticket-0309) ───────────────────────────────────────────
 
 
@@ -326,6 +407,9 @@ def test_docker_29_1_passes_plainly(tmp_path):
         ({"STUB_NV_DRIVER": "570.1.1"}, {}, "nvidia-driver-580-server &&"),
         ({"STUB_NV_DRIVER": "570.1.1"}, {"proc/driver/nvidia/version": "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  570.1.1\n"}, "nvidia-driver-580-server-open"),
         ({"STUB_NV_DRIVER": "570.1.1", "STUB_NV_NAME": "NVIDIA GeForce RTX 5090"}, {}, "nvidia-driver-580-server-open"),
+        # the package is the required version's branch, never a branch below it
+        ({"STUB_NV_DRIVER": "595.84"}, {}, "nvidia-driver-595-server &&"),
+        ({"STUB_NV_DRIVER": "590.48.01", "STUB_NV_NAME": "NVIDIA GeForce RTX 5090"}, {}, "nvidia-driver-595-server-open &&"),
     ],
 )
 def test_driver_fix_keeps_the_open_module_where_it_is_needed(tmp_path, env, files, package):
@@ -452,6 +536,20 @@ def test_check_asks_for_the_disk_limit_where_rentals_get_none(tmp_path, seed):
     assert "FIX  Docker here cannot limit a container's disk" in out
     assert "sudo lium gpu-splitting setup --device" in out
     assert not [call for call in _docker_calls(tmp_path) if call.startswith(("volume ", "plugin "))]
+
+
+def test_check_asks_for_the_disk_limit_where_docker_accepts_the_size_and_ignores_it(tmp_path):
+    # DAH-7639: the containerd snapshotter takes --storage-opt size=1g, and the container sees the whole host disk
+    rc, out, fix = run_check(tmp_path, "check_vloopback", env={"STUB_STORAGE_ROOT_KIB": "258932720"})
+    assert rc == 1 and fix == 1
+    assert "FIX  Docker here cannot limit a container's disk" in out
+    assert any("--storage-opt size=1g" in call and call.endswith("df -kP /") for call in _docker_calls(tmp_path))
+
+
+def test_check_passes_the_disk_limit_when_the_container_sees_a_1g_root(tmp_path):
+    rc, out, _ = run_check(tmp_path, "check_vloopback")
+    assert "cannot limit a container's disk" not in out
+    assert rc == 0
 
 
 def test_install_mode_does_not_change_the_plugin_under_a_rental(tmp_path):

@@ -16,7 +16,11 @@ from typing import Annotated, Any, Optional
 import docker
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
-from datura.requests.validator_requests import ssh_pubkey_signing_blob, upload_nonce_issued_at
+from datura.requests.validator_requests import (
+    ssh_pubkey_removal_blob,
+    ssh_pubkey_signing_blob,
+    upload_nonce_issued_at,
+)
 from fastapi import APIRouter, Depends, Query, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
@@ -29,16 +33,20 @@ from core.config import settings
 from core.logger import _m
 
 from payloads.miner import UploadSShKeyPayload, GetPodLogsPaylod, MinerIdentityResponse
-from payloads.backend import ContainerUtilizationPayload, SignaturePayload
+from payloads.backend import ContainerUtilizationPayload, RentalEgressApplyPayload, SignaturePayload
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_CAPABILITY
 from payloads.verify import CAPABILITY as LOCAL_VERIFY_CAPABILITY, VerifyIntent
 from dependencies.auth import (
     match_validator_hotkey,
     verify_allowed_hotkey_signature,
     verify_ping_signature,
+    spend_rental_egress_apply_signature,
+    verify_rental_egress_apply_signature,
     verify_container_signature,
     verify_container_logs_signature,
     verify_signature,
 )
+from services import rental_egress_service
 from services.validator_trust_service import validator_trust
 from services.local_verify_service import (
     BusyError,
@@ -277,6 +285,25 @@ def _validate_validator_signature(payload: UploadSShKeyPayload, require_nonce: b
         raise HTTPException(status_code=401, detail="Invalid validator signature")
 
 
+def _validate_validator_removal_signature(payload: UploadSShKeyPayload) -> None:
+    """Require the validator's signature over the removal message (datura.ssh_pubkey_removal_blob).
+
+    A removal signature never verifies on /upload_ssh_key, so a captured removal cannot re-add the key it
+    removed. For now the bare-key signature is also accepted here, so removals keep working while signers on
+    older versions still send it; that form is dropped in a follow-up once every signer sends the removal message.
+    """
+    try:
+        if match_validator_hotkey(ssh_pubkey_removal_blob(payload.public_key), payload.validator_signature) is None:
+            if match_validator_hotkey(payload.public_key, payload.validator_signature) is None:
+                raise HTTPException(status_code=401, detail="Invalid validator signature")
+            logger.info("Removal accepted with the bare-key signature (older signer)")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Validator removal signature verification failed: %s", exc)
+        raise HTTPException(status_code=401, detail="Invalid validator signature")
+
+
 def _accepted_miner_hotkeys() -> set[str]:
     return accepted_miner_hotkeys(
         own=settings.MINER_HOTKEY_SS58_ADDRESS,
@@ -303,11 +330,11 @@ def _owner_set_signed(payload: UploadSShKeyPayload, own_hotkey: str) -> bool:
         return False
 
 
-def _check_miner_binding(payload: UploadSShKeyPayload) -> None:
+def _check_miner_binding(payload: UploadSShKeyPayload) -> str:
     """Check the validator issued this key for this executor's own miner hotkey or the pool's.
 
-    Logs `ssh_key_miner_binding` with miner_binding = legacy (no miner-bound signature),
-    bad_signature or mismatch, and refuses the upload only with REQUIRE_MINER_BOUND_SSH_KEY.
+    Returns the result: bound, owner_set, or legacy (no miner-bound signature), bad_signature or mismatch. Logs
+    `ssh_key_miner_binding` for the last three, and refuses the upload only with REQUIRE_MINER_BOUND_SSH_KEY.
     """
     own_hotkey = settings.MINER_HOTKEY_SS58_ADDRESS
     if not payload.miner_hotkey or not payload.validator_miner_signature:
@@ -323,9 +350,9 @@ def _check_miner_binding(payload: UploadSShKeyPayload) -> None:
         elif payload.miner_hotkey not in _accepted_miner_hotkeys():
             miner_binding = "mismatch"
         else:
-            return
+            return "bound"
     if _owner_set_signed(payload, own_hotkey):
-        return
+        return "owner_set"
     enforced = settings.REQUIRE_MINER_BOUND_SSH_KEY
     logger.warning(
         _m(
@@ -340,6 +367,7 @@ def _check_miner_binding(payload: UploadSShKeyPayload) -> None:
     )
     if enforced:
         raise HTTPException(status_code=403, detail="SSH key was not issued for this miner")
+    return miner_binding
 
 
 @apis_router.post("/upload_ssh_key")
@@ -353,11 +381,12 @@ async def upload_ssh_key(
     # request); removals never carry a nonce.
     _validate_validator_signature(payload, require_nonce=settings.REQUIRE_ATTESTATION_NONCE)
     logger.info("upload_ssh_key validator signature validated")
-    _check_miner_binding(payload)
+    miner_binding = _check_miner_binding(payload)
     logger.info("upload_ssh_key service call started")
     response = await miner_service.upload_ssh_key(payload)
     logger.info("upload_ssh_key service call completed")
-    return response
+    # DAH-6740: the validator counts these before the check is enforced
+    return {**response, "ssh_key_miner_binding": miner_binding}
 
 
 @apis_router.post("/remove_ssh_key")
@@ -367,7 +396,7 @@ async def remove_ssh_key(
     logger.info("remove_ssh_key route entered")
     _validate_ssh_key_consistency(payload)
     logger.info("remove_ssh_key SSH key consistency validated")
-    _validate_validator_signature(payload)
+    _validate_validator_removal_signature(payload)
     logger.info("remove_ssh_key validator signature validated")
     logger.info("remove_ssh_key service call started")
     response = await miner_service.remove_ssh_key(payload)
@@ -416,6 +445,15 @@ async def hardware_utilization(
         dict: Hardware utilization metrics including CPU, memory, storage, and GPU
     """
     return await _run_metrics_call("hardware_utilization", get_system_metrics)
+
+
+@apis_router.post(RENTAL_EGRESS_APPLY_PATH)
+async def rental_egress_apply(payload: RentalEgressApplyPayload = Depends(verify_rental_egress_apply_signature)):
+    """DAH-6855: write the rental egress rules now and answer when done, so a validator's create has them in place
+    on the network it just made before its container exists. The same reconcile as the executor's own worker; a call
+    that arrives while one runs waits for the next, which starts after it."""
+    spend_rental_egress_apply_signature(payload)
+    return {"applied": await rental_egress_service.requested_apply()}
 
 
 @apis_router.post("/containers/{container_name}")
@@ -467,7 +505,8 @@ async def get_version():
     """
     return {
         "version": _get_version(),
-        "capabilities": [LOCAL_VERIFY_CAPABILITY],
+        # RENTAL_EGRESS_CAPABILITY: this executor applies the rental egress rules itself (services/rental_egress_service.py)
+        "capabilities": [LOCAL_VERIFY_CAPABILITY, RENTAL_EGRESS_CAPABILITY],
         "local_verify_port": settings.INTERNAL_PORT,
         # DAH-6590: the validator address and revision this node trusts, so a switch is measured per node
         "validator_trust": validator_trust.report(),

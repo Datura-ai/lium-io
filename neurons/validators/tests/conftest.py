@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import sys
@@ -60,6 +61,24 @@ def _fresh_validator_process_idle_passes():
     from services.executor_rollout import _idle_passes
 
     _idle_passes.clear()
+
+
+@pytest.fixture(autouse=True)
+def _driver_branch_floors_not_yet_enforced():
+    """The branch floors are on by default and their rental hold starts at a wall-clock time
+    (NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM): a test that is not about them sees neither, and none changes its
+    verdict when that time passes. A test of the floors sets the mode, and the start time to 0, itself."""
+    from unittest import mock
+
+    from core.config import settings
+
+    # not monkeypatch: an autouse request would set it up first and so undo every test's own patches last, after the
+    # other fixtures' teardowns (a test's patched time.monotonic then ran dry in a teardown)
+    with (
+        mock.patch.object(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "log"),
+        mock.patch.object(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 2**62),
+    ):
+        yield
 
 
 @pytest.fixture
@@ -150,10 +169,16 @@ def _loopback_fakes_stand_in_for_public_nodes(request):
 
 
 @pytest.fixture(autouse=True)
-def no_docker_hub_digest_on_rent_path():
-    """create_container asks Docker Hub for a present image's digest; no answer keeps tests offline."""
-    with patch("services.docker_service.fetch_docker_hub_digest", AsyncMock(return_value=None)) as lookup:
-        yield lookup
+def no_docker_hub_digest():
+    """Keep both the rent path and the cached-image check offline."""
+    async def no_digest(image: str) -> None:
+        return None
+
+    with (
+        patch("services.docker_service.fetch_docker_hub_digest", no_digest),
+        patch("services.task.checks.cached_template_verification.fetch_docker_hub_digest", no_digest),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -170,8 +195,11 @@ def no_rental_start_record_on_fake_hosts():
     """A customer create records each GPU's power at rental start and fails when the host cannot report
     it; the create tests' fake hosts answer no nvidia-smi. test_gpu_power_limit.py tests the record
     through `neurons.validators.src.services.gpu_power_limit`, a module this patch does not touch."""
-    with patch("services.gpu_power_limit._record_rental_start_ratios", AsyncMock()) as record:
-        yield record
+    async def skip_rental_start_record(*args, **kwargs) -> None:
+        return None
+
+    with patch("services.gpu_power_limit._record_rental_start_ratios", skip_rental_start_record):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -186,20 +214,43 @@ def pod_ssh_answers_on_create_path(request):
 
 
 @pytest.fixture(autouse=True)
-def pod_bridge_guarded_on_fake_hosts(request):
-    """A pod starts only once its bridge has the host's egress drop (DAH-6737); fake hosts have no iptables.
-    test_docker_service.py covers the guard itself (marker real_egress_guard)."""
-    if request.node.get_closest_marker("real_egress_guard"):
-        # the host-side bridge reservation runs a host script; test_rental_egress_guard.py covers it
-        with patch("services.task.checks.rental_egress_guard.reserve_pod_bridge", AsyncMock()), patch(
-            "services.task.checks.rental_egress_guard.release_pod_bridge", AsyncMock()
-        ):
-            yield None
+def host_docker_answers_on_stuck_filler_removal(request):
+    """A filler rm that times out asks the host's dockerd for its version; the fake hosts answer no `docker version`.
+    test_host_docker_liveness.py covers the read itself (marker real_docker_liveness)."""
+    if request.node.get_closest_marker("real_docker_liveness"):
+        yield None
         return
     with patch(
-        "services.docker_service.DockerService._guard_pod_network_before_start", AsyncMock(return_value=None)
-    ) as guard:
-        yield guard
+        "services.docker_service.DockerService._require_host_docker_answers", AsyncMock(return_value=None)
+    ) as check:
+        yield check
+
+
+@pytest.fixture(autouse=True)
+def pod_bridge_guarded_on_fake_hosts(request):
+    """A pod starts only once its bridge has the host's egress drop (DAH-6737); fake hosts have no iptables.
+    test_docker_service.py covers the guard itself (marker real_egress_guard). The create's first check writes an
+    older executor's rules over SSH and reads them back (an edit refuses an unread one); test_rental_egress_guard.py
+    covers that write and read (marker real_first_rules_read)."""
+    with patch("services.docker_service.apply_rules", AsyncMock(return_value=({}, None))), patch(
+        "services.docker_service.verify_rules",
+        AsyncMock(return_value=({"missing": [], "boot": []}, None)),
+    ) if not request.node.get_closest_marker("real_first_rules_read") else contextlib.nullcontext():
+        if request.node.get_closest_marker("real_egress_guard"):
+            # the host-side bridge reservation runs a host script; test_rental_egress_guard.py covers it
+            with patch("services.task.checks.rental_egress_guard.reserve_pod_bridge", AsyncMock()), patch(
+                "services.task.checks.rental_egress_guard.release_pod_bridge", AsyncMock()
+            ), patch(
+                # the read-back after a write (a test checking the read itself sets its own)
+                "services.task.checks.rental_egress_guard.read_back_rental_egress",
+                AsyncMock(return_value=({}, None)),
+            ):
+                yield None
+            return
+        with patch(
+            "services.docker_service.DockerService._guard_pod_network_before_start", AsyncMock(return_value=None)
+        ) as guard:
+            yield guard
 
 
 @pytest.fixture(autouse=True)
@@ -217,8 +268,11 @@ def first_owner_hotkeys_read_already_done():
 @pytest.fixture(autouse=True)
 def no_leftover_clock_locks_on_create_path():
     """create_container resets leftover GPU clock locks (Redis + -rgc); test_gpu_clocks.py covers that step."""
-    with patch("services.docker_service.reset_leftover_clock_locks", AsyncMock(return_value=[])) as reset:
-        yield reset
+    async def no_leftover_locks(*args, **kwargs) -> list[str]:
+        return []
+
+    with patch("services.docker_service.reset_leftover_clock_locks", no_leftover_locks):
+        yield
 
 
 @pytest.fixture(autouse=True)

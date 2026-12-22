@@ -10,7 +10,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from core.docker_utils import DockerCommand
-from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from protocol.vc_protocol.compute_requests import (
+    PodRentalActiveResponse,
+    RentedExecutor,
+    RentedExecutorsResponse,
+    RentedPod,
+)
 from services.container_cleanup import (
     FREE_DISK_UNDER_DOCKER_ROOT,
     HOST_SNAPSHOT,
@@ -84,11 +89,17 @@ def _ctx(host: Host):
             )
         },
     )
-    return make_context(
+    backend = AsyncMock()
+    ctx = make_context(
         ssh=host,
-        services=build_services(container_cleanup=ContainerCleanup(), redis=redis),
+        services=build_services(container_cleanup=ContainerCleanup(), redis=redis, backend=backend),
         state=build_state(rented_data=rented, gpu_processes=[]),
     )
+    # an unlisted pod_ goes only on the backend's record of its rental closed on this node
+    backend.get_pod_rental_active.return_value = PodRentalActiveResponse(
+        active=False, rental_closed_at=datetime(2026, 1, 1, tzinfo=UTC), executor_id=str(ctx.executor.uuid)
+    )
+    return ctx
 
 
 async def _run(host: Host, hourly: bool = True):

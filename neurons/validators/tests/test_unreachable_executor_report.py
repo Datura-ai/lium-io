@@ -43,7 +43,7 @@ def accepted(listed_ids, known_ids) -> AcceptSSHKeyRequest:
 
 
 def build(msg: AcceptSSHKeyRequest, rented_data=None, executor_id=None):
-    return make_service()._build_unreachable_known_results(make_payload(), rented_data, msg, executor_id)
+    return make_service().results.build_unreachable_known_results(make_payload(), rented_data, msg, executor_id)
 
 
 def test_known_unrented_executor_the_miner_could_not_reach_gets_one_failed_row(flag_on):
@@ -108,6 +108,18 @@ def test_uuid_case_does_not_split_a_returned_executor_from_its_known_id(flag_on)
     assert results == []
 
 
+def test_a_braced_id_in_both_lists_is_not_reported_unreachable(flag_on):
+    # the returned executor's id is made canonical; the known list must be too, or the same node reads as unreached
+    other = str(uuid4())
+    braced = "{" + LISTED.upper() + "}"
+    msg = accepted([braced, other], [braced, other])
+
+    results = build(msg, RentedExecutorsResponse(executors={}))
+
+    assert results == []
+    assert msg.known_executor_ids == [LISTED.lower(), other]
+
+
 def test_a_miner_that_reached_none_of_its_nodes_adds_nothing(flag_on):
     ids = [str(uuid4()) for _ in range(3)]
     msg = accepted([], ids)
@@ -144,7 +156,7 @@ async def test_rest_zero_executors_writes_no_unreachable_row(rest_service, flag_
             return 200, accepted([], [UNREACHABLE]).model_dump(mode="json")
         return 200, {"message_type": "SSHKeyRemoved"}
 
-    rest_service._make_rest_request = _make_rest_request
+    rest_service.rest.request = _make_rest_request
 
     out = await request(rest_service, RentedExecutorsResponse(executors={}))
 
@@ -158,7 +170,7 @@ async def test_cycle_carries_listed_verdict_and_unreachable_row(rest_service, fl
             return 200, accepted([LISTED], [LISTED, UNREACHABLE]).model_dump(mode="json")
         return 200, {"message_type": "SSHKeyRemoved"}
 
-    rest_service._make_rest_request = _make_rest_request
+    rest_service.rest.request = _make_rest_request
 
     out = await request(rest_service, RentedExecutorsResponse(executors={}))
 
@@ -174,19 +186,19 @@ def test_a_node_the_express_lane_passed_this_cycle_gets_no_unreachable_row(flag_
     msg = accepted([LISTED], [LISTED, UNREACHABLE])
     service = make_service()
     payload = make_payload()
-    service.express_published[UNREACHABLE] = payload.job_batch_id
-    service.express_published_miner[UNREACHABLE] = payload.miner_hotkey
+    service.spec_publisher.express_published[UNREACHABLE] = payload.job_batch_id
+    service.spec_publisher.express_published_miner[UNREACHABLE] = payload.miner_hotkey
 
-    assert service._build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None) == []
+    assert service.results.build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None) == []
 
     # a pass for another miner that reports the same uuid hides nothing for this one
-    service.express_published_miner[UNREACHABLE] = "another miner"
-    [result] = service._build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
+    service.spec_publisher.express_published_miner[UNREACHABLE] = "another miner"
+    [result] = service.results.build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
     assert result.executor_info.uuid == UNREACHABLE
 
-    service.express_published_miner[UNREACHABLE] = payload.miner_hotkey
-    service.express_published[UNREACHABLE] = "an older cycle"
-    [result] = service._build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
+    service.spec_publisher.express_published_miner[UNREACHABLE] = payload.miner_hotkey
+    service.spec_publisher.express_published[UNREACHABLE] = "an older cycle"
+    [result] = service.results.build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
     assert result.executor_info.uuid == UNREACHABLE
 
 
@@ -198,17 +210,17 @@ async def test_an_express_pass_after_the_row_was_built_keeps_it_off_the_publish(
     service = make_service()
     service.redis_service.publish = AsyncMock(return_value=1)
     payload = make_payload()
-    [row] = service._build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
-    service.express_published[UNREACHABLE] = payload.job_batch_id
-    service.express_published_miner[UNREACHABLE] = "another miner"
-    service.express_passed_at[UNREACHABLE] = row.observed_at + 1
+    [row] = service.results.build_unreachable_known_results(payload, RentedExecutorsResponse(executors={}), msg, None)
+    service.spec_publisher.express_published[UNREACHABLE] = payload.job_batch_id
+    service.spec_publisher.express_published_miner[UNREACHABLE] = "another miner"
+    service.spec_publisher.express_passed_at[UNREACHABLE] = row.observed_at + 1
 
-    await service.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
+    await service.spec_publisher.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
     assert service.redis_service.publish.await_count == 1
 
     service.redis_service.publish.reset_mock()
-    service.express_published_miner[UNREACHABLE] = payload.miner_hotkey
-    await service.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
+    service.spec_publisher.express_published_miner[UNREACHABLE] = payload.miner_hotkey
+    await service.spec_publisher.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
     service.redis_service.publish.assert_not_awaited()
 
 
@@ -299,7 +311,7 @@ async def test_rest_answer_where_every_node_refused_writes_a_row_per_node_not_a_
             return 200, msg.model_dump(mode="json")
         return 200, {"message_type": "SSHKeyRemoved"}
 
-    rest_service._make_rest_request = _make_rest_request
+    rest_service.rest.request = _make_rest_request
 
     out = await request(rest_service, RentedExecutorsResponse(executors={}))
 

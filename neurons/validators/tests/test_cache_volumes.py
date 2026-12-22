@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from payload_models.payloads import CacheVolume, ContainerCreateRequest, WorkloadKind
+from payload_models.payloads import CacheVolume, ContainerCreateRequest, ExternalVolumeInfo, WorkloadKind
 from services.const import DPHN_CACHE_FREE_MARGIN_GB, DPHN_CACHE_LISTING_FLOOR_GB
 from services.container_cleanup import (
     FILLER_IMAGE_REPOSITORIES,
@@ -94,39 +94,16 @@ def _removed_volumes(ssh_client: FakeSshClient) -> list[str]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("free_gb", "granted"), [(5000, False), (5300, True)])
-async def test_an_engy_checkpoint_is_cached_only_when_it_is_at_most_30pct_of_free_disk(
-    docker_service, free_gb, granted
-):
-    # DAH-5014: the size comes from the name, not DPHN's 40 GB. 1561 GB is 31% of 5000 GB, 29% of 5300 GB.
-    # A 1500 GB run volume could not hold it, so the share rule alone decides.
+@pytest.mark.parametrize(("free_gb", "granted"), [(1900, False), (2000, True)])
+async def test_a_cache_download_under_2000gb_free_beside_it_is_at_most_30pct_of_free_disk(docker_service, free_gb, granted):
+    # the size comes from the name, not DPHN's 40 GB. 600 GB is 32% of 1900 GB and 30% of 2000 GB;
+    # neither node keeps 2000 GB free beside it, so the share alone decides.
     ssh_client = HostSshClient(["volume_pod"], free_gb=free_gb)
     payload = _make_payload(
         workload_kind=WorkloadKind.FILLER,
-        cache_volumes=[
-            CacheVolume(name="engy_cache_hf_1561gb_kimi-k3-1a2b3c4d", target="/root/.cache/huggingface")
-        ],
+        cache_volumes=[CacheVolume(name="engy_cache_hf_600gb_glm-1a2b3c4d", target="/root/models")],
     )
-    payload.volume_limit_gb = 1500
-
-    affordable = await docker_service.select_affordable_cache_volumes(ssh_client, payload, {})
-
-    assert bool(affordable) is granted
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("volume_limit_gb", "granted"), [(1500, False), (1900, True)])
-async def test_an_engy_checkpoint_over_30pct_is_cached_when_the_runs_own_volume_could_hold_it(
-    docker_service, volume_limit_gb, granted
-):
-    # 1561 GB is 41% of 3800 GB free. Refused, it would download into a 1900 GB run volume anyway, on every
-    # launch; 3800 - 1561 - 1900 = 339 still clears the floor. A 1500 GB volume could not hold it: refused.
-    ssh_client = HostSshClient(["volume_pod"], free_gb=3800)
-    payload = _make_payload(
-        workload_kind=WorkloadKind.FILLER,
-        cache_volumes=[CacheVolume(name="engy_cache_hf_1561gb_kimi-k3-1a2b3c4d", target="/root/models")],
-    )
-    payload.volume_limit_gb = volume_limit_gb
+    payload.volume_limit_gb = 1000
 
     affordable = await docker_service.select_affordable_cache_volumes(ssh_client, payload, {})
 
@@ -646,11 +623,11 @@ async def test_dolphin_caches_a_live_filler_mounts_are_not_wiped_and_the_order_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("held_gb", "free_gb", "granted"), [(0, 100, False), (0, 400, True), (12, 100, True)])
+@pytest.mark.parametrize(("held_gb", "free_gb", "granted"), [(0, 1500, False), (0, 1600, True), (12, 100, True)])
 async def test_an_emptied_dolphin_cache_is_charged_its_download_and_a_filled_one_mounts_as_before(
     docker_service, held_gb, free_gb, granted
 ):
-    # the wipe leaves the volume empty: mounting it is a 40 GB download again, refused under the floor + margin
+    # the wipe leaves the volume empty: mounting it is the 476 GB weights download again, 32% of 1500 GB
     payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=_DPHN[1], target="/c")])
     payload.volume_limit_gb = 40
     ssh_client = DuHostSshClient([_DPHN[1]], free_gb=free_gb, du_stdout=_kb(held_gb))
@@ -659,14 +636,33 @@ async def test_an_emptied_dolphin_cache_is_charged_its_download_and_a_filled_one
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("free_gb", "granted"), [(100, False), (400, True)])
-async def test_an_unmeasured_dolphin_cache_is_charged_its_download(docker_service, free_gb, granted):
-    # a failed du can hide a wiped volume: charge the download rather than mount it as ready
-    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=_DPHN[1], target="/c")])
+@pytest.mark.parametrize(
+    ("volumes", "free_gb", "granted"),
+    [
+        (_DPHN, 1586, False),  # the weights are 476 GB: over 30% of 1586 GB
+        (_DPHN, 1587, True),
+        ([_DPHN[0]], 250, True),  # the runtime volume alone is 14 GB
+        ([_DPHN[0]], 200, False),  # 200 - 14 - 40 is under the listing floor and margin
+    ],
+)
+async def test_a_new_dolphin_cache_is_charged_its_real_size(docker_service, volumes, free_gb, granted):
+    payload = _make_payload(
+        workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=name, target="/c") for name in volumes]
+    )
     payload.volume_limit_gb = 40
-    ssh_client = DuHostSshClient([_DPHN[1]], free_gb=free_gb, du_stdout="")
+    ssh_client = HostSshClient(["volume_pod"], free_gb=free_gb)
 
     assert bool(await docker_service.select_affordable_cache_volumes(ssh_client, payload, {})) is granted
+
+
+@pytest.mark.asyncio
+async def test_an_unmeasured_dolphin_cache_is_mounted_as_before(docker_service):
+    # a failed du on a warm node must not cost it the 476 GB of weights it already holds
+    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=_DPHN[1], target="/c")])
+    payload.volume_limit_gb = 40
+    ssh_client = DuHostSshClient([_DPHN[1]], free_gb=100, du_stdout="")
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, payload, {}) != []
 
 
 @pytest.mark.asyncio
@@ -857,6 +853,22 @@ async def test_a_fresh_sized_rental_fits_only_under_the_df_guard_too(docker_serv
     assert _removed_volumes(ssh_client) == removed
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "removed"), [(225, [_KIMI]), (235, [])])
+async def test_a_rental_with_a_volume_needs_its_s3fs_cache_reserve_free_too(docker_service, monkeypatch, free_gb, removed):
+    # DAH-7320: as the df_guard case, plus the 20 GB the Volume's s3fs cache may take
+    ssh_client = HostSshClient([_KIMI, "volume_pod"], free_gb=free_gb)
+    monkeypatch.setattr(docker_service, "_get_existing_vloopback_bytes", AsyncMock(return_value=500 * 1024**3))
+    rental = _rental(100, 50)
+    rental.disk_share = 1.0
+    rental.external_volume_info = ExternalVolumeInfo(
+        name="celium-volume", plugin="s3fs", iam_user_access_key="k", iam_user_secret_key="s"
+    )
+
+    assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, rental, {}) is bool(removed)
+    assert _removed_volumes(ssh_client) == removed
+
+
 class ImageHostSshClient(HostSshClient):
     """Also keeps the host's image store: the idle-filler-image removal (image ls | xargs image rm) deletes
     every listed image whose repository a `--filter reference=` names."""
@@ -981,3 +993,186 @@ async def test_a_hung_size_read_does_not_stall_the_create(docker_service, monkey
 
     assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, rental, {}) is True  # unreadable: as before
     assert _removed_volumes(ssh_client) == sorted(_DPHN)
+
+
+# ---------------------------------------------------------------- DAH-6406: a provider job's cache, the Engy rules
+
+_JOB = "job_cache_500gb_0123456789ab"
+
+
+def _job_filler(volume_limit_gb: int | None = 100) -> ContainerCreateRequest:
+    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=_JOB, target="/cache")])
+    payload.volume_limit_gb = volume_limit_gb
+    return payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "granted"), [(1600, False), (1700, True)])
+async def test_a_new_job_cache_is_at_most_30pct_of_free_disk(docker_service, free_gb, granted):
+    # the size comes from the name: 500 GB is 31% of 1600 GB, 29% of 1700 GB
+    ssh_client = HostSshClient(["volume_pod"], free_gb=free_gb)
+
+    affordable = await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})
+
+    assert bool(affordable) is granted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("volume_limit_gb", [1000, None])
+@pytest.mark.parametrize(("free_gb", "granted"), [(2850, False), (2950, True)])
+async def test_a_job_cache_over_30pct_is_granted_when_2000gb_stays_free_beside_it(
+    docker_service, volume_limit_gb, free_gb, granted
+):
+    # one rule for every cache family: 900 GB is over 30% of both; 2950 GB leaves 2050 GB beside it, 2850 GB leaves 1950
+    big = "job_cache_900gb_0123456789ab"
+    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=big, target="/cache")])
+    payload.volume_limit_gb = volume_limit_gb
+
+    affordable = await docker_service.select_affordable_cache_volumes(HostSshClient([], free_gb=free_gb), payload, {})
+
+    assert bool(affordable) is granted
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_must_leave_the_listing_floor_and_margin(docker_service):
+    # 10 GB of 200 free is 5%, but 200 - 10 - 100 (run volume) = 90 is under the 150 GB floor + margin
+    small = "job_cache_10gb_0123456789ab"
+    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=small, target="/cache")])
+    payload.volume_limit_gb = 100
+
+    assert await docker_service.select_affordable_cache_volumes(HostSshClient([], free_gb=200), payload, {}) == []
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_without_a_size_is_never_granted(docker_service):
+    payload = _make_payload(
+        workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name="job_cache_0123456789ab", target="/cache")]
+    )
+
+    assert await docker_service.select_affordable_cache_volumes(HostSshClient([], free_gb=100_000), payload, {}) == []
+
+
+@pytest.mark.asyncio
+async def test_an_existing_full_job_cache_is_mounted_without_measuring_free_disk(docker_service):
+    ssh_client = DuHostSshClient([_JOB], free_gb=10, du_stdout=_kb(499))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == _job_filler().cache_volumes
+    assert not any("df -P" in command for command in ssh_client.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "granted"), [(1400, True), (1300, False)])
+async def test_an_existing_job_cache_is_charged_what_it_can_still_grow_by(docker_service, free_gb, granted):
+    # 100 of 500 GB held: 400 GB is charged like an interrupted Engy download (29% of 1400, 31% of 1300)
+    ssh_client = DuHostSshClient([_JOB], free_gb=free_gb, du_stdout=_kb(100))
+
+    assert bool(await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})) is granted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "granted"), [(1700, True), (1600, False)])
+async def test_a_job_cache_over_its_size_is_removed_and_charged_as_new(docker_service, free_gb, granted):
+    # 600 GB held in a 500 GB cache: never mounted again as complete; it goes and its whole 500 GB is charged
+    ssh_client = DuHostSshClient([_JOB], free_gb=free_gb, du_stdout=_kb(600))
+
+    assert bool(await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})) is granted
+    assert _removed_volumes(ssh_client) == [_JOB]
+
+
+class RefusingRemovalDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume rm" in command:
+            self.commands.append(command)
+            return SimpleNamespace(exit_status=1, stdout="", stderr="volume is in use")
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_over_its_size_that_docker_keeps_is_never_mounted(docker_service):
+    ssh_client = RefusingRemovalDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+class HangingRemovalDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume rm" in command:
+            await asyncio.sleep(3600)  # a wedged dockerd
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_over_its_size_whose_removal_hangs_is_never_mounted(docker_service, monkeypatch):
+    monkeypatch.setattr("services.docker_service.CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS", 0.01)
+    ssh_client = HangingRemovalDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+class FailingListingDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume ls" in command:
+            self.commands.append(command)
+            return SimpleNamespace(exit_status=1, stdout="", stderr="Cannot connect to the Docker daemon")
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_is_not_mounted_when_the_volume_listing_fails(docker_service):
+    # an unlisted job cache can still exist and be over its size, so it is not mounted this run
+    ssh_client = FailingListingDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("du_stdout", ["", "du: /cache: I/O error\n", "garbage"])
+async def test_an_unmeasurable_job_cache_is_never_mounted(docker_service, du_stdout):
+    # it can be over its size (a du that times out on it), so it is never mounted free
+    ssh_client = DuHostSshClient([_JOB], free_gb=100_000, du_stdout=du_stdout)
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+@pytest.mark.asyncio
+async def test_a_launch_measures_only_its_own_job_cache(docker_service):
+    other = "job_cache_100gb_ba9876543210"
+    ssh_client = DuHostSshClient([_JOB, other], free_gb=100_000, du_stdout=_kb(600))
+
+    await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})
+
+    assert [command for command in ssh_client.commands if other in command and "volume ls" not in command] == []
+
+
+@pytest.mark.asyncio
+async def test_a_providers_own_job_cache_lookalike_is_never_swept_or_reclaimed(docker_service):
+    # only job_cache_<N>gb_<12 hex> is ours; a provider's job_cache_backup stays
+    old = "job_cache_100gb_0123456789ab"
+    ssh_client = FakeSshClient([_JOB, old, "job_cache_backup", "job_cache_100gb_mine"])
+
+    assert await docker_service.sweep_stale_cache_volumes(ssh_client, _job_filler(), {}) == [old]
+
+    ssh_client = HostSshClient(["job_cache_backup", "volume_pod"], free_gb=800)
+    assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is False
+    assert _removed_volumes(ssh_client) == []
+
+
+@pytest.mark.asyncio
+async def test_a_job_create_sweeps_another_job_cache_and_a_lium_create_keeps_it(docker_service):
+    old = "job_cache_100gb_0123456789ab"
+    ssh_client = FakeSshClient([_JOB, old, "dphn_cache_hf_x", "volume_pod"])
+
+    assert await docker_service.sweep_stale_cache_volumes(ssh_client, _job_filler(), {}) == [old]
+
+    dolphin = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name="dphn_cache_hf_x", target="/c")])
+    assert await docker_service.sweep_stale_cache_volumes(FakeSshClient([_JOB, "dphn_cache_hf_x"]), dolphin, {}) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "removed"), [(2500, []), (800, [_JOB])])
+async def test_a_rental_evicts_a_job_cache_only_when_it_needs_the_disk(docker_service, free_gb, removed):
+    # the same eviction as the Lium caches: the job cache is one more filler cache volume
+    ssh_client = HostSshClient([_JOB, "volume_pod"], free_gb=free_gb)
+
+    assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is bool(removed)
+    assert _removed_volumes(ssh_client) == removed

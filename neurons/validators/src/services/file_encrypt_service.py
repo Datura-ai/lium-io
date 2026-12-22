@@ -134,6 +134,8 @@ ORIGINAL_KEYS = {
     'hard_disk_engy_cache_used_gb': "engy_cache_used_gb",
     # the part of that cache counted as free disk (a non-filler container's mount stays used)
     'hard_disk_engy_cache_released_gb': "engy_cache_released_gb",
+    # the part of the dphn_cache_* volumes counted as free disk, in GB
+    'hard_disk_dphn_cache_released_gb': "dphn_cache_released_gb",
     # data-root's own used kB: the docker breakdown is measured there, whatever disk the reading above folds in
     'hard_disk_data_root_used': "data_root_used",
     # the part of the docker breakdown on data-root's filesystem: all of it, or volumes only when the store is apart
@@ -143,6 +145,8 @@ ORIGINAL_KEYS = {
     # DAH-5059: kB per container name (writable layer + its anonymous volumes) and per volume name
     'hard_disk_by_container': "by_container",
     'hard_disk_by_volume': "by_volume",
+    # DAH-8014: kB each mounted volume's own filesystem stores (liumd); by_volume is the host-held size
+    'hard_disk_stored_by_volume': "stored_by_volume",
     # DAH-6981: containers with a volume no read could size this scrape (their size is unknown, not partial)
     'hard_disk_unsized_containers': "unsized_containers",
     'data_os': "os",
@@ -176,9 +180,17 @@ ORIGINAL_KEYS = {
     'each_cpu_percent': "cpu_percent",
     'each_net_rx_bytes': "net_rx_bytes",
     'each_net_tx_bytes': "net_tx_bytes",
+    # liumd only: the pod bridge's SSH bytes, from the executor's LIUM-SSH-COUNT chain
+    'each_ssh_rx_bytes': "ssh_rx_bytes",
+    'each_ssh_tx_bytes': "ssh_tx_bytes",
+    # liumd only: new outbound connections the pod bridge opened, from the same chain (DAH-8584)
+    'each_new_connections': "new_connections",
     'data_sysbox_runtime': "sysbox_runtime",
     'data_sysbox_runtime_scrape_error': "sysbox_runtime_scrape_error",
     'data_sysbox_version': "sysbox_version",
+    # liumd only: `docker info` Driver (overlay2, or overlayfs on the containerd image store), which sets the disk a
+    # many-layer image's one-layer copy takes on a Sysbox node. Prefixed so no existing key is a substring of it.
+    'data_store_driver': "docker_storage_driver",
     'data_storage_limit_supported': "storage_limit_supported",
     'data_storage_limit_scrape_error': "storage_limit_scrape_error",
     # ticket-0331: the vloopback mount test. Prefixed so no existing key is a substring of them
@@ -201,6 +213,7 @@ ORIGINAL_KEYS = {
     'ib_rate': "rate",
     'ib_lid': "lid",
     'ib_sm_lid': "sm_lid",
+    'ib_sm_guid': "sm_guid",
     'ib_sys_image_guid': "sys_image_guid",
     'ib_pkey': "pkey",
     'ib_gids': "gids",
@@ -263,6 +276,18 @@ ORIGINAL_KEYS = {
     'hm_oom_kills_since_boot': "oom_kills_since_boot",
     'hm_last_oom_kind': "last_oom_kind",
     'hm_last_oom_at': "last_oom_at",
+    # reported by liumd only; machine_scrape.py does not emit them
+    'hm_kreclaimable_kb': "kreclaimable_kb",
+    'hm_sunreclaim_kb': "sunreclaim_kb",
+    'hm_anon_pages_kb': "anon_pages_kb",
+    'hm_page_tables_kb': "page_tables_kb",
+    'hm_kernel_stack_kb': "kernel_stack_kb",
+    'hm_zfs_arc_evictable_kb': "zfs_arc_evictable_kb",
+    'hm_zfs_arc_kb': "zfs_arc_kb",
+    'hm_outside_workloads_unreclaimable_kb': "outside_workloads_unreclaimable_kb",
+    'hm_last_oom_constraint': "last_oom_constraint",
+    'hm_last_oom_victim_cgroup': "last_oom_victim_cgroup",
+    'hm_last_oom_victim_in_workload': "last_oom_victim_in_workload",
 }
 
 
@@ -384,11 +409,13 @@ class FileEncryptService:
             'hard_disk_disk_type': "",
             'hard_disk_engy_cache_used_gb': "",
             'hard_disk_engy_cache_released_gb': "",
+            'hard_disk_dphn_cache_released_gb': "",
             'hard_disk_data_root_used': "",
             'hard_disk_data_root_docker_used': "",
             'hard_disk_data_root_free': "",
             'hard_disk_by_container': "",
             'hard_disk_by_volume': "",
+            'hard_disk_stored_by_volume': "",
             'hard_disk_unsized_containers': "",
             'data_os': "",
             'data_kernel': "",
@@ -426,10 +453,14 @@ class FileEncryptService:
             'each_cpu_percent': "",
             'each_net_rx_bytes': "",
             'each_net_tx_bytes': "",
+            'each_ssh_rx_bytes': "",
+            'each_ssh_tx_bytes': "",
+            'each_new_connections': "",
             'machine_specs': "",
             'data_sysbox_runtime_scrape_error': "",
             'data_sysbox_runtime': "",
             'data_sysbox_version': "",
+            'data_store_driver': "",
             'data_storage_limit_scrape_error': "",
             'data_storage_limit_supported': "",
             'data_vloopback_check': "",
@@ -450,6 +481,7 @@ class FileEncryptService:
             'ib_rate': "",
             'ib_lid': "",
             'ib_sm_lid': "",
+            'ib_sm_guid': "",
             'ib_sys_image_guid': "",
             'ib_pkey': "",
             'ib_gids': "",
@@ -509,6 +541,17 @@ class FileEncryptService:
             'hm_oom_kills_since_boot': "",
             'hm_last_oom_kind': "",
             'hm_last_oom_at': "",
+            'hm_kreclaimable_kb': "",
+            'hm_sunreclaim_kb': "",
+            'hm_anon_pages_kb': "",
+            'hm_page_tables_kb': "",
+            'hm_kernel_stack_kb': "",
+            'hm_zfs_arc_evictable_kb': "",
+            'hm_zfs_arc_kb': "",
+            'hm_outside_workloads_unreclaimable_kb': "",
+            'hm_last_oom_constraint': "",
+            'hm_last_oom_victim_cgroup': "",
+            'hm_last_oom_victim_in_workload': "",
         }
 
         # Names must be unique: the validator reverses this map, so a shared name loses a key.

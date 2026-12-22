@@ -86,12 +86,15 @@ def test_matching_hotkey_accepted_without_log(client, miner_kp, validator_kp, ca
     resp = client.post("/upload_ssh_key", json=_payload(miner_kp, validator_kp, miner_kp.ss58_address, nonce))
     assert resp.status_code == 200
     assert _binding_logs(caplog) == []
+    # DAH-6740: the answer carries the result for the validator to count; the service's own fields are kept
+    assert resp.json() == {"ssh_username": "u", "ssh_port": 2200, "ssh_key_miner_binding": "bound"}
 
 
 def test_mismatched_hotkey_logged_and_accepted(client, miner_kp, validator_kp, other_miner_kp, caplog):
     caplog.set_level(logging.INFO)
     resp = client.post("/upload_ssh_key", json=_payload(miner_kp, validator_kp, other_miner_kp.ss58_address))
     assert resp.status_code == 200
+    assert resp.json()["ssh_key_miner_binding"] == "mismatch"
     [rec] = _binding_logs(caplog)
     assert "mismatch" in rec.getMessage() and other_miner_kp.ss58_address in rec.getMessage()
 
@@ -106,7 +109,8 @@ def test_hotkey_not_signed_by_validator_is_bad_signature(client, miner_kp, valid
     # the miner-bound signature is not the validator's: the claimed hotkey proves nothing
     caplog.set_level(logging.INFO)
     body = _payload(miner_kp, validator_kp, miner_kp.ss58_address, signer=other_miner_kp)
-    assert client.post("/upload_ssh_key", json=body).status_code == 200
+    resp = client.post("/upload_ssh_key", json=body)
+    assert resp.status_code == 200 and resp.json()["ssh_key_miner_binding"] == "bad_signature"
     [rec] = _binding_logs(caplog)
     assert "bad_signature" in rec.getMessage()
     monkeypatch.setattr(settings, "REQUIRE_MINER_BOUND_SSH_KEY", True)
@@ -115,7 +119,8 @@ def test_hotkey_not_signed_by_validator_is_bad_signature(client, miner_kp, valid
 
 def test_legacy_payload_accepted_and_logged(client, miner_kp, validator_kp, caplog):
     caplog.set_level(logging.INFO)
-    assert client.post("/upload_ssh_key", json=_payload(miner_kp, validator_kp)).status_code == 200
+    resp = client.post("/upload_ssh_key", json=_payload(miner_kp, validator_kp))
+    assert resp.status_code == 200 and resp.json()["ssh_key_miner_binding"] == "legacy"
     [rec] = _binding_logs(caplog)
     assert "legacy" in rec.getMessage()
 
@@ -191,7 +196,8 @@ def test_owner_set_signature_for_the_own_hotkey_is_accepted_when_enforced(
         miner_kp, validator_kp, other_miner_kp.ss58_address,
         {own: _sign(validator_kp, ssh_pubkey_signing_blob(_SSH_KEY, None, own))},
     )
-    assert client.post("/upload_ssh_key", json=body).status_code == 200
+    resp = client.post("/upload_ssh_key", json=body)
+    assert resp.status_code == 200 and resp.json()["ssh_key_miner_binding"] == "owner_set"
     assert _binding_logs(caplog) == []
 
 

@@ -15,6 +15,7 @@ import math
 import re
 import shlex
 import tomllib
+from dataclasses import dataclass
 
 import asyncssh
 
@@ -57,19 +58,44 @@ FLATTEN_NO_DISK_RENTER_SENTENCE = (
 )
 
 
-class ImageFlattenNoDisk(RuntimeError):
-    def __init__(self, renter_sentence: str = FLATTEN_NO_DISK_RENTER_SENTENCE, short_bytes: int | None = None):
+IMAGE_VOLUME_PATH_RENTER_SENTENCE = (
+    "this image declares a VOLUME path that is not a plain absolute path "
+    "(letters, digits and . _ @ + - / only, no '..'); fix the image's VOLUME and try again"
+)
+_IMAGE_VOLUME_PATH_RE = re.compile(r"/[A-Za-z0-9._@+/-]*")
+
+
+class ImageFlattenRefused(RuntimeError):
+    """The single-layer copy is refused; the create fails with `renter_sentence`."""
+
+    def __init__(self, renter_sentence: str):
         super().__init__(renter_sentence)
         self.renter_sentence = renter_sentence
+
+
+class ImageFlattenNoDisk(ImageFlattenRefused):
+    def __init__(self, renter_sentence: str = FLATTEN_NO_DISK_RENTER_SENTENCE, short_bytes: int | None = None):
+        super().__init__(renter_sentence)
         self.short_bytes = short_bytes
 
 
+def image_volume_paths(config: dict) -> list[str]:
+    """The image's VOLUME paths, sorted; refused unless each is a plain absolute path."""
+    paths = sorted(config.get("Volumes") or ())
+    for path in paths:
+        if not _IMAGE_VOLUME_PATH_RE.fullmatch(path) or ".." in path:
+            raise ImageFlattenRefused(IMAGE_VOLUME_PATH_RENTER_SENTENCE)
+    return paths
+
+
 def flatten_no_disk_sentence(short_bytes: int) -> str:
-    """The refusal with the measured shortfall; a bigger node grows the pod disk too, so only the image can shrink it."""
+    """The refusal with the measured shortfall. Only nodes whose storage needs the one-layer copy say it, and a node
+    that needs no copy can run the image, so that is the route named; disk size is not (the pod disk grows with it)."""
     gb = -(-short_bytes // 1024**3)
     return (
-        f"not enough free disk on this node to prepare this image beside this pod's disk ({gb} GB short); "
-        "use a smaller image or one with fewer layers"
+        f"not enough free disk on this node to prepare this image beside this pod's disk ({gb} GB short): "
+        "this node must first copy an image with this many layers into a single layer; "
+        "rent another node, which may run the image without that copy, or use an image with fewer layers"
     )
 
 
@@ -135,8 +161,8 @@ def image_flatten_changes(config: dict) -> list[str]:
         changes.append(f"USER {_dockerfile_word(config['User'])}")
     for port in sorted(config.get("ExposedPorts") or ()):
         changes.append(f"EXPOSE {port}")
-    if config.get("Volumes"):
-        changes.append(f"VOLUME {json.dumps(sorted(config['Volumes']))}")
+    if volumes := image_volume_paths(config):
+        changes.append(f"VOLUME {json.dumps(volumes)}")
     if config.get("StopSignal"):
         changes.append(f"STOPSIGNAL {config['StopSignal']}")
     if config.get("Healthcheck"):
@@ -304,6 +330,41 @@ async def wait_for_node_flatten(ssh_client: asyncssh.SSHClientConnection) -> int
 FLATTEN_BUDGET_MIN_LAYERS = 30
 
 
+# Sysbox from this version starts a many-layer image as is on Docker's containerd image store (module docstring)
+_SYSBOX_CONTAINERD_STARTS_MANY_LAYERS = (0, 7, 0)
+_SYSBOX_RUNC_PATHS = ("/usr/bin/sysbox-runc", "/usr/local/bin/sysbox-runc")
+_SYSBOX_VERSION = re.compile(r"^\s*version:\s*(\d+)\.(\d+)\.(\d+)", re.MULTILINE)
+
+
+def node_image_store_command() -> str:
+    """Prints Docker's DriverStatus as JSON on one line, then the host's `sysbox-runc --version`; fails on either."""
+    # shortcut: the first sysbox-runc on the usual paths, not the one Docker's runtime entry points at; a node where
+    # they differ and the image still fails gets the flatten after the failed start, as before
+    version = f'for c in {" ".join(_SYSBOX_RUNC_PATHS)}; do [ -x "$c" ] && exec "$c" --version; done; exit 127'
+    return (
+        "/usr/bin/docker info --format '{{json .DriverStatus}}' && "
+        f"{HOST_NSENTER}sh -c {shlex.quote(version)}"
+    )
+
+
+async def node_starts_many_layers(ssh_client: asyncssh.SSHClientConnection) -> bool:
+    """True only when the node reads as Docker's containerd image store (its driver-type) with Sysbox at least
+    _SYSBOX_CONTAINERD_STARTS_MANY_LAYERS, so it needs no one-layer copy; any read it cannot make or parse is
+    False (the copy is kept)."""
+    try:
+        result = await ssh_client.run(node_image_store_command(), check=True, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
+        status_line, _, version_text = str(result.stdout).partition("\n")
+        status = dict(json.loads(status_line))
+        match = _SYSBOX_VERSION.search(version_text)
+    except Exception:
+        return False
+    return (
+        status.get("driver-type") == "io.containerd.snapshotter.v1"
+        and match is not None
+        and tuple(map(int, match.groups())) >= _SYSBOX_CONTAINERD_STARTS_MANY_LAYERS
+    )
+
+
 def _copy_bytes(size: int, driver: str) -> int:
     """The disk a new one-layer copy of an image of `size` writes on the storage `driver`, before the margin. On the
     containerd store (any driver but overlay2) the import stores a compressed blob and unpacks a snapshot, so twice
@@ -311,11 +372,24 @@ def _copy_bytes(size: int, driver: str) -> int:
     return size if driver == "overlay2" else 2 * size
 
 
-async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: str) -> int | None:
+@dataclass
+class ImageDiskFacts:
+    """What the create read of the pulled image, for the backend to size the next placement of the same image: its
+    layer count, and its size on this node's store (None when not read, e.g. a copy already on the node)."""
+
+    layers: int | None = None
+    size_bytes: int | None = None
+
+
+async def flatten_copy_bytes(
+    ssh_client: asyncssh.SSHClientConnection, image: str, facts: ImageDiskFacts | None = None
+) -> int | None:
     """The disk a one-layer copy of the local `image` would take (`_copy_bytes` plus FLATTEN_DISK_MARGIN_BYTES), for
-    the sizing to keep free; None when the image has too few layers to need one, its copy is already on the
+    the sizing to keep free; None when the image has too few layers to need one, the node starts it as is
+    (`node_starts_many_layers`), its copy is already on the
     node (a flatten reuses it, writing nothing), or it cannot be inspected. Raises FlattenSizeUnreadable when a
-    many-layer image's size on disk cannot be read: the copy may be needed, so the sizing must not grant its room."""
+    many-layer image's size on disk cannot be read: the copy may be needed, so the sizing must not grant its room.
+    `facts` gets the layer count and the size on disk this read finds, whatever it returns or raises."""
     try:
         result = await ssh_client.run(
             "/usr/bin/docker image inspect --format '{{.Size}} {{len .RootFS.Layers}} {{.Id}}' "
@@ -327,9 +401,13 @@ async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: st
         size, layers = int(size_word), int(layers_word)
     except Exception:
         return None
-    if layers < FLATTEN_BUDGET_MIN_LAYERS:
+    if facts is not None:
+        facts.layers = layers
+        # on the containerd store the inspect Size of an older Docker leaves out the unpacked snapshots: read below
+        facts.size_bytes = size if driver == "overlay2" else None
+    if layers < FLATTEN_BUDGET_MIN_LAYERS or await node_starts_many_layers(ssh_client):
         return None
-    tag = f"{FLATTENED_IMAGE_REPO}:{image_id.removeprefix('sha256:')}"
+    tag =f"{FLATTENED_IMAGE_REPO}:{image_id.removeprefix('sha256:')}"
     try:
         copy = await ssh_client.run(
             f"/usr/bin/docker image inspect {shlex.quote(tag)} >/dev/null 2>&1",
@@ -344,6 +422,8 @@ async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: st
     size = await image_disk_bytes(ssh_client, image_id, size, driver)
     if size is None:
         raise FlattenSizeUnreadable(f"the size on disk of {image!r} on storage driver {driver!r} is unreadable")
+    if facts is not None:
+        facts.size_bytes = size
     return _copy_bytes(size, driver) + FLATTEN_DISK_MARGIN_BYTES
 
 
@@ -622,7 +702,7 @@ async def flatten_image_on_host(
         info["Id"],
         tag,
         image_flatten_changes(config),
-        sorted(config.get("Volumes") or ()),
+        image_volume_paths(config),
         need_bytes,
         lease,
         sized_mark,

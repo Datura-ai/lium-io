@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, MagicMock
 from bittensor_wallet import Keypair
 import pytest
 from datura.requests import validator_requests
-from datura.requests.validator_requests import fresh_upload_nonce, ssh_pubkey_signing_blob
+from datura.requests.validator_requests import fresh_upload_nonce, ssh_pubkey_removal_blob, ssh_pubkey_signing_blob
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from middlewares.miner import MinerMiddleware
@@ -141,8 +141,9 @@ def test_require_nonce_enforcement_upload_only(
     assert client.post("/upload_ssh_key", json=no_nonce).status_code == 401
     assert client.post("/upload_ssh_key", json=undated).status_code == 401
     assert client.post("/upload_ssh_key", json=with_nonce).status_code == 200
-    # Removals never carry a nonce and must keep working during enforcement.
-    assert client.post("/remove_ssh_key", json=no_nonce).status_code == 200
+    # Removals never carry a nonce (they sign ssh_pubkey_removal_blob) and must keep working during enforcement.
+    removal = {**no_nonce, "validator_signature": "0x" + validator_keypair.sign(ssh_pubkey_removal_blob(_SSH_KEY)).hex()}
+    assert client.post("/remove_ssh_key", json=removal).status_code == 200
 
 
 @pytest.mark.parametrize("age, status", [(0, 200), (590, 200), (-590, 200), (610, 401), (-610, 401)])

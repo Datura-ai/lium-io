@@ -72,7 +72,9 @@ downloads and the five `--load`s) and the whole `e2e-gate` job took 4 min 20 s a
 needs the Actions cache URL and token in the environment and a builder that can export cache: `test.yml` adds
 `docker/setup-buildx-action` and `crazy-max/ghaction-github-runtime` before `gate.sh` for that. `make build` also builds the
 `pod` image on the host (cache scope `e2e-pod`) and `seed` loads it onto the executor host's dockerd (dind; on the GPU
-path the executor uses the host's daemon, which already has it), so `make up` needs a `make build` first. Cache reads follow the
+path the executor uses the host's daemon, which already has it), so `make up` needs a `make build` first. `seed` also
+pushes it to a registry (`registry:2`, `e2e-registry`) on that daemon's loopback, `E2E_POD_REGISTRY`: the validator
+starts an image already on the host only once a registry confirms the rent may read it. Cache reads follow the
 Actions cache rules: a `pull_request` run reads the entries of its merge ref (`refs/pull/N/merge`) and of main, and
 writes to its merge ref; a push to main writes main's, which every later PR reads.
 
@@ -115,7 +117,7 @@ and its refusal is `SYSBOX_REQUIRED_MISSING` (the requirement is always on; neit
 sysbox, and on a GPU-less runner the scrape halts the pipeline before the check, so bare metal is the only place the
 AVAILABLE verdict can be observed).
 
-**`tests/rental`** — `MinerService.handle_container`: `ContainerCreateRequest` for the executor → a container from
+**`tests/rental`** — `ContainerService.handle_container`: `ContainerCreateRequest` for the executor → a container from
 `pod/Dockerfile` (ubuntu + openssh-server; `seed` loads it onto the executor's dockerd) with the renter's key,
 `ContainerCreated` with the port map; the renter's key opens the pod on the executor's address (what `lium exec`
 does); no `/dev/nvidia0` inside on a GPU-less host (with `E2E_GPU=1` the suite expects `nvidia-smi -L` to list GPUs — not yet observed);

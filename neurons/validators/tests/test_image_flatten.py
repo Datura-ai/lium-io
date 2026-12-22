@@ -17,10 +17,13 @@ from services.image_flatten import (
     FLATTEN_USE_LOCK_PATH,
     FLATTEN_NO_DISK_EXIT,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
+    IMAGE_VOLUME_PATH_RENTER_SENTENCE,
     ImageFlattenNoDisk,
+    ImageFlattenRefused,
     _flatten_command,
     flatten_image_on_host,
     image_flatten_changes,
+    image_volume_paths,
 )
 
 _IMAGE_ID = "sha256:" + "ab" * 32
@@ -127,7 +130,10 @@ async def test_the_no_disk_refusal_names_the_shortfall_when_measured(stderr, sho
     if short_gb is None:
         assert exc.value.renter_sentence == FLATTEN_NO_DISK_RENTER_SENTENCE and exc.value.short_bytes is None
     else:
-        assert exc.value.renter_sentence.endswith(f"({short_words}); use a smaller image or one with fewer layers")
+        assert f"({short_words})" in exc.value.renter_sentence
+        # the route that works is another node that needs no copy; a bigger disk grows the pod's too, so never offered
+        assert "another node, which may run the image without that copy" in exc.value.renter_sentence
+        assert "bigger" not in exc.value.renter_sentence
         assert exc.value.short_bytes == short_gb * 1024**3
     assert 'echo "flatten avail=$avail" >&2' in ssh.run.await_args_list[-1].args[0]
 
@@ -911,6 +917,68 @@ async def test_flatten_copy_bytes_before_docker_29_8_budgets_the_listed_size(ver
     assert got == 2 * image_flatten.listed_size_bytes("30GB") + FLATTEN_DISK_MARGIN_BYTES
 
 
+_CONTAINERD_STATUS = '[["driver-type","io.containerd.snapshotter.v1"]]'
+_OVERLAY2_STATUS = '[["Backing Filesystem","extfs"],["Supports d_type","true"]]'
+
+
+def _sysbox(version: str) -> str:
+    return f"sysbox-runc\n\tedition: \tCommunity Edition (CE)\n\tversion: \t{version}\n\tcommit: \tabc\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "store, docker_version, listed, expected",
+    [
+        # containerd store with Sysbox 0.7+: starts the image as is, so no copy room and no size read (the
+        # unreadable size on Docker < 29.8 used to stop the create)
+        (_CONTAINERD_STATUS + "\n" + _sysbox("0.7.2"), "29.4.3\n", "", None),
+        (_CONTAINERD_STATUS + "\n" + _sysbox("0.7.0"), "29.8.0\n", "", None),
+        # containerd store with an older Sysbox: still copies
+        (_CONTAINERD_STATUS + "\n" + _sysbox("0.6.6"), "29.8.0\n", "", "copy"),
+        (_CONTAINERD_STATUS + "\n" + _sysbox("0.6.6"), "29.4.3\n", "", "unreadable"),
+        # overlay2 with Docker below 29.8, even on Sysbox 0.7: still copies
+        (_OVERLAY2_STATUS + "\n" + _sysbox("0.7.2"), "29.4.3\n", "", "copy"),
+        # docker info or the Sysbox version unreadable: keeps the copy as before
+        (RuntimeError("ssh"), "29.8.0\n", "", "copy"),
+        (_CONTAINERD_STATUS + "\n", "29.8.0\n", "", "copy"),
+        ("not json\n" + _sysbox("0.7.2"), "29.8.0\n", "", "copy"),
+    ],
+)
+async def test_flatten_copy_bytes_skips_the_copy_only_where_the_node_starts_the_image_as_is(
+    store, docker_version, listed, expected
+):
+    driver = "overlay2" if _OVERLAY2_STATUS in str(store) else "overlayfs"
+
+    async def run(command, **kwargs):
+        if "{{json .DriverStatus}}' && " in command:
+            if isinstance(store, Exception):
+                raise store
+            return Mock(stdout=store)
+        if command.startswith("/usr/bin/docker version"):
+            return Mock(stdout=docker_version)
+        if command.startswith("/usr/bin/docker image ls"):
+            return Mock(stdout=listed)
+        if "--format" in command:
+            return Mock(stdout=f"{_GIB24} {_MANY} sha256:abc\n{driver}\n")
+        return Mock(exit_status=1)
+
+    if expected == "unreadable":
+        with pytest.raises(image_flatten.FlattenSizeUnreadable):
+            await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang")
+        return
+    got = await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang")
+    if expected is None:
+        assert got is None
+    else:
+        assert got == (1 if driver == "overlay2" else 2) * _GIB24 + FLATTEN_DISK_MARGIN_BYTES
+
+
+def test_the_image_store_read_runs_the_host_sysbox_runc():
+    command = image_flatten.node_image_store_command()
+    assert command.startswith("/usr/bin/docker info --format '{{json .DriverStatus}}' && nsenter -t 1 -m -- sh -c ")
+    assert "/usr/bin/sysbox-runc" in command and "--version" in command
+
+
 @pytest.mark.asyncio
 async def test_an_existing_copy_needs_no_size_so_an_unreadable_one_does_not_stop_the_create():
     # review at fc11bf3: the flatten reuses the copy, writing nothing; only a new copy needs a readable size
@@ -926,6 +994,54 @@ async def test_an_existing_copy_needs_no_size_so_an_unreadable_one_does_not_stop
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inspect, version, copy_exit, layers, size",
+    [
+        # overlay2: the inspect Size is the size on disk, whatever the layer count or an existing copy
+        (f"{_GIB24} {_MANY} sha256:abc\noverlay2\n", "29.8.0\n", 1, _MANY, _GIB24),
+        (f"{_GIB24} {_MANY - 1} sha256:abc\noverlay2\n", "29.8.0\n", 1, _MANY - 1, _GIB24),
+        (f"{_GIB24} {_MANY} sha256:abc\noverlay2\n", "29.8.0\n", 0, _MANY, _GIB24),
+        # containerd store before Docker 29.8: the listed size, which counts the unpacked snapshots
+        (f"{_GIB24} {_MANY} sha256:abc\noverlayfs\n", "29.4.3\n", 1, _MANY, "listed"),
+        # containerd store, size not read (few layers, or a copy already there): the layer count alone
+        (f"{_GIB24} {_MANY - 1} sha256:abc\noverlayfs\n", "29.4.3\n", 1, _MANY - 1, None),
+        (f"{_GIB24} {_MANY} sha256:abc\noverlayfs\n", "29.4.3\n", 0, _MANY, None),
+        ("garbage\n", "29.8.0\n", 1, None, None),
+    ],
+)
+async def test_flatten_copy_bytes_reports_the_images_layers_and_size_on_disk(inspect, version, copy_exit, layers, size):
+    # the backend keeps these per image, so the next placement of the image leaves room for its copy
+    async def run(command, **kwargs):
+        if command.startswith("/usr/bin/docker version"):
+            return Mock(stdout=version)
+        if command.startswith("/usr/bin/docker image ls"):
+            return Mock(stdout="sha256:abc 30GB\n")
+        if "--format" in command:
+            return Mock(stdout=inspect)
+        return Mock(exit_status=copy_exit)
+
+    facts = image_flatten.ImageDiskFacts()
+    await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang", facts)
+    expected_size = image_flatten.listed_size_bytes("30GB") if size == "listed" else size
+    assert (facts.layers, facts.size_bytes) == (layers, expected_size)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_size_still_reports_the_layer_count():
+    async def run(command, **kwargs):
+        if command.startswith("/usr/bin/docker version"):
+            raise RuntimeError("ssh")
+        if "--format" in command:
+            return Mock(stdout=f"{_GIB24} {_MANY} sha256:abc\noverlayfs\n")
+        return Mock(exit_status=1)
+
+    facts = image_flatten.ImageDiskFacts()
+    with pytest.raises(image_flatten.FlattenSizeUnreadable):
+        await image_flatten.flatten_copy_bytes(Mock(run=run), "sglang", facts)
+    assert (facts.layers, facts.size_bytes) == (_MANY, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("driver, copies", [("overlay2", 1), ("overlayfs", 2)])
 async def test_the_flattens_own_disk_check_budgets_the_containerd_import_twice(driver, copies):
     # a snapshots-only image (compressed blobs gone) still has Size ~ its unpacked data; the import writes both again
@@ -935,3 +1051,30 @@ async def test_the_flattens_own_disk_check_budgets_the_containerd_import_twice(d
     assert f"-ge {copies * 24 * 1024**3 + FLATTEN_DISK_MARGIN_BYTES + 79 * 1024**3} ]" in command
     # containerd also counts the real export bytes (a sparse file reports a small Size); overlay2's Size does not under-count
     assert ("| wc -c" in command) == (copies == 2)
+
+
+_BAD_VOLUME_PATHS = ["/data,readonly", "/data=x", "/data\n/etc", "/data/../etc", "data", "/da ta", "/data;x", ""]
+
+
+@pytest.mark.parametrize("path", ["/data", "/var/lib/my-app_1", "/", "/a.b@c+d"])
+def test_plain_absolute_volume_paths_pass(path):
+    assert image_volume_paths({"Volumes": {path: {}}}) == [path]
+    assert image_flatten_changes({"Volumes": {path: {}}}) == [f"VOLUME {json.dumps([path])}"]
+
+
+@pytest.mark.parametrize("path", _BAD_VOLUME_PATHS)
+def test_any_other_volume_path_is_refused_with_the_renter_sentence(path):
+    for check in (image_volume_paths, image_flatten_changes):
+        with pytest.raises(ImageFlattenRefused) as exc:
+            check({"Volumes": {"/ok": {}, path: {}}})
+        assert exc.value.renter_sentence == IMAGE_VOLUME_PATH_RENTER_SENTENCE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _BAD_VOLUME_PATHS)
+async def test_a_bad_volume_path_never_reaches_docker_create(path, monkeypatch):
+    monkeypatch.setitem(_CONFIG, "Volumes", {path: {}})
+    ssh = _ssh(exists=False)
+    with pytest.raises(ImageFlattenRefused):
+        await flatten_image_on_host(ssh, "model:dev", lease="r1")
+    assert not any("docker create" in call.args[0] for call in ssh.run.await_args_list)

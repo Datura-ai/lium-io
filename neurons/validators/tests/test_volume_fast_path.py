@@ -102,6 +102,21 @@ def test_host_probe_command_reads_the_current_alias_at_call_time(
     assert named in command and other not in command
 
 
+def test_host_probe_reads_the_docker_root_filesystem_and_its_free_disk_through_the_host_view():
+    # DAH-7683: the executor shares the host's PIDs, so pid 1's root is the host's filesystem
+    assert "stat -f -c '%T %a %S' \"/proc/1/root$root\"" in _volume_host_probe_command(with_df=False)
+
+    stdout = "ROOT\t/var/lib/docker\nROOTFS\txfs 1000 4096\nVOLS\t0\nPLUGIN\ttrue\n"
+    probe = _parse_volume_host_probe(stdout, with_df=False)
+    assert (probe.docker_root_fs_type, probe.docker_root_free_bytes) == ("xfs", 4_096_000)
+    # stat names a filesystem it does not know with a space in the name
+    unknown = _parse_volume_host_probe(stdout.replace("xfs 1000", "UNKNOWN (0x2fc12fc1) 1000"), with_df=False)
+    assert (unknown.docker_root_fs_type, unknown.docker_root_free_bytes) == ("UNKNOWN (0x2fc12fc1)", 4_096_000)
+    # no answer from stat: unknown, never an error
+    no_answer = _parse_volume_host_probe(stdout.replace("ROOTFS\txfs 1000 4096\n", "ROOTFS\t\n"), with_df=False)
+    assert (no_answer.docker_root_fs_type, no_answer.docker_root_free_bytes) == ("", None)
+
+
 @pytest.mark.asyncio
 async def test_probe_volume_host_lets_a_session_that_may_stay_taken_stop_the_create(
     docker_service, monkeypatch
@@ -126,7 +141,7 @@ async def test_probe_volume_host_lets_a_session_that_may_stay_taken_stop_the_cre
 # ---------------------------------------------------------------------------
 
 
-async def _create_volume(docker_service, ssh_client, probe):
+async def _create_volume(docker_service, ssh_client, probe, *, limit=40):
     docker_service.stream_log = AsyncMock()
     docker_client = docker_service.rental_docker_client_factory.client
     await docker_service.create_local_volume(
@@ -136,11 +151,44 @@ async def _create_volume(docker_service, ssh_client, probe):
         log_tag="tag",
         log_text="Creating docker volume volume_test",
         log_extra={},
-        limit=40,
+        limit=limit,
         timeout=10,
         host_probe=probe,
     )
     return docker_client.created_volumes
+
+
+_OVERSIZED_VOLUME_GB = docker_service_module._FRESH_SIZING_MAX_VOLUME_GB + 1
+
+
+@pytest.mark.asyncio
+async def test_create_local_volume_rejects_a_size_above_the_ext4_file_limit_before_any_host_command(docker_service):
+    # Arrange: legacy and fallback sizing pass the requested size through unchanged
+    ssh_client = Mock(run=AsyncMock())
+
+    # Act
+    with pytest.raises(ValueError, match=f"{_OVERSIZED_VOLUME_GB} GB exceeds the 16383 GB limit"):
+        await _create_volume(docker_service, ssh_client, None, limit=_OVERSIZED_VOLUME_GB)
+
+    # Assert: no root probe, plugin install or enable, volume call or success log
+    ssh_client.run.assert_not_called()
+    docker_service.stream_log.assert_not_called()
+    assert docker_service.rental_docker_client_factory.client.created_volumes == []
+
+
+@pytest.mark.asyncio
+async def test_create_local_volume_at_the_ext4_file_limit_creates_the_volume(docker_service, monkeypatch):
+    # Arrange
+    monkeypatch.setattr(settings, "LOOPBACK_PLUGIN_V2_ENABLED", False)
+    probe = VolumeHostProbe("/var/lib/docker", None, [], loopback_plugin_enabled=True)
+
+    # Act
+    created = await _create_volume(
+        docker_service, _plugin_host(old_state="true"), probe, limit=_OVERSIZED_VOLUME_GB - 1
+    )
+
+    # Assert
+    assert created[0]["driver_opts"]["size"] == f"{_OVERSIZED_VOLUME_GB - 1}g"
 
 
 @pytest.mark.asyncio
@@ -821,6 +869,25 @@ async def test_plugin_setup_runs_under_the_probed_budget_only_for_the_generation
     assert setup_commands[0].startswith(f"timeout -k 5 {budget} ")
     # the script measures its probe against the same deadline
     assert shlex.split(shlex.split(setup_commands[0])[-1])[9] == budget
+
+
+@pytest.mark.asyncio
+async def test_create_container_with_an_oversized_new_volume_fails_without_launching(svc, monkeypatch):
+    # Arrange: the real create_local_volume behind the stubbed deploy flow
+    ssh_client = _deploy_ssh_client()
+    _patch_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.setattr(
+        svc, "resolve_volume_sizing", AsyncMock(return_value=Mock(volume_limit_gb=_OVERSIZED_VOLUME_GB, storage_limit_gb=1))
+    )
+    monkeypatch.setattr(svc, "create_local_volume", DockerService.create_local_volume.__get__(svc))
+
+    # Act
+    result = await _run_create_container(svc, _deploy_payload(volume_limit_gb=_OVERSIZED_VOLUME_GB))
+
+    # Assert: the failure reaches the backend and no container starts
+    assert result.__class__.__name__ == "FailedContainerRequest"
+    assert f"{_OVERSIZED_VOLUME_GB} GB exceeds the 16383 GB limit" in result.detail
+    svc._run_rental_docker_create_with_port_retry.assert_not_called()
 
 
 def test_the_v3_plugin_has_a_pinned_arm64_build():
