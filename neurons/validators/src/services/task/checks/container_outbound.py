@@ -184,7 +184,10 @@ class ContainerOutboundCheck:
         timeout = command_timeout_seconds(len(networks))
         spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS
         # confirmed outages on networks this cycle does not read: only their own pass or their rental's end clears them
+        counted_before = len(before)
         stopped = await self._stopped_pod_networks(ctx, before, {*networks, *own}, spare)
+        if len(before) < counted_before:  # saved now: a cycle that judges nothing saves no reading below
+            await self._save(ctx, key, {**state, "networks": before})
         if networks == [RENTAL_NETWORK_NAME] and pods:
             # rented, but no pod runs on its own network yet (still being created, or stopped): the idle bridge is not
             # the pod's network, so a reading here would judge a renter's node on a network the renter does not use.
@@ -199,9 +202,9 @@ class ContainerOutboundCheck:
             skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
             return self._keep_hold(ctx, skipped, hold_on, before)
         if networks == [RENTAL_NETWORK_NAME] and stopped:
-            # a stopped pod is not in the rented list, so the node looks idle; its rental is still open, and a pass
-            # on the idle bridge says nothing about the pod's own network, so its confirmed outage stays held
-            no_verdict = f"a stopped rental's pod network keeps its confirmed outage: {stopped}"
+            # such a pod (a stopped one, say) is not in the rented list, so the node looks idle; its rental is still open,
+            # and a pass on the idle bridge says nothing about the pod's own network, so its confirmed outage stays held
+            no_verdict = f"an open rental's pod network keeps its confirmed outage: {stopped}"
             unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
             return self._keep_hold(ctx, unmeasured, hold_on, before)
 
@@ -286,9 +289,10 @@ class ContainerOutboundCheck:
     async def _stopped_pod_networks(
         self, ctx: Context, before: dict[str, int], known: set[str], spare: float
     ) -> list[str]:
-        """Stored confirmed pod networks outside ``known`` whose rental is open with the pod STOPPED, or for which the
-        backend gave no answer within ``spare`` seconds (unknown is never taken as ended). A closed rental's count is
-        dropped from ``before``, so a later lookup without an answer cannot hold the node on it."""
+        """Stored confirmed pod networks outside ``known`` whose rental is still open on this node, whatever its pod's
+        status, or for which the backend gave no answer within ``spare`` seconds (unknown is never taken as ended).
+        The count of a rental that closed, was deleted or moved to another node is dropped from ``before``, so a later
+        lookup without an answer cannot hold the node on it."""
         pod_ids = {
             name: pod_id
             for name, count in before.items()
@@ -298,18 +302,23 @@ class ContainerOutboundCheck:
         }
         if not pod_ids:
             return []
-        lookups = [ctx.services.backend.get_pod_rental_active(pod_id) for pod_id in pod_ids.values()]
-        try:
-            records = await asyncio.wait_for(asyncio.gather(*lookups, return_exceptions=True), timeout=spare)
-        except TimeoutError:
-            records = [None] * len(pod_ids)
+        # each lookup has its own deadline: a slow one never discards the answer another rental already got
+        lookups = [
+            asyncio.wait_for(ctx.services.backend.get_pod_rental_active(pod_id), timeout=spare)
+            for pod_id in pod_ids.values()
+        ]
+        records = await asyncio.gather(*lookups, return_exceptions=True)
         stopped = []
         for name, record in zip(pod_ids, records):
             if record is None or isinstance(record, BaseException):
                 stopped.append(name)
-            elif record.rental_closed_at is not None:
+            elif (
+                record.rental_closed_at is not None
+                or (not record.active and record.status is None)  # the pod's record is gone
+                or record.executor_id not in (None, str(ctx.executor.uuid))
+            ):
                 before.pop(name)
-            elif record.active and record.status == "STOPPED" and record.executor_id in (None, str(ctx.executor.uuid)):
+            else:
                 stopped.append(name)
         return stopped
 
