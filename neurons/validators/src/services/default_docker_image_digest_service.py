@@ -170,14 +170,15 @@ async def fetch_image_digest(
         elif "." in namespace or namespace == "localhost":  # docker reads it as another registry's host
             return None
     reference = f"{repository}@{digest}" if digest else f"{repository}:{tag or ''}"
-    # one bound for every request together; aiohttp's `total` bounds each request alone
-    try:
-        async with asyncio.timeout(_RENT_PATH_DIGEST_TIMEOUT_SECONDS), trusted_session() as session:
-            found = credentials and await fetch_registry_digest(session, reference, accept, host, credentials)
-            return found or await fetch_registry_digest(session, reference, accept, host)
-    except TimeoutError:
-        logger.warning("Digest lookup for %s gave no answer in %s s", image, _RENT_PATH_DIGEST_TIMEOUT_SECONDS)
-        return None
+    for login in dict.fromkeys((credentials, None)):
+        # one bound for the token request and the HEAD together; aiohttp's `total` bounds each request alone
+        try:
+            async with asyncio.timeout(_RENT_PATH_DIGEST_TIMEOUT_SECONDS), trusted_session() as session:
+                if found := await fetch_registry_digest(session, reference, accept, host, login):
+                    return found
+        except TimeoutError:
+            logger.warning("Digest lookup for %s gave no answer in %s s", image, _RENT_PATH_DIGEST_TIMEOUT_SECONDS)
+    return None
 
 
 def _executor_image_ref() -> str:

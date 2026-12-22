@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from services import default_docker_image_digest_service as module
@@ -117,3 +119,19 @@ async def test_the_rents_login_is_asked_first_then_anonymously(session, refused,
     session.refuse_logins = refused
     assert await module.fetch_image_digest("ghcr.io/a/b:v1", credentials=("renter", "pw"))
     assert [login for *_, login in session.token_asks] == logins
+
+
+@pytest.mark.asyncio
+async def test_a_login_the_registry_never_answers_leaves_the_anonymous_ask_its_own_time(session, monkeypatch):
+    asked = []
+
+    async def registry(_session, _reference, _accept, _host, login):
+        asked.append(login)
+        if login:
+            await asyncio.sleep(60)
+        return "sha256:public"
+
+    monkeypatch.setattr(module, "fetch_registry_digest", registry)
+    monkeypatch.setattr(module, "_RENT_PATH_DIGEST_TIMEOUT_SECONDS", 0.05)
+    assert await module.fetch_image_digest("ghcr.io/a/b:v1", credentials=("renter", "pw")) == "sha256:public"
+    assert asked == [("renter", "pw"), None]

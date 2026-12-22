@@ -1960,9 +1960,6 @@ IMAGE_REGISTRY_NO_ANSWER_SENTENCE = (
 )
 # failure_step of a create the image registry did not answer for: the registry's outcome, not the node's
 REGISTRY_ACCESS_UNCONFIRMED_STEP = "registry_access_unconfirmed"
-# image reference -> the digest an anonymous read of its registry gave in the last day
-PUBLIC_IMAGE_DIGEST_PREFIX = "public_image_digest:"
-PUBLIC_IMAGE_DIGEST_TTL_SECONDS = 24 * 60 * 60
 
 
 def registry_failure_class(exc: BaseException) -> str:
@@ -13031,12 +13028,6 @@ class DockerService:
                         if digest_lookup is not None:
                             digest_lookup.cancel()
                     elif digest_lookup is not None and (connector_digest := await digest_lookup) is not None:
-                        if not has_credentials:  # anyone can read this image: remembered for a registry that goes silent
-                            await self.redis_service.set(
-                                f"{PUBLIC_IMAGE_DIGEST_PREFIX}{payload.docker_image}",
-                                connector_digest,
-                                ex=PUBLIC_IMAGE_DIGEST_TTL_SECONDS,
-                            )
                         image_present = any(
                             repo_digest.endswith(f"@{connector_digest}")
                             for repo_digest in local_repo_digests or ()
@@ -13066,33 +13057,23 @@ class DockerService:
                                 # the node's Docker session dropped and its re-open did not recover: the host's
                                 # failure at this step, judged like any other, never the registry's verdict
                                 raise
+                            # a pull cannot stand in for this answer: with the image on the host the daemon can
+                            # complete it from its own store without asking the registry, so the create stops here
+                            logger.warning(
+                                _m(
+                                    "Registry did not confirm this rent can read the image on the host; refusing",
+                                    extra=get_extra_info({**default_extra, "error": str(exc)}),
+                                )
+                            )
+                            current_step = REGISTRY_ACCESS_UNCONFIRMED_STEP
                             diagnosis = registry_failure_class(exc)
                             # only a refusal speaks to this rent's access; a busy or unreachable registry did not
                             # answer at all, and a public image has no credentials to check
                             refused = diagnosis in ("refused", "not_found") or diagnosis.startswith("http_4")
-                            # silence stops only an image nobody proved public: its copy may be another renter's
-                            known_digest = (
-                                None
-                                if refused
-                                else await self.redis_service.get(f"{PUBLIC_IMAGE_DIGEST_PREFIX}{payload.docker_image}")
-                            )
-                            logger.warning(
-                                _m(
-                                    "Registry did not confirm this rent can read the image on the host",
-                                    extra=get_extra_info(
-                                        {**default_extra, "error": str(exc), "known_public": known_digest is not None}
-                                    ),
-                                )
-                            )
-                            if known_digest is None:
-                                # a pull cannot stand in for this answer: with the image on the host the daemon can
-                                # complete it from its own store without asking the registry, so the create stops here
-                                current_step = REGISTRY_ACCESS_UNCONFIRMED_STEP
-                                raise RequestedCapabilityUnavailable(
-                                    IMAGE_ACCESS_UNCONFIRMED_SENTENCE if refused else IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
-                                    diagnosis=diagnosis,
-                                ) from exc
-                            registry_digest = known_digest.decode()
+                            raise RequestedCapabilityUnavailable(
+                                IMAGE_ACCESS_UNCONFIRMED_SENTENCE if refused else IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
+                                diagnosis=diagnosis,
+                            ) from exc
                         image_present = any(
                             repo_digest.endswith(f"@{registry_digest}") for repo_digest in local_repo_digests or ()
                         )

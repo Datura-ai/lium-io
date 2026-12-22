@@ -31,7 +31,6 @@ from services.docker_service import (
     IMAGE_ACCESS_UNCONFIRMED_SENTENCE,
     IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
     LEGACY_S3FS_PLUGIN_ALIAS,
-    PUBLIC_IMAGE_DIGEST_PREFIX,
     DockerService,
     _is_vloopback_driver,
     _s3fs_plugin_alias,
@@ -232,7 +231,7 @@ class RecordingRentalDockerFactory:
 @pytest.fixture
 def docker_service():
     ssh_service = Mock()
-    redis_service = Mock(mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)), set=AsyncMock(), get=AsyncMock(return_value=None), write_atomically=AsyncMock(), get_rented_machine=AsyncMock(return_value=None), rented_machines_synced=AsyncMock(return_value=True))
+    redis_service = Mock(mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)), set=AsyncMock(), write_atomically=AsyncMock(), get_rented_machine=AsyncMock(return_value=None), rented_machines_synced=AsyncMock(return_value=True))
     attestation_service = Mock()
     lock = AsyncMock()
     lock.__aenter__ = AsyncMock(return_value=lock)
@@ -575,31 +574,8 @@ async def test_a_registry_answer_picks_the_renter_sentence(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error, starts", [(TimeoutError(), True), (_RegistryAnswer(429), True), (_RegistryAnswer(401), False)])
-async def test_a_silent_registry_does_not_stop_an_image_anyone_could_read_in_the_last_day(
-    docker_service, executor_info, keypair, monkeypatch, error, starts
-):
-    image = "public.ecr.aws/team/app:prod"
-    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
-    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
-    docker_client = docker_service.rental_docker_client_factory.client
-    docker_client.existing_images.add(image)
-    docker_client.registry_check_error = error
-    remembered = {PUBLIC_IMAGE_DIGEST_PREFIX + image: b"sha256:current"}
-    docker_service.redis_service.get = AsyncMock(side_effect=remembered.get)
-
-    result = await docker_service.create_container(
-        payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
-    )
-
-    assert isinstance(result, FailedContainerRequest) is not starts
-    assert len(docker_client.run_specs) == (1 if starts else 0)
-    assert docker_client.pulled_images == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("login", [None, "renter"])
-async def test_only_an_anonymous_answer_marks_an_image_public(docker_service, executor_info, keypair, monkeypatch, login):
+async def test_the_connectors_answer_is_enough_when_the_nodes_docker_gets_none(docker_service, executor_info, keypair, monkeypatch, login):
     image = "ghcr.io/team/app:prod"
     _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
     lookup = AsyncMock(return_value="sha256:current")
@@ -607,7 +583,7 @@ async def test_only_an_anonymous_answer_marks_an_image_public(docker_service, ex
     payload = _base_create_payload(docker_image=image, docker_username=login, docker_password=login)
     docker_client = docker_service.rental_docker_client_factory.client
     docker_client.existing_images.add(image)
-    docker_client.registry_check_error = TimeoutError()  # the connector's answer is enough
+    docker_client.registry_check_error = TimeoutError()
 
     await docker_service.create_container(
         payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
@@ -615,8 +591,6 @@ async def test_only_an_anonymous_answer_marks_an_image_public(docker_service, ex
 
     assert len(docker_client.run_specs) == 1
     assert lookup.await_args.args[2] == ((login, login) if login else None)
-    written = [call.args[0] for call in docker_service.redis_service.set.await_args_list]
-    assert (PUBLIC_IMAGE_DIGEST_PREFIX + image in written) is (login is None)
 
 
 @pytest.mark.asyncio
