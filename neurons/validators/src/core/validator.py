@@ -56,6 +56,7 @@ from services.file_encrypt_service import FileEncryptService
 from services.matrix_validation_service import ValidationService
 from services.miner_service import MinerService
 from services.redis_service import (
+    CACHED_TEMPLATE_TARGET_TTL_SECONDS,
     GPU_ESTIMATES_CHANNEL,
     PENDING_PODS_PREFIX,
     RedisService,
@@ -66,7 +67,9 @@ from services.rented_pod_watch import RentedPodWatch
 from services.task.availability import RunningOutageTally
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
+from services.task.snapshot_backup import SnapshotBackup
 from services.task_service import JobResult, TaskService
+from services.telemetry_registry import TelemetryRegistry
 from services.verifyx_validation_service import NETWORK_GATE_TALLY, VerifyXValidationService
 
 from core.config import settings
@@ -206,6 +209,7 @@ class Validator:
             attestation_service=self.attestation_service,
             pod_recovery=self.docker_service,
         )
+        self.snapshot_backup = SnapshotBackup(self.redis_service, task_service.pipeline_factory.snapshot_store)
         self.miner_service = MinerService(
             ssh_service=ssh_service,
             task_service=task_service,
@@ -229,6 +233,7 @@ class Validator:
             self.backend_client, self.redis_service, self.subtensor_client, self.default_extra
         )
         await self.restore_miner_scores()
+        await self.snapshot_backup.restore_store_from_redis()
         try:
             await self.redis_service.delete(PENDING_PODS_PREFIX)
         except Exception as e:
@@ -433,6 +438,10 @@ class Validator:
 
         try:
             wave = await self.miner_wave.collect_results(jobs, job_batch_id)
+            reader_hash = None if settings.DRY_RUN else settings.TELEMETRY_READER_PASSWORD_HASH
+            if reader_hash:
+                # Score carries replace list entries. Keep both sides of any shared-key conflict.
+                observed = {miner: list(rows) for miner, rows in wave.results_by_hotkey.items()}
 
             # DAH-4658: before the duplicate pass and the GPU count, so a carried result counts in both
             # DAH-6564: one cycle-end read of the rented list, shared by the carry and the rental-change rule
@@ -455,6 +464,14 @@ class Validator:
                 start, wave, settled, scored, scored_at, pod_ssh_probe, self.miner_service.outage_tally
             )
             await self.mark_executors_validated(handled)
+            if reader_hash:
+                carried = frozenset(
+                    str(row.executor_info.uuid)
+                    for rows in wave.results_by_hotkey.values()
+                    for row in rows
+                    if row.carried_for_renter_gpu_reset or row.carried_for_rental_change
+                )
+                await TelemetryRegistry(self.redis_service.redis).publish(observed, reader_hash, carried=carried)
 
             # A cycle with no miners validated nobody, so it keeps the post-restart
             # warm-up closed: set_weights and the express lane wait for a scored cycle.
@@ -474,6 +491,11 @@ class Validator:
             # it knew at start; nothing of this cycle is left for the next one. A no-op once the withhold ran.
             await self.rollout.send_held_verified_job_resets(job_batch_id, rollout_window, job_block)
             await self.miner_wave.stop_early_publishes()
+            # a dry run measures nothing: its empty store must not replace the copy a real validator left
+            if not settings.DRY_RUN:
+                # scores first: a slow write of the copy must not hold them back
+                await self.persist_miner_scores()
+                await self.snapshot_backup.save_store_to_redis()
 
     async def open_cycle(
         self, miners: list[bittensor.NeuronInfo], current_block: int, cycle_asked_for_now: bool
@@ -486,8 +508,10 @@ class Validator:
             return None
         job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
+        digests_read_at = time.time()
         default_image_digests = await self.fetch_default_image_digests_or_empty()
         await self.note_default_image_refs_or_warn()
+        await self.note_default_image_targets_or_warn(default_image_digests, digests_read_at)
         executor_digest = await self.rollout.fetch_executor_digest_or_none()
         executor_image_snapshot = build_expected_image_snapshot(executor_digest)
 
@@ -578,6 +602,22 @@ class Validator:
                 "[sync] default image refs not recorded; a returning default keeps its old window",
                 error=str(exc),
             )
+
+    async def note_default_image_targets_or_warn(
+        self, default_image_digests: dict[str, str], digests_read_at: float
+    ) -> None:
+        # one write per default image per cycle; the cached-template checks then only read the switch window
+        try:
+            for image_ref, digest in default_image_digests.items():
+                await self.redis_service.target_current_since(
+                    image_ref,
+                    f"{image_ref}@{digest}",
+                    time.time(),
+                    CACHED_TEMPLATE_TARGET_TTL_SECONDS,
+                    digests_read_at,
+                )
+        except Exception as exc:
+            self.log.warning("[sync] default image switch windows not recorded this cycle", error=str(exc))
 
     async def open_wave(self, start: WaveStart, first_cycle: bool) -> None:
         # The express lane and miner wave share the inputs published here.
@@ -1017,3 +1057,6 @@ class Validator:
             await SubtensorClient.shutdown()
 
         await self.persist_miner_scores()
+        # the express lane drops measurements between cycles; a stop in that gap must not bring them back
+        if getattr(self, "snapshot_backup", None) is not None and not settings.DRY_RUN:
+            await self.snapshot_backup.save_store_to_redis()

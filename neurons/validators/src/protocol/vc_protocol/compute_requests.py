@@ -63,6 +63,9 @@ class RentedPod(BaseModel):
     # the id of the container this validator reported creating for the pod. None = not reported yet or an
     # older backend; the pod is then known by its name alone.
     container_id: str | None = None
+    # the open SSH outage the backend holds; only the light list (RentedPodTarget) carries it, the rented pod watch
+    # resumes it after a restart
+    ssh_unreachable_since: datetime | None = None
 
     @field_validator("container_name", mode="before")
     @classmethod
@@ -502,6 +505,8 @@ class RentedPodTarget(BaseModel):
     miner_hotkey: str = ""  # the probe's per-miner DNS quota; "" from an older backend
     port: int | None = None  # the pod's mapped SSH port
     status: str | None = None
+    # the backend's open SSH outage of the pod, however stale its last report; None from an older backend
+    ssh_unreachable_since: datetime | None = None
 
 
 class RentedPodTargets(RootModel[list[RentedPodTarget] | RentedExecutorsResponse]):

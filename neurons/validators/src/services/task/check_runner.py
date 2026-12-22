@@ -18,7 +18,11 @@ from .check_schedule import (
     Measurement,
     Snapshot,
     SnapshotStore,
+    node_key,
 )
+from .checks.port_connectivity import scrape_measured_sysbox_down
+from .checks.verifyx import stored_network_ema
+from .invalidation import CycleFacts, InvalidationReason, invalidation_reason
 from .messages import CheckScheduleMessages, render_message
 from .pipeline import Check, CheckResult, Context, ContextState
 
@@ -31,13 +35,17 @@ class ScheduledCheck(Protocol):
 
     async def run(self, ctx: Context) -> CheckResult: ...
 
-    def updates_from_measurement(self, ctx: Context, measurement: Measurement) -> dict[str, Any] | None:
-        """The updates a pass with this measurement makes to this cycle's context; None when it cannot stand now."""
+    def updates_from_measurement(self, ctx: Context, measurement: Measurement) -> dict[str, Any]:
+        """The updates a pass with this measurement makes to this cycle's context."""
         ...
 
 
-def _node_key(ctx: Context) -> str:
-    return f"{ctx.miner_hotkey}:{ctx.executor.uuid}"
+def _cycle_facts(ctx: Context) -> CycleFacts:
+    network_ema = stored_network_ema(ctx)
+    return CycleFacts(
+        sysbox_down=scrape_measured_sysbox_down(ctx.state.specs),
+        saved_download_speed=network_ema.ema_verifyx_download_speed if network_ema else None,
+    )
 
 
 class CheckRunner:
@@ -46,16 +54,22 @@ class CheckRunner:
         self.log = StructuredLogger(logger)
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
-        if not isinstance(check, ScheduledCheck) or ctx.config.first_pass:
+        if not isinstance(check, ScheduledCheck):
             return await check.run(ctx)
 
         check_id = check.check_id
         # one snapshot per node and check; a skip keeps it untouched until its window expires
-        key = f"{_node_key(ctx)}:{check_id}"
+        key = f"{node_key(ctx.miner_hotkey, ctx.executor.uuid)}:{check_id}"
+        if ctx.config.first_pass:
+            # live with right-sized probes, so nothing is saved; what an earlier cycle saved must not outlive
+            # a pass that may have found the node worse, so the next cycle measures it again
+            self.store.drop(key)
+            return await check.run(ctx)
         previous = self.store.last_snapshot(key)
         now = time.time()
+        invalidated = self._invalidation_reason(check, ctx, previous) if previous else None
         reused = self._result_from_measurement(check, ctx, previous) if previous else None
-        decision = check.schedule.decide(previous, now, reusable=reused is not None)
+        decision = check.schedule.decide(previous, now, invalidated, reusable=reused is not None)
 
         # a skip is decided only with both at hand; naming them narrows their types
         if decision.action == Action.SKIP and previous and reused:
@@ -77,13 +91,21 @@ class CheckRunner:
         self._log(ctx, check_id, decision, passed=actual.passed, measured=actual.measurement is not None)
         return actual
 
+    def _invalidation_reason(
+        self, check: ScheduledCheck, ctx: Context, saved: Snapshot
+    ) -> InvalidationReason | None:
+        try:
+            node = self.store.node_states.by_node[node_key(ctx.miner_hotkey, ctx.executor.uuid)]
+            return invalidation_reason(check.schedule.invalidate_rule, saved.measured_at, node, _cycle_facts(ctx))
+        except Exception as exc:  # the schedule's own code never fails the live check
+            self._log_failure(ctx, check.check_id, "invalidation_reason", exc)
+            return InvalidationReason.RULE_FAILED
+
     def _result_from_measurement(self, check: ScheduledCheck, ctx: Context, saved: Snapshot) -> CheckResult | None:
         # The pass a skip returns: the check's updates on this cycle's context, under an event of this cycle.
         # The schedule's own code never fails the check it wraps: a measurement that cannot be published runs live.
         try:
             updates = check.updates_from_measurement(ctx, saved.measurement)
-            if updates is None:
-                return None
             event = render_message(
                 CheckScheduleMessages.MEASUREMENT_REUSED,
                 ctx=ctx,
