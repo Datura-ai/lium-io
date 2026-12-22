@@ -408,6 +408,8 @@ async def _lock_one_gpu(
         runner, f"nvidia-smi -i {shlex.quote(uuid)} --query-supported-clocks=graphics --format=csv,noheader,nounits"
     )
     supported_mhz = _parse_mhz(supported.stdout or "") if supported.exit_code == 0 else []
+    if not supported_mhz and min_mhz is not None and max_mhz is not None:
+        supported_mhz = [min_mhz, max_mhz]  # a GB10 answers [N/A] but takes -lgc: the driver judges the range itself
     if not supported_mhz:
         outcome.detail = "the GPU reports no supported graphics clocks"
         return outcome

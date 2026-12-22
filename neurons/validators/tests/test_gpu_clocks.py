@@ -250,9 +250,17 @@ async def test_a_lock_whose_answer_was_lost_and_whose_reset_failed_keeps_its_rec
 
 
 @pytest.mark.asyncio
-async def test_no_supported_clocks_fails_without_running_lgc_and_leaves_no_lock_record():
+async def test_a_gpu_that_lists_no_supported_clocks_is_locked_to_the_range_asked_for():
+    host = FakeHost(supported="[N/A]\n")  # a GB10
+    report, _ = await _lock(host, lo=300, hi=1800, indices=[0])
+    assert report.ok and [(g.applied_min_mhz, g.applied_max_mhz) for g in report.gpus] == [(300, 1800)]
+    assert f"nvidia-smi -i {U[1]} -lgc 300,1800" in host.commands
+
+
+@pytest.mark.asyncio
+async def test_no_supported_clocks_and_an_open_range_fails_without_running_lgc_and_leaves_no_lock_record():
     host = FakeHost(supported="", rgc_exit=3)
-    report, redis = await _lock(host)
+    report, redis = await _lock(host, hi=None)
     assert not report.ok and not any(" -lgc" in c for c in host.commands)
     # nothing was changed, so nothing for a create to refuse on, even where -rgc is unsupported too (exit 3)
     assert not any(k.startswith("gpu_clock_lock:") for k in redis.store)
