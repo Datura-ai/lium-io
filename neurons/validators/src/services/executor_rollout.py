@@ -925,17 +925,7 @@ async def carry_renter_gpu_reset_results(
                     "is_provider_banned": _banned_now(
                         rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held
                     ),
-                    # into or out of FLEX the average is read as the held run's tier reads it; any other result
-                    # keeps the read of the tier it was scored on
-                    "filler_revenue_per_gpu_hour": _filler_revenue_now(
-                        rented_data, previous, held.is_spot if held.is_flex or previous.is_flex else previous.is_spot
-                    ),
-                    "filler_revenue_per_gpu_hour_at_spot_sample": _flex_spot_sample_filler_revenue_now(
-                        rented_data, previous, held.is_flex
-                    ),
-                    "filler_revenue_per_gpu_hour_at_secure_sample": _spot_secure_sample_filler_revenue_now(
-                        rented_data, previous, held.is_spot
-                    ),
+                    "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous),
                     "filler_revenue_usd_per_hour": (
                         rented_data.get_filler_revenue_usd_per_hour(
                             BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -983,15 +973,7 @@ def _carried_row(
             **pay_flags,
             "executor_image_report": held.executor_image_report or previous.executor_image_report,
             "is_provider_banned": _banned_now(rented_data, miner_hotkey, miner_coldkey, previous, held),
-            "filler_revenue_per_gpu_hour": _filler_revenue_now(
-                rented_data, previous, pay_flags.get("is_spot", previous.is_spot)
-            ),
-            "filler_revenue_per_gpu_hour_at_spot_sample": _flex_spot_sample_filler_revenue_now(
-                rented_data, previous, pay_flags.get("is_flex", previous.is_flex)
-            ),
-            "filler_revenue_per_gpu_hour_at_secure_sample": _spot_secure_sample_filler_revenue_now(
-                rented_data, previous, pay_flags.get("is_spot", previous.is_spot)
-            ),
+            "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous),
             "filler_revenue_usd_per_hour": (
                 rented_data.get_filler_revenue_usd_per_hour(
                     BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -1165,37 +1147,15 @@ def _banned_now(
     )
 
 
-def _filler_revenue_now(rented_data: RentedExecutorsResponse | None, previous: JobResult, is_spot: bool) -> float | None:
+def _filler_revenue_now(rented_data: RentedExecutorsResponse | None, previous: JobResult) -> float | None:
     """This cycle's filler average for the carried GPU configuration (the held scrape may list none)."""
     if rented_data is None:
         return previous.filler_revenue_per_gpu_hour
     return rented_data.get_filler_revenue_per_gpu_hour(
         BASE_GPU_MAP.get(previous.gpu_model or ""),
         previous.gpu_count,
-        settings.get_filler_revenue_min_gpu_hours(is_spot),
+        settings.FILLER_REVENUE_MIN_GPU_HOURS,
     )
-
-
-def _flex_spot_sample_filler_revenue_now(
-    rented_data: RentedExecutorsResponse | None, previous: JobResult, is_flex: bool
-) -> float | None:
-    """This cycle's filler average at the Spot sample size, which only a FLEX node reads next to its own."""
-    if not is_flex:
-        return None
-    if rented_data is None:
-        return previous.filler_revenue_per_gpu_hour_at_spot_sample
-    return _filler_revenue_now(rented_data, previous, is_spot=True)
-
-
-def _spot_secure_sample_filler_revenue_now(
-    rented_data: RentedExecutorsResponse | None, previous: JobResult, is_spot: bool
-) -> float | None:
-    """This cycle's filler average at the Secure sample size, which only a Spot node reads next to its own."""
-    if not is_spot:
-        return None
-    if rented_data is None:
-        return previous.filler_revenue_per_gpu_hour_at_secure_sample
-    return _filler_revenue_now(rented_data, previous, is_spot=False)
 
 
 async def _spend_kept_result(redis_service: RedisService, miner_hotkey: str, held: JobResult) -> bool:

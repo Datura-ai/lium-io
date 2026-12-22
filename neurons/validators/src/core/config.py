@@ -830,7 +830,7 @@ class Settings(BaseSettings):
     # restriction earns 0 as before; the free remainder of a partially rented spot node takes spot idle pay instead.
     # False: every rented spot node earns 0, as before.
     ENABLE_SPOT_RENTAL_INCENTIVE: bool = Field(env="ENABLE_SPOT_RENTAL_INCENTIVE", default=False)
-    # A Spot node's configuration filler average is used only when it was taken over at least this
+    # A configuration's filler average (Spot pay and the Secure floor) is used only when it was taken over at least this
     # many filler GPU-hours; a thinner sample reads as no average. 2 = the backend's floor for the
     # per-card rate the average is built from; 24 left a lone 1-GPU Spot node unpaid for its first
     # day of Default Job and after every restart.
@@ -838,11 +838,6 @@ class Settings(BaseSettings):
     # DAH-7118: credit a node's last pass for a cycle the rental-change rule withholds (DAH-6564). False: the
     # cycle is withheld as before and each credit it would have given is logged ("would credit")
     RENTAL_CHANGE_CARRY_ENABLED: bool = Field(env="RENTAL_CHANGE_CARRY_ENABLED", default=False)
-    # The same threshold for a secure node (the secure floor): kept at 24 GPU-hours, since its
-    # top-up is bounded by the remaining burn allocation, not by what the fillers earned.
-    SECURE_FILLER_REVENUE_MIN_GPU_HOURS: float = Field(
-        env="SECURE_FILLER_REVENUE_MIN_GPU_HOURS", default=24.0
-    )
 
     # collateral_deposited keeps its meaning for the backend's provider statistics and the support board:
     # the miner's associated EVM address owns the executor on this contract and its collateral covers
@@ -924,13 +919,6 @@ class Settings(BaseSettings):
 
     def get_allowed_gpu_hwmodels(self) -> set[str]:
         return {s.strip() for s in self.GPU_ATTESTATION_ALLOWED_HWMODELS.split(",") if s.strip()}
-
-    def get_filler_revenue_min_gpu_hours(self, is_spot: bool) -> float:
-        return (
-            self.FILLER_REVENUE_MIN_GPU_HOURS
-            if is_spot
-            else self.SECURE_FILLER_REVENUE_MIN_GPU_HOURS
-        )
 
     def get_scoring_excluded_hotkeys(self) -> set[str]:
         return {s.strip() for s in self.SCORING_EXCLUDED_HOTKEYS.split(",") if s.strip()}

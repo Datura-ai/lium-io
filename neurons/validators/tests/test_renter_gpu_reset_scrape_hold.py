@@ -442,24 +442,20 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
 _TIER_FLAGS = {"spot": {"is_spot": True, "is_on_spot_pay_list": True}, "flex": {"is_flex": True}, "secure": {}}
 
 
-# into or out of FLEX: the held run's tier; between Spot and Secure: the tier the result was scored on, as before
-_CARRIED = [("spot", "flex", "flex"), ("flex", "spot", "spot"), ("spot", "secure", "spot"), ("secure", "spot", "secure")]
+_CARRIED = [("spot", "flex"), ("flex", "spot"), ("spot", "secure"), ("secure", "spot")]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scored_on, held_on, average_read_as", _CARRIED)
-async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_only_into_or_out_of_flex(
-    scored_on, held_on, average_read_as
-):
+@pytest.mark.parametrize("scored_on, held_on", _CARRIED)
+async def test_a_carried_result_reads_this_cycles_filler_average_whatever_the_tier_change(scored_on, held_on):
     service = _redis_service()
     previous = _rented_scored("node-1").model_copy(update=_TIER_FLAGS[scored_on])
     previous.gpu_model = "NVIDIA H100 80GB HBM3"
-    previous.filler_revenue_per_gpu_hour_at_secure_sample = 9.9
+    previous.filler_revenue_per_gpu_hour = 9.9
     await remember_rented_scored_results({"5Miner": [previous]}, service, job_block=PREV_BLOCK)
     held = _failed("node-1", Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason).model_copy(update=_TIER_FLAGS[held_on])
     job_results = {"5Miner": [held]}
-    # enough filler GPU-hours for a Spot node's average, not for the one a paid FLEX node reads
-    gpu_hours = (settings.FILLER_REVENUE_MIN_GPU_HOURS + settings.SECURE_FILLER_REVENUE_MIN_GPU_HOURS) / 2
+    gpu_hours = settings.FILLER_REVENUE_MIN_GPU_HOURS
     average = FillerRevenueByGpuConfig(base_model="H100", gpu_count=8, usd_per_gpu_hour=2.5, gpu_hours=gpu_hours)
     rented_data = _rented_executors("node-1", filler_revenue_by_gpu_config=[average])
 
@@ -467,10 +463,7 @@ async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_o
 
     [carried] = job_results["5Miner"]
     assert (carried.is_flex, carried.is_spot) == (held.is_flex, held.is_spot)
-    assert carried.filler_revenue_per_gpu_hour == (2.5 if average_read_as == "spot" else None)
-    assert carried.filler_revenue_per_gpu_hour_at_spot_sample == (2.5 if held_on == "flex" else None)
-    # read fresh too: this sample is too thin for a secure node
-    assert carried.filler_revenue_per_gpu_hour_at_secure_sample is None
+    assert carried.filler_revenue_per_gpu_hour == 2.5
 
 
 @pytest.mark.asyncio

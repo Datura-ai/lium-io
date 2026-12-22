@@ -910,7 +910,7 @@ class MinerLogLine(BaseModel):
                 f"effective_rate = min({pay_factor:g} * filler_revenue_per_gpu_hour, secure_rate) "
                 f"(secure_rate = {secure_share:g} * secure_pay * sysbox_multiplier * driver_multiplier; secure_pay = "
                 f"max(hourly_rate * the Secure cap multiplier of the GPU model and bucket, {floor_factor:g} * "
-                "filler_revenue_per_gpu_hour where a Secure node gets that floor: a sample at the Secure size): "
+                "filler_revenue_per_gpu_hour): "
                 "what an idle Secure node of this configuration is paid) "
                 "* spot_cap_multiplier (min(spot GPUs, spot_cap) / spot GPUs: idle Spot GPUs of the "
                 "GPU model and bucket share the Secure cap, in a pool of their own) "
