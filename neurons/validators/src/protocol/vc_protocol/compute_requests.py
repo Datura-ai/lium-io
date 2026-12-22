@@ -180,7 +180,7 @@ class FillerInfo(BaseModel):
     # a problem the backend reports on this filler; a plain string so a new value never fails the response
     error_type: str | None = None
     # whether this run has earned yet; None = the backend cannot tell, or predates the field
-    is_earning: bool | None = None
+    has_earned: bool | None = None
 
 
 class ExecutorConfig(BaseModel):
@@ -407,13 +407,13 @@ class RentedExecutorsResponse(BaseModel):
         legacy_single = self.filler_containers_by_executor.get(str(executor_uuid))
         return [legacy_single] if legacy_single else []
 
-    def has_earning_filler(self, executor_uuid: str) -> bool:
-        """A Lium filler on the node has earned. A filler the backend cannot tell about counts as earning, so an
+    def has_filler_that_earned(self, executor_uuid: str) -> bool:
+        """A Lium filler on the node has earned. A filler the backend cannot tell about counts as one, so an
         outage of its earning data takes the secure floor from no node."""
         if not self.get_filler_containers(executor_uuid):
             return False
         fillers: list[FillerInfo] = self.fillers_by_executor.get(str(executor_uuid), [])
-        return not fillers or any(filler.is_earning is not False for filler in fillers)
+        return not fillers or any(filler.has_earned is not False for filler in fillers)
 
     def get_filler_container(self, executor_uuid: str) -> str | None:
         # Any one of the node's fillers — enough for callers that only need "does a filler run here"

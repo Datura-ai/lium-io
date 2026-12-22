@@ -101,7 +101,7 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid)
         "provider_discord_connected": connected is None or uuid in connected,
         "default_job_owner": rented_data.get_default_job_owner(executor_uuid) if rented_data else None,
         "has_lium_filler": bool(rented_data and rented_data.get_filler_containers(executor_uuid)),
-        "has_earning_lium_filler": bool(rented_data and rented_data.has_earning_filler(executor_uuid)),
+        "has_lium_filler_that_earned": bool(rented_data and rented_data.has_filler_that_earned(executor_uuid)),
         # DAH-7419: only the exact value the validator acts on counts; another, a null or a missing error_type does not
         "is_filler_low_output": bool(
             rented_data

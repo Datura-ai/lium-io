@@ -174,7 +174,7 @@ class JobResult(IncentiveFields):
     rental_created_at: datetime | None = None
     default_job_owner: str | None = None  # "miner" | "lium" | None; miner default job is excluded from unrented incentive
     has_lium_filler: bool = False  # the backend lists at least one active Lium filler container on the node
-    has_earning_lium_filler: bool = False  # one of those fillers has earned (RentedExecutorsResponse.has_earning_filler)
+    has_lium_filler_that_earned: bool = False  # one of those fillers has earned (RentedExecutorsResponse.has_filler_that_earned)
     # the node's GPU configuration's average filler USD per GPU-hour; None = no usable sample
     filler_revenue_per_gpu_hour: float | None = None
     # the same average at the Spot sample size, read for an is_flex node only: the spot half of its pay

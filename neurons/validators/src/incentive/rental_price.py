@@ -780,7 +780,7 @@ class RentalPriceIncentive(DefaultIncentive):
             result.filler_revenue_per_gpu_hour is None
             # DAH-8593: the floor pays for what the Default Job earns on the node: no job, or one that has not
             # earned yet, has no floor
-            or not result.has_earning_lium_filler
+            or not result.has_lium_filler_that_earned
             or not result.max_cap
             or not result.hourly_rate
         ):
