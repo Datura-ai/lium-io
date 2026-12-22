@@ -6413,14 +6413,17 @@ class DockerService:
         return free
 
     async def _skip_sibling_pending_ports(
-        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict
+        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict, removes_fillers: bool
     ) -> dict:
         """The backend's free ports less those this validator gave another pod's create on the node that has not ended.
         The backend lists a pod's ports as busy only once its create reports, so two creates on one node read the same
         offer; SSH takes the highest free port and the rest the lowest, so both would get the same host ports. Not
-        skipped when too few are left: those ports are held, and using them fails the bind."""
+        skipped when too few are left: those ports are held, and using them fails the bind. A filler's ports are free
+        to a create that removes the fillers before its `docker run`."""
         try:
-            pending = await self.redis_service.pending_pod_ports(executor_id, exclude_pod=pod_id)
+            pending = await self.redis_service.pending_pod_ports(
+                executor_id, exclude_pod=pod_id, exclude_fillers=removes_fillers
+            )
         except Exception as e:
             logger.warning(f"pending pod ports unknown for executor {executor_id}: {str(e)[:100]}")
             return available_ports
@@ -6432,10 +6435,12 @@ class DockerService:
             )
         return free
 
-    async def _record_pending_pod_ports(self, executor_id: str, pod_id: str, external_ports: list[int]) -> None:
+    async def _record_pending_pod_ports(
+        self, executor_id: str, pod_id: str, external_ports: list[int], filler: bool
+    ) -> None:
         try:
             await self.redis_service.record_pending_pod_ports(
-                executor_id, external_ports, POD_PORTS_PENDING_TTL_SECONDS, pod_id=pod_id
+                executor_id, external_ports, POD_PORTS_PENDING_TTL_SECONDS, pod_id=pod_id, filler=filler
             )
         except Exception as e:
             logger.warning(f"pending pod ports not recorded for executor {executor_id}: {str(e)[:100]}")
@@ -6451,6 +6456,7 @@ class DockerService:
         available_ports_raw: list[PayloadPortMapping] | None = None,
         pod_mapping_raw: list[PayloadPortMapping] | None = None,
         workload_kind: WorkloadKind | None = None,
+        removes_fillers: bool = False,
     ) -> tuple[list[tuple[int, int, int]], tuple[int, int] | None]:
         UUID(executor_id)  # validates the id format, raises ValueError otherwise
 
@@ -6473,7 +6479,7 @@ class DockerService:
                 # them fails to bind it ("port is already allocated"). The backend's list does not know them.
                 available_ports = await self._skip_probe_held_ports(executor_id, available_ports, required_port_count)
                 available_ports = await self._skip_sibling_pending_ports(
-                    executor_id, str(pod_id), available_ports, pod_mapping
+                    executor_id, str(pod_id), available_ports, pod_mapping, removes_fillers
                 )
                 if not pod_mapping and len(available_ports) < required_port_count:
                     logger.warning(
@@ -6554,7 +6560,12 @@ class DockerService:
                         jupyter_port_map = (mapping[0], mapping[2])
 
                 # Port reservation now handled by backend; a port check reads these until the backend lists them
-                await self._record_pending_pod_ports(executor_id, str(pod_id), [mapping[2] for mapping in mappings])
+                await self._record_pending_pod_ports(
+                    executor_id,
+                    str(pod_id),
+                    [mapping[2] for mapping in mappings],
+                    filler=workload_kind == WorkloadKind.FILLER,
+                )
 
                 return mappings, jupyter_port_map
 
@@ -12538,6 +12549,7 @@ class DockerService:
                 payload.available_ports,
                 payload.pod_mapping,
                 payload.workload_kind,
+                removes_every_filler,
             )
             # the UI shows the SSH command from this line while the pod is still being built
             ssh_port_map = self._find_mapping_by_docker_port(port_maps, 22)

@@ -14523,6 +14523,46 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
 
 
 @pytest.mark.asyncio
+async def test_a_create_that_removes_the_fillers_takes_a_fresh_fillers_ports(
+    docker_service, test_executor_id, test_miner_hotkey
+):
+    """Prod 22 Dec 2026: a filler created a minute earlier held all 10 ports of a node, and the renter's create that
+    was about to remove it failed with "No port mappings found"."""
+    from fakeredis.aioredis import FakeRedis
+
+    from services.redis_service import RedisService
+
+    store = RedisService.__new__(RedisService)
+    store.redis = FakeRedis()
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
+    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20010)]
+
+    async def create(kind, removes_fillers):
+        pod_id = uuid4()
+        mappings, _ = await docker_service.generate_portMappings(
+            test_miner_hotkey, test_executor_id, pod_id, None, 10, available_ports_raw=list(offer), pod_mapping_raw=[],
+            workload_kind=kind, removes_fillers=removes_fillers,
+        )
+        return pod_id, {m[2] for m in mappings}
+
+    filler_id, filler_ports = await create(WorkloadKind.FILLER, False)
+    assert len(filler_ports) == 10
+    # the rental probe runs beside the filler, and a second filler removes none: both leave its ports alone
+    assert (await create(WorkloadKind.CUSTOMER_RENTAL, False))[1] == set()
+    assert (await create(WorkloadKind.FILLER, False))[1] == set()
+
+    _, renter_ports = await create(WorkloadKind.CUSTOMER_RENTAL, True)
+    assert renter_ports == filler_ports
+    # a second renter's create still leaves the first renter's ports alone
+    assert (await create(WorkloadKind.CUSTOMER_RENTAL, True))[1] == set()
+
+    await store.release_pending_pod_ports(test_executor_id, str(filler_id))
+    assert await store.pending_pod_ports(test_executor_id, exclude_fillers=True) == renter_ports
+
+
+@pytest.mark.asyncio
 async def test_a_reboot_keeps_its_own_pending_ports(docker_service, test_executor_id, test_miner_hotkey):
     from fakeredis.aioredis import FakeRedis
 
