@@ -24,6 +24,7 @@ from services.task.checks.rented_throughput import (
     parse_during,
     pods_incomplete,
     slow_detail,
+    slow_download_mbps,
     throughput_command,
 )
 from services.task.messages import RentedThroughputMessages as Msg
@@ -1448,7 +1449,7 @@ async def test_repeated_late_cycles_fail_the_reading_until_one_completes():
         failed = await check.run(late)
         # no command ran, so not the measured-slow claim
         assert failed.passed is False and failed.event.reason_code == Msg.NOT_RUN.reason
-        assert failed.updates == {
+        assert {k: v for k, v in failed.updates.items() if k != "state"} == {
             "rented_throughput_passed": False,
             "rented_throughput_not_run": True,
         }
@@ -1651,3 +1652,63 @@ async def test_only_a_reading_this_check_judges_goes_into_the_fleet_window(answe
         await RentedThroughputCheck()._measure_and_judge(ctx)
         mine = [m for ms in fleet.fleet.values() for _, m in ms if json.loads(m)[0] == ctx.miner_hotkey]
         assert bool(mine) is recorded
+
+
+def rented_state(at: float, mbps: float, seconds: float, *, link_quiet: bool = True, network="lium-rentals") -> str:
+    endpoint = {"endpoint": "hf", "mbps": mbps, "seconds": seconds, "error": None, "network": network}
+    return json.dumps({"at": at, "reading": {"endpoints": [endpoint], "link_quiet": link_quiet}})
+
+
+async def test_the_specs_carry_the_newest_slow_download():
+    with flags() as clock:
+        ctx, _ = make_ctx()
+        store = ctx.services.redis.store
+        idle = {"endpoint": "hf", "mbps": 0.48, "seconds": 30.0}
+        store[f"container_download_speed:{ctx.miner_hotkey}:{EXECUTOR.uuid}"] = json.dumps(
+            {"at": clock.now, "readings": [idle, {"endpoint": "cf_up", "mbps": 134.0, "seconds": 1.0}]}
+        )
+        for state, sent in (
+            (None, 0.5),
+            (rented_state(clock.now + 1, 12.0, 11.0), 12.0),  # newer
+            (rented_state(clock.now - 1, 12.0, 11.0), 0.5),  # older
+            (rented_state(clock.now + 1, 12.0, 11.0, link_quiet=False), 0.5),
+            (rented_state(clock.now + 1, 90.0, 1.4), None),  # newer and fast
+            (rented_state(clock.now + 1, 90.0, 1.4, link_quiet=False), None),  # fast beside traffic is fast
+            (rented_state(clock.now + 1, 90.0, 1.4, network="bridge"), 0.5),  # not the renter's path
+        ):
+            if state:
+                store[f"rented_throughput:{EXECUTOR.uuid}"] = state
+            assert await slow_download_mbps(ctx) == sent
+
+
+@pytest.mark.parametrize("rental", ["none", "stopped", "running"])
+async def test_a_node_whose_reading_is_not_due_still_sends_its_slow_download(rental):
+    data = {"none": RentedExecutorsResponse(executors={}), "stopped": rented(status="STOPPED"), "running": rented()}
+    with flags() as clock:
+        ctx, runner = make_ctx(rented_data=data[rental])
+        ctx.services.redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_state(clock.now - 60, 12.0, 11.0)
+        res = await RentedThroughputCheck().run(ctx)
+    assert not runner.commands and res.updates["state"].specs["container_download_mbps"] == 12.0
+
+
+@pytest.mark.parametrize(
+    "answer, pods, sent",
+    [
+        (SLOW_NET, 1, 0.5),
+        (SLOW_NET, 2, None),  # the second pod's counters are not readable, so its traffic is unknown
+        (snaps(during_rx=40_000_000) + disk() + SLOW, 1, None),
+        (snaps(rx_bytes=2_000_000) + disk() + SLOW, 1, None),  # 8 Mbps before the probe
+        (NO_COUNTERS, 1, None),
+        (GOOD, 1, None),
+    ],
+    ids=["quiet", "second_pod_unreadable", "pod_traffic", "host_traffic", "no_host_counters", "fast"],
+)
+async def test_a_rented_reading_is_sent_in_its_own_cycle_when_nothing_else_used_the_link(answer, pods, sent):
+    data = rented()
+    data.executors[EXECUTOR.uuid].pods += [
+        RentedPod(pod_id=f"p{i}", container_name=f"pod_p{i}") for i in range(2, pods + 1)
+    ]
+    with flags():
+        ctx, runner = make_ctx(answer, rented_data=data)
+        res = await RentedThroughputCheck().run(ctx)
+    assert runner.commands and res.updates["state"].specs["container_download_mbps"] == sent

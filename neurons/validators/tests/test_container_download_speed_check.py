@@ -878,36 +878,3 @@ async def test_the_fleet_control_counts_each_other_node_once_by_its_latest_readi
         ctx, _, _ = make_ctx(PYPI_ONLY_SLOW, redis=fleet)
         res = await ContainerDownloadSpeedCheck().run(ctx)
         assert res.event.reason_code == Msg.SLOW_ONCE.reason
-
-
-def rented_state(at: float, mbps: float, seconds: float, *, other=0.0, during=0.0) -> str:
-    endpoint = {"endpoint": "hf", "mbps": mbps, "seconds": seconds, "error": None}
-    reading = {"endpoints": [endpoint], "other_net_mbps": other, "during_net_mbps": during}
-    return json.dumps({"at": at, "reading": reading})
-
-
-async def test_the_specs_carry_the_newest_slow_download():
-    with flags() as clock:
-        # the best slow download of the idle reading: 1.8 MB in 30 s
-        ctx, _, redis = make_ctx(SLOW)
-        res = await ContainerDownloadSpeedCheck().run(ctx)
-        assert res.updates["state"].specs["container_download_mbps"] == 0.5
-
-        rented_key = f"rented_throughput:{EXECUTOR.uuid}"
-        for rented, sent in (
-            (rented_state(clock.now + 1, 12.0, 11.0), 12.0),  # newer
-            (rented_state(clock.now + 1, 90.0, 1.4), None),  # newer and fast: too short to tell setup from speed
-            (rented_state(clock.now - 1, 12.0, 11.0), 0.5),  # older
-            (rented_state(clock.now + 1, 12.0, 11.0, other=300.0), 0.5),  # the link was in use
-            (rented_state(clock.now + 1, 12.0, 11.0, during=300.0), 0.5),
-            (rented_state(clock.now + 1, 12.0, 11.0, during=None), 0.5),
-        ):
-            redis.store[rented_key] = rented
-            assert await module.slow_download_mbps(ctx) == sent
-
-
-async def test_a_fast_node_sends_no_slow_download():
-    with flags():
-        ctx, _, _ = make_ctx(FAST)
-        res = await ContainerDownloadSpeedCheck().run(ctx)
-        assert res.updates["state"].specs["container_download_mbps"] is None
