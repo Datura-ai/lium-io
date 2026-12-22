@@ -739,6 +739,12 @@ class RentalDockerSdkClient:
     async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
         """The local image's immutable Id and its declared VOLUME paths (Config.Volumes), read in one inspection:
         the create runs that Id, so a tag moved since cannot bring paths the run spec did not plan."""
+        return await self._retry_once_on_transport_drop(
+            operation="inspect image volumes",
+            attempt=lambda: self._image_volume_targets_once(image=image),
+        )
+
+    async def _image_volume_targets_once(self, *, image: str) -> tuple[str, tuple[str, ...]]:
         try:
             image_attrs = await _in_docker_thread(self._api_client.inspect_image, image)
         except Exception as exc:

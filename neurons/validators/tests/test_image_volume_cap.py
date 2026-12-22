@@ -25,6 +25,7 @@ from services.rental_docker_sdk import (
     ImageFilesUnderTmpfs,
     RentalDockerOperationError,
     RentalDockerSdkClient,
+    RentalDockerTransportError,
     UnplannedContainerVolume,
     VolumeMount,
     _build_host_config_kwargs,
@@ -277,6 +278,28 @@ async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc
     else:
         await svc._seed_fresh_workspace(_Ssh(), "volume_pod", "/root", "sha256:abc", ("/data",), "pod_x", {})
         assert events == ["stale", "repair", "cleanup", "ok", "cleanup"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drops", [1, 2])
+async def test_the_image_volume_read_retries_once_after_a_dropped_ssh_session(drops):
+    image = {"Id": "sha256:" + "2" * 64, "Config": {"Volumes": {"/data": {}}}}
+    reads, reopened = [], []
+
+    def inspect_image(name):
+        reads.append(name)
+        if len(reads) <= drops:
+            raise EOFError
+        return image
+
+    adapter = SimpleNamespace(reopen_transport=lambda: reopened.append(True))
+    client = RentalDockerSdkClient(SimpleNamespace(inspect_image=inspect_image, _custom_adapter=adapter))
+    if drops == 1:
+        assert await client.image_volume_targets(image="repo:tag") == (image["Id"], ("/data",))
+    else:
+        with pytest.raises(RentalDockerTransportError):  # named as the connection's failure, not the image's
+            await client.image_volume_targets(image="repo:tag")
+    assert len(reads) == 2 and reopened == [True]
 
 
 @pytest.mark.asyncio

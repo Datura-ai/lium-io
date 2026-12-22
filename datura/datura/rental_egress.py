@@ -75,8 +75,10 @@ HELPER_TIMEOUT_SECONDS = 90
 # The IPv4 link-local /16 that holds the cloud metadata address.
 LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
 # Every cloud metadata address a rental is kept off: link-local, and the two clouds whose metadata sits outside it
-# (Azure's wire server, also its DNS, so DNS stays open as for link-local; Alibaba's metadata). Every read-back
-# requires all of them: an executor whose helper predates these lists only RENTAL_EGRESS_CAPABILITY_V1 and is applied to.
+# (Azure's wire server, also its DNS, so DNS stays open as for link-local; Alibaba's metadata). Every read-back of a
+# chain or boot copy only this release writes requires all of them; the first boot copy, which a /1 executor also
+# rewrites, is held to link-local. An executor whose helper predates these lists only RENTAL_EGRESS_CAPABILITY_V1 and
+# is applied to.
 METADATA_CIDRS = (LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32")
 
 
