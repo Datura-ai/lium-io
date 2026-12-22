@@ -16341,7 +16341,7 @@ class DockerService:
         pod_id: str,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
-        stopped_by_recovery: bool = False,
+        start_stopped: bool = False,
         recorded_id: str | None = None,
     ) -> bool:
         """Give a stranded ``<name>__prev`` its name back and start it. True once renamed and started.
@@ -16352,8 +16352,8 @@ class DockerService:
         made sure no create for the pod is in flight and bounds the call well inside the create lock.
         A start that fails leaves the container stopped and parked again, so the next cycle retries;
         only a stale-mount or leftover-cgroup start error keeps the name, for the pod recovery to repair it.
-        ``stopped_by_recovery`` (the pod's STOPPED_BY_RECOVERY mark): a lone stopped ``<name>`` is
-        started as well, since a recovery of ours stopped it or renamed it back without an answer.
+        ``start_stopped``: a lone stopped ``<name>`` is started as well: a recovery of ours stopped it or renamed it
+        back without an answer (the STOPPED_BY_RECOVERY mark), or the host rebooted since it stopped.
         A lone ``<name>__stopped`` this process parked (a stop whose mark could not be written) gets its
         STOPPED mark before the rename, so the attribution outlives a start that fails and parks it again;
         one it has no record of is treated as any parked pod, since the name alone is forgeable.
@@ -16370,7 +16370,7 @@ class DockerService:
                 timeout=_VLOOPBACK_REPAIR_COMMAND_TIMEOUT_SEC,
             )
             rows = [line.split() for line in (listed.stdout or "").splitlines() if line.strip()]
-            expected = [[[parked]], [[stopped_anchor]]] + ([[[container_name]]] if stopped_by_recovery else [])
+            expected = [[[parked]], [[stopped_anchor]]] + ([[[container_name]]] if start_stopped else [])
             if listed.exit_status != 0 or [row[1:] for row in rows] not in expected:
                 return False
             container_id, current_name = rows[0][0], rows[0][1]

@@ -11219,7 +11219,7 @@ async def test_recover_parked_keeps_the_stop_mark_while_the_renter_breaks_every_
     marks["stopped_by_recovery:pod-1"] = "stopped"
 
     for _ in range(2):
-        assert await docker_service.recover_parked_pod_container(**kwargs, stopped_by_recovery=True) is False
+        assert await docker_service.recover_parked_pod_container(**kwargs, start_stopped=True) is False
         assert marks == {"stopped_by_recovery:pod-1": "stopped"}
     assert start.await_count == 2
 
@@ -11438,7 +11438,7 @@ async def test_recover_parked_starts_next_cycle_a_pod_whose_rename_reply_and_cle
     # next cycle, new connection: the mark makes the stopped pod_<id> ours to start
     host["dead"] = False
     renames_before = len(_renames(ssh_client))
-    assert await docker_service.recover_parked_pod_container(**kwargs, stopped_by_recovery=True) is True
+    assert await docker_service.recover_parked_pod_container(**kwargs, start_stopped=True) is True
     assert len(_renames(ssh_client)) == renames_before  # already under its name
     assert host["name"] == "pod_pod-1"
     start.assert_awaited_once()

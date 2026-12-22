@@ -1307,7 +1307,7 @@ async def _recover_parked_pod_container(
                     pod_id=pod_id,
                     local_volume_path=local_volume_path,
                     default_extra=ctx.default_extra,
-                    stopped_by_recovery=True,  # or no <name> at all, where it changes nothing
+                    start_stopped=True,  # with no <name> at all it changes nothing
                     recorded_id=recorded_id,
                 )
         except TimeoutError as exc:  # before OSError: a missed deadline is not a dead transport

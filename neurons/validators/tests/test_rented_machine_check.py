@@ -1411,7 +1411,7 @@ async def test_a_pod_left_stopped_by_a_host_reboot_is_started(
 
     assert result.passed is started, result.event
     if started:
-        assert docker.recover_parked_pod_container.await_args.kwargs["stopped_by_recovery"] is True
+        assert docker.recover_parked_pod_container.await_args.kwargs["start_stopped"] is True
         assert backend.host_reboot_recoveries == [("pod-1", ssh.container_finished_at)]
     else:
         docker.recover_parked_pod_container.assert_not_awaited()
@@ -1769,7 +1769,7 @@ async def test_tenant_enforcement_starts_next_cycle_a_pod_it_stopped_while_the_b
         return False
 
     async def start_marked(**kwargs):  # as the real one: starts a marked pod once the path is known
-        if not (kwargs["stopped_by_recovery"] and kwargs["local_volume_path"]):
+        if not (kwargs["start_stopped"] and kwargs["local_volume_path"]):
             return False
         marks.clear()
         ssh.pod_running = True

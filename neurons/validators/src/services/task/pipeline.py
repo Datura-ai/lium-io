@@ -108,7 +108,7 @@ class PodRecoverer(Protocol):
         pod_id: str,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
-        stopped_by_recovery: bool = False,
+        start_stopped: bool = False,
         recorded_id: str | None = None,
     ) -> bool: ...
 
