@@ -108,6 +108,7 @@ def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
         containers=[
             {"name": "pod_1", "state": "running", "since": 1797896100},
             {"name": "filler_2", "state": "exited", "since": 1797897677, "exit_code": 137},
+            {"name": "pod_3", "state": "stopping", "since": 1797897600},
         ],
     )
     signed = headers(key, body)
@@ -142,6 +143,7 @@ def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
         "containers": [
             {"name": "pod_1", "state": "running", "since": 1797896100, "exit_code": None},
             {"name": "filler_2", "state": "exited", "since": 1797897677, "exit_code": 137},
+            {"name": "pod_3", "state": "stopping", "since": 1797897600, "exit_code": None},
         ],
     }
     assert rejected["status"] == 409 and rejected["readings"] is None
@@ -222,9 +224,9 @@ def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body
 
 
 @pytest.mark.parametrize(
-    "change", [{"name": "postgres"}, {"state": "gone"}, {"since": -1}, {"exit_code": "137"}, {"image": "private"}]
+    "change", [{"name": "postgres"}, {"state": "Exited (137)"}, {"since": -1}, {"exit_code": "137"}, {"image": "private"}]
 )
-def test_only_our_containers_in_a_known_state_are_accepted(receiver, change):
+def test_malformed_or_foreign_containers_are_rejected(receiver, change):
     base, key, _ = receiver
     body = report(containers=[{"name": "pod_1", "state": "exited", "since": 1797897677, "exit_code": 0} | change])
 

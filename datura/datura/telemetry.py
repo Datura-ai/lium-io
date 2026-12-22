@@ -86,7 +86,8 @@ class Inventory(Reading):
 
 class Container(Reading):
     name: str = Field(pattern=r"^(pod|filler)_[A-Za-z0-9_.-]+$", max_length=128)
-    state: Literal["created", "running", "paused", "restarting", "removing", "exited", "dead"]
+    # not a closed list: a state added by a newer Docker must not reject the whole report
+    state: str = Field(pattern=r"^[a-z]{1,32}$")
     # unix seconds: the start of a running container, the end of a stopped one
     since: Count
     exit_code: int | None = None
