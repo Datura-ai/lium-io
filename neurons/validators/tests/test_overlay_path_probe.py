@@ -212,6 +212,25 @@ def test_a_slow_redis_neither_outlives_the_lock_nor_holds_the_sweep(monkeypatch,
     assert time.monotonic() - began < 5
 
 
+def test_a_start_that_hangs_on_opening_its_channel_ends_with_the_lock_held(monkeypatch):
+    monkeypatch.setattr(overlay_path_probe, "COMMAND_TIMEOUT_SECONDS", 0.05)
+    redis, server = FakeRedis(), FakeSSH()
+    run = server.run
+
+    async def hang_on_start(command, check, timeout):
+        if " run --rm " in command:
+            await asyncio.sleep(60)
+        return await run(command, check, timeout)
+
+    server.run = hang_on_start
+    began = time.monotonic()
+
+    with pytest.raises(TimeoutError):
+        _probe(monkeypatch, server, FakeSSH(), redis)
+
+    assert time.monotonic() - began < 5 and redis.locked == set()
+
+
 def test_the_container_name_is_excused_by_the_provider_load_gate():
     assert overlay_path_probe.OVERLAY_PROBE_CONTAINER_NAME.startswith(LIUM_INFRA_CONTAINER_PREFIXES)
 

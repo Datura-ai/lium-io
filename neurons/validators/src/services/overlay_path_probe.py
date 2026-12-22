@@ -142,7 +142,9 @@ async def _start(
         async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
             if await _taken_by_a_renter(redis_service, miner_hotkey, executor_uuid):
                 return None
-        return await ssh.run(f"{REMOVE_CONTAINER}; {command}", check=False, timeout=COMMAND_TIMEOUT_SECONDS)
+        # `timeout` of `run` begins only when the channel is open, and the lock's TTL runs from the start.
+        async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
+            return await ssh.run(f"{REMOVE_CONTAINER}; {command}", check=False, timeout=COMMAND_TIMEOUT_SECONDS)
     finally:
         with contextlib.suppress(Exception):  # the lock ends at its TTL
             async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
