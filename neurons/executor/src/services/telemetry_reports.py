@@ -9,15 +9,21 @@ import json
 import os
 import random
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from core.logger import get_logger
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.serialization import load_ssh_public_key
+from datura.telemetry import key_id
 
 from core.config import settings
 
 logger = get_logger(__name__)
 
 LIUMD = "/usr/local/bin/liumd"
+# first rollout step; the validator knows the same key, so it can tell which hosts should report
+REPORTING_HOSTS_PERCENT = 10
 REPORT_INTERVAL_SECONDS = 30
 MAX_BACKOFF_SECONDS = 600
 REFUSED_STATUSES = (401, 404)
@@ -30,6 +36,11 @@ def report_origin(api_url: str) -> str:
     return f"{address.scheme}://{address.netloc}"
 
 
+def is_reporting_host() -> bool:
+    host_key = load_ssh_public_key(Path(settings.SSH_HOST_KEY_PATH).read_bytes())
+    return int(key_id(host_key), 16) % 100 < REPORTING_HOSTS_PERCENT
+
+
 async def send_report(origin: str) -> int:
     # one liumd process per report; a refused report exits 1 but still prints its receipt
     process = await asyncio.create_subprocess_exec(
@@ -38,15 +49,17 @@ async def send_report(origin: str) -> int:
         "send",
         env=os.environ | {"LIUMD_REPORT_ORIGIN": origin, "SSH_HOST_KEY_PATH": settings.SSH_HOST_KEY_PATH},
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
     try:
         async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
-            receipt, _ = await process.communicate()
+            receipt, errors = await process.communicate()
     finally:
         if process.returncode is None:
             process.kill()
             await process.wait()
+    if not receipt:
+        raise RuntimeError(errors.decode(errors="replace").strip().rpartition("\n")[2])
     return json.loads(receipt)["status"]
 
 
@@ -56,6 +69,12 @@ def report_interval(refused_in_a_row: int) -> int:
 
 async def run_telemetry_reports() -> None:
     if not settings.TELEMETRY_REPORTS_ENABLED or not settings.COMPUTE_REST_API_URL:
+        return
+    try:
+        if not is_reporting_host():
+            return
+    except (OSError, ValueError, UnsupportedAlgorithm) as error:
+        logger.error(f"Telemetry reports are off: the host key is unreadable ({error})")
         return
     origin = report_origin(settings.COMPUTE_REST_API_URL)
     refused_in_a_row = 0
@@ -69,7 +88,7 @@ async def run_telemetry_reports() -> None:
             refused_in_a_row = refused_in_a_row + 1 if status in REFUSED_STATUSES else 0
             outcome = f"answered {status}"
         except Exception as error:
-            outcome = f"not sent ({type(error).__name__})"
+            outcome = f"not sent ({type(error).__name__}: {error})"
         if outcome != last_outcome:
             logger.info(f"Telemetry report {outcome}")
             last_outcome = outcome

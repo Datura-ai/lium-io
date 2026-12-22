@@ -5,6 +5,9 @@ import json
 import os
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from datura.telemetry import key_id
 
 from services import telemetry_reports
 
@@ -47,10 +50,10 @@ def test_a_refused_report_returns_its_status(fake_liumd):
     assert asyncio.run(telemetry_reports.send_report("https://lium.io")) == 401
 
 
-def test_a_report_without_a_receipt_raises(fake_liumd):
-    fake_liumd("echo 'liumd telemetry: HTTPS request failed' >&2; exit 1")
+def test_a_report_without_a_receipt_raises_the_last_line_of_liumd(fake_liumd):
+    fake_liumd("echo 'first line' >&2; echo 'liumd telemetry: HTTPS request failed' >&2; exit 1")
 
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError, match="^liumd telemetry: HTTPS request failed$"):
         asyncio.run(telemetry_reports.send_report("https://lium.io"))
 
 
@@ -73,6 +76,49 @@ def test_refused_reports_back_off_up_to_the_cap(refused_in_a_row, delay):
     assert telemetry_reports.report_interval(refused_in_a_row) == delay
 
 
+def write_host_key(path):
+    public_key = Ed25519PrivateKey.generate().public_key()
+    path.write_bytes(public_key.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH) + b" root@host\n")
+    return public_key
+
+
+def test_a_host_reports_when_its_key_falls_into_the_percent(monkeypatch, tmp_path):
+    path = tmp_path / "host.pub"
+    monkeypatch.setattr(telemetry_reports.settings, "SSH_HOST_KEY_PATH", str(path))
+    slot = int(key_id(write_host_key(path)), 16) % 100
+
+    monkeypatch.setattr(telemetry_reports, "REPORTING_HOSTS_PERCENT", slot)
+    below = telemetry_reports.is_reporting_host()
+    monkeypatch.setattr(telemetry_reports, "REPORTING_HOSTS_PERCENT", slot + 1)
+    included = telemetry_reports.is_reporting_host()
+
+    assert (below, included) == (False, True)
+
+
+def test_about_a_tenth_of_hosts_report(monkeypatch, tmp_path):
+    path = tmp_path / "host.pub"
+    monkeypatch.setattr(telemetry_reports.settings, "SSH_HOST_KEY_PATH", str(path))
+    reporting = 0
+
+    for _ in range(2000):
+        write_host_key(path)
+        reporting += telemetry_reports.is_reporting_host()
+
+    assert 120 < reporting < 280
+
+
+def test_a_host_outside_the_percent_sends_nothing(monkeypatch):
+    monkeypatch.setattr(telemetry_reports, "is_reporting_host", lambda: False)
+
+    asyncio.run(asyncio.wait_for(telemetry_reports.run_telemetry_reports(), timeout=1))
+
+
+def test_a_host_without_a_readable_key_sends_nothing(monkeypatch, tmp_path):
+    monkeypatch.setattr(telemetry_reports.settings, "SSH_HOST_KEY_PATH", str(tmp_path / "missing.pub"))
+
+    asyncio.run(asyncio.wait_for(telemetry_reports.run_telemetry_reports(), timeout=1))
+
+
 def test_loop_backs_off_while_refused_and_survives_errors(monkeypatch):
     answers = iter([204, 401, 404, TimeoutError(), 204])
     pauses = []
@@ -88,6 +134,7 @@ def test_loop_backs_off_while_refused_and_survives_errors(monkeypatch):
         if len(pauses) == 6:
             raise asyncio.CancelledError
 
+    monkeypatch.setattr(telemetry_reports, "is_reporting_host", lambda: True)
     monkeypatch.setattr(telemetry_reports, "send_report", fake_send)
     monkeypatch.setattr(telemetry_reports.random, "uniform", lambda low, high: high)
     monkeypatch.setattr(telemetry_reports.asyncio, "sleep", fake_sleep)
