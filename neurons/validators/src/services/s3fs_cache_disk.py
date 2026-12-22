@@ -27,7 +27,12 @@ fail() {{
 mountpoint -q "$C" && {{ echo s3fs_cache_ready; exit 0; }}
 trap 'fail timeout' TERM
 [ -x "$R/usr/local/bin/s3fs" ] || fail plugin_without_cache_support
-command -v cryptsetup >/dev/null || fail no_cryptsetup
+# A node without cryptsetup runs the plugin image's copy, with that image's own loader and libraries. Such a node may
+# lack the device-mapper udev rules too, and waiting for them never ends, so that copy makes the device node itself.
+command -v cryptsetup >/dev/null || cryptsetup() {{
+    DM_DISABLE_UDEV=1 "$R"/usr/lib/*-linux-gnu/ld-linux-*.so.* --library-path "$(echo "$R"/usr/lib/*-linux-gnu)" "$R/usr/sbin/cryptsetup" "$@"
+}}
+cryptsetup --version >/dev/null || fail no_cryptsetup
 free_kb=$(df -Pk "$R" | awk 'NR==2 {{print $4}}')
 [ "${{free_kb:-0}}" -ge {(CACHE_DISK_GB + KEEP_FREE_GB) * 1024**2} ] || fail no_space
 mkdir -p "$C" && fallocate -l {CACHE_DISK_GB}G "$I" || fail allocate
