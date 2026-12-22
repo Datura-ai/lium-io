@@ -655,3 +655,34 @@ async def test_a_slow_state_read_never_runs_past_the_task_budget():
         # the state read gets only the time above the reserve; then too little is left to probe
         result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
     assert result.passed and runner.commands == []
+
+
+@pytest.mark.parametrize("unread", ["slow", "error"])
+@pytest.mark.parametrize("stopped_in_list", [True, False])
+async def test_a_state_read_that_gives_nothing_keeps_the_stored_hold(unread, stopped_in_list):
+    import asyncio
+
+    from services.task.availability import run_availability_errors
+
+    pod_id = "9b49c020-6d25-43bf-8b08-c8d23ec74b4a"
+    own = f"lium-rentals-pod_{pod_id}"
+
+    class UnreadRedis(FleetRedis):
+        async def get(self, key):
+            if unread == "slow":
+                await asyncio.sleep(30)
+            raise ConnectionError("redis down")
+
+    redis, runner = UnreadRedis(), FakeRunner(UP)
+    pod = RentedPod(pod_id=pod_id, container_name=f"pod_{pod_id}", status="STOPPED")
+    with flags() as clock, patch.object(module, "task_seconds_left", lambda ctx: module._RESERVE_SECONDS + 0.2):
+        ctx = make_ctx(runner, redis, rented(pod) if stopped_in_list else None)
+        key = f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        stored = json.dumps({"at": clock.now, "networks": {own: 2}, "seen": {own: clock.now}})
+        redis.store[key] = stored
+        result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
+    # no state known: nothing probed or written, and the run sends no list, so the backend keeps the stored hold
+    assert result.passed and not result.fatal and runner.commands == []
+    assert redis.store[key] == stored
+    assert run_availability_errors(True, [*result.extra_events, result.event]) is None
+    ctx.services.backend.get_pod_rental_active.assert_not_called()

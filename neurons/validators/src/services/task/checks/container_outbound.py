@@ -166,6 +166,10 @@ class ContainerOutboundCheck:
         rental = rental_of_this_node(ctx)
         key = f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         state = await self._load(ctx, key)
+        if state is None:
+            # a stored confirmed outage may exist: no probe (its pass could not clear it, its fail could not count) and
+            # no write; the run then keeps the backend's stored hold (REASONS_STATE_UNREAD)
+            return self._result(ctx, Msg.STATE_UNREAD, {"no_verdict": "the stored readings could not be read"})
         now = time.time()
         # each network's streak ages by its own last reading, never by another network's
         seen = {name: float(t) for name, t in (state.get("seen") or {}).items()}
@@ -330,15 +334,19 @@ class ContainerOutboundCheck:
         except Exception:  # noqa: BLE001 — the window only loses this reading
             logger.warning(_m("Container outbound: fleet reading not recorded", extra=get_extra_info(ctx.default_extra)))
 
-    async def _load(self, ctx: Context, key: str) -> dict[str, Any]:
+    async def _load(self, ctx: Context, key: str) -> dict[str, Any] | None:
+        """The stored readings; {} when there are none, None when they could not be read (unknown, never empty)."""
         try:
             # the read runs before the budget guard, so it gets only the time above the reserve
             budget = max(0.0, task_seconds_left(ctx) - _RESERVE_SECONDS)
             raw = await asyncio.wait_for(ctx.services.redis.get(key), timeout=budget)
+        except Exception:  # noqa: BLE001 — includes the timeout
+            return None
+        try:
             data = json.loads(raw.decode() if isinstance(raw, bytes) else raw) if raw is not None else {}
-            return data if isinstance(data, dict) else {}
-        except Exception:  # noqa: BLE001 — no streak known: this reading starts one
+        except ValueError:  # a value that is no streak: this reading starts one and the save replaces it
             return {}
+        return data if isinstance(data, dict) else {}
 
     async def _save(self, ctx: Context, key: str, state: dict[str, Any]) -> None:
         try:
