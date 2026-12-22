@@ -435,9 +435,15 @@ S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 LEGACY_S3FS_PLUGIN_ALIAS = "s3fs"
 
 
-def _wraps_start_command(payload) -> bool:
+def _start_command_to_wrap(payload, custom_options, image_default_command) -> tuple[str, ...]:
     """DAH-7429: a customer pod's start command runs under the keep-alive wrapper; sysbox keeps its own init."""
-    return not payload.is_sysbox and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
+    if payload.is_sysbox or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+        return ()
+    return wrapped_start_argv(
+        custom_options.entrypoint,
+        build_container_command_argv(custom_options.startup_commands),
+        image_default_command,
+    )
 
 
 def _published_ports(
@@ -5874,11 +5880,7 @@ class DockerService:
         custom_command = build_container_command_argv(custom_options.startup_commands)
         # DAH-7429: a customer pod outlives its start command (sysbox keeps its own init as PID 1). The wrapper is a
         # shell script: an image with no `sh` on its PATH runs its own command, as before
-        start_argv = (
-            wrapped_start_argv(custom_options.entrypoint, custom_command, image_default_command)
-            if _wraps_start_command(payload) and image_runs_shell
-            else ()
-        )
+        start_argv = _start_command_to_wrap(payload, custom_options, image_default_command) if image_runs_shell else ()
         if start_argv:
             environment.update(START_COMMAND_WRAPPER_ENVIRONMENT)
 
@@ -14041,7 +14043,7 @@ class DockerService:
                     image_command_fallback=image_command_fallback,
                     image_default_command=image_default_command,
                     image_runs_shell=(
-                        _wraps_start_command(payload)
+                        bool(_start_command_to_wrap(payload, custom_options, image_default_command))
                         and await docker_client.image_runs_shell(image=payload.docker_image)
                     ),
                     docker_data_volume_driver=local_volume_driver,
