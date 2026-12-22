@@ -29,6 +29,7 @@ from tests.test_gpu_memory_health_check import FLAGS, _live_rental, _report
 
 KEY = module.marker_key("miner-hotkey", default_executor().uuid)
 MARKER = {"at": "2026-10-15T00:00:00+00:00", "source": "gpu.validate.memory_health", "flags": []}
+LOAD_DONE = {"load_seconds": module.GPU_LOSS_LOAD_SECONDS}
 
 
 @pytest.fixture(autouse=True)
@@ -546,7 +547,7 @@ async def test_a_gpu_loss_hold_removes_the_providers_own_default_job_and_runs_th
     ssh = AsyncMock()
     ssh.run.side_effect = [_INSPECT_RUNNING, SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr="")]
     services = build_services(validation=validation)
-    services.redis.store[KEY] = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
+    services.redis.store[KEY] = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD, **LOAD_DONE})
     uuid = default_executor().uuid
     ctx = context_factory(
         services=services,
@@ -571,6 +572,54 @@ async def test_a_gpu_loss_hold_removes_the_providers_own_default_job_and_runs_th
     assert validation.calls == 1
     assert result.passed and result.event.reason_code == Msg.PASSED.reason
     assert KEY not in ctx.services.redis.store
+
+
+def _loaded(status="ok", **heat):
+    device = {"index": 0, "status": "ok", **(heat or {"heat_s": 300.0})}
+    return probe_stdout(status, devices=[device], faults=[] if status == "ok" else ["gpu 0: fell off the bus"])
+
+
+@pytest.mark.asyncio
+async def test_a_node_back_from_a_gpu_loss_lists_only_after_the_whole_load(context_factory):
+    # DAH-8759: a card that drops out under load passed the short probes; the load is summed over cycles
+    runner = FakeRunner(_loaded())
+    services = build_services(validation=FakeValidation(_all_cards("", "")))
+    services.redis.store[KEY] = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
+    state = build_state(specs={"gpu": {"count": 2}})
+    loads, results = [], []
+    with patch.object(module, "task_seconds_left", return_value=755.0):  # room for 500 s of load
+        while KEY in services.redis.store:
+            ctx = context_factory(services=services, config=build_context_config(), state=state, runner=runner)
+            results.append(await PostRentalGpuRecheckCheck().run(ctx))
+            loads.append(int(runner.calls[-1]["cmd"].split("--heat-seconds ")[1]))
+            assert runner.calls[-1]["timeout"] == probe_module.PROBE_TIMEOUT_SECONDS + loads[-1]
+
+    assert loads == [500, 500, 500, 300]
+    assert [r.passed for r in results] == [False, False, False, True]
+    assert results[0].event.reason_code == "GPU_LOST"
+    assert results[0].event.what_we_saw["load_test"] == "passed 8 of 30 minutes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stdout", "left", "load_test", "kept"),
+    [
+        (_loaded("fault"), 755.0, Msg.FAILED.reason, 0),  # a card fell out: the load starts again
+        (_loaded(heat_error="no JIT"), 755.0, "passed 10 of 30 minutes; the load did not start: no JIT", 600),
+        (_loaded(), 200.0, "passed 10 of 30 minutes", 600),  # no room in this cycle
+    ],
+)
+async def test_a_load_that_did_not_finish_on_every_card_is_not_counted(context_factory, stdout, left, load_test, kept):
+    marker = {**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD, "load_seconds": 600}
+    ctx = _idle_ctx(context_factory, FakeRunner(stdout), FakeValidation(_all_cards("", "")), marker=marker)
+
+    with patch.object(module, "task_seconds_left", return_value=left):
+        result = await PostRentalGpuRecheckCheck().run(ctx)
+
+    assert not result.passed
+    lost = result.extra_events[0] if result.extra_events else result.event
+    assert lost.reason_code == "GPU_LOST" and lost.what_we_saw["load_test"] == load_test
+    assert json.loads(ctx.services.redis.store[KEY])["load_seconds"] == kept
 
 
 @pytest.mark.asyncio
@@ -630,7 +679,7 @@ async def test_a_passed_hold_ends_its_pace_so_a_fresh_hold_removes_the_providers
     services = build_services(validation=validation)
     uuid = default_executor().uuid
     pace = f"{module.POST_RENTAL_GPU_RECHECK_PREFIX}:providers_job_removed:miner-hotkey:{uuid}"
-    hold = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
+    hold = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD, **LOAD_DONE})
 
     def cycle():
         ssh = AsyncMock()
