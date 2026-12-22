@@ -59,7 +59,6 @@ from services.task.messages import (
     VerifyXMessages,
 )
 from test_rented_host_gpu_fault_reset import (
-    ENCRYPT_KEY,
     EXECUTOR,
     NO_GPU_SPECS,
     POD_ID,
@@ -114,14 +113,12 @@ async def _cycle(context_factory, service, *, specs, pod_gpu_count: int | None =
             container_cleanup=MockContainerCleanup(),
             backend=backend,
         ),
-        config=build_context_config(machine_scrape_filename="scrape.sh", obfuscation_keys={}),
+        config=build_context_config(),
         state=build_state(
-            remote_dir="/remote",
             rented_data=rented_data,
         ),
         runner=_Runner(),
         ssh=DummySSHClient(pod_running=True),
-        encrypt_key=ENCRYPT_KEY,
         verified=await service.get_verified_job_info(RENTAL_OWNER, EXECUTOR),
         collateral_deposited=True,
         is_rental_succeed=True,

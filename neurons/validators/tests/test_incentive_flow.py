@@ -88,7 +88,6 @@ async def _run_sync_with_jobs(
 ):
     async def request_job_side_effect(
         payload,
-        encrypted_files,
         rented_data,
         default_docker_image_digests,
         executor_image_snapshot,

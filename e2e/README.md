@@ -2,8 +2,8 @@
 
 A real executor (`neurons/executor`, this checkout) on its own docker daemon, a real miner (`neurons/miners`) that
 owns it, and the validator's own services (`neurons/validators/src`) driving them the way `Validator.sync` and the
-connector do — sign in over REST, install the cycle's SSH key through the miner, SSH in, upload and run the
-obfuscated scrape, walk the check pipeline, publish the verdict, rent a container, tear it down. The only thing
+connector do — sign in over REST, install the cycle's SSH key through the miner, SSH in, run liumd's
+machine scrape, walk the check pipeline, publish the verdict, rent a container, tear it down. The only thing
 missing is the chain: the subtensor client is never connected, the miner never syncs, and the hotkeys are three
 throwaway keys derived from BIP-39 test vectors (`stack.env`). Everything else is the code that runs in production.
 
@@ -104,10 +104,10 @@ key bound to the pool hotkey (`E2E_POOL_HOTKEY`) is accepted, one bound to anoth
 binding a stranger signed → 403. A fresh dated nonce is accepted; a stale one, a stripped one and a swapped one → 401.
 
 **`tests/cycle`** — `MinerService.request_job_to_miner` (the REST path `lium mine` providers are on):
-the pyarmor+PyInstaller scrape build, key install through the miner, SSH, scrape upload + run, the check pipeline,
+key install through the miner, SSH, liumd's machine scrape, the check pipeline,
 a `JobResult` for OUR executor (not the synthetic `1111…` failure), with the deterministic verdict for the host — on
-a GPU-less runner the scrape runs and fails on the executor (its stderr comes back in the event) and the pipeline
-halts with **`SCRAPE_FAILED_ON_HOST`**, score 0, "GPU unverified" (a provider whose driver is gone gets exactly this today;
+a GPU-less runner liumd's scrape lists no GPU and the pipeline
+halts with a **`SCRAPE_FAILED_…`** reason, score 0, "GPU unverified" (a provider whose driver is gone gets exactly this today;
 known verdicts below); with `E2E_GPU=1` the suite expects `gpu_count ≥ 1` and a model (not yet observed — see above). Then
 `publish_machine_specs` → the `MACHINE_SPEC_CHANNEL` message the connector relays to the platform, with the fields
 the platform reads (`executor_uuid`, `score`, `log_text`, `incentive_reasons`, …). Failure paths: the seeded
@@ -135,10 +135,8 @@ pod SSH probe reads a banner from a live pod and none once its container is stop
 
 ## Known verdicts the suite pins
 
-- **No GPU → `SCRAPE_FAILED_ON_HOST`, not `GPU_COUNT_ZERO`.** The stack's executor has no `libnvidia-ml`, so
-  `miner_jobs/machine_scrape.py` returns an empty GPU list and then derives its output key from `gpu_details[0]`;
-  the validator sees the scrape's `IndexError` and the provider gets the generic "the scrape exited with an error" remediation. The suite asserts
-  the current behaviour so a change to it is a visible diff (and the misleading remediation is tracked as a ticket).
+- **No GPU → `SCRAPE_FAILED_…`, not `GPU_COUNT_ZERO`.** The stack's executor has no `libnvidia-ml`, so liumd's machine
+  scrape lists no GPU and the pipeline halts there. The suite asserts the reason's prefix and `"delivery": "liumd"`.
 
 ## What it cannot prove (and where that is proven)
 

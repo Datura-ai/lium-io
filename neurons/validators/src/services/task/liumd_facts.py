@@ -1,7 +1,6 @@
 """The early liumd facts read, and the binary refresh that precedes it.
 
-`MachineSpecScrapeCheck` starts this right after machine_scrape so liumd's docker and ports read
-happen once, against the same containers, and the scrape awaits the answer. liumd is the only
+`MachineSpecScrapeCheck` starts this and awaits the answer; GpuThermalThrottleCheck starts it again under its own load. liumd is the only
 source of the machine-scrape document: a refused or failed read fails the check.
 """
 
@@ -32,8 +31,7 @@ logger = logging.getLogger(__name__)
 def start_liumd_facts(
     ctx: Context, client_factory: Callable[[Context, float], Any] | None = None
 ) -> asyncio.Task | None:
-    """Start liumd's docker and ports read in the background right after machine_scrape, so both
-    read the same containers; the scrape awaits it. None when the node has no validator key to
+    """Start liumd's read in the background; the scrape awaits it. None when the node has no validator key to
     sign the intent with."""
     try:
         if ctx.config.validator_keypair is None:

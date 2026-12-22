@@ -57,7 +57,6 @@ from services.task.messages import (
     SCRAPE_HOST_SIDE_FAILURE_REASONS,
     SCRAPE_UNDETERMINED_FAILURE_REASONS,
     TenantEnforcementMessages,
-    UploadFilesMessages,
 )
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
 from services.task.result_handler import rental_gpu_count, rental_pay_flags
@@ -85,7 +84,7 @@ ROLLOUT_GRACE = "ROLLOUT_GRACE"
 PREVIOUS_RELEASE_CURRENT_CYCLES = 16
 
 # What a watchtower container recreate makes a running validation look like, in the order the
-# pipeline meets them: the connect never opens; the shell dies under the upload, under a check
+# pipeline meets them: the connect never opens; the shell dies under a check
 # that lets asyncssh raise, or under the filler liveness read; the scrape that ran inside the old
 # container returns nothing; the connectivity probe cannot verify the ports of a container being
 # replaced; and an executor that has not pulled yet (or a validator whose snapshot predates the
@@ -98,7 +97,6 @@ ROLLOUT_FAILURE_REASONS = frozenset(
         AvailabilityErrorCode.RENTED_EXECUTOR_NOT_LISTED.value,
         # its idle twin: a restarting unrented executor the miner cannot reach during the rollout
         AvailabilityErrorCode.EXECUTOR_UNREACHABLE_BY_MINER.value,
-        UploadFilesMessages.UPLOAD_FAILED.reason,
         TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason,
         RentalVerificationMessages.FILLER_TRANSPORT_UNREACHABLE.reason,
         MachineSpecMessages.SCRAPE_FAILED.reason,

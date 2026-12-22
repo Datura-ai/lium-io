@@ -17,7 +17,7 @@ from datura.requests.validator_requests import upload_nonce_issued_at
 
 from clients.subtensor_client import SubtensorClient
 from core.config import settings
-from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
+from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.attestation_service import AttestationService
 from services.container_service import ContainerService
@@ -127,13 +127,6 @@ async def test_the_nonce_create_task_gets_equals_the_nonce_sent(rest_miner_servi
             miner_address="192.0.2.10",
             miner_port=8091,
         ),
-        encrypted_files=MinerJobEnryptedFiles(
-            encrypt_key="k",
-            all_keys={},
-            tmp_directory="/tmp",
-            machine_scrape_file_name="s",
-            machine_scrape_source="",
-        ),
         rented_data=RentedExecutorsResponse(executors={}),
         default_docker_image_digests={},
     )
@@ -231,10 +224,6 @@ async def test_after_a_restart_a_signed_upload_waits_for_the_first_owner_read(re
         return rest_miner_service.request_job_to_miner(
             payload=MinerJobRequestPayload(
                 job_batch_id="b", miner_hotkey="miner-a", miner_coldkey="c", miner_address="192.0.2.10", miner_port=8091
-            ),
-            encrypted_files=MinerJobEnryptedFiles(
-                encrypt_key="k", all_keys={}, tmp_directory="/tmp", machine_scrape_file_name="s",
-                machine_scrape_source="",
             ),
             rented_data=RentedExecutorsResponse(executors={}),
             default_docker_image_digests={},
@@ -340,10 +329,6 @@ async def test_an_upload_waits_for_the_pending_express_lane_read_even_when_anoth
             payload=MinerJobRequestPayload(
                 job_batch_id="b", miner_hotkey="miner-a", miner_coldkey="c", miner_address="192.0.2.10", miner_port=8091
             ),
-            encrypted_files=MinerJobEnryptedFiles(
-                encrypt_key="k", all_keys={}, tmp_directory="/tmp", machine_scrape_file_name="s",
-                machine_scrape_source="",
-            ),
             rented_data=RentedExecutorsResponse(executors={}),
             default_docker_image_digests={},
         )
@@ -445,10 +430,6 @@ async def test_a_hotkey_only_the_miner_reports_gets_no_signature(rest_miner_serv
         await rest_miner_service.request_job_to_miner(
             payload=MinerJobRequestPayload(
                 job_batch_id="b", miner_hotkey="miner-a", miner_coldkey="c", miner_address="192.0.2.10", miner_port=8091
-            ),
-            encrypted_files=MinerJobEnryptedFiles(
-                encrypt_key="k", all_keys={}, tmp_directory="/tmp", machine_scrape_file_name="s",
-                machine_scrape_source="",
             ),
             rented_data=RentedExecutorsResponse(executors={}),
             default_docker_image_digests={},

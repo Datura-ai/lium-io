@@ -116,8 +116,8 @@ class SysboxRequiredCheck:
             "is_rented": is_rented,
         }
         remediation = None
-        # the node's own `docker run --runtime=sysbox-runc --gpus all` error (machine_scrape
-        # check_sysbox_gpu_compatibility): the event names why, not only that sysbox is missing
+        # the node's own `docker run --runtime=sysbox-runc --gpus all` error, from the
+        # scrape: the event names why, not only that sysbox is missing
         scrape_error = (ctx.state.specs or {}).get("sysbox_runtime_scrape_error")
         if scrape_error:
             what["sysbox_scrape_error"] = scrape_error

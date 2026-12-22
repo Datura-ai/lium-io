@@ -504,9 +504,6 @@ class Settings(BaseSettings):
     GPU_KERNEL_COUNT_HOST_FALLBACK_ENFORCEMENT_ENABLED: bool = Field(
         env="GPU_KERNEL_COUNT_HOST_FALLBACK_ENFORCEMENT_ENABLED", default=False
     )
-    # The scrape mounts a size-limited vloopback volume the way a rental does and reports the verdict in
-    # its SCRAPE_OK event. Kill switch: off, the scrape skips the test (baked in by FileEncryptService).
-    VLOOPBACK_SCRAPE_CHECK_ENABLED: bool = Field(env="VLOOPBACK_SCRAPE_CHECK_ENABLED", default=True)
     # The all-cards GPU work-proof always runs; off, it runs in shadow (logs its verdict, fails no node). Kept until
     # the shadow readout of this build. Details: DAH-6978.
     MATMUL_ALLCARDS_ENFORCEMENT_ENABLED: bool = Field(

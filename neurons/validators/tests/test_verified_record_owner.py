@@ -94,10 +94,6 @@ async def test_build_context_reads_the_record_of_the_validated_hotkey(monkeypatc
         uuid=B8717923, address="1.2.3.4", port=8000, ssh_username="root", ssh_port=22,
         root_dir="/root/app",
     )
-    encrypted_files = SimpleNamespace(
-        encrypt_key="k", machine_scrape_file_name="scrape", machine_scrape_source=None,
-        all_keys={}, tmp_directory="/tmp/x", machine_scrape_binary_build=None,
-    )
     miner_info = SimpleNamespace(
         job_batch_id="b", miner_hotkey=RUNNING_HOTKEY, miner_coldkey="c",
         miner_address="1.1.1.1", miner_port=1,
@@ -110,7 +106,6 @@ async def test_build_context_reads_the_record_of_the_validated_hotkey(monkeypatc
         keypair=None,
         private_key="p",
         public_key="q",
-        encrypted_files=encrypted_files,
         rented_data=None,
         default_docker_image_digests={},
     )

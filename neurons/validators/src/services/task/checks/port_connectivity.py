@@ -33,7 +33,7 @@ from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
 
-# machine_scrape.py check_sysbox_gpu_compatibility's message when its 30 s `docker run --runtime=sysbox-runc` timed
+# the scrape's sysbox GPU test message when its 30 s `docker run --runtime=sysbox-runc` timed
 # out: a busy host, not a verdict on Sysbox
 SYSBOX_TEST_TIMED_OUT = "Test command timed out."
 # docker's stderr in that message when Sysbox's own daemons refused the create ("failed to get config from sysbox-fs:

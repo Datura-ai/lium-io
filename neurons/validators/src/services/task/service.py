@@ -12,7 +12,7 @@ import redis.exceptions
 from clients.backend_client import BackendClient
 from datura.requests.miner_requests import ExecutorSSHInfo
 from fastapi import Depends
-from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
+from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.attestation_service import AttestationError, AttestationNonce, AttestationService, HostPolicyResult
 from services.executor_connectivity_service import ExecutorConnectivityService
@@ -423,7 +423,6 @@ class TaskService:
         keypair: bittensor.Keypair,
         private_key: str,
         public_key: str,
-        encrypted_files: MinerJobEnryptedFiles,
         rented_data: RentedExecutorsResponse,
         default_docker_image_digests: dict[str, str],
         executor_image_snapshot: ExpectedImageSnapshot | None = None,
@@ -469,7 +468,6 @@ class TaskService:
                     keypair=keypair,
                     private_key=private_key,
                     public_key=public_key,
-                    encrypted_files=encrypted_files,
                     rented_data=rented_data,
                     default_docker_image_digests=default_docker_image_digests,
                     executor_image_snapshot=executor_image_snapshot,

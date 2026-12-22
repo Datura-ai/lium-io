@@ -233,7 +233,6 @@ async def _create_task(service: TaskService) -> JobResult:
             keypair=MagicMock(ss58_address="5Val"),
             private_key="key",
             public_key="pub",
-            encrypted_files=MagicMock(),
             rented_data=MagicMock(),
             default_docker_image_digests={},
         )

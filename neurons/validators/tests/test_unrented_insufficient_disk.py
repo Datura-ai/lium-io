@@ -5,7 +5,6 @@ MIN_DISK_TO_VRAM_RATE forfeits the unrented rental incentive while staying activ
 Always enforced (the flag was removed).
 """
 
-from pathlib import Path
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -16,7 +15,6 @@ from incentive.miner_incentive_log import MinerLogLine
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
 from tests.helpers import scoring_rates
-from neurons.validators.tests.helpers import build_scrape_namespace
 from services.task_service import JobResult
 
 H200 = "NVIDIA H200"  # base model H200 is rental-eligible by default
@@ -117,35 +115,6 @@ def test_enforced_drops_rental_eligibility(monkeypatch):
     # Assert — excluded from the rental pool, no mining either (active but no incentive)
     assert result.eligible_for_rental_share is False
     assert result.mining_score == 0
-
-
-def test_a_node_whose_filler_run_volume_reads_as_free_disk_still_clears_the_gate():
-    # DAH-5192: the scrape reports the filler run volume as free disk. The gate reads TOTAL disk,
-    # which that move leaves alone, so the node stays on the side of the gate it was on.
-    # Arrange — 8 x 141 GB = 1128 GB VRAM needs 1692 GB; 2000 GB disk with a 1561 GB run volume
-    scrape_source = Path(__file__).resolve().parents[1] / "src" / "miner_jobs" / "machine_scrape.py"
-    release_filler_cache = build_scrape_namespace(scrape_source, {"release_filler_cache"}, {})[
-        "release_filler_cache"
-    ]
-    hard_disk = {
-        "hard_disk_total": 2000 * KB_PER_GB,
-        "hard_disk_used": 1800 * KB_PER_GB,
-        "hard_disk_free": 200 * KB_PER_GB,
-        "hard_disk_utilization": 90.0,
-        "filler_released_kb": 1561 * KB_PER_GB,
-    }
-
-    # Act
-    release_filler_cache(hard_disk)
-    spec = {
-        "gpu": {"details": [{"capacity": 141.0 * MB_PER_GB} for _ in range(8)]},
-        "hard_disk": {"total": hard_disk["hard_disk_total"], "free": hard_disk["hard_disk_free"]},
-    }
-
-    # Assert
-    assert hard_disk["hard_disk_free"] == 1761 * KB_PER_GB
-    assert hard_disk["hard_disk_total"] == 2000 * KB_PER_GB
-    assert rental_limits.insufficient_disk(_make_job(spec=spec)) is None
 
 
 def test_an_unknown_containerd_root_fails_the_gate_closed():

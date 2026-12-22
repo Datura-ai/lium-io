@@ -51,8 +51,6 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
 "test/**" = ["D", "F403", "F405"]
-# vendored NVML bindings: `from ctypes import *` is how the upstream pynvml module is written
-"neurons/validators/src/miner_jobs/machine_scrape.py" = ["F403", "F405"]
 # the dial helper modules open connections for everyone else (see banned-api below)
 "neurons/validators/src/services/node_host.py" = ["TID251"]
 "neurons/miners/src/services/node_address.py" = ["TID251"]

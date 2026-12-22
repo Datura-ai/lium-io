@@ -151,8 +151,6 @@ def validator_with_mocks(incentive_redis_service, mock_subtensor_client, mock_se
     validator.incentive = settings.incentive
     validator.redis_service = incentive_redis_service
     validator.subtensor_client = mock_subtensor_client
-    validator.file_encrypt_service = MagicMock()
-    validator.file_encrypt_service.prepare_cycle_job_files = MagicMock(return_value={})
     validator.miner_service = MagicMock()
     validator.snapshot_backup = AsyncMock()
     validator.rollout = WaveRollout(
@@ -163,9 +161,7 @@ def validator_with_mocks(incentive_redis_service, mock_subtensor_client, mock_se
     validator.miner_service.spec_publisher.publish_machine_specs = AsyncMock()
     validator.miner_service.publish_new_executors_at_pass = AsyncMock()
     validator.miner_service.publish_unreachable_early = AsyncMock()
-    # sync() asks the express lane (built in initiate_services) which job-file directories to keep
     validator.express_lane = MagicMock()
-    validator.express_lane.directories_in_use = MagicMock(return_value=())
     validator.backend_client = MagicMock()
     validator.backend_client.get_all_rented_executors = AsyncMock(return_value=[])
     validator.settlement = SettlementService(

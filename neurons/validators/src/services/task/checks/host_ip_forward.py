@@ -26,7 +26,7 @@ from ..runner import NO_EXIT_STATUS
 
 READ_TIMEOUT_SECONDS = 15
 # The executor container has its own network namespace, whose ip_forward is a copy taken at its start; rental pods are
-# routed by the host's namespace, so the read runs there (as machine_scrape's egress trace does). No container fallback.
+# routed by the host's namespace, so the read runs there (as the scrape's egress trace does). No container fallback.
 READ_COMMAND = "nsenter -t 1 -n cat /proc/sys/net/ipv4/ip_forward"
 
 

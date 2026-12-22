@@ -1,12 +1,7 @@
 from __future__ import annotations
 
-import ast
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock
 
 import redis.exceptions
@@ -42,94 +37,6 @@ def scoring_rates(
         miner_pool_ratio=miner_pool_ratio,
         referral_weights=referral_weights or {},
     )
-
-
-def _definition_name(node: ast.stmt) -> str:
-    if isinstance(node, ast.FunctionDef | ast.ClassDef):
-        return node.name
-    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-        return node.targets[0].id
-    return ""
-
-
-@lru_cache(maxsize=2)
-def _parse_scrape_source(source: str) -> ast.Module:
-    return ast.parse(source)
-
-
-def build_scrape_namespace(
-    source_path: Path, helper_names: set[str], seed_namespace: dict[str, Any]
-) -> dict[str, Any]:
-    # the named top-level definitions of a standalone script, executed in a namespace of their own
-    tree = _parse_scrape_source(source_path.read_text())
-    kept_definitions = [node for node in tree.body if _definition_name(node) in helper_names]
-    assert {_definition_name(node) for node in kept_definitions} == helper_names, (
-        f"{source_path.name} no longer defines all of {sorted(helper_names)} at module level"
-    )
-
-    namespace = dict(seed_namespace)
-    kept_module = ast.Module(body=kept_definitions, type_ignores=[])
-    exec(compile(kept_module, source_path.stem, "exec"), namespace)
-    return namespace
-
-
-def dict_literal_keys(module: ast.Module, dict_name: str) -> list[str]:
-    """Keys of the single dict literal assigned to `dict_name`, in source order."""
-    for node in ast.walk(module):
-        if (
-            isinstance(node, ast.Assign)
-            and getattr(node.targets[0], "id", "") == dict_name
-            and isinstance(node.value, ast.Dict)
-        ):
-            return [key.value for key in node.value.keys]
-    raise AssertionError(f"{dict_name} dict literal not found")
-
-
-# Every Fernet token is base64url of a 0x80 version byte, so all of them start with "gAAAAA" —
-# and MachineSpecScrapeCheck only tries to decrypt the stdout lines shaped like that.
-FERNET_TOKEN = "gAAAAABscrape-payload"
-
-
-@dataclass(frozen=True)
-class SFTPPutCall:
-    local_path: str
-    remote_path: str
-    recurse: bool
-
-
-class DummySFTPClient:
-    """Mock SFTP client that simulates file upload."""
-
-    def __init__(self, *, should_raise: bool = False, error_message: str = ""):
-        self.should_raise = should_raise
-        self.error_message = error_message
-        self.put_called_with: SFTPPutCall | None = None
-        self.put_call_count = 0
-
-    async def put(self, local_path: str, remote_path: str, recurse: bool = False) -> None:
-        self.put_call_count += 1
-        self.put_called_with = SFTPPutCall(local_path, remote_path, recurse)
-        if self.should_raise:
-            raise RuntimeError(self.error_message)
-
-
-class DummySSHClient:
-    """Mock SSH client that provides SFTP access."""
-
-    def __init__(self, *, sftp_should_raise: bool = False, sftp_error: str = ""):
-        self.sftp_client = DummySFTPClient(
-            should_raise=sftp_should_raise,
-            error_message=sftp_error,
-        )
-
-    def start_sftp_client(self):
-        return self
-
-    async def __aenter__(self):
-        return self.sftp_client
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        pass
 
 
 class DummyScoreCalc:
@@ -331,9 +238,7 @@ def default_executor() -> ExecutorSSHInfo:
 def build_context_config(**overrides) -> ContextConfig:
     base = dict(
         compute_rest_app_url="http://validator",
-        machine_scrape_filename="scrape.sh",
         machine_scrape_timeout=300,
-        obfuscation_keys={},
         default_docker_image_digests={},
         validator_keypair=None,
         max_gpu_count=None,
@@ -411,7 +316,6 @@ def make_context(
         runner=None,
         verified={},
         settings={},
-        encrypt_key=None,
         default_extra={},
         services=services_obj,
         config=config_obj,

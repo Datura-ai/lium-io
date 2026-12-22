@@ -252,7 +252,7 @@ class DindVerifier:
             if result.exit_status != 0:
                 error_msg = result.stderr.strip() if result.stderr and isinstance(result.stderr, str) else "unknown error"
                 # carried whether or not the probe asked for sysbox-runc: the executor's own sysbox
-                # self-report (machine_scrape.check_sysbox_gpu_compatibility) runs the same hook on the
+                # self-report (the scrape's sysbox GPU test) runs the same hook on the
                 # same host, so a refusal without sysbox-runc has the same cause
                 cause = diagnose_docker_run_error(error_msg)
                 cause_code = cause.code if cause else None

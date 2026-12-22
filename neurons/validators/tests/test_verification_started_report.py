@@ -461,7 +461,6 @@ async def test_create_task_no_longer_reports_per_executor(monkeypatch):
             keypair=SimpleNamespace(ss58_address="5Val"),
             private_key="enc",
             public_key="pub",
-            encrypted_files=MagicMock(),
             rented_data=MagicMock(),
             default_docker_image_digests={},
         )

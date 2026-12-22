@@ -573,7 +573,7 @@ async def test_ema_converges_on_the_capacity_over_repeated_samples(context_facto
 async def test_scrape_network_block_is_empty_and_only_verifyx_keys_leave_the_check(
     context_factory,
 ):
-    """`machine_scrape.py` sends `network: {}` since this PR (no Ookla `download_speed` /
+    """The scrape sends `network: {}` since this PR (no Ookla `download_speed` /
     `upload_speed`, no scrape `ema_*`), so after the check the block holds the four VerifyX keys
     and nothing the platform chain's `ema_download_speed` / `download_speed` rungs could read."""
     verification = _judge(_probe_payload())
