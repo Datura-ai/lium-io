@@ -17,7 +17,6 @@ from redis.exceptions import NoPermissionError
 
 from core.validator import MINER_SCORES_KEY
 from services.telemetry_registry import (
-    LATEST_REPORT_TTL_SECONDS,
     READER,
     REGISTRY,
     REGISTRY_TTL_SECONDS,
@@ -193,9 +192,9 @@ async def test_receiver_saves_the_latest_report_and_cannot_touch_other_keys(redi
 
         latest = await validator.get_latest_report(executor)
         assert latest.measured_at_ms == 2 and latest.observation.ram_available_bytes == 2048
-        assert 0 < await writer.ttl(latest_report_key(executor)) <= LATEST_REPORT_TTL_SECONDS
-        assert "1 verified telemetry keys, 0 executors have a fresh report" in caplog.text
-        assert "1 verified telemetry keys, 1 executors have a fresh report" in caplog.text
+        assert 85 < await writer.ttl(latest_report_key(executor)) <= 90
+        assert "0 of 1 verified executors have a fresh report" in caplog.text
+        assert "1 of 1 verified executors have a fresh report" in caplog.text
         for forbidden in (REGISTRY, "another-key"):
             with pytest.raises(NoPermissionError):
                 await reader.set(forbidden, "value")

@@ -109,13 +109,13 @@ class TelemetryRegistry:
                         pipe.hset(REGISTRY, mapping=bindings)
                         pipe.expire(REGISTRY, REGISTRY_TTL_SECONDS)
                     await pipe.execute()
-                executors = [binding.split(" ", 1)[0] for binding in bindings.values()]
-                reporting = await self.redis.exists(*map(latest_report_key, executors)) if executors else 0
-            logger.info(
-                "Published %d verified telemetry keys, %d executors have a fresh report", len(bindings), reporting
-            )
+                logger.info("Published %d verified telemetry keys", len(bindings))
+                if bindings:
+                    executors = [binding.split(" ", 1)[0] for binding in bindings.values()]
+                    reporting = await self.redis.exists(*map(latest_report_key, executors))
+                    logger.info("%d of %d verified executors have a fresh report", reporting, len(executors))
         except Exception as error:
-            logger.error("Could not publish telemetry registry (%s)", type(error).__name__)
+            logger.error("Telemetry registry update failed (%s)", type(error).__name__)
 
     async def lookup(self, fingerprint: str) -> VerifiedHost | None:
         # The request supplies only a fingerprint. The validator supplies both identity and key.
