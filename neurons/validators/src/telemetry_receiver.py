@@ -87,12 +87,14 @@ def create_registered_app() -> FastAPI:
         finally:
             await redis.aclose()
 
-    return receiver(TelemetryRegistry(redis).lookup, min_interval=25, lifespan=lifespan)
+    registry = TelemetryRegistry(redis)
+    return receiver(registry.lookup, min_interval=25, save=registry.save_latest_report, lifespan=lifespan)
 
 
 def receiver(
     lookup: Callable[[str], Awaitable[VerifiedHost | None]],
     min_interval: float,
+    save: Callable[[UUID, bytes], Awaitable[None]] | None = None,
     lifespan=None,
 ) -> FastAPI:
     # One worker owns admission state. Only LOGGED_READINGS of an accepted report are kept, in the log.
@@ -132,6 +134,7 @@ def receiver(
         verified = False
         measured = None
         report = None
+        saved = False
 
         def finish(status: int) -> Response:
             accepted = status == 204
@@ -145,6 +148,7 @@ def receiver(
                     "received_ms": time.time_ns() // 1_000_000,
                     "measured_ms": measured,
                     "bytes": len(raw),
+                    "saved": saved,
                     "processing_ms": round((time.monotonic() - start) * 1000, 2),
                     "readings": report.observation.model_dump(mode="json", include=LOGGED_READINGS)
                     if accepted
@@ -196,6 +200,15 @@ def receiver(
         now = time.time_ns() // 1_000_000
         if not now - 90_000 < measured <= now + 5000:
             return finish(422)
-        return finish(record_report(executor, fingerprint, measured))
+        status = record_report(executor, fingerprint, measured)
+        if status == 204 and save:
+            # the report is accepted and logged even when Redis cannot keep it: the next one is 30 s away
+            try:
+                async with asyncio.timeout(1):
+                    await save(executor, bytes(raw))
+                saved = True
+            except (RedisError, TimeoutError):
+                pass
+        return finish(status)
 
     return app

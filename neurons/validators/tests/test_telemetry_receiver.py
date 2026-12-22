@@ -324,6 +324,34 @@ def test_same_measurement_stays_rejected_after_reregistration(registered_receive
     assert submit(client, key, measured + 1) == 204
 
 
+def test_accepted_report_is_saved_for_its_executor(registered_receiver, caplog):
+    client, redis = registered_receiver
+    key = Ed25519PrivateKey.generate()
+    executor = uuid4()
+    redis.hget.return_value = binding(executor, key)
+    measured = time.time_ns() // 1_000_000
+
+    assert submit(client, key, measured) == 204
+    assert submit(client, key, measured) == 409
+
+    redis.set.assert_awaited_once()
+    name, body = redis.set.await_args.args
+    assert name == f"telemetry:latest:{executor}" and json.loads(body)["measured_at_ms"] == measured
+    assert [request["saved"] for request in logged_requests(caplog)] == [True, False]
+
+
+def test_report_is_accepted_when_redis_cannot_save_it(registered_receiver, caplog):
+    client, redis = registered_receiver
+    key = Ed25519PrivateKey.generate()
+    redis.hget.return_value = binding(uuid4(), key)
+    redis.set.side_effect = RedisConnectionError()
+
+    assert submit(client, key, time.time_ns() // 1_000_000) == 204
+
+    (accepted,) = logged_requests(caplog)
+    assert accepted["saved"] is False and accepted["readings"]["ram_available_bytes"] == 2048
+
+
 def test_registry_outage_and_mismatched_binding_fail_closed(registered_receiver):
     client, redis = registered_receiver
     now = time.time_ns() // 1_000_000

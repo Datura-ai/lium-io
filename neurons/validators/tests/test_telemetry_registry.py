@@ -1,4 +1,5 @@
 import json
+import logging
 import shutil
 import subprocess
 import time
@@ -16,10 +17,12 @@ from redis.exceptions import NoPermissionError
 
 from core.validator import MINER_SCORES_KEY
 from services.telemetry_registry import (
+    LATEST_REPORT_TTL_SECONDS,
     READER,
     REGISTRY,
     REGISTRY_TTL_SECONDS,
     TelemetryRegistry,
+    latest_report_key,
     verified_bindings,
 )
 from tests.test_incentive_flow import _run_sync_with_jobs
@@ -158,6 +161,46 @@ async def test_rotation_removal_and_scoped_reader_on_real_redis(redis_socket):
         assert await resolver.lookup(key_id(replacement)) == (executor, replacement)
         await registry.publish({}, TEST_ACL_HASH)
         assert await resolver.lookup(key_id(replacement)) is None
+
+
+def report(measured_at_ms):
+    observation = json.loads(
+        (Path(__file__).resolve().parents[3] / "datura/tests/telemetry.json").read_text()
+    )
+    return json.dumps(
+        dict(version=1, measured_at_ms=measured_at_ms, collection_ms=1000, observation=observation)
+    ).encode()
+
+
+@pytest.mark.asyncio
+async def test_receiver_saves_the_latest_report_and_cannot_touch_other_keys(redis_socket, caplog):
+    key = Ed25519PrivateKey.generate().public_key()
+    executor = uuid4()
+    caplog.set_level(logging.INFO, logger="services.telemetry_registry")
+    async with (
+        Redis(unix_socket_path=redis_socket) as writer,
+        Redis(unix_socket_path=redis_socket, username=READER, password="test") as reader,
+    ):
+        validator = TelemetryRegistry(writer)
+        receiver = TelemetryRegistry(reader)
+        wave = {"miner": [checked_node(key, executor=executor)]}
+        await validator.publish(wave, TEST_ACL_HASH)
+        assert await validator.get_latest_report(executor) is None
+
+        await receiver.save_latest_report(executor, report(1))
+        await receiver.save_latest_report(executor, report(2))
+        await validator.publish(wave, TEST_ACL_HASH)
+
+        latest = await validator.get_latest_report(executor)
+        assert latest.measured_at_ms == 2 and latest.observation.ram_available_bytes == 2048
+        assert 0 < await writer.ttl(latest_report_key(executor)) <= LATEST_REPORT_TTL_SECONDS
+        assert "1 verified telemetry keys, 0 executors have a fresh report" in caplog.text
+        assert "1 verified telemetry keys, 1 executors have a fresh report" in caplog.text
+        for forbidden in (REGISTRY, "another-key"):
+            with pytest.raises(NoPermissionError):
+                await reader.set(forbidden, "value")
+        with pytest.raises(NoPermissionError):
+            await receiver.get_latest_report(executor)
 
 
 @pytest.mark.asyncio
