@@ -18,6 +18,7 @@ from neurons.validators.src.services.task.checks.capability import (
     CapabilityCheck,
     CapabilityMeasurement,
 )
+from neurons.validators.src.services.task.checks.machine_spec_scrape import MachineSpecScrapeCheck
 from neurons.validators.src.services.task.checks.port_connectivity import (
     PortConnectivityCheck,
     PortsMeasurement,
@@ -25,8 +26,12 @@ from neurons.validators.src.services.task.checks.port_connectivity import (
 from neurons.validators.src.services.task.checks.port_count import PortCountCheck
 from neurons.validators.src.services.task.checks.verifyx import VerifyXCheck
 from neurons.validators.src.services.task.invalidation import InvalidationReason
-from neurons.validators.src.services.task.messages import CheckScheduleMessages
-from neurons.validators.src.services.task.pipeline import ParallelStage, Pipeline
+from neurons.validators.src.services.task.messages import (
+    CheckScheduleMessages,
+    MachineSpecMessages,
+    render_message,
+)
+from neurons.validators.src.services.task.pipeline import CheckResult, ParallelStage, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from core.config import settings
@@ -66,7 +71,26 @@ def ports(store):
     return Pipeline([PortConnectivityCheck(), PortCountCheck()], AsyncMock(), check_runner=CheckRunner(store))
 
 
+async def scrape_node(runner, ctx, passed=True):
+    # the scrape of a new cycle: starts on a context without node data and returns the data ctx carries
+    scrape = MachineSpecScrapeCheck()
+    template = MachineSpecMessages.SCRAPE_OK if passed else MachineSpecMessages.SCRAPE_TIMEOUT
+    scrape.run = AsyncMock(return_value=CheckResult(
+        passed=passed,
+        event=render_message(template, ctx=ctx, check_id=scrape.check_id),
+        updates={"state": ctx.state} if passed else {},
+    ))
+    not_scraped_yet = replace(ctx.state, specs={}, gpu_uuids=None)
+    await runner.run(scrape, ctx.model_copy(update={"state": not_scraped_yet}))
+
+
+async def run_check_in_new_cycle(runner, check, ctx):
+    await scrape_node(runner, ctx)
+    return await runner.run(check, ctx)
+
+
 async def run_pipeline(pipeline, ctx):
+    await scrape_node(pipeline.check_runner, ctx)
     return await pipeline.run(ctx)
 
 
@@ -162,10 +186,10 @@ async def test_verifyx_skip_would_publish_the_ema_the_backend_holds(caplog):
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context(lambda uuid: {uuid: NetworkEMA(ema_verifyx_download_speed=900, ema_verifyx_upload_speed=50)})
-    await runner.run(VerifyXCheck(), ctx)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), ctx)
 
     reused_updates = VerifyXCheck().updates_from_measurement(ctx, None)
-    await runner.run(VerifyXCheck(), ctx)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), ctx)
 
     assert reused_updates["state"].specs["network"]["ema_verifyx_download_speed"] == 900
     assert reused_updates["state"].specs["gpu"] == {"count": 2}
@@ -178,9 +202,9 @@ async def test_verifyx_runs_live_while_the_backend_holds_no_ema(caplog):
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context(lambda uuid: {})
-    await runner.run(VerifyXCheck(), ctx)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), ctx)
 
-    await runner.run(VerifyXCheck(), ctx)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), ctx)
 
     assert decisions(caplog)[-1]["action"] == Action.RUN
     assert decisions(caplog)[-1]["reason"] == InvalidationReason.NO_SAVED_DOWNLOAD_SPEED
@@ -199,10 +223,10 @@ async def test_verifyx_runs_live_once_the_node_reports_other_gpus_and_then_skips
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context_with_saved_speed()
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
 
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-b"))
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-b"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-b"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-b"))
 
     assert [line["reason"] for line in decisions(caplog)] == [
         Reason.NOTHING_TO_REUSE, InvalidationReason.GPUS_CHANGED, Reason.FRESH_SUCCESS,
@@ -214,36 +238,35 @@ async def test_a_card_read_twice_or_in_another_order_is_no_change_of_gpus(caplog
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context_with_saved_speed()
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a,GPU-b"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a,GPU-b"))
 
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-b,GPU-a,GPU-a"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-b,GPU-a,GPU-a"))
 
     assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
 
 
 @pytest.mark.asyncio
-async def test_a_change_seen_at_any_check_voids_the_measurement(caplog):
+async def test_a_change_seen_by_a_cycle_that_stopped_after_the_scrape_voids_the_measurement(caplog):
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context_with_saved_speed()
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
-    await runner.run(PortCountCheck(), with_gpus(ctx, "GPU-b"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+    await scrape_node(runner, with_gpus(ctx, "GPU-b"))
 
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
 
     assert decisions(caplog)[-1]["reason"] == InvalidationReason.GPUS_CHANGED
 
 
 @pytest.mark.asyncio
-async def test_a_check_before_the_scrape_is_no_change_of_the_node(caplog):
+async def test_a_failed_scrape_is_no_change_of_the_node(caplog):
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context_with_saved_speed()
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
-    not_scraped_yet = ctx.model_copy(update={"state": replace(ctx.state, specs={}, gpu_uuids=None)})
-    await runner.run(PortCountCheck(), not_scraped_yet)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+    await scrape_node(runner, ctx, passed=False)
 
-    await runner.run(VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
 
     assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
 
@@ -658,10 +681,11 @@ async def test_ports_run_live_while_the_scrape_sees_sysbox_down(context, caplog)
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = context()
-    await runner.run(PortConnectivityCheck(), ctx)
+    await run_check_in_new_cycle(runner, PortConnectivityCheck(), ctx)
     specs = {**ctx.state.specs, "sysbox_runtime_scrape_error": "sysbox-fs is not running"}
+    sysbox_down = ctx.model_copy(update={"state": replace(ctx.state, specs=specs)})
 
-    await runner.run(PortConnectivityCheck(), ctx.model_copy(update={"state": replace(ctx.state, specs=specs)}))
+    await run_check_in_new_cycle(runner, PortConnectivityCheck(), sysbox_down)
 
     assert decisions(caplog)[-1]["reason"] == InvalidationReason.SYSBOX_DOWN
 

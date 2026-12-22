@@ -20,6 +20,7 @@ from .check_schedule import (
     SnapshotStore,
 )
 from .checks.gpu_fingerprint import split_uuids
+from .checks.machine_spec_scrape import MachineSpecScrapeCheck
 from .checks.port_connectivity import PortConnectivityCheck, scrape_measured_sysbox_down
 from .checks.verifyx import stored_network_ema
 from .invalidation import CycleFacts, InvalidationReason, NodeState, invalidation_reason, updated_node_state
@@ -69,8 +70,11 @@ class CheckRunner:
         self.log = StructuredLogger(logger)
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
-        # before every check, not only the scheduled ones: the state is the node's, not a check's
-        self._remember_node_state(check, ctx)
+        if isinstance(check, MachineSpecScrapeCheck):
+            scraped = await check.run(ctx)
+            if scraped.passed:
+                self._remember_node_state(ctx.model_copy(update=scraped.updates))
+            return scraped
         if not isinstance(check, ScheduledCheck):
             return await check.run(ctx)
 
@@ -108,16 +112,15 @@ class CheckRunner:
         self._log(ctx, check_id, decision, passed=actual.passed, measured=actual.measurement is not None)
         return actual
 
-    def _remember_node_state(self, check: Check, ctx: Context) -> None:
-        if not ctx.state.specs:
-            return  # the scrape has not read the node yet
+    def _remember_node_state(self, ctx: Context) -> None:
+        # once a cycle, on the context the scrape has just filled; no later check changes it
         node_key = _node_key(ctx)
         try:
             last_seen = self.store.node_states.get(node_key)
             self.store.node_states[node_key] = _node_state_seen_now(ctx, last_seen, time.time())
         except Exception as exc:  # the schedule's own code never fails the live check
             self.store.node_states.pop(node_key, None)
-            self._log_failure(ctx, check.check_id, "remember_node_state", exc)
+            self._log_failure(ctx, MachineSpecScrapeCheck.check_id, "remember_node_state", exc)
 
     def _invalidation_reason(
         self, check: ScheduledCheck, ctx: Context, saved: Snapshot
