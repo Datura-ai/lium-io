@@ -308,7 +308,7 @@ async def test_a_write_cut_by_the_task_end_is_retried_within_the_hour_not_the_da
 async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_short_write(caplog):
     # F-2174's shape: the 256 MiB write reads ~3 GB/s, the drive then holds ~90 MB/s once its cache is full
     gib = 1024**3
-    sustained = f"lium_disk_sustained bytes={4 * gib} start=10.00 mid=25.00 mid_bytes={int(2.65 * gib)} end=40.00 rc=124\n"
+    sustained = f"lium_disk_sustained bytes={4 * gib} start=10.00 end=40.00 rc=124 mid=25.00 mid_bytes={int(2.65 * gib)}\n"
     with flags() as clock, caplog.at_level("INFO"):
         ctx, runner, _ = make_ctx(clock, IDLE, write(2982) + sustained)
         res = await IdleDiskWriteCheck().run(ctx)
@@ -324,13 +324,13 @@ async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_
     [
         ("", "no_output"),
         ("lium_disk_sustained skipped=low_space\n", "low_space"),
-        ("lium_disk_sustained bytes=0 start=1 mid=16 mid_bytes=0 end=16 rc=1\n", "direct_refused"),
+        ("lium_disk_sustained bytes=0 start=1 end=1 rc=1 \n", "direct_refused"),
     ],
 )
 def test_an_unmeasured_sustained_write_logs_why(line, error):
     assert module.parse_sustained(line) == {"sustained_error": error}
 
 
-def test_a_write_done_before_the_half_way_sample_has_no_tail():
-    got = module.parse_sustained("lium_disk_sustained bytes=1000000000 start=0 mid=15 mid_bytes=1000000000 end=15 rc=0\n")
-    assert got["sustained_tail_mb_per_s"] is None and got["sustained_mb_per_s"] == pytest.approx(66.7, rel=0.01)
+def test_a_write_done_before_the_half_way_sample_logs_its_own_speed_and_no_tail():
+    got = module.parse_sustained("lium_disk_sustained bytes=3000000000 start=0 end=2 rc=0 \n")
+    assert got["sustained_tail_mb_per_s"] is None and got["sustained_mb_per_s"] == pytest.approx(1500, rel=0.01)

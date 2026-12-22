@@ -39,13 +39,13 @@ SUSTAINED_MARKER = "lium_disk_sustained"
 # shortcut: O_DIRECT only (a buffered write's size grows at page-cache speed), so a filesystem that refuses it logs
 # direct_refused; add a dsync fallback if those nodes turn out to matter
 _SUSTAINED_SCRIPT = (
-    "f=/root/lium_sus; rm -f $f; a=$(df -Pk /root | awk 'NR==2{print $4}'); c=$(( ${a:-0} / 4096 )); "
+    "f=/root/lium_sus; h=/tmp/lium_sus_half; rm -f $f $h; a=$(df -Pk /root | awk 'NR==2{print $4}'); c=$(( ${a:-0} / 4096 )); "
     f"[ $c -gt {SUSTAINED_MAX_MIB} ] && c={SUSTAINED_MAX_MIB}; "
     f'if [ $c -lt {SUSTAINED_MIN_MIB} ]; then echo "{SUSTAINED_MARKER} skipped=low_space"; else '
-    f"s=$(up); timeout {SUSTAINED_SECONDS} dd if=/dev/zero of=$f bs=1M count=$c oflag=direct 2>/dev/null & p=$!; "
-    f"sleep {SUSTAINED_SECONDS // 2}; m=$(up); h=$(stat -c %s $f 2>/dev/null || echo 0); "
-    "wait $p; rc=$?; e=$(up); n=$(stat -c %s $f 2>/dev/null || echo 0); rm -f $f; "
-    f'echo "{SUSTAINED_MARKER} bytes=$n start=$s mid=$m mid_bytes=$h end=$e rc=$rc"; fi; '
+    f'(sleep {SUSTAINED_SECONDS // 2}; echo "mid=$(up) mid_bytes=$(stat -c %s $f)" >$h) & p=$!; '
+    f"s=$(up); timeout {SUSTAINED_SECONDS} dd if=/dev/zero of=$f bs=1M count=$c oflag=direct 2>/dev/null; "
+    "rc=$?; e=$(up); kill $p 2>/dev/null; n=$(stat -c %s $f 2>/dev/null || echo 0); "
+    f'echo "{SUSTAINED_MARKER} bytes=$n start=$s end=$e rc=$rc $(cat $h 2>/dev/null)"; rm -f $f $h; fi; '
 )
 # container start, the O_DIRECT write, the buffered retry and the sustained write
 WRITE_TIMEOUT_SECONDS = 2 * DISK_TIMEOUT_SECONDS + SUSTAINED_SECONDS + 45
@@ -215,8 +215,10 @@ def parse_sustained(stdout: str) -> dict:
     if "skipped" in t:
         return {"sustained_error": t["skipped"]}
     try:
-        n, h, rc = int(t["bytes"]), int(t["mid_bytes"]), int(t["rc"])
-        start, mid, end = float(t["start"]), float(t["mid"]), float(t["end"])
+        n, rc = int(t["bytes"]), int(t["rc"])
+        start, end = float(t["start"]), float(t["end"])
+        # a write that ended before the half-way sample prints no mid
+        h, mid = int(t.get("mid_bytes", n)), float(t.get("mid", end))
     except (KeyError, ValueError):
         return {"sustained_error": "no_output"}
     if rc not in (0, 124, 137, 143) or n == 0:
