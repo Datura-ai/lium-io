@@ -13,6 +13,7 @@ import json
 import logging
 import math
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from core.config import settings
@@ -80,6 +81,7 @@ def _node(uuid: str, **overrides) -> JobResult:
         has_lium_filler=True,
     )
     fields.update(overrides)
+    fields.setdefault("has_earning_lium_filler", fields["has_lium_filler"])
     return JobResult(**fields)
 
 
@@ -859,6 +861,76 @@ def test_a_secure_node_with_no_default_job_on_it_gets_no_floor():
     assert with_job.floor_top_up_rate > 0
     assert not without_job.floor_top_up_rate
     assert incentive._unbucketed_rental_cost == pytest.approx(8 * with_job.floor_top_up_rate)
+
+
+def test_a_default_job_that_has_not_earned_yet_gives_no_floor():
+    average = 2 * HOURLY_RATE
+    earning, warming_up = (
+        _node(f"secure-{i}", has_earning_lium_filler=has_earned, filler_revenue_per_gpu_hour=average)
+        for i, has_earned in enumerate((True, False))
+    )
+    warming_up_spot = _spot(has_earning_lium_filler=False, filler_revenue_per_gpu_hour=average)
+
+    _run([earning, warming_up, warming_up_spot])
+
+    assert earning.floor_top_up_rate > 0
+    assert not warming_up.floor_top_up_rate
+    assert warming_up.effective_rate == earning.effective_rate > 0
+    # Spot pay does not read the flag
+    assert warming_up_spot.effective_rate > 0
+
+
+def test_a_flex_node_loses_only_the_floor_of_its_secure_half_before_its_job_earns():
+    averages: dict = {
+        "filler_revenue_per_gpu_hour": 2 * HOURLY_RATE,
+        "filler_revenue_per_gpu_hour_at_spot_sample": 2 * HOURLY_RATE,
+    }
+    earning, warming_up = (
+        _node(f"flex-{i}", is_flex=True, has_earning_lium_filler=has_earned, **averages)
+        for i, has_earned in enumerate((True, False))
+    )
+
+    _run([earning, warming_up])
+
+    assert warming_up.flex_secure_half_rate == warming_up.effective_rate < earning.flex_secure_half_rate
+    assert warming_up.flex_spot_half_rate == earning.flex_spot_half_rate > 0
+
+
+@pytest.mark.parametrize(
+    "is_earning_by_filler, expected",
+    [
+        ([True], True),
+        ([False], False),
+        ([False, True], True),
+        ([None], True),
+        ([False, None], True),
+        ([], True),
+    ],
+    ids=["earning", "not-yet", "one-of-two", "unknown", "one-unknown", "an-older-backend"],
+)
+def test_a_node_has_an_earning_filler_unless_the_backend_says_none_earned(is_earning_by_filler, expected):
+    data = RentedExecutorsResponse.model_validate(
+        {
+            "executors": {},
+            "all_filler_containers_by_executor": {_EXECUTOR_ID: ["filler_run-1"]},
+            "fillers_by_executor": {
+                _EXECUTOR_ID: [
+                    {"filler_id": str(uuid4()), "container_name": "filler_run-1", "is_earning": is_earning}
+                    for is_earning in is_earning_by_filler
+                ]
+            },
+        }
+    )
+
+    flags = rental_pay_flags(data, _EXECUTOR_ID)
+
+    assert (flags["has_lium_filler"], flags["has_earning_lium_filler"]) == (True, expected)
+
+
+def test_a_node_without_a_filler_has_no_earning_filler():
+    data = RentedExecutorsResponse(executors={})
+
+    assert rental_pay_flags(data, _EXECUTOR_ID)["has_earning_lium_filler"] is False
 
 
 def test_floor_lifts_the_free_remainder_of_a_partially_rented_split_node(

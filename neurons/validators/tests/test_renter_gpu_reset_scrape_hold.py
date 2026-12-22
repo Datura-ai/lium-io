@@ -418,6 +418,7 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     held.is_spot = held.is_on_spot_pay_list = held.provider_discord_connected = False
     held.is_provider_email_held = held.is_new_rentals_paused = held.is_flex = True
     held.default_job_owner, held.has_lium_filler = "lium", True
+    held.has_earning_lium_filler = True
     job_results = {"5Miner": [held]}
     rented_data = _rented_executors(
         "node-1",
@@ -436,6 +437,7 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     assert carried.is_flex is True
     assert carried.is_provider_banned is True
     assert (carried.is_new_rentals_paused, carried.default_job_owner, carried.has_lium_filler) == (True, "lium", True)
+    assert carried.has_earning_lium_filler is True
     # this cycle's filler average for the carried configuration (8x H100), not the held scrape's
     assert carried.filler_revenue_per_gpu_hour == 2.5
     assert carried.filler_revenue_usd_per_hour == 2.5 * 10_000 / 24

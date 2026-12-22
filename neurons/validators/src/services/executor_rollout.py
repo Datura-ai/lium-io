@@ -812,6 +812,7 @@ _FRESH_PAY_FIELDS = (
     "is_filler_low_output",
     "default_job_owner",
     "has_lium_filler",
+    "has_earning_lium_filler",
 )
 
 
