@@ -14761,6 +14761,9 @@ class DockerService:
                     image_layers=image_facts.layers,
                     image_size_bytes=image_facts.size_bytes,
                 )
+                # the mark is about the container this one replaced (DAH-8642); no earlier: a create that fails puts that
+                # one back, still stopped by us
+                await self._clear_stopped_by_recovery(payload.pod_id)
                 # Last, so nothing can fail after it: the pod is usable, the reply goes now, and
                 # the steps after it take over this create's sessions and close them.
                 edit_swap.replacement_is_up = True
