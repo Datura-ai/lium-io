@@ -462,7 +462,7 @@ def test_a_refused_reanchor_keeps_stored_restrictions() -> None:
     assert run_availability_errors(False, [event]) is None
 
 
-def test_a_refused_reanchor_withholds_a_completion_finding() -> None:
+def test_a_refused_reanchor_sends_the_finding_it_confirmed() -> None:
     missing = build_availability_event(
         code=AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
         reach_source=ReachSource.VALIDATOR,
@@ -476,11 +476,11 @@ def test_a_refused_reanchor_withholds_a_completion_finding() -> None:
 
     errors = run_availability_errors(False, [missing, refused])
 
-    assert errors is None
+    assert [e["reason_code"] for e in errors] == ["RENTAL_EGRESS_RULES_MISSING"]
 
 
 @pytest.mark.asyncio
-async def test_a_refused_reanchor_withholds_the_gpu_loss_wait() -> None:
+async def test_a_refused_reanchor_sends_the_gpu_loss_wait() -> None:
     from services.task.messages import GpuLossHoldMessages
 
     events = [
@@ -490,16 +490,16 @@ async def test_a_refused_reanchor_withholds_the_gpu_loss_wait() -> None:
 
     result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
 
-    assert result.availability_errors is None
+    assert [e["reason_code"] for e in result.availability_errors] == ["GPU_LOST"]
     assert result.failure_reason_code == "GPU_REANCHOR_REFUSED"
     assert result.reached_the_node is True
 
 
-def test_the_backend_does_not_merge_a_refused_reanchor() -> None:
+def test_the_backend_merges_a_refused_reanchor() -> None:
     result = _result(None)
     result.validation_event = _event("gpu.validate.attestation_identity", "GPU_REANCHOR_REFUSED", "warning")
 
-    assert not is_partial_report(result)
+    assert is_partial_report(result)
 
 
 def test_a_run_stopped_on_an_unread_pod_with_no_errors_sends_none_so_stored_restrictions_stay() -> None:

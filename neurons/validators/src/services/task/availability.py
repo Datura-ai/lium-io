@@ -14,7 +14,6 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
-from services.task.messages import GpuAttestationIdentityMessages
 from services.task.models import AVAILABILITY_CATEGORY, JobResult, ValidationEvent, build_msg
 
 
@@ -518,11 +517,13 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
 # neither lists an unproven node nor hides a proven one)
 # (GPU_FOREIGN_PROCESS: the GPU usage check is fatal and runs before the later checks re-read the stored holds)
 # (GPU_LOST_CARDS_WITHHELD: a pod's new cards withheld stops the run where an unread pod does)
+# (GPU_REANCHOR_REFUSED: a refused re-anchor stops the run before the stored checks)
 REASONS_THAT_KEEP_STORED = frozenset(
     {
         "GPU_FOREIGN_PROCESS",
         "GPU_LOST_CARDS_WITHHELD",
         "GPU_LOST_POD_UNREAD",
+        "GPU_REANCHOR_REFUSED",
         "NVML_DIGEST_UNREAD",
         "RENTAL_PROBE_PROOF_UNREADABLE",
         "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR",
@@ -533,9 +534,6 @@ REASONS_THAT_KEEP_STORED = frozenset(
 def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
     REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored."""
-    # Until the backend merges re-anchor refusals, any list would replace restrictions we never rechecked.
-    if not ok and events and events[-1].reason_code == GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason:
-        return None
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
