@@ -222,7 +222,7 @@ async def test_a_card_read_twice_or_in_another_order_is_no_change_of_gpus(caplog
 
 
 @pytest.mark.asyncio
-async def test_a_change_seen_only_by_a_run_that_stopped_early_still_voids_the_measurement(caplog):
+async def test_a_change_seen_at_any_check_voids_the_measurement(caplog):
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context_with_saved_speed()

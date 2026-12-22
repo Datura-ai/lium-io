@@ -82,12 +82,11 @@ def invalidation_reason(
 
 
 def sysbox_is_down(facts: CycleFacts) -> InvalidationReason | None:
-    # the saved pass says Sysbox works; only a live run reports that it is down
     return InvalidationReason.SYSBOX_DOWN if facts.sysbox_down else None
 
 
 def no_saved_download_speed(facts: CycleFacts) -> InvalidationReason | None:
-    # a skipped VerifyX publishes the average the backend keeps, and only a live run creates it
+    # the average the backend keeps is what a saved pass publishes
     return InvalidationReason.NO_SAVED_DOWNLOAD_SPEED if facts.saved_download_speed is None else None
 
 

@@ -69,7 +69,7 @@ class CheckRunner:
         self.log = StructuredLogger(logger)
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
-        # before every check: a run that stops ahead of the scheduled ones has seen the node too
+        # before every check, not only the scheduled ones: the state is the node's, not a check's
         self._remember_node_state(check, ctx)
         if not isinstance(check, ScheduledCheck):
             return await check.run(ctx)
