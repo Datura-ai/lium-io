@@ -809,8 +809,7 @@ def test_both_refresh_switches_are_off_by_default_and_the_fetch_url_tracks_main(
     assert Settings.model_fields["INSPECTOR_LIBRARY_FETCH_URL"].default == FETCH_URL
     assert FETCH_URL.replace("libinspector.so", "libverifyx.so") == VerifyXSettings.model_fields["LIBRARY_FETCH_URL"].default
     # the default serves main's executor copy, which is installed only if it matches the validator's
-    validator_lib = (REPO / "neurons/validators/libinspector.so").read_bytes()
-    assert (REPO / "neurons/executor/libinspector.so").read_bytes() == validator_lib
+    assert (REPO / FETCH_URL.split("/main/")[1]).is_file()
 
 
 @pytest.mark.asyncio

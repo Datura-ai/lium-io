@@ -37,7 +37,7 @@ COPY --from=executor_setup run_jupyter.sh /app/executor_setup/
 
 RUN mv libdmcompverify.so /usr/lib/
 RUN mv libverifyx.so /usr/lib/
-RUN mv libinspector.so /usr/lib/
+COPY --from=executor_setup libinspector.so libinspector-aarch64.so /usr/lib/
 # the aarch64 builds the validator checks ARM executors against (core/checksums.arch_lib_path)
 RUN for f in lib*-aarch64.so; do [ ! -e "$f" ] || mv "$f" /usr/lib/; done
 

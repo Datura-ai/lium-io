@@ -15,6 +15,7 @@ on:
       - neurons/validators/src/preflight/**
       - neurons/validators/src/services/**
       - neurons/validators/*.so
+      - neurons/executor/libinspector*.so
       - .github/workflows/lium_preflight_image.yml
 
 permissions:
@@ -56,6 +57,7 @@ jobs:
           cd neurons/validators
           # no provenance: it shows as an `unknown` platform and fails the check below (as watchtower/docker_build.sh)
           docker buildx build --platform "$PLATFORMS" --provenance=false -f Dockerfile.preflight \
+            --build-context executor_setup=../executor \
             --output type=oci,dest=/tmp/preflight.oci.tar .
 
       - name: Log in to Docker Hub (OIDC, no stored token)

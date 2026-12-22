@@ -22,7 +22,7 @@ COPY src/services /app/services
 # Copy libraries
 COPY libdmcompverify${LIB_SUFFIX}.so /usr/lib/libdmcompverify.so
 COPY libverifyx${LIB_SUFFIX}.so /usr/lib/libverifyx.so
-COPY libinspector${LIB_SUFFIX}.so /usr/lib/libinspector.so
+COPY --from=executor_setup libinspector${LIB_SUFFIX}.so /usr/lib/libinspector.so
 
 # Install Python dependencies
 RUN pip3 install --no-cache-dir \
