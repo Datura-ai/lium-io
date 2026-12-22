@@ -84,7 +84,7 @@ ROCE_LINK_LAYER = "ethernet"
 ROCE_SEGMENT_PREFIX_LENGTH = 24
 # `ib_write_bw --report_gbits` prints one data row: bytes, iterations, peak, average, message rate.
 _BANDWIDTH_ROW = re.compile(r"^\s*\d+\s+\d+\s+[\d.]+\s+([\d.]+)\s+[\d.]+\s*$", re.MULTILINE)
-_WRITES_FINISHED_BEFORE_THE_ERROR = re.compile(r"Completion with error at client.*?\bccnt=(\d+)", re.DOTALL)
+_WRITES_FINISHED_BEFORE_THE_ERROR = re.compile(r"Completion with error at client.*?Failed status 12:.*?\bccnt=(\d+)", re.DOTALL)
 
 
 class RoceLinkMeasurement(BaseModel):
@@ -237,7 +237,7 @@ def measured_gigabits_per_second(ib_write_bw_output: str) -> float | None:
 def only_some_queue_pairs_arrived(ib_write_bw_errors: str) -> bool:
     """Whether the link lost some queue pairs and carried others, as a bond with one bad cable does.
 
-    `ccnt` counts the finished writes. It is 0 on a pair that carries nothing, and a second run
+    Status 12 is a write the peer never confirmed, and `ccnt` counts the finished writes. It is 0 on a pair that carries nothing, and a second run
     there would only take time from the other pairs of the sweep.
     """
     match = _WRITES_FINISHED_BEFORE_THE_ERROR.search(ib_write_bw_errors)
@@ -290,6 +290,8 @@ def _server_command(queue_pairs: int) -> str:
     # holds a card a renter is about to take, so it ends itself even if nobody comes back for it.
     return (
         f"docker rm -f {PROBE_CONTAINER_NAME} >/dev/null 2>&1; "
+        # A server that has just ended is removed by Docker itself, and its name is taken until then.
+        f"for _ in $(seq 25); do docker inspect {PROBE_CONTAINER_NAME} >/dev/null 2>&1 || break; sleep 0.2; done; "
         f"docker run --rm -d --name {PROBE_CONTAINER_NAME} --network host --device /dev/infiniband "
         f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {PROBE_IMAGE} {PROBE_TIMEOUT_SECONDS} "
         f"bash -c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {queue_pairs}"
@@ -301,6 +303,16 @@ def _client_command(server_roce_address: str, queue_pairs: int) -> str:
         f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} "
         f"--entrypoint bash {PROBE_IMAGE} "
         f"-c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {queue_pairs} {shlex.quote(server_roce_address)}"
+    )
+
+
+async def _measured_with_one_queue_pair(
+    server_ssh: asyncssh.SSHClientConnection, client_ssh: asyncssh.SSHClientConnection, server_roce_address: str
+) -> asyncssh.SSHCompletedProcess:
+    # The first server ended with its client.
+    await server_ssh.run(_server_command(FALLBACK_QUEUE_PAIRS), check=False, timeout=PROBE_TIMEOUT_SECONDS)
+    return await client_ssh.run(
+        _client_command(server_roce_address, FALLBACK_QUEUE_PAIRS), check=False, timeout=PROBE_TIMEOUT_SECONDS
     )
 
 
@@ -341,13 +353,8 @@ async def _measure_pair(
                             extra=get_extra_info({**pair_log_extra, "stderr": str(completed.stderr or "")[:500]}),
                         ),
                     )
-                    await server_ssh.run(
-                        _server_command(FALLBACK_QUEUE_PAIRS), check=False, timeout=PROBE_TIMEOUT_SECONDS
-                    )
-                    completed = await client_ssh.run(
-                        _client_command(server_host.roce_address, FALLBACK_QUEUE_PAIRS),
-                        check=False,
-                        timeout=PROBE_TIMEOUT_SECONDS,
+                    completed = await _measured_with_one_queue_pair(
+                        server_ssh, client_ssh, server_host.roce_address
                     )
         finally:
             # The server holds a card until it is stopped, and a probe must never outlive its own
