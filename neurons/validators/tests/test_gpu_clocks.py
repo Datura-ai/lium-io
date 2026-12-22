@@ -23,6 +23,7 @@ from services.gpu_clocks import (
     clamp_range,
     clock_locked_gpu_uuids,
     lock_pod_gpu_clocks,
+    relock_filler_gpu,
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
 )
@@ -1324,3 +1325,101 @@ async def test_a_stale_lock_replaced_by_a_new_renters_lock_before_its_reset_is_l
     redis.store[f"gpu_clock_lock:{U[0]}"] = sampled  # still A's: reset as before
     assert await reset_leftover_clock_locks(host, redis, [U[0]], expected={U[0]: sampled}) == []
     assert _reset_uuids(host.commands[0]) == [U[0]] and f"gpu_clock_lock:{U[0]}" not in redis.store
+
+
+def _filler_payload(**kw):
+    from payload_models.payloads import ContainerCreateRequest, WorkloadKind
+
+    return ContainerCreateRequest.model_construct(**{
+        "pod_id": "run1", "gpu_uuids": U[:1], "miner_hotkey": "hk", "executor_id": "ex",
+        "workload_kind": WorkloadKind.FILLER, "gpu_power_limits": [], **kw,
+    })
+
+
+def _service_on(host, redis, monkeypatch):
+    import services.docker_service as ds
+
+    service, _gates, _started = _service_with_gated_steps([])
+    service.redis_service = redis
+    monkeypatch.setattr(ds, "SSHCommandRunner", lambda *_a, **_kw: host)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_pearl_on_a_gpu_without_a_power_limit_runs_under_a_clock_lock_its_delete_resets(monkeypatch):
+    host, redis = FakeHost(), FakeRedis()
+
+    await _service_on(host, redis, monkeypatch)._lock_clocks_of_uncapped_filler_gpus(None, _filler_payload())
+
+    assert [c for c in host.commands if " -lgc " in c] == [f"nvidia-smi -i {U[0]} -lgc 0,1800"]
+    assert await reset_pod_clock_locks(host, redis, "run1", "hk", "ex") == 1
+    assert _reset_uuids(host.commands[-1]) == [U[0]] and redis.store == {}
+
+
+@pytest.mark.asyncio
+async def test_pearl_never_starts_when_the_clock_lock_of_an_uncapped_gpu_is_refused(monkeypatch):
+    service = _service_on(FakeHost(lgc_exit=4), FakeRedis(), monkeypatch)
+
+    with pytest.raises(RuntimeError, match="refusing to start PEARL filler uncapped"):
+        await service._lock_clocks_of_uncapped_filler_gpus(None, _filler_payload())
+
+
+@pytest.mark.asyncio
+async def test_a_power_capped_filler_another_job_and_a_rental_get_no_clock_lock(monkeypatch):
+    from payload_models.payloads import GpuPowerLimit, WorkloadKind
+
+    host = FakeHost()
+    service = _service_on(host, FakeRedis(), monkeypatch)
+    for other in (
+        {"gpu_power_limits": [GpuPowerLimit(gpu_uuid=U[0], watts=300)]},
+        {"gpu_power_limits": None},
+        {"workload_kind": WorkloadKind.CUSTOMER_RENTAL},
+    ):
+        await service._lock_clocks_of_uncapped_filler_gpus(None, _filler_payload(**other))
+
+    assert host.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("clock", "relocked"), [(1794, False), (2093, True)])
+async def test_a_running_fillers_lock_is_kept_and_set_again_once_a_reboot_dropped_it(context_factory, clock, relocked):
+    from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+    from services.task.checks.gpu_clock_lock import GpuClockLockCheck
+
+    from tests.helpers import build_services
+
+    redis, host = FakeRedis(), FakeHost()
+    key = f"gpu_clock_lock:{U[0]}"
+    redis.store[key] = record = json.dumps(
+        {"pod_id": "run1", "miner_hotkey": "hk", "executor_id": "ex", "locked_at": 0, "min_mhz": 0, "max_mhz": 1800}
+    )
+
+    def ctx():
+        base = context_factory()
+        rented = RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={base.executor.uuid: ["filler_run1"]})
+        rows = [{"uuid": U[0], "graphics_speed": clock}]
+        return context_factory(
+            state=build_state(gpu_details=rows, rented_data=rented), services=build_services(redis=redis), runner=host
+        )
+
+    assert (await GpuClockLockCheck().run(ctx())).passed
+    assert (f"nvidia-smi -i {U[0]} -lgc 0,1800" in host.commands) is relocked
+    assert not any("-rgc" in c for c in host.commands) and redis.store[key] == record
+
+
+@pytest.mark.asyncio
+async def test_a_relock_that_meets_a_customers_create_is_reset_again():
+    host, redis = FakeHost(), FakeRedis()
+    key = f"gpu_clock_lock:{U[0]}"
+    redis.store[key] = raw = json.dumps({"pod_id": "run1", "executor_id": "ex", "min_mhz": 0, "max_mhz": 1800})
+    run = host.run
+
+    async def customer_create_drops_the_record(cmd, **kw):
+        if " -lgc " in cmd:
+            del redis.store[key]
+        return await run(cmd, **kw)
+
+    host.run = customer_create_drops_the_record
+    await relock_filler_gpu(host, redis, U[0], raw)
+
+    assert _reset_uuids(host.commands[-1]) == [U[0]]

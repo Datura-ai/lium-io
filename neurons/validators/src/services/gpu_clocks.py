@@ -45,6 +45,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CLOCK_LOCK_KEY_PREFIX = "gpu_clock_lock:"
+# DAH-8763: the graphics clocks of a PEARL filler's GPU without a settable power limit (GB10). Measured on prod GB10s:
+# 81-91 C at the default clock, 69-77 C at 1770-1795 MHz with 86 % of the hashrate.
+FILLER_CLOCK_RANGE_MHZ = (0, 1800)
 # each nvidia-smi of a reset (-rgc, -rac, -rmc) is killed on the host past this, so every GPU answers in time
 PER_RESET_TIMEOUT_SECONDS = 15
 _APP_MEM_FLAGS = ("-rac", "-rmc")
@@ -430,7 +433,7 @@ async def _record_and_lock(
     # record first, as the power cap does: never change a GPU without a stored way back. Only right before the
     # -lgc, so a GPU this request never changes gets no record a create would then refuse on (review F-46)
     record = {"gpu_uuid": uuid, "pod_id": pod_id, "miner_hotkey": miner_hotkey, "executor_id": executor_id,
-              "locked_at": time.time()}
+              "locked_at": time.time(), "min_mhz": low, "max_mhz": high}
     previous = await redis.get(_lock_key(uuid))
     # no expiry (gateway review): a record goes only once an -rgc succeeded, so a GPU whose reset keeps failing, maybe
     # still locked, stays refused rather than handed on
@@ -460,6 +463,53 @@ async def _record_and_lock(
     outcome.result, outcome.applied_min_mhz, outcome.applied_max_mhz = "locked", low, high
     outcome.detail = f"graphics clock now {current[0]} MHz" if current else "graphics clock unreadable"
     return outcome
+
+
+async def lock_filler_gpu_clocks(
+    runner: SSHCommandRunner,
+    redis: RedisService,
+    uuids: list[str],
+    *,
+    pod_id: str,
+    miner_hotkey: str,
+    executor_id: str,
+) -> str | None:
+    """Hold a filler's GPUs inside FILLER_CLOCK_RANGE_MHZ, recorded as its pod's locks: its delete and the next create
+    reset them. The range is not clamped to the supported clocks: a GB10 lists none. Answers why a GPU could not be
+    locked (None = all locked)."""
+    # the index first, as in lock_pod_gpu_clocks: the delete resets every GPU this call may lock
+    await redis.set(_pod_key(pod_id, miner_hotkey, executor_id), json.dumps(uuids))
+    for index, uuid in enumerate(uuids):
+        await _run(runner, f"nvidia-smi -i {shlex.quote(uuid)} -pm 1")  # best-effort, as in _lock_one_gpu
+        async with _holding([uuid]):
+            outcome = await _record_and_lock(
+                runner, redis, GpuClockOutcome(index=index, uuid=uuid, result="failed"), uuid, set(uuids),
+                *FILLER_CLOCK_RANGE_MHZ, pod_id, miner_hotkey, executor_id,
+            )
+        logger.info(
+            "gpu_clock_action=filler_lock node=%s pod=%s gpu=%s result=%s max_mhz=%s detail=%s",
+            executor_id, pod_id, uuid, outcome.result, outcome.applied_max_mhz, outcome.detail,
+        )
+        if outcome.result != "locked":
+            return outcome.detail
+    return None
+
+
+async def relock_filler_gpu(runner: SSHCommandRunner, redis: RedisService, uuid: str, raw_record: str | bytes) -> None:
+    """Set a filler's recorded lock again: a host reboot drops it and docker restarts the filler at full clock."""
+    record = json.loads(raw_record)
+    if await redis.get(_lock_key(uuid)) != raw_record:
+        return
+    await _run(runner, f"nvidia-smi -i {shlex.quote(uuid)} -pm 1")
+    lock = build_clock_command("lock", uuid, min_mhz=record["min_mhz"], max_mhz=record["max_mhz"])
+    locked = await _run(runner, lock)
+    logger.info(
+        "gpu_clock_action=filler_relock node=%s pod=%s gpu=%s exit=%s",
+        record["executor_id"], record["pod_id"], uuid, locked.exit_code,
+    )
+    if await redis.get(_lock_key(uuid)) != raw_record:
+        # a customer's create (the connector, another process) reset the GPU meanwhile: never leave it locked
+        await _reset_gpu_clocks(runner, redis, [uuid], purpose="relock_undone", forget=False)
 
 
 async def reset_pod_clock_locks(
