@@ -105,6 +105,11 @@ def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
             "tx_drops": 0,
         },
         gpu={"count": 1, "incomplete": False, "devices": [gpu]},
+        containers=[
+            {"name": "pod_1", "state": "running", "since": 1797896100},
+            {"name": "filler_2", "state": "exited", "since": 1797897677, "exit_code": 137},
+            {"name": "pod_3", "state": "stopping", "since": 1797897600},
+        ],
     )
     signed = headers(key, body)
     caplog.set_level(logging.INFO, logger="telemetry_receiver")
@@ -135,6 +140,11 @@ def test_accepted_report_is_logged_once_with_key_readings(receiver, caplog):
             ],
         },
         "docker_info_ok": False,
+        "containers": [
+            {"name": "pod_1", "state": "running", "since": 1797896100, "exit_code": None},
+            {"name": "filler_2", "state": "exited", "since": 1797897677, "exit_code": 137},
+            {"name": "pod_3", "state": "stopping", "since": 1797897600, "exit_code": None},
+        ],
     }
     assert rejected["status"] == 409 and rejected["readings"] is None
     assert signed["x-lium-signature"] not in caplog.text
@@ -211,6 +221,18 @@ def test_invalid_reports_are_rejected_without_advancing_time(receiver, make_body
         ).status_code
         == 204
     )
+
+
+@pytest.mark.parametrize(
+    "change", [{"name": "postgres"}, {"state": "Exited (137)"}, {"since": -1}, {"exit_code": "137"}, {"image": "private"}]
+)
+def test_malformed_or_foreign_containers_are_rejected(receiver, change):
+    base, key, _ = receiver
+    body = report(containers=[{"name": "pod_1", "state": "exited", "since": 1797897677, "exit_code": 0} | change])
+
+    response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=headers(key, body))
+
+    assert response.status_code == 422
 
 
 @pytest.fixture
@@ -322,6 +344,34 @@ def test_same_measurement_stays_rejected_after_reregistration(registered_receive
 
     assert submit(client, key, measured) == 409
     assert submit(client, key, measured + 1) == 204
+
+
+def test_accepted_report_is_saved_for_its_executor(registered_receiver, caplog):
+    client, redis = registered_receiver
+    key = Ed25519PrivateKey.generate()
+    executor = uuid4()
+    redis.hget.return_value = binding(executor, key)
+    measured = time.time_ns() // 1_000_000
+
+    assert submit(client, key, measured) == 204
+    assert submit(client, key, measured) == 409
+
+    redis.set.assert_awaited_once()
+    name, body = redis.set.await_args.args
+    assert name == f"telemetry:latest:{executor}" and json.loads(body)["measured_at_ms"] == measured
+    assert [request["saved"] for request in logged_requests(caplog)] == [True, False]
+
+
+def test_report_is_accepted_when_redis_cannot_save_it(registered_receiver, caplog):
+    client, redis = registered_receiver
+    key = Ed25519PrivateKey.generate()
+    redis.hget.return_value = binding(uuid4(), key)
+    redis.set.side_effect = RedisConnectionError()
+
+    assert submit(client, key, time.time_ns() // 1_000_000) == 204
+
+    (accepted,) = logged_requests(caplog)
+    assert accepted["saved"] is False and accepted["readings"]["ram_available_bytes"] == 2048
 
 
 def test_registry_outage_and_mismatched_binding_fail_closed(registered_receiver):
