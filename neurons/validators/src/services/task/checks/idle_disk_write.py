@@ -21,6 +21,7 @@ from .rented_throughput import (
     phase_offset_seconds,
 )
 from .task_time import task_seconds_left
+from .verifyx import RENTAL_STATE_TIMEOUT_SECONDS, _not_idle_now
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,15 @@ INTERVAL_SECONDS = 24 * 3600
 CUT_WRITE_RETRY_SECONDS = 3600
 # the 2 s busy window before the write
 SNAPSHOT_TIMEOUT_SECONDS = 30
+# container start, the O_DIRECT write and the buffered retry
+WRITE_TIMEOUT_SECONDS = 2 * DISK_TIMEOUT_SECONDS + 30
+# the backend's rented re-read: one un-retried read with a 30 s timeout
+_RENTED_REREAD_TIMEOUT_SECONDS = 30
+# Redis, scoring and the result save after this check
+_AFTER_CHECK_SLACK_SECONDS = 60
+_RESERVE_SECONDS = (
+    SNAPSHOT_TIMEOUT_SECONDS + _RENTED_REREAD_TIMEOUT_SECONDS + WRITE_TIMEOUT_SECONDS + _AFTER_CHECK_SLACK_SECONDS
+)
 # The 256 MiB write ends inside a drive's own write cache: a host whose disk held ~90 MB/s under load read ~3 GB/s.
 # This write runs past that cache and logs the rate over its second half, the drive's own speed. Shadow only.
 SUSTAINED_SECONDS = 30
@@ -39,6 +49,7 @@ SUSTAINED_MARKER = "lium_disk_sustained"
 # shortcut: O_DIRECT only (a buffered write's size grows at page-cache speed), so a filesystem that refuses it logs
 # direct_refused; add a dsync fallback if those nodes turn out to matter
 _SUSTAINED_SCRIPT = (
+    "up() { cut -d' ' -f1 /proc/uptime; }; "
     "f=/root/lium_sus; h=/tmp/lium_sus_half; rm -f $f $h; a=$(df -Pk /root | awk 'NR==2{print $4}'); c=$(( ${a:-0} / 4096 )); "
     f"[ $c -gt {SUSTAINED_MAX_MIB} ] && c={SUSTAINED_MAX_MIB}; "
     f'if [ $c -lt {SUSTAINED_MIN_MIB} ]; then echo "{SUSTAINED_MARKER} skipped=low_space"; else '
@@ -47,14 +58,11 @@ _SUSTAINED_SCRIPT = (
     "rc=$?; e=$(up); kill $p 2>/dev/null; n=$(stat -c %s $f 2>/dev/null || echo 0); "
     f'echo "{SUSTAINED_MARKER} bytes=$n start=$s end=$e rc=$rc $(cat $h 2>/dev/null)"; rm -f $f $h; fi; '
 )
-# container start, the O_DIRECT write, the buffered retry and the sustained write
-WRITE_TIMEOUT_SECONDS = 2 * DISK_TIMEOUT_SECONDS + SUSTAINED_SECONDS + 45
-# the backend's rented re-read: one un-retried read with a 30 s timeout
-_RENTED_REREAD_TIMEOUT_SECONDS = 30
-# Redis, scoring and the result save after this check
-_AFTER_CHECK_SLACK_SECONDS = 60
-_RESERVE_SECONDS = (
-    SNAPSHOT_TIMEOUT_SECONDS + _RENTED_REREAD_TIMEOUT_SECONDS + WRITE_TIMEOUT_SECONDS + _AFTER_CHECK_SLACK_SECONDS
+# container start and the write
+SUSTAINED_TIMEOUT_SECONDS = SUSTAINED_SECONDS + 45
+# the egress guard (120) and the sysbox upgrade (150) still run after this and must keep their full time
+_SUSTAINED_RESERVE_SECONDS = (
+    RENTAL_STATE_TIMEOUT_SECONDS + SUSTAINED_TIMEOUT_SECONDS + 120 + 150 + _AFTER_CHECK_SLACK_SECONDS
 )
 _REDIS_PREFIX = "idle_disk_write"
 # DAH-5385: the last reading and when it was taken (epoch seconds), sent in the specs every cycle (the backend keeps
@@ -76,8 +84,8 @@ class IdleDiskWriteCheck:
     RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S, a throwaway container writes RentedThroughputCheck's DISK_PROBE_BYTES with
     fsync into its writable layer. Logs IDLE_DISK_WRITE with the MB/s, the card, the provider and a shadow verdict
     (fail under RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). Always passes: IDLE_DISK_WRITE_ENFORCE_ENABLED is read by nothing.
-    The same container then writes O_DIRECT for SUSTAINED_SECONDS, past the drive's own write cache, and the log line
-    carries that rate and its second half's (sustained_*): logged only, no verdict, not sent to the backend.
+    A second container then writes O_DIRECT for SUSTAINED_SECONDS, past the drive's own write cache, and logs
+    IDLE_DISK_WRITE_SUSTAINED: no verdict, not sent to the backend.
     A node running a filler counts as busy from IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S (sectors read plus written): a
     filler moving its disk under the rented busy line would otherwise lower the reading. The filler comes from the
     cycle-start list, or else from the backend's fresh list, so a filler started mid-cycle counts too. DAH-5385:
@@ -110,7 +118,7 @@ class IdleDiskWriteCheck:
         retry_stamp = started_at - INTERVAL_SECONDS + CUT_WRITE_RETRY_SECONDS
         await ctx.services.redis.set(key, str(retry_stamp), ex=2 * INTERVAL_SECONDS)
         result = await ctx.runner.run(
-            download_speed_command(bool(ctx.state.sysbox_runtime), _DISK_SCRIPT + _SUSTAINED_SCRIPT),
+            download_speed_command(bool(ctx.state.sysbox_runtime), _DISK_SCRIPT),
             timeout=WRITE_TIMEOUT_SECONDS,
             retryable=False,
         )
@@ -140,7 +148,6 @@ class IdleDiskWriteCheck:
                         "filler": _has_filler(ctx.state.rented_data, ctx),
                         "shadow_verdict": verdict,
                         "enforced": False,
-                        **parse_sustained(result.stdout or ""),
                     }
                 ),
             )
@@ -152,7 +159,31 @@ class IdleDiskWriteCheck:
                 )
             except Exception:  # noqa: BLE001 — the next cycles send nothing until the next probe; this one still does
                 logger.warning(_m("Idle disk write: reading not stored", extra=get_extra_info(ctx.default_extra)))
+            await self._log_sustained_write(ctx, started_at)
         return f"measured: {verdict or 'no verdict'}"
+
+    async def _log_sustained_write(self, ctx: Context, idle_since: float) -> None:
+        # a container of its own, after the short reading is stored: a disk that stalls here cannot lose that reading
+        if ctx.state.verifyx_cold_retry is not None:
+            # the retry decides whether the node passes, so the task's last minutes belong to it
+            return
+        if task_seconds_left(ctx) < _SUSTAINED_RESERVE_SECONDS:
+            return
+        # also sees a rent that was created and finished its create during the short write
+        busy, _ = await _not_idle_now(ctx, RENTAL_STATE_TIMEOUT_SECONDS, created_since=idle_since)
+        if busy is not None:
+            return
+        result = await ctx.runner.run(
+            download_speed_command(bool(ctx.state.sysbox_runtime), _SUSTAINED_SCRIPT),
+            timeout=SUSTAINED_TIMEOUT_SECONDS,
+            retryable=False,
+        )
+        logger.info(
+            _m(
+                "IDLE_DISK_WRITE_SUSTAINED",
+                extra=get_extra_info({**ctx.default_extra, **parse_sustained(result.stdout or "")}),
+            )
+        )
 
     async def _skip_reason(self, ctx: Context, key: str, what: dict) -> str | None:
         """Why not now: not due, too little task time, or the node not idle. None = write now."""
@@ -223,7 +254,7 @@ def parse_sustained(stdout: str) -> dict:
         return {"sustained_error": "no_output"}
     if rc not in (0, 124, 137, 143) or n == 0:
         return {"sustained_error": "direct_refused" if n == 0 else "write_failed"}
-    tail = (n - h) / (end - mid) / 1e6 if n > h and end - mid > 1 else None
+    tail = (n - h) / (end - mid) / 1e6 if end - mid > 1 else None
     return {
         "sustained_mb_per_s": n / max(end - start, 0.01) / 1e6,
         "sustained_tail_mb_per_s": tail,
