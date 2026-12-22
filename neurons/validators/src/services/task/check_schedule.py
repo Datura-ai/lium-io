@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
 
-from .invalidation import InvalidateRule, InvalidationReason, NodeState
+from .invalidation import InvalidateRule, InvalidationReason, NodeState, updated_node_state
 
 # A node nobody validated for a week is gone; its snapshot is not kept.
 SNAPSHOT_TTL = timedelta(days=7)
@@ -64,13 +64,31 @@ class CheckSchedule:
         return Decision(Action.SKIP, Reason.FRESH_SUCCESS)
 
 
+def node_key(miner_hotkey: str, executor_uuid: str) -> str:
+    return f"{miner_hotkey}:{executor_uuid}"
+
+
+class NodeStates:
+    # the scrape writes a node's state once a cycle, the check runner reads it
+    def __init__(self) -> None:
+        self.by_node: dict[str, NodeState] = {}
+
+    def remember(self, node: str, *, gpu_uuids: str, port_setup: str, boot_id: str) -> None:
+        self.by_node[node] = updated_node_state(
+            self.by_node.get(node), gpu_uuids=gpu_uuids, port_setup=port_setup, boot_id=boot_id, now=time.time()
+        )
+
+    def forget(self, node: str) -> None:
+        self.by_node.pop(node, None)
+
+
 class SnapshotStore:
     # In process: no check waits on Redis. SnapshotBackup copies it to Redis between cycles for a restart.
     # A measurement is saved when its run ends, so the front holds about the oldest and expires first.
     def __init__(self, ttl: timedelta = SNAPSHOT_TTL):
         self.ttl_seconds = ttl.total_seconds()
         self.snapshots: dict[str, Snapshot] = {}
-        self.node_states: dict[str, NodeState] = {}
+        self.node_states = NodeStates()
 
     def last_snapshot(self, key: str) -> Snapshot | None:
         return self.snapshots.get(key)

@@ -51,7 +51,7 @@ class SnapshotBackup:
             nodes_with_snapshots = {key.rsplit(":", 1)[0] for key in snapshots}
             saved_node_states = {
                 node_key: asdict(node_state)
-                for node_key, node_state in self.store.node_states.items()
+                for node_key, node_state in self.store.node_states.by_node.items()
                 if node_key in nodes_with_snapshots
             }
             store_json = json.dumps({"snapshots": saved_snapshots, "node_states": saved_node_states})
@@ -71,7 +71,7 @@ class SnapshotBackup:
             node_state_adapter = TypeAdapter(NodeState)
             for node_key, saved_node_state in saved_store["node_states"].items():
                 try:
-                    self.store.node_states[node_key] = node_state_adapter.validate_python(saved_node_state)
+                    self.store.node_states.by_node[node_key] = node_state_adapter.validate_python(saved_node_state)
                 except ValidationError:
                     continue  # this build reads the state differently: the node counts as changed and runs live
             measurement_adapters = {

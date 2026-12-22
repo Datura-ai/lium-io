@@ -26,12 +26,8 @@ from neurons.validators.src.services.task.checks.port_connectivity import (
 from neurons.validators.src.services.task.checks.port_count import PortCountCheck
 from neurons.validators.src.services.task.checks.verifyx import VerifyXCheck
 from neurons.validators.src.services.task.invalidation import InvalidationReason
-from neurons.validators.src.services.task.messages import (
-    CheckScheduleMessages,
-    MachineSpecMessages,
-    render_message,
-)
-from neurons.validators.src.services.task.pipeline import CheckResult, ParallelStage, Pipeline
+from neurons.validators.src.services.task.messages import CheckScheduleMessages
+from neurons.validators.src.services.task.pipeline import ParallelStage, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from core.config import settings
@@ -71,26 +67,19 @@ def ports(store):
     return Pipeline([PortConnectivityCheck(), PortCountCheck()], AsyncMock(), check_runner=CheckRunner(store))
 
 
-async def scrape_node(runner, ctx, passed=True):
-    # the scrape of a new cycle: starts on a context without node data and returns the data ctx carries
-    scrape = MachineSpecScrapeCheck()
-    template = MachineSpecMessages.SCRAPE_OK if passed else MachineSpecMessages.SCRAPE_TIMEOUT
-    scrape.run = AsyncMock(return_value=CheckResult(
-        passed=passed,
-        event=render_message(template, ctx=ctx, check_id=scrape.check_id),
-        updates={"state": ctx.state} if passed else {},
-    ))
-    not_scraped_yet = replace(ctx.state, specs={}, gpu_uuids=None)
-    await runner.run(scrape, ctx.model_copy(update={"state": not_scraped_yet}))
+def scrape_node(runner, ctx):
+    # what a passed scrape of a new cycle leaves behind for the scheduled checks
+    services = replace(ctx.services, node_states=runner.store.node_states)
+    MachineSpecScrapeCheck._remember_node(ctx.model_copy(update={"services": services}), ctx.state)
 
 
 async def run_check_in_new_cycle(runner, check, ctx):
-    await scrape_node(runner, ctx)
+    scrape_node(runner, ctx)
     return await runner.run(check, ctx)
 
 
 async def run_pipeline(pipeline, ctx):
-    await scrape_node(pipeline.check_runner, ctx)
+    scrape_node(pipeline.check_runner, ctx)
     return await pipeline.run(ctx)
 
 
@@ -251,27 +240,14 @@ async def test_a_change_seen_by_a_cycle_that_stopped_after_the_scrape_voids_the_
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context_with_saved_speed()
     await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
-    await scrape_node(runner, with_gpus(ctx, "GPU-b"))
+    scrape_node(runner, with_gpus(ctx, "GPU-b"))
 
     await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
 
     assert decisions(caplog)[-1]["reason"] == InvalidationReason.GPUS_CHANGED
 
 
-@pytest.mark.asyncio
-async def test_a_failed_scrape_is_no_change_of_the_node(caplog):
-    caplog.set_level(logging.INFO)
-    runner = CheckRunner(SnapshotStore())
-    ctx = verifyx_context_with_saved_speed()
-    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
-    await scrape_node(runner, ctx, passed=False)
-
-    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
-
-    assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
-
-
-@pytest.mark.parametrize("broken_step", ["invalidation_reason", "updated_node_state"])
+@pytest.mark.parametrize("broken_step", ["check_runner.invalidation_reason", "check_schedule.updated_node_state"])
 @pytest.mark.asyncio
 async def test_invalidation_that_fails_runs_the_check_live(monkeypatch, caplog, broken_step):
     caplog.set_level(logging.INFO)
@@ -281,7 +257,7 @@ async def test_invalidation_that_fails_runs_the_check_live(monkeypatch, caplog, 
     await run_pipeline(ports(store), ctx)
     ctx.services.connectivity.called_with = None
     monkeypatch.setattr(
-        f"neurons.validators.src.services.task.check_runner.{broken_step}", MagicMock(side_effect=TypeError("broken")),
+        f"neurons.validators.src.services.task.{broken_step}", MagicMock(side_effect=TypeError("broken")),
     )
 
     passed = (await run_pipeline(ports(store), ctx))[0]

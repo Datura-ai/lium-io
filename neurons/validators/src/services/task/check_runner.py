@@ -18,12 +18,11 @@ from .check_schedule import (
     Measurement,
     Snapshot,
     SnapshotStore,
+    node_key,
 )
-from .checks.gpu_fingerprint import split_uuids
-from .checks.machine_spec_scrape import MachineSpecScrapeCheck
-from .checks.port_connectivity import PortConnectivityCheck, scrape_measured_sysbox_down
+from .checks.port_connectivity import scrape_measured_sysbox_down
 from .checks.verifyx import stored_network_ema
-from .invalidation import CycleFacts, InvalidationReason, NodeState, invalidation_reason, updated_node_state
+from .invalidation import CycleFacts, InvalidationReason, invalidation_reason
 from .messages import CheckScheduleMessages, render_message
 from .pipeline import Check, CheckResult, Context, ContextState
 
@@ -41,21 +40,6 @@ class ScheduledCheck(Protocol):
         ...
 
 
-def _node_key(ctx: Context) -> str:
-    return f"{ctx.miner_hotkey}:{ctx.executor.uuid}"
-
-
-def _node_state_seen_now(ctx: Context, last_seen: NodeState | None, now: float) -> NodeState:
-    return updated_node_state(
-        last_seen,
-        # the scrape may read a card twice or in another order: that is no change of cards
-        gpu_uuids=",".join(split_uuids(ctx.state.gpu_uuids or "")),
-        port_setup=PortConnectivityCheck.port_setup_fingerprint(ctx),
-        boot_id=str((ctx.state.specs or {}).get("boot_id") or ""),
-        now=now,
-    )
-
-
 def _cycle_facts(ctx: Context) -> CycleFacts:
     network_ema = stored_network_ema(ctx)
     return CycleFacts(
@@ -70,17 +54,12 @@ class CheckRunner:
         self.log = StructuredLogger(logger)
 
     async def run(self, check: Check, ctx: Context) -> CheckResult:
-        if isinstance(check, MachineSpecScrapeCheck):
-            scraped = await check.run(ctx)
-            if scraped.passed:
-                self._remember_node_state(ctx.model_copy(update=scraped.updates))
-            return scraped
         if not isinstance(check, ScheduledCheck):
             return await check.run(ctx)
 
         check_id = check.check_id
         # one snapshot per node and check; a skip keeps it untouched until its window expires
-        key = f"{_node_key(ctx)}:{check_id}"
+        key = f"{node_key(ctx.miner_hotkey, ctx.executor.uuid)}:{check_id}"
         if ctx.config.first_pass:
             # live with right-sized probes, so nothing is saved; what an earlier cycle saved must not outlive
             # a pass that may have found the node worse, so the next cycle measures it again
@@ -112,21 +91,11 @@ class CheckRunner:
         self._log(ctx, check_id, decision, passed=actual.passed, measured=actual.measurement is not None)
         return actual
 
-    def _remember_node_state(self, ctx: Context) -> None:
-        # once a cycle, on the context the scrape has just filled; no later check changes it
-        node_key = _node_key(ctx)
-        try:
-            last_seen = self.store.node_states.get(node_key)
-            self.store.node_states[node_key] = _node_state_seen_now(ctx, last_seen, time.time())
-        except Exception as exc:  # the schedule's own code never fails the live check
-            self.store.node_states.pop(node_key, None)
-            self._log_failure(ctx, MachineSpecScrapeCheck.check_id, "remember_node_state", exc)
-
     def _invalidation_reason(
         self, check: ScheduledCheck, ctx: Context, saved: Snapshot
     ) -> InvalidationReason | None:
         try:
-            node = self.store.node_states[_node_key(ctx)]
+            node = self.store.node_states.by_node[node_key(ctx.miner_hotkey, ctx.executor.uuid)]
             return invalidation_reason(check.schedule.invalidate_rule, saved.measured_at, node, _cycle_facts(ctx))
         except Exception as exc:  # the schedule's own code never fails the live check
             self._log_failure(ctx, check.check_id, "invalidation_reason", exc)
