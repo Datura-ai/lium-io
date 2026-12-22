@@ -804,7 +804,7 @@ class RentedGpuDropCheck:
             evidence = drop.evidence(rented_total, pod.gpu_count)
             due = not mark.reported or mark.evidence != evidence
             if due and not held:
-                report = {**asdict(drop), "observed_at": now_iso}
+                report = {**asdict(drop), "observed_at": now_iso, "rented_total": rented_total}
                 if not mark.unsent or {**mark.unsent[-1], "observed_at": now_iso} != report:
                     mark = replace(mark, unsent=[*mark.unsent, report])
                 if redis_ok:
@@ -822,7 +822,7 @@ class RentedGpuDropCheck:
                 if mark.earlier:
                     mark = mark.after_answer(None, evidence)
                 else:
-                    mark, answer = await self._deliver_unsent(ctx, pod, mark, rented_total, evidence)
+                    mark, answer = await self._deliver_unsent(ctx, pod, mark, evidence)
                     posted = True
             await self._save(ctx, pod.pod_id, mark, redis_ok)
             return {
@@ -884,7 +884,7 @@ class RentedGpuDropCheck:
         owed = await self._deliver_earlier(ctx, pod, owed, rented_total, nvml_count)
         if owed.earlier:
             return owed, None
-        owed, answer = await self._deliver_unsent(ctx, pod, owed, rented_total, owed.evidence)
+        owed, answer = await self._deliver_unsent(ctx, pod, owed, owed.evidence)
         if owed.unsent:
             return owed, answer
         return owed, await self._post(
@@ -892,13 +892,13 @@ class RentedGpuDropCheck:
         )
 
     async def _deliver_unsent(
-        self, ctx: Context, pod: RentedPod, mark: DropMark, rented_total: int | None, evidence: list[Any] | None
+        self, ctx: Context, pod: RentedPod, mark: DropMark, evidence: list[Any] | None
     ) -> tuple[DropMark, RentedGpuDropResponse | None]:
         """Post the owed fault reports, oldest first, up to the first one the backend did not take."""
         answer = None
         for report in mark.unsent:
             fault = dict(report)
-            seen_at = fault.pop("observed_at")
+            seen_at, rented_total = fault.pop("observed_at"), fault.pop("rented_total")
             drop = GpuDrop(**fault)
             answer = await self._post(ctx, pod, STATE_FAULT, mark, drop, rented_total, drop.nvml_count, seen_at)
             mark = mark.after_answer(answer, evidence)

@@ -1108,6 +1108,25 @@ async def test_a_fault_that_changes_while_the_backend_is_down_is_replayed_change
 
 
 @pytest.mark.asyncio
+async def test_a_replayed_fault_keeps_the_rental_count_it_was_seen_with(context_factory):
+    mine, other = (
+        RentedPod(pod_id=pod_id, container_name=f"container_{pod_id}", gpu_count=4, status="RUNNING")
+        for pod_id in (POD_ID, "co-renter")
+    )
+    services = _services(answer=None)
+    report = services.backend.report_rented_gpu_drop
+    await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS[:7], count=7, pods=[mine, other]))
+    report.reset_mock()
+    report.return_value = NOTIFIED
+    await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS, pods=[mine]))
+
+    assert [(c.kwargs["state"], c.kwargs["rented_gpu_count"]) for c in report.await_args_list] == [
+        ("fault", 8),
+        ("recovered", 4),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_restart_during_the_first_fault_post_keeps_the_fault(context_factory):
     services = _services()
     report = services.backend.report_rented_gpu_drop
