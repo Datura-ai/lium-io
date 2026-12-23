@@ -8,6 +8,7 @@ import pytest
 from services import docker_daemon_egress as service
 
 CGROUP = "/system.slice/docker.service"
+HOST_ANSWERS = {"systemctl": f"{CGROUP}\n", "cat": "# stub\nnameserver 127.0.0.53\nnameserver fe80::1%eth0\noptions edns0\n"}
 
 
 def _apply(monkeypatch, *, jump=False, **info) -> list[tuple[str, str | None]]:
@@ -18,7 +19,7 @@ def _apply(monkeypatch, *, jump=False, **info) -> list[tuple[str, str | None]]:
         calls.append((line, input))
         if " -C OUTPUT" in line and not jump:
             raise subprocess.CalledProcessError(1, command, stderr="Bad rule")
-        return SimpleNamespace(stdout=f"{CGROUP}\n" if line.startswith("systemctl") else "")
+        return SimpleNamespace(stdout=HOST_ANSWERS.get(line.split()[0], ""))
 
     client = SimpleNamespace(info=lambda: {"LoggingDriver": "json-file", **info}, close=lambda: None)
     monkeypatch.setattr(service.docker, "from_env", lambda: client)
@@ -34,7 +35,7 @@ def test_new_connections_of_the_docker_service_to_local_addresses_are_refused(mo
     assert restores["iptables-restore"] == [
         "*filter",
         ":LIUM-DOCKERD - [0:0]",
-        "-A LIUM-DOCKERD -p tcp --dport 53 -j RETURN",
+        "-A LIUM-DOCKERD -d 127.0.0.53 -p tcp --dport 53 -j RETURN",
         *(
             f"-A LIUM-DOCKERD -d {local} -p tcp -m conntrack --ctstate NEW -m cgroup --path {CGROUP} "
             "-j REJECT --reject-with tcp-reset"
@@ -42,6 +43,7 @@ def test_new_connections_of_the_docker_service_to_local_addresses_are_refused(mo
         ),
         "COMMIT",
     ]
+    assert restores["ip6tables-restore"][2] == "-A LIUM-DOCKERD -d fe80::1 -p tcp --dport 53 -j RETURN"
     assert "-d ::1/128" in "\n".join(restores["ip6tables-restore"])
     # the other chains of the host stay as they are
     assert all("--noflush" in line for line, stdin in calls if stdin)
@@ -66,7 +68,7 @@ def test_ports_the_daemon_is_configured_with_stay_open(monkeypatch):
         },
     )
     rules = next(stdin for _, stdin in calls if stdin).splitlines()
-    assert [line.split()[5] for line in rules if line.endswith("RETURN")] == ["53", "5000", "5001", "7890", "7891"]
+    assert [line.split()[5] for line in rules if line.startswith("-A LIUM-DOCKERD -p tcp --dport")] == ["5000", "5001", "7890", "7891"]
 
 
 @pytest.mark.parametrize("driver", ["fluentd", "syslog", "awslogs"])

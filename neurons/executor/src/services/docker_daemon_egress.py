@@ -1,11 +1,12 @@
-"""The node's Docker daemon opens no TCP connection to the host's loopback or link-local addresses, except DNS and the
-ports of the mirrors, proxies and insecure registries in its own configuration.
+"""The node's Docker daemon opens no TCP connection to the host's loopback or link-local addresses, except its DNS
+resolver and the ports of the mirrors, proxies and insecure registries in its own configuration.
 
 Reconciled with the rental egress rules (services/rental_egress_service.py), and like them fail-open. Private
 addresses stay open: a provider's LAN mirror uses one. The rule matches the cgroup of docker.service, which is a new one
 after every daemon restart, so each apply writes the chain again.
 """
 
+import re
 import subprocess
 from contextlib import closing
 from urllib.parse import urlsplit
@@ -49,15 +50,21 @@ def _apply() -> None:
     cgroup = _host("systemctl", "show", "-p", "ControlGroup", "--value", "docker.service")
     if not cgroup:
         return
-    allowed = [f"-A {CHAIN} -p tcp --dport {port} -j RETURN" for port in sorted({53} | _configured_ports(info))]
+    resolvers = re.findall(r"^\s*nameserver\s+([0-9A-Fa-f.:]+)", _host("cat", "/etc/resolv.conf"), re.MULTILINE)
+    ports = [f"-A {CHAIN} -p tcp --dport {port} -j RETURN" for port in sorted(_configured_ports(info))]
     for iptables, ranges in LOCAL_RANGES.items():
+        dns = [
+            f"-A {CHAIN} -d {resolver} -p tcp --dport 53 -j RETURN"
+            for resolver in resolvers
+            if (":" in resolver) == (iptables == "ip6tables")
+        ]
         refused = [
             f"-A {CHAIN} -d {local} -p tcp -m conntrack --ctstate NEW -m cgroup --path {cgroup} "
             "-j REJECT --reject-with tcp-reset"
             for local in ranges
         ]
         # --noflush leaves every other chain alone and replaces this one in one step
-        chain = ["*filter", f":{CHAIN} - [0:0]", *allowed, *refused, "COMMIT", ""]
+        chain = ["*filter", f":{CHAIN} - [0:0]", *dns, *ports, *refused, "COMMIT", ""]
         _host(f"{iptables}-restore", "-w", "5", "--noflush", stdin="\n".join(chain))
         try:
             _host(iptables, "-w", "5", "-C", "OUTPUT", "-j", CHAIN)
