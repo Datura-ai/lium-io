@@ -2757,6 +2757,41 @@ async def test_an_unreadable_kept_failure_never_holds_back_a_valid_one(bad):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale", ["not json", json.dumps({"at": 1, "responses": ["old"]})])
+async def test_a_failure_kept_while_the_old_entry_is_dropped_stays_for_the_next_read(stale):
+    service = _redis_service()
+    await service.hset(redis_service_module.HOST_FAULT_FAILURES_KEY, "cmd-1", stale)
+    read = service.hgetall
+
+    async def saved_right_after_the_read(key):
+        entries = await read(key)
+        await service.keep_host_fault_failure("cmd-1", ["new"])
+        return entries
+
+    service.hgetall = saved_right_after_the_read
+    assert await service.recent_host_fault_failures(3600) == []
+    service.hgetall = read
+    assert await service.recent_host_fault_failures(3600) == ["new"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["cmd-1", ""])
+@pytest.mark.parametrize("saved_id", [["cmd-1"], {"id": "cmd-1"}, None])
+async def test_a_receipt_clears_the_reboot_when_the_saved_success_has_no_usable_command_id(saved_id, receipt):
+    service = _redis_service()
+    await _record_reboot(service, "pod-1", "cmd-1", completed=True)
+    await service.add_pending_pod("miner-hk", "exec-1", "pod-1", command_id="cmd-1")
+    saved = {**_success("cmd-1").model_dump(mode="json"), "command_id": saved_id}
+    await service.add_unacked_container_created("pod-1", json.dumps(saved))
+
+    await service.remove_pending_pod("miner-hk", "exec-1", "pod-1", command_id=receipt, created=True)
+
+    assert await service.get_pending_pods("miner-hk", "exec-1") == []
+    assert not await service.accepted_reboot("pod-1", "cmd-1")
+    assert await service.unacked_container_created() == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("saved_command", ["cmd-1", "older"])
 async def test_reboot_success_after_startup_wipes_pending_mark(saved_command):
     service = _redis_service()

@@ -583,11 +583,12 @@ def _kept_failure(raw: str | bytes) -> dict | None:
 
 
 def _saved_command_id(saved: str) -> str:
-    """the command_id of a saved ContainerCreated report; "" when unreadable (never resent anyway)"""
+    """the command_id of a saved ContainerCreated report; "" when unreadable or not a string (never resent anyway)"""
     try:
-        return json.loads(saved).get("command_id", "")
+        command_id = json.loads(saved).get("command_id")
     except (ValueError, AttributeError):
         return ""
+    return command_id if isinstance(command_id, str) else ""
 
 
 def _parse_pending_pods(data) -> list[dict]:
@@ -1283,6 +1284,15 @@ class RedisService:
     async def hdel(self, key: str, *fields: str):
         await self.redis.hdel(key, *fields)
 
+    async def _hdel_if_unchanged(self, key: str, field: str | bytes, value: str | bytes) -> None:
+        await self.redis.eval(
+            "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('HDEL', KEYS[1], ARGV[1]) end return 0",
+            1,
+            key,
+            field,
+            value,
+        )
+
     async def mark_half_started_stop(self, executor_uuid: str, field: str, record: str) -> None:
         """The pending stop's record and its executor's entry in the pending set, in one MULTI/EXEC."""
         await self.write_atomically(
@@ -1358,15 +1368,16 @@ class RedisService:
 
     async def recent_host_fault_failures(self, max_age_seconds: float) -> list[str]:
         """The kept replies younger than `max_age_seconds`, oldest command first; older ones are dropped, and so is
-        an unreadable one: left in place it would fail every read and hold back every valid one with it."""
+        an unreadable one: left in place it would fail every read and hold back every valid one with it. Only the
+        entry that was read goes: a reply saved for the command meanwhile stays for the next read."""
         kept, now = [], time.time()
         for command_id, raw in (await self.hgetall(HOST_FAULT_FAILURES_KEY)).items():
             entry = _kept_failure(raw)
             if entry is None:
                 logger.error(_m("Dropping an unreadable kept host-fault create failure", extra={"command_id": str(command_id)}))
-                await self.hdel(HOST_FAULT_FAILURES_KEY, command_id)
+                await self._hdel_if_unchanged(HOST_FAULT_FAILURES_KEY, command_id, raw)
             elif now - entry["at"] > max_age_seconds:
-                await self.hdel(HOST_FAULT_FAILURES_KEY, command_id)
+                await self._hdel_if_unchanged(HOST_FAULT_FAILURES_KEY, command_id, raw)
             else:
                 kept.append(entry)
         return [response for entry in sorted(kept, key=lambda e: e["at"]) for response in entry["responses"]]
@@ -2108,13 +2119,7 @@ class RedisService:
         """Deletes the pod's saved report only while it is still `saved`, the one the caller read: a newer
         dispatch's report saved meanwhile stays (lium-io#1952)."""
         async with self.lock:
-            await self.redis.eval(
-                "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('HDEL', KEYS[1], ARGV[1]) end return 0",
-                1,
-                UNACKED_CONTAINER_CREATED_KEY,
-                pod_id,
-                saved,
-            )
+            await self._hdel_if_unchanged(UNACKED_CONTAINER_CREATED_KEY, pod_id, saved)
 
     async def unacked_container_created(self) -> dict[str, str]:
         """pod id -> the ContainerCreated JSON the backend has not answered yet"""

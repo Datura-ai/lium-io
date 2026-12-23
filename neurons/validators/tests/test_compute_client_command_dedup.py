@@ -66,6 +66,11 @@ class FakeRedis:
                 await self.set(key, claim)
                 return 0
             return held
+        if numkeys == 1 and len(args) == 3:  # a hash field, deleted only while it still holds the value read
+            key, field, value = args
+            if (await self.hgetall(key)).get(field) == value:
+                await self.hdel(key, field)
+            return
         if numkeys == 2 and len(args) == 4:  # the check right before a run: lead and claim both still held
             key, lead_key, claim, lead_token = args
             return int(await self.get(lead_key) == lead_token and await self.get(key) == claim)
