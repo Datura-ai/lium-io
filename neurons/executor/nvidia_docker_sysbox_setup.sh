@@ -25,7 +25,7 @@ SYSBOX_VERSION="0.7.2"
 # on Sysbox hosts whose unit is missing or older. Bump it whenever shift_sysbox_layers_back_at_boot's output changes.
 # 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
 # second carries both programs at a number above both (the validator also compares the program itself at equal numbers).
-# 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear; 8 the containers link.
+# 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear.
 LAYER_RESET_VERSION=8
 # DAH-7354: lium-sysbox-runc's version, written into it; the validator installs it (--install-runtime-wrapper) where it is
 # missing or older, as SYSBOX_RUNTIME_WRAPPER_INSTALL rolls it out. Bump it whenever install_sysbox_runtime_wrapper's
@@ -917,6 +917,36 @@ def bundle_mode(bundle):
     return SHIFTED_BACK
 
 
+def layer_mode(upper):
+    # DAH-8672: --layer DIR is one stopped, unmounted layer while Docker runs; the validator runs it before it gives the
+    # layer to another container. Every entry is looked at: Sysbox changes the top first, so a clean top proves nothing.
+    global JOURNAL
+    if os.path.exists(JOURNAL):
+        print("refused: the whole-host repair is unfinished")
+        return 1
+    JOURNAL = ROOT + "/var/lib/lium-sysbox-layer-reset/pending-" + hashlib.sha256(upper.encode()).hexdigest()[:16] + ".jsonl"
+    replay_journal()  # finishes a repair that was cut off at this path
+    uids, gids = subid("/etc/subuid"), subid("/etc/subgid")
+    if not uids or not gids:
+        return CLEAN  # no sysbox range: no layer can be in one
+    slices = set()
+    for path in [ROOT + upper, *walk(ROOT + upper)]:
+        owner = os.lstat(path)
+        for base, first in ((pod_base(owner.st_uid, uids), uids[0]), (pod_base(owner.st_gid, gids), gids[0])):
+            if base is not None:
+                slices.add(base - first)
+    if not slices:
+        return CLEAN
+    if len(slices) > 1:
+        print(f"refused: owners from several slices {sorted(slices)}")
+        return 1
+    offset = slices.pop()
+    shift_layer(ROOT + upper, (uids[0] + offset, gids[0] + offset))
+    return SHIFTED_BACK
+
+
+if "--layer" in sys.argv:
+    sys.exit(layer_mode(sys.argv[sys.argv.index("--layer") + 1]))
 if "--bundle" in sys.argv:
     try:
         sys.exit(bundle_mode(sys.argv[sys.argv.index("--bundle") + 1]))
@@ -935,7 +965,7 @@ shift_sysbox_layers_back_at_boot() {
     # stop (power loss, hard reset) the layer stays shifted, and the restart-policy start at boot mounts the image
     # layers unmapped: every image file is host uid 0, nobody inside the pod, so sudo and apt break (DAH-6503;
     # reproduced: a hard reset always, a clean reboot never). A boot oneshot before Docker shifts such a layer back.
-    local bin unit dropin address mounts seen root=""
+    local bin unit dropin address mounts root=""
     address=$(docker_containerd_address)
     # Docker's effective data-root (its --data-root flag or --config-file included), as check_total_disk_for_vram reads it
     [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
@@ -943,15 +973,6 @@ shift_sysbox_layers_back_at_boot() {
     mounts=$root
     [ -n "$mounts" ] || mounts=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1])).get("data-root") or "")' \
         "$(host_path /etc/docker/daemon.json)" 2>/dev/null)
-    # DAH-8672: Sysbox 0.7.2 takes a container for removed once /var/lib/docker/containers/<id> is missing, a fixed path.
-    # With Docker's data elsewhere, each stop then deleted what Sysbox keeps for the pod (its containerd, k3s, BuildKit)
-    seen=$(host_path /var/lib/docker/containers)
-    if [ -n "$mounts" ] && [ "${mounts%/}" != /var/lib/docker ] && ! [ "$seen" -ef "$mounts/containers" ]; then
-        rmdir "$seen" 2>/dev/null || true  # empty, from an earlier data-root; a filled one is the provider's and stays
-        if [ -L "$seen" ] || [ ! -e "$seen" ]; then
-            mkdir -p "$(dirname "$seen")" && ln -sfn "$mounts/containers" "$seen" || true
-        fi
-    fi
     bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
     unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
     dropin=$(host_path /etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf)

@@ -51,7 +51,7 @@ cat > /etc/docker/daemon.json <<JSON
 JSON
 apt-get -qq update
 apt-get -qq install -y jq rsync fuse3 "docker-ce=5:$2-*" "docker-ce-cli=5:$2-*" containerd.io docker-buildx-plugin ./sysbox.deb >/dev/null
-bash nvidia_docker_sysbox_setup.sh --install-runtime-wrapper
+bash nvidia_docker_sysbox_setup.sh --install-layer-reset
 sysbox-runc --version | head -3
 SETUP
 if [ "$4" = cases ]; then vm python3 pod_layer_swap_gate.py run; exit; fi

@@ -1,45 +1,51 @@
 """Give a pod's replacement container the files of the pod's old container (DAH-8672).
 
-A platform recreate needs a new container, and a new container starts with an empty writable layer. This program runs on
-the node, in the host's mount namespace, and exchanges the two stopped containers' layer directories in one rename: no
-file is copied, so it takes the same time for 1 GB and 1 TB. A = the renter's container, B = its replacement.
+A platform recreate needs a new container, and a new container starts with an empty writable layer. This helper runs on
+the node and exchanges the two stopped containers' layer directories in one rename: no file is copied, so it takes the
+same time for 1 GB and 1 TB. A = the renter's container, B = its replacement.
 
-One process serves one recreate and holds the pod's lock for as long as it lives. It reads one JSON object per line on
-stdin and answers each with one JSON line: begin -> (caller stops A, creates B) -> replace -> move -> (caller starts
-B) -> started -> settle. On any failure the caller sends move_back, starts A, then sends settle. A journal on disk is
-written before each step, and the next process for the pod finishes whatever a crash left.
+One process serves one recreate and makes every change on the host. It reads one JSON object per line on stdin and
+answers each with one JSON line: prepare -> park -> create -> exchange -> start -> (the caller mounts the volume, starts
+sshd, checks the pod) -> commit. On any failure the caller sends undo, or delete when the pod's delete came meanwhile.
+When the caller's connection ends, the step under way still ends first, and only then the pod's lock is free.
 
-The one fact every step relies on: the container whose path holds A's original directory (its inode) is the pod.
+Recovery, the first step of every process, needs two facts: the decision in the journal, and the path that holds A's
+original directory (its inode). PREPARED is undone, COMMITTED makes B the pod, DELETING removes both.
+
+It runs in the executor's container, which every executor release replaces: files are reached through /proc/1/root and
+the host's own programs run in the host's mount namespace. Arguments: pod id, seconds to wait for the lock, recover or
+delete, and the text of lium-sysbox-layer-reset.
 """
 import ctypes
 import fcntl
-import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
-import struct
+import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 
-JOURNALS = "/var/lib/lium-pod-layer-swap"
-LOCKS = "/run/lock"
-VALIDATOR_STARTS = "/var/lib/lium_validator_starts"
-# lium-sysbox-layer-reset's journals of an unfinished owner repair, named after the layer's path, and its wrapper's log
-OWNER_REPAIRS = "/var/lib/lium-sysbox-layer-reset"
-OWNER_REPAIR_LOG = "/var/log/lium/sysbox-runc.jsonl"
-OWNER_REPAIR_RUNTIME = "/usr/local/sbin/lium-sysbox-runc"
+HOST = "/proc/1/root"
+JOURNALS = HOST + "/var/lib/lium-pod-layer-swap"
+OWNER_REPAIR_UNFINISHED = HOST + "/var/lib/lium-sysbox-layer-reset/pending.jsonl"  # the boot repair of every layer was cut off
 TOKEN_LABEL = "io.lium.create-token"
+DOCKER_SOCKET = "/var/run/docker.sock"
 CONTAINERD = "/run/containerd/containerd.sock"
+LOCKS = "/run/lock/lium-pod-start."  # every start and remount of the pod holds this one shared
 DOCKER_TIMEOUT = 120
-FILES_TIMEOUT = 3600  # a layer with millions of files: its removal, and Sysbox's owner change after a stop
-NAME_HELD_TIMEOUT = 600  # dockerd may still be registering a create whose caller died
-QUOTA_HEADROOM = 16 << 20  # Docker cannot mount a layer whose quota is used up
+FILES_TIMEOUT = 1800  # Sysbox writes the owner of each file at every stop and start: minutes on a slow disk
+FREE_READS = 3
+START_NEEDS = 1 << 20  # Docker makes directories in the layer at each start and cannot with a used-up disk limit
+lock = None
+repair_program = ""
 
 
 class Refused(Exception):
-    """This recreate cannot keep the files; nothing was changed by the step. `retry`: the reason can go away by itself."""
+    """This recreate cannot keep the files. `retry`: the reason can go away by itself."""
 
     def __init__(self, reason, detail="", retry=False):
         super().__init__(f"{reason}: {detail}")
@@ -47,32 +53,81 @@ class Refused(Exception):
 
 
 class DockerError(Exception):
-    pass
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
 
 
-def docker(*args, timeout=DOCKER_TIMEOUT):
-    r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
-    if r.returncode != 0:
-        raise DockerError(f"docker {args[0]}: {r.stderr.strip()[-300:]}")
-    return r.stdout
+class DockerConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(DOCKER_SOCKET)
+
+
+def docker(method, path, body=None, timeout=DOCKER_TIMEOUT, **query):
+    connection = DockerConnection("docker", timeout=timeout)
+    try:
+        connection.request(method, f"{path}?{urllib.parse.urlencode(query)}", None if body is None else json.dumps(body),
+                           {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        data = response.read()
+    finally:
+        connection.close()
+    if response.status >= 400:
+        raise DockerError(response.status, data.decode(errors="replace").strip())
+    return json.loads(data) if data else None
 
 
 def inspect(container):
     """None only when Docker says there is no such container."""
     try:
-        return json.loads(docker("container", "inspect", container))[0]
+        return docker("GET", f"/containers/{container}/json")
     except DockerError as e:
-        if "no such container" in str(e).lower():
+        if e.status == 404:
             return None
         raise
 
 
+def running(info):
+    return bool(info["State"]["Running"] or info["State"].get("Pid"))
+
+
+def rename(container, name):
+    if inspect(container)["Name"] != "/" + name:
+        docker("POST", f"/containers/{container}/rename", name=name)
+
+
+def restart_policy(container, policy):
+    docker("POST", f"/containers/{container}/update", {"RestartPolicy": policy})
+
+
 def remove(container):
+    """False when Docker does not know the container."""
     try:
-        docker("rm", "-fv", container, timeout=FILES_TIMEOUT)
+        docker("DELETE", f"/containers/{container}", timeout=FILES_TIMEOUT, v=1, force=1)
+        return True
     except DockerError as e:
-        if "no such container" not in str(e).lower():
-            raise
+        if e.status == 404:
+            return False
+        raise
+
+
+def stop(container):
+    """Until Docker says it is stopped. A pod with Docker inside often fails the first stop, so it is asked again; its
+    processes are never killed directly, which would leave Sysbox in the middle of its work."""
+    deadline = time.monotonic() + FILES_TIMEOUT
+    while True:
+        try:
+            docker("POST", f"/containers/{container}/stop", timeout=max(1, deadline - time.monotonic()), t=10)
+        except (DockerError, TimeoutError):
+            pass  # what Docker says of the container decides
+        info = inspect(container)
+        if info is None or not running(info):
+            return
+        if time.monotonic() > deadline:
+            raise Refused("stop_unconfirmed", container, retry=True)
+        time.sleep(2)
 
 
 def read(path):
@@ -88,7 +143,7 @@ def fsync(path):
         os.close(fd)
 
 
-def exchange(one, other):
+def swap_directories(one, other):
     # the layer directory itself, never the diff inside it: with disk quotas the two diffs belong to different XFS
     # projects and the kernel refuses to exchange those (EXDEV). No mv --exchange before coreutils 9.5.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -107,205 +162,200 @@ def overwrite(path, text):
         os.fsync(f.fileno())
 
 
+def on_host(*command, timeout=DOCKER_TIMEOUT):
+    # it keeps the lock: a repair outlives a killed helper
+    return subprocess.run(["nsenter", "-t", "1", "-m", "--", *command], capture_output=True, text=True, timeout=timeout,
+                          pass_fds=[lock.fileno()] if lock else [])
+
+
+def snapshots(*args):
+    """Docker's containerd image store: a container's layer is the snapshot whose key is the container id."""
+    address = (docker("GET", "/info").get("Containerd") or {}).get("Address") or CONTAINERD
+    r = on_host("ctr", "--address", address, "-n", "moby", "snapshots", "--snapshotter", "overlayfs", *args)
+    if r.returncode != 0 and "not found" not in r.stderr:
+        raise Refused("layer_unreadable", f"ctr exited {r.returncode}: {r.stderr.strip()[-200:]}", retry=True)
+    return r.stdout
+
+
 def layer_of(info):
     """Where the container's writable layer is, with what overlay2 keeps in it about its own path."""
     driver = (info.get("GraphDriver") or {}).get("Name") or "overlayfs"
     if driver == "overlay2":
-        path = os.path.dirname(info["GraphDriver"]["Data"]["UpperDir"])
-        layer = {"dir": path, "upper": path + "/diff", "link": read(path + "/link"), "lower": read(path + "/lower"),
-                 "options": ""}
-        lowers = layer["lower"].split(":")
-    elif driver == "overlayfs":  # Docker's containerd image store: the snapshot's key is the container id
-        address = (json.loads(docker("info", "-f", "{{json .}}")).get("Containerd") or {}).get("Address") or CONTAINERD
-        r = subprocess.run(["ctr", "--address", address, "-n", "moby", "snapshots", "--snapshotter", "overlayfs",
-                            "mounts", "/", info["Id"]], capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
-        found = dict(re.findall(r"(upperdir|lowerdir)=([^,\n]+)", r.stdout))
-        if r.returncode != 0 or len(found) != 2:
-            raise Refused("layer_not_found", f"ctr exited {r.returncode}: {r.stderr.strip()[-200:]}")
-        layer = {"dir": os.path.dirname(found["upperdir"]), "upper": found["upperdir"], "options": r.stdout.strip()}
-        lowers = found["lowerdir"].split(":")
+        upper = info["GraphDriver"]["Data"]["UpperDir"]
+    elif driver == "overlayfs":
+        found = dict(re.findall(r"(upperdir|lowerdir)=([^,\n]+)", snapshots("mounts", "/", info["Id"])))
+        if len(found) != 2:
+            raise Refused("layer_unreadable", "no snapshot of the container", retry=True)
+        upper = found["upperdir"]
     else:
         raise Refused("storage_driver", driver)
+    # the real path: a store behind an absolute link is not reached through /proc/1/root
+    path = HOST + os.path.dirname(on_host("readlink", "-e", upper).stdout.rstrip("\n"))
+    if path == HOST:
+        raise Refused("layer_unreadable", "the container's layer directory is missing", retry=True)
+    layer = {"dir": path, "upper": upper}
+    if driver == "overlay2":
+        layer |= {"link": read(path + "/link"), "lower": read(path + "/lower")}
+    lowers = (layer["lower"] if driver == "overlay2" else found["lowerdir"]).split(":")
     # the first lower layer is the container's own (its /etc/hosts and the like); the rest is the image
     return {**layer, "id": info["Id"], "ino": os.stat(layer["dir"]).st_ino, "image_layers": lowers[1:]}
 
 
-def live_mount(layer):
-    """The overlay options while the layer is mounted, else None. Docker may give the upper dir relative to its store."""
-    tail = "/" + "/".join(layer["upper"].split("/")[-2:])
-    for line in read("/proc/self/mountinfo").splitlines():
-        found = re.search(r" - overlay \S+ (.*upperdir=([^,\s]+).*)", line)
-        if found and ("/" + found.group(2)).endswith(tail):
-            return found.group(1)
-    return None
+def drop_layer(layer):
+    """A layer Docker lost track of: a power cut can lose a container's record but not its directory."""
+    if "link" not in layer:
+        for key in (layer["id"], layer["id"] + "-init"):
+            snapshots("rm", key)
+        return
+    links = os.path.dirname(layer["dir"]) + "/l/"
+    for directory, link in ((layer["dir"], layer["link"]), (layer["dir"] + "-init", layer["lower"].split(":")[0][2:])):
+        shutil.rmtree(directory, ignore_errors=True)
+        if os.path.lexists(links + link):
+            os.remove(links + link)
 
 
-def overlay_feature(options):
-    """An overlay feature that ties a layer to its path or its lower layers, or None. An option not given is the kernel's."""
-    for name in ("metacopy", "redirect_dir", "index"):
-        given = re.search(rf"(?:^|[,\s]){name}=(\w+)", options)
+def mounted(layer):
+    uppers = re.findall(r" - overlay \S+ \S*?upperdir=([^,\s]+)", read("/proc/1/mountinfo"))
+    # Docker mounts with a path relative to its store when the options are long
+    return any(upper == layer["upper"] or layer["upper"].endswith("/" + upper) for upper in uppers)
+
+
+def open_in_sysbox():
+    """Every path sysbox-mgr has open. It walks a stopped pod's layer with a directory of it open all the time."""
+    paths = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
-            value = given.group(1) if given else read(f"/sys/module/overlay/parameters/{name}").strip()
-        except FileNotFoundError:
-            continue  # this kernel does not have it
-        if value not in ("off", "N", "follow", "nofollow"):
-            return f"{name}={value}"
-    return None
+            if read(f"/proc/{pid}/comm").strip() == "sysbox-mgr":
+                for fd in os.listdir(f"/proc/{pid}/fd"):
+                    try:
+                        paths.append(os.readlink(f"/proc/{pid}/fd/{fd}"))
+                    except FileNotFoundError:
+                        pass  # closed since the listing
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # ended since the listing
+    return paths
 
 
-def owner_repair_pending(layer):
-    name = hashlib.sha256(layer["upper"].encode()).hexdigest()[:16]
-    return any(os.path.exists(f"{OWNER_REPAIRS}/{f}") for f in (f"pending-{name}.jsonl", "pending.jsonl"))
+def wait_free(*layers):
+    """Docker says exited before Sysbox has given every file its owner back, and an exchange or a repair meanwhile leaves
+    wrong owners. A layer is free when its container is stopped and sysbox-mgr has nothing open in it, three times."""
+    deadline = time.monotonic() + FILES_TIMEOUT
+    reads = 0
+    while True:
+        for layer in layers:
+            info = inspect(layer["id"])
+            if info is not None and running(info):
+                raise Refused("container_running", layer["id"], retry=True)
+        paths = open_in_sysbox()
+        busy = [x["dir"] for x in layers if any(p.startswith(x["dir"][len(HOST):] + "/") for p in paths)]
+        reads = 0 if busy else reads + 1
+        if reads == FREE_READS:
+            break
+        if time.monotonic() > deadline:
+            raise Refused("in_use_by_sysbox", busy[0] if busy else "", retry=True)
+        time.sleep(1)
+    for layer in layers:
+        if mounted(layer):
+            raise Refused("layer_mounted", layer["id"], retry=True)
+
+
+def repair_owners(layer):
+    """A stopped layer whose files are still in Sysbox's uid range gets its owners back, each entry looked at: Sysbox
+    changes the top directory first, so that one proves nothing."""
+    r = on_host("python3", "-I", "-c", repair_program, "--layer", layer["upper"], timeout=FILES_TIMEOUT)
+    if r.returncode not in (0, 10):  # nothing to do, shifted back
+        said = (r.stdout.strip() or r.stderr.strip())[-300:]
+        raise Refused("owners_not_repaired", said, retry="several slices" not in said)
 
 
 def under_sysbox(info):
     return info["HostConfig"].get("Runtime") == "sysbox-runc"
 
 
-def repairs_owners(info):
-    runtimes = json.loads(docker("info", "-f", "{{json .Runtimes}}")) or {}
-    return (runtimes.get(info["HostConfig"]["Runtime"]) or {}).get("path") == OWNER_REPAIR_RUNTIME
-
-
-def sysbox_log(container):
-    """sysbox-mgr's last "registered [new] container" or "unregistered container" line for a container, empty if it has not
-    seen it since it started itself. Other lines can follow: with Docker's data outside /var/lib/docker it also releases
-    the container's resources right after each stop."""
-    unit = subprocess.run(["systemctl", "show", "--property=InvocationID", "--value", "sysbox-mgr"],
-                          capture_output=True, text=True, timeout=DOCKER_TIMEOUT).stdout.strip()
-    if not unit:
-        return ""
-    return subprocess.run(["journalctl", "--quiet", "--no-pager", "--output=cat", "--reverse", "--lines=1",
-                           f"--grep=registered (new )?container {container[:12]}", f"_SYSTEMD_INVOCATION_ID={unit}"],
-                          capture_output=True, text=True, timeout=DOCKER_TIMEOUT).stdout
-
-
-def wait_for_sysbox(container):
-    """docker stop returns after 30 s even if sysbox-mgr is not done: it still gives each file back to uid 0, by path, and
-    then saves the pod's nested Docker data. Until it is done the layer must not move, and the container cannot start."""
-    deadline = time.monotonic() + FILES_TIMEOUT
-    while (said := sysbox_log(container)) and "unregistered container" not in said:
-        if time.monotonic() > deadline:
-            raise Refused("still_stopping", container, retry=True)
-        time.sleep(1)
-    return said
-
-
-class ProjectQuota:
-    """The XFS project quota Docker sets on an overlay2 layer (--storage-opt size); limits and use in 512-byte blocks."""
-
-    LAYOUT = "=bbHI6Q56x"  # struct fs_disk_quota, 112 bytes: version, flags, fieldmask, id, hard, soft, 2 inode limits, blocks, inodes
-
-    def __init__(self, device, project):
-        self.device, self.project = device, project
-
-    @classmethod
-    def of(cls, layer):
-        device = os.path.dirname(layer["dir"]) + "/backingFsBlockDev"  # Docker makes it where it can set quotas
-        if not os.path.exists(device):
-            return None
-        fd = os.open(layer["dir"], os.O_RDONLY)
-        try:
-            project = struct.unpack("=5I8x", fcntl.ioctl(fd, 0x801C581F, bytes(28)))[3]  # FS_IOC_FSGETXATTR
-        finally:
-            os.close(fd)
-        return cls(device, project) if project else None
-
-    def _call(self, command, data):
-        libc = ctypes.CDLL(None, use_errno=True)
-        if libc.quotactl(ctypes.c_int(command << 8 | 2), os.fsencode(self.device), self.project, data) != 0:  # PRJQUOTA
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error), self.device)
-
-    def get(self):
-        """(hard limit, soft limit, used)"""
-        data = ctypes.create_string_buffer(112)
-        self._call(0x5803, data)  # Q_XGETQUOTA
-        fields = struct.unpack(self.LAYOUT, data.raw)
-        return fields[4], fields[5], fields[8]
-
-    def limit(self, hard, soft):
-        fields = (1, 2, 4 | 8, self.project, hard, soft, 0, 0, 0, 0)  # FS_PROJ_QUOTA; FS_DQ_BSOFT | FS_DQ_BHARD
-        self._call(0x5804, ctypes.create_string_buffer(struct.pack(self.LAYOUT, *fields), 112))  # Q_XSETQLIM
-        if self.get()[:2] != (hard, soft):
-            raise OSError(f"the disk limit of project {self.project} did not change")
-
-
 class LayerSwap:
     def __init__(self, pod_id):
         self.path = f"{JOURNALS}/{pod_id}.json"
-        self.moved_at = 0.0
+        self.staging = f"layer_swap_new_{pod_id}"  # B has the pod's name only while it has the files
         try:
             self.journal = json.loads(read(self.path))
         except FileNotFoundError:
             self.journal = None
 
-    def save(self):
+    def save(self, **changes):
+        journal = {**(self.journal or {}), **changes}
         os.makedirs(JOURNALS, mode=0o700, exist_ok=True)
         with open(self.path + ".new", "w") as f:
-            json.dump(self.journal, f)
+            json.dump(journal, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(self.path + ".new", self.path)
         fsync(JOURNALS)
+        self.journal = journal
 
-    def begin(self, name, container, token):
-        """Before A is stopped: refuse what can be known now, then write the journal and stop Docker restarting A."""
+    def forget(self):
+        os.remove(self.path)
+        fsync(JOURNALS)
+        self.journal = None
+
+    def prepare(self, names, kept_prefix, token):
+        """Find A, the first of `names` or else the newest container named `kept_prefix`..., and refuse what can be known
+        while it is untouched. No container at all: nothing is journaled and the pod starts from its image."""
+        ids = {name[1:]: c["Id"] for c in docker("GET", "/containers/json", all=1) for name in c["Names"]}
+        kept = max((name for name in ids if name.startswith(kept_prefix)), default=None)
+        container = next((ids[name] for name in [*names, kept] if name in ids), None)
+        if container is None:
+            return {"container": None}
         info = inspect(container)
-        if info is None:
-            raise Refused("container_missing", container)
         layer = layer_of(info)
-        self._check(info, layer, stopped=False)
-        self.journal = {"name": name, "token": token, "a": layer, "b": None, "ran": info["State"]["Running"],
-                        "restart": info["HostConfig"].get("RestartPolicy") or {}}
-        self.save()
-        docker("update", "--restart=no", layer["id"])
-        # the replacement is created from exactly this image, so its lower layers are A's
-        return {"image": info["Image"], "storage_opt": info["HostConfig"].get("StorageOpt") or {}}
+        try:
+            docker("GET", f"/images/{info['Image']}/json")
+        except DockerError as e:
+            if e.status == 404:
+                raise Refused("image_gone", info["Image"]) from e
+            raise
+        # on XFS this is what the layer's own disk limit leaves
+        space = os.statvfs(layer["dir"] + "/" + os.path.basename(layer["upper"]))
+        if space.f_bavail * space.f_frsize < START_NEEDS:
+            raise Refused("no_space", "the pod's disk is full, so no container can start on it")
+        if under_sysbox(info) and os.path.exists(OWNER_REPAIR_UNFINISHED):
+            raise Refused("owner_repair_unfinished", retry=True)
+        self.save(decision="PREPARED", name=names[0], token=token, a=layer, b=None, creating=False,
+                  restart=info["HostConfig"].get("RestartPolicy") or {"Name": "no"}, sysbox=under_sysbox(info))
+        return {"container": container, "image": info["Image"]}
 
-    def replace(self, container):
-        """B exists, not started: write it down, then check that the two layers can trade places."""
-        info = inspect(container)
-        if info is None:
-            raise Refused("replacement_missing", container)
-        if (info["Config"].get("Labels") or {}).get(TOKEN_LABEL) != self.journal["token"]:
-            raise Refused("replacement_unknown", container)
-        b = self.journal["b"] = layer_of(info)
-        self.save()
+    def park(self, aside):
+        """Take A off its name and stop it; its layer is then free and every file has its own owner."""
+        a = self.journal["a"]
+        restart_policy(a["id"], {"Name": "no"})
+        if inspect(a["id"])["Name"] == "/" + self.journal["name"]:
+            rename(a["id"], aside)
+        stop(a["id"])
+        wait_free(a)
+        if self.journal["sysbox"]:
+            repair_owners(a)
+
+    def create(self, version, config):
+        """B, not started, from the body of a Docker API create call. Its image and disk limit are A's."""
         a = self.journal["a"]
         old = inspect(a["id"])
-        self._check(old, a)
-        self._check(info, b)
-        if under_sysbox(old) and not wait_for_sysbox(a["id"]) and self.journal["ran"]:
-            # it stopped just now, so Sysbox must know it; one that has not run since the host's boot is unknown to it
-            raise Refused("stop_unconfirmed", a["id"], retry=True)
-        if under_sysbox(old) and not under_sysbox(info) and os.stat(a["upper"]).st_uid != 0:
-            raise Refused("layer_owner", "in Sysbox's range, and the replacement does not run under Sysbox")
+        if config["Labels"].get(TOKEN_LABEL) != self.journal["token"]:
+            raise Refused("token")
+        host = {**config["HostConfig"], "RestartPolicy": {"Name": "no"}, "StorageOpt": old["HostConfig"].get("StorageOpt")}
+        self.save(creating=True)
+        created = docker("POST", f"/v{version}/containers/create", {**config, "Image": old["Image"], "HostConfig": host},
+                         timeout=FILES_TIMEOUT, name=self.staging)
+        info = inspect(created["Id"])
+        b = layer_of(info)
+        self.save(b=b)
+        if info["HostConfig"]["Runtime"] != old["HostConfig"]["Runtime"]:
+            raise Refused("other_runtime", info["HostConfig"]["Runtime"])
         if os.stat(a["dir"]).st_dev != os.stat(b["dir"]).st_dev:
             raise Refused("other_filesystem")
         if a["image_layers"] != b["image_layers"]:
             raise Refused("other_image_layers")
         if any(len(a.get(k, "")) != len(b.get(k, "")) for k in ("link", "lower")):
             raise Refused("layer_format")
-
-    def _check(self, info, layer, stopped=True):
-        state = info["State"]
-        if stopped and (state["Running"] or state.get("Pid")):
-            raise Refused("container_running", layer["id"], retry=True)
-        if stopped:
-            wait_for_sysbox(layer["id"])
-        mount = live_mount(layer)
-        if stopped and mount:
-            raise Refused("layer_mounted", layer["id"], retry=True)
-        feature = overlay_feature(mount or layer["options"])
-        if feature:
-            raise Refused("overlay_feature", feature)
-        if owner_repair_pending(layer):
-            # the repair finishes at this path only: moved away, setuid bits and capabilities would stay stripped
-            raise Refused("owner_repair_pending", layer["id"], retry=True)
-        if under_sysbox(info) and not repairs_owners(info):
-            # a start that fails in Sysbox leaves the files in the pod's uid range; only this wrapper moves them back
-            raise Refused("owner_repair_not_installed", retry=True)
+        return {"container": b["id"]}
 
     def holder(self):
         """'a' or 'b': whose path has the renter's directory. Anything else is not guessed at."""
@@ -329,112 +379,131 @@ class LayerSwap:
         for parent in {os.path.dirname(x["dir"]) for x in layers}:
             fsync(parent)
 
-    def move(self, to="b"):
-        """Put the renter's directory at this container's path, whatever was done before. Both must be stopped."""
-        for side in ("a", "b"):
-            layer = self.journal[side]
-            info = inspect(layer["id"])
-            if info is not None:
-                self._check(info, layer)
-            elif live_mount(layer) or owner_repair_pending(layer):
-                raise Refused("layer_mounted", layer["id"], retry=True)
-        if self.holder() != to:
-            exchange(self.journal["a"]["dir"], self.journal["b"]["dir"])
+    def exchange(self):
+        """The renter's directory goes to B's path, and B becomes the container with the pod's name. Safe to repeat."""
+        a, b = self.journal["a"], self.journal["b"]
+        wait_free(a, b)
+        # Docker does not sync a new container's own files: after a power cut it would no longer know B
+        root = HOST + docker("GET", "/info")["DockerRootDir"]
+        for directory in (f"{root}/containers/{b['id']}", f"{root}/image/overlay2/layerdb/mounts/{b['id']}"):
+            if os.path.isdir(directory):
+                for name in os.listdir(directory):
+                    fsync(f"{directory}/{name}")
+                fsync(directory)
+                fsync(os.path.dirname(directory))
+        if self.holder() == "a":
+            swap_directories(a["dir"], b["dir"])
         self.write_links()
-        if to == "b":
-            # which files the pod's own start wrote, not the renter: the next stop reads it by container id
-            starts = f"{VALIDATOR_STARTS}/{self.journal['a']['id']}"
-            if os.path.exists(starts):
-                shutil.copyfile(starts, f"{VALIDATOR_STARTS}/{self.journal['b']['id']}")
-        self._let_it_start(self.journal[to])
-        self.moved_at = time.time()
+        rename(b["id"], self.journal["name"])
 
-    def move_back(self):
-        if self.journal["b"]:
-            self.move(to="a")
-        else:
-            self._let_it_start(self.journal["a"])
-
-    def _let_it_start(self, layer):
-        """A start needs Sysbox to be done with the last stop, and room on a full disk. The limit stays raised: every
-        later start needs that room again."""
-        wait_for_sysbox(layer["id"])
-        quota = ProjectQuota.of(layer)
-        if quota is None:
-            return
-        extra = QUOTA_HEADROOM // 512
-        hard, soft, used = quota.get()
-        if hard and hard - used < extra:
-            quota.limit(hard + extra, soft and soft + extra)
-
-    def started(self):
-        """The caller's docker start of the pod returned: it proves nothing about the files' owners under Sysbox."""
-        layer = self.journal[self.holder()]
-        info = inspect(layer["id"])
-        if info is None or not info["State"]["Running"]:
-            raise Refused("not_running", layer["id"])
-        if under_sysbox(info):
-            base = int(read(f"/proc/{info['State']['Pid']}/uid_map").split()[1])
-            owner = os.stat(layer["upper"]).st_uid
-            if owner not in (0, base) or owner_repair_pending(layer) or self._owners_unresolved(layer["id"]):
-                raise Refused("owners_not_repaired", f"{owner}, the pod's range starts at {base}")
-
-    def _owners_unresolved(self, container):
+    def start(self):
         try:
-            lines = read(OWNER_REPAIR_LOG).splitlines()
-        except FileNotFoundError:
-            return False
-        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.moved_at))
-        events = [json.loads(line) for line in lines if line.startswith("{") and line.endswith("}")]
-        return any(e["container"] == container and e["at"] >= since and e["event"] == "unresolved" for e in events)
+            docker("POST", f"/containers/{self.journal['b']['id']}/start", timeout=FILES_TIMEOUT)
+        except TimeoutError as e:
+            # nothing may be undone now: the journal stays, and the next process waits for Docker and then undoes it
+            raise Refused("still_starting", retry=True) from e
 
-    def settle(self):
-        """Whoever holds the files is the pod: it gets the name and the restart policy, the other container goes, and so
-        does the journal. The end of a recreate, of its undo, and of one a crash cut off. Safe to run again."""
-        if not self.journal:
-            return {"pod": None}
-        journal = self.journal
-        self.write_links()  # before any removal: Docker removes a layer by what its link says
-        side = self.holder()
-        if side == "b" and inspect(journal["b"]["id"]) is None and inspect(journal["a"]["id"]):
-            self.move(to="a")  # a power cut can lose the replacement's record in Docker but not its directory
-            side = "a"
-        pod = journal[side]["id"]
-        if not inspect(pod)["State"]["Running"]:
-            self._let_it_start(journal[side])
-        if side == "b":
-            remove(journal["a"]["id"])
-        deadline = time.monotonic() + NAME_HELD_TIMEOUT
+    def commit(self):
+        """B is the pod from here on. What is left of the cleanup does not fail the recreate: the next process ends it."""
+        self.save(decision="COMMITTED")
+        try:
+            self._finish()
+        except Exception as e:  # noqa: BLE001
+            return {"left": f"{type(e).__name__}: {e}"[:300]}
+
+    def _finish(self):
+        restart_policy(self.journal["b"]["id"], self.journal["restart"])  # fails, before A goes, if Docker lost B
+        remove(self.journal["a"]["id"])
+        self.forget()
+
+    def _replacements(self):
+        label = json.dumps({"label": [f"{TOKEN_LABEL}={self.journal['token']}"]})
+        found = [c["Id"] for c in docker("GET", "/containers/json", all=1, filters=label)]
+        return [c for c in found if c != self.journal["a"]["id"]]
+
+    def _remove_replacement(self):
+        """B, also one whose create a killed helper left under way: dockerd holds the staging name until it is done."""
+        a, b = self.journal["a"], self.journal["b"]
+        deadline = time.monotonic() + FILES_TIMEOUT
         while True:
-            if side == "a":
-                ours = docker("ps", "-aq", "--no-trunc", "--filter", f"label={TOKEN_LABEL}={journal['token']}").split()
-                for replacement in set(ours) - {pod}:
-                    remove(replacement)
-            if inspect(pod)["Name"] == "/" + journal["name"]:
+            for container in self._replacements():
+                remove(container)
+            if b or not self.journal["creating"]:
                 break
             try:
-                # taking the name also proves that no create of the replacement is still under way
-                docker("rename", pod, journal["name"])
+                rename(a["id"], self.staging)
+                self.save(creating=False)
                 break
             except DockerError as e:
-                if "already in use" not in str(e):
+                if e.status != 409 or time.monotonic() > deadline:
                     raise
-                if time.monotonic() > deadline:
-                    raise Refused("name_held", journal["name"], retry=True) from e
             time.sleep(2)
-        policy = journal["restart"]
-        retries = f":{policy['MaximumRetryCount']}" if policy.get("MaximumRetryCount") else ""
-        docker("update", f"--restart={policy.get('Name') or 'no'}{retries}", pod)
-        os.remove(self.path)
-        fsync(JOURNALS)
-        self.journal = None
-        return {"pod": pod, "kept_by": side}
+        if b:
+            drop_layer(b)
+
+    def undo(self):
+        """Any failure before the commit: A gets its files, its name and its restart policy back, also when it cannot
+        start. The caller then starts it. Safe to run again; if a step fails, nothing is removed and the journal stays."""
+        if not self.journal:
+            return {"pod": None}
+        if self.journal["decision"] != "PREPARED":
+            raise Refused("decided", self.journal["decision"])
+        a, b = self.journal["a"], self.journal["b"]
+        side = self.holder()
+        for container in self._replacements():
+            stop(container)  # waits for a start of it that is still under way
+        if side == "b" or not running(inspect(a["id"])):
+            try:
+                wait_free(*filter(None, (a, b)))
+                if self.journal["sysbox"]:
+                    repair_owners(self.journal[side])
+            except Refused:
+                if side == "b":  # a layer never leaves a path before it is free and repaired
+                    raise
+        if b and inspect(b["id"]):
+            rename(b["id"], self.staging)
+        if side == "b":
+            swap_directories(a["dir"], b["dir"])
+        self.write_links()
+        self._remove_replacement()
+        rename(a["id"], self.journal["name"])
+        restart_policy(a["id"], self.journal["restart"])
+        self.forget()
+        return {"pod": a["id"]}
+
+    def delete(self):
+        """The pod goes, wherever its files are: no exchange, so it does not wait for Sysbox to end a stop."""
+        if not self.journal:
+            return {"pod": None}
+        self.save(decision="DELETING")
+        self._remove_replacement()
+        a = self.journal["a"]
+        if not remove(a["id"]):
+            drop_layer(a)
+        self.forget()
+        return {"pod": None}
+
+    def recover(self):
+        """Finish what an earlier process left."""
+        if not self.journal:
+            return {"pod": None}
+        if self.journal["decision"] == "DELETING":
+            return self.delete()
+        if self.journal["decision"] == "PREPARED":
+            return self.undo()
+        if self.holder() != "b":
+            raise RuntimeError("committed, but the files are at the old container; nothing was changed")
+        pod = self.journal["b"]["id"]
+        self._finish()
+        return {"pod": pod}
 
 
-def main(pod_id, wait):
-    if not re.fullmatch(r"[\w.-]+", pod_id):
-        sys.exit("bad pod id")
-    lock = open(f"{LOCKS}/lium-pod-layer-swap.{pod_id}", "a")
+def main(pod_id, wait, first, repair):
+    global lock, repair_program
+    repair_program = repair
+    if not re.fullmatch(r"[\w.-]+", pod_id) or first not in ("recover", "delete"):
+        sys.exit("bad arguments")
+    lock = open(LOCKS + pod_id, "a")
     deadline = time.monotonic() + float(wait)
     while True:
         try:
@@ -442,7 +511,7 @@ def main(pod_id, wait):
             break
         except BlockingIOError:
             if time.monotonic() >= deadline:
-                print(json.dumps({"ok": False, "reason": "locked", "retry": True}), flush=True)
+                print(json.dumps({"ok": False, "reason": "locked", "detail": "", "retry": True}), flush=True)
                 return
             time.sleep(0.2)
     swap = None
@@ -452,25 +521,27 @@ def main(pod_id, wait):
             reply = {"ok": True, **(call() or {})}
         except Refused as e:
             reply = {"ok": False, "reason": e.reason, "detail": e.detail, "retry": e.retry}
+        except DockerError as e:
+            reply = {"ok": False, "reason": "docker", "detail": str(e)[:2000], "retry": True}
         except Exception as e:  # noqa: BLE001 - unknown state: the journal stays for the next process
             reply = {"ok": False, "reason": "error", "detail": f"{type(e).__name__}: {e}"[:500], "retry": True}
         print(json.dumps(reply), flush=True)
         return reply["ok"]
 
-    def recover():
+    def begin():
         nonlocal swap
         swap = LayerSwap(pod_id)
-        return swap.settle()
+        return getattr(swap, first)()
 
-    if not answer(recover):
+    if not answer(begin):
         return
     for line in sys.stdin:  # ends with the caller's connection, and the lock with it
         request = json.loads(line)
         operation = request.pop("do")
-        if operation not in ("begin", "replace", "move", "move_back", "started", "settle"):
+        if operation not in ("prepare", "park", "create", "exchange", "start", "commit", "undo", "delete"):
             sys.exit(f"unknown operation {operation}")
         answer(lambda: getattr(swap, operation)(**request))
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    main(*sys.argv[1:5])
