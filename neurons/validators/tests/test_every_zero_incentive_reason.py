@@ -347,11 +347,7 @@ def _passed_but_zero(event_reason: str, remediation: str, **overrides) -> JobRes
 
 PASSED_BUT_ZERO = [
     (FinalizeMessages.COMPLETED.reason, "Address issues: WARNING: Collateral required but not deposited", {}),
-    (
-        TenantEnforcementMessages.ALREADY_RENTED.reason,
-        "No action needed. WARNING: Collateral required but not deposited",
-        {"is_rented": True},
-    ),
+    (TenantEnforcementMessages.ALREADY_RENTED.reason, "No action needed.", {"is_rented": True}),
 ]
 
 
@@ -365,6 +361,27 @@ def test_a_run_that_passed_every_check_gets_no_validation_failed(engine, event_r
 
     # no "fix the failed check" for a node that failed none; nothing new is recorded for it
     assert _codes(result) == []
+
+
+@pytest.mark.parametrize("engine", [RentalPriceIncentive, DefaultIncentive])
+def test_a_rented_node_zeroed_by_a_non_fatal_check_says_why(engine):
+    slow = "A rented pod gets far too little network or disk throughput (network: pypi 2.1 Mbps, 10 Mbps required)"
+    result = _passed_but_zero(
+        TenantEnforcementMessages.ALREADY_RENTED.reason,
+        f"No action needed. WARNING: {slow} | A GPU is not the model the node reports",
+        is_rented=True,
+    )
+    incentive = engine(IncentiveConfig(), scoring_rates(), {"hk": [result]}, {}, policy=ScoringPolicy.current())
+
+    incentive._pre_process_job_result("hk", result)
+
+    assert _codes(result) == [ZeroIncentiveReason.RENTED_SCORE_ZEROED]
+    reason = result.zero_incentive_reasons[0]
+    assert reason.message_for_miner == (
+        "No subnet incentive while rented: A rented pod gets far too little network or disk throughput; "
+        "A GPU is not the model the node reports. Open the node in the portal for the fix."
+    )
+    assert reason.context["detail"].startswith(slow)
 
 
 @pytest.mark.parametrize("engine", [RentalPriceIncentive, DefaultIncentive])
