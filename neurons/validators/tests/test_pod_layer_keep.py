@@ -5,6 +5,7 @@ import contextlib
 import json
 import shlex
 import subprocess
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -18,7 +19,7 @@ from payload_models.payloads import (
     FailedContainerErrorCodes,
     FailedContainerRequest,
 )
-from services import docker_service, pod_layer_keep
+from services import docker_service, pod_layer_keep, rental_docker_sdk
 from services.container_cleanup import ContainerCleanup
 from services.docker_service import DockerService, _CreateCancelledByDelete
 from services.pod_layer_keep import LayerNotKept, finish_layer_swap
@@ -373,6 +374,50 @@ async def test_what_a_recreate_left_is_finished_only_where_there_is_a_journal():
         await finish_layer_swap(busy, "pod-1", timeout=5)
 
 
+def _check_context(redis, dry_run=False):
+    services = SimpleNamespace(redis=redis, container_cleanup=ContainerCleanup(dry_run=dry_run))
+    return SimpleNamespace(services=services, executor=SimpleNamespace(uuid="node"))
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_leaves_a_cut_off_recreate_as_it_is():
+    from services.task.checks import stale_container_cleanup as check
+
+    ssh = Mock(run=AsyncMock(return_value=_ssh_result(stdout=f"{pod_layer_keep.SWAP_JOURNALS_DIR}/pod-1.json\n")))
+    redis = Mock()
+
+    unfinished = await check._finish_layer_swaps(_check_context(redis, dry_run=True), ssh, AsyncMock())
+
+    assert unfinished == {"pod-1"}  # the sweep reports neither of its containers
+    assert ssh.run.await_count == 1 and redis.mock_calls == []
+
+
+@pytest.mark.asyncio
+async def test_other_docker_calls_go_on_while_every_recreate_waits_for_its_helper():
+    waiting = rental_docker_sdk._DOCKER_EXECUTOR_MAX_WORKERS
+    released, started = threading.Event(), threading.Barrier(waiting + 1)
+
+    def run(spec, adopt_existing):
+        started.wait(10)
+        released.wait(10)
+        return NEW
+
+    client = Mock(_run_container_sync=run)
+    runs = [
+        asyncio.create_task(
+            RentalDockerSdkClient._run_container_once(client, SimpleNamespace(keep_layer=Mock()), adopt_existing=False)
+        )
+        for _ in range(waiting)
+    ]
+    try:
+        await asyncio.to_thread(started.wait, 10)  # all of them wait now
+        async with asyncio.timeout(5):
+            assert await rental_docker_sdk._in_docker_thread(lambda: "answered") == "answered"
+    finally:
+        released.set()
+    assert await asyncio.gather(*runs) == [NEW] * waiting
+
+
 @pytest.mark.parametrize("own", [True, False])
 @pytest.mark.parametrize(
     "over, inflight, first", [(False, False, "recover"), (True, False, "delete"), (False, True, None)]
@@ -389,7 +434,7 @@ async def test_the_node_check_finishes_a_recreate_that_was_cut_off(monkeypatch, 
         get=AsyncMock(side_effect=lambda key: b"1" if own and key == "kept_layer_swap:node:pod-1" else None),
         delete=AsyncMock(),
     )
-    ctx = SimpleNamespace(services=SimpleNamespace(redis=redis), executor=SimpleNamespace(uuid="node"))
+    ctx = _check_context(redis)
     ssh = Mock(run=AsyncMock(return_value=_ssh_result(stdout="/proc/1/root/var/lib/lium-pod-layer-swap/pod-1.json\n")))
 
     unfinished = await check._finish_layer_swaps(ctx, ssh, AsyncMock(return_value=over))
@@ -413,7 +458,7 @@ async def test_the_node_check_keeps_the_mark_of_a_pod_the_validator_had_stopped(
     redis.store["kept_layer_swap:node:pod-1"] = "1"
     if before:
         redis.store["stopped_by_recovery:pod-1"] = before
-    ctx = SimpleNamespace(services=SimpleNamespace(redis=redis), executor=SimpleNamespace(uuid="node"))
+    ctx = _check_context(redis)
     ssh = Mock(run=AsyncMock(return_value=_ssh_result(stdout="/proc/1/root/var/lib/lium-pod-layer-swap/pod-1.json\n")))
 
     await check._finish_layer_swaps(ctx, ssh, AsyncMock(return_value=False))

@@ -133,6 +133,16 @@ async def _in_docker_thread(func: Callable, /, *args, **kwargs):
     return await loop.run_in_executor(_DOCKER_EXECUTOR, partial(func, *args, **kwargs))
 
 
+async def _in_own_thread(func: Callable, /, *args, **kwargs):
+    # a kept-layer recreate waits up to an hour per step for the helper on the node: 32 of them would hold every
+    # thread of the pool above, and every other Docker call would queue behind them
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="docker-kept-layer")
+    try:
+        return await asyncio.get_running_loop().run_in_executor(executor, partial(func, *args, **kwargs))
+    finally:
+        executor.shutdown(wait=False)
+
+
 class RentalDockerConnectionError(RuntimeError):
     """Raised when Docker SDK over SSH cannot be constructed safely."""
 
@@ -806,7 +816,8 @@ class RentalDockerSdkClient:
 
     async def _run_container_once(self, spec: ContainerRunSpec, *, adopt_existing: bool) -> str | None:
         try:
-            return await _in_docker_thread(self._run_container_sync, spec, adopt_existing=adopt_existing)
+            in_thread = _in_docker_thread if spec.keep_layer is None else _in_own_thread
+            return await in_thread(self._run_container_sync, spec, adopt_existing=adopt_existing)
         except (RentalDockerOperationError, ContainerCreateRefused):
             raise
         except Exception as exc:

@@ -376,6 +376,8 @@ async def _finish_layer_swaps(ctx: Context, ssh_client, ended: Callable[[str], A
     except Exception as e:  # noqa: BLE001 - the next cycle looks again
         logger.warning(_m("Interrupted layer swaps not read", extra={"executor_uuid": ctx.executor.uuid, "error": str(e)}))
         return frozenset()
+    if ctx.services.container_cleanup.dry_run:  # only reports, like the sweep
+        return frozenset(PurePosixPath(journal).stem for journal in journals)
     for journal in journals:
         pod_id = PurePosixPath(journal).stem
         try:
