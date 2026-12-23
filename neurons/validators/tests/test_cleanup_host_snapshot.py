@@ -147,7 +147,7 @@ async def test_a_cache_with_no_running_filler_adds_only_the_one_disk_measurement
     [
         ("RENTAL", {"rental": [[f"pod_{STRAY}", STRAY, _created_at(600)]]}),
         ("DANGLING", {"dangling": ["a" * 64]}),
-        ("CREATED", {"created": [f"{'b' * 64} lium_capability_check_1_abcdef"]}),
+        ("CREATED", {"created": [f"{'b' * 64} lium_capability_check_1_abcdef 2 days ago"]}),
         ("VOL", {"vol": [CACHE]}),
         ("FILLER", {"vol": [CACHE]}),  # a failed filler read counts as a running filler: no reclaim
     ],
