@@ -3262,7 +3262,7 @@ async def test_a_pod_being_deleted_owns_its_gpu_process(context_factory, other, 
     way, on its GPU."""
     ctx = _unnamed_pod_ctx(
         context_factory,
-        DummySSHClient(pod_running=True),
+        _DeletingSiblingSSH(pod_running=True),
         [{"container_name": "pod_53a68595", "pid": 1}, {"container_name": other, "pid": 2}],
     )
     ctx.state.rented_data.deleting_pods_by_executor = {
