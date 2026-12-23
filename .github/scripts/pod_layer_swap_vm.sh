@@ -27,6 +27,12 @@ vm() { ssh "${options[@]}" -p 2222 root@127.0.0.1 "$@"; }
 wait_up() { for _ in $(seq 120); do vm true 2>/dev/null && return; sleep 2; done; echo "the machine did not come up"; exit 1; }
 wait_up
 vm cloud-init status --wait >/dev/null || true
+if [ "$ubuntu" = jammy ]; then  # its first kernel is 5.15; the fleet's oldest is 6.8
+    vm 'apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y linux-image-virtual-hwe-22.04 >/dev/null'
+    vm reboot || true
+    sleep 10; wait_up
+    vm uname -r | grep '^6\.'
+fi
 
 scp -q "${options[@]}" -P 2222 "$repo/neurons/executor/nvidia_docker_sysbox_setup.sh" \
     "$repo/neurons/validators/src/miner_jobs/pod_layer_swap.py" "$repo/.github/scripts/pod_layer_swap_gate.py" root@127.0.0.1:

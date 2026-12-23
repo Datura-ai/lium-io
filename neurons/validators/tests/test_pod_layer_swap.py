@@ -237,6 +237,8 @@ def test_refused_while_the_pod_is_untouched(host, monkeypatch):
     assert reason() == ("no_space", False)
     host.containers["aaaa"]["GraphDriver"]["Name"] = "btrfs"
     assert reason() == ("storage_driver", False)
+    monkeypatch.setattr(swap.os, "uname", lambda: SimpleNamespace(release="5.15.0-164-generic"))
+    assert reason() == ("kernel_too_old", False)
 
 
 @pytest.mark.parametrize("length, owner, refused", [(4095, 165536, False), (4096, 165536, True), (4096, 0, False)])
@@ -261,6 +263,11 @@ def test_a_path_sysbox_fails_at_is_refused_before_the_stop(host, monkeypatch, le
     else:
         go(host, "prepare")
     assert host.containers["aaaa"]["State"]["Running"]
+
+
+def test_prepare_tells_the_disk_limit_the_pod_keeps(host):
+    assert swap.LayerSwap("pod-id").prepare(["pod"], "kept_", "token") == {
+        "container": "aaaa", "image": "sha256:image", "disk_limit": "1g"}
 
 
 def test_the_container_an_earlier_failed_try_left_is_the_pod(host):
