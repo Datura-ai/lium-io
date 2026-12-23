@@ -2467,6 +2467,8 @@ class _EditSwap:
         self.left_to_delete = False
         # the wait after `docker kill` ended with Docker answering that the container still runs
         self.running_after_kill = False
+        # the host pid of the init the direct kill saw gone: while Docker still names it, its "running" is stale
+        self.dead_init_pid: str | None = None
         # the create's Docker SDK connection, independent of the SSH session: stops a renamed pod a dead SSH lost track of
         self.docker_client = docker_client
         self.container_name = container_name
@@ -2827,6 +2829,8 @@ class _EditSwap:
         stopped, init_gone = await self._docker_reports_stopped(parked, deadline, probe)
         if init_gone:
             direct = re.sub(r"init=\w+", "init=gone", direct)
+        if dead_init := re.search(r"\bpid=(\d+) .*init=gone", direct or ""):
+            self.dead_init_pid = dead_init.group(1)
         # processes of the container that outlived the direct kill (or a kill that verified no id) fail the park,
         # whatever Docker reports of the container
         return direct, stopped and not DockerCommand.processes_left(direct)
@@ -2918,7 +2922,7 @@ class _EditSwap:
             return "unknown"
         try:
             command = (
-                "/usr/bin/docker inspect --type container -f '{{.Id}} {{.Name}} {{.State.Status}}' "
+                "/usr/bin/docker inspect --type container -f '{{.Id}} {{.Name}} {{.State.Status}} {{.State.Pid}}' "
                 + shlex.quote(self.parked_id)
             )
             # Bound open, wait and close separately. The normal ten-second margin on
@@ -2926,11 +2930,11 @@ class _EditSwap:
             result = await _run_closing_channel_on_timeout(
                 self.ssh_client, _host_bounded_command(command, 2), timeout=2
             )
-            identity, name, status = (result.stdout or "").split()
+            identity, name, status, init_pid = (result.stdout or "").split()
             if result.exit_status or identity != self.parked_id or name != f"/{self.container_name}":
                 return "unknown"
             if status == "running":
-                return "running"
+                return "unknown" if init_pid == self.dead_init_pid else "running"
             if status in ("dead", "exited"):
                 return "down"
         except Exception:
