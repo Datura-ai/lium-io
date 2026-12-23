@@ -45,7 +45,7 @@ _RESERVE_SECONDS = (
     SNAPSHOT_TIMEOUT_SECONDS + _RENTED_REREAD_TIMEOUT_SECONDS + WRITE_TIMEOUT_SECONDS + _AFTER_CHECK_SLACK_SECONDS
 )
 # The 256 MiB write ends inside a drive's own write cache: a host whose disk held ~90 MB/s under load read ~3 GB/s.
-# This write runs past that cache and logs the rate over its second half, the drive's own speed. Shadow only.
+# This write runs past that cache and reads the rate over its second half, the drive's own speed.
 SUSTAINED_SECONDS = 30
 SUSTAINED_MAX_MIB = 16 * 1024
 # written over and over: a rent that starts meanwhile is sized on the free disk, so the write must not take much of it
@@ -102,7 +102,7 @@ class IdleDiskWriteCheck:
     RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). A slow node is measured every SLOW_RETRY_SECONDS; from its second slow reading
     in a row the backend takes it off the market until one passes. Its score and a running filler are untouched.
     A second container then writes O_DIRECT for SUSTAINED_SECONDS, past the drive's own write cache, and logs
-    IDLE_DISK_WRITE_SUSTAINED: no verdict, not sent to the backend.
+    IDLE_DISK_WRITE_SUSTAINED. Under the same limit it replaces the short reading and counts as slow.
     A node running a filler counts as busy from IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S (sectors read plus written): a
     filler moving its disk under the rented busy line would otherwise lower the reading. The filler comes from the
     cycle-start list, or else from the backend's fresh list, so a filler started mid-cycle counts too. DAH-5385:
@@ -172,37 +172,36 @@ class IdleDiskWriteCheck:
             )
         )
         if measured:
-            try:
-                await ctx.services.redis.set(
-                    _reading_key(ctx), ":".join(map(str, what["reading"])), ex=_READING_TTL_SECONDS
-                )
-            except Exception:  # noqa: BLE001 — the next cycles send nothing until the next probe; this one still does
-                logger.warning(_m("Idle disk write: reading not stored", extra=get_extra_info(ctx.default_extra)))
-            await self._log_sustained_write(ctx, started_at)
+            await _store_reading(ctx, what["reading"])
+            tail = await self._sustained_write(ctx, started_at)
+            if verdict == "pass" and tail is not None and tail < settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S:
+                verdict = "fail"
+                what["reading"] = DiskReading(tail, time.time(), slow_before + 1)
+                await _store_reading(ctx, what["reading"])
         return f"measured: {verdict or 'no verdict'}"
 
-    async def _log_sustained_write(self, ctx: Context, idle_since: float) -> None:
+    async def _sustained_write(self, ctx: Context, idle_since: float) -> float | None:
+        """MB/s past the drive's own cache; None when not measured or written too fast to have a second half."""
         # a container of its own, after the short reading is stored: a disk that stalls here cannot lose that reading
         if ctx.state.verifyx_cold_retry is not None:
             # the retry decides whether the node passes, so the task's last minutes belong to it
-            return
+            return None
         if task_seconds_left(ctx) < _SUSTAINED_RESERVE_SECONDS:
-            return
+            return None
         # also sees a rent that was created and finished its create during the short write
         busy, _ = await _not_idle_now(ctx, RENTAL_STATE_TIMEOUT_SECONDS, backend=False, created_since=idle_since)
         if busy is not None:
-            return
+            return None
         result = await ctx.runner.run(
             download_speed_command(bool(ctx.state.sysbox_runtime), _SUSTAINED_SCRIPT),
             timeout=SUSTAINED_TIMEOUT_SECONDS,
             retryable=False,
         )
+        sustained = parse_sustained(result.stdout or "")
         logger.info(
-            _m(
-                "IDLE_DISK_WRITE_SUSTAINED",
-                extra=get_extra_info({**ctx.default_extra, **parse_sustained(result.stdout or "")}),
-            )
+            _m("IDLE_DISK_WRITE_SUSTAINED", extra=get_extra_info({**ctx.default_extra, **sustained}))
         )
+        return sustained.get("sustained_tail_mb_per_s")
 
     async def _skip_reason(self, ctx: Context, key: str, what: dict) -> str | None:
         """Why not now: not due, too little task time, or the node not idle. None = write now."""
@@ -292,6 +291,13 @@ def parse_sustained(stdout: str) -> dict:
 
 def _reading_key(ctx: Context) -> str:
     return f"{_READING_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+
+
+async def _store_reading(ctx: Context, reading: DiskReading) -> None:
+    try:
+        await ctx.services.redis.set(_reading_key(ctx), ":".join(map(str, reading)), ex=_READING_TTL_SECONDS)
+    except Exception:  # noqa: BLE001 — the next cycles send nothing until the next probe; this one still does
+        logger.warning(_m("Idle disk write: reading not stored", extra=get_extra_info(ctx.default_extra)))
 
 
 async def _last_reading(ctx: Context) -> DiskReading | None:

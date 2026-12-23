@@ -370,7 +370,7 @@ def sustained_writes(runner) -> int:
     return sum(module.SUSTAINED_MARKER in c for c in runner.commands)
 
 
-async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_short_write(caplog):
+async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_the_short_write_when_it_passes(caplog):
     with flags() as clock, caplog.at_level("INFO"):
         ctx, runner, _ = make_ctx(clock, IDLE, write(2982), SUSTAINED, rented_data=NO_RENTS)
         res = await IdleDiskWriteCheck().run(ctx)
@@ -379,6 +379,22 @@ async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_
     assert extra["sustained_tail_mb_per_s"] == pytest.approx(1.35 * GIB / 15 / 1e6, rel=0.01)
     assert extra["sustained_mb_per_s"] == pytest.approx(4 * GIB / 30 / 1e6, rel=0.01)
     assert res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(2982, rel=0.01)
+
+
+async def test_a_disk_that_is_slow_only_past_its_cache_hides_the_node_on_the_second_reading():
+    slow_tail = f"lium_disk_sustained bytes={4 * GIB} start=10 end=40 rc=124 mid=25 mid_bytes={4 * GIB - 300_000_000}\n"
+    with flags() as clock:
+        ctx, runner, _ = make_ctx(clock, IDLE, write(2982), slow_tail, rented_data=NO_RENTS)
+        first = await IdleDiskWriteCheck().run(ctx)
+        clock.now += module.SLOW_RETRY_SECONDS
+        runner.answers = [IDLE, write(2982), slow_tail]
+        second = await IdleDiskWriteCheck().run(ctx)
+        clock.now += module.SLOW_RETRY_SECONDS
+        runner.answers = [IDLE, write(2982), SUSTAINED]
+        third = await IdleDiskWriteCheck().run(ctx)
+    assert sustained_writes(runner) == 3
+    assert [r.event.is_availability_error for r in (first, second, third)] == [False, True, False]
+    assert second.updates["state"].specs[module.SPECS_KEY] == pytest.approx(20)
 
 
 async def test_a_sustained_write_that_fails_keeps_the_short_reading():
