@@ -386,7 +386,10 @@ async def _finish_layer_swaps(ctx: Context, ssh_client, ended: Callable[[str], A
             own_swap = f"{KEPT_LAYER_SWAP_PREFIX}{ctx.executor.uuid}:{pod_id}"
             # the journal alone proves nothing: a file on the node can name any pod
             if not over and await ctx.services.redis.get(own_swap):
-                await ctx.services.redis.set(f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}", STOPPED_BY_RECOVERY_RENAMING)
+                # nx: a stop's own mark stays, it is what keeps the host from being blamed for that stop
+                await ctx.services.redis.set(
+                    f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}", STOPPED_BY_RECOVERY_RENAMING, nx=True
+                )
             await finish_layer_swap(
                 ssh_client, pod_id, "delete" if over else "recover", timeout=LAYER_SWAP_FINISH_SECONDS
             )

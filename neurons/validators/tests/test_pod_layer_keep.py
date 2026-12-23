@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from helpers import no_host_start_lock, shared_pod_start_stop_lock
+from helpers import FakeRedis, no_host_start_lock, shared_pod_start_stop_lock
 from payload_models.payloads import (
     ContainerCreated,
     ContainerWarningCode,
@@ -377,6 +377,26 @@ async def test_the_node_check_finishes_a_recreate_that_was_cut_off(monkeypatch, 
     # the mark lets the rented-pod check start the pod it finds stopped; never on the word of a file on the node alone
     assert redis.set.called == (first == "recover" and own)
     assert redis.delete.called == bool(first)
+
+
+@pytest.mark.parametrize("before, after", [(None, "renaming"), ("stopped", "stopped")])
+@pytest.mark.asyncio
+async def test_the_node_check_keeps_the_mark_of_a_pod_the_validator_had_stopped(monkeypatch, before, after):
+    # that mark is what keeps the host from being blamed for the stop
+    from services.task.checks import stale_container_cleanup as check
+
+    monkeypatch.setattr(check, "finish_layer_swap", AsyncMock())
+    redis = FakeRedis()
+    redis.backend_create_inflight = AsyncMock(return_value=False)
+    redis.store["kept_layer_swap:node:pod-1"] = "1"
+    if before:
+        redis.store["stopped_by_recovery:pod-1"] = before
+    ctx = SimpleNamespace(services=SimpleNamespace(redis=redis), executor=SimpleNamespace(uuid="node"))
+    ssh = Mock(run=AsyncMock(return_value=_ssh_result(stdout="/proc/1/root/var/lib/lium-pod-layer-swap/pod-1.json\n")))
+
+    await check._finish_layer_swaps(ctx, ssh, AsyncMock(return_value=False))
+
+    assert redis.store == {"stopped_by_recovery:pod-1": after}
 
 
 @pytest.mark.parametrize("left", [True, False])
