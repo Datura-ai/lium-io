@@ -34,6 +34,8 @@ SWAP = ["prepare", "park", "create", "exchange", "start"]
 class Helper:
     """miner_jobs/pod_layer_swap.py as the validator sees it: a line in, a line out, a journal that outlives it."""
 
+    disk_limit = "1g"
+
     def __init__(self, container=OLD, found_journal=False, answers=None):
         self.container = container
         self.journal = found_journal
@@ -46,7 +48,7 @@ class Helper:
             self.journal = False
         if do == "prepare":
             self.journal = self.container is not None
-            return {"container": self.container, **({"image": IMAGE} if self.container else {})}
+            return {"container": self.container, **({"image": IMAGE, "disk_limit": self.disk_limit} if self.container else {})}
         return {"create": {"container": NEW}, "undo": {"pod": OLD}}.get(do, {})
 
     async def create_process(self, command):
@@ -98,7 +100,7 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, redis_set=None, **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, redis_set=None, volume_driver=None, **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
@@ -115,6 +117,7 @@ def recreate(monkeypatch):
         monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", run_with_retries)
         monkeypatch.setattr(svc, "_guard_pod_network_before_start", AsyncMock(return_value="net-id"))
         monkeypatch.setattr(svc, "hold_node_until_probe_passes", AsyncMock())
+        monkeypatch.setattr(svc, "_driver_of_reused_volume", AsyncMock(return_value=volume_driver))
 
         restart_key = f"stopped_by_recovery:{payload.pod_id}"
 
@@ -188,6 +191,25 @@ async def test_the_replacement_gets_the_files_and_the_old_container_goes_before_
     assert created["config"]["image"] == IMAGE  # not the template's tag, and no build
     assert created["config"]["Labels"][RENTAL_CREATE_TOKEN_LABEL] == prepared["token"]
     assert ContainerWarningCode.ContainerLayerGone not in done.result.warnings
+
+
+@pytest.mark.parametrize("requested, kept, reported, other", [
+    (2, "1g", 1, {}),
+    (None, "1g", 1, {}),
+    (2, None, None, {}),
+    (4, "1g", 3, {"is_sysbox": True, "volume_driver": "vloopback:v2"}),  # and 2 GB for its inner Docker
+    (3, "2g", 4, {"is_sysbox": True, "volume_driver": "vloopback:v2"}),  # 2 + 1.5, the reply has whole GB
+])
+@pytest.mark.asyncio
+async def test_the_reply_has_the_disk_limit_the_pod_kept(recreate, requested, kept, reported, other):
+    helper = Helper()
+    helper.disk_limit = kept
+    done = await recreate(helper, storage_limit_gb=requested, **other)
+
+    assert isinstance(done.result, ContainerCreated)
+    assert done.result.storage_limit_gb == reported
+    sent = helper.requests["create"]["config"]["host_config"].get("storage_opt")
+    assert sent == ({"size": kept} if kept else None)
 
 
 @pytest.mark.parametrize("after_undo, code", [

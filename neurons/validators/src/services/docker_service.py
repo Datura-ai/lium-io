@@ -3174,6 +3174,7 @@ class _KeepLayerSwap(_EditSwap):
         self.create_token = uuid4().hex
         # what the session's first step put back after an earlier recreate: stopped, so it is started if this one fails
         self.recovered_id: str | None = None
+        self.disk_limit_gb: float | None = None
 
     async def find(self) -> str | None:
         """The image of the pod's container, or None when the node has no container of the pod."""
@@ -3190,6 +3191,8 @@ class _KeepLayerSwap(_EditSwap):
             )
         )
         self.parked_id = found["container"]
+        limit_bytes = _parse_volume_size_to_bytes(found.get("disk_limit"))
+        self.disk_limit_gb = limit_bytes and limit_bytes / 1024**3
         return found.get("image")
 
     async def _park(self) -> str | None:
@@ -14266,6 +14269,11 @@ class DockerService:
                 if edit_swap.keeps_layer:
                     run_spec.create_token = edit_swap.create_token
                     run_spec.keep_layer = KeptLayer(edit_swap.layer, edit_swap.park_again)
+                    # the layer keeps its own limit whatever this request says; the reply adds inner Docker's share to it
+                    kept_limit = edit_swap.disk_limit_gb
+                    docker_data_gb = (effective_storage_limit_gb or 0) - (run_spec.storage_limit_gb or 0)
+                    effective_storage_limit_gb = kept_limit and math.ceil(kept_limit + docker_data_gb)
+                    run_spec.storage_limit_gb = kept_limit
                 # shortcut: a pod with a variable `sh` cannot hold (`discovery.type`) starts as before, since dash would
                 # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
                 if use_encrypted_volume and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in run_spec.environment):
