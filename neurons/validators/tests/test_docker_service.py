@@ -10633,15 +10633,28 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
     ("mount_error", "put_exit", "commands_run", "raised"),
     [
         ("fusermount3: fuse device not found", 0, ["setup", "put", "setup"], contextlib.nullcontext()),
-        ("fusermount3: fuse device not found", 1, ["setup", "put"], pytest.raises(RuntimeError, match="not found")),
+        (
+            "fusermount3: fuse device not found",
+            1,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back failed .step=restore_fuse_device"),
+        ),
+        (
+            "fusermount3: fuse device not found",
+            TimeoutError(),
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device"),
+        ),
         ("Password incorrect.", 0, ["setup"], pytest.raises(RuntimeError, match="incorrect")),
     ],
-    ids=["device_put_back", "host_has_none", "other_failure"],
+    ids=["device_put_back", "host_has_none", "host_never_answers", "other_failure"],
 )
 async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
-    docker_service, caplog, mount_error, put_exit, commands_run, raised
+    docker_service, caplog, monkeypatch, mount_error, put_exit, commands_run, raised
 ):
     caplog.set_level(logging.WARNING, logger="services.docker_service")
+    stream_log = AsyncMock()
+    monkeypatch.setattr(docker_service, "stream_log", stream_log)
     commands = []
 
     async def host(cmd, *args, **kwargs):
@@ -10651,6 +10664,8 @@ async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
             return _make_ssh_command_result(exit_status=91 if failed else 0, stderr=mount_error if failed else "")
         if "/dev/fuse" in cmd:
             commands.append("put")
+            if isinstance(put_exit, TimeoutError):
+                raise put_exit
             return _make_ssh_command_result(exit_status=put_exit)
         return _make_ssh_command_result(exit_status=0)
 
@@ -10671,9 +10686,11 @@ async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
         )
 
     assert commands == commands_run
-    fuse_logs = [str(record.msg) for record in caplog.records if "/dev/fuse" in str(record.msg)]
-    outcome = "could not put it back" if put_exit else "put it back"
-    assert fuse_logs == [f"Pod had no /dev/fuse, {outcome}"] * ("put" in commands_run)
+    # "put it back" only when it was; a failure names its step to the renter's log too
+    messages = [str(record.msg) for record in caplog.records]
+    assert ("Pod had no /dev/fuse, put it back" in messages) == (commands_run == ["setup", "put", "setup"])
+    streamed = [call.args[0] for call in stream_log.await_args_list]
+    assert ("Encrypted volume setup failed (restore_fuse_device)" in streamed) == (commands_run == ["setup", "put"])
 
 
 @pytest.mark.asyncio

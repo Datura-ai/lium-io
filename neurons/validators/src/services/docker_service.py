@@ -9068,24 +9068,23 @@ class DockerService:
             if isinstance(outcome, BaseException):
                 raise outcome
         if setup_result.exit_status == 91 and "fuse device not found" in (setup_result.stderr or ""):
-            put = await _run_with_host_timeout(
-                ssh_client, _put_fuse_device_command(container_name), _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS
-            )
+            put = None
+            try:
+                put = await _run_with_host_timeout(
+                    ssh_client, _put_fuse_device_command(container_name), _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                pass  # reported below as this step, not as a bare timeout
+            if put is None or put.exit_status != 0:
+                outcome = "did not finish in time" if put is None else "failed"
+                await fail_step("restore_fuse_device", f"Pod had no /dev/fuse, putting it back {outcome}", put)
             logger.warning(
                 _m(
-                    "Pod had no /dev/fuse, "
-                    + ("put it back" if put.exit_status == 0 else "could not put it back"),
-                    extra=get_extra_info({
-                        **log_extra,
-                        "container_name": container_name,
-                        "pod_id": pod_id,
-                        "exit_status": put.exit_status,
-                        "stderr": (put.stderr or "")[-500:],
-                    }),
+                    "Pod had no /dev/fuse, put it back",
+                    extra=get_extra_info({**log_extra, "container_name": container_name, "pod_id": pod_id}),
                 )
             )
-            if put.exit_status == 0:
-                setup_result = await run_setup()
+            setup_result = await run_setup()
         if setup_result.exit_status != 0:
             script_reported_failure = _VOLUME_SETUP_EXEC_FAILURES.get(setup_result.exit_status)
             step, message = script_reported_failure or _VOLUME_SETUP_UPLOAD_FAILURE
