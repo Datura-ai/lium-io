@@ -4628,6 +4628,8 @@ def _build_gocryptfs_setup_and_mount_script(
     # -kernel_cache: without it every open() of a file drops its page cache, and on kernel 6.8 two such opens racing
     # a backup read of the same file spun forever in invalidate_inode_pages2 and hung the host (DAH-5363). Only this
     # mount writes the ciphertext, so the kept cache cannot go stale.
+    # A failed mount adds what the container sees of fuse to its error: "fuse device not found" (DAH-8642) is the same
+    # text for a container without /dev/fuse and for a kernel without the module.
     plaintext = shlex.quote(plaintext_path)
     cache_root = shlex.quote(_MODEL_CACHE_ROOT)
     passfile = shlex.quote(passfile_path)
@@ -4659,7 +4661,12 @@ if [ ! -f {_LIUM_CIPHER_MOUNT}/gocryptfs.conf ]; then
 {_shell_branch_when_gocryptfs_config_missing(allow_init)}
 fi
 if ! {mount_check}; then
-  gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty
+  gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty || {{
+    _rc=$?
+    ls -ln /dev/fuse >&2 || true
+    grep fuse /proc/misc /proc/filesystems >&2 || echo "no fuse in /proc/misc or /proc/filesystems" >&2
+    exit "$_rc"
+  }}
 fi
 """ + (f"mkdir -p {cache_root} 2>/dev/null || true\n" if create_model_cache else "")
 
@@ -14807,6 +14814,9 @@ class DockerService:
                     image_layers=image_facts.layers,
                     image_size_bytes=image_facts.size_bytes,
                 )
+                # the mark is about the container this one replaced (DAH-8642); no earlier: a create that fails puts that
+                # one back, still stopped by us
+                await self._clear_stopped_by_recovery(payload.pod_id)
                 # Last, so nothing can fail after it: the pod is usable, the reply goes now, and
                 # the steps after it take over this create's sessions and close them.
                 edit_swap.replacement_is_up = True
