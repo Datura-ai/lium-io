@@ -291,22 +291,6 @@ def case_encrypted_volume():
     docker("volume", "rm", volume)
 
 
-def case_anonymous_volumes():
-    """The volume of a pod's inner Docker data has no name and goes with its container, unless the next one mounts it."""
-    pod = Pod(args=["-v", "/var/lib/docker"])
-    pod.up()
-    s = pod.session()
-    assert s.try_("replace", container=pod.create(pod.park(s)))["reason"] == "volume_not_carried_over"
-    pod.undo(s)
-    pod.check()
-    volume = next(m["Name"] for m in pod.info()["Mounts"])
-    pod.args = ["-v", f"{volume}:/var/lib/docker"]
-    pod.recreate()
-    pod.check()
-    pod.delete()
-    docker("volume", "rm", volume)
-
-
 def case_full_quota():
     if not has_quota():
         return "no disk quota in this setup"
@@ -418,17 +402,6 @@ def case_refusals():
     assert s.ask("settle")["pod"] == pod.old
     docker("start", pod.name)
     pod.check()
-
-    # nested Docker data beyond the disk limit: Sysbox cannot save it in the layer, so it would go with the old container
-    if has_quota():
-        pod.sh(f"head -c {(SIZE_MB + 200) << 20} /dev/zero > /var/lib/docker/big")
-        refused = s.try_("replace", container=pod.create(pod.park(s)))
-        assert refused["reason"] == "nested_docker_not_saved", refused
-        pod.undo(s)
-        assert pod.sh("stat -c %s /var/lib/docker/big") == str((SIZE_MB + 200) << 20)
-        pod.sh("rm /var/lib/docker/big")
-        pod.check()
-        s = pod.session()
 
     # Sysbox without the wrapper that repairs owners after a failed start
     assert swap.repairs_owners(pod.info()), "install lium-sysbox-runc first"

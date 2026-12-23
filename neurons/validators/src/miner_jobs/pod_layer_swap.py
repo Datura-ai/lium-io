@@ -168,24 +168,21 @@ def repairs_owners(info):
 
 
 def sysbox_log(container):
-    """What sysbox-mgr said about a container since its last start, newest line first. Nothing: it does not know it."""
+    """The last line sysbox-mgr wrote about a container, empty if it has not seen it since it started itself."""
     unit = subprocess.run(["systemctl", "show", "--property=InvocationID", "--value", "sysbox-mgr"],
                           capture_output=True, text=True, timeout=DOCKER_TIMEOUT).stdout.strip()
     if not unit:
-        return []
-    r = subprocess.run(["journalctl", "--quiet", "--no-pager", "--output=cat", "--reverse", "--lines=50",
-                        f"--grep={container[:12]}", f"_SYSTEMD_INVOCATION_ID={unit}"],
-                       capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
-    lines = r.stdout.splitlines()
-    start = next((n for n, line in enumerate(lines) if re.search(r"\bregistered (new )?container", line)), len(lines))
-    return lines[:start + 1]
+        return ""
+    return subprocess.run(["journalctl", "--quiet", "--no-pager", "--output=cat", "--reverse", "--lines=1",
+                           f"--grep={container[:12]}", f"_SYSTEMD_INVOCATION_ID={unit}"],
+                          capture_output=True, text=True, timeout=DOCKER_TIMEOUT).stdout
 
 
 def wait_for_sysbox(container):
     """docker stop returns after 30 s even if sysbox-mgr is not done: it still gives each file back to uid 0, by path, and
     then saves the pod's nested Docker data. Until it is done the layer must not move, and the container cannot start."""
     deadline = time.monotonic() + FILES_TIMEOUT
-    while (said := sysbox_log(container)) and "unregistered container" not in said[0]:
+    while (said := sysbox_log(container)) and "unregistered container" not in said:
         if time.monotonic() > deadline:
             raise Refused("still_stopping", container, retry=True)
         time.sleep(1)
@@ -277,20 +274,8 @@ class LayerSwap:
         old = inspect(a["id"])
         self._check(old, a)
         self._check(info, b)
-        # an image's VOLUME and the pod's inner Docker data are in volumes with no name of their own: they go with A
-        mounted = {m.get("Name") for m in info["Mounts"]}
-        lost = [m["Destination"] for m in old["Mounts"]
-                if re.fullmatch("[0-9a-f]{64}", m.get("Name") or "") and m["Name"] not in mounted]
-        if lost:
-            raise Refused("volume_not_carried_over", " ".join(lost))
-        if under_sysbox(old):
-            said = wait_for_sysbox(a["id"])
-            if not said:
-                raise Refused("stop_unconfirmed", a["id"])
-            unsaved = [line for line in said if "sync-out" in line]
-            if unsaved:
-                # more than the disk limit allows: Sysbox keeps it outside the layer, and it goes with the old container
-                raise Refused("nested_docker_not_saved", unsaved[0][-300:])
+        if under_sysbox(old) and not wait_for_sysbox(a["id"]):
+            raise Refused("stop_unconfirmed", a["id"])
         if under_sysbox(old) and not under_sysbox(info) and os.stat(a["upper"]).st_uid != 0:
             raise Refused("layer_owner", "in Sysbox's range, and the replacement does not run under Sysbox")
         if os.stat(a["dir"]).st_dev != os.stat(b["dir"]).st_dev:

@@ -20,7 +20,7 @@ def host(tmp_path, monkeypatch):
         containers[cid] = {
             "Id": cid, "Name": f"/{name}", "Image": "sha256:image", "Config": {"Labels": labels},
             "State": {"Running": False, "Pid": 0}, "GraphDriver": {"Name": "overlay2", "Data": {"UpperDir": f"{layer}/diff"}},
-            "HostConfig": {"Runtime": "runc", "RestartPolicy": {"Name": "unless-stopped"}}, "Mounts": [],
+            "HostConfig": {"Runtime": "runc", "RestartPolicy": {"Name": "unless-stopped"}},
         }
         return layer
 
@@ -46,7 +46,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(swap, "JOURNALS", str(tmp_path / "journals"))
     monkeypatch.setattr(swap, "VALIDATOR_STARTS", str(tmp_path))
     monkeypatch.setattr(swap, "overlay_feature", lambda options: None)
-    monkeypatch.setattr(swap, "sysbox_log", lambda container: [])
+    monkeypatch.setattr(swap, "sysbox_log", lambda container: "")
     a = add("aaaa", "pod")
     (a / "diff/file").write_text("the renter's")
     job = swap.LayerSwap("pod-id")
@@ -106,16 +106,6 @@ def test_a_running_replacement_or_another_image_is_refused(host):
         host.job.replace("bbbb")
 
 
-def test_a_volume_that_would_go_with_the_old_container_is_refused(host):
-    host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
-    host.containers["aaaa"]["Mounts"] = [{"Type": "volume", "Name": "f" * 64, "Destination": "/var/lib/docker"},
-                                         {"Type": "volume", "Name": "volume_1", "Destination": "/root"}, {"Type": "bind"}]
-    with pytest.raises(swap.Refused, match="volume_not_carried_over: /var/lib/docker$"):
-        host.job.replace("bbbb")
-    host.containers["bbbb"]["Mounts"] = [{"Type": "volume", "Name": "f" * 64, "Destination": "/var/lib/docker"}]
-    host.job.replace("bbbb")
-
-
 def test_files_at_neither_path_change_nothing(host):
     host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
     host.job.replace("bbbb")
@@ -125,26 +115,15 @@ def test_files_at_neither_path_change_nothing(host):
     assert set(host.containers) == {"aaaa", "bbbb"} and host.journal.exists()
 
 
-def test_a_stop_sysbox_has_not_finished_is_waited_for_and_unsaved_nested_docker_data_is_refused(host, monkeypatch):
+def test_a_stop_that_sysbox_has_not_finished_is_waited_for(host, monkeypatch):
     host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
     for container in host.containers.values():
         container["HostConfig"]["Runtime"] = "sysbox-runc"
     monkeypatch.setattr(swap, "repairs_owners", lambda info: True)
     monkeypatch.setattr(swap.time, "sleep", lambda seconds: None)
-    stopping, done = ["unregister aaaa: chown"], ["unregistered container aaaa", "unregister aaaa: chown"]
-    log = [stopping, stopping, done, done]
-    monkeypatch.setattr(swap, "sysbox_log", lambda c: log.pop(0) if c == "aaaa" else [])
+    log = ["unregister aaaa: chown", "unregister aaaa: chown", "unregistered container aaaa", "unregistered container aaaa"]
+    monkeypatch.setattr(swap, "sysbox_log", lambda c: log.pop(0) if c == "aaaa" and log else "")
     host.job.replace("bbbb")
     assert log == []
-    log += [done[:1] + ["sync-out for container aaaa failed: no space left"] + done[1:]] * 2
-    with pytest.raises(swap.Refused, match="nested_docker_not_saved"):
-        host.job.replace("bbbb")
-    log += [[], []]
     with pytest.raises(swap.Refused, match="stop_unconfirmed"):
         host.job.replace("bbbb")
-
-
-def test_only_what_sysbox_said_since_the_last_start_counts(monkeypatch):
-    lines = ["unregistered container aaaa", "registered container aaaa", "sync-out for container aaaa failed"]
-    monkeypatch.setattr(swap.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="\n".join(lines)))
-    assert swap.sysbox_log("aaaa") == lines[:2]
