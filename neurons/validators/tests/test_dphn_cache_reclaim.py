@@ -15,7 +15,13 @@ from uuid import UUID
 
 import pytest
 
-from services.container_cleanup import LIST_FINISHED_HELPERS, ContainerCleanup, never_started_check_containers
+from services.container_cleanup import (
+    HOST_SNAPSHOT,
+    LIST_FINISHED_HELPERS,
+    ContainerCleanup,
+    never_started_check_containers,
+)
+from services.storage_operations import helper_container_name
 
 GB = 1024**3
 
@@ -185,6 +191,13 @@ async def test_a_stopped_backup_helper_keeps_an_ended_pods_volume_only_for_a_day
     is_orphan = AsyncMock(return_value=True)
     assert await cleanup.remove_orphan_rental_volumes(ssh_client, _snapshot([LIVE]), "exec-1", is_orphan) == removed
     assert any("docker rm" in command for command in ssh_client.commands) == bool(removed)
+
+
+def test_only_a_storage_helpers_own_name_is_listed_as_a_finished_helper():
+    pattern = re.search(r"'name=(.+?)'", LIST_FINISHED_HELPERS).group(1)
+    assert re.search(pattern, helper_container_name(UUID(POD)))
+    assert not re.search(pattern, f"pod_{POD}")  # its image can carry the helper label
+    assert f"docker ps -a {LIST_FINISHED_HELPERS.partition('-aq ')[2]}" in HOST_SNAPSHOT
 
 
 @pytest.mark.asyncio

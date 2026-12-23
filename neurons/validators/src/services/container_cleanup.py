@@ -293,7 +293,11 @@ def _bound_pod_id_label(container_name: str, label: str) -> str:
 CAPABILITY_CHECK_NAME = re.compile(r"^lium_capability_check_[0-9]+_[0-9a-f]{6}$")
 FULL_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 LIST_CREATED_CONTAINERS = "/usr/bin/docker ps -a --no-trunc --filter status=created --format '{{.ID}} {{.Names}}'"
-LIST_FINISHED_HELPERS = f"/usr/bin/docker ps -aq --filter label={WRAPPER_LABEL} --filter status=exited"
+# by the name helper_container_name gives as well: a renter's image can carry the label, and its container is not ours
+FINISHED_HELPER_FILTERS = (
+    f"--filter label={WRAPPER_LABEL} --filter 'name=^/?lium-storage-[0-9a-f]{{8}}-[0-9a-f]{{3}}$' --filter status=exited"
+)
+LIST_FINISHED_HELPERS = f"/usr/bin/docker ps -aq {FINISHED_HELPER_FILTERS}"
 LIST_VOLUME_NAMES = '/usr/bin/docker volume ls --format "{{.Name}}"'
 LIST_RUNNING_FILLERS = f'/usr/bin/docker ps --filter "name={FILLER_CONTAINER_PREFIX}" --format "{{{{.Names}}}}"'
 # one JSON array per container: a label with a newline cannot forge a second record
@@ -333,7 +337,7 @@ _SNAPSHOT_SECTIONS = {
     ),
     "HELPER": (
         LIST_FINISHED_HELPERS,
-        f"/usr/bin/docker ps -a --filter label={WRAPPER_LABEL} --filter status=exited --format 'HELPER\\t{{{{.ID}}}}'",
+        f"/usr/bin/docker ps -a {FINISHED_HELPER_FILTERS} --format 'HELPER\\t{{{{.ID}}}}'",
     ),
 }
 HOST_SNAPSHOT = "printf 'NOW\\t%s\\n' \"$(date +%s)\"; " + "; ".join(
