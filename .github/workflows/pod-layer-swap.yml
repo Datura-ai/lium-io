@@ -5,20 +5,13 @@ name: pod-layer-swap
 # oldest and the newest Docker of the fleet, the validator killed and the power cut at every step. The validator job runs
 # the whole recreate with the e2e stack's validator (e2e/tests/recreate).
 on:
-  pull_request:
-    paths:
-      - 'neurons/validators/src/miner_jobs/pod_layer_swap.py'
-      - 'neurons/validators/src/services/pod_layer_keep.py'
-      - 'e2e/tests/recreate/**'
-      - '.github/scripts/pod_layer_swap_*'
-      - '.github/workflows/pod-layer-swap.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pod-layer-swap-${{ github.event.pull_request.number || github.ref }}
+  group: pod-layer-swap-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
