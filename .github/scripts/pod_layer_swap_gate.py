@@ -155,8 +155,7 @@ class Pod:
             gpus = GPUS[0] if int(self.sh("echo $ROUND")) == 1 else GPUS[-1]
             assert len(self.sh("nvidia-smi -L").splitlines()) == len(gpus.split(","))
         if self.size:
-            hard, soft, _ = swap.ProjectQuota.of(swap.layer_of(info)).get()
-            assert hard == soft == SIZE_MB * 2048, (hard, soft)
+            disk_limit(self)
             full = self.sh(f"head -c {(SIZE_MB + 50) << 20} /dev/zero > /filler", ok=False)
             assert full.returncode != 0 and "No space" in full.stderr, full
             self.sh("rm /filler")
@@ -309,9 +308,17 @@ def fill_quota(pod):
     assert hard - used < 128, (hard, used)
 
 
-def assert_full_and_limited(pod):
+def disk_limit(pod):
+    """The pod's own limit, plus the room a start needs for each time its disk was found full."""
     hard, soft, used = swap.ProjectQuota.of(swap.layer_of(pod.info())).get()
-    assert hard == soft == SIZE_MB * 2048 and hard - used < 2048, (hard, soft, used)
+    room = swap.QUOTA_HEADROOM // 512
+    assert hard == soft and hard - SIZE_MB * 2048 in (0, room, 2 * room), (hard, soft, used)
+    return hard, used
+
+
+def assert_full_and_limited(pod):
+    hard, used = disk_limit(pod)
+    assert hard > SIZE_MB * 2048 and hard - used < swap.QUOTA_HEADROOM // 512 + 2048, (hard, used)
 
 
 def case_five_in_a_row():
@@ -406,13 +413,12 @@ def case_refusals():
 
 # --- crashes -------------------------------------------------------------------------------------------------------
 
-POINTS = ["journal", "parked", "creating", "created", "replaced", "quota_noted", "quota_raised", "links", "moved",
+POINTS = ["journal", "parked", "creating", "created", "replaced", "full_parked", "full_raised", "links", "moved",
           "started", "settling", "removed", "exchanged_synced", "exchanged"]
 
 
 def bring_to(pod, point, die):
     """One recreate inside this process, cut off by die() at the point."""
-    full = point.startswith("quota")
     lock = open(f"{swap.LOCKS}/lium-pod-layer-swap.{pod.id}", "a")
     fcntl.flock(lock, fcntl.LOCK_EX)
     job = swap.LayerSwap(pod.id)
@@ -436,7 +442,7 @@ def bring_to(pod, point, die):
     image = job.begin(pod.name, pod.old, f"{pod.id}-{pod.round + 1}")["image"]
     docker("rename", pod.name, f"{pod.name}__kept_1")
     docker("stop", "-t", "2", pod.old)
-    if point == "parked":
+    if point in ("parked", "full_parked"):
         die()
     if point == "creating":
         pod.create(image, background=True)
@@ -448,9 +454,7 @@ def bring_to(pod, point, die):
     job.replace(new)
     if point == "replaced":
         die()
-    if point == "quota_noted":
-        after((job, "save"))
-    if point == "quota_raised":
+    if point == "full_raised":
         after((swap.ProjectQuota, "limit"))
     if point.startswith("exchanged"):
         after((swap, "exchange"), sync=point.endswith("synced"))
@@ -464,7 +468,7 @@ def bring_to(pod, point, die):
                 die()
         swap.overwrite = first_only
     job.move()
-    assert not full, "the quota was not raised"
+    assert point != "full_raised", "the limit was not raised"
     if point == "moved":
         die()
     docker("start", new)
@@ -481,7 +485,7 @@ def bring_to(pod, point, die):
 
 def points():
     overlay2 = docker("info", "-f", "{{.Driver}}") == "overlay2"
-    return [p for p in POINTS if (has_quota() or not p.startswith("quota")) and (overlay2 or p != "links")]
+    return [p for p in POINTS if (has_quota() or not p.startswith("full")) and (overlay2 or p != "links")]
 
 
 def recovered(pod, point, then_delete):
@@ -492,7 +496,7 @@ def recovered(pod, point, then_delete):
     assert s.first["pod"], s.first
     s.close()
     docker("start", pod.name)
-    if point.startswith("quota"):
+    if point.startswith("full"):
         assert_full_and_limited(pod)
         pod.sh("rm /full")
     pod.check()
@@ -506,7 +510,7 @@ def case_validator_killed():
     for point in points():
         for then_delete in (False, True):
             pod = Pod().up()
-            if point.startswith("quota"):
+            if point.startswith("full"):
                 fill_quota(pod)
             child = os.fork()
             if child == 0:
@@ -527,7 +531,7 @@ def arm():
     for point in points():
         for then_delete in (False, True):
             pod = Pod().up()
-            if point.startswith("quota"):
+            if point.startswith("full"):
                 fill_quota(pod)
             armed.append((pod, point, then_delete))
     pods = [{**vars(p), "point": point, "then_delete": d} for p, point, d in armed]

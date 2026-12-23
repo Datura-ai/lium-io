@@ -54,7 +54,7 @@ apt-get -qq install -y jq rsync fuse3 "docker-ce=5:$2-*" "docker-ce-cli=5:$2-*" 
 bash nvidia_docker_sysbox_setup.sh --install-runtime-wrapper
 sysbox-runc --version | head -3
 SETUP
-vm python3 pod_layer_swap_gate.py run
+if [ "$4" = cases ]; then vm python3 pod_layer_swap_gate.py run; exit; fi
 vm python3 pod_layer_swap_gate.py arm || true  # the connection dies with the machine
 wait_up
 vm systemctl is-system-running --wait || true

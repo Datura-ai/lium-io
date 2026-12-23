@@ -232,7 +232,7 @@ class LayerSwap:
             raise Refused("container_missing", container)
         layer = layer_of(info)
         self._check(info, layer, stopped=False)
-        self.journal = {"name": name, "token": token, "a": layer, "b": None, "quota": None,
+        self.journal = {"name": name, "token": token, "a": layer, "b": None,
                         "restart": info["HostConfig"].get("RestartPolicy") or {}}
         self.save()
         docker("update", "--restart=no", layer["id"])
@@ -323,27 +323,18 @@ class LayerSwap:
     def move_back(self):
         if self.journal["b"]:
             self.move(to="a")
+        else:
+            self._make_room(self.journal["a"])
 
     def _make_room(self, layer):
+        """The limit stays raised: every later start of a pod with a full disk needs the room again."""
         quota = ProjectQuota.of(layer)
         if quota is None:
             return
         extra = QUOTA_HEADROOM // 512
-        if not self.journal["quota"]:
-            hard, soft, used = quota.get()
-            if not hard or hard - used >= extra:
-                return
-            self.journal["quota"] = {"device": quota.device, "project": quota.project, "hard": hard, "soft": soft}
-            self.save()
-        hard, soft = self.journal["quota"]["hard"], self.journal["quota"]["soft"]
-        quota.limit(hard + extra, soft and soft + extra)
-
-    def _restore_quota(self):
-        saved = self.journal["quota"]
-        if saved:
-            ProjectQuota(saved["device"], saved["project"]).limit(saved["hard"], saved["soft"])
-            self.journal["quota"] = None
-            self.save()
+        hard, soft, used = quota.get()
+        if hard and hard - used < extra:
+            quota.limit(hard + extra, soft and soft + extra)
 
     def started(self):
         """The caller's docker start of the pod returned: it proves nothing about the files' owners under Sysbox."""
@@ -356,7 +347,6 @@ class LayerSwap:
             owner = os.stat(layer["upper"]).st_uid
             if owner not in (0, base) or owner_repair_pending(layer) or self._owners_unresolved(layer["id"]):
                 raise Refused("owners_not_repaired", f"{owner}, the pod's range starts at {base}")
-        self._restore_quota()
 
     def _owners_unresolved(self, container):
         try:
@@ -378,8 +368,9 @@ class LayerSwap:
         if side == "b" and inspect(journal["b"]["id"]) is None and inspect(journal["a"]["id"]):
             self.move(to="a")  # a power cut can lose the replacement's record in Docker but not its directory
             side = "a"
-        self._restore_quota()
         pod = journal[side]["id"]
+        if not inspect(pod)["State"]["Running"]:
+            self._make_room(journal[side])
         if side == "b":
             remove(journal["a"]["id"])
         deadline = time.monotonic() + NAME_HELD_TIMEOUT

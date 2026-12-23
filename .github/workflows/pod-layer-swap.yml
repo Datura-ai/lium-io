@@ -25,6 +25,7 @@ jobs:
       matrix:
         store: [xfs, ext4, containerd]
         system: ['noble 29.10.2', 'jammy 26.1.0']
+        part: [cases, power_cut]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -32,4 +33,4 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get -qq update && sudo apt-get -qq install -y qemu-system-x86 qemu-utils cloud-image-utils
-      - run: .github/scripts/pod_layer_swap_vm.sh ${{ matrix.system }} ${{ matrix.store }}
+      - run: .github/scripts/pod_layer_swap_vm.sh ${{ matrix.system }} ${{ matrix.store }} ${{ matrix.part }}
