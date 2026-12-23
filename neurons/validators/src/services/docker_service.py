@@ -136,7 +136,7 @@ from services.container_cleanup import (
 )
 from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
 from services.node_host import node_owner, node_ssh_connect
-from services.default_docker_image_digest_service import fetch_docker_hub_digest
+from services.default_docker_image_digest_service import OCI_OR_DOCKER_MANIFEST_ACCEPT, fetch_image_digest
 from services.gpu_power_limit import (
     NVIDIA_SMI_TIMEOUT_SECONDS,
     POWER_LIMIT_SET_CONCURRENCY,
@@ -12929,13 +12929,17 @@ class DockerService:
             async with AsyncExitStack() as connections:
                 # DAH-3980: the registry digest a present image is checked against (DAH-3873), asked
                 # from here while the SSH connects; the host's daemon took ~2 s for the same answer
-                docker_hub_digest_lookup: asyncio.Task[str | None] | None = None
-                # with credentials the image is usually private: an anonymous lookup only gets a 401,
-                # and the daemon path below asks the registry with the rent's credentials
-                if not is_custom_build and not has_credentials:
-                    docker_hub_digest_lookup = asyncio.create_task(fetch_docker_hub_digest(payload.docker_image))
+                digest_lookup: asyncio.Task[str | None] | None = None
+                if not is_custom_build:
+                    digest_lookup = asyncio.create_task(
+                        fetch_image_digest(
+                            payload.docker_image,
+                            OCI_OR_DOCKER_MANIFEST_ACCEPT,
+                            (payload.docker_username, payload.docker_password) if has_credentials else None,
+                        )
+                    )
                     # a failed connect or an early return must not leave the lookup running
-                    connections.callback(docker_hub_digest_lookup.cancel)
+                    connections.callback(digest_lookup.cancel)
                 ssh_client, docker_client = await self._connect_ssh_and_docker(
                     connections,
                     connect_with_phase_timing(
@@ -13112,20 +13116,17 @@ class DockerService:
                     image_present = local_repo_digests is not None
                     # DAH-3873: a mutable tag (`:prod`) on the host can be an old build. Pull when the
                     # registry tag moved. The local image is used only on a registry answer for this
-                    # rent (anonymous from the connector, or with the rent's own credentials below): a
+                    # rent (from the connector, or from the host's daemon below): a
                     # copy another renter pulled must not reach a renter the registry would refuse.
                     # A digest reference needs that answer even when the host seems not to have it (or
                     # the inspect failed): the daemon can complete its pull from cached content without
                     # asking the registry. A tag pull always asks the registry for the tag.
                     if not image_present and "@" not in payload.docker_image:
-                        if docker_hub_digest_lookup is not None:
-                            docker_hub_digest_lookup.cancel()
-                    elif (
-                        docker_hub_digest_lookup is not None
-                        and (docker_hub_digest := await docker_hub_digest_lookup) is not None
-                    ):
+                        if digest_lookup is not None:
+                            digest_lookup.cancel()
+                    elif digest_lookup is not None and (connector_digest := await digest_lookup) is not None:
                         image_present = any(
-                            repo_digest.endswith(f"@{docker_hub_digest}")
+                            repo_digest.endswith(f"@{connector_digest}")
                             for repo_digest in local_repo_digests or ()
                         )
                         logger.info(
@@ -13133,7 +13134,7 @@ class DockerService:
                                 "Registry digest checked from the connector",
                                 extra=get_extra_info({
                                     **default_extra,
-                                    "registry_digest": docker_hub_digest,
+                                    "registry_digest": connector_digest,
                                     "local_image_current": image_present,
                                 }),
                             )

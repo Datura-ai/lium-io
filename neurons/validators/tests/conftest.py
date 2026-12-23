@@ -171,12 +171,12 @@ def _loopback_fakes_stand_in_for_public_nodes(request):
 @pytest.fixture(autouse=True)
 def no_docker_hub_digest():
     """Keep both the rent path and the cached-image check offline."""
-    async def no_digest(image: str) -> None:
+    async def no_digest(*args) -> None:
         return None
 
     with (
-        patch("services.docker_service.fetch_docker_hub_digest", no_digest),
-        patch("services.task.checks.cached_template_verification.fetch_docker_hub_digest", no_digest),
+        patch("services.docker_service.fetch_image_digest", no_digest),
+        patch("services.task.checks.cached_template_verification.fetch_image_digest", no_digest),
     ):
         yield
 
