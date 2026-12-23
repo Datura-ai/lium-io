@@ -4,6 +4,8 @@ import re
 import shlex
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+
+from ssh_channel_double import create_process_answering_through
 from uuid import uuid4
 
 import pytest
@@ -25,13 +27,23 @@ from payload_models.payloads import (
 )
 import services.docker_service as docker_service_module
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
-from services.docker_service import LEGACY_S3FS_PLUGIN_ALIAS, DockerService, _is_vloopback_driver, _s3fs_plugin_alias
+from services.docker_service import (
+    IMAGE_ACCESS_UNCONFIRMED_SENTENCE,
+    IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
+    LEGACY_S3FS_PLUGIN_ALIAS,
+    DockerService,
+    _is_vloopback_driver,
+    _s3fs_plugin_alias,
+    is_host_fault_create_failure,
+)
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerStateSnapshot,
     RentalDockerOperationError,
+    RentalDockerTransportError,
     build_gpu_docker_config,
 )
+from services.static_sshd import ENVIRONMENT_SCRIPT
 
 
 HOSTILE_USERNAME = "user'; rm -rf / #"
@@ -74,6 +86,16 @@ class RecordingSSHClient:
             exit_status=self.exit_status,
         )
 
+    async def create_process(self, command, *args, **kwargs):
+        # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
+        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
+            raise AttributeError("create_process")
+        return await create_process_answering_through(self.run)(command)
+
+    def abort(self):
+        # the create's rental egress read ends its own connection this way, as on a real asyncssh connection
+        pass
+
 
 class RecordingRentalDockerClient:
     def __init__(self):
@@ -90,6 +112,8 @@ class RecordingRentalDockerClient:
         self.removed_volumes = []
         self.removed_untagged_images = []
         self.run_container_error = None
+        self.registry_check_error = None
+        self.inspect_error = None
 
     async def login(self, *, username: str, password: str, image: str) -> None:
         self.login_calls.append({"username": username, "password": password, "image": image})
@@ -99,10 +123,14 @@ class RecordingRentalDockerClient:
         return image in self.existing_images
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
-        return () if await self.image_exists(image=image) else None
+        if self.inspect_error is not None:
+            raise self.inspect_error
+        return (f"{image}@sha256:current",) if await self.image_exists(image=image) else None
 
-    async def local_image_is_current(self, *, image: str, auth_config: dict[str, str] | None = None) -> bool:
-        return True
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        if self.registry_check_error is not None:
+            raise self.registry_check_error
+        return "sha256:current"
 
     async def pull(self, *, image: str) -> None:
         self.pulled_images.append(image)
@@ -125,7 +153,7 @@ class RecordingRentalDockerClient:
             oom_killed=False,
         )
 
-    async def start(self, *, container_name: str, network: str | None = None) -> None:
+    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
         self.started_containers.append(container_name)
 
     async def stop(self, *, container_name: str, stop_grace_seconds: int | None = None) -> None:
@@ -450,8 +478,170 @@ async def test_create_container_keeps_hostile_fields_out_of_host_shell_commands(
     assert HOSTILE_PUBLIC_KEY not in " ".join(key_specs[0].argv)
     assert key_specs[0].stdin == f"{HOSTILE_PUBLIC_KEY}\n"
     assert len(env_specs) == 1
-    assert env_specs[0].argv == ("sh", "-c", "cat >> /etc/environment")
+    assert env_specs[0].argv == ("sh", "-c", ENVIRONMENT_SCRIPT)
     assert "ENV_NEWLINE_MARKER" in env_specs[0].stdin
+
+
+@pytest.mark.asyncio
+async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_answer(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # a private image another renter pulled stays on the host; this rent's registry check fails (no or wrong
+    # credentials). A pull would not prove access (the daemon can finish it from its own store), so the create
+    # is refused before any pull or container, for a tag and for a digest reference alike
+    for image in ("ghcr.io/team/private-app:prod", "ghcr.io/team/private-app@sha256:" + "a" * 64):
+        ssh_client = RecordingSSHClient()
+        _patch_create_harness(monkeypatch, docker_service, ssh_client)
+        payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+        docker_client = docker_service.rental_docker_client_factory.client
+        docker_client.existing_images.add(image)
+        docker_client.registry_check_error = _RegistryAnswer(401)
+
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=keypair,
+            private_key="encrypted-private-key",
+        )
+
+        assert isinstance(result, FailedContainerRequest)
+        assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+        assert image not in result.msg
+        assert docker_client.pulled_images == []
+        assert docker_client.run_specs == []
+
+
+class _RegistryAnswer(Exception):
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(f"{status_code} from https://registry-1.docker.io/v2/ token=secret-text")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, diagnosis",
+    [
+        (_RegistryAnswer(429), "rate_limited"),
+        (_RegistryAnswer(503), "http_503"),
+        (TimeoutError(), "timeout"),
+        (RuntimeError("connection reset"), "unreachable"),
+        # a refusal: one sentence for refused and not found, so it does not tell a renter whether a private image exists
+        *[(_RegistryAnswer(status), None) for status in (401, 403, 404)],
+    ],
+)
+async def test_a_registry_answer_picks_the_renter_sentence(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    error,
+    diagnosis,
+):
+    # review on lium-io#2627: a registry 429 must not read as the node's failure. It gets its own failure_step, and
+    # detail names the registry's answer with no URL or credential text. A busy or unreachable registry said nothing
+    # about this rent's access, so the renter is told to retry, not to check credentials (a public image has none)
+    image = "ghcr.io/team/private-app:prod"
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    docker_client.registry_check_error = error
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    if diagnosis is None:
+        assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    else:
+        assert result.failure_step == "registry_access_unconfirmed"
+        assert result.msg == IMAGE_REGISTRY_NO_ANSWER_SENTENCE
+        assert "credentials" not in result.msg
+        assert f"registry: {diagnosis}" in result.detail
+        # the backend reads the registry's answer from its own key, never by parsing `error`
+        assert f'"registry_diagnosis": "{diagnosis}"' in result.detail
+        assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
+    assert docker_client.pulled_images == []
+    assert docker_client.run_specs == []
+
+
+@pytest.mark.asyncio
+async def test_a_docker_session_drop_at_the_registry_check_is_the_hosts_failure_not_the_registrys(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # the node's Docker-over-SSH session dropped (after the SDK's own re-open and retry): no registry answered, so
+    # the create fails at its own step through the host-failure path, never as an unconfirmed image
+    image = "ghcr.io/team/private-app:prod"
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    try:
+        raise EOFError()
+    except EOFError as drop:
+        docker_client.registry_check_error = RentalDockerTransportError("registry digest dropped twice")
+        docker_client.registry_check_error.__cause__ = drop
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "docker_image_inspect"
+    assert result.msg != IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    assert is_host_fault_create_failure(result.failure_step, docker_client.registry_check_error)
+    assert docker_client.pulled_images == [] and docker_client.run_specs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_host, inspect_fails", [(True, True), (False, False)])
+async def test_a_digest_reference_needs_the_registry_answer_whatever_the_local_inspect_says(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    on_host,
+    inspect_fails,
+):
+    # the daemon can finish a digest pull from cached content without asking the registry, so neither a failed
+    # inspect nor an image the inspect did not find lets a digest reference reach the pull without that answer
+    image = "ghcr.io/team/private-app@sha256:" + "b" * 64
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    if on_host:
+        docker_client.existing_images.add(image)
+    if inspect_fails:
+        docker_client.inspect_error = RuntimeError("connection lost")
+    docker_client.registry_check_error = _RegistryAnswer(401)
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    assert docker_client.pulled_images == []
+    assert docker_client.run_specs == []
 
 
 @pytest.mark.asyncio
@@ -521,6 +711,14 @@ def _s3fs_volume_info() -> ExternalVolumeInfo:
     )
 
 
+async def _create_as_the_job_runner(docker_service, payload, executor_info, keypair):
+    # the job runner registers every create; the failure cleanup reads that registry
+    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+        return await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+        )
+
+
 @pytest.mark.asyncio
 async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     docker_service,
@@ -531,18 +729,15 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     # A range wider than one slice means sysbox picks a different base per
     # container, so the mount owner cannot be aligned. A fresh rental fails
     # before the container exists instead of starting on runc.
-    ssh_client = RecordingSSHClient(stdout="sysbox:231072:1048576")
+    ssh_client = InstalledPluginSSHClient(
+        f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", stdout="sysbox:231072:1048576"
+    )
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
     plugin_spy = AsyncMock()
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_spy)
     payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
 
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "external_volume_sysbox_owner"
@@ -602,12 +797,7 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_spy)
     payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
 
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "external_volume_creation"
@@ -616,6 +806,39 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     # the plugin holding the Volume's keys does not outlive the refused create
     plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
     assert docker_service.rental_docker_client_factory.client.run_specs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing_step, local_volume, volume_removed",
+    [
+        ("gpu_flags", None, True),  # between the attach and the container start
+        ("docker_run", None, True),
+        ("docker_run", "volume_existing", False),  # an edit keeps its pod and the pod's Volume
+        (None, None, False),
+    ],
+)
+async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
+    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, volume_removed
+):
+    # a leftover plugin keeps its 20 GB cache disk on the provider's node until a reboot
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
+    monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
+    if failing_step == "gpu_flags":
+        monkeypatch.setattr(
+            "services.docker_service.build_gpu_docker_config_for_executor", AsyncMock(side_effect=RuntimeError("gpu"))
+        )
+    elif failing_step == "docker_run":
+        docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("mount refused")
+
+    payload = _base_create_payload(local_volume=local_volume, external_volume_info=_s3fs_volume_info())
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+
+    assert getattr(result, "failure_step", None) == failing_step
+    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
+        assert any(command in c for c in ssh_client.commands) is volume_removed
 
 
 @pytest.mark.asyncio
@@ -746,6 +969,126 @@ async def test_create_s3fs_volume_retries_a_failed_plugin_install(
     assert any("plugin enable s3fs-celium-volume-safe" in command for command in ssh_client.commands)
 
 
+class InstalledPluginSSHClient(RecordingSSHClient):
+    # answers `plugin inspect` with the installed instance's reference, `docker ps` with the containers holding the
+    # volume, `plugin rm` with plugin_rm_exit, every other command with `stdout`
+    # `disabled`: the instance was left disabled, so `volume rm` fails (and the volume keeps it in use) until enabled
+    def __init__(self, reference: str, stdout: str = "", plugin_rm_exit: int = 0, holders: str = "", disabled=False):
+        super().__init__(stdout=stdout)
+        self.reference = reference
+        self.plugin_rm_exit = plugin_rm_exit
+        self.holders = holders
+        self.disabled = disabled
+
+    async def run(self, command, *args, **kwargs):
+        self.commands.append(command)
+        if "plugin inspect --format '{{.PluginReference}}'" in command:
+            return SimpleNamespace(stdout=self.reference + "\n", stderr="", exit_status=0)
+        if command.startswith("/usr/bin/docker ps -aq --filter volume="):
+            return SimpleNamespace(stdout=self.holders, stderr="", exit_status=0)
+        if command.startswith("/usr/bin/docker plugin enable "):
+            self.disabled = False
+        if command.startswith("/usr/bin/docker volume rm ") and self.disabled:
+            self.plugin_rm_exit = 1
+            return SimpleNamespace(stdout="", stderr="driver s3fs-celium-volume-safe is disabled", exit_status=1)
+        if command.startswith("/usr/bin/docker plugin rm "):
+            stderr = "plugin s3fs-celium-volume-safe is in use" if self.plugin_rm_exit else ""
+            return SimpleNamespace(stdout="", stderr=stderr, exit_status=self.plugin_rm_exit)
+        return SimpleNamespace(stdout=self.stdout, stderr="", exit_status=0)
+
+
+@pytest.mark.parametrize(
+    ("reference", "current"),
+    [
+        # the mochoa build (s3fs 1.86: retries go out unsigned)
+        ("docker.io/mochoa/s3fs-volume-plugin:latest", False),
+        (f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", True),
+        # `docker plugin create` records the name without the registry
+        (docker_service_module.S3FS_PLUGIN_IMAGE, True),
+        (f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}-old", False),
+    ],
+)
+def test_only_our_plugin_build_counts_as_current(reference, current):
+    assert docker_service_module._s3fs_plugin_is_current(reference) is current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [True, False], ids=["removed", "removal_fails"])
+async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_rental_fails(
+    docker_service, monkeypatch, removed
+):
+    # review on #2397: `plugin rm` failed while the old volume kept the instance in use, the install accepted
+    # "already exists", and the rental ran on the old build
+    ssh_client = InstalledPluginSSHClient("docker.io/mochoa/s3fs-volume-plugin:latest", plugin_rm_exit=0 if removed else 1)
+    stream_logs = AsyncMock(return_value=(True, ""))
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", stream_logs)
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    # no container references the volume; its handle goes first, then the instance it held in use
+    assert ssh_client.commands[1:6] == [
+        "/usr/bin/docker ps -aq --filter volume=celium-volume-safe",
+        "/usr/bin/docker plugin enable s3fs-celium-volume-safe",
+        "/usr/bin/docker volume rm celium-volume-safe",
+        "/usr/bin/docker plugin disable s3fs-celium-volume-safe -f",
+        "/usr/bin/docker plugin rm s3fs-celium-volume-safe",
+    ]
+    installed = any("plugin install" in command for command in ssh_client.commands)
+    if removed:
+        assert is_success is True and installed
+    else:
+        assert is_success is False and "could not be removed" in message and "in use" in message
+        assert not installed
+        stream_logs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_instance_of_another_build_left_disabled_is_still_replaced(docker_service, monkeypatch):
+    # review on #2397: the old instance was force-disabled with its volume kept; Docker refused `volume rm` on the
+    # disabled driver, so `plugin rm` failed and the rental stopped before the install
+    ssh_client = InstalledPluginSSHClient("docker.io/mochoa/s3fs-volume-plugin:latest", disabled=True)
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True, message
+    assert any("plugin install" in command for command in ssh_client.commands)
+
+
+@pytest.mark.asyncio
+async def test_an_instance_of_another_build_stays_while_a_container_references_its_volume(docker_service, monkeypatch):
+    # review on #2397: an edit/reboot parks the pod's stopped container, which keeps the volume; `plugin rm` then
+    # failed after `disable -f` and the pod came back without its Volume
+    ssh_client = InstalledPluginSSHClient("docker.io/mochoa/s3fs-volume-plugin:latest", holders="0123456789ab\n")
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, _ = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True
+    assert "/usr/bin/docker volume rm celium-volume-safe" not in ssh_client.commands
+    assert "/usr/bin/docker plugin rm s3fs-celium-volume-safe" not in ssh_client.commands
+    # the instance is only reconfigured and comes back enabled, as for one of our build
+    assert ssh_client.commands[-1] == "/usr/bin/docker plugin enable s3fs-celium-volume-safe"
+
+
 @pytest.mark.asyncio
 async def test_create_s3fs_volume_frees_a_name_held_by_the_legacy_instance(
     docker_service,
@@ -804,6 +1147,25 @@ async def test_create_s3fs_volume_refuses_an_unsafe_volume_name(
 
     assert is_success is False
     assert ssh_client.commands == []
+
+
+@pytest.mark.asyncio
+async def test_the_cache_disk_is_set_up_between_disable_and_enable(docker_service, monkeypatch):
+    # DAH-7320: disable drops the instance's mounts and enable takes the ones that are there
+    ssh_client = RecordingSSHClient()
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client, log_extra={}, volume_info=_s3fs_volume_info(), log_tag="tag", sysbox_subuid_base=None
+    )
+
+    alias = "s3fs-celium-volume-safe"
+    order = [f"docker plugin disable {alias} -f", "s3fs_cache_ready", f"docker plugin enable {alias}"]
+    positions = [next(i for i, c in enumerate(ssh_client.commands) if step in c) for step in order]
+    assert positions == sorted(positions)
+    # the cache options are the plugin's own (s3fs_volume_plugin/s3fs): in the mount options a Docker restart would
+    # bring the cache back on the node's disk
+    assert not any("use_cache" in command for command in ssh_client.commands)
 
 
 @pytest.mark.asyncio
@@ -1420,3 +1782,55 @@ async def test_the_half_started_stop_is_a_teardown_and_the_start_lock_is_not():
 
     teardown = [c.kwargs.get("teardown", False) for c in service._prepare_known_hosts_policy.await_args_list]
     assert teardown == [True, True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_sysbox, sysctls", [(True, {}), (False, {"net.ipv4.conf.all.src_valid_mark": "1"})])
+async def test_create_container_presets_src_valid_mark_only_for_runc_pods(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    is_sysbox,
+    sysctls,
+):
+    # a sysbox-runc restart that wrote this preset failed the pod when sysbox-fs did not expose the path yet
+    ssh_client = RecordingSSHClient(stdout="sysbox:231072:65536" if is_sysbox else "")
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(is_sysbox=is_sysbox)
+
+    await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    run_spec = docker_service.rental_docker_client_factory.client.run_specs[0]
+    assert run_spec.sysctls == sysctls
+
+
+
+@pytest.mark.asyncio
+async def test_a_reported_host_key_that_builds_no_policy_is_refused(docker_service, executor_info, monkeypatch):
+    # asyncssh reads known_hosts=None as "verify nothing": every rental SSH path would connect to any host
+    from services.attestation_service import AttestationError, AttestationService
+
+    monkeypatch.setattr("services.attestation_service.settings.TDX_VERIFIER_URL", None)
+    docker_service.attestation_service = AttestationService()
+    executor = executor_info.model_copy(update={"ssh_host_key": f"{executor_info.ssh_host_key}\nx"})
+
+    with pytest.raises(AttestationError):
+        await docker_service._prepare_known_hosts_policy(executor, None, {})
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_reports_no_host_key_keeps_its_policy(docker_service, executor_info, monkeypatch):
+    # backup/restore and Jupyter on a non-attested node without a key keep working; each caller decides
+    from services.attestation_service import AttestationService
+
+    monkeypatch.setattr("services.attestation_service.settings.TDX_VERIFIER_URL", None)
+    docker_service.attestation_service = AttestationService()
+    executor = executor_info.model_copy(update={"ssh_host_key": None})
+
+    assert await docker_service._prepare_known_hosts_policy(executor, None, {}) is None

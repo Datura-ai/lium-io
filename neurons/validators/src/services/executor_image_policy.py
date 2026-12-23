@@ -4,8 +4,6 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-from core.config import settings
-
 _SHA256_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -31,6 +29,9 @@ class ExecutorImageReport:
     observed_digest: str | None
     expected_ref: str
     expected_digest: str
+    # DAH-6845: the rental state at the moment the digest was read; an OUTDATED verdict excludes only a node that was
+    # free then, so a rental ending later in the same cycle never judges a reading taken while it ran
+    rented_when_read: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -38,6 +39,7 @@ class ExecutorImageReport:
             "observed_digest": self.observed_digest,
             "expected_ref": self.expected_ref,
             "expected_digest": self.expected_digest,
+            "rented_when_read": self.rented_when_read,
         }
 
 
@@ -76,18 +78,36 @@ def normalize_sha256_digest(value: object) -> str | None:
 
 
 def build_expected_image_snapshot(digest: str | None) -> ExpectedImageSnapshot:
+    from core.config import settings
+
     ref = settings.EXECUTOR_IMAGE_REF
     normalized = normalize_sha256_digest(digest)
     executor = ExpectedImage(ref=ref, digest=normalized) if normalized else None
     return ExpectedImageSnapshot(executor=executor, executor_ref=ref)
 
 
-def outdated_image_remediation(expected_ref: str, *, enforced: bool) -> str:
+# an UNOFFICIAL verdict with no digest read: nothing showed a mismatch, so the image is only unverified
+UNVERIFIED_IMAGE_REMEDIATION = (
+    "The machine scrape could not identify the executor's own container, so its image was not read. "
+    "Check that the executor container is running and that `docker ps` works on the host; the image "
+    "is read again on the next cycle."
+)
+
+
+def image_remediation(expected_ref: str, status: str | None, observed_digest: str | None) -> str:
+    """What the provider is told for a non-current image, in the event and the incentive line alike."""
+    if status == ImageVerdict.UNOFFICIAL and observed_digest is None:
+        return f"This node's executor image could not be verified. {UNVERIFIED_IMAGE_REMEDIATION}"
+    return outdated_image_remediation(expected_ref, status)
+
+
+def outdated_image_remediation(expected_ref: str, status: str | None) -> str:
+    # a rented node keeps its incentive only on an OUTDATED image; an UNOFFICIAL one earns nothing, rented or not
     consequence = (
-        "The node earns no incentive until the executor image matches the current release."
-        if enforced
-        else "Incentive is unchanged for now: the image check is a warning until "
-        "EXECUTOR_IMAGE_CHECK_ENFORCE is on."
+        "While the node is free it fails validation, earns nothing and is off the rent list until the executor "
+        "image matches the current release; a rented node keeps its rental and incentive."
+        if status == "OUTDATED"
+        else ""
     )
     return (
         f"This node is not running the current {expected_ref} image. "
@@ -96,4 +116,4 @@ def outdated_image_remediation(expected_ref: str, *, enforced: bool) -> str:
         "If auto-update stopped, follow "
         "https://docs.lium.io/providers/nodes/gpu-power-cap#the-standard-stack-which-stopped-updating. "
         f"{consequence}"
-    )
+    ).rstrip()

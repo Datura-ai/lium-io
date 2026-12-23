@@ -40,9 +40,10 @@ class FakeSshClient:
 
     async def run(self, command: str, *args, **kwargs):
         self.commands.append(command)
-        if "docker info" in command:
-            stdout = self.docker_root
-        elif "df -P -B1" in command:
+        if "docker info" in command and "df -P -B1" in command:
+            # one call: the host reads its docker root, then measures it (DAH-7109)
+            command = command.replace('"$root"', self.docker_root.strip() or "/var/lib/docker")
+        if "df -P -B1" in command:
             # Only answer for the real data root: a node with docker on a dedicated disk would
             # otherwise be judged by the root filesystem, which says nothing about docker's space.
             avail = self._free_bytes if self.docker_root.strip() in command else "999999999999"
@@ -330,6 +331,26 @@ async def test_the_download_sweep_removes_its_helper_container_after_the_run_too
     before, _, after = sweep.partition("docker run")
     # `--rm` never fires for a container the killed client created but never started
     assert "docker rm -f lium_cache_sweep" in before and "docker rm -f lium_cache_sweep" in after
+
+
+
+@pytest.mark.asyncio
+async def test_the_download_sweep_leaves_a_provider_job_cache_alone(cleanup):
+    # the files in a provider job's cache are the provider's, whatever their name
+    ssh_client = FakeSshClient(containers=[], volumes=["job_cache_50gb_0123456789ab"], free_gb=40)
+
+    assert await cleanup.sweep_abandoned_download_temporaries(ssh_client, "exec-1") == 0
+    assert not [c for c in ssh_client.commands if "docker run" in c]
+
+
+@pytest.mark.asyncio
+async def test_the_tight_disk_reclaim_keeps_a_providers_job_cache_lookalike(cleanup):
+    # only job_cache_<N>gb_<12 hex> is ours: a provider's own job_cache_backup is never reclaimed
+    ssh_client = FakeSshClient(containers=[], volumes=["job_cache_backup", "job_cache_50gb_0123456789ab"], free_gb=40)
+
+    assert await cleanup.reclaim_dphn_cache_when_disk_is_tight(ssh_client, "exec-1") == 1
+    assert _removed(ssh_client) == ["job_cache_50gb_0123456789ab"]
+    assert ssh_client._volumes == ["job_cache_backup"]
 
 
 CHECK_ID = "a1" * 32

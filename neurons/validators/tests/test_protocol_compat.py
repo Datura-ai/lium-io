@@ -19,9 +19,10 @@ if str(REPO_ROOT / "lium_protocol") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "lium_protocol"))
 
 import lium_protocol  # noqa: E402
+from lium_protocol import http as protocol_http  # noqa: E402
 from lium_protocol.recorded import json_keys, recorded  # noqa: E402
 from payload_models import payloads  # noqa: E402
-from protocol.vc_protocol import validator_requests  # noqa: E402
+from protocol.vc_protocol import compute_requests, validator_requests  # noqa: E402
 
 # declared in both enums, sent by neither peer, and the validator has no model for it
 VALIDATOR_TYPES_WITHOUT_A_VALIDATOR_MODEL = {"MachineSpecRequest"}
@@ -133,6 +134,8 @@ def test_what_the_backend_sends_parses_through_the_validators_own_parser(entry: 
         theirs = pydantic.TypeAdapter(payloads.ForcedValidationCycleRequest).validate_json(raw)
     elif entry["expect"] == "RecheckExecutorRequest":
         theirs = pydantic.TypeAdapter(payloads.RecheckExecutorRequest).validate_json(raw)
+    elif entry["expect"] == "AwaitedGpuResets":
+        theirs = pydantic.TypeAdapter(payloads.AwaitedGpuResets).validate_json(raw)
     elif entry["expect"] == "GetEstimateRequest":
         theirs = pydantic.TypeAdapter(payloads.GetEstimateRequest).validate_json(raw)
         # the validator's model has no message_type: it ignores the discriminator, reads the rest
@@ -153,7 +156,33 @@ def test_what_the_backend_sends_parses_through_the_validators_own_parser(entry: 
 def test_validator_preserves_command_id(entry: dict) -> None:
     from lium_protocol.backend_to_validator import ServerRequest
 
-    if isinstance(lium_protocol.BACKEND_MESSAGES.parse_obj(entry["message"]), ServerRequest):
+    ours = lium_protocol.BACKEND_MESSAGES.parse_obj(entry["message"])
+    if getattr(ours, "answer_until_receipt", False):
+        # its answer is kept under the command_id: the validator refuses one without it, as the protocol does
+        with pytest.raises(Exception, match="requires a command_id"):
+            payloads.BaseServerRequest.parse(json.dumps({**entry["message"], "command_id": ""}))
+        assert payloads.BaseServerRequest.parse(json.dumps(entry["message"])).command_id == entry["message"]["command_id"]
+    elif isinstance(ours, ServerRequest):
         for command_id in ("", "retry"):
             message = {**entry["message"], "command_id": command_id}
             assert payloads.BaseServerRequest.parse(json.dumps(message)).command_id == command_id
+
+
+@pytest.mark.parametrize("value", [None, [], ["executor.validate.rental_probe", "executor.validate.node_account"]])
+def test_the_idle_only_checks_that_passed_read_the_same_on_both_sides(value) -> None:
+    # DAH-6784: lium_protocol 2.21.0 ExecutorSpecRequest.idle_checks_passed
+    [spec, *_] = [e["message"] for e in recorded("validator_to_backend") if e["expect"] == "ExecutorSpecRequest"]
+    message = {**spec, "idle_checks_passed": value}
+    ours = lium_protocol.VALIDATOR_MESSAGES.parse_obj(message)
+    theirs = _validator_parse_validator_message(message)
+    assert ours.idle_checks_passed == theirs.idle_checks_passed == value
+    _same_wire_view(message, ours, theirs)
+
+
+def test_the_executor_configs_of_the_rented_executors_reply_read_the_same_on_both_sides() -> None:
+    [reply] = [e["message"] for e in recorded("http") if e["expect"] == "RentedExecutorsResponse"]
+    message = {**reply, "executor_configs": {"6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c": {"tier": "flex"}}}
+    ours = protocol_http.RentedExecutorsResponse.model_validate(message)
+    theirs = compute_requests.RentedExecutorsResponse.model_validate(message)
+    assert ours.model_dump()["executor_configs"] == theirs.model_dump()["executor_configs"] == message["executor_configs"]
+    _same_wire_view(message, ours, theirs)

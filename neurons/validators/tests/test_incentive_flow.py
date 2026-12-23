@@ -82,13 +82,17 @@ async def _run_set_weights_and_capture(
     return captured
 
 
-async def _run_sync_with_jobs(validator, miners, job_results_by_hotkey, *, job_batch_id="2024-01-01 00:00:00"):
+async def _run_sync_with_jobs(
+    validator, miners, job_results_by_hotkey, *, job_batch_id="2024-01-01 00:00:00", refreshed_miners=None,
+    expected_published_counts=None,
+):
     async def request_job_side_effect(
         payload,
         encrypted_files,
         rented_data,
         default_docker_image_digests,
         executor_image_snapshot,
+        hold_rollout_resets=False,
     ):
         hotkey = payload.miner_hotkey
         results = job_results_by_hotkey.get(hotkey, [])
@@ -99,6 +103,10 @@ async def _run_sync_with_jobs(validator, miners, job_results_by_hotkey, *, job_b
         }
 
     validator.subtensor_client.get_miners = AsyncMock(return_value=miners)
+    if refreshed_miners is not None:
+        # the background refresh replaces the list after the cycle's first read
+        later = iter([miners])
+        validator.subtensor_client.get_miners = AsyncMock(side_effect=lambda: next(later, refreshed_miners))
     validator.subtensor_client.should_set_weights = AsyncMock(return_value=False)
     validator.subtensor_client.get_time_from_block = AsyncMock(return_value=job_batch_id)
     validator.miner_service.request_job_to_miner = AsyncMock(side_effect=request_job_side_effect)
@@ -112,11 +120,20 @@ async def _run_sync_with_jobs(validator, miners, job_results_by_hotkey, *, job_b
             new=AsyncMock(return_value={}),
         ),
         patch(
-            "core.validator.fetch_executor_image_digest",
+            "core.wave_rollout.fetch_executor_image_digest",
             new=AsyncMock(return_value=None),
         ),
     ):
         await validator.sync()
+
+    published = {}
+    for call in validator.miner_service.spec_publisher.publish_machine_specs.await_args_list:
+        rows, hotkey, _ = call.args
+        published[hotkey] = rows
+    for hotkey, rows in job_results_by_hotkey.items():
+        expected = len(rows) if expected_published_counts is None else expected_published_counts[hotkey]
+        assert len(published[hotkey]) == expected
+    return published
 
 
 # Existing test scenarios
@@ -153,14 +170,14 @@ async def test_scenario_dominant_miner_premium_gpus(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify incentive logging for successful executors
     from tests.helpers import assert_incentive_log_present, assert_executor_has_log, assert_log_contains_keys
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:  # Only check if logs were populated
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
                 assert_log_contains_keys(result.full_log_text, [
@@ -258,14 +275,14 @@ async def test_scenario_mixed_collateral_strategies(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify incentive logging
     from tests.helpers import assert_incentive_log_present, assert_executor_has_log, assert_log_contains_keys
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
                 assert_log_contains_keys(result.full_log_text, [
@@ -351,14 +368,14 @@ async def test_scenario_new_vs_established_miner(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify incentive logging
     from tests.helpers import assert_incentive_log_present, assert_executor_has_log, assert_log_contains_keys
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
                 assert_log_contains_keys(result.full_log_text, [
@@ -422,14 +439,14 @@ async def test_scenario_mixed_sysbox_usage(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify incentive logging
     from tests.helpers import assert_incentive_log_present, assert_executor_has_log, assert_log_contains_keys
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
                 assert_log_contains_keys(result.full_log_text, [
@@ -524,7 +541,7 @@ async def test_scenario_multiple_executors_per_miner(
 
     validator.redis_service.get_executor_uptime = AsyncMock(side_effect=get_uptime_side_effect)
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify incentive logging - CRITICAL: Each executor should have independent log entry
     from tests.helpers import (
@@ -533,9 +550,9 @@ async def test_scenario_multiple_executors_per_miner(
         assert_log_contains_keys,
     )
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
                 assert_log_contains_keys(result.full_log_text, [
@@ -545,12 +562,10 @@ async def test_scenario_multiple_executors_per_miner(
                 ])
 
     # Verify multi-executor miner has 3 independent log entries (one per executor)
-    multi_executor_results = all_job_results["multi_executor_miner"]
+    multi_executor_results = published["multi_executor_miner"]
     assert len(multi_executor_results) == 3, "Should have 3 executors"
     for result in multi_executor_results:
-        # Each result should have its own executor_id in logs (if logs were populated)
-        if result.incentive_logs:
-            assert str(result.executor_info.uuid) in result.full_log_text
+        assert str(result.executor_info.uuid) in result.full_log_text
 
     exec1_score = expected_score(
         portion=GPU_PORTION["H100"],
@@ -619,12 +634,12 @@ async def test_scenario_all_jobs_failed(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify no incentive logs for failed jobs (Edge case)
     from tests.helpers import extract_incentive_section
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
             if result.mining_score is None:
                 # Failed jobs should not have incentive logs or only error logs
@@ -777,14 +792,14 @@ async def test_scenario_equal_competition(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify incentive logging for identical configurations
     from tests.helpers import assert_incentive_log_present, assert_executor_has_log, assert_log_contains_keys
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
                 assert_log_contains_keys(result.full_log_text, [
@@ -872,14 +887,14 @@ async def test_scenario_mixed_fleet_diversity(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify incentive logging for mixed fleet with diverse GPU types
     from tests.helpers import assert_incentive_log_present, assert_executor_has_log, assert_log_contains_keys
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
                 assert_log_contains_keys(result.full_log_text, [
@@ -1071,14 +1086,14 @@ async def test_scenario_extreme_uptime_penalty(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify incentive logging even with extreme uptime penalty
     from tests.helpers import assert_incentive_log_present, assert_executor_has_log, assert_log_contains_keys
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
-            if result.score > 0 and result.incentive_logs:
+            if result.score > 0:
                 assert_incentive_log_present(result.full_log_text)
                 assert_executor_has_log(result.full_log_text, str(result.executor_info.uuid))
                 assert_log_contains_keys(result.full_log_text, [
@@ -1196,12 +1211,12 @@ async def test_scenario_zero_gpu_count_edge_case(
         ],
     }
 
-    await _run_sync_with_jobs(validator, miners, all_job_results)
+    published = await _run_sync_with_jobs(validator, miners, all_job_results)
 
     # Verify no incentive logs for failed edge case (unknown GPU, zero score)
     from tests.helpers import extract_incentive_section
 
-    for hotkey, results in all_job_results.items():
+    for results in published.values():
         for result in results:
             if result.mining_score is None:
                 # Failed jobs should not have incentive logs or only error logs
@@ -1643,7 +1658,7 @@ async def test_sync_passes_active_hotkeys_to_set_weights(
         return_value=[create_neuron_info(uid=2, hotkey="live_miner")]
     )
     validator.subtensor_client.should_set_weights = AsyncMock(return_value=True)
-    validator.subtensor_client.set_weights = AsyncMock()
+    validator.subtensor_client.set_weights = AsyncMock(return_value=(False, None))
 
     await validator.sync()
 
@@ -1661,13 +1676,12 @@ async def test_an_express_pass_during_the_spec_publish_is_in_the_cycles_reported
     validator.miner_scores = {}
     job_batch_id = "2024-01-01 00:00:00"
     express_node = "express-node-1"
-    validator.miner_service.express_published = {}
+    validator.miner_service.spec_publisher.express_published = {}
 
     async def lane_pass_lands(*args, **kwargs):
-        validator.miner_service.express_published[express_node] = job_batch_id
+        validator.miner_service.spec_publisher.express_published[express_node] = job_batch_id
 
-    validator.miner_service.publish_machine_specs = AsyncMock(side_effect=lane_pass_lands)
-    validator.publish_result_missing = AsyncMock()
+    validator.miner_service.spec_publisher.publish_machine_specs = AsyncMock(side_effect=lane_pass_lands)
     seen_reported = []
 
     def spy(rented, observations, reported, batch_id):
@@ -1679,7 +1693,67 @@ async def test_an_express_pass_during_the_spec_publish_is_in_the_cycles_reported
         create_neuron_info(uid=101, hotkey="burner2"),
         create_neuron_info(uid=2, hotkey="miner1"),
     ]
-    with patch("core.validator.pod_ssh_only_results", side_effect=spy):
+    with patch("core.wave_publisher.pod_ssh_only_results", side_effect=spy):
         await _run_sync_with_jobs(validator, miners, {"miner1": [create_job_result()]}, job_batch_id=job_batch_id)
 
     assert seen_reported and express_node in seen_reported[-1]
+
+
+@pytest.mark.asyncio
+async def test_the_cycle_vector_covers_every_miner_the_cycle_asked_even_if_the_list_refreshes_mid_cycle(
+    validator_with_mocks,
+    mock_settings,
+    create_job_result,
+    create_neuron_info,
+):
+    """A miner list refreshed while the cycle runs must not drop a hotkey from the vector whose node rows the
+    cycle still reports: rows and vector come from the one miner snapshot the cycle started with."""
+    validator = validator_with_mocks
+    validator.miner_scores = {}
+    at_start = [
+        create_neuron_info(uid=100, hotkey="burner1"),
+        create_neuron_info(uid=2, hotkey="staying_miner"),
+        create_neuron_info(uid=3, hotkey="leaving_miner"),
+    ]
+    all_job_results = {
+        "staying_miner": [create_job_result(gpu_model="H100", gpu_count=1)],
+        "leaving_miner": [create_job_result(gpu_model="H100", gpu_count=1)],
+    }
+
+    await _run_sync_with_jobs(
+        validator, at_start, all_job_results, refreshed_miners=[m for m in at_start if m.hotkey != "leaving_miner"]
+    )
+
+    assert validator.miner_scores.get("leaving_miner", 0.0) > 0
+
+
+@pytest.mark.asyncio
+async def test_wave_finish_line_carries_the_wave_duration_cpu_and_miner_counts(
+    validator_with_mocks, create_job_result, create_neuron_info, caplog
+):
+    # Arrange
+    validator = validator_with_mocks
+    validator.miner_scores = {}
+    miners = [create_neuron_info(uid=2, hotkey="miner1"), create_neuron_info(uid=3, hotkey="miner2")]
+    job_results = {"miner1": [create_job_result(score=0.0, gpu_model="H100", gpu_count=1)]}
+
+    # Act
+    with caplog.at_level("INFO"):
+        await _run_sync_with_jobs(validator, miners, job_results)
+
+    # Assert
+    [record] = [r for r in caplog.records if r.getMessage() == "[sync] All Jobs finished"]
+    extra = record.msg.extra
+    assert (extra["miners"], extra["timed_out_miners"]) == (2, 0)
+    assert extra["wave_duration_seconds"] >= 0 and extra["wave_cpu_seconds"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_cycle_claims_survive_a_failed_validation_marker_write(validator_with_mocks):
+    validator = validator_with_mocks
+    validator.redis_service.mark_executors_validated = AsyncMock(side_effect=ConnectionError("redis down"))
+
+    await validator.mark_executors_validated(["node"])
+
+    validator.redis_service.mark_executors_validated.assert_awaited_once_with(["node"])
+    validator.miner_service.forget_cycle_done.assert_not_called()

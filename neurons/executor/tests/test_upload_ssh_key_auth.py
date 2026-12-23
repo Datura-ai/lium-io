@@ -15,6 +15,7 @@ from bittensor_wallet import Keypair
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from datura.requests.validator_requests import ssh_pubkey_removal_blob
 
 # conftest.py already inserted src/ into sys.path and set required env vars.
 from core.config import settings
@@ -108,10 +109,11 @@ def client(validator_keypair, miner_keypair, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _build_payload(public_key: str, miner_kp, validator_kp) -> dict:
-    """Return a fully signed UploadSShKeyPayload dict."""
+def _build_payload(public_key: str, miner_kp, validator_kp, endpoint: str) -> dict:
+    """Return a fully signed UploadSShKeyPayload dict; the validator signs the message of that endpoint."""
     miner_sig = "0x" + miner_kp.sign(public_key).hex()
-    validator_sig = "0x" + validator_kp.sign(public_key).hex()
+    signed = ssh_pubkey_removal_blob(public_key) if endpoint == "/remove_ssh_key" else public_key
+    validator_sig = "0x" + validator_kp.sign(signed).hex()
     return {
         "public_key": public_key,
         "data_to_sign": public_key,  # must equal public_key per Issue #744 check
@@ -129,7 +131,7 @@ def _build_payload(public_key: str, miner_kp, validator_kp) -> dict:
 def test_valid_miner_and_validator_signatures_accepted(endpoint, client, miner_keypair, validator_keypair):
     """Both signatures are correct → endpoint returns 200."""
     # Arrange
-    payload = _build_payload(_SSH_KEY, miner_keypair, validator_keypair)
+    payload = _build_payload(_SSH_KEY, miner_keypair, validator_keypair, endpoint)
 
     # Act
     response = client.post(endpoint, json=payload)
@@ -152,7 +154,7 @@ def test_miner_signature_from_wrong_keypair_rejected(endpoint, client, validator
     """
     # Arrange — sign with a completely different keypair
     unknown_miner = Keypair.create_from_uri("//UnknownMiner")
-    payload = _build_payload(_SSH_KEY, unknown_miner, validator_keypair)
+    payload = _build_payload(_SSH_KEY, unknown_miner, validator_keypair, endpoint)
 
     # Act
     response = client.post(endpoint, json=payload)
@@ -176,7 +178,7 @@ def test_validator_signature_from_wrong_keypair_rejected(endpoint, client, miner
     """
     # Arrange — miner is valid; attacker signs as validator
     attacker = Keypair.create_from_uri("//Attacker")
-    payload = _build_payload(_SSH_KEY, miner_keypair, attacker)
+    payload = _build_payload(_SSH_KEY, miner_keypair, attacker, endpoint)
 
     # Act
     response = client.post(endpoint, json=payload)

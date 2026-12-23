@@ -24,12 +24,19 @@ def _function(name: str) -> str:
     return match.group(0)
 
 
+def _layer_reset_version() -> int:
+    return int(re.search(r"^LAYER_RESET_VERSION=(\d+)$", open(SCRIPT).read(), re.M).group(1))
+
+
 def _install(root) -> None:
     script = (
         'host_path() { echo "${SYSBOX_SETUP_HOST_ROOT:-}$1"; }\nwarn() { echo "WARN $*"; }\n'
+        + f"LAYER_RESET_VERSION={_layer_reset_version()}\n"
         + _function("docker_containerd_address")
         + _function("systemd_quote")
         + _function("systemd_env")
+        + _function("layer_reset_step")
+        + _function("layer_reset_program")
         + _function("shift_sysbox_layers_back_at_boot")
         + "shift_sysbox_layers_back_at_boot\n"
     )
@@ -99,6 +106,281 @@ def test_the_boot_unit_runs_after_sysbox_and_before_docker(tmp_path):
     assert "After=local-fs.target sysbox.service sysbox-mgr.service containerd.service" in unit
     assert "Before=docker.service\n" in unit
     assert "ExecStart=/usr/bin/python3 -I /usr/local/sbin/lium-sysbox-layer-reset" in unit
+    # DAH-7052: a hung reset holds Docker's start 15 minutes at most
+    assert "\nTimeoutStartSec=15min\n" in unit
+
+
+def test_the_unit_carries_the_version_the_validator_compares(tmp_path):
+    # DAH-6804: lium-io machine_scrape reads this line; 1 is reserved for units written before the marker
+    _install(tmp_path)
+    unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+    assert _layer_reset_version() >= 2
+    assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
+
+
+def _install_on_a_live_host(root, enable_fails: bool) -> subprocess.CompletedProcess:
+    # the live-host path (no SYSBOX_SETUP_HOST_ROOT), its files under `root`; systemctl and docker are stand-ins
+    log = root / "systemctl.log"
+    script = (
+        f'host_path() {{ echo "{root}$1"; }}\nwarn() {{ echo "WARN $*"; }}\n'
+        + f'systemctl() {{ echo "$*" >> "{log}"; [ "$1" = enable ] && {"return 1" if enable_fails else "return 0"}; [ "$1" = is-active ] && return 1; return 0; }}\n'
+        + f'docker() {{ echo "docker $*" >> "{log}"; return 1; }}\n'
+        + f"LAYER_RESET_VERSION={_layer_reset_version()}\n"
+        + _function("docker_containerd_address")
+        + _function("systemd_quote")
+        + _function("systemd_env")
+        + _function("layer_reset_step")
+        + _function("layer_reset_program")
+        + _function("shift_sysbox_layers_back_at_boot")
+        + "shift_sysbox_layers_back_at_boot\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "SYSBOX_SETUP_HOST_ROOT"}
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+
+
+def test_a_failed_enable_leaves_no_docker_dependency_and_no_new_version(tmp_path):
+    # lio#2373 review: a failed install must not leave Docker requiring an unit that is not enabled, nor the new
+    # version line, so the validator's next check installs again
+    dropin = tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf"
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("[Unit]\nRequires=lium-sysbox-layer-reset.service\n")  # an older install's drop-in
+
+    result = _install_on_a_live_host(tmp_path, enable_fails=True)
+
+    assert result.returncode != 0
+    assert not dropin.exists()
+    unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+    assert not unit.startswith("# lium-layer-reset-version=")
+
+
+def test_once_enable_works_the_next_install_adds_the_dependency_and_the_version(tmp_path):
+    _install_on_a_live_host(tmp_path, enable_fails=True)
+
+    result = _install_on_a_live_host(tmp_path, enable_fails=False)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf").read_text().startswith(
+        "[Unit]\nWants=lium-sysbox-layer-reset.service\nAfter=lium-sysbox-layer-reset.service\n"
+    )
+    unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+    assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
+    assert unit.count("# lium-layer-reset-version=") == 1
+
+
+def test_the_install_on_a_live_host_starts_stops_and_restarts_nothing(tmp_path):
+    # the validator installs it on rented hosts too: every host call it makes is a read, a daemon-reload or an enable
+    # without --now, so running pods, Docker and Sysbox are untouched; the unit and drop-in act from the next boot
+    result = _install_on_a_live_host(tmp_path, enable_fails=False)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "systemctl.log").read_text().splitlines() == [
+        "show -p ExecStart --value docker",
+        "docker info --format {{.DockerRootDir}}",
+        "is-active -q docker",
+        "daemon-reload",
+        "enable lium-sysbox-layer-reset.service",
+        "daemon-reload",
+    ]
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="the not-root answer needs a non-root run")
+def test_install_layer_reset_mode_answers_one_line_and_installs_nothing_without_root(tmp_path):
+    result = subprocess.run(
+        ["bash", SCRIPT, "--install-layer-reset"], capture_output=True, text=True, timeout=60,
+        env={**os.environ, "SYSBOX_SETUP_HOST_ROOT": str(tmp_path)},
+    )
+    assert (result.returncode, result.stdout) == (0, "layer_reset_skipped not_root\n")
+    assert not any(tmp_path.iterdir())
+
+
+def test_install_layer_reset_mode_never_runs_the_reset_or_restarts_docker():
+    # the validator runs it under rented pods: install only (unit + drop-in), as the setup script's own install does
+    branch = re.search(r"^    --install-layer-reset\)\n(.*?)^        ;;$", open(SCRIPT).read(), re.S | re.M).group(1)
+    assert "shift_sysbox_layers_back_at_boot" in branch
+    assert not re.search(r"systemctl (re)?start|systemctl restart|/usr/local/sbin/lium-sysbox-layer-reset|--dry-run", branch)
+
+
+def _install_mode_answer(root, fail: str = "", why: str = "boom") -> str:
+    # the --install-layer-reset branch as the validator runs it (as root, on a live Sysbox host), its files under `root`
+    branch = re.search(r"^    --install-layer-reset\)\n(.*?)^        ;;$", open(SCRIPT).read(), re.S | re.M).group(1)
+    log = root / "systemctl.log"
+    script = (
+        f'host_path() {{ echo "{root}$1"; }}\nid() {{ echo 0; }}\n'
+        + 'command() { [ "$1" = -v ] && { [ "$FAIL:$2" != no-systemd:systemctl ]; return; }; builtin command "$@"; }\n'
+        + f"docker() {{ return 1; }}\nFAIL={fail!r}\nWHY={why!r}\n"
+        + f'systemctl() {{ echo "$1" >> "{log}"; case "$FAIL:$1:$(grep -c . "{log}")" in '
+        + "daemon-reload:daemon-reload:3|enable:enable:*|last-daemon-reload:daemon-reload:5) "
+        + 'echo "$WHY" >&2; return 1;; *:is-active:*) return 1;; esac; return 0; }\n'
+        + 'sed() { [ "$FAIL" = version-line ] && [ "$1" = -i ] && { echo "$WHY" >&2; return 4; }; command sed "$@"; }\n'
+        + f"LAYER_RESET_VERSION={_layer_reset_version()}\n"
+        + _function("docker_containerd_address")
+        + _function("systemd_quote")
+        + _function("systemd_env")
+        + _function("layer_reset_step")
+        + _function("layer_reset_program")
+        + _function("shift_sysbox_layers_back_at_boot")
+        + "case --install-layer-reset in\n    --install-layer-reset)\n" + branch + "        ;;\nesac\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "SYSBOX_SETUP_HOST_ROOT"}
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root writes through the file and directory blockers")
+@pytest.mark.parametrize(
+    ("step", "blocker"),
+    [
+        ("mkdir", "usr/local"),  # a file where a directory must go
+        ("program", "usr/local/sbin/lium-sysbox-layer-reset/x"),  # a directory where the program goes
+        ("unit", "etc/systemd/system/lium-sysbox-layer-reset.service/x"),
+        ("daemon-reload", None),
+        ("enable", None),
+        ("drop-in", "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf/x"),
+        ("version-line", None),
+        ("last-daemon-reload", None),
+    ],
+)
+def test_a_failed_install_answers_its_step_and_why(tmp_path, step, blocker):
+    if blocker:
+        (tmp_path / blocker).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / blocker).write_text("")
+
+    answer = _install_mode_answer(tmp_path, fail="" if blocker else step)
+
+    reported = step.removeprefix("last-")
+    assert answer.startswith(f"layer_reset_failed {reported} ") and answer.count("\n") == 1, answer
+    if not blocker:
+        assert answer == f"layer_reset_failed {reported} boom\n"
+
+
+def test_a_failed_install_reason_is_one_printable_bounded_line(tmp_path):
+    answer = _install_mode_answer(tmp_path, fail="enable", why="\x1b[31mevil\tkey=value " + "x" * 300)
+
+    line = answer.removesuffix("\n")
+    assert line.startswith("layer_reset_failed enable ") and all(" " <= c <= "~" for c in line)
+    assert len(line.removeprefix("layer_reset_failed enable ")) <= 120
+
+
+def test_a_working_install_still_answers_its_version(tmp_path):
+    assert _install_mode_answer(tmp_path) == f"layer_reset_installed {_layer_reset_version()}\n"
+
+
+def test_a_host_without_systemd_is_skipped_and_nothing_is_written(tmp_path):
+    # 27 Nov, 8 Sysbox hosts of one provider: no systemctl, so every check wrote the files and failed at daemon-reload
+    assert _install_mode_answer(tmp_path, fail="no-systemd") == "layer_reset_skipped no_systemd\n"
+    assert not any(tmp_path.iterdir())
+
+
+def _remove_on_a_live_host(root, disable_fails: bool = False) -> subprocess.CompletedProcess:
+    log = root / "systemctl.log"
+    script = (
+        f'host_path() {{ echo "{root}$1"; }}\n'
+        + f'systemctl() {{ echo "$*" >> "{log}"; [ "$1" = disable ] && {"return 1" if disable_fails else "return 0"}; return 0; }}\n'
+        + _function("layer_reset_program")
+        + _function("remove_layer_reset")
+        + "remove_layer_reset\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "SYSBOX_SETUP_HOST_ROOT"}
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+
+
+def test_remove_takes_the_reset_out_of_dockers_start_and_restarts_nothing(tmp_path):
+    # DAH-7052: an installed host (enable worked), then the way back
+    assert _install_on_a_live_host(tmp_path, enable_fails=False).returncode == 0
+    (tmp_path / "systemctl.log").unlink()
+
+    result = _remove_on_a_live_host(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    for path in ("etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf",
+                 "etc/systemd/system/lium-sysbox-layer-reset.service", "usr/local/sbin/lium-sysbox-layer-reset"):
+        assert not (tmp_path / path).exists(), path
+    assert (tmp_path / "systemctl.log").read_text() == "disable lium-sysbox-layer-reset.service\ndaemon-reload\n"
+
+
+def test_a_failed_disable_still_leaves_docker_independent_of_the_reset(tmp_path):
+    assert _install_on_a_live_host(tmp_path, enable_fails=False).returncode == 0
+
+    result = _remove_on_a_live_host(tmp_path, disable_fails=True)
+
+    assert result.returncode != 0
+    assert not (tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf").exists()
+    # the unit stays, so the scrape still reports it and the validator tries again
+    assert (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()
+
+
+def test_remove_with_a_pending_journal_keeps_the_program_that_replays_it(tmp_path):
+    # a reset cut off after a chown left setuid bits only the program restores
+    assert _install_on_a_live_host(tmp_path, enable_fails=False).returncode == 0
+    journal = tmp_path / "var/lib/lium-sysbox-layer-reset/pending.jsonl"
+    journal.parent.mkdir(parents=True)
+    journal.write_text(json.dumps({"p": "/x", "m": 0o4755, "c": None}) + "\n")
+    (tmp_path / "systemctl.log").unlink()
+
+    result = _remove_on_a_live_host(tmp_path)
+
+    assert result.returncode == 3
+    assert not (tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf").exists()
+    assert (tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").exists()
+    assert (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()  # scraped, so the validator retries
+    assert (tmp_path / "systemctl.log").read_text() == "disable lium-sysbox-layer-reset.service\ndaemon-reload\n"
+    assert journal.exists()
+
+
+def test_remove_with_a_pending_journal_leaves_a_program_that_can_replay_it(tmp_path):
+    # an older program (version 2 or 3) has no --replay-only and returns early once Docker ran this boot
+    assert _install_on_a_live_host(tmp_path, enable_fails=False).returncode == 0
+    program = tmp_path / "usr/local/sbin/lium-sysbox-layer-reset"
+    program.write_text('#!/usr/bin/python3 -I\nprint("Docker already ran this boot; nothing to reset")\n')
+    sudo = tmp_path / "sudo"
+    sudo.write_text("")
+    sudo.chmod(0o755)
+    journal = tmp_path / "var/lib/lium-sysbox-layer-reset/pending.jsonl"
+    journal.parent.mkdir(parents=True)
+    journal.write_text(json.dumps({"p": os.path.realpath(sudo), "m": 0o4755, "c": None}) + "\n")
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run/lium-docker-started").touch()  # Docker ran this boot, stopped for the recovery
+
+    assert _remove_on_a_live_host(tmp_path).returncode == 3
+    result = _run(tmp_path, "--replay-only")  # the step the recovery_needed warning names
+
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE(os.lstat(sudo).st_mode) == 0o4755
+    assert not journal.exists()
+
+
+@pytest.mark.parametrize("rc, answer", [
+    (0, "layer_reset_removed"), (3, "layer_reset_failed recovery_needed"), (1, "layer_reset_failed remove"),
+])
+def test_remove_layer_reset_mode_answers_each_result_under_set_e(rc, answer):
+    branch = re.search(r"^    --remove-layer-reset\)\n(.*?^        ;;)$", open(SCRIPT).read(), re.S | re.M).group(1)
+    script = f"set -e\nid() {{ echo 0; }}\nremove_layer_reset() {{ return {rc}; }}\ncase x in\n    x)\n{branch}\nesac\n"
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+    assert (result.returncode, result.stdout) == (0, answer + "\n"), result.stderr
+
+
+def test_remove_on_a_host_without_the_reset_is_a_no_op(tmp_path):
+    result = _remove_on_a_live_host(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "systemctl.log").read_text() == "daemon-reload\n"
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="the not-root answer needs a non-root run")
+def test_remove_layer_reset_mode_answers_one_line_without_root(tmp_path):
+    result = subprocess.run(
+        ["bash", SCRIPT, "--remove-layer-reset"], capture_output=True, text=True, timeout=60,
+        env={**os.environ, "SYSBOX_SETUP_HOST_ROOT": str(tmp_path)},
+    )
+    assert (result.returncode, result.stdout) == (0, "layer_reset_skipped not_root\n")
+
+
+def test_remove_layer_reset_mode_never_stops_or_restarts_docker():
+    text = open(SCRIPT).read()
+    branch = re.search(r"^    --remove-layer-reset\)\n(.*?)^        ;;$", text, re.S | re.M).group(1)
+    assert "remove_layer_reset" in branch
+    code = "\n".join(l for l in (branch + _function("remove_layer_reset")).splitlines() if not l.strip().startswith("#"))
+    assert not re.search(r"systemctl (re)?start|systemctl stop|restart|docker (stop|kill|rm)|python3", code)
 
 
 def test_a_shifted_sysbox_layer_is_found_and_a_runc_container_is_left_alone(tmp_path):
@@ -284,6 +566,7 @@ def _fake_fs(tmp_path):
         O_RDONLY=os.O_RDONLY,
         sync=lambda: None,
         remove=os.remove,
+        replace=os.replace,
         lstat=lambda p: SimpleNamespace(st_uid=fs.owners[p], st_gid=fs.owners[p], st_mode=fs.modes[p]),
         lchown=lchown,
         chmod=lambda p, m: fs.modes.__setitem__(p, stat.S_IFMT(fs.modes[p]) | m),
@@ -480,6 +763,74 @@ def test_a_reset_cut_off_between_chown_and_restore_gets_the_setuid_bit_and_capab
     assert not os.path.exists(reset["JOURNAL"])
 
 
+
+def test_a_journaled_path_replaced_by_a_link_to_a_host_file_is_left_untouched(tmp_path):
+    reset, fs = _fake_fs(tmp_path)
+    sudo, host = fs.upper / "sudo", tmp_path / "etc/sudoers"
+    host.parent.mkdir(parents=True, exist_ok=True)
+    host.write_text("")
+    host.chmod(0o440)
+    os.makedirs(os.path.dirname(reset["JOURNAL"]), exist_ok=True)
+    with open(reset["JOURNAL"], "w") as f:
+        f.write(json.dumps({"p": str(sudo), "m": 0o4777, "c": ""}) + "\n")
+    sudo.unlink()
+    sudo.symlink_to(host)  # a pod swapped the journaled file for a link while Docker ran after a failed reset
+    reset["os"].chmod = lambda *a: pytest.fail("chmod through a replaced path")
+    reset["replay_journal"]()
+    assert stat.S_IMODE(host.stat().st_mode) == 0o440
+    assert not os.path.exists(reset["JOURNAL"])
+
+
+
+def _keyed_by_resolved_path(reset, fs):
+    """The fake layer's records and calls follow links the way the kernel does, after a parent directory moved."""
+    for records in (fs.modes, fs.owners, fs.xattrs):
+        for path in list(records):
+            records[os.path.realpath(path)] = records.pop(path)
+    for name in ("lstat", "lchown", "chmod", "getxattr", "setxattr"):
+        call = getattr(reset["os"], name)
+        setattr(reset["os"], name, lambda p, *a, _call=call, **kw: _call(os.path.realpath(p), *a, **kw))
+
+
+def test_a_reset_cut_off_under_a_data_root_behind_a_link_gets_the_setuid_bit_back(tmp_path):
+    reset, fs = _fake_fs(tmp_path)
+    (tmp_path / "data").mkdir()
+    shutil.move(str(tmp_path / "var/lib/docker"), str(tmp_path / "data/docker"))
+    (tmp_path / "var/lib/docker").symlink_to(tmp_path / "data/docker")  # Docker's data-root is a link to another disk
+    _keyed_by_resolved_path(reset, fs)
+    sudo = os.path.realpath(fs.upper / "sudo")
+    real = SimpleNamespace(**vars(reset["os"]))
+
+    def cut_off(p, m):
+        if os.path.realpath(p) == sudo:
+            raise InterruptedError()
+        return real.chmod(p, m)
+
+    reset["os"].chmod = cut_off
+    with pytest.raises(InterruptedError):
+        reset["main"]()
+    reset["os"] = real
+    reset["main"]()
+    assert stat.S_IMODE(fs.modes[sudo]) == 0o4755
+    assert fs.xattrs[sudo]["security.capability"] == b"cap-bytes"
+    assert not os.path.exists(reset["JOURNAL"])
+
+
+def test_a_journaled_path_outside_the_data_root_is_replayed(tmp_path):
+    # containerd's image store keeps a pod's layer under /var/lib/containerd, outside Docker's data-root
+    reset, fs = _fake_fs(tmp_path)
+    outside = tmp_path / "var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/7/fs/sudo"
+    outside.parent.mkdir(parents=True)
+    outside.touch()
+    sudo = str(outside)
+    fs.modes[sudo], fs.owners[sudo], fs.xattrs[sudo] = stat.S_IFREG | 0o755, 0, {}  # stripped by the chown
+    os.makedirs(os.path.dirname(reset["JOURNAL"]), exist_ok=True)
+    with open(reset["JOURNAL"], "w") as f:
+        f.write(json.dumps({"p": sudo, "m": 0o4755, "c": ""}) + "\n")
+    reset["replay_journal"]()
+    assert stat.S_IMODE(fs.modes[sudo]) == 0o4755
+    assert not os.path.exists(reset["JOURNAL"])
+
 def test_named_acl_entries_are_shifted_back_also_when_the_owner_already_matches(tmp_path):
     reset, fs = _fake_fs(tmp_path)
     renter, etc = str(fs.upper / "renterfile"), str(fs.upper / "etc")
@@ -493,17 +844,18 @@ def test_named_acl_entries_are_shifted_back_also_when_the_owner_already_matches(
     assert fs.xattrs[etc]["system.posix_acl_default"] == want
 
 
-def test_a_failing_reset_keeps_docker_down_and_a_docker_restart_never_reruns_it(tmp_path):
+def test_a_failing_reset_fails_its_unit_but_not_docker_and_a_docker_restart_never_reruns_it(tmp_path):
     reset, fs = _fake_fs(tmp_path)
 
     def broken(*a):
         raise OSError(5, "Input/output error")
 
     reset["os"].lchown = broken
-    with pytest.raises(OSError):  # the unit fails, and with it Docker's start (Requires=)
+    with pytest.raises(OSError):  # the unit fails; Docker still starts after it (DAH-7052: Wants=, not Requires=)
         reset["main"]()
     dropin = (tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf").read_text()
-    assert "Requires=lium-sysbox-layer-reset.service" in dropin
+    assert "Wants=lium-sysbox-layer-reset.service" in dropin
+    assert "Requires=" not in dropin
     assert "After=lium-sysbox-layer-reset.service" in dropin
     assert "ExecStartPost=/bin/touch /run/lium-docker-started" in dropin
     assert "RemainAfterExit=yes" in (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
@@ -632,3 +984,260 @@ def test_the_reset_waits_for_the_disk_dockers_data_root_is_on(tmp_path, data_roo
     quoted = re.search(r'^RequiresMountsFor="((?:[^"\\]|\\.)*)"$', unit, re.M).group(1)
     assert re.sub(r"\\(.)", r"\1", quoted).replace("%%", "%") == expected
     assert unit.index("RequiresMountsFor=") < unit.index("[Service]")
+
+
+def test_replay_only_restores_a_kept_journal_and_shifts_no_layer(tmp_path, monkeypatch):
+    reset, fs = _fake_fs(tmp_path)
+    sudo = str(fs.upper / "sudo")
+    fs.modes[sudo] = stat.S_IFREG | 0o755
+    os.makedirs(os.path.dirname(reset["JOURNAL"]), exist_ok=True)
+    with open(reset["JOURNAL"], "w") as f:
+        f.write(json.dumps({"p": sudo, "m": 0o4755, "c": None}) + "\n")
+    os.makedirs(os.path.dirname(reset["STARTED"]), exist_ok=True)
+    open(reset["STARTED"], "w").close()  # Docker ran this boot (stopped for the recovery)
+    owners = dict(fs.owners)
+    monkeypatch.setattr(sys, "argv", ["lium-sysbox-layer-reset", "--replay-only"])
+    reset["main"]()
+    assert stat.S_IMODE(fs.modes[sudo]) == 0o4755
+    assert not os.path.exists(reset["JOURNAL"])
+    assert fs.owners == owners
+
+
+@pytest.mark.parametrize("docker_up", [False, True])
+@pytest.mark.parametrize("flags", [["--dry-run", "--replay-only"], ["--replay-only", "--dry-run"]])
+def test_a_dry_run_replay_only_restores_nothing_and_keeps_the_journal(tmp_path, monkeypatch, flags, docker_up):
+    reset, fs = _fake_fs(tmp_path)
+    sudo = str(fs.upper / "sudo")
+    fs.modes[sudo] = stat.S_IFREG | 0o755
+    os.makedirs(os.path.dirname(reset["JOURNAL"]), exist_ok=True)
+    with open(reset["JOURNAL"], "w") as f:
+        f.write(json.dumps({"p": sudo, "m": 0o4755, "c": None}) + "\n")
+    reset.update(DRY=True, docker_running=lambda: docker_up)
+    monkeypatch.setattr(sys, "argv", ["lium-sysbox-layer-reset", *flags])
+    reset["main"]()
+    assert stat.S_IMODE(fs.modes[sudo]) == 0o755
+    assert os.path.exists(reset["JOURNAL"])
+
+
+def _started(tmp_path, when):
+    (tmp_path / "var/lib/docker/containers" / ("a" * 64) / "config.v2.json").write_text(
+        json.dumps({"State": {"StartedAt": when}}))
+
+
+def _cut_at(reset, n):
+    real, calls = reset["os"].lchown, []
+
+    def lchown(*a):
+        if len(calls) == n:
+            raise InterruptedError()  # the unit's start timeout
+        calls.append(a[0])
+        return real(*a)
+
+    reset["os"].lchown = lchown
+    with pytest.raises(InterruptedError):
+        reset["main"]()
+    reset["os"].lchown = real
+
+
+def _lstats(reset):
+    seen, real = [], reset["os"].lstat
+    reset["os"].lstat = lambda p: (seen.append(p), real(p))[1]
+    return seen
+
+
+def test_a_walk_cut_off_by_the_timeout_resumes_where_it_stopped(tmp_path):
+    reset, fs = _fake_fs(tmp_path)
+    reset["BATCH"] = 1
+    _started(tmp_path, "2026-11-24T10:00:00Z")
+    _cut_at(reset, 3)
+    seen = _lstats(reset)
+    reset["main"]()
+    entries = [p for p in fs.modes if p != str(fs.upper)]
+    assert len([p for p in seen if p != str(fs.upper)]) == len(entries) - 3  # the 3 done ones are not visited again
+    assert fs.owners == {p: 1000 if p.endswith("renterfile") else 0 for p in fs.modes}
+    assert not list(Path(reset["JOURNAL"]).parent.glob("walk-*"))
+
+
+@pytest.mark.parametrize("change", ["pod_started", "listing_changed", "no_start_time"])
+def test_a_layer_that_may_have_changed_since_the_cut_off_is_walked_whole(tmp_path, change):
+    reset, fs = _fake_fs(tmp_path)
+    reset["BATCH"] = 1
+    _started(tmp_path, "2026-11-24T10:00:00Z")
+    _cut_at(reset, 3)
+    if change == "pod_started":
+        _started(tmp_path, "2026-11-24T10:20:00Z")  # Docker ran the pod after the timeout
+    elif change == "listing_changed":
+        point = next(Path(reset["JOURNAL"]).parent.glob("walk-*"))
+        point.write_text(json.dumps({**json.loads(point.read_text()), "last": "/elsewhere"}))
+    else:
+        (tmp_path / "var/lib/docker/containers" / ("a" * 64) / "config.v2.json").unlink()
+    seen = _lstats(reset)
+    reset["main"]()
+    assert set(fs.modes) <= set(seen)
+    assert fs.owners == {p: 1000 if p.endswith("renterfile") else 0 for p in fs.modes}
+
+
+def test_a_first_batch_with_nothing_journaled_still_saves_its_point(tmp_path):
+    # no setuid file or capability in the layer: no journal ever makes the reset's state directory
+    reset, fs = _fake_fs(tmp_path)
+    reset["BATCH"] = 1
+    _started(tmp_path, "2026-11-24T10:00:00Z")
+    for path in fs.modes:
+        fs.modes[path] &= ~(stat.S_ISUID | stat.S_ISGID)
+        fs.xattrs[path].pop("security.capability", None)
+    reset["main"]()
+    assert fs.owners == {p: 1000 if p.endswith("renterfile") else 0 for p in fs.modes}
+
+
+def test_a_batch_is_on_disk_before_its_point_says_it_is_done(tmp_path):
+    reset, fs = _fake_fs(tmp_path)
+    reset["BATCH"] = 1
+    _started(tmp_path, "2026-11-24T10:00:00Z")
+    for path in fs.modes:  # no journal, so no journal sync either
+        fs.modes[path] &= ~(stat.S_ISUID | stat.S_ISGID)
+        fs.xattrs[path].pop("security.capability", None)
+    events = []
+    real_chown, real_replace = reset["os"].lchown, reset["os"].replace
+    reset["os"].lchown = lambda *a: (events.append("chown"), real_chown(*a))[1]
+    reset["os"].sync = lambda: events.append("sync")
+    reset["os"].replace = lambda *a: (events.append("replace"), real_replace(*a))[1]
+    reset["main"]()
+    first = events.index("replace")
+    assert events[:first].count("chown") == 1 and events[first - 1] == "sync"
+
+
+VOLUME = "volume_3c90289e-0000-4000-8000-000000000001"
+
+
+def _plugin_volume_dirs(root):
+    # DAH-7542: what an unclean stop leaves in a volume plugin's propagated-mount dir
+    top = root / "var/lib/docker/plugins" / ("p" * 64) / "propagated-mount"
+    (top / VOLUME).mkdir(parents=True)  # empty leftover
+    kept = top / "volume_3c90289e-0000-4000-8000-000000000002"
+    kept.mkdir()
+    (kept / "data").write_text("renter file\n")  # anything inside: never removed
+    (top / "volume_not-a-pod-volume").mkdir()  # not a pod volume name
+    (top / "volume_3c90289e-0000-4000-8000-000000000003").write_text("")  # not a folder
+    return top
+
+
+def test_an_empty_leftover_volume_folder_is_removed_before_docker_and_nothing_else(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert f"removed empty volume folder {VOLUME}" in out.stdout.splitlines()
+    assert sorted(p.name for p in top.iterdir()) == [
+        "volume_3c90289e-0000-4000-8000-000000000002",
+        "volume_3c90289e-0000-4000-8000-000000000003",
+        "volume_not-a-pod-volume",
+    ]
+    assert (top / "volume_3c90289e-0000-4000-8000-000000000002/data").read_text() == "renter file\n"
+
+
+def test_a_dry_run_names_the_empty_volume_folder_and_removes_nothing(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    out = _run(tmp_path, "--dry-run")
+    assert out.returncode == 0, out.stderr
+    assert f"would remove empty volume folder {VOLUME}" in out.stdout.splitlines()
+    assert (top / VOLUME).is_dir()
+
+
+def test_no_volume_folder_is_touched_while_docker_runs_or_after_it_started_this_boot(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (tmp_path / "var/run").mkdir(parents=True)
+    (tmp_path / "var/run/docker.pid").write_text(str(os.getpid()))
+    assert _run(tmp_path).returncode != 0
+    assert (top / VOLUME).is_dir()
+    (tmp_path / "var/run/docker.pid").unlink()
+    (tmp_path / "run").mkdir(parents=True)
+    (tmp_path / "run/lium-docker-started").write_text("")
+    assert _run(tmp_path).returncode == 0
+    assert (top / VOLUME).is_dir()
+
+
+def test_a_host_with_no_volume_plugin_resets_as_before(tmp_path):
+    _install(tmp_path)
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert "volume folder" not in out.stdout + out.stderr
+
+
+def test_the_volume_step_ships_under_a_version_above_every_earlier_program():
+    # a host already on 4, or on another branch's 5, counts as outdated only if this program's number is higher:
+    # a merge that resolves the version line back down fails here
+    assert _layer_reset_version() >= 7  # 6 shipped without the anonymous-volume folder; hosts on it must reinstall
+    program = _function("layer_reset_program")
+    assert "clear_empty_volume_dirs(data_root())" in program
+    assert "replay_bundle_journals()" in program  # DAH-7354's step (main's 5) must survive the merge too
+
+
+ANON = "f0712ba8" * 8  # Docker's 64-hex name for a storage-limited pod's anonymous inner Docker volume
+
+
+def test_an_empty_anonymous_volume_folder_is_removed_and_a_kept_one_stays(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (top / ANON).mkdir()  # empty leftover of the anonymous volume: Docker's restart fails on it at boot
+    kept = top / ("a" * 64)
+    kept.mkdir()
+    (kept / "overlay2").mkdir()  # inner Docker data: never removed
+    (top / ("A" * 64)).mkdir()  # not a name Docker gives
+    (top / ("b" * 63)).mkdir()  # not a name Docker gives
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert f"removed empty volume folder {ANON}" in out.stdout.splitlines()
+    names = {p.name for p in top.iterdir()}
+    assert ANON not in names and VOLUME not in names
+    assert {"a" * 64, "A" * 64, "b" * 63} <= names
+    assert (kept / "overlay2").is_dir()
+
+
+def test_a_mounted_volume_folder_is_never_removed(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (top / ANON).mkdir()
+    reset = {}
+    exec((tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").read_text().rsplit("\nmain()", 1)[0], reset)
+    reset["DRY"] = False
+    ismount = os.path.ismount
+    try:
+        os.path.ismount = lambda p: p.endswith(ANON) or ismount(p)  # an empty folder with a live mount on it
+        reset["clear_empty_volume_dirs"](str(tmp_path / "var/lib/docker"))
+    finally:
+        os.path.ismount = ismount
+    assert (top / ANON).is_dir()
+    assert not (top / VOLUME).exists()
+
+
+@pytest.mark.parametrize("installed", [4, 5, 6])
+def test_an_install_over_an_older_version_writes_the_current_program_and_version(tmp_path, installed):
+    unit = tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f"# lium-layer-reset-version={installed}\n[Unit]\n")
+    program = tmp_path / "usr/local/sbin/lium-sysbox-layer-reset"
+    program.parent.mkdir(parents=True)
+    program.write_text("#!/usr/bin/python3 -I\n# an older program\n")
+    _install(tmp_path)
+    assert unit.read_text().splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
+    assert "def clear_empty_volume_dirs(d):" in program.read_text()
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads through the unreadable directory")
+@pytest.mark.parametrize("unreadable", ["plugins", "propagated-mount"])
+def test_a_plugin_folder_that_cannot_be_read_still_lets_the_layer_reset_run(tmp_path, unreadable):
+    _install(tmp_path)
+    cid = "f" * 64
+    _container(tmp_path, cid, "sysbox-runc", "m1")
+    top = _plugin_volume_dirs(tmp_path)
+    blocked = top.parent.parent if unreadable == "plugins" else top
+    blocked.chmod(0)
+    try:
+        out = _run(tmp_path, "--dry-run")
+    finally:
+        blocked.chmod(0o755)
+    assert out.returncode == 0, out.stderr
+    assert f"would shift 4 entries of {'f' * 12} back from {_base()}" in out.stdout.splitlines()
+    assert "could not list volume" in out.stderr

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import shlex
 from unittest.mock import AsyncMock, Mock
@@ -12,7 +13,8 @@ import pytest
 from core.config import settings
 from payload_models.payloads import ContainerCreateRequest
 from services import docker_service as docker_service_module
-from services.image_flatten import FlattenMeasureFailed
+from services import loopback_plugin_setup as loopback_plugin_setup_module
+from services.image_flatten import FLATTEN_LOCK_PATH, FlattenLockTimedOut, FlattenMeasureFailed, flatten_wait_command
 from services.loopback_plugin_setup import (
     LOOPBACK_PLUGIN_BUILDS,
     loopback_plugin_probe_marker_path,
@@ -23,6 +25,9 @@ from services.docker_service import (
     NoUsableLoopbackPluginError,
     SshSessionMayStillBeTakenError,
     VolumeHostProbe,
+    _docker_root_dir_shell,
+    _parse_docker_root_dir,
+    _parse_volume_host_probe,
     _run_with_host_timeout,
     _volume_host_probe_command,
 )
@@ -97,6 +102,21 @@ def test_host_probe_command_reads_the_current_alias_at_call_time(
     assert named in command and other not in command
 
 
+def test_host_probe_reads_the_docker_root_filesystem_and_its_free_disk_through_the_host_view():
+    # DAH-7683: the executor shares the host's PIDs, so pid 1's root is the host's filesystem
+    assert "stat -f -c '%T %a %S' \"/proc/1/root$root\"" in _volume_host_probe_command(with_df=False)
+
+    stdout = "ROOT\t/var/lib/docker\nROOTFS\txfs 1000 4096\nVOLS\t0\nPLUGIN\ttrue\n"
+    probe = _parse_volume_host_probe(stdout, with_df=False)
+    assert (probe.docker_root_fs_type, probe.docker_root_free_bytes) == ("xfs", 4_096_000)
+    # stat names a filesystem it does not know with a space in the name
+    unknown = _parse_volume_host_probe(stdout.replace("xfs 1000", "UNKNOWN (0x2fc12fc1) 1000"), with_df=False)
+    assert (unknown.docker_root_fs_type, unknown.docker_root_free_bytes) == ("UNKNOWN (0x2fc12fc1)", 4_096_000)
+    # no answer from stat: unknown, never an error
+    no_answer = _parse_volume_host_probe(stdout.replace("ROOTFS\txfs 1000 4096\n", "ROOTFS\t\n"), with_df=False)
+    assert (no_answer.docker_root_fs_type, no_answer.docker_root_free_bytes) == ("", None)
+
+
 @pytest.mark.asyncio
 async def test_probe_volume_host_lets_a_session_that_may_stay_taken_stop_the_create(
     docker_service, monkeypatch
@@ -121,7 +141,7 @@ async def test_probe_volume_host_lets_a_session_that_may_stay_taken_stop_the_cre
 # ---------------------------------------------------------------------------
 
 
-async def _create_volume(docker_service, ssh_client, probe):
+async def _create_volume(docker_service, ssh_client, probe, *, limit=40):
     docker_service.stream_log = AsyncMock()
     docker_client = docker_service.rental_docker_client_factory.client
     await docker_service.create_local_volume(
@@ -131,11 +151,44 @@ async def _create_volume(docker_service, ssh_client, probe):
         log_tag="tag",
         log_text="Creating docker volume volume_test",
         log_extra={},
-        limit=40,
+        limit=limit,
         timeout=10,
         host_probe=probe,
     )
     return docker_client.created_volumes
+
+
+_OVERSIZED_VOLUME_GB = docker_service_module._FRESH_SIZING_MAX_VOLUME_GB + 1
+
+
+@pytest.mark.asyncio
+async def test_create_local_volume_rejects_a_size_above_the_ext4_file_limit_before_any_host_command(docker_service):
+    # Arrange: legacy and fallback sizing pass the requested size through unchanged
+    ssh_client = Mock(run=AsyncMock())
+
+    # Act
+    with pytest.raises(ValueError, match=f"{_OVERSIZED_VOLUME_GB} GB exceeds the 16383 GB limit"):
+        await _create_volume(docker_service, ssh_client, None, limit=_OVERSIZED_VOLUME_GB)
+
+    # Assert: no root probe, plugin install or enable, volume call or success log
+    ssh_client.run.assert_not_called()
+    docker_service.stream_log.assert_not_called()
+    assert docker_service.rental_docker_client_factory.client.created_volumes == []
+
+
+@pytest.mark.asyncio
+async def test_create_local_volume_at_the_ext4_file_limit_creates_the_volume(docker_service, monkeypatch):
+    # Arrange
+    monkeypatch.setattr(settings, "LOOPBACK_PLUGIN_V2_ENABLED", False)
+    probe = VolumeHostProbe("/var/lib/docker", None, [], loopback_plugin_enabled=True)
+
+    # Act
+    created = await _create_volume(
+        docker_service, _plugin_host(old_state="true"), probe, limit=_OVERSIZED_VOLUME_GB - 1
+    )
+
+    # Assert
+    assert created[0]["driver_opts"]["size"] == f"{_OVERSIZED_VOLUME_GB - 1}g"
 
 
 @pytest.mark.asyncio
@@ -289,6 +342,8 @@ def _plugin_host(
             if install == "hangs":
                 await asyncio.Event().wait()
             return Mock(stdout="", stderr="installation did not produce a plugin", exit_status=1)
+        if command == "uname -m":
+            return Mock(stdout="x86_64\n", stderr="", exit_status=0)
         if "docker info" in command:
             return Mock(stdout=f"{docker_root}\n", stderr="", exit_status=0)
         if "plugin inspect" in command:
@@ -509,6 +564,19 @@ async def test_create_local_volume_without_a_docker_data_root_never_installs_v2(
 
 
 @pytest.mark.asyncio
+async def test_the_fallback_without_a_data_root_names_why_docker_info_gave_none(docker_service, monkeypatch):
+    warning = Mock()
+    monkeypatch.setattr(docker_service_module.logger, "warning", warning)
+    ssh_client = _plugin_host(v2_state="absent", old_state="true", docker_root="ROOTERR\t1 context deadline exceeded")
+
+    created = await _create_volume(docker_service, ssh_client, None)
+
+    assert [volume["driver"] for volume in created] == ["vloopback"]
+    (logged,), _ = warning.call_args
+    assert logged.extra["reason"] == "Docker data root unknown (docker info exit 1: context deadline exceeded)"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("v2_state", ["true", "false"])
 @pytest.mark.parametrize("old_state", ["absent", "false", "true"])
 async def test_create_local_volume_without_probe_keeps_v2_when_its_install_says_already_exists(
@@ -622,6 +690,57 @@ async def test_a_flatten_lock_or_mark_failure_stops_the_create_before_any_sizing
     assert type(result).__name__ != "ContainerCreated"
     svc.resolve_volume_sizing.assert_not_awaited()
     svc.create_local_volume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_flock_exiting_the_measure_code_stops_the_create_before_any_sizing(svc, monkeypatch, tmp_path):
+    # review: the host flock's own status 90 must not read as a failed measure under a held lock (fallback sizing
+    # without the lock or the sizing mark); the real wait command runs against a flock that exits 90
+    (tmp_path / "flock").write_text("#!/bin/sh\nexit 90\n")
+    (tmp_path / "flock").chmod(0o755)
+    wait = flatten_wait_command().replace(FLATTEN_LOCK_PATH, str(tmp_path / "lock"))
+    done = subprocess.run(["sh", "-c", wait], env={"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True)
+    ssh = Mock(run=AsyncMock(return_value=Mock(exit_status=done.returncode, stdout="", stderr=done.stderr.decode())))
+    real_wait = docker_service_module.wait_for_node_flatten
+
+    async def wait_on_the_host(_ssh_client):
+        return await real_wait(ssh)
+
+    ssh_client = _deploy_ssh_client()
+    _patch_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
+    monkeypatch.setattr(docker_service_module, "wait_for_node_flatten", wait_on_the_host)
+
+    result = await _run_create_container(svc, _create_payload())
+
+    assert type(result).__name__ != "ContainerCreated"
+    svc.resolve_volume_sizing.assert_not_awaited()
+    svc.create_local_volume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "step_detail"),
+    [
+        (FlattenLockTimedOut("held"), docker_service_module.FLATTEN_LOCK_TIMEOUT_STEP_DETAIL),
+        # prod 23 Nov 2026: the wait command crashed in 13 s with no copy running
+        (
+            RuntimeError("waiting for any image copy on this node failed (exit 139)"),
+            docker_service_module.FLATTEN_WAIT_FAILED_STEP_DETAIL,
+        ),
+        (asyncssh.ConnectionLost("Connection lost"), docker_service_module.FLATTEN_WAIT_FAILED_STEP_DETAIL),
+    ],
+)
+async def test_a_failed_flatten_wait_tells_the_backend_whether_its_lock_timed_out(svc, monkeypatch, error, step_detail):
+    # the backend tells the renter to wait only when a copy held the lock past the wait
+    ssh_client = _deploy_ssh_client()
+    _patch_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
+    monkeypatch.setattr(docker_service_module, "wait_for_node_flatten", AsyncMock(side_effect=error))
+
+    result = await _run_create_container(svc, _create_payload())
+
+    assert (result.failure_step, result.step_detail) == ("flatten_wait", step_detail)
 
 
 @pytest.mark.asyncio
@@ -750,3 +869,202 @@ async def test_plugin_setup_runs_under_the_probed_budget_only_for_the_generation
     assert setup_commands[0].startswith(f"timeout -k 5 {budget} ")
     # the script measures its probe against the same deadline
     assert shlex.split(shlex.split(setup_commands[0])[-1])[9] == budget
+
+
+@pytest.mark.asyncio
+async def test_create_container_with_an_oversized_new_volume_fails_without_launching(svc, monkeypatch):
+    # Arrange: the real create_local_volume behind the stubbed deploy flow
+    ssh_client = _deploy_ssh_client()
+    _patch_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.setattr(
+        svc, "resolve_volume_sizing", AsyncMock(return_value=Mock(volume_limit_gb=_OVERSIZED_VOLUME_GB, storage_limit_gb=1))
+    )
+    monkeypatch.setattr(svc, "create_local_volume", DockerService.create_local_volume.__get__(svc))
+
+    # Act
+    result = await _run_create_container(svc, _deploy_payload(volume_limit_gb=_OVERSIZED_VOLUME_GB))
+
+    # Assert: the failure reaches the backend and no container starts
+    assert result.__class__.__name__ == "FailedContainerRequest"
+    assert f"{_OVERSIZED_VOLUME_GB} GB exceeds the 16383 GB limit" in result.detail
+    svc._run_rental_docker_create_with_port_retry.assert_not_called()
+
+
+def test_the_v3_plugin_has_a_pinned_arm64_build():
+    build = loopback_plugin_setup_module.loopback_plugin_build("vloopback:v3", "aarch64")
+
+    assert build is not None and build.tag.endswith("-arm64") and build.digest.startswith("sha256:")
+
+
+def _on_aarch64(ssh_client: Mock) -> Mock:
+    # the same host, answering `uname -m` as a GB10 / Grace executor does
+    inner = ssh_client.run
+
+    async def run(command: str):
+        if command.endswith(" uname -m") or command.endswith("'uname -m'"):
+            return Mock(stdout="aarch64\n", stderr="", exit_status=0)
+        return await inner(command)
+
+    return ssh_client_answering_through_run(AsyncMock(side_effect=run))
+
+
+@pytest.mark.asyncio
+async def test_aarch64_host_never_installs_the_x86_plugin_while_no_arm64_build_is_pinned(docker_service, monkeypatch):
+    monkeypatch.setattr(loopback_plugin_setup_module, "LOOPBACK_PLUGIN_ARM64_BUILDS", {
+        "vloopback:v3": loopback_plugin_setup_module.LoopbackPluginBuild("daturaai/docker-volume-loopback:1.0.0-lium11-arm64", "", "v3"),
+    })
+    ssh_client = _on_aarch64(_plugin_host(old_state="true"))
+
+    created = await _create_volume(docker_service, ssh_client, None)
+
+    assert [volume["driver"] for volume in created] == ["vloopback"]
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert not any("python3 " in command for command in commands)
+
+
+@pytest.mark.asyncio
+async def test_aarch64_host_installs_the_pinned_arm64_build(docker_service, monkeypatch):
+    arm64_digest = "sha256:" + "a" * 64
+    monkeypatch.setattr(loopback_plugin_setup_module, "LOOPBACK_PLUGIN_ARM64_BUILDS", {
+        "vloopback:v3": loopback_plugin_setup_module.LoopbackPluginBuild(
+            "daturaai/docker-volume-loopback:1.0.0-lium11-arm64", arm64_digest, "v3"
+        ),
+    })
+    ssh_client = _on_aarch64(_plugin_host(v2_state="true"))
+
+    created = await _create_volume(docker_service, ssh_client, None)
+
+    assert [volume["driver"] for volume in created] == ["vloopback:v3"]
+    (setup,) = [call.args[0] for call in ssh_client.run.await_args_list if "python3 " in call.args[0]]
+    args = shlex.split(shlex.split(setup)[-1])
+    assert args[5:7] == ["daturaai/docker-volume-loopback:1.0.0-lium11-arm64", arm64_digest]
+    # a marker the arm64 build's probe wrote reads as verified, not as another build's
+    assert arm64_digest in docker_service_module._loopback_plugin_state_command("vloopback:v3")
+
+
+# a host whose `docker info` prints no DockerRootDir while the volume API answers (seen on live
+# hosts): local volumes in $VOLUMES live under /data/fs/docker
+_DATA_ROOT_FAKE_DOCKER = r"""#!/bin/sh
+case "$1 $2" in
+  "info --format") [ -n "$CALLS" ] && echo info >> "$CALLS"; echo "error during connect: context deadline exceeded" >&2; exit 1 ;;
+  "volume ls")
+    case "$*" in *"-q"*) [ -n "$VOLUMES" ] && printf '%s\n' $VOLUMES ;; esac; exit 0 ;;
+  "volume inspect") eval "name=\${$#}"; echo "/data/fs/docker/volumes/$name/_data" ;;
+  "plugin inspect") exit 1 ;;
+esac
+"""
+
+
+def _run_with_fake_docker(tmp_path, command: str, **env: str) -> str:
+    docker = tmp_path / "docker"
+    docker.write_text(_DATA_ROOT_FAKE_DOCKER)
+    docker.chmod(0o755)
+    result = subprocess.run(
+        ["sh", "-c", command.replace("/usr/bin/docker", str(docker))],
+        capture_output=True, text=True, timeout=10, env={"PATH": "/usr/bin:/bin", **env},
+    )
+    return result.stdout
+
+
+def test_the_host_probe_reads_the_data_root_from_a_local_volume_when_docker_info_prints_none(tmp_path):
+    # Act: the real probe command under sh, an empty ROOT from docker info next to a working volume list
+    stdout = _run_with_fake_docker(tmp_path, _volume_host_probe_command(with_df=False), VOLUMES="renter_cache other")
+    probe = _parse_volume_host_probe(stdout, with_df=False)
+
+    # Assert: the root the volume API shows
+    assert probe.docker_root_dir == "/data/fs/docker"
+    assert "ROOTERR\t1 error during connect: context deadline exceeded" in stdout
+
+
+def test_an_unknown_data_root_names_why_docker_info_gave_none(tmp_path):
+    # Act: no local volume to read the root from
+    stdout = _run_with_fake_docker(tmp_path, _docker_root_dir_shell() + "printf '%s\\n' \"$root\"")
+
+    # Assert
+    assert _parse_docker_root_dir(stdout) == ("", "docker info exit 1: error during connect: context deadline exceeded")
+    probe = _parse_volume_host_probe(
+        _run_with_fake_docker(tmp_path, _volume_host_probe_command(with_df=True)), with_df=True
+    )
+    # the probe's answer stands (no root, and why), so no caller asks docker info again
+    assert (probe.docker_root_dir, probe.root_error) == (
+        "", "docker info exit 1: error during connect: context deadline exceeded"
+    )
+    assert probe.df_avail_bytes is None
+
+
+def test_a_failing_docker_info_is_asked_once_per_reader(tmp_path):
+    # review 23 Nov: a docker info failing after 16 s was asked twice by the probe and twice more by the
+    # fallback reader, so the v2 fallback took 62 s; each reader now calls it once
+    calls = tmp_path / "calls"
+    for command in (_docker_root_dir_shell() + "printf '%s\\n' \"$root\"", _volume_host_probe_command(with_df=False)):
+        calls.write_text("")
+        stdout = _run_with_fake_docker(tmp_path, command, CALLS=str(calls))
+        assert calls.read_text().count("info") == 1
+        assert "ROOTERR\t1 error during connect" in stdout
+
+
+@pytest.mark.asyncio
+async def test_a_probe_without_a_root_falls_back_to_v2_without_asking_docker_again(monkeypatch):
+    service = DockerService.__new__(DockerService)
+    probe = VolumeHostProbe(
+        docker_root_dir="", df_avail_bytes=None, vloopback_volume_names=[],
+        loopback_plugin_enabled=False, root_error="docker info exit 1: boom",
+    )
+    asked = []
+
+    async def ask(*_args, **_kwargs):
+        asked.append(_args)
+        raise AssertionError("docker asked again")
+
+    fallbacks = []
+
+    async def fall_back(_ssh, _timeout, _extra, reason, _root):
+        fallbacks.append(reason)
+        return "v2"
+
+    monkeypatch.setattr(DockerService, "read_docker_root_dir", staticmethod(ask))
+    monkeypatch.setattr(service, "_get_current_loopback_plugin_state", ask)
+    monkeypatch.setattr(service, "_fall_back_to_old_loopback_plugin", fall_back)
+    monkeypatch.setattr(docker_service_module.settings, "LOOPBACK_PLUGIN_V2_ENABLED", True)
+
+    assert await service._pick_loopback_driver_for_new_volume(object(), 10, {}, probe) == "v2"
+    assert fallbacks == ["Docker data root unknown (docker info exit 1: boom)"] and not asked
+
+
+_ROOT_FAKE_DOCKER = r"""#!/bin/sh
+case "$1 $2" in
+  "info --format") echo "WARNING: No swap limit support" >&2; echo DOCKERROOT=/var/lib/docker ;;
+  "volume ls") exit 0 ;;
+  "plugin inspect") exit 1 ;;
+esac
+"""
+
+
+def test_both_data_root_readers_need_no_temporary_file(tmp_path):
+    # Arrange: a working docker info (with a warning on stderr) on a host where mktemp fails, as with no
+    # writable /tmp (review 23 Nov: a redirect into the empty name stopped docker info before it ran)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "mktemp").write_text("#!/bin/sh\nexit 1\n")
+    (bin_dir / "mktemp").chmod(0o755)
+    docker = tmp_path / "docker"
+    docker.write_text(_ROOT_FAKE_DOCKER)
+    docker.chmod(0o755)
+
+    def run(command: str) -> str:
+        return subprocess.run(
+            ["sh", "-c", command.replace("/usr/bin/docker", str(docker))],
+            capture_output=True, text=True, env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        ).stdout
+
+    # Act
+    plain = run(_docker_root_dir_shell() + "printf '%s\\n' \"$root\"")
+    probe = _parse_volume_host_probe(run(_volume_host_probe_command(with_df=False)), with_df=False)
+
+    # Assert: both readers get the root docker info gives, and no error is reported
+    assert _parse_docker_root_dir(plain) == ("/var/lib/docker", "")
+    assert probe.docker_root_dir == "/var/lib/docker"
+
+
+def test_a_readable_data_root_is_read_as_before():
+    assert _parse_docker_root_dir("/var/lib/docker\n") == ("/var/lib/docker", "")

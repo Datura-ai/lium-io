@@ -30,12 +30,21 @@ else
 endif
 COMPOSE := docker compose --env-file stack.env $(COMPOSE_FILES)
 
-# E2E_CACHE=gha (CI only): bake the images with a GitHub Actions layer cache. One scope per image: a shared scope
-# lets the last export overwrite the others' index. ignore-error: a failed export never fails the build.
+# Layer cache: E2E_CACHE=registry (one cache tag per image in E2E_CACHE_REF, a GHCR repository, outside the 10 GB
+# Actions cache quota and shared by every branch) or E2E_CACHE=gha (the Actions cache, evicted under pressure and
+# scoped to the branch that wrote it; one scope per image so one export does not overwrite another's index).
+# ignore-error: a failed export never fails the build.
 # fs.read=..: the build contexts read ../neurons and ../datura; buildx refuses them otherwise.
 E2E_CACHE ?=
+E2E_CACHE_REF ?=
 BAKE_IMAGES := dind executor miner validator tester
+ifeq ($(E2E_CACHE),registry)
+BAKE_CACHE = $(foreach i,$(BAKE_IMAGES),--set '$(i).cache-from=type=registry,ref=$(E2E_CACHE_REF):$(i)' --set '$(i).cache-to=type=registry,ref=$(E2E_CACHE_REF):$(i),mode=min,ignore-error=true')
+POD_CACHE = --cache-from type=registry,ref=$(E2E_CACHE_REF):pod --cache-to type=registry,ref=$(E2E_CACHE_REF):pod,mode=min,ignore-error=true
+else
 BAKE_CACHE = $(foreach i,$(BAKE_IMAGES),--set '$(i).cache-from=type=$(E2E_CACHE),scope=e2e-$(i)' --set '$(i).cache-to=type=$(E2E_CACHE),scope=e2e-$(i),mode=max,ignore-error=true')
+POD_CACHE = --cache-from type=$(E2E_CACHE),scope=e2e-pod --cache-to type=$(E2E_CACHE),scope=e2e-pod,mode=max,ignore-error=true
+endif
 
 .PHONY: e2e e2e-full build up seed test logs down
 
@@ -56,8 +65,7 @@ ifeq ($(E2E_CACHE),)
 	docker build --progress=plain -t $(E2E_POD_IMAGE) pod
 else
 	docker buildx bake $(COMPOSE_FILES) --allow=fs.read=.. --load $(BAKE_CACHE)
-	docker buildx build --progress=plain --load --cache-from type=$(E2E_CACHE),scope=e2e-pod \
-	  --cache-to type=$(E2E_CACHE),scope=e2e-pod,mode=max,ignore-error=true -t $(E2E_POD_IMAGE) pod
+	docker buildx build --progress=plain --load $(POD_CACHE) -t $(E2E_POD_IMAGE) pod
 endif
 
 up:
@@ -74,7 +82,11 @@ seed:
 ifeq ($(E2E_GPU),)
 	docker save $(E2E_POD_IMAGE) | $(EXECUTOR_DOCKER) load -q
 endif
-	@echo "seeded: 2 executor rows for $(E2E_VALIDATOR_HOTKEY); $(E2E_POD_IMAGE) on the executor host"
+	# a registry on the executor daemon's loopback (plain HTTP is allowed there) that answers for the pod image
+	$(EXECUTOR_DOCKER) start e2e-registry >/dev/null 2>&1 || \
+	  $(EXECUTOR_DOCKER) run -d --name e2e-registry -p $(E2E_POD_REGISTRY):5000 registry:2 >/dev/null
+	n=0; until $(EXECUTOR_DOCKER) push -q $(E2E_POD_IMAGE); do (( ++n < 30 )) || exit 1; sleep 1; done
+	@echo "seeded: 2 executor rows for $(E2E_VALIDATOR_HOTKEY); $(E2E_POD_IMAGE) on the executor host and its registry"
 
 test: test-protocol test-cycle test-rental
 
@@ -90,4 +102,5 @@ logs:
 	$(EXECUTOR_DOCKER) ps -a > $(ARTIFACTS)/executor-docker-ps.txt 2>&1 || true
 
 down:
+	$(EXECUTOR_DOCKER) rm -f e2e-registry >/dev/null 2>&1 || true
 	$(COMPOSE) --profile tools down -v --remove-orphans

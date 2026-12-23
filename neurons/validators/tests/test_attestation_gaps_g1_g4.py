@@ -22,7 +22,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import asyncssh
 import pytest
+from clients.miner_rest import MinerRestClient
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR / ".." / ".." / ".."
@@ -62,6 +64,9 @@ def _verifier_response() -> dict:
     return json.loads(VERIFIER_RESPONSE_PATH.read_text())
 
 
+HOST_KEY = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+
+
 def _make_executor(**overrides) -> ExecutorSSHInfo:
     defaults = dict(
         uuid="test-executor",
@@ -71,7 +76,8 @@ def _make_executor(**overrides) -> ExecutorSSHInfo:
         ssh_port=2222,
         python_path="/usr/bin/python",
         root_dir="/opt/executor",
-        ssh_host_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host",
+        # a parsable key: prepare_host_policy refuses one that builds no known_hosts policy
+        ssh_host_key=HOST_KEY,
         tdx_quote='{"quote": "00"}',
     )
     defaults.update(overrides)
@@ -432,17 +438,16 @@ def test_g3_signing_blob_covers_nonce():
 
 def test_miner_bound_signature_covers_the_miner_hotkey():
     import bittensor
-    from services.miner_service import MinerService
 
     kp = bittensor.Keypair.create_from_uri("//LiumTestValidator")
-    svc = MinerService.__new__(MinerService)  # signing needs no service state
+    svc = MinerRestClient()
     key, nonce = "ssh-ed25519 AAAA key", "ab" * 32
-    sig = svc._sign_validator_pubkey(kp, key, nonce=nonce, miner_hotkey="5Miner")
+    sig = svc.sign_validator_pubkey(kp, key, nonce=nonce, miner_hotkey="5Miner")
     assert kp.verify(ssh_pubkey_signing_blob(key, nonce, "5Miner"), sig)
     assert not kp.verify(ssh_pubkey_signing_blob(key, nonce, "5Other"), sig)
     # the legacy validator_signature blob is unchanged, so executors that predate the check keep working
     assert not kp.verify(ssh_pubkey_signing_blob(key, nonce), sig)
-    assert kp.verify(ssh_pubkey_signing_blob(key, nonce), svc._sign_validator_pubkey(kp, key, nonce=nonce))
+    assert kp.verify(ssh_pubkey_signing_blob(key, nonce), svc.sign_validator_pubkey(kp, key, nonce=nonce))
 
 
 # ---------------------------------------------------------------------------
@@ -534,7 +539,7 @@ async def test_g1_only_a_passed_verdict_bound_to_the_challenge_claims_gpu_cc(
 
     monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
     monkeypatch.setattr(service, "_post_nras", fake_post)
-    monkeypatch.setattr(service, "_build_known_hosts", lambda executor_: None)
+    monkeypatch.setattr(service, "_build_known_hosts", lambda executor_: object())
 
     # Act
     result = await service.prepare_host_policy(executor, nonce=nonce)
@@ -550,7 +555,7 @@ async def test_g1_gpu_is_not_verified_without_a_tdx_digest(service, monkeypatch)
         return None, "dstack/tdx"
 
     monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
-    monkeypatch.setattr(service, "_build_known_hosts", lambda executor_: None)
+    monkeypatch.setattr(service, "_build_known_hosts", lambda executor_: object())
 
     # Act
     result = await service.prepare_host_policy(_make_executor(nvidia_payload="x"), nonce=AttestationNonce.issue())
@@ -764,12 +769,10 @@ def _score_ctx(tdx_quote, attestation_passed, gpu_attestation_passed=None):
         cpu_truth_passed=True,
         spec_floor_passed=True,
         provider_side_load_passed=True,
-        inspector_blind_streak_passed=True,
         rented_pod_resources_passed=True,
         rented_throughput_passed=True,
         gpu_attestation_identity_passed=True,
         cc_vbios_passed=True,
-        inspector_host_write_passed=True,
         kernel_gpu_view_passed=True,
         gpu_kernel_count_passed=True,
         gpu_model_passed=True,

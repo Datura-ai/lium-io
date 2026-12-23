@@ -9,23 +9,29 @@ from payloads.backend import (
     ContainerUtilizationPayload,
     HardwareUtilizationPayload,
     PingPayload,
+    RentalEgressApplyPayload,
     SignaturePayload,
 )
-from services.local_verify_service import accepted_miner_hotkeys
+from services.local_verify_service import NonceCache, accepted_miner_hotkeys
+from services.validator_trust_service import validator_trust
 
 from core.config import VALIDATOR_HOTKEYS_SS58, settings
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PURPOSE
 
 logger = get_logger(__name__)
 
+_rental_egress_apply_signatures = NonceCache()
+
 
 def match_validator_hotkey(message: str | bytes, signature: str) -> str | None:
-    """The id (`current` / `next`) of the configured validator hotkey that signed `message`, or None.
+    """The id of the trusted validator hotkey that signed `message`, or None.
 
-    Every validator-signature check in the executor goes through here, so the hotkey rotation
-    (DAH-3394) is one list: VALIDATOR_HOTKEYS_SS58, tried in order. Malformed signatures raise
-    as they did before; the caller decides the status code.
+    Every validator-signature check in the executor goes through here. The trusted hotkey is the one
+    a subnet-owner-signed message names (`signed`, DAH-6590, services/validator_trust_service.py);
+    until a message is held, the hotkeys baked into the image (`current` / `next`, DAH-3394).
+    Malformed signatures raise as they did before; the caller decides the status code.
     """
-    for key_id, ss58 in VALIDATOR_HOTKEYS_SS58.items():
+    for key_id, ss58 in validator_trust.hotkeys(VALIDATOR_HOTKEYS_SS58).items():
         if Keypair(ss58_address=ss58).verify(message, signature):
             # the id only: which key is in use is operational information, the key itself is not
             logger.debug("validator signature verified with the %s hotkey", key_id)
@@ -139,18 +145,41 @@ async def verify_allowed_hotkey_signature(payload: HardwareUtilizationPayload):
     await verify_bound_signature(payload, "hardware_utilization_request")
 
 
+async def verify_rental_egress_apply_signature(payload: RentalEgressApplyPayload) -> RentalEgressApplyPayload:
+    """DAH-6855: the same validator-hotkey check as /hardware_utilization, bound form only: a new endpoint has no
+    legacy sender, and a fixed-string signature would stay valid forever."""
+    if payload.bound_signature is None:
+        raise HTTPException(status_code=401, detail="A bound signature is required")
+    await _verify_bound(payload, RENTAL_EGRESS_APPLY_PURPOSE)
+    return payload
+
+
+def spend_rental_egress_apply_signature(payload: RentalEgressApplyPayload) -> None:
+    """Each signed call is accepted once, as /verify's nonce."""
+    spent = bytes.fromhex(payload.bound_signature.removeprefix("0x")).hex()
+    # held through the last whole second require_fresh_timestamp still accepts (claim drops it at expires_at)
+    expires_at = payload.timestamp + settings.CONTAINER_SIGNATURE_MAX_AGE_SECONDS + 1
+    if not _rental_egress_apply_signatures.claim(spent, expires_at):
+        raise HTTPException(status_code=401, detail="Signed request already used")
+
+
 async def verify_ping_signature(payload: PingPayload):
     await verify_bound_signature(payload, "ping_request")
 
 
-async def verify_container_signature(payload: ContainerUtilizationPayload):
+async def verify_container_signature(container_name: str, payload: ContainerUtilizationPayload):
+    """The signed message names the container from the path, so a request signed for one container
+    cannot be sent for another (DAH-7442). The unbound form is never accepted: it names no container."""
     require_fresh_timestamp(payload.timestamp)
-    signing_data  = {
+    if payload.container_signature is None:
+        raise HTTPException(status_code=401, detail="A container-bound signature is required")
+    signing_data = {
+        "container_name": container_name,
         "gpu_uuids": payload.gpu_uuids,
         "timestamp": payload.timestamp,
     }
     message = json.dumps(signing_data, sort_keys=True)
-    await verify_signature(payload, message)
+    await verify_signature(SignaturePayload(signature=payload.container_signature), message)
 
 
 async def verify_container_logs_signature(container_name: str, timestamp: int, signature: str):

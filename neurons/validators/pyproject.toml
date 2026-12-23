@@ -50,13 +50,19 @@ distribution = true
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]
 testpaths = ["tests"]
-markers = ["real_pod_ssh_check: run the real pod SSH answer check"]
+markers = [
+    "real_pod_ssh_check: run the real pod SSH answer check",
+    "real_egress_guard: run the real pre-start egress guard",
+    "real_first_rules_read: run the create's real first rules read",
+    "real_docker_liveness: run the real host dockerd liveness read",
+]
 
 [dependency-groups]
 dev = [
     "pytest>=8.4.2",
     "pytest-asyncio>=0.25.0",
     "pytest-mock>=3.15.0",
+    "pytest-xdist>=3.6",
     "aiosqlite>=0.21.0",
-    "fakeredis>=2.34.1",
+    "fakeredis[lua]>=2.34.1",
 ]

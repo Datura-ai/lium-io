@@ -4,34 +4,46 @@ This implementation extracts the original score calculation and weight distribut
 logic to maintain backward compatibility with the existing system.
 """
 
-import bittensor
-from clients.referral_feed_client import ReferralFeedClient
-from services.executor_rollout import RUN_ENDED_WITHOUT_FAILING
-from services.task.messages import ExecutorImageMessages
-from services.task_service import JobResult
+from __future__ import annotations
 
-from core.config import get_total_burn_emission, settings
-from core.utils import _m, get_extra_info, get_logger
+import logging
+from typing import TYPE_CHECKING
+
+from core.log_message import _m, get_extra_info
+from core.nvidia_driver import DriverPolicy, driver_below_minimum, driver_below_network_minimum
 from incentive.base import BaseIncentive
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
+from services.task.messages import (
+    ExecutorImageMessages,
+    FinalizeMessages,
+    TenantEnforcementMessages,
+)
+from services.task.models import JobResult
 
-logger = get_logger(__name__)
+if TYPE_CHECKING:
+    import bittensor
+
+    from incentive.scoring import ScoringMiner
+
+logger = logging.getLogger(__name__)
 
 
-def _parse_driver_version(value: str) -> tuple[int, ...] | None:
-    """Parse a dotted NVIDIA driver version (e.g. "580.95.05") into an int tuple for
-    ordering. Returns None when the value is missing or non-numeric."""
-    if not value:
-        return None
-    try:
-        return tuple(int(part) for part in str(value).strip().split("."))
-    except (TypeError, ValueError):
-        return None
+# The ways a run ends with score 0 and the OUTDATED report attached instead of failing at the
+# image check: a rented executor's image check passes and the tenant-enforcement halt ends the run
+# (RENTED); a run that reaches finalize ends on VALIDATION_COMPLETED.
+RUN_ENDED_WITHOUT_FAILING = frozenset(
+    {
+        FinalizeMessages.COMPLETED.reason,
+        TenantEnforcementMessages.ALREADY_RENTED.reason,
+    }
+)
 
 
 def get_min_driver_multiplier(
     driver_version: str,
     is_rented: bool = False,
+    is_split_remainder: bool = False,
+    policy: DriverPolicy | None = None,
 ) -> float:
     """Minimum NVIDIA driver multiplier.
 
@@ -40,19 +52,21 @@ def get_min_driver_multiplier(
     unrented executor is fully gated (multiplier 0.0).
 
     Currently-rented executors are always exempt — an active customer must not be
-    penalised because their miner has not yet upgraded the host driver.
+    penalised because their miner has not yet upgraded the host driver. The free remainder of a
+    partly rented split node is exempt from the branch floors only (its host cannot upgrade under
+    the rental); the network minimum, which it was already held to, still applies.
 
     A missing or unparseable ``driver_version`` means the value was not reported (a real
     GPU always reports a driver string), so the gate fails open rather than penalising an
     unknown reading.
+
+    ``policy`` is the cycle's captured rule (start time already resolved); None reads the current settings. The
+    split-remainder exemption is per node, so a caller passing a captured policy passes ``is_split_remainder`` too.
     """
     if is_rented:
         return 1.0
-    reported = _parse_driver_version(driver_version)
-    required = _parse_driver_version(settings.MIN_NVIDIA_DRIVER_VERSION)
-    if reported is None or required is None or reported >= required:
-        return 1.0
-    return 0.0
+    below = driver_below_network_minimum if is_split_remainder else driver_below_minimum
+    return 0.0 if below(driver_version, policy) else 1.0
 
 
 class DefaultIncentive(BaseIncentive):
@@ -65,8 +79,7 @@ class DefaultIncentive(BaseIncentive):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        self.burn_share = get_total_burn_emission()
-        self.referral_feed = ReferralFeedClient()
+        self.burn_share = self.policy.total_burn_emission
 
         # Metrics
         self.total_executors = 0
@@ -78,14 +91,14 @@ class DefaultIncentive(BaseIncentive):
         self.miner_incentives = {}
         self.mining_share = 1 - self.burn_share
 
-    async def _pre_process_job_result(self, hotkey: str, result: JobResult) -> JobResult:
+    def _pre_process_job_result(self, hotkey: str, result: JobResult) -> JobResult:
         """Process a job result.
 
         Args:
             result: Job execution result to process
         """
         self.total_executors += 1
-        result = await self.calculate_executor_score(result)
+        result = self.calculate_executor_score(result)
         self._record_validation_failed_reason(result)
         self.total_mining_score += result.mining_score
         if result.job_score == 1.0:
@@ -94,22 +107,23 @@ class DefaultIncentive(BaseIncentive):
             self.failed_executors += 1
         return result
 
-    @staticmethod
-    def _record_outdated_image_reason(result: JobResult) -> bool:
-        """True when the executor image excludes this result from both pools: always for an UNOFFICIAL
-        image, and for an OUTDATED one only when EXECUTOR_IMAGE_CHECK_ENFORCE is on (DAH-2701). Off, an
-        OUTDATED report still travels on the result and its specs, but nothing is recorded or zeroed.
+    def _record_outdated_image_reason(self, result: JobResult) -> bool:
+        """True when the executor image excludes this result from both pools: always for an UNOFFICIAL image, and for
+        an OUTDATED one only on a node that was free when the image was read (DAH-6845). A rented OUTDATED node keeps
+        its share, the free GPUs of a partly rented split node included; its report still travels on the result.
         """
         report = result.executor_image_report or {}
         status = report.get("status")
-        if status != "UNOFFICIAL" and not (settings.EXECUTOR_IMAGE_CHECK_ENFORCE and status == "OUTDATED"):
+        # a report stored before rented_when_read existed (carried from Redis) falls back to the result's own rental state
+        was_free_when_image_read = not report.get("rented_when_read", result.is_rented) and not result.is_split_remainder
+        if status != "UNOFFICIAL" and not (status == "OUTDATED" and was_free_when_image_read):
             return False
         if not any(
             reason.reason == ZeroIncentiveReason.OUTDATED_EXECUTOR_IMAGE.value
             for reason in result.zero_incentive_reasons
         ):
             result.record_incentive_log(
-                MinerLogLine.no_payout_because_outdated_executor_image(result)
+                MinerLogLine.no_payout_because_outdated_executor_image(result, self.policy.executor_image_ref)
             )
         return True
 
@@ -133,7 +147,7 @@ class DefaultIncentive(BaseIncentive):
             return
         result.record_incentive_log(MinerLogLine.no_payout_because_validation_failed(result))
 
-    async def _post_process_job_result(self, hotkey: str, result: JobResult) -> JobResult:
+    def _post_process_job_result(self, hotkey: str, result: JobResult) -> JobResult:
         """Process a job result.
 
         Args:
@@ -154,7 +168,7 @@ class DefaultIncentive(BaseIncentive):
         result.record_incentive_log(report)
         return result
 
-    async def calculate_executor_score(
+    def calculate_executor_score(
         self,
         job_result: JobResult,
     ) -> JobResult:
@@ -221,7 +235,7 @@ class DefaultIncentive(BaseIncentive):
             return job_result
 
         # Base score calculation
-        job_result.gpu_portion = await self.redis_service.get_portion_per_gpu_type(job_result.gpu_model)
+        job_result.gpu_portion = self.rates.gpu_portions[job_result.gpu_model]
         job_result.mining_score = job_result.score * job_result.gpu_portion * job_result.gpu_count / job_result.total_gpu_count
 
         # Sysbox is required: a rented node without it scores 0 (an idle one already fails SysboxRequiredCheck)
@@ -229,30 +243,30 @@ class DefaultIncentive(BaseIncentive):
 
         # Minimum NVIDIA driver multiplier; rented executors are exempt.
         job_result.driver_multiplier = get_min_driver_multiplier(
-            job_result.nvidia_driver_version, is_rented=job_result.is_rented
+            job_result.nvidia_driver_version, is_rented=job_result.is_rented, policy=self.policy.driver
         )
 
         # Uptime multiplier
-        if settings.SKIP_COLLATERAL_PENALTY or job_result.collateral_deposited:
+        if self.policy.skip_collateral_penalty or job_result.collateral_deposited:
             job_result.uptime_multiplier = 1
         else:
-            uptime_in_minutes = await self.redis_service.get_executor_uptime(job_result.executor_info)
+            uptime_in_minutes = self.rates.uptime_minutes[self.rates.uptime_key(job_result.executor_info)]
             job_result.uptime_multiplier = (
                 1
-                - settings.PORTION_FOR_UPTIME
-                + settings.PORTION_FOR_UPTIME
-                * min(1, uptime_in_minutes / settings.UPTIME_REQUIRED_MINUTES)
+                - self.policy.portion_for_uptime
+                + self.policy.portion_for_uptime
+                * min(1, uptime_in_minutes / self.policy.uptime_required_minutes)
             )
 
         # Apply multiplier
-        spot_rental_factor: float = self._spot_rental_factor(job_result)
+        rental_tier_factor: float = self._rental_tier_factor(job_result)
         job_result.mining_score *= (
             job_result.sysbox_multiplier
             * job_result.uptime_multiplier
             * job_result.driver_multiplier
-            * spot_rental_factor
+            * rental_tier_factor
         )
-        line: MinerLogLine = MinerLogLine.mining_score_calculated(job_result, spot_rental_factor)
+        line: MinerLogLine = MinerLogLine.mining_score_calculated(job_result, rental_tier_factor)
         job_result.record_incentive_log(line)
         logger.info(line.as_internal_log())
         # a rented node zeroed for no Sysbox must say why (the idle path has its own reason)
@@ -260,28 +274,14 @@ class DefaultIncentive(BaseIncentive):
             job_result.record_incentive_log(MinerLogLine.no_payout_because_rented_sysbox_not_confirmed(job_result))
         return job_result
 
-    def _spot_rental_factor(self, job_result: JobResult) -> float:
-        """Share of the mining score a rented spot node keeps; 1.0 for every other node."""
+    def _rental_tier_factor(self, job_result: JobResult) -> float:
+        """Share of the mining score a rented FLEX or spot node keeps; 1.0 for every other node."""
         return 1.0
 
-    async def calculate_final_weights(
-        self,
-        miners: list[bittensor.NeuronInfo],
-        current_epoch: int | None = None,
-    ) -> dict[str, float]:
-        """Calculate scores with burning logic for this cycle.
-
-        This method applies burning logic and returns scores to be accumulated.
-        It does NOT return final weights for blockchain - those are calculated
-        later in set_weights by normalizing accumulated scores.
-
-        Args:
-            miners: List of miner neuron information
-
-        Returns:
-            dict[str, float]: Scores with burning applied for each miner
-        """
-        # Calculate burn scores using BurnService
+    def weights_before_referrals(
+        self, miners: list[bittensor.NeuronInfo] | list[ScoringMiner]
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        # Excluded miners return their allocation to the burn pool before referrals.
         burn_scores = self.burn_service.calculate_burn_scores(
             miners=miners,
             burn_share=self.burn_share,  # burn-emission share sourced from shared config (DAH-2274)
@@ -295,14 +295,9 @@ class DefaultIncentive(BaseIncentive):
 
         self._burn_excluded_hotkey_scores(cycle_scores, burn_scores)
 
-        # DAH-2251: fund referral rewards from the residual burn pool, split across the
-        # miners who referred paying customers by their EMA (see _apply_referral_pool).
-        await self._apply_referral_pool(cycle_scores, burn_scores, miners, current_epoch)
+        return cycle_scores, burn_scores
 
-        return cycle_scores
-
-    @staticmethod
-    def _burn_excluded_hotkey_scores(cycle_scores: dict[str, float], burn_scores: dict[str, float]) -> None:
+    def _burn_excluded_hotkey_scores(self, cycle_scores: dict[str, float], burn_scores: dict[str, float]) -> None:
         """Zero every SCORING_EXCLUDED_HOTKEYS hotkey and give what it held to the burn hotkeys.
 
         Its executors were already scored 0 in every pool, so this is normally a no-op; it is the
@@ -311,11 +306,11 @@ class DefaultIncentive(BaseIncentive):
         share stay as they were. A burner is never touched. With no burn score the amount is
         dropped, and set_weights' normalization spreads it over the rest.
         """
-        excluded_hotkeys: set[str] = settings.get_scoring_excluded_hotkeys()
+        excluded_hotkeys = self.policy.excluded_hotkeys
         if not excluded_hotkeys:
             return
         freed: float = 0.0
-        for hotkey in excluded_hotkeys:
+        for hotkey in sorted(excluded_hotkeys):
             if hotkey in burn_scores or hotkey not in cycle_scores:
                 continue
             freed += max(cycle_scores[hotkey], 0.0)
@@ -334,12 +329,12 @@ class DefaultIncentive(BaseIncentive):
         for burner, score in burn_scores.items():
             cycle_scores[burner] += freed * score / burn_total
 
-    async def _apply_referral_pool(
+    def apply_referral_pool(
         self,
         cycle_scores: dict[str, float],
         burn_scores: dict[str, float],
-        miners: list[bittensor.NeuronInfo],
-        current_epoch: int | None,
+        miners: list[bittensor.NeuronInfo] | list[ScoringMiner],
+        referral_weights: dict[str, float],
     ) -> None:
         """DAH-2251 — fund referral rewards from RESIDUAL BURN, split across referrers by EMA.
 
@@ -362,11 +357,11 @@ class DefaultIncentive(BaseIncentive):
           residual burn, or no eligible referrer all leave the weight vector exactly as it
           was — no referral emission that cycle.
         """
-        share = min(max(settings.REFERRAL_EMISSION_SHARE, 0.0), 1.0)
-        if not (share > 0):  # also rejects NaN, which the clamp preserves
+        share = self.policy.referral_emission_share
+        if not (share > 0):
             return
 
-        ema = await self.referral_feed.get_weights(current_epoch=current_epoch)
+        ema = referral_weights
         if not ema:
             return
 
@@ -376,7 +371,7 @@ class DefaultIncentive(BaseIncentive):
         # already filtered by SubtensorClient.fetch_miners to serving axons plus burners,
         # so a referrer whose axon is not serving is not eligible -- same bar as mining.
         cycle_hotkeys = {miner.hotkey for miner in miners}
-        excluded_hotkeys: set[str] = settings.get_scoring_excluded_hotkeys()
+        excluded_hotkeys = self.policy.excluded_hotkeys
         eligible = {
             hk: e
             for hk, e in ema.items()

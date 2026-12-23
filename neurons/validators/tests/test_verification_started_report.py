@@ -2,6 +2,7 @@
 signed request per miner per cycle, off the hot path, never failing the run."""
 
 import asyncio
+import time
 import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -253,22 +254,20 @@ async def test_the_8_sep_prod_cycle_is_104_requests_not_483(client):
 
 def _miner_service_recording(order: list[str]) -> MinerService:
     """A MinerService whose task_service records the order of the start report and each create_task."""
-    service = MinerService.__new__(MinerService)
-    service.ssh_service = MagicMock()
+    service = MinerService(
+        ssh_service=MagicMock(), task_service=MagicMock(),
+        redis_service=MagicMock(), attestation_service=MagicMock(),
+    )
     service.ssh_service.generate_ssh_key.return_value = (b"private-key", b"public-key")
-    service.redis_service = MagicMock()
-    service.attestation_service = MagicMock()
     service.attestation_service.maybe_issue_nonce = AsyncMock(return_value=None)
-    service.in_flight = {}
-    service.express_queued = frozenset()
-    service.miners_awaiting_wave_list = {}
-    service.rented_missed_last_cycle = {}
+    service.deadlines = []
 
     def report(miner_info, executors):
         order.append(f"report:{miner_info.miner_hotkey}:{','.join(e.uuid for e in executors)}")
 
     async def create_task(**kwargs):
         order.append(f"create_task:{kwargs['executor_info'].uuid}")
+        service.deadlines.append(kwargs.get("deadline_monotonic"))
         return SimpleNamespace(executor_info=kwargs["executor_info"], score=1)
 
     service.task_service = SimpleNamespace(
@@ -297,11 +296,11 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
     order: list[str] = []
     service = _miner_service_recording(order)
     uuids = ["exec-a", "exec-b"]
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(200, _accepted(*uuids).model_dump(mode="json"))
     )
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.remove_ssh_key = AsyncMock()
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 
@@ -315,6 +314,30 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("job_timeout", [None, 110.0])
+async def test_an_express_recheck_deadline_reaches_the_task(monkeypatch, job_timeout):
+    # DAH-5933 review: a recheck's wait ends before JOB_TIME_OUT; its checks budget against that deadline
+    service = _miner_service_recording([])
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(return_value=(200, _accepted("exec-a").model_dump(mode="json")))
+    service.rest.remove_ssh_key = AsyncMock()
+    monkeypatch.setattr(settings, "JOB_TIME_OUT", 900)
+    monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
+    before = time.monotonic()
+
+    with patch("services.miner_service.measure_and_attach", AsyncMock()):
+        await service.request_job_to_miner(
+            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}, job_timeout=job_timeout
+        )
+
+    [deadline] = service.deadlines
+    if job_timeout is None:
+        assert deadline is None
+    else:
+        assert before + job_timeout <= deadline <= time.monotonic() + job_timeout
+
+
+@pytest.mark.asyncio
 async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_holds(monkeypatch):
     """The report names the executors this run launches. With the express lane on (DAH-2958) an
     executor the lane is verifying right now is left out of the cycle's wave, so it is left out of
@@ -322,11 +345,11 @@ async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_hol
     order: list[str] = []
     service = _miner_service_recording(order)
     service.in_flight = {"exec-b": EXPRESS_LANE}
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(200, _accepted("exec-a", "exec-b", "exec-c").model_dump(mode="json"))
     )
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.remove_ssh_key = AsyncMock()
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 
@@ -347,11 +370,11 @@ async def test_an_express_lane_run_reports_its_one_executor(monkeypatch):
     answers with more."""
     order: list[str] = []
     service = _miner_service_recording(order)
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(200, _accepted("exec-a", "exec-b").model_dump(mode="json"))
     )
-    service._remove_ssh_key_via_rest = AsyncMock()
+    service.rest.remove_ssh_key = AsyncMock()
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 
@@ -409,14 +432,13 @@ async def test_create_task_no_longer_reports_per_executor(monkeypatch):
         )
     )
     handled = SimpleNamespace(attestation_digest=None, tee_type=None, gpu_attestation_passed=None)
-    service = SimpleNamespace(
-        ssh_service=SimpleNamespace(decrypt_payload=lambda *_: "key"),
-        attestation_service=attestation,
-        pipeline_factory=factory,
-        redis_service=MagicMock(),
-        report_verification_started=MagicMock(),
-        backend_client=SimpleNamespace(report_verification_started=AsyncMock()),
-    )
+    service = TaskService.__new__(TaskService)
+    service.ssh_service = SimpleNamespace(decrypt_payload=lambda *_: "key")
+    service.attestation_service = attestation
+    service.pipeline_factory = factory
+    service.redis_service = MagicMock()
+    service.report_verification_started = MagicMock()
+    service.backend_client = SimpleNamespace(report_verification_started=AsyncMock())
     module = TaskService.create_task.__globals__
     monkeypatch.setattr(
         module["InteractiveShellService"], "__init__", _Shell.__init__, raising=False
@@ -471,11 +493,11 @@ async def test_the_validators_key_is_removed_only_after_the_passed_probe_teardow
         return await create_task(**kwargs)
 
     service.task_service.create_task = create_task_and_pass_the_probe
-    service._generate_auth_headers = MagicMock(return_value={})
-    service._make_rest_request = AsyncMock(
+    service.rest.auth_headers = MagicMock(return_value={})
+    service.rest.request = AsyncMock(
         return_value=(200, _accepted("exec-a").model_dump(mode="json"))
     )
-    service._remove_ssh_key_via_rest = AsyncMock(side_effect=lambda **_: order.append("remove_key"))
+    service.rest.remove_ssh_key = AsyncMock(side_effect=lambda **_: order.append("remove_key"))
     monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
     monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda self: _wallet())
 

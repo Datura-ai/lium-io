@@ -4,22 +4,44 @@ import ast
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import redis.exceptions
 from datura.requests.miner_requests import ExecutorSSHInfo
+from incentive.rates import ScoringRates
 from neurons.validators.src.protocol.vc_protocol.compute_requests import (
     FillerRunActiveResponse,
     PodRentalActiveResponse,
 )
+from neurons.validators.src.services.task.check_schedule import NodeStates
 from neurons.validators.src.services.task.pipeline import (
     Context,
     ContextConfig,
     ContextServices,
     ContextState,
 )
+
+
+def scoring_rates(
+    gpu_portions: dict[str, float] | None = None,
+    *,
+    tao_price: float | None = 500.0,
+    alpha_rate: float | None = 0.5,
+    miner_pool_ratio: float | None = 0.5,
+    referral_weights: dict[str, float] | None = None,
+    uptime_minutes: dict[str, int] | None = None,
+) -> ScoringRates:
+    return ScoringRates(
+        gpu_portions=gpu_portions or {},
+        uptime_minutes=uptime_minutes or {},
+        tao_price=tao_price,
+        alpha_rate=alpha_rate,
+        miner_pool_ratio=miner_pool_ratio,
+        referral_weights=referral_weights or {},
+    )
 
 
 def _definition_name(node: ast.stmt) -> str:
@@ -30,11 +52,16 @@ def _definition_name(node: ast.stmt) -> str:
     return ""
 
 
+@lru_cache(maxsize=2)
+def _parse_scrape_source(source: str) -> ast.Module:
+    return ast.parse(source)
+
+
 def build_scrape_namespace(
     source_path: Path, helper_names: set[str], seed_namespace: dict[str, Any]
 ) -> dict[str, Any]:
     # the named top-level definitions of a standalone script, executed in a namespace of their own
-    tree = ast.parse(source_path.read_text())
+    tree = _parse_scrape_source(source_path.read_text())
     kept_definitions = [node for node in tree.body if _definition_name(node) in helper_names]
     assert {_definition_name(node) for node in kept_definitions} == helper_names, (
         f"{source_path.name} no longer defines all of {sorted(helper_names)} at module level"
@@ -169,11 +196,16 @@ class FakeRedis:
         self.recheck_requests.append(executor_id)
         return True
 
-    async def set(self, key: str, value: str, ex: int | None = None):
+    async def set(self, key: str, value: str, ex: int | None = None, nx: bool = False) -> bool:
         self._touch()
+        if isinstance(ex, float):
+            raise redis.exceptions.DataError("ex must be datetime.timedelta or int")  # as redis-py does
         self._set_hook(key)
+        if nx and key in self.store:
+            return False
         self.store[key] = value
         self.ttl[key] = ex
+        return True
 
     async def pttl(self, key: str) -> int:
         self._touch()
@@ -198,7 +230,7 @@ class FakeRedis:
             if name == "set":
                 key, value = args
                 self.store[key] = value
-                self.ttl[key] = kwargs.get("ex")
+                self.ttl[key] = self.ttl.get(key) if kwargs.get("keepttl") else kwargs.get("ex")
             elif name == "delete":
                 (key,) = args
                 self.store.pop(key, None)
@@ -223,6 +255,13 @@ class FakeRedis:
         self.hashes.pop(key, None)
         self.ttl.pop(key, None)
 
+    async def backfill_gpu_anchor_holders(self):
+        """`RedisService.backfill_gpu_anchor_holders` with no records to index (the real one is tested on fakeredis)."""
+        self._touch()
+        if self.store.setdefault("gpu_anchor:holders_built", "1") != "1":  # another call is still building it
+            return False
+        return True
+
     async def hset(self, key: str, field: str, value: str):
         self._touch()
         self.hashes.setdefault(key, {})[field] = value
@@ -230,6 +269,10 @@ class FakeRedis:
     async def hget(self, key: str, field: str):
         self._touch()
         return self.hashes.get(key, {}).get(field)
+
+    async def hmget(self, key: str, fields: list[str]):
+        self._touch()
+        return [self.hashes.get(key, {}).get(field) for field in fields]
 
     async def hgetall(self, key: str):
         self._touch()
@@ -287,9 +330,7 @@ def default_executor() -> ExecutorSSHInfo:
 
 def build_context_config(**overrides) -> ContextConfig:
     base = dict(
-        executor_root="/root/app",
         compute_rest_app_url="http://validator",
-        gpu_monitor_script_relative="src/gpus_utility.py",
         machine_scrape_filename="scrape.sh",
         machine_scrape_timeout=300,
         obfuscation_keys={},
@@ -331,6 +372,7 @@ def build_services(**overrides) -> ContextServices:
         backend=backend,
         container_cleanup=None,
         pod_recovery=pod_recovery,
+        node_states=NodeStates(),
     )
     base.update(overrides)
     return ContextServices(**base)

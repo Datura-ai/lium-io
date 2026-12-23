@@ -6,18 +6,23 @@ import asyncssh
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
-from services.attestation_service import HostPolicyResult
+from services.attestation_service import AttestationService, HostPolicyResult
+from services.task.checks.node_account import NodeAccountCheck
 from services.task.models import JobResult, build_msg
 from services.task.service import TaskService
+from tests.test_node_account_check import _HostFiles, _relay_ctx
 
 HOST_KEY = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
 
 
 class _Shell:
+    opened: list["_Shell"] = []
+
     def __init__(self, **kwargs: object) -> None:
         self.known_hosts = kwargs.get("known_hosts")
 
     async def __aenter__(self) -> "_Shell":
+        _Shell.opened.append(self)
         return self
 
     async def __aexit__(self, *_: object) -> bool:
@@ -26,6 +31,7 @@ class _Shell:
 
 def _service(known_hosts: asyncssh.SSHKnownHosts | None) -> TaskService:
     service = TaskService.__new__(TaskService)
+    service.held_resets = {}
     service.redis_service = MagicMock()
     service.ssh_service = MagicMock()
     service.ssh_service.decrypt_payload = MagicMock(return_value="key")
@@ -44,11 +50,13 @@ def _service(known_hosts: asyncssh.SSHKnownHosts | None) -> TaskService:
     return service
 
 
-async def _run(known_hosts: asyncssh.SSHKnownHosts | None, service: TaskService | None = None) -> JobResult:
+async def _run(
+    known_hosts: asyncssh.SSHKnownHosts | None, service: TaskService | None = None, ssh_host_key: str = HOST_KEY
+) -> JobResult:
     executor = ExecutorSSHInfo(
         uuid="node-9", address="10.0.0.5", port=8080, ssh_username="root", ssh_port=2200,
-        python_path="/usr/bin/python3", root_dir="/root/app", ssh_host_key=HOST_KEY,
-    )
+        python_path="/usr/bin/python3", root_dir="/root/app",
+    ).model_copy(update={"ssh_host_key": ssh_host_key})  # past the format rule, as the refusal test needs
     miner = MinerJobRequestPayload(
         job_batch_id="batch-1", miner_hotkey="5Miner", miner_coldkey="5Cold",
         miner_address="10.0.0.5", miner_port=8080, executors=[],
@@ -80,6 +88,28 @@ async def test_a_cycle_without_a_pinned_host_key_is_not_verified() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rented", [False, True])
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_pinned_key_keeps_the_account_verdict(rented, accepted, monkeypatch):
+    monkeypatch.setattr("services.task.checks.node_account.has_live_rental", lambda ctx: rented)
+    account = "5Account" if accepted else "5Other"
+    context = _relay_ctx(_HostFiles(f"hotkey={account}\nclaim=\n"))
+    verdict = await NodeAccountCheck().run(context)
+    pinned = asyncssh.import_known_hosts(f"[10.0.0.5]:2200 {HOST_KEY}\n")
+    service = _service(pinned)
+    pipeline = service.pipeline_factory.build_pipeline.return_value
+    pipeline.run.return_value = (
+        accepted or rented, [verdict.event], context.model_copy(update=verdict.updates),
+    )
+
+    result = await _run(pinned, service)
+
+    assert result.ssh_host_key_verified
+    assert result.node_account_passed is accepted
+    assert "node_account_passed" not in result.model_dump()
+
+
+@pytest.mark.asyncio
 async def test_a_connect_with_a_pinned_host_key_is_verified() -> None:
     pinned = asyncssh.import_known_hosts(f"[10.0.0.5]:2200 {HOST_KEY}\n")
 
@@ -95,3 +125,16 @@ async def test_the_cycle_leaves_a_hostnames_registered_key_to_node_account_check
     await _run(None, service)
 
     assert service.attestation_service.prepare_host_policy.await_args.kwargs["check_registered_key"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_whose_reported_host_key_builds_no_policy_opens_no_shell(monkeypatch) -> None:
+    monkeypatch.setattr("services.attestation_service.settings.TDX_VERIFIER_URL", None)
+    service = _service(None)
+    service.attestation_service = AttestationService()
+    _Shell.opened.clear()
+
+    result = await _run(None, service, ssh_host_key=f"{HOST_KEY}\nx")
+
+    assert _Shell.opened == []
+    assert result.ssh_host_key_verified is False

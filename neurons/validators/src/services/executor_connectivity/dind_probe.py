@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import secrets
 import socket
 import time
 from typing import Any
@@ -17,7 +18,7 @@ from services.executor_connectivity.models import (
     PortPair,
 )
 from services.ssh_service import SSHService
-from services.node_host import public_host_sock
+from services.node_host import node_ssh_connect
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,10 @@ _HOOK_LINE_START = "nvidia-container-cli:"
 _SYSBOX_HOOK_ERROR = "nvidia-container-cli: mount error:"
 # The toolkit's CDI mode refuses `--gpus`; that line has no `nvidia-container-cli:` prefix.
 _CDI_HOOK_ERROR = "invoking the NVIDIA Container Runtime Hook directly"
-_HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR)
+# nvidia-container-runtime-hook's own refusal before it calls nvidia-container-cli: it cannot read the
+# container's config.json (a logrus `level=error msg=` line, so it has no `nvidia-container-cli:` prefix).
+_OCI_SPEC_HOOK_ERROR = "failed to open OCI spec file"
+_HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR, _OCI_SPEC_HOOK_ERROR)
 
 # /proc/self/uid_map inside the sysbox probe container (G21), logged as `uid_map` on "Sysbox check ok"
 UID_MAP_USER_NAMESPACE = "user_namespace"
@@ -117,6 +121,15 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
             "NVIDIA_RUNTIME_MISMATCH",
             "the NVIDIA container hook cannot start a GPU container: the kernel driver and the user-space "
             "NVIDIA library are different versions (a driver update without a reboot)",
+        ),
+    ),
+    (
+        # the GPUs work; the hook cannot read the container spec (runtime or toolkit setup or permissions,
+        # for example after a Docker root change), so "make nvidia-smi work" would be the wrong advice
+        _OCI_SPEC_HOOK_ERROR,
+        DindLogCause(
+            "NVIDIA_HOOK_SPEC_UNREADABLE",
+            "the NVIDIA container hook cannot read the container's spec",
         ),
     ),
     (
@@ -211,8 +224,11 @@ class DindVerifier:
         deadline_monotonic: float | None = None,
     ) -> DindProbeResult:
         """Verify DinD on port. `deadline_monotonic`: the cycle time budget the create must end within."""
-        name = f"{container_name_prefix}_{port.external}"
-        log_ctx = {**(log_ctx or {}), "port": port.internal, "sysbox_requested": sysbox}
+        # unique per probe: every validator names its probe container_<miner hotkey>_<port>, and each probe removes its
+        # name on the way out, so a second probe on the same host and port (another validator, or another lane of
+        # ours) removed a live probe's container mid-check; the prefix stays, rentals clear probes by it
+        name = f"{container_name_prefix}_{port.external}_{secrets.token_hex(4)}"
+        log_ctx = {**(log_ctx or {}), "port": port.internal, "sysbox_requested": sysbox, "probe_container": name}
         run_timeout = DIND_RUN_TIMEOUT_SECONDS
         if deadline_monotonic is not None:
             left = int(deadline_monotonic - time.monotonic())
@@ -452,10 +468,9 @@ class DindVerifier:
                 DIND_SSH_CONNECT_TIMEOUT_SECONDS, deadline - loop.time()
             )
             try:
-                connection = await asyncssh.connect(
+                connection = await node_ssh_connect(
                     host=host,
                     port=port.external,
-                    **await public_host_sock(host, port.external, attempt_timeout_seconds),
                     username="root",
                     client_keys=[pkey],
                     known_hosts=None,

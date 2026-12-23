@@ -10,7 +10,9 @@ from core.config import settings
 from payload_models.payloads import (
     AddSshPublicKeyRequest,
     ContainerCreateRequest,
+    ContainerDeleteRequest,
     ContainerCreated,
+    ContainerDeleted,
     FailedContainerErrorCodes,
     FailedContainerErrorTypes,
     FailedContainerRequest,
@@ -18,6 +20,7 @@ from payload_models.payloads import (
     SshPubKeyAdded,
     SshPubKeyRemoved,
 )
+from services.container_service import ContainerService
 from services.redis_service import BACKEND_COMMAND_PREFIX, RedisService
 
 
@@ -82,13 +85,14 @@ def client(monkeypatch):
     client.message_queue = OutgoingMessages()
     client.lock = asyncio.Lock()
     client.logging_extra = {}
-    client.miner_service = MagicMock(redis_service=service)
+    client.accepted_command_ids = {}
+    client.container_service = MagicMock(redis_service=service)
     client._write_backend_create_record = AsyncMock(return_value=True)
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}
     client.resume_by_pod_id = {}
     client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="127.0.0.1", port=8000))
-    client.miner_service.handle_container = AsyncMock(
+    client.container_service.handle_container = AsyncMock(
         return_value=ContainerCreated(
             miner_hotkey="miner",
             executor_id="executor",
@@ -115,17 +119,17 @@ def request(command_id="command"):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("heartbeat_error", [False, True])
 async def test_create_duplicates_during_and_after_long_job(client, caplog, heartbeat_error):
-    client.miner_service.redis_service.redis.fail_refresh = heartbeat_error
+    client.container_service.redis_service.redis.fail_refresh = heartbeat_error
     started, finish = asyncio.Event(), asyncio.Event()
-    response = client.miner_service.handle_container.return_value
+    response = client.container_service.handle_container.return_value
 
     async def handle_container(job):
         started.set()
         await finish.wait()
         return response
 
-    client.miner_service.handle_container.side_effect = handle_container
-    redis = client.miner_service.redis_service.redis
+    client.container_service.handle_container.side_effect = handle_container
+    redis = client.container_service.redis_service.redis
     task = asyncio.create_task(client.miner_driver(request()))
     try:
         await asyncio.wait_for(started.wait(), 1)
@@ -146,25 +150,25 @@ async def test_create_duplicates_during_and_after_long_job(client, caplog, heart
     await asyncio.sleep(0.01)
     assert redis.updates == updates
     await client.miner_driver(request())
-    assert client.miner_service.handle_container.await_count == 1
+    assert client.container_service.handle_container.await_count == 1
     assert client.message_queue == [response, response]
     assert redis.values[BACKEND_COMMAND_PREFIX + "command"][1] == redis.now + 900
     redis.now += 901
     await client.miner_driver(request())
-    assert client.miner_service.handle_container.await_count == 2
+    assert client.container_service.handle_container.await_count == 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ids", [("one", "two"), ("", "")])
 async def test_same_pod_with_independent_commands(client, ids):
     if not ids[0]:
-        client.miner_service.redis_service = MagicMock()
+        client.container_service.redis_service = MagicMock()
     for command_id in ids:
         await client.miner_driver(request(command_id))
-    assert client.miner_service.handle_container.await_count == 2
+    assert client.container_service.handle_container.await_count == 2
     if not ids[0]:
         # no command id, no dedup claim (the created-report keep is DAH-5380's, not dedup's)
-        assert not [c for c in client.miner_service.redis_service.mock_calls if "backend_command" in c[0]]
+        assert not [c for c in client.container_service.redis_service.mock_calls if "backend_command" in c[0]]
 
 
 @pytest.mark.asyncio
@@ -173,7 +177,7 @@ async def test_same_pod_with_independent_commands(client, ids):
     [(None, 0), (None, 2), (RuntimeError, 0), (RuntimeError, 2), (asyncio.CancelledError, 0)],
 )
 async def test_finished_replies_and_failure_without_answer_retry(client, error, answers):
-    response = client.miner_service.handle_container.return_value
+    response = client.container_service.handle_container.return_value
 
     async def drive(job):
         for _ in range(answers):
@@ -193,7 +197,7 @@ async def test_finished_replies_and_failure_without_answer_retry(client, error, 
 
 @pytest.mark.asyncio
 async def test_restart_clears_only_running_claims_and_retry_answers(client):
-    service = client.miner_service.redis_service
+    service = client.container_service.redis_service
     await service.claim_backend_command("interrupted", json.dumps({"state": "running"}))
     await service.redis.set("unrelated", "keep", ex=900)
     await client.miner_driver(request("finished"))
@@ -202,23 +206,17 @@ async def test_restart_clears_only_running_claims_and_retry_answers(client):
     assert await service.redis.get("unrelated") == "keep"
     await client.miner_driver(request("finished"))
     await client.miner_driver(request("interrupted"))
-    assert client.miner_service.handle_container.await_count == 2
+    assert client.container_service.handle_container.await_count == 2
     assert len(client.message_queue) == 3
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "operation", ["claim_backend_command", "update_backend_command", "invalid_reply", "retried_set"]
+    "operation", ["claim_backend_command", "update_backend_command", "retried_set"]
 )
 async def test_redis_failure_fails_open(client, monkeypatch, operation):
-    service = client.miner_service.redis_service
-    if operation == "invalid_reply":
-        await service.redis.set(
-            BACKEND_COMMAND_PREFIX + "command",
-            json.dumps({"state": "finished", "responses": ["{}"]}),
-            ex=900,
-        )
-    elif operation == "retried_set":
+    service = client.container_service.redis_service
+    if operation == "retried_set":
         original_set = service.redis.set
 
         async def retried_set(*args, **kwargs):
@@ -229,8 +227,26 @@ async def test_redis_failure_fails_open(client, monkeypatch, operation):
     else:
         monkeypatch.setattr(service, operation, AsyncMock(side_effect=ConnectionError))
     await client.miner_driver(request())
-    assert client.miner_service.handle_container.await_count == 1
+    assert client.container_service.handle_container.await_count == 1
     assert len(client.message_queue) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_finished_command_whose_cached_answer_cannot_be_read_is_answered_failed_not_run_again(client):
+    """The command ran: running it again on a resend repeats it on the host. It gets one definite failure with its
+    command_id, and the failure never says nothing was changed."""
+    client.container_service.container_error_reply = ContainerService.container_error_reply
+    await client.container_service.redis_service.redis.set(
+        BACKEND_COMMAND_PREFIX + "command", json.dumps({"state": "finished", "responses": ["{}"]}), ex=900
+    )
+
+    await client.miner_driver(request())
+
+    client.container_service.handle_container.assert_not_awaited()
+    [reply] = client.message_queue
+    assert isinstance(reply, FailedContainerRequest) and reply.command_id == "command"
+    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
+    assert "not run again" in reply.msg and "nothing was changed" not in reply.msg
 
 
 @pytest.mark.asyncio
@@ -248,7 +264,7 @@ async def test_redis_failure_fails_open(client, monkeypatch, operation):
     ],
 )
 async def test_ssh_key_add_answer_echoes_the_request_command_id(client, answer):
-    client.miner_service.handle_container.return_value = answer
+    client.container_service.handle_container.return_value = answer
     add = AddSshPublicKeyRequest(
         command_id="restore:1",
         miner_hotkey="miner",
@@ -261,6 +277,88 @@ async def test_ssh_key_add_answer_echoes_the_request_command_id(client, answer):
     await client.miner_driver(add)
 
     assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["restore:1"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_failure_names_the_send_it_answers(client):
+    """DAH-7216: the backend refuses to cancel a delete while a send is unanswered; it matches a failure to its send by
+    this id, so a duplicated or late failure of an earlier send cannot answer a later one."""
+    client.container_service.handle_container.return_value = FailedContainerRequest(
+        miner_hotkey="miner",
+        executor_id="executor",
+        pod_id="pod",
+        error_type=FailedContainerErrorTypes.ContainerDeletionFailed,
+        msg="Error: Executor unreachable",
+    )
+    delete = ContainerDeleteRequest(
+        command_id="delete:2", miner_hotkey="miner", executor_id="executor", pod_id="pod", container_name="container"
+    )
+
+    await client.miner_driver(delete)
+
+    assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["delete:2"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_failure_cached_before_the_echo_is_replayed_with_its_send(client):
+    """DAH-7216 (review 6074450903): a validator before the echo cached delete A's failure without an id; after the
+    upgrade a retry of A replayed it id-less, and the backend counted it as the answer to a later send B."""
+    service = client.container_service.redis_service
+    cached = FailedContainerRequest(
+        miner_hotkey="miner",
+        executor_id="executor",
+        pod_id="pod",
+        error_type=FailedContainerErrorTypes.ContainerDeletionFailed,
+        msg="Error: Executor unreachable",
+    ).model_dump_json(exclude={"command_id"})
+    await service.redis.set(
+        BACKEND_COMMAND_PREFIX + "delete:A", json.dumps({"state": "finished", "responses": [cached]}), ex=900
+    )
+    retry = ContainerDeleteRequest(
+        command_id="delete:A", miner_hotkey="miner", executor_id="executor", pod_id="pod", container_name="container"
+    )
+
+    await client.miner_driver(retry)
+
+    client.container_service.handle_container.assert_not_awaited()
+    assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["delete:A"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_success_names_the_send_it_answers(client):
+    """DAH-7723: the backend confirms a delete only on the answer to its send, so a repeated or late success of an
+    earlier send cannot confirm a later one."""
+    client.container_service.handle_container.return_value = ContainerDeleted(
+        miner_hotkey="miner", executor_id="executor", pod_id="pod"
+    )
+    delete = ContainerDeleteRequest(
+        command_id="delete:3", miner_hotkey="miner", executor_id="executor", pod_id="pod", container_name="container"
+    )
+
+    await client.miner_driver(delete)
+
+    assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["delete:3"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_success_cached_before_the_echo_is_replayed_with_its_send(client):
+    """DAH-7723: a success cached by a validator before the echo has no id; a retry of the same send replays it with
+    that send's id."""
+    service = client.container_service.redis_service
+    cached = ContainerDeleted(miner_hotkey="miner", executor_id="executor", pod_id="pod").model_dump_json(
+        exclude={"command_id"}
+    )
+    await service.redis.set(
+        BACKEND_COMMAND_PREFIX + "delete:B", json.dumps({"state": "finished", "responses": [cached]}), ex=900
+    )
+    retry = ContainerDeleteRequest(
+        command_id="delete:B", miner_hotkey="miner", executor_id="executor", pod_id="pod", container_name="container"
+    )
+
+    await client.miner_driver(retry)
+
+    client.container_service.handle_container.assert_not_awaited()
+    assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["delete:B"]
 
 
 @pytest.mark.asyncio
@@ -278,7 +376,7 @@ async def test_ssh_key_add_answer_echoes_the_request_command_id(client, answer):
     ],
 )
 async def test_ssh_key_remove_answer_echoes_the_request_command_id(client, answer):
-    client.miner_service.handle_container.return_value = answer
+    client.container_service.handle_container.return_value = answer
     remove = RemoveSshPublicKeysRequest(
         command_id="remove:1",
         miner_hotkey="miner",
@@ -297,7 +395,7 @@ async def test_ssh_key_remove_answer_echoes_the_request_command_id(client, answe
 async def test_a_create_failure_echoes_the_create_command_id(client):
     """DAH-5592: the backend fences a creation failure on the create it answers (a late failure of a reboot the
     backend already gave up on must not fail or exempt the reboot that replaced it)."""
-    client.miner_service.handle_container.return_value = FailedContainerRequest(
+    client.container_service.handle_container.return_value = FailedContainerRequest(
         miner_hotkey="miner",
         executor_id="executor",
         pod_id="pod",
@@ -314,6 +412,8 @@ async def test_a_create_failure_echoes_the_create_command_id(client):
 @pytest.mark.parametrize(
     ("code", "kept"),
     [(FailedContainerErrorCodes.ExecutorUnreachable, True), (FailedContainerErrorCodes.InvalidExecutorId, True),
+     # DAH-6737 F-31: a pod our own step left down is not billed either; a lost reply would leave it billed
+     (FailedContainerErrorCodes.PodDownNotHostFault, True),
      (FailedContainerErrorCodes.UnknownError, False)],
 )
 @pytest.mark.parametrize("reconnect_during_cleanup", [False, True])
@@ -324,7 +424,7 @@ async def test_a_host_fault_create_failure_is_sent_again_on_each_new_socket_for_
     and only it stops the renter's billing; the validator sends it again on every new socket until it is too old."""
     import services.redis_service as redis_module
 
-    client.miner_service.handle_container.return_value = FailedContainerRequest(
+    client.container_service.handle_container.return_value = FailedContainerRequest(
         miner_hotkey="miner",
         executor_id="executor",
         pod_id="pod",
@@ -356,7 +456,7 @@ async def test_a_host_fault_create_failure_is_sent_again_on_each_new_socket_for_
     clock[0] += settings.HOST_FAULT_FAILURE_RESEND_SECONDS + 1
     await client._resend_host_fault_failures()
     assert client.message_queue == []
-    assert await client.miner_service.redis_service.hgetall(redis_module.HOST_FAULT_FAILURES_KEY) == {}
+    assert await client.container_service.redis_service.hgetall(redis_module.HOST_FAULT_FAILURES_KEY) == {}
 
 
 @pytest.mark.asyncio
@@ -365,7 +465,7 @@ async def test_a_failed_read_of_the_kept_failures_raises_so_the_next_socket_read
     run_forever reconnects, and the failure goes out once Redis is back."""
     import services.redis_service as redis_module
 
-    client.miner_service.handle_container.return_value = FailedContainerRequest(
+    client.container_service.handle_container.return_value = FailedContainerRequest(
         miner_hotkey="miner",
         executor_id="executor",
         pod_id="pod",
@@ -375,7 +475,7 @@ async def test_a_failed_read_of_the_kept_failures_raises_so_the_next_socket_read
     )
     await client.miner_driver(request("reboot-a"))
     client.message_queue.clear()
-    redis = client.miner_service.redis_service
+    redis = client.container_service.redis_service
     real_hgetall = redis.hgetall
 
     async def down(key):
@@ -426,7 +526,7 @@ async def test_a_reboot_failure_the_backend_lost_in_a_restart_is_sent_again_on_t
     restarted backend's first socket gets it again, with the same command_id, so the backend records it then."""
     client.keypair = None
     client.resumed_creates_report = None
-    client.miner_service.handle_container.return_value = FailedContainerRequest(
+    client.container_service.handle_container.return_value = FailedContainerRequest(
         miner_hotkey="miner",
         executor_id="executor",
         pod_id="pod",

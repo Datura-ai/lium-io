@@ -12,9 +12,25 @@ from services.gpu_spec_table import normalize_gpu_model, reference_gpu_model
 from services.task.pipeline import Context
 
 
+def zero_score_gate_failed(ctx: Context) -> bool:
+    """What the run read before it stopped has already zeroed this cycle's score, whatever the checks after it find.
+
+    The same calculate_scores the score check runs, so no zero-score branch is left out. A VerifyX speed not on
+    record is no failure here: the stop may have cut the sample off, or the node is too new to have one (review at
+    ea74f37); a measured speed below the floor already failed VerifyXCheck itself."""
+    return calculate_scores(ctx, ctx.rented, verifyx_ema_required=False)[0] <= 0
+
+
+def _tdx_gate_failed(ctx: Context) -> bool:
+    # GPU attestation is observe-only: tdx_attestation_passed also drops on a verified-bad GPU verdict
+    tdx_passed = ctx.tdx_attestation_passed or ctx.gpu_attestation_passed is False
+    return bool(settings.TDX_VERIFIER_URL and ctx.executor.tdx_quote and not tdx_passed)
+
+
 def calculate_scores(
     ctx: Context,
     rented: bool = False,
+    verifyx_ema_required: bool = True,
 ) -> Tuple[float, float, str]:
     """Calculate actual and job scores for an executor validation.
 
@@ -35,16 +51,21 @@ def calculate_scores(
     job_score = 1.0
     actual_score = 1.0
 
-    # Outdated executor image (DAH-2701). Enforcement is off by default until nodes
-    # auto-update again (DAH-3419); off, ExecutorImageCheck logs the verdict as a warning.
+    # Executor image (DAH-2701, DAH-6845): an unofficial build scores 0; an outdated one scores 0 only when the node was
+    # free when its image was read, so a rented node on an old image keeps its score and rental, a rental ending later
+    # in the cycle included, and leaves the rent list on the next cycle that reads it free
     image_report = getattr(ctx.state, "executor_image_report", None)
     if image_report and (
         image_report.status is ImageVerdict.UNOFFICIAL
-        or (settings.EXECUTOR_IMAGE_CHECK_ENFORCE and image_report.status is ImageVerdict.OUTDATED)
+        or (image_report.status is ImageVerdict.OUTDATED and not image_report.rented_when_read)
     ):
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Required executor image is outdated")
+        # an UNOFFICIAL verdict with no digest read is an unread image, not a mismatch (executor_image_policy)
+        unread = image_report.status is ImageVerdict.UNOFFICIAL and image_report.observed_digest is None
+        warning_messages.append(
+            "Executor image could not be verified" if unread else "Required executor image is outdated"
+        )
 
     # Machine price check
     # DAH-5088: no cap for an unknown model priced like a reference (the backend's worker skips it too): the
@@ -61,17 +82,12 @@ def calculate_scores(
         )
 
     # Minimal-G5 CVM attestation gate: a CVM-flagged executor (it presented a TDX
-    # quote) whose TDX attestation did not pass earns nothing. Non-CVM executors (no quote)
-    # are untouched — omitted-quote bypass by a known CVM is rejected upstream by the
-    # attestation ratchet. Only with the TDX verifier configured (otherwise nothing is
-    # attested). GPU attestation is observe-only: tdx_attestation_passed also drops on a
-    # verified-bad GPU verdict, and that alone must not zero the score.
-    if (
-        settings.TDX_VERIFIER_URL
-        and ctx.executor.tdx_quote
-        and not ctx.tdx_attestation_passed
-        and ctx.gpu_attestation_passed is not False
-    ):
+    # quote) whose TDX attestation did not pass earns nothing once a TDX verifier is
+    # configured. Non-CVM executors (no quote) are untouched — omitted-quote bypass by a
+    # known CVM is rejected upstream by the attestation ratchet. GPU attestation is
+    # observe-only: tdx_attestation_passed also drops on a verified-bad GPU verdict
+    # (only verified beside a TDX digest, so False implies one), and that alone must not zero the score.
+    if _tdx_gate_failed(ctx):
         actual_score = 0.0
         job_score = 0.0
         warning_messages.append("CVM attestation not passed (TDX attestation required)")
@@ -98,19 +114,15 @@ def calculate_scores(
         job_score = 0.0
         warning_messages.append("Provider-side workload consumes the machine's CPU or disk")
 
-    # Rental-sensor blind-streak gate (DAH-4271): same mechanics as the CPU-truth gate above,
-    # the check is non-fatal, so only this line zeroes the score, and shadow leaves the flag True.
-    # It reads only whether the sensor saw the rental at all, never what it found.
-    if not ctx.inspector_blind_streak_passed:
-        actual_score = 0.0
-        job_score = 0.0
-        warning_messages.append("Rental sensor saw nothing of the rental too many cycles in a row")
-
     # Rented-pod resources gate (DAH-4564): same mechanics as the CPU-truth gate above.
     if not ctx.rented_pod_resources_passed:
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Host pinned or throttled a rented pod below its deployed CPUs")
+        warning_messages.append(
+            "Host memory outside Lium containers exceeds what the rented pods' limits leave"
+            if ctx.rented_pod_host_ram_taken
+            else "Host pinned or throttled a rented pod below its deployed CPUs"
+        )
 
     # Rented throughput gate: same mechanics.
     if not ctx.rented_throughput_passed:
@@ -141,14 +153,11 @@ def calculate_scores(
     if not ctx.hardware_identity_passed:
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Host hardware identity does not match the hardware")
-
-    # Host-write gate (DAH-4548): same mechanics; it reads only the sensor's verdict that the host
-    # wrote into a rented pod under enforcement, and shadow leaves the flag True.
-    if not ctx.inspector_host_write_passed:
-        actual_score = 0.0
-        job_score = 0.0
-        warning_messages.append("The host wrote into a renter's container")
+        warning_messages.append(
+            "Kernel GPU list could not be read (/proc/driver/nvidia/gpus)"
+            if ctx.kernel_gpu_uuids_missing
+            else "Host hardware identity does not match the hardware"
+        )
 
     # Kernel GPU view gate: BannedProviderCheck is non-fatal on a live rental, so only this
     # line zeroes the score there.
@@ -160,7 +169,11 @@ def calculate_scores(
     if not ctx.gpu_kernel_count_passed:
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("The kernel lists fewer GPUs than the node reports")
+        warning_messages.append(
+            "A reported GPU cannot be attached to a container"
+            if ctx.gpu_kernel_unattachable
+            else "The kernel lists fewer GPUs than the node reports"
+        )
 
     # GPU model gate (DAH-6241): same mechanics; the renter's pod keeps running, the provider is not paid.
     if not ctx.gpu_model_passed:
@@ -179,7 +192,7 @@ def calculate_scores(
     ema_verifyx_download = ((ctx.state.specs or {}).get("network") or {}).get(
         "ema_verifyx_download_speed"
     )
-    if not rented and ema_verifyx_download is None:
+    if verifyx_ema_required and not rented and ema_verifyx_download is None:
         actual_score = 0.0
         job_score = 0.0
         warning_messages.append(

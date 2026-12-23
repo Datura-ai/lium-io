@@ -1,7 +1,7 @@
 """Validator side of `liumd run` over an SSH exec channel.
 
-The executor image ships `liumd` at `LIUMD_COMMAND`. On the SSH session the pipeline already holds
-(`Context.ssh`), this client opens one exec channel running `/usr/local/bin/liumd run` — no
+The executor image ships `liumd` at `LIUMD_BINARY_PATH`. On the SSH session the pipeline already holds
+(`Context.ssh`), this client opens one exec channel running `liumd run` (`liumd_command()`) — no
 arguments, no environment, no pty — writes the signed intent (`build_intent` + `sign_intent`, the
 same document `POST /verify` takes) to its stdin, closes stdin, and reads stdout to EOF, at most
 `MAX_ANSWER_BYTES`, plus the exit status. stderr carries log lines only and is drained, not parsed.
@@ -14,7 +14,7 @@ The exit status says what stdout is:
 - 126, 127, or a channel that does not open: no liumd on this host (`not_supported`), so the
   caller keeps the SSH path.
 
-Anything else raises `LocalVerifyUnavailable(reason)`. The host's miner hotkey is the host's own
+Anything else raises `LiumdUnavailable(reason)`. The host's miner hotkey is the host's own
 setting (`/etc/liumd/miner_hotkey`); the validator never sends `LIUMD_MINER_HOTKEY` or any other
 variable, so nothing on this side can change what the host checks the intent against.
 """
@@ -23,22 +23,44 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import time
 from dataclasses import dataclass
 from typing import Any
 
 import asyncssh
-
-from services.local_verify_client import (
+from services.executor_api_client import (
     DETAIL_MAX_CHARS,
     MAX_ANSWER_BYTES,
-    LocalVerifyAnswer,
-    LocalVerifyUnavailable,
+    LiumdAnswer,
+    LiumdUnavailable,
     parse_answer,
     sign_intent,
 )
 
-LIUMD_COMMAND = "/usr/local/bin/liumd run"
+from core.config import settings
+
+USER_LIUMD_PATH = '"$HOME/.local/bin/liumd"'
+
+
+def liumd_paths_sh() -> str:
+    """Shell prefix setting `$b` (the liumd to run) and `$t` (where a refresh installs it).
+
+    Root runs and installs `LIUMD_BINARY_PATH`. A non-root SSH user cannot write that system path
+    (prod 18 Nov: `install: cannot create regular file '/usr/local/bin/liumd': Permission denied`), so
+    it installs `$HOME/.local/bin/liumd` and runs that copy once it exists, else the system one.
+    """
+    system = shlex.quote(settings.LIUMD_BINARY_PATH)
+    return (
+        f"b={system}; t={system}; "
+        f'if [ "$(id -u)" != 0 ]; then t={USER_LIUMD_PATH}; [ -x "$t" ] && b="$t"; fi; '
+    )
+
+
+def liumd_command() -> str:
+    return liumd_paths_sh() + 'exec "$b" run'
+
+
 # The refusal codes each exit status may carry (lium.local_verify/1's ErrorCode). Anything else in
 # a refusal document is reported as `unexpected_error`, so a log label never carries peer text.
 REFUSAL_ERRORS_BY_EXIT: dict[int, frozenset[str]] = {
@@ -119,13 +141,13 @@ class LiumdExecClient:
 
     async def run(
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
-    ) -> LocalVerifyAnswer | LiumdRefusal:
+    ) -> LiumdAnswer | LiumdRefusal:
         signed = sign_intent(intent, self.keypair)
         started = time.perf_counter()
         try:
             finished = await asyncio.wait_for(self._exchange(ssh, signed), self.timeout_s)
         except TimeoutError:
-            raise LocalVerifyUnavailable("timeout", f"no exit status within {self.timeout_s}s")
+            raise LiumdUnavailable("timeout", f"no exit status within {self.timeout_s}s")
         round_trip_ms = int((time.perf_counter() - started) * 1000)
         return self._interpret(finished, intent, round_trip_ms)
 
@@ -136,16 +158,16 @@ class LiumdExecClient:
             # env={} and send_env=[] override whatever the connection's options would send;
             # () would mean "the connection's defaults".
             process = await ssh.create_process(
-                LIUMD_COMMAND,
+                liumd_command(),
                 env={},
                 send_env=[],
                 request_pty=False,
                 encoding=None,
             )
         except asyncssh.ChannelOpenError as exc:
-            raise LocalVerifyUnavailable("not_supported", f"exec channel refused: {exc.reason}")
+            raise LiumdUnavailable("not_supported", f"exec channel refused: {exc.reason}")
         except (asyncssh.Error, OSError) as exc:
-            raise LocalVerifyUnavailable("transport", f"{type(exc).__name__}: {exc}")
+            raise LiumdUnavailable("transport", f"{type(exc).__name__}: {exc}")
         try:
             try:
                 process.stdin.write(json.dumps(signed).encode())
@@ -166,7 +188,7 @@ class LiumdExecClient:
                 stderr_task.cancel()
             return _Finished(process.exit_status, stdout, False, stderr_tail, flood)
         except (asyncssh.Error, OSError, BrokenPipeError) as exc:
-            raise LocalVerifyUnavailable("transport", f"{type(exc).__name__}: {exc}")
+            raise LiumdUnavailable("transport", f"{type(exc).__name__}: {exc}")
         finally:
             # Closing the channel on every way out: an oversized or timed-out answer must not keep
             # it (or the remote process's stdout) open.
@@ -175,33 +197,33 @@ class LiumdExecClient:
     @staticmethod
     def _interpret(
         finished: _Finished, intent: dict[str, Any], round_trip_ms: int
-    ) -> LocalVerifyAnswer | LiumdRefusal:
+    ) -> LiumdAnswer | LiumdRefusal:
         if finished.oversized:
-            raise LocalVerifyUnavailable(
+            raise LiumdUnavailable(
                 "malformed", f"answer longer than {MAX_ANSWER_BYTES} bytes"
             )
         if finished.stderr_flood:
-            raise LocalVerifyUnavailable(
+            raise LiumdUnavailable(
                 "malformed", f"stderr longer than {MAX_STDERR_BYTES} bytes"
             )
         status = finished.exit_status
         if status is None:
-            raise LocalVerifyUnavailable("transport", "channel closed without an exit status")
+            raise LiumdUnavailable("transport", "channel closed without an exit status")
         if status in NOT_SUPPORTED_EXITS:
-            raise LocalVerifyUnavailable("not_supported", f"exit {status}: no liumd on this host")
+            raise LiumdUnavailable("not_supported", f"exit {status}: no liumd on this host")
         if status == 0:
             try:
                 raw = json.loads(finished.stdout)
             except ValueError:
-                raise LocalVerifyUnavailable("malformed", "answer is not JSON")
+                raise LiumdUnavailable("malformed", "answer is not JSON")
             return parse_answer(raw, intent=intent, round_trip_ms=round_trip_ms)
         if status in REFUSAL_ERRORS_BY_EXIT:
             try:
                 doc = json.loads(finished.stdout)
             except ValueError:
-                raise LocalVerifyUnavailable("malformed", f"exit {status}: refusal is not JSON")
+                raise LiumdUnavailable("malformed", f"exit {status}: refusal is not JSON")
             if not isinstance(doc, dict):
-                raise LocalVerifyUnavailable(
+                raise LiumdUnavailable(
                     "malformed", f"exit {status}: refusal is not an object"
                 )
             error = doc.get("error")
@@ -216,6 +238,6 @@ class LiumdExecClient:
                 ),
                 round_trip_ms=round_trip_ms,
             )
-        raise LocalVerifyUnavailable(
+        raise LiumdUnavailable(
             "unexpected_exit", f"exit {status}: {_text(finished.stderr_tail)}"
         )

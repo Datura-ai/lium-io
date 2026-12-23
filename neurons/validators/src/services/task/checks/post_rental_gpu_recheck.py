@@ -5,22 +5,27 @@ A rented node's cycle halts at TenantEnforcementCheck before any GPU work, and a
 rental can keep passing the single-card matmul once the renter leaves. GpuMemoryHealthCheck, the one NVML
 read that runs on rented nodes (DAH-3110), records a per-executor marker when it flags a card under a live
 rental; on the node's next unrented cycle this check runs the all-cards matmul and the kernel-fault probe
-on every card, whatever the MATMUL_ALLCARDS_* / GPU_FAULT_PROBE_* flags say. A failure fails the node and keeps the marker; a pass
+on every card, whatever the GPU_FAULT_PROBE_* flags say. A failure fails the node and keeps the marker; a pass
 clears it. The marker has no expiry (DAH-6355): only a pass ends it.
 
 A card that falls off the bus (GpuModelValidCheck's GPU_DETAILS_MISMATCH) also sets the marker.
 
-A cycle with a filler skips the recheck; after FILLER_SKIP_LIMIT such skips the check removes the
-node's Lium fillers and probes anyway, so a node that always runs a filler cannot skip it for good.
+A cycle with a filler removes the node's Lium fillers and probes at once: the probes would compete with a filler
+for VRAM, and waiting for a cycle without one only delays the passing signal that clears the marker. Under a
+`gpu_loss_hold` marker it removes the provider's own default job too: that node lists only on a pass, so a filler
+left running would keep it off the market forever. The provider's job is removed at most once per
+GPU_MODEL_NO_VERDICT_TTL_SECONDS, as the full GPU check stops a filler, so a test that keeps failing does not take
+the provider's job every cycle.
 
 GpuLossHoldCheck sets the marker too (source `gpu_loss_hold`) on the first clean read after a GPU dropout. For that
-marker only a pass lets the node list: a failure, a filler skip or a cycle with no verdict fails the node with a
+marker only a pass lets the node list: a failure or a cycle with no verdict (a filler that could not be removed) fails the node with a
 GPU_LOST availability entry (WAITING_AFTER_GPU_LOSS: the backend hides the node, which a failed cycle alone does not
-do while the row is still active) and keeps the marker, where a post-rental recheck lets the node proceed on a skip.
+do while the row is still active) and keeps the marker, where a post-rental recheck lets the node proceed on no verdict.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -37,7 +42,14 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import GpuFaultProbeMessages, render_message
 from ..messages import PostRentalGpuRecheckMessages as Msg
 from ..pipeline import CheckResult, Context
-from .capability import get_filler_only_container, judge_gpu_model
+from .capability import (
+    GPU_MODEL_NO_VERDICT_TTL_SECONDS,
+    allcards_enforced,
+    get_filler_only_container,
+    judge_gpu_model,
+    record_all_cards_pass,
+    unanswered_cards_on_lium_workload,
+)
 from .gpu_fault_probe import GpuFaultProbeCheck
 from .gpu_model_truth import (
     expected_cc_and_sm,
@@ -45,6 +57,7 @@ from .gpu_model_truth import (
     judged_cards,
     reported_gpu_model,
 )
+from .rental_owner import rental_of_this_node
 from .sshd_bootstrap import remove_lium_fillers
 
 if TYPE_CHECKING:
@@ -53,9 +66,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_MARKED_CARDS = 16
-# filler cycles the recheck waits out before it removes the fillers and probes anyway
-FILLER_SKIP_LIMIT = 3
-# GpuLossHoldCheck's marker: a node back from a GPU dropout lists only on a pass, never on a skip or no verdict
+# GpuLossHoldCheck's marker: a node back from a GPU dropout lists only on a pass, never on no verdict
 SOURCE_GPU_LOSS_HOLD = "gpu_loss_hold"
 
 
@@ -73,7 +84,6 @@ class RecheckMarker:
     verdict: str = ""
     flags: list[Any] = field(default_factory=list)
     cards: list[dict[str, str]] = field(default_factory=list)
-    filler_skips: int = 0
     at: str = ""  # when the marker was last written; record_marker sets it
 
     @classmethod
@@ -90,6 +100,10 @@ class RecheckMarker:
 
 def marker_key(miner_hotkey: str, executor_uuid: str) -> str:
     return f"{POST_RENTAL_GPU_RECHECK_PREFIX}:{miner_hotkey}:{executor_uuid}"
+
+
+def _providers_job_removed_key(ctx: Context) -> str:
+    return f"{POST_RENTAL_GPU_RECHECK_PREFIX}:providers_job_removed:{ctx.miner_hotkey}:{ctx.executor.uuid}"
 
 
 async def record_marker(ctx: Context, marker: RecheckMarker) -> None:
@@ -124,20 +138,36 @@ async def record_gpu_drop(ctx: Context, missing_uuids: list[str]) -> None:
     )
 
 
-def _all_cards_no_verdict(probe: AllCardsProbe) -> bool:
-    # SSH errors, a first-run timeout and the wall clock say nothing about the cards, as the fault probe treats them,
-    # except a timeout on a run where another card finished: the channel worked, so that card is stuck
-    # (an 8x node's GPU 0 timed out every recheck 10-16 Nov and re-listed each time);
-    # a card that timed out again on the probe's retry (`timeout_after_retry`) is a verdict and fails the recheck
+async def _all_cards_no_verdict(ctx: Context, probe: AllCardsProbe, *, removed_fillers: list[str]) -> bool:
+    # Only a lost connection to the whole node (`AllCardsProbe.connection_lost`) and unanswered cards the backend has a
+    # Lium workload on now say nothing about the cards, as CapabilityCheck judges them. A run over the wall clock with
+    # every card answering differs on purpose: CapabilityCheck fails it, while this check, which has no shadow mode,
+    # leaves it to CapabilityCheck until the wall clock is set per model (DAH-6978 follow-up). Otherwise a timeout, a timeout again on the probe's retry (`timeout_after_retry`) or
+    # a run that ended without an exit status on a live connection is a verdict and fails the recheck (an 8x node's
+    # GPU 0 timed out every recheck 10-16 Nov and re-listed each time).
     if not probe.per_card:
         # not probed (no card details or size, our own cipher failed): no card was run, inconclusive as before
         return True
-    reasons = [c.get("reason") or "" for c in probe.per_card if not c.get("ok")]
-    if not reasons:
+    if all(c.get("ok") for c in probe.per_card):
         return probe.over_wall_clock
-    if any(c.get("ok") for c in probe.per_card) and "timeout" in reasons:
-        return False
-    return all(r == "timeout" or r.startswith("ssh_error") for r in reasons)
+    if not allcards_enforced():
+        # enforcement off: the rule from before DAH-6978. SSH errors and a first-run timeout say nothing about the
+        # cards, except a timeout on a run where another card finished (that card is stuck)
+        reasons = [c.get("reason") or "" for c in probe.per_card if not c.get("ok")]
+        if any(c.get("ok") for c in probe.per_card) and "timeout" in reasons:
+            return False
+        return all(r == "timeout" or r.startswith("ssh_error") for r in reasons)
+    if probe.connection_lost:
+        return True
+    # removed_fillers: the backend can still list the fillers this recheck removed, whose cards are free now
+    return (
+        not probe.wrong_answer
+        and (
+            await unanswered_cards_on_lium_workload(
+                ctx, ctx.state.specs or {}, probe, removed_fillers=removed_fillers
+            )
+        )[0]
+    )
 
 
 class PostRentalGpuRecheckCheck:
@@ -155,14 +185,25 @@ class PostRentalGpuRecheckCheck:
             )
         what: dict[str, Any] = {"executor_uuid": ctx.executor.uuid, "marker": asdict(marker)}
 
+        rental = rental_of_this_node(ctx)
+        if allcards_enforced() and rental is not None and rental.pods:
+            # the cycle snapshot lists a rental: its workload may still load the cards though it ended mid-cycle,
+            # so the cards prove themselves in the first idle cycle (as CapabilityCheck does)
+            what["skipped"] = "rented_at_snapshot"
+            await self._refresh_marker(ctx, key, what)
+            self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
+            result = self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
+            if result.passed:
+                # the flagged cards are unproven: RentalProbeCheck keeps the node off new offers this cycle
+                result.updates = {"state": replace(ctx.state, allcards_not_proven=True)}
+            return result
+
         if get_filler_only_container(ctx):
-            if marker.filler_skips < FILLER_SKIP_LIMIT:
-                # both probes would compete with the filler for VRAM; the marker waits for an idle cycle
-                await record_marker(ctx, replace(marker, filler_skips=marker.filler_skips + 1))
-                return self._not_run(ctx, marker, Msg.FILLER_SKIPPED, what)
-            what["removed_fillers"] = await self._remove_fillers(ctx)
-            if not what["removed_fillers"]:
-                # the filler still holds VRAM: a probe OOM here would fail a healthy card
+            # both probes would compete with the filler for VRAM
+            what["removed_fillers"] = await self._remove_fillers(ctx, marker)
+            if set(what["removed_fillers"]) != set(ctx.state.rented_data.get_filler_containers(ctx.executor.uuid)):
+                # a filler still holds VRAM: a probe OOM here would fail a healthy card
+
                 await self._refresh_marker(ctx, key, what)
                 self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
                 return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
@@ -194,7 +235,7 @@ class PostRentalGpuRecheckCheck:
         )
 
     def _not_run(self, ctx: Context, marker: RecheckMarker, msg, what: dict[str, Any]) -> CheckResult:
-        """No pass this cycle (a filler skip or no verdict): the marker stays. A post-rental recheck lets the node
+        """No pass this cycle (no verdict): the marker stays. A post-rental recheck lets the node
         proceed; a node back from a GPU dropout stays unlisted until the test has passed on every card."""
         if marker.source != SOURCE_GPU_LOSS_HOLD:
             return CheckResult(passed=True, event=render_message(msg, ctx=ctx, check_id=self.check_id, what=what))
@@ -215,14 +256,29 @@ class PostRentalGpuRecheckCheck:
         )
 
     @staticmethod
-    async def _remove_fillers(ctx: Context) -> list[str]:
+    async def _remove_fillers(ctx: Context, marker: RecheckMarker) -> list[str]:
         rented_data = ctx.state.rented_data
-        if (
-            settings.DRY_RUN
-            or rented_data.get_default_job_owner(ctx.executor.uuid) != DEFAULT_JOB_OWNER_LIUM
-        ):
+        if settings.DRY_RUN:
             return []
-        return await remove_lium_fillers(ctx, rented_data.get_filler_containers(ctx.executor.uuid))
+        # A post-rental recheck lets the node proceed on no verdict, so it leaves a provider's own default job running.
+        # A GPU-loss hold lists only on a pass: a filler kept there blocks the test forever, whoever owns it.
+        providers_job = rented_data.get_default_job_owner(ctx.executor.uuid) != DEFAULT_JOB_OWNER_LIUM
+        if providers_job and marker.source != SOURCE_GPU_LOSS_HOLD:
+            return []
+        # review 6224417246: the provider's own job goes once per interval, as the full check stops a filler
+        # (_stop_filler_when_full_check_due), so a failing test does not cost the provider its job every cycle
+        pace_key = _providers_job_removed_key(ctx)
+        if providers_job:
+            try:
+                if await ctx.services.redis.get(pace_key) is not None:
+                    return []
+            except Exception:  # noqa: BLE001 — unreadable pace: leave the provider's job running this cycle
+                return []
+        removed = await remove_lium_fillers(ctx, rented_data.get_filler_containers(ctx.executor.uuid))
+        if providers_job and removed:
+            with contextlib.suppress(Exception):
+                await ctx.services.redis.set(pace_key, "1", ex=GPU_MODEL_NO_VERDICT_TTL_SECONDS)
+        return removed
 
     @staticmethod
     async def _read_marker(ctx: Context, key: str) -> RecheckMarker | None:
@@ -243,7 +299,9 @@ class PostRentalGpuRecheckCheck:
         if settings.DRY_RUN:
             return
         try:
+            # the provider's-job pace belongs to this hold: a later hold starts its own interval (review 6227154358)
             await ctx.services.redis.delete(key)
+            await ctx.services.redis.delete(_providers_job_removed_key(ctx))
         except Exception as exc:  # noqa: BLE001 — the pass stands; the recheck repeats next cycle
             what["marker_clear_error"] = str(exc)
 
@@ -275,8 +333,10 @@ class PostRentalGpuRecheckCheck:
         )
         gpu_count = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 0
         inconclusive = all_cards_probe is None and gpu_count > 1
+        if all_cards_probe is not None and all_cards_probe.passed:
+            await record_all_cards_pass(ctx)
         if all_cards_probe is not None and not all_cards_probe.passed:
-            if _all_cards_no_verdict(all_cards_probe):
+            if await _all_cards_no_verdict(ctx, all_cards_probe, removed_fillers=what.get("removed_fillers") or []):
                 inconclusive = True
             else:
                 failures.append(f"all-cards matmul: {all_cards_probe.failure_reason}")

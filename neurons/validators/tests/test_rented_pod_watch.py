@@ -6,7 +6,7 @@ A fake probe and a fake backend client drive the per-pod state machine tick by t
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 import services.rented_pod_watch as watch_module
@@ -351,6 +351,17 @@ async def test_run_bounds_the_whole_tick_and_schedules_from_its_start(monkeypatc
     monkeypatch.setattr(settings, "RENTED_POD_WATCH_INTERVAL_SECONDS", 0.2)
     watch = _watch(FakeBackend(_rented()), FakeProbe())
     loop = asyncio.get_running_loop()
+    # virtual time: the loop jumps to its next timer instead of waiting, so a slow host cannot stretch a gap
+    now = [loop.time()]
+    real_select = loop._selector.select
+
+    def jump_select(timeout=None):
+        if timeout:
+            now[0] += timeout
+        return real_select(0 if timeout is not None else None)
+
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+    monkeypatch.setattr(loop._selector, "select", jump_select)
     starts = []
 
     async def slow_tick():
@@ -361,8 +372,8 @@ async def test_run_bounds_the_whole_tick_and_schedules_from_its_start(monkeypatc
     await asyncio.wait_for(watch.run(lambda: len(starts) >= 3), timeout=2)
 
     assert len(starts) == 3
-    assert starts[1] - starts[0] < 0.3  # 0.2 from the first start, not 0.15 + 0.2 after it
-    assert starts[2] - starts[1] < 0.3  # the hung tick was cut at the interval
+    assert starts[1] - starts[0] == pytest.approx(0.2)  # 0.2 from the first start, not 0.15 + 0.2 after it
+    assert starts[2] - starts[1] == pytest.approx(0.2)  # the hung tick was cut at the interval
 
 
 # review ask 1: the light target list, shaped as the rented list the probe takes
@@ -394,6 +405,7 @@ async def test_the_light_list_becomes_probe_targets_and_a_4xx_falls_back(monkeyp
             "miner_hotkey": "hk1",
             "port": 40022,
             "status": "RUNNING",
+            "ssh_unreachable_since": "2026-12-11T18:07:07",
         }
     ]
     rented = await client.get_rented_pod_targets()
@@ -402,6 +414,7 @@ async def test_the_light_list_becomes_probe_targets_and_a_4xx_falls_back(monkeyp
     assert rented.executors["p1"].executor_ip_address == "198.51.100.7"
     assert rented.executors["p1"].miner_hotkey == "hk1"
     assert (pod.pod_id, pod.ssh_port, pod.status) == ("p1", 40022, "RUNNING")
+    assert pod.ssh_unreachable_since == datetime(2026, 12, 11, 18, 7, 7)
 
     client.light = full.model_dump()  # a backend that ignores the parameter answers the full list
     assert await client.get_rented_pod_targets() == full
@@ -425,6 +438,24 @@ async def test_a_pod_down_on_the_first_tick_after_a_restart_still_gets_its_reach
     await watch.tick()
 
     assert _states(backend) == ["reachable"]
+
+
+@pytest.mark.asyncio
+async def test_an_outage_open_before_a_restart_is_reported_again_from_its_start_until_the_pod_answers():
+    rented = _rented(p1="RUNNING")
+    # the backend's naive UTC timestamp, as the light list sends it
+    rented.executors[UUID].pods[0].ssh_unreachable_since = datetime(2026, 12, 11, 18, 7, 7)
+    backend, probe = FakeBackend(rented), FakeProbe()
+    watch = _watch(backend, probe)
+    probe.results = {"p1": PodSshResult.REFUSED}
+
+    await watch.tick()
+    probe.results = {"p1": PodSshResult.BANNER}
+    await watch.tick()
+    await watch.tick()
+
+    assert _states(backend) == ["unreachable", "reachable"]
+    assert datetime.fromisoformat(backend.posts[0]["since"]) == datetime(2026, 12, 11, 18, 7, 7, tzinfo=UTC)
 
 
 @pytest.mark.asyncio

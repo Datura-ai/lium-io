@@ -128,8 +128,7 @@ def test_a_counter_reset_between_snapshots_is_skipped():
 # The probe itself under sh, with the host files and the sync replaced: the sync's duration is what comes out,
 # a sync that outlives the poll cap is reported without a return code, and the shell's own `dp` agrees.
 @pytest.mark.parametrize("sync_takes, expect_dp", [("0.2", "0"), ("60", "1")], ids=["fast", "stuck"])
-def test_probe_shell_reports_the_sync_duration_and_sets_dp(tmp_path, sync_takes, expect_dp, monkeypatch):
-    monkeypatch.setattr(module, "SYNCFS_POLL_SECONDS", 1)
+def test_probe_shell_reports_the_sync_duration_and_sets_dp(tmp_path, sync_takes, expect_dp):
     (tmp_path / "uptime").write_text("100.00 400.00\n")
     (tmp_path / "uptime_later").write_text("100.30 400.00\n")
     (tmp_path / "meminfo").write_text("Dirty:            4096 kB\nWriteback:        512 kB\n")
@@ -138,7 +137,7 @@ def test_probe_shell_reports_the_sync_duration_and_sets_dp(tmp_path, sync_takes,
     (tmp_path / "diskstats").write_text(" 259 0 nvme0n1 10 0 1000 200 10 0 1000 300 0 100 500 0 0 0 0 0 0\n")
     probe = module._PRESSURE_PROBE.replace(
         f"while [ $i -lt {module.SYNCFS_POLL_SECONDS * 4} ]", "while [ $i -lt 4 ]"
-    )
+    ).replace(f"dps; sleep {module.SNAPSHOT_SECONDS}; dps;", "dps; dps;")  # Both snapshots read fixed files.
     script = (
         'r=/var/lib/docker; dv="nvme0n1p2 nvme0n1"; '
         + probe.replace("h=/proc/1/root; [ $h/ -ef / ] && h=; ", f"h={tmp_path}; ")
@@ -155,5 +154,41 @@ def test_probe_shell_reports_the_sync_duration_and_sets_dp(tmp_path, sync_takes,
     assert out.strip().endswith(f"dp={expect_dp}"), out
     assert reading.syncfs_timed_out is (expect_dp == "1")
     if expect_dp == "0":
-        assert reading.syncfs_seconds == 0.3  # the sync's own end, not the 2 s snapshot window
+        assert reading.syncfs_seconds == 0.3  # the sync's own end, not the snapshot timestamps
     assert reading.device == "nvme0n1" and reading.dirty_mb == 4 and reading.psi_io_full_avg10 == 0.5
+
+
+@pytest.mark.parametrize(
+    "backing, expected",
+    [("/srv/docker.img", ["loop4", "nvme0n1p1", "nvme0n1"]), (None, ["loop4"])],
+    ids=["image-on-disk", "no-backing-file"],
+)
+def test_a_loop_docker_root_resolves_the_disk_holding_its_image(tmp_path, backing, expected):
+    # a loop device has no slaves, so its IO is found through the mount holding its image
+    devices = tmp_path / "devices"
+    (devices / "nvme0n1" / "nvme0n1p1").mkdir(parents=True)
+    (devices / "nvme0n1" / "nvme0n1p1" / "partition").write_text("1\n")
+    (devices / "loop4" / "loop").mkdir(parents=True)
+    if backing:
+        (devices / "loop4" / "loop" / "backing_file").write_text(backing + "\n")
+    for parent, name, target in [
+        ("class", "loop4", devices / "loop4"),
+        ("class", "nvme0n1p1", devices / "nvme0n1" / "nvme0n1p1"),
+        ("class", "nvme0n1", devices / "nvme0n1"),
+        ("dev", "7:4", devices / "loop4"),
+        ("dev", "259:1", devices / "nvme0n1" / "nvme0n1p1"),
+    ]:
+        (tmp_path / parent).mkdir(exist_ok=True)
+        (tmp_path / parent / name).symlink_to(target)
+    (tmp_path / "mountinfo").write_text(
+        "29 1 259:1 / / rw - ext4 /dev/nvme0n1p1 rw\n30 29 7:4 / /var/lib/docker rw - ext4 /dev/loop4 rw\n"
+    )
+    script = (
+        module.DOCKER_ROOT_DEVICES.replace("timeout 5 /usr/bin/docker info -f '{{.DockerRootDir}}'", "false")
+        .replace("/proc/1/mountinfo", f"{tmp_path}/mountinfo")
+        .replace("/sys/class/block", f"{tmp_path}/class")
+        .replace("/sys/dev/block", f"{tmp_path}/dev")
+    )
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30).stdout
+    names = [line.split("name=", 1)[1] for line in out.splitlines() if line.startswith(module.DEVICE_MARKER)]
+    assert names == expected, out

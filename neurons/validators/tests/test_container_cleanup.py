@@ -7,15 +7,23 @@ DAH-2375: prune_dangling_anonymous_volumes must reap orphaned anonymous
 volumes left behind by historical `docker rm` without `-v`.
 """
 import asyncio
+import dataclasses
 import json
 import logging
 import random
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
-from services.const import EDIT_PARKED_SUFFIX
+from protocol.vc_protocol.compute_requests import (
+    PodRentalActiveResponse,
+    RentedExecutor,
+    RentedExecutorsResponse,
+    RentedPod,
+)
+from protocol.vc_protocol.validator_requests import ContainerState
+from services.const import EDIT_PARKED_SUFFIX, FILLER_CONTAINER_GRACE_MINUTES, PARKED_SUFFIXES
 from services.container_cleanup import (
     RENTED_LIST_EMPTY,
     RENTED_LIST_UNAVAILABLE,
@@ -24,6 +32,11 @@ from services.container_cleanup import (
     listed_container_names,
     rented_list_unknown_reason,
 )
+from services.task.checks.port_count import PortCountCheck
+from services.task.checks.rental_verification import RentalVerificationCheck
+from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
+from services.task.pipeline import Pipeline
+from tests.helpers import build_services
 
 
 def _ssh_mock_from_calls(call_handler):
@@ -33,9 +46,22 @@ def _ssh_mock_from_calls(call_handler):
     return ssh
 
 
-def _ps_line(name: str, label: str) -> str:
-    """One `docker ps` line as the listing's format prints it: a JSON [name, pod id label]."""
-    return json.dumps([name, label])
+NOW_TS = 1_000_000_000
+
+
+def _ps_line(name: str, label: str, age_min: float | None = 120, now: int = NOW_TS) -> str:
+    """One `docker ps` line as the listing prints it: JSON [name, pod id label, CreatedAt]."""
+    created = "" if age_min is None else _created_at(now - int(age_min * 60))
+    return json.dumps([name, label, created])
+
+
+def _created_at(ts: int) -> str:
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
+
+
+def _ps_out(*lines: str, now: int = NOW_TS) -> str:
+    """The listing's stdout: the host's `date +%s`, then one line per container."""
+    return "\n".join([str(now), *lines])
 
 
 def _label_of(name: str) -> str:
@@ -54,9 +80,8 @@ def _make_ssh_mock(
     unlabelled: tuple[str, ...] = (),
 ):
     """Build an ssh mock that simulates:
-      - docker ps -a filter -> newline list of `name|pod id label` (none for `unlabelled`)
-      - docker inspect ... Created -> age seconds (current_ts - age_seconds*60)
-      - date +%s -> current_ts
+      - date +%s && docker ps -a filter -> current_ts, then one [name, pod id label, CreatedAt] per
+        container (no label for `unlabelled`, no readable CreatedAt when not in ages_by_name)
       - docker rm -fv / volume rm -> success
     """
     rm_calls: list[str] = []
@@ -65,21 +90,12 @@ def _make_ssh_mock(
         # docker ps -a ... --filter name=... returns the container list
         if "docker ps -a" in cmd:
             lines = [
-                _ps_line(name, "" if name in unlabelled else _label_of(name)) for name in containers
+                _ps_line(
+                    name, "" if name in unlabelled else _label_of(name), ages_by_name.get(name), current_ts
+                )
+                for name in containers
             ]
-            return MagicMock(exit_status=0, stdout="\n".join(lines), stderr="")
-        # current time on host
-        if cmd.strip() == "date +%s":
-            return MagicMock(exit_status=0, stdout=str(current_ts), stderr="")
-        # docker inspect --format '{{json .Created}}' | xargs -I {} date -d {} +%s
-        if "docker inspect" in cmd and "Created" in cmd:
-            # match which container
-            for name in ages_by_name:
-                if name in cmd:
-                    age_min = ages_by_name[name]
-                    created_ts = current_ts - int(age_min * 60)
-                    return MagicMock(exit_status=0, stdout=str(created_ts), stderr="")
-            return MagicMock(exit_status=1, stdout="", stderr="not found")
+            return MagicMock(exit_status=0, stdout=_ps_out(*lines, now=current_ts), stderr="")
         # docker rm -f / docker rm -fv
         if "docker rm -f" in cmd:
             rm_calls.append(cmd)
@@ -101,6 +117,7 @@ def _rented_data(executor_uuid: str, pods: list[str]):
     resp.executors = {executor_uuid: executor_mock}
     resp.filler_containers_by_executor = {}
     resp.all_filler_containers_by_executor = {}
+    resp.read_at = None
     return resp
 
 
@@ -113,6 +130,11 @@ LISTED_LIVE_POD = "pod_listed_live"
 
 def _listed():
     return _rented_data(EXECUTOR_UUID, [LISTED_LIVE_POD])
+
+
+async def _rental_closed(_name: str) -> bool:
+    """The backend's record shows the rental closed on this node: only that lets an unlisted pod_ go."""
+    return True
 
 
 @pytest.mark.asyncio
@@ -137,21 +159,21 @@ async def test_cleanup_removes_stale_running_health_check():
 
 
 @pytest.mark.asyncio
-async def test_cleanup_awaits_on_before_remove_before_each_removal():
-    """DAH-3338: the caller queues the reap for the backend BEFORE the container goes, so a crash
-    between the removal and the report cannot lose it. Fails on a cleanup that removes first."""
+async def test_cleanup_queues_only_after_removal():
     name = "pod_11655dc5-53ba-4a8d-a341-fe6c9d12bda7"
     ssh, rm_calls = _make_ssh_mock(containers=[name], ages_by_name={name: 30})
     order: list[str] = []
 
-    async def on_before_remove(container_name: str) -> None:
+    async def on_removed(container_name: str) -> None:
         container_removals = [c for c in rm_calls if "docker rm -f" in c]
         order.append(f"queued {container_name} with {len(container_removals)} removal(s) so far")
 
-    removed_count, removed_names, _ = await cleanup_with_hook(ssh, on_before_remove)
+    removed_count, removed_names, _ = await ContainerCleanup().cleanup(
+        ssh, _listed(), EXECUTOR_UUID, on_removed=on_removed, lium_workload_ended=_rental_closed
+    )
 
     assert removed_names == [name]
-    assert order == [f"queued {name} with 0 removal(s) so far"]
+    assert order == [f"queued {name} with 1 removal(s) so far"]
     assert any("docker rm -f" in c and name in c for c in rm_calls)
 
 
@@ -172,7 +194,7 @@ async def test_a_volume_rm_error_after_a_successful_rm_still_counts_the_containe
     ssh.run.side_effect = handler
 
     removed_count, removed_names, unremovable = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID
+        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
     )
 
     assert (removed_count, removed_names, unremovable) == (1, [name], [])
@@ -193,15 +215,19 @@ async def test_on_removed_runs_before_a_volume_rm_that_hangs():
         return await plain_handler(cmd, *args, **kwargs)
 
     ssh.run.side_effect = handler
-    seen: list[str] = []
+    on_removed = AsyncMock()
 
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.5):
             await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-                ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID, on_removed=seen.append
+                ssh_client=ssh,
+                rented_data=_listed(),
+                executor_uuid=EXECUTOR_UUID,
+                on_removed=on_removed,
+                lium_workload_ended=_rental_closed,
             )
 
-    assert seen == [name]
+    on_removed.assert_awaited_once_with(name)
 
 
 @pytest.mark.asyncio
@@ -219,7 +245,7 @@ async def test_a_docker_rm_error_still_reports_the_container_as_unremovable():
     ssh.run.side_effect = handler
 
     removed_count, removed_names, unremovable = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID
+        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
     )
 
     assert (removed_count, removed_names, unremovable) == (0, [], [name])
@@ -275,15 +301,6 @@ async def test_a_failed_filler_volume_rm_is_logged_unless_the_volume_is_gone(cap
 
     logged = any(f"Removed container {filler} but not its volume" in r.getMessage() for r in caplog.records)
     assert logged is warned
-
-
-async def cleanup_with_hook(ssh, on_before_remove):
-    return await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh,
-        rented_data=_listed(),
-        executor_uuid=EXECUTOR_UUID,
-        on_before_remove=on_before_remove,
-    )
 
 
 @pytest.mark.asyncio
@@ -676,7 +693,9 @@ COULD_NOT_KILL = (
 )
 
 
-def _make_unkillable_ssh_mock(name: str, rm_failures: int, current_ts: int = 1_000_000_000):
+def _make_unkillable_ssh_mock(
+    name: str, rm_failures: int, current_ts: int = 1_000_000_000, killed: str = "killed pid=4242 shim=4141"
+):
     """docker rm -fv fails `rm_failures` times with dockerd's could-not-kill error, then succeeds."""
     calls: list[str] = []
     state = {"rm_left": rm_failures}
@@ -684,18 +703,14 @@ def _make_unkillable_ssh_mock(name: str, rm_failures: int, current_ts: int = 1_0
     async def handler(cmd, *args, **kwargs):
         calls.append(cmd)
         if "docker ps -a" in cmd:
-            return MagicMock(exit_status=0, stdout=_ps_line(name, _label_of(name)), stderr="")
-        if cmd.strip() == "date +%s":
-            return MagicMock(exit_status=0, stdout=str(current_ts), stderr="")
-        if "docker inspect" in cmd and "Created" in cmd:
-            return MagicMock(exit_status=0, stdout=str(current_ts - 120 * 60), stderr="")
+            return MagicMock(exit_status=0, stdout=_ps_out(_ps_line(name, _label_of(name), 120, current_ts), now=current_ts), stderr="")
         if "docker rm -f" in cmd:
             if state["rm_left"] > 0:
                 state["rm_left"] -= 1
                 return MagicMock(exit_status=1, stdout="", stderr=COULD_NOT_KILL)
             return MagicMock(exit_status=0, stdout="", stderr="")
         if ".State.Pid" in cmd:
-            return MagicMock(exit_status=0, stdout="killed pid=4242 shim=4141", stderr="")
+            return MagicMock(exit_status=0, stdout=killed, stderr="")
         return MagicMock(exit_status=0, stdout="", stderr="")
 
     return _ssh_mock_from_calls(handler), calls
@@ -708,12 +723,12 @@ async def test_cleanup_kills_processes_directly_when_docker_rm_cannot_kill():
     ssh, calls = _make_unkillable_ssh_mock(name, rm_failures=1)
 
     removed_count, removed_names, unremovable = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID
+        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
     )
 
     assert removed_names == [name] and unremovable == []
     rm_idx = [i for i, c in enumerate(calls) if "docker rm -f" in c and name in c]
-    kill_idx = [i for i, c in enumerate(calls) if ".State.Pid" in c and "kill -9" in c and name in c]
+    kill_idx = [i for i, c in enumerate(calls) if ".State.Pid" in c and 'echo "killed pid=' in c and name in c]
     assert len(rm_idx) == 2 and len(kill_idx) == 1
     assert rm_idx[0] < kill_idx[0] < rm_idx[1]
 
@@ -725,12 +740,29 @@ async def test_cleanup_reports_container_that_survives_the_direct_kill():
     ssh, calls = _make_unkillable_ssh_mock(name, rm_failures=2)
 
     removed_count, removed_names, unremovable = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID
+        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
     )
 
     assert removed_count == 0 and removed_names == []
     assert unremovable == [name]
     assert sum(1 for c in calls if "docker rm -f" in c and name in c) == 2  # one retry, no loop
+
+
+@pytest.mark.asyncio
+async def test_cleanup_never_removes_a_container_whose_processes_outlived_the_direct_kill():
+    """A kill that left processes running (others=failed) keeps the container: an rm that went through would hide
+    processes still running on the host behind a removed container."""
+    name = "pod_11655dc5-53ba-4a8d-a341-fe6c9d12bda7"
+    ssh, calls = _make_unkillable_ssh_mock(
+        name, rm_failures=1, killed="killed pid=4242 started=1 shim=4141 others=failed init=gone"
+    )
+
+    removed_count, removed_names, unremovable = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
+        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
+    )
+
+    assert removed_count == 0 and removed_names == [] and unremovable == [name]
+    assert sum(1 for c in calls if "docker rm -f" in c and name in c) == 1   # no rm after the failed kill
 
 
 # ---------------------------------------------------------------------------
@@ -818,28 +850,11 @@ async def test_a_non_empty_snapshot_removes_every_unlisted_container_and_no_list
     ssh, rm_calls = _host_with_live_and_stray()
 
     removed_count, removed_names, unremovable = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID
+        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
     )
 
     assert rented_list_unknown_reason(rented_data) is None
     assert (removed_count, set(removed_names), unremovable) == (len(expected_removed), expected_removed, [])
-
-
-@pytest.mark.asyncio
-async def test_an_aged_retained_volume_pod_loses_its_container_but_keeps_its_volume():
-    # DAH-3333: a balance stop whose delete the host never answers keeps the renter's disk, not the running container
-    ssh, rm_calls = _host_with_live_and_stray()
-    rented_data = _real_rented_data(EXECUTOR_UUID, [LIVE_POD], fillers=[LIVE_FILLER]).model_copy(
-        update={"retained_volume_pod_ids": [STRAY_POD.removeprefix("pod_")]}
-    )
-
-    _, removed_names, _ = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID
-    )
-
-    assert removed_names == [STRAY_POD]
-    assert any(STRAY_POD in c and "docker rm -f" in c for c in rm_calls)
-    assert not any("volume rm" in c for c in rm_calls)
 
 
 @pytest.mark.asyncio
@@ -851,7 +866,7 @@ async def test_cleanup_logs_the_rented_count_not_the_fleet_set(caplog):
 
     with caplog.at_level(logging.INFO, logger="services.container_cleanup"):
         removed_count, _, _ = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-            ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID
+            ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
         )
 
     cleanup_logs = [r.msg for r in caplog.records if hasattr(r.msg, "to_full_string")]
@@ -897,6 +912,22 @@ def test_listed_container_names_keeps_a_moved_pods_retained_old_container():
 
     assert "pod_moved" in listed_container_names(data)
     assert rented_list_unknown_reason(data) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["__prev", "__stopped"])
+async def test_a_retained_pods_parked_container_survives_the_periodic_cleanup(suffix):
+    parked = f"{STRAY_POD}{suffix}"
+    ssh, rm_calls = _make_ssh_mock(containers=[LIVE_POD, parked], ages_by_name={LIVE_POD: 60, parked: 60})
+    rented_data = _real_rented_data("another-node", [ELSEWHERE_POD]).model_copy(
+        update={"retained_container_names": [STRAY_POD]}
+    )
+
+    _, removed_names, _ = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
+        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
+    )
+
+    assert removed_names == [LIVE_POD]
 
 
 def test_listed_container_names_reads_a_snapshot_shape_without_the_retained_list():
@@ -1007,7 +1038,7 @@ async def test_an_inherited_label_naming_another_live_pod_does_not_keep_an_ended
 
     async def inherited_label(cmd, *args, **kwargs):
         if "docker ps -a" in cmd:
-            return MagicMock(exit_status=0, stdout=_ps_line(name, LIVE_POD.removeprefix("pod_")), stderr="")
+            return MagicMock(exit_status=0, stdout=_ps_out(_ps_line(name, LIVE_POD.removeprefix("pod_"), 60)), stderr="")
         return await handler(cmd, *args, **kwargs)
 
     ssh.run.side_effect = inherited_label
@@ -1047,7 +1078,7 @@ async def test_the_listing_reads_each_containers_pod_id_label():
 
     async def handler(cmd, *args, **kwargs):
         seen.append(cmd)
-        stdout = f'{_ps_line("pod_a", "a")}\n{_ps_line("podman", "")}\n'
+        stdout = _ps_out(_ps_line("pod_a", "a"), _ps_line("podman", "")) + "\n"
         return MagicMock(exit_status=0, stdout=stdout, stderr="")
 
     ssh = AsyncMock()
@@ -1055,8 +1086,10 @@ async def test_the_listing_reads_each_containers_pod_id_label():
 
     listed = await ContainerCleanup()._get_all_rental_containers(ssh)
 
-    assert listed == [("pod_a", "a"), ("podman", "")]
-    assert """--format '[{{json .Names}},{{json (.Label "io.lium.pod_id")}}]'""" in seen[0]
+    assert listed == [("pod_a", "a", 120), ("podman", "", 120)]
+    assert len(seen) == 1  # DAH-7109: ages come with the listing, no per-container inspect or date
+    assert seen[0].startswith("date +%s && ")
+    assert """--format '[{{json .Names}},{{json (.Label "io.lium.pod_id")}},{{json .CreatedAt}}]'""" in seen[0]
 
 
 @pytest.mark.asyncio
@@ -1064,26 +1097,37 @@ async def test_a_multiline_pod_id_label_cannot_forge_a_second_container_record()
     forged = "ignored\nprovider_db|provider_db\n[\"provider_db\",\"provider_db\"]"
 
     async def handler(cmd, *args, **kwargs):
-        return MagicMock(exit_status=0, stdout=_ps_line("pod_a", forged) + "\n", stderr="")
+        return MagicMock(exit_status=0, stdout=_ps_out(_ps_line("pod_a", forged)) + "\n", stderr="")
 
     ssh = AsyncMock()
     ssh.run = AsyncMock(side_effect=handler)
 
     listed = await ContainerCleanup()._get_all_rental_containers(ssh)
 
-    assert listed == [("pod_a", forged)]  # one container, one record; the label stays inside it
+    assert listed == [("pod_a", forged, 120)]  # one container, one record; the label stays inside it
 
 
 @pytest.mark.asyncio
 async def test_an_unparseable_listing_line_is_skipped():
     async def handler(cmd, *args, **kwargs):
-        stdout = 'provider_db|provider_db\n["x"]\n' + _ps_line("pod_a", "a")
+        stdout = _ps_out('provider_db|provider_db', '["x"]', _ps_line("pod_a", "a"))
         return MagicMock(exit_status=0, stdout=stdout, stderr="")
 
     ssh = AsyncMock()
     ssh.run = AsyncMock(side_effect=handler)
 
-    assert await ContainerCleanup()._get_all_rental_containers(ssh) == [("pod_a", "a")]
+    assert await ContainerCleanup()._get_all_rental_containers(ssh) == [("pod_a", "a", 120)]
+
+
+@pytest.mark.asyncio
+async def test_a_listing_without_the_host_clock_gives_no_age_so_nothing_is_old_enough_to_remove():
+    async def handler(cmd, *args, **kwargs):
+        return MagicMock(exit_status=0, stdout="not-a-time\n" + _ps_line("pod_a", "a"), stderr="")
+
+    ssh = AsyncMock()
+    ssh.run = AsyncMock(side_effect=handler)
+
+    assert await ContainerCleanup()._get_all_rental_containers(ssh) == [("pod_a", "a", None)]
 
 
 def _cleanup_check_ctx(removed: list[str], gpu_processes: list[dict], backend=None, redis=None):
@@ -1409,6 +1453,282 @@ async def test_a_failed_backend_read_keeps_the_removed_containers_gpu_processes(
 
 CLOSED = "2026-10-25T00:00:00Z"
 ENDED = {"active": False, "rental_closed_at": CLOSED}
+BALANCE_STOP = {"active": False, "status": "DELETING", "balance_cleanup_allowed": True}
+
+
+def _pending_cleanup_context(*, present=False, miner="miner-hotkey", sibling=False):
+    backend = AsyncMock()
+    ctx = _cleanup_check_ctx([], [], backend=backend, redis=_DictRedis())
+    backend.get_pod_rental_active.return_value = PodRentalActiveResponse(**ENDED, executor_id=ctx.executor.uuid)
+    ssh, commands = _make_ssh_mock([STRAY_POD] if present else [], {STRAY_POD: 90})
+    rented = _real_rented_data(ctx.executor.uuid if sibling else "elsewhere", [LIVE_POD])
+    pending = {
+        "pod_id": STRAY_POD.removeprefix("pod_"),
+        "container_name": STRAY_POD,
+        "container_id": "b" * 64,
+        "rental_id": "00000000-0000-4000-8000-0000000000a1",
+        "miner_hotkey": miner,
+    }
+    rented = RentedExecutorsResponse(
+        executors=rented.executors, cleanup_pending_by_executor={ctx.executor.uuid: [pending]}
+    )
+    return ctx.model_copy(update={
+        "ssh": ssh,
+        "services": build_services(container_cleanup=ContainerCleanup(), redis=ctx.services.redis, backend=backend),
+        "state": dataclasses.replace(ctx.state, rented_data=rented, verified_port_count=2, declared_port_count=14),
+    }), commands
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_removal_does_not_queue_a_reap():
+    ctx, _ = _pending_cleanup_context(present=True)
+    run = ctx.ssh.run.side_effect
+
+    async def interrupt(command, **kwargs):
+        if "docker rm -f" in command and STRAY_POD in command:
+            raise asyncio.CancelledError
+        return await run(command, **kwargs)
+
+    ctx.ssh.run.side_effect = interrupt
+    with pytest.raises(asyncio.CancelledError):
+        await StaleContainerCleanupCheck().run(ctx)
+
+    assert not ctx.services.redis.hashes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("present,sibling", [(True, False), (False, False), (False, True)])
+async def test_pending_absence_survives_a_port_failure_or_a_rented_neighbor(present, sibling):
+    ctx, commands = _pending_cleanup_context(present=present, sibling=sibling)
+    run = ctx.ssh.run.side_effect
+
+    async def inspect(command, **kwargs):
+        if command.startswith("/usr/bin/docker inspect"):
+            assert not present or any("docker rm -f" in cmd and STRAY_POD in cmd for cmd in commands)
+            targets = [STRAY_POD, *(STRAY_POD + suffix for suffix in PARKED_SUFFIXES), "b" * 64]
+            assert all(target in command.split() for target in targets)
+            return MagicMock(exit_status=1, stdout="", stderr="\n".join(f"Error: No such object: {s}" for s in targets))
+        return await run(command, **kwargs)
+
+    ctx.ssh.run.side_effect = inspect
+    later = RentalVerificationCheck()
+    later.run = AsyncMock()
+    pipeline = Pipeline([StaleContainerCleanupCheck(), PortCountCheck(), *([] if sibling else [later])], AsyncMock())
+    passed, events, end = await pipeline.run(ctx)
+
+    assert passed == sibling
+    if not sibling:
+        assert events[-1].reason_code == "INSUFFICIENT_PORTS"
+        later.run.assert_not_awaited()
+    assert [(s.pod_id, s.container_state, s.cleanup_rental_id) for s in end.state.pod_states] == [
+        (STRAY_POD.removeprefix("pod_"), ContainerState.ABSENT, "00000000-0000-4000-8000-0000000000a1")
+    ]
+    assert not any(LIVE_POD in command for command in commands)
+
+
+def _pending_cleanup_with_only_a_volume():
+    ctx, _ = _pending_cleanup_context()
+    run = ctx.ssh.run.side_effect
+    inspections = []
+
+    async def inspect(command, **kwargs):
+        if not command.startswith("/usr/bin/docker inspect"):
+            return await run(command, **kwargs)
+        inspections.append(command)
+        if "--type container" not in command:
+            # Docker finds the volume, which has no .State.Status, and never reports the missing container.
+            return MagicMock(exit_status=1, stdout="", stderr='template parsing error: map has no entry for key "State"')
+        targets = command.split(" -- ")[1].split()
+        stderr = "\n".join(f"Error response from daemon: No such container: {target}" for target in targets)
+        return MagicMock(exit_status=1, stdout="", stderr=stderr)
+
+    ctx.ssh.run.side_effect = inspect
+    return ctx, inspections
+
+
+@pytest.mark.asyncio
+async def test_only_the_regular_run_can_confirm_cleanup_under_a_shared_batch_id():
+    ctx, inspections = _pending_cleanup_with_only_a_volume()
+    regular = dataclasses.replace(ctx.config, job_batch_id="2026-12-15 14:00:00", first_pass=False)
+    express = dataclasses.replace(regular, first_pass=True)
+    check = StaleContainerCleanupCheck()
+
+    cycle = await check.run(ctx.model_copy(update={"config": regular}))
+    recheck = await check.run(ctx.model_copy(update={"config": express}))
+
+    assert [s.container_state for s in cycle.updates["state"].pod_states] == [ContainerState.ABSENT]
+    assert not recheck.updates.get("state", ctx.state).pod_states
+    assert len(inspections) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_volume_with_the_same_name_does_not_hide_a_missing_container():
+    ctx, _ = _pending_cleanup_with_only_a_volume()
+
+    checked = await StaleContainerCleanupCheck().run(ctx)
+
+    assert [s.container_state for s in checked.updates.get("state", ctx.state).pod_states] == [ContainerState.ABSENT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["wrong-owner", "name-prefix", "no-id-answer", "parked", "timeout", "daemon"])
+async def test_pending_cleanup_requires_a_conclusive_inspect_on_the_original_host(missing):
+    ctx, _ = _pending_cleanup_context(miner="other" if missing == "wrong-owner" else "miner-hotkey")
+    run = ctx.ssh.run.side_effect
+    inspections = []
+
+    async def inspect(command, **kwargs):
+        if not command.startswith("/usr/bin/docker inspect"):
+            return await run(command, **kwargs)
+        inspections.append(command)
+        if missing == "timeout":
+            raise TimeoutError
+        targets = [STRAY_POD, *(STRAY_POD + suffix for suffix in PARKED_SUFFIXES), "b" * 64]
+        if missing == "no-id-answer":
+            targets.pop()
+        elif missing == "parked":
+            targets.pop(1)
+        elif missing == "name-prefix":
+            targets[0] += "0"
+        stderr = "\n".join(f"error: no such container: {target}" for target in targets)
+        return MagicMock(exit_status=1, stdout="", stderr="daemon unavailable" if missing == "daemon" else stderr)
+
+    ctx.ssh.run.side_effect = inspect
+    checked = await StaleContainerCleanupCheck().run(ctx)
+
+    assert len(inspections) == (0 if missing == "wrong-owner" else 1)
+    assert not checked.updates.get("state", ctx.state).pod_states
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retained, answer, removed",
+    [
+        pytest.param(False, {"active": True}, False, id="rental-active"),
+        pytest.param(False, {"active": False, "status": "DELETING"}, False, id="delete-still-cancellable"),
+        pytest.param(
+            False, {"active": False, "status": "DELETING", "cleanup_allowed": True}, False, id="old-permission"
+        ),
+        pytest.param(False, None, False, id="no-answer"),
+        pytest.param(False, RuntimeError("backend down"), False, id="backend-error"),
+        pytest.param(False, ENDED, True, id="rental-closed-here"),
+        pytest.param(True, {"active": False, "status": "DELETING"}, False, id="stale-retained-list"),
+        pytest.param(True, BALANCE_STOP, True, id="balance-stop-in-flight"),
+        pytest.param(False, BALANCE_STOP, False, id="disk-not-yet-in-list"),
+        pytest.param(False, {**BALANCE_STOP, "cleanup_allowed": True}, True, id="balance-stop-without-disk"),
+        pytest.param(True, {"active": True, "status": "STOPPED"}, False, id="stopped-with-open-rental"),
+        pytest.param(True, None, False, id="retained-no-answer"),
+    ],
+)
+async def test_an_unlisted_pod_container_goes_only_on_the_backends_word(retained, answer, removed):
+    ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 7647})
+    backend = AsyncMock()
+    ctx = _cleanup_check_ctx([], [], backend=backend)
+    kept = [STRAY_POD.removeprefix("pod_")] if retained else []
+    rented = ctx.state.rented_data.model_copy(update={"retained_volume_pod_ids": kept})
+    ctx = ctx.model_copy(
+        update={
+            "ssh": ssh,
+            "services": build_services(container_cleanup=ContainerCleanup(), redis=ctx.services.redis, backend=backend),
+            "state": dataclasses.replace(ctx.state, rented_data=rented),
+        }
+    )
+    if isinstance(answer, Exception):
+        backend.get_pod_rental_active.side_effect = answer
+    else:
+        backend.get_pod_rental_active.return_value = (
+            PodRentalActiveResponse(**answer, executor_id=str(ctx.executor.uuid)) if answer else None
+        )
+
+    result = await StaleContainerCleanupCheck().run(ctx)
+
+    assert result.event.what_we_saw["removed_containers"] == ([STRAY_POD] if removed else [])
+    assert any("docker rm -f" in c and STRAY_POD in c for c in rm_calls) is removed
+    assert not (retained and any("volume rm" in c for c in rm_calls))
+    backend.get_pod_rental_active.assert_awaited_once_with(STRAY_POD.removeprefix("pod_"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, exempt",
+    [
+        pytest.param(ENDED, True, id="rental-closed-here"),
+        pytest.param(BALANCE_STOP, False, id="balance-stop-in-flight"),
+    ],
+)
+async def test_a_balance_stopped_pod_removed_after_its_rental_closed_drops_its_gpu_process(answer, exempt):
+    """lium-io#2605 stand check 2605-07: a retained-volume pod_ removed once its rental closed here has its GPU
+    process dropped and its exemption written, as before; one whose rental is still open keeps counting."""
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+    from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
+    from tests.helpers import build_services
+
+    ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 7647})
+    backend = AsyncMock()
+    redis = _DictRedis()
+    process = {"pid": 4242, "container_name": STRAY_POD}
+    ctx = _cleanup_check_ctx([], [process], backend=backend, redis=redis)
+    rented = ctx.state.rented_data.model_copy(update={"retained_volume_pod_ids": [STRAY_POD.removeprefix("pod_")]})
+    ctx = ctx.model_copy(
+        update={
+            "ssh": ssh,
+            "services": build_services(container_cleanup=ContainerCleanup(), redis=redis, backend=backend),
+            "state": dataclasses.replace(ctx.state, rented_data=rented),
+        }
+    )
+    backend.get_pod_rental_active.return_value = PodRentalActiveResponse(**answer, executor_id=str(ctx.executor.uuid))
+
+    result = await StaleContainerCleanupCheck().run(ctx)
+
+    assert result.event.what_we_saw["removed_containers"] == [STRAY_POD]
+    assert not any("volume rm" in c for c in rm_calls)
+    gpu_processes = result.updates["state"].gpu_processes if "state" in result.updates else [process]
+    assert gpu_processes == ([] if exempt else [process])
+    assert (STRAY_POD in redis.hashes.get("reaped_gpu_exempt:executor-123", {})) is exempt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labelled, removed",
+    [pytest.param(True, True, id="labelled-copy-goes"), pytest.param(False, False, id="unlabelled-kept")],
+)
+async def test_a_pod_copy_a_rent_retry_move_left_on_this_node_goes_on_the_fixed_rule(labelled, removed):
+    """lium-io#2605 review: rent-retry closes the rental on A and puts the same pod id on B. The record names B, so
+    on A no lookup ever confirms an end; a labelled copy past the grace goes as before this change."""
+    from uuid import uuid4
+
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+    from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
+    from tests.helpers import build_services
+
+    unlabelled = () if labelled else (STRAY_POD,)
+    ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 7647}, unlabelled=unlabelled)
+    backend = AsyncMock()
+    ctx = _cleanup_check_ctx([], [], backend=backend)
+    ctx = ctx.model_copy(
+        update={
+            "ssh": ssh,
+            "services": build_services(container_cleanup=ContainerCleanup(), redis=ctx.services.redis, backend=backend),
+        }
+    )
+    backend.get_pod_rental_active.return_value = PodRentalActiveResponse(active=True, executor_id=str(uuid4()))
+
+    result = await StaleContainerCleanupCheck().run(ctx)
+
+    assert result.event.what_we_saw["removed_containers"] == ([STRAY_POD] if removed else [])
+    assert any("docker rm -f" in c and STRAY_POD in c for c in rm_calls) is removed
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_labelled_pod_container_is_kept_without_a_backend_to_ask(caplog):
+    ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 60})
+
+    with caplog.at_level(logging.INFO, logger="services.container_cleanup"):
+        result = await ContainerCleanup().cleanup(ssh, _listed(), EXECUTOR_UUID)
+
+    assert result == (0, [], [])
+    assert not any("docker rm -f" in c for c in rm_calls)
+    assert "Keeping unlisted pod container" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1421,6 +1741,8 @@ ENDED = {"active": False, "rental_closed_at": CLOSED}
         (LEGACY_POD, ENDED, None, False),  # owner missing: never matches
         # no close time: no proof Lium's rental ended
         (LEGACY_POD, {"active": False, "executor_id": "THIS"}, None, False),
+        (LEGACY_POD, {"active": False, "cleanup_allowed": True, "executor_id": "THIS"}, None, False),
+        (LEGACY_POD, {**BALANCE_STOP, "cleanup_allowed": True, "executor_id": "THIS"}, None, True),
         (LEGACY_POD, {"active": True}, None, False),
         (LEGACY_POD, None, None, False),  # no record (404) or the backend did not answer
         (LEGACY_FILLER, None, {"active": False, "status": "STOPPED", "executor_id": "THIS"}, True),
@@ -1502,7 +1824,7 @@ async def test_a_removal_before_a_hang_still_drops_the_removed_containers_gpu_pr
 
     async def remove_then_hang(**kwargs):
         assert kwargs["reserve_removal"](name)
-        kwargs["on_removed"](name)
+        await kwargs["on_removed"](name)
         await asyncio.sleep(60)  # a later docker call that never answers
 
     ctx.services.container_cleanup.cleanup.side_effect = remove_then_hang
@@ -1540,7 +1862,7 @@ async def test_slow_lookups_after_a_timeout_still_claim_what_is_already_confirme
     async def remove_both_then_hang(**kwargs):
         for name in (fast, slow):
             assert kwargs["reserve_removal"](name)
-            kwargs["on_removed"](name)
+            await kwargs["on_removed"](name)
         await asyncio.sleep(60)
 
     ctx.services.container_cleanup.cleanup.side_effect = remove_both_then_hang
@@ -1580,7 +1902,7 @@ async def test_a_claim_slower_than_the_budget_still_exempts_the_removed_containe
 
     async def remove(**kwargs):
         assert kwargs["reserve_removal"](name)
-        kwargs["on_removed"](name)
+        await kwargs["on_removed"](name)
         return 1, [name], []
 
     ctx.services.container_cleanup.cleanup.side_effect = remove
@@ -1652,3 +1974,91 @@ async def test_the_cleanup_runs_once_and_its_removed_filler_stays_excluded_when_
 
     assert len(runs) == 1 and not reconnect.called
     assert after.state.gpu_processes == []
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_filler_older_than_the_rented_list_goes_at_once_and_a_newer_one_stays():
+    """DAH-7071: a filler_ container created before the rented list was read, and missing from it, goes once the
+    backend's record says it ended; one whose record still runs (a late create callback) stays, and so does one
+    created after the read, which may be a run the list does not show yet. pod_ keeps its grace."""
+    import time
+
+    from services.const import FILLER_LIST_READ_MARGIN_MINUTES
+
+    read_minutes_ago = 3
+    before_read = "filler_00000000-0000-4000-8000-0000000000b1"
+    after_read = "filler_00000000-0000-4000-8000-0000000000b2"
+    young_pod = "pod_00000000-0000-4000-8000-0000000000b3"
+    late_callback = "filler_00000000-0000-4000-8000-0000000000b4"
+    older = read_minutes_ago + FILLER_LIST_READ_MARGIN_MINUTES + 1
+    assert older < FILLER_CONTAINER_GRACE_MINUTES  # the fixed grace alone would keep it
+    ssh, rm_calls = _make_ssh_mock(
+        containers=[before_read, after_read, young_pod, late_callback],
+        ages_by_name={before_read: older, after_read: read_minutes_ago - 1, young_pod: older, late_callback: older},
+    )
+    ended = AsyncMock(side_effect=lambda name: name == before_read)
+    rented_data = _real_rented_data(EXECUTOR_UUID, [LIVE_POD])
+    rented_data.read_at = time.time() - read_minutes_ago * 60
+
+    reserve = MagicMock(return_value=True)
+
+    _, removed_names, _ = await ContainerCleanup().cleanup(
+        ssh_client=ssh,
+        rented_data=rented_data,
+        executor_uuid=EXECUTOR_UUID,
+        lium_workload_ended=ended,
+        reserve_removal=reserve,
+    )
+
+    assert removed_names == [before_read]
+    assert not any(name in c for c in rm_calls for name in (after_read, young_pod, late_callback))
+    # the early path's backend lookup is the removal's lookup: no second slot is reserved for it
+    assert before_read not in [call.args[0] for call in reserve.call_args_list]
+
+
+def test_an_old_rented_list_read_never_waits_longer_than_the_fixed_grace():
+    """DAH-7071: the filler_ age from a list read long ago is capped at the fixed grace."""
+    import time
+
+    rented_data = _real_rented_data(EXECUTOR_UUID, [LIVE_POD])
+    rented_data.read_at = time.time() - 10 * FILLER_CONTAINER_GRACE_MINUTES * 60
+    cleanup = ContainerCleanup()
+
+    assert (
+        cleanup._removal_age_minutes_for_unlisted_container("filler_00000000-0000-4000-8000-0000000000c1", rented_data)
+        == FILLER_CONTAINER_GRACE_MINUTES
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "age_minutes, ended, removed",
+    [
+        (FILLER_CONTAINER_GRACE_MINUTES + 60, RuntimeError("no answer"), True),
+        (FILLER_CONTAINER_GRACE_MINUTES + 60, False, True),
+        (FILLER_CONTAINER_GRACE_MINUTES - 5, RuntimeError("no answer"), False),
+        (FILLER_CONTAINER_GRACE_MINUTES - 5, False, False),
+        (FILLER_CONTAINER_GRACE_MINUTES - 5, True, True),
+    ],
+)
+async def test_an_unlisted_filler_is_gated_by_its_own_age(age_minutes, ended, removed):
+    """DAH-7071: below the fixed grace an unlisted filler goes only when the backend says its run ended;
+    past the grace it goes by the fixed rule whatever the backend answers, so it can never stay forever."""
+    import time
+
+    filler = "filler_00000000-0000-4000-8000-0000000000c1"
+    ssh, rm_calls = _make_ssh_mock(containers=[filler, LIVE_FILLER], ages_by_name={filler: age_minutes, LIVE_FILLER: 600})
+    lookup = AsyncMock(side_effect=ended) if isinstance(ended, Exception) else AsyncMock(return_value=ended)
+    rented_data = _real_rented_data(EXECUTOR_UUID, [LIVE_POD], fillers=[LIVE_FILLER])
+    rented_data.read_at = time.time() - 60
+
+    _, removed_names, _ = await ContainerCleanup().cleanup(
+        ssh_client=ssh,
+        rented_data=rented_data,
+        executor_uuid=EXECUTOR_UUID,
+        lium_workload_ended=lookup,
+        reserve_removal=MagicMock(return_value=True),
+    )
+
+    assert removed_names == ([filler] if removed else [])
+    assert not any(LIVE_FILLER in c for c in rm_calls)

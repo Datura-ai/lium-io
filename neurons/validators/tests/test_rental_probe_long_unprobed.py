@@ -27,8 +27,15 @@ async def _count_unprobed_logs_and_reason(caplog, ctx, docker) -> tuple[int, str
 
 
 @pytest.mark.asyncio
-async def test_a_never_probed_node_without_the_image_is_logged_and_still_skipped(caplog):
-    assert await _unprobed_logs(caplog, image_present=False) == (1, Msg.SKIPPED.reason)
+@pytest.mark.real_rental_probe_proof
+async def test_a_never_probed_node_without_the_image_is_not_listed(caplog):
+    # unlisted until its first pass, which says more than the long-unprobed log line
+    redis = FakeRedis(last_ok=None)
+
+    assert await _unprobed_logs(caplog, image_present=False, redis=redis) == (
+        0,
+        Msg.NOT_YET_PROVEN.reason,
+    )
 
 
 @pytest.mark.asyncio
@@ -46,8 +53,20 @@ async def test_a_node_probed_within_four_intervals_is_not_logged(caplog):
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_image_list_on_a_never_probed_node_is_logged(caplog):
-    ctx, docker, _ = make_probe_context()
+@pytest.mark.real_rental_probe_proof
+async def test_an_unreadable_image_list_on_a_never_probed_node_keeps_its_listing(caplog):
+    # an image list the validator could not read is the validator's side, so the stored listing stands
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(last_ok=None))
+    ctx.ssh.run.side_effect = asyncssh.ConnectionLost("lost")
+
+    result = await _count_unprobed_logs_and_reason(caplog, ctx, docker)
+
+    assert result == (0, Msg.NOT_RUN_ON_VALIDATOR.reason)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_image_list_on_a_node_last_probed_days_ago_is_logged(caplog):
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 48 * HOUR))
     ctx.ssh.run.side_effect = asyncssh.ConnectionLost("lost")
 
     result = await _count_unprobed_logs_and_reason(caplog, ctx, docker)
