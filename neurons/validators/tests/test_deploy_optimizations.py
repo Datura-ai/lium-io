@@ -290,19 +290,19 @@ def test_the_host_reserve_is_max_8_gib_or_10_percent_of_host_ram():
 
 
 def test_the_backends_measured_host_reserve_replaces_the_flat_one():
-    """DAH-7604: a 128 GiB host that needs 9 GiB gives a 119 GiB pod, where the flat 10% left 115; a 1 TiB
+    """DAH-7604: a 32 GiB host that needs 5 GiB for itself gives a 27 GiB pod, where the flat 8 GiB left 24; a 1 TiB
     host that needs 27 GiB gives 997, where 10% left 921. The backend lists the same figure, so a pod at the listed
     RAM is not cut below it."""
     gib = 1024 * 1024
-    assert DockerService._rental_memory_gb(0, 128 * gib, 1.0, 9 * gib) == 119
-    assert DockerService._rental_memory_gb(119, 128 * gib, 1.0, 9 * gib) == 119
+    assert DockerService._rental_memory_gb(0, 32 * gib, 1.0, 5 * gib) == 27
+    assert DockerService._rental_memory_gb(27, 32 * gib, 1.0, 5 * gib) == 27
     assert DockerService._rental_memory_gb(0, 1024 * gib, 1.0, 27 * gib) == 1024 - 27
 
 
 def test_a_missing_or_impossible_host_reserve_keeps_the_flat_one():
     gib = 1024 * 1024
-    for reserve_kib in (None, 0, -1, 1, 8 * gib - 1, 100 * gib, 101 * gib):
-        assert DockerService._rental_memory_gb(0, 100 * gib, 1.0, reserve_kib) == 90
+    for reserve_kib in (None, 0, -1, 1, 4 * gib - 1, 64 * gib, 65 * gib):
+        assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, reserve_kib) == 56
 
 
 def test_a_reserve_measured_when_the_host_had_more_ram_never_exceeds_the_flat_one():
@@ -312,8 +312,8 @@ def test_a_reserve_measured_when_the_host_had_more_ram_never_exceeds_the_flat_on
 
 def test_a_measured_host_reserve_at_the_floor_is_used():
     gib = 1024 * 1024
-    assert DockerService._rental_memory_gb(0, 100 * gib, 1.0, 8 * gib) == 92
-    assert DockerService._rental_memory_gb(0, 100 * gib, 1.0, 8 * gib + 1) == 91
+    assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 4 * gib) == 60
+    assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 4 * gib + 1) == 59
 
 
 def test_the_create_request_keeps_the_backends_host_reserve():

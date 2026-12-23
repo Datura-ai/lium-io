@@ -662,9 +662,8 @@ CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS = 600
 # the helper's `du` has `timeout 60`; this bounds the whole size read, `docker rm -f` included
 CACHE_SIZE_READ_TIMEOUT_SECONDS = 90
 _KIB_PER_GIB = 1024 * 1024
-# the smallest reserve the backend sends: 4 GiB for what the host memory guard protects (services/host_memory_guard.py)
-# and 4 GiB for a volume helper container (executor storage/restic.py RESTIC_HELPER_MEMORY)
-_MIN_MEASURED_HOST_RAM_RESERVE_KIB = 8 * _KIB_PER_GIB
+# the smallest reserve the backend sends; it covers what the host memory guard protects (services/host_memory_guard.py)
+_MIN_MEASURED_HOST_RAM_RESERVE_KIB = 4 * _KIB_PER_GIB
 _LOCAL_VOLUME_TIMEOUT_THRESHOLD_GB = 100
 _LOCAL_VOLUME_TIMEOUT_BASE_SEC = 30
 _LOCAL_VOLUME_TIMEOUT_GB_PER_SEC = 10
