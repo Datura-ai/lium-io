@@ -3933,7 +3933,7 @@ async def test_a_start_cancelled_during_the_remount_stops_the_container(docker_s
     assert docker_service.rental_docker_client_factory.client.stopped_containers == ["cid"]
 
 
-def _start_existing(docker_service, executor_uuid="exec-1"):
+def _start_existing(docker_service, executor_uuid="exec-1", **kwargs):
     return docker_service.start_existing_container(
         executor_info=ExecutorSSHInfo(
             uuid=executor_uuid,
@@ -3952,6 +3952,7 @@ def _start_existing(docker_service, executor_uuid="exec-1"):
         pod_id="pod-id",
         default_extra={},
         miner_hotkey="miner-hotkey",
+        **kwargs,
     )
 
 
@@ -3965,6 +3966,36 @@ async def test_a_failed_start_of_an_already_running_pod_leaves_it_running(docker
         await _start_existing(docker_service)
 
     assert docker_service.rental_docker_client_factory.client.stopped_containers == []
+
+
+@pytest.mark.parametrize(
+    "running_at_first, running_after_the_guard",
+    [
+        pytest.param(False, True, id="docker_started_it_during_the_guard"),
+        pytest.param(True, False, id="it_exited_during_the_guard"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_failed_start_goes_by_the_state_read_after_the_guard(
+    docker_service, monkeypatch, running_at_first, running_after_the_guard
+):
+    client = docker_service.rental_docker_client_factory.client
+    client.running = running_at_first
+
+    async def guard(**_kwargs):
+        client.running = running_after_the_guard
+
+    monkeypatch.setattr(docker_service, "_guard_pod_network_before_start", guard)
+    monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock(return_value="pkey"))
+    monkeypatch.setattr("services.docker_service.asyncssh.connect", Mock(side_effect=OSError("ssh refused")))
+    own_start_ran = asyncio.Event()
+
+    with pytest.raises(OSError):
+        await _start_existing(docker_service, own_start_ran=own_start_ran)
+
+    # only a pod this call started is put back down
+    assert own_start_ran.is_set() is not running_after_the_guard
+    assert client.stopped_containers == ([] if running_after_the_guard else ["cid"])
 
 
 @pytest.mark.asyncio
@@ -11206,6 +11237,57 @@ async def test_recover_parked_stops_and_parks_again_when_the_start_fails(
     if expected_parked_again:
         expected.append("/usr/bin/docker rename c0ffee pod_pod-1__prev")
     assert _renames(ssh_client) == expected
+
+
+def _refusal(*, pod_running: bool) -> docker_service_module.RentalEgressGuardRefused:
+    refused = docker_service_module.RentalEgressGuardRefused("refused")
+    refused.pod_running = pod_running
+    return refused
+
+
+@pytest.mark.parametrize(
+    "listed, start_error",
+    [
+        pytest.param("c0ffee pod_pod-1\n", _refusal(pod_running=True), id="refused_on_a_running_pod"),
+        pytest.param("c0ffee pod_pod-1\n", _refusal(pod_running=False), id="refused_so_nothing_of_ours_ran"),
+        pytest.param("c0ffee pod_pod-1__prev\n", _refusal(pod_running=True), id="refused_on_a_running_parked_pod"),
+        pytest.param("c0ffee pod_pod-1\n", OSError("ssh refused"), id="failed_before_a_start_of_ours"),
+        pytest.param("c0ffee pod_pod-1\n", asyncio.CancelledError(), id="cancelled_before_a_start_of_ours"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_recover_parked_never_stops_a_pod_it_did_not_start(docker_service, monkeypatch, listed, start_error):
+    # Docker can start the pod after the check read it as exited
+    kwargs, ssh_client, _start, stop, _repair = _parked_recovery(
+        docker_service, monkeypatch, listed, start=AsyncMock(side_effect=start_error)
+    )
+
+    recovery = docker_service.recover_parked_pod_container(**kwargs, start_stopped=True)
+    if isinstance(start_error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await recovery
+    else:
+        assert await recovery is False
+
+    stop.assert_not_awaited()
+    assert not any(command.endswith("__prev") for command in _renames(ssh_client))
+
+
+@pytest.mark.asyncio
+async def test_recover_parked_parks_a_pod_whose_own_start_failed(docker_service, monkeypatch):
+    # its exit time is now after the host's boot: only the parked name lets the next cycle find it
+    async def start(**kwargs):
+        kwargs["own_start_ran"].set()
+        raise RuntimeError("gocryptfs remount failed")
+
+    kwargs, ssh_client, _start, stop, _repair = _parked_recovery(
+        docker_service, monkeypatch, "c0ffee pod_pod-1\n", start=AsyncMock(side_effect=start)
+    )
+
+    assert await docker_service.recover_parked_pod_container(**kwargs, start_stopped=True) is False
+
+    stop.assert_awaited_once()
+    assert _renames(ssh_client) == ["/usr/bin/docker rename c0ffee pod_pod-1__prev"]
 
 
 @pytest.mark.asyncio

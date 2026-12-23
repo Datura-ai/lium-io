@@ -15357,6 +15357,7 @@ class DockerService:
         default_extra: dict[str, Any],
         miner_hotkey: str,
         expected_id: str | None = None,
+        own_start_ran: asyncio.Event | None = None,
     ) -> None:
         # start a container that already exists and restore the two things a bare `docker start`
         # drops: the gocryptfs plaintext mount of an encrypted rental volume, and the sshd the
@@ -15365,6 +15366,7 @@ class DockerService:
         # A falsy local_volume_path means the caller does not know the plaintext path, which is only
         # safe for a pod without an encrypted volume: mounting gocryptfs at a guessed path would
         # leave the customer's real path an ordinary container dir, writing plaintext to the host.
+        # own_start_ran: set just before this call starts a stopped container. Unset, the pod is not the caller's to stop.
         pkey = asyncssh.import_private_key(private_key)
         # keyed by executor too: a pod id moves between nodes, and a start on one must not touch another's stop
         slot = _half_started_stop_slot(executor_info, pod_id)
@@ -15423,10 +15425,16 @@ class DockerService:
                         executor_info=executor_info,
                         miner_hotkey=miner_hotkey,
                     )
+                    # the guard can take minutes: Docker may have started the pod meanwhile, or the pod may have exited
+                    before = await docker_client.inspect_container_state(container_name=container_id)
+                    stopped_before = not before.running and not before.restarting
+                    running_before = not stopped_before
                 except (RentalEgressGuardRefused, _RentalEgressRulesMissing) as refused:
                     refused.pod_running = running_before
                     raise
                 stale_mount_error: Exception | None = None
+                if own_start_ran is not None and stopped_before:
+                    own_start_ran.set()
                 try:
                     # inside the cleanup: the SDK call runs in a thread, so a cancel can land after Docker started the pod
                     try:
@@ -16352,6 +16360,8 @@ class DockerService:
         made sure no create for the pod is in flight and bounds the call well inside the create lock.
         A start that fails leaves the container stopped and parked again, so the next cycle retries;
         only a stale-mount or leftover-cgroup start error keeps the name, for the pod recovery to repair it.
+        A pod found under ``<name>`` that this call did not start itself is never stopped or parked: Docker may have
+        started it since the caller read it as stopped.
         ``start_stopped``: a lone stopped ``<name>`` is started as well: a recovery of ours stopped it or renamed it
         back without an answer (the STOPPED_BY_RECOVERY mark), or the host rebooted since it stopped.
         A lone ``<name>__stopped`` this process parked (a stop whose mark could not be written) gets its
@@ -16460,6 +16470,7 @@ class DockerService:
                 )
                 return False
             logger.warning(_m("POD_PARKED_CONTAINER_RENAMED_BACK", extra=get_extra_info(log_extra)))
+        own_start_ran = asyncio.Event()
         try:
             # the unclean stop left the volume's mountpoint dir behind; without this the first start
             # fails with "file exists" and waits a cycle for the stale-mount recovery (ticket-0729)
@@ -16475,12 +16486,18 @@ class DockerService:
                     default_extra=log_extra,
                     miner_hotkey=miner_hotkey,
                     expected_id=container_id,
+                    own_start_ran=own_start_ran,
                 )
         except (asyncio.CancelledError, Exception) as exc:
             # as in the stale-mount recovery: a cancellation between `docker start` and the remount
             # would leave the pod up with its plaintext path unmounted
             cancelled = isinstance(exc, asyncio.CancelledError)
-            parked_again = await _cleanup_to_completion(
+            # nothing of ours ran: a pod under its own name stays as it is (still stopped, the next cycle finds it
+            # again), and so does a parked one that was already running
+            untouched = not own_start_ran.is_set() and (
+                current_name == container_name or getattr(exc, "pod_running", False)
+            )
+            parked_again = not untouched and await _cleanup_to_completion(
                 self._put_back_parked_container(ssh_client, container_id, parked, None if cancelled else str(exc))
             )
             if cancelled:
