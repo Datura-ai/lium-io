@@ -160,13 +160,6 @@ class Pod:
         lib.run(self.recorded())
 
 
-@pytest.fixture
-def pod(host):
-    pod = Pod(host)
-    yield pod
-    pod.remove()
-
-
 @pytest.fixture(scope="module")
 def kept(host):
     """One pod through many recreates: each case must leave it as it found it."""
@@ -174,12 +167,25 @@ def kept(host):
 
     def get():
         if not pods or pods[-1].containers() != [f"{pods[-1].name} running"]:
+            get.clear()
             pods.append(Pod(host))
         return pods[-1]
 
+    def clear():
+        while pods:
+            pods.pop().remove()
+
+    get.clear = clear
     yield get
-    for pod in pods:
-        pod.remove()
+    clear()
+
+
+@pytest.fixture
+def pod(host, kept):
+    kept.clear()  # the stack advertises ports for one pod at a time
+    pod = Pod(host)
+    yield pod
+    pod.remove()
 
 
 def node_check(pod, rental_over=False):
@@ -329,7 +335,7 @@ def test_sweep_that_decided_before_the_exchange_and_removes_after_it(kept, monke
     """The sweep read the pod's container as one to remove, then hung. It removes what it saw, by ID: the old container,
     which no longer has the files."""
     pod = kept()
-    old = on_node(f"docker inspect -f '{{{{.Id}}}}' {pod.name}")
+    old = on_node(f"docker inspect -f '{{{{.Id}}}}' {pod.name}")[:12]  # the sweep's listing has short ids
     private_key, public_key = lib.ssh_keypair()
     keys = lib.miner_keypair(), lib.validator_keypair(), public_key
     reply = lib.http("POST", f"{lib.EXECUTOR_URL}/upload_ssh_key", json=lib.upload_ssh_key_payload(*keys)).json()
