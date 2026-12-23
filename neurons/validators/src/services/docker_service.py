@@ -5938,7 +5938,7 @@ class DockerService:
             cpu_count=self._rental_cpu_count(cpu_count),
             memory_gb=memory_gb,
             memory_swap_gb=memory_gb if swap_off else None,
-            oom_score_adj=settings.RENTAL_CONTAINER_OOM_SCORE_ADJ if swap_off else None,
+            oom_score_adj=self._rental_oom_score_adj(memory_gb, host_ram_kib),
             storage_limit_gb=(
                 effective_storage_limit_gb - docker_data_volume_gb
                 if docker_data_volume_gb
@@ -6183,6 +6183,21 @@ class DockerService:
         share = min(max(gpu_share, 0.0), 1.0)
         ceiling_gb = max(int(((host_ram_kib - reserve_kib) * share) // _KIB_PER_GIB), 1)
         return min(memory_gb, ceiling_gb) if memory_gb else ceiling_gb
+
+    @staticmethod
+    def _rental_oom_score_adj(memory_gb: int | None, host_ram_kib: int | None) -> int | None:
+        """The share of host RAM (per mille) the limit leaves, at most RENTAL_CONTAINER_OOM_SCORE_ADJ.
+
+        The kernel adds a process's own share of RAM to this. A renter's process at the limit then stays at 1000 or
+        below, so a host-wide OOM picks a storage helper (1000 plus its own RAM) first, however many run. It is still
+        above every host process smaller than the RAM left, and the executor (-900).
+        """
+        if not memory_gb:
+            return None
+        most = settings.RENTAL_CONTAINER_OOM_SCORE_ADJ
+        if not host_ram_kib:
+            return most
+        return max(1, min(most, 1000 * (host_ram_kib - memory_gb * _KIB_PER_GIB) // host_ram_kib))
 
     @classmethod
     def _capabilities_for(cls, devices: tuple[DeviceMount, ...]) -> tuple[str, ...]:

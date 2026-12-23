@@ -32,7 +32,7 @@ def test_host_config_never_sends_memory_swap_without_memory():
     assert "mem_limit" not in kwargs and "memswap_limit" not in kwargs
 
 
-def _run_spec(docker_service, memory_gb, cpu_count=None, command_id=""):
+def _run_spec(docker_service, memory_gb, cpu_count=None, command_id="", host_ram_kib=None):
     from payload_models.payloads import ContainerCreateRequest, CustomOptions
     from services.rental_docker_sdk import GpuDockerConfig
 
@@ -57,6 +57,7 @@ def _run_spec(docker_service, memory_gb, cpu_count=None, command_id=""):
         gpu_devices=GpuDockerConfig(),
         effective_storage_limit_gb=None,
         cpu_count=cpu_count,
+        host_ram_kib=host_ram_kib,
     )
 
 
@@ -68,6 +69,18 @@ def test_run_spec_swap_off_follows_the_memory_limit(svc, memory_gb, expected):  
     run_spec = _run_spec(svc, memory_gb)
 
     assert (run_spec.memory_gb or None, run_spec.memory_swap_gb, run_spec.oom_score_adj) == expected
+
+
+@pytest.mark.parametrize("host_gib, memory_gb", [(32, 24), (64, 56), (1024, 921), (64, 28)])
+def test_a_renter_at_the_limit_scores_below_a_storage_helper_and_above_the_host(svc, host_gib, memory_gb):  # noqa: F811
+    run_spec = _run_spec(svc, memory_gb, host_ram_kib=host_gib << 20)
+
+    # the kernel's score of a process: its adj plus its own share of RAM, per mille
+    renter_at_the_limit = run_spec.oom_score_adj + 1000 * run_spec.memory_gb / host_gib
+    host_process_of_half_the_rest = 1000 * (host_gib - run_spec.memory_gb) / 2 / host_gib
+    assert run_spec.memory_gb == memory_gb
+    assert host_process_of_half_the_rest < run_spec.oom_score_adj <= 500
+    assert renter_at_the_limit <= 1000
 
 
 def test_run_spec_labels_the_container_with_its_pod_id_and_create(svc):  # noqa: F811
