@@ -1,6 +1,11 @@
 import asyncio
+import os
+import shlex
+import subprocess
 import time
+from contextlib import asynccontextmanager
 from itertools import combinations
+from types import SimpleNamespace
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -131,3 +136,107 @@ async def test_no_more_pairs_run_at_once_than_the_limit(monkeypatch):
 
     assert most_pairs_at_once == 3
     assert all(len(host.spec["roce_link_measurements"]) == 11 for host in hosts[:12])
+
+
+@pytest.mark.parametrize(
+    ("command", "queue_pairs", "address"),
+    [
+        (roce_link_probe._server_command(4), "4", ""),
+        (roce_link_probe._client_command("192.0.2.2", 1), "1", " 192.0.2.2"),
+    ],
+    ids=["server", "client"],
+)
+def test_both_sides_measure_the_first_rail_with_the_given_queue_pairs(tmp_path, command, queue_pairs, address):
+    for name, script in {
+        "python3": "echo NCCL_IB_HCA==mlx5_2:1,mlx5_3:1; echo NCCL_IB_GID_INDEX=3",
+        "ib_write_bw": 'echo "$@"',
+    }.items():
+        path = tmp_path / name
+        path.write_text(f"#!/bin/sh\n{script}\n")
+        path.chmod(0o700)
+    argv = shlex.split(command)
+    script_arguments = argv[argv.index("-c") :]
+    probe = subprocess.run(
+        ["bash", *script_arguments],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert probe.stdout.strip() == f"-d mlx5_2 -i 1 -x 3 -p 18515 -n 1000 -q {queue_pairs} --report_gbits{address}"
+
+
+def test_the_rate_of_a_run_with_four_queue_pairs_is_read():
+    # printed by two bonded hosts, two 25 Gb/s cables each
+    output = " 65536      4000             46.25              46.23  \t\t   0.088183\n"
+    assert roce_link_probe.measured_gigabits_per_second(output) == 46.23
+
+
+def failed_run(writes_finished: int, status: int = 12) -> str:
+    return (
+        " Completion with error at client\n Failed status "
+        f"{status}: wr_id 0 syndrom 0x10008\n"
+        f"scnt=512, ccnt={writes_finished}\n Failed to complete run_iter_bw function successfully\n"
+    )
+
+
+ONE_QUEUE_PAIR_ROW = " 65536      1000             23.13              23.12              0.044098\n"
+
+
+@pytest.mark.parametrize(
+    ("first_run_errors", "gigabits", "queue_pairs_run"),
+    [
+        (failed_run(writes_finished=3000), 23.12, ["4", "1"]),
+        (failed_run(writes_finished=0), None, ["4"]),
+        (failed_run(writes_finished=3000, status=10), None, ["4"]),
+        ("Couldn't connect to 192.0.2.1:18515", None, ["4"]),
+    ],
+    ids=["one bad cable", "nothing arrives", "another error", "no connection"],
+)
+@pytest.mark.asyncio
+async def test_a_pair_that_lost_only_some_queue_pairs_is_measured_with_one(
+    monkeypatch, first_run_errors, gigabits, queue_pairs_run
+):
+    commands: dict[str, list[str]] = {"server": [], "client": []}
+
+    @asynccontextmanager
+    async def connected(executor_info, pkey):
+        async def run(command, **kwargs):
+            commands[executor_info.uuid].append(command)
+            if executor_info.uuid == "client" and len(commands["client"]) == 2:
+                return SimpleNamespace(stdout=ONE_QUEUE_PAIR_ROW, stderr="")
+            return SimpleNamespace(stdout="", stderr=first_run_errors)
+
+        yield SimpleNamespace(run=run)
+
+    monkeypatch.setattr(roce_link_probe, "_connected", connected)
+    monkeypatch.setattr(roce_link_probe.asyncssh, "import_private_key", lambda key: key)
+    hosts = [roce_host("server", "192.0.2.1"), roce_host("client", "192.0.2.2")]
+
+    await roce_link_probe.measure_and_attach(hosts, "key", {}, time.monotonic())
+
+    assert [host.spec["roce_link_measurements"][0]["gigabits_per_second"] for host in hosts] == [gigabits, gigabits]
+    assert [shlex.split(command)[-2] for command in commands["client"]] == queue_pairs_run
+    *server_runs, cleanup = commands["server"]
+    # each run needs a server of its own: the first one ends with its client
+    assert [shlex.split(command)[-1] for command in server_runs] == queue_pairs_run
+    assert cleanup.startswith("docker rm -f")
+
+
+def test_a_new_server_waits_until_docker_has_removed_the_ended_one(tmp_path):
+    # `docker inspect` finds the ended container twice, then it is gone
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/sh\necho "$1" >> calls\n'
+        '[ "$1" != inspect ] || [ "$(grep -c inspect calls)" -le 2 ]\n'
+    )
+    docker.chmod(0o700)
+
+    subprocess.run(
+        ["sh", "-c", roce_link_probe._server_command(1)],
+        cwd=tmp_path,
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        check=True,
+    )
+
+    assert (tmp_path / "calls").read_text().split() == ["rm", "inspect", "inspect", "inspect", "run"]
