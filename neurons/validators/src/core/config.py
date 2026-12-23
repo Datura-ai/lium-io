@@ -165,6 +165,7 @@ class Settings(BaseSettings):
     REDIS_PORT: int = Field(env="REDIS_PORT", default=6379)
     REDIS_USERNAME: str | None = Field(env="REDIS_USERNAME", default=None)
     REDIS_PASSWORD: str | None = Field(env="REDIS_PASSWORD", default=None)
+    TELEMETRY_READER_PASSWORD_HASH: str | None = None
     BACKEND_COMMAND_CLAIM_TTL_SECONDS: int = Field(default=60, gt=0)
     BACKEND_COMMAND_HEARTBEAT_SECONDS: float = Field(default=20, gt=0)
     BACKEND_COMMAND_ANSWER_TTL_SECONDS: int = Field(default=900, gt=0)
@@ -447,8 +448,9 @@ class Settings(BaseSettings):
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(
         env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default=""
     )
-    # Default to log because this changes provider hosts and must first pass a stand run on a live node.
-    # After that run, the security owner switches it to all in lium-io-deployment.
+    # log (default) = changes nothing, also reports a host that would refuse the filter; all = a BPF filter on the host refuses every TCP upper-layer protocol (tls, smc, espintcp)
+    # (gone after a reboot, put back on the next cycle); remove = take the filter off. The security owner switches it
+    # to all in lium-io-deployment after a run on a real host.
     HOST_KTLS_BLOCK: Literal["off", "log", "all", "remove"] = Field(
         env="HOST_KTLS_BLOCK", default="log"
     )
@@ -686,6 +688,8 @@ class Settings(BaseSettings):
     CONTAINER_UPLOAD_SPEED_MIN_MBPS: float = Field(
         env="CONTAINER_UPLOAD_SPEED_MIN_MBPS", default=10.0, gt=0
     )
+    # DAH-7387: host:port of a TCP discard sink far from most nodes; the pod's one long-RTT flow goes there (empty: none)
+    CONTAINER_LONG_RTT_SINK: str = Field(env="CONTAINER_LONG_RTT_SINK", default="")
     # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
     CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(
         env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True

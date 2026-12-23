@@ -160,7 +160,6 @@ _RENTAL_EGRESS_GUARD_MISSING: dict[tuple, dict] = {}
 _RENTAL_EGRESS_GUARD_STATE = {
     "last_run": _RENTAL_EGRESS_GUARD_LAST_RUN,
     "missing": _RENTAL_EGRESS_GUARD_MISSING,
-    "restored": set(),
 }
 _RENTAL_EGRESS_GUARD_RENTED = RentalEgressGuardCheck(rented_only=True, **_RENTAL_EGRESS_GUARD_STATE)
 # the fallback write when the pipeline ends before the in-run one
@@ -316,6 +315,7 @@ class PipelineFactory:
                 backend=self.backend_client,
                 container_cleanup=self.container_cleanup,
                 pod_recovery=self.pod_recovery,
+                node_states=self.snapshot_store.node_states,
             ),
             config=ContextConfig(
                 compute_rest_app_url=settings.COMPUTE_REST_API_URL,
