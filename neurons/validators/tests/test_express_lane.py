@@ -361,6 +361,12 @@ async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(mon
         await harness.tick_and_settle()
         await passes(old, "gpu-1")
         assert await redis_service.redis.get(gpu_anchor_holder_key("gpu-1")) == f"miner-a:{new}".encode()
+    if central and opted_in == []:
+        # the portal also leaves out a miner without nodes: it is back once the host is, here after 20 minutes
+        harness.lane._missing_since = {node: since - 1200 for node, since in harness.lane._missing_since.items()}
+        harness.portal_api.get_opted_in_miners.return_value = [Mock(miner_hotkey="miner-a")]
+        await harness.tick_and_settle()
+        assert await passes(new, "gpu-1")
 
 
 @pytest.mark.asyncio

@@ -36,7 +36,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
 from services.executor_rollout import RolloutWindow, rollout_grace_reason
 from services.miner_service import EXPRESS_LANE, MinerService
-from services.redis_service import EXPRESS_REDIS_SLOT, SCHEDULED_WINDOW_SECONDS
+from services.redis_service import EXPRESS_REDIS_SLOT, GPU_HOLDER_RELEASE_SECONDS
 from services.task.messages import CYCLE_END_READ_REASONS, RENTED_AFTER_START_REASONS, ExecutorImageMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 from services.task_service import JobResult
@@ -314,15 +314,16 @@ class ExpressLane:
         return await self._launch(chosen)
 
     async def _release_removed_nodes(self, snapshot: dict[str, list[PortalExecutor]]) -> None:
-        """A node its provider removed lets its GPUs go. For one window, since a check that was running at the removal
-        can still take them again. Only for miners routed through the central miner: of the others the portal lists new
+        """A node its provider removed lets its GPUs go. Repeated for as long as its hold could last: a check that was
+        running at the removal can take them again, and the portal names a miner that removed its only node as opted in
+        only once a node is back. Only for miners routed through the central miner: of the others the portal lists new
         nodes only, so a node missing there is not a removed one."""
         now = time.monotonic()
         listed = {(hotkey, e.id) for hotkey, executors in snapshot.items() for e in executors}
         self._missing_since = {
             node: since
             for node, since in {**dict.fromkeys(self._listed - listed, now), **self._missing_since}.items()
-            if node not in listed and now - since <= SCHEDULED_WINDOW_SECONDS
+            if node not in listed and now - since <= GPU_HOLDER_RELEASE_SECONDS
         }
         self._listed = listed
         central = self.subtensor_client.hotkeys_routed_via_central_miner
