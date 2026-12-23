@@ -534,7 +534,9 @@ class ContainerService:
                     # is still False and wrongly ding the miner's sysbox score.
                     request_log.info("Creating container", payload=str(payload))
                     # DAH-3436 (review): shared with the rental probe's create, see executor_create_exclusion
-                    async with self.redis_service.executor_create_exclusion(payload.executor_id, payload.pod_id):
+                    async with self.redis_service.executor_create_exclusion(
+                        payload.executor_id, payload.pod_id, is_filler=payload.workload_kind == WorkloadKind.FILLER
+                    ):
                         customer_creates.reached_create_container(payload)
                         result = await docker_service.create_container(
                             payload,
