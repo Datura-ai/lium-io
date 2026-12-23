@@ -7,6 +7,8 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from uuid import UUID
 
+AWS_S3_ENDPOINT = "s3.amazonaws.com"
+
 
 class StorageAction(StrEnum):
     BACKUP = "backup"
@@ -54,7 +56,7 @@ class RepositorySpec:
     password: str | None = field(default=None, repr=False)
     session_token: str | None = field(default=None, repr=False)
     region: str = "us-east-1"
-    endpoint: str = "s3.amazonaws.com"
+    endpoint: str = AWS_S3_ENDPOINT
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> RepositorySpec:
@@ -65,7 +67,7 @@ class RepositorySpec:
             password=_optional_nullable_string(value, "password"),
             session_token=_optional_nullable_string(value, "session_token"),
             region=_optional_string(value, "region", "us-east-1"),
-            endpoint=_optional_string(value, "endpoint", "s3.amazonaws.com"),
+            endpoint=_optional_string(value, "endpoint", AWS_S3_ENDPOINT),
         )
 
     def url_for_pod(self, pod_id: UUID) -> str:

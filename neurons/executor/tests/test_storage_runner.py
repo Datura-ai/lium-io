@@ -122,6 +122,22 @@ def test_legacy_s3_connection_override_is_ignored() -> None:
     assert "s3.connections=64" not in runner._restic_command("snapshots")
 
 
+@pytest.mark.parametrize(
+    "action, endpoint, no_lock",
+    [
+        ("restore", "https://s3.example.com", True),
+        ("backup", "https://s3.example.com", False),
+        ("restore", "s3.amazonaws.com", False),
+    ],
+)
+def test_only_a_restore_from_another_s3_store_runs_without_a_lock(action: str, endpoint: str, no_lock: bool) -> None:
+    payload = _operation_payload(action=action)
+    payload["repository"] = {**payload["repository"], "endpoint": endpoint}  # type: ignore[dict-item]
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), LocalWorkspace(Path("/workspace")))
+
+    assert ("--no-lock" in runner._restic_command(["snapshots"])) is no_lock
+
+
 def test_restore_requires_snapshot_id() -> None:
     payload = _operation_payload(action="restore")
     payload["snapshot_id"] = None

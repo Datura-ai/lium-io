@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import IO
 
 from storage.models import (
+    AWS_S3_ENDPOINT,
     OperationResultQuality,
     StorageAction,
     StorageEngine,
@@ -1056,9 +1057,14 @@ class ResticStorageRunner:
     def _restic_command(self, arguments: list[str]) -> list[str]:
         # Restic's native concurrency avoided the intermittent S3 transfer tails
         # observed when Lium forced 64 connections.
+        # a restore from another S3 store needs read access only; the backend runs one operation at a time on a repository
+        reads_only = (
+            self._operation.action is StorageAction.RESTORE and self._operation.repository.endpoint != AWS_S3_ENDPOINT
+        )
         return [
             self._restic_binary,
             "--no-cache",
+            *(["--no-lock"] if reads_only else []),
             *arguments,
         ]
 
