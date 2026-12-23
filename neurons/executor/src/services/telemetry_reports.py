@@ -91,7 +91,6 @@ async def run_telemetry_reports() -> None:
     last_outcome = None
     await asyncio.sleep(seconds_until_host_send_time(host_number, time.time()))
     while True:
-        started = time.monotonic()
         try:
             status = await send_report(origin)
             refused_in_a_row = refused_in_a_row + 1 if status in REFUSED_STATUSES else 0
@@ -101,4 +100,6 @@ async def run_telemetry_reports() -> None:
         if outcome != last_outcome:
             logger.info(f"Telemetry report {outcome}")
             last_outcome = outcome
-        await asyncio.sleep(max(0, report_interval(refused_in_a_row) - (time.monotonic() - started)))
+        # counted from the host's send time, not from this report, or every pass adds its own delay
+        back_off = report_interval(refused_in_a_row) - REPORT_INTERVAL_SECONDS
+        await asyncio.sleep(back_off + seconds_until_host_send_time(host_number, time.time()))

@@ -165,8 +165,8 @@ def test_loop_backs_off_while_refused_and_survives_errors(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(telemetry_reports.run_telemetry_reports())
 
-    # the first pause waits for the host's send time; an error is not an answer and keeps the last back-off
-    assert pauses == [7, 30, 60, 120, 120, 30]
+    # every pause ends at the host's send time; an error is not an answer and keeps the last back-off
+    assert pauses == [7, 7, 37, 97, 97, 7]
 
 
 @pytest.mark.parametrize("name, value", [("TELEMETRY_REPORTS_ENABLED", False), ("COMPUTE_REST_API_URL", "")])
