@@ -366,7 +366,23 @@ release_lock() {
     fi
 }
 
+# Port 22 is public: by default sshd drops logins at random once ten scanner connections are open, and keeps each 120 s.
+# A value the image sets itself, in sshd_config or sshd_config.d, stays. Neither option is allowed inside a Match block.
+limit_sshd_logins() {
+    [ -f "$SSHD_CONFIG" ] || return 0
+    for limit in "LoginGraceTime 30" "MaxStartups 60:30:200"; do
+        if grep -qsiE "^[[:space:]]*${limit%% *}[[:space:]=]" "$SSHD_CONFIG" "$SSHD_CONFIG.d"/*.conf; then continue; fi
+        match_line="$(grep -niE '^[[:space:]]*Match[[:space:]]' "$SSHD_CONFIG" | head -n 1 | cut -d: -f1)"
+        if [ -n "$match_line" ]; then
+            sed -i "${match_line}i $limit" "$SSHD_CONFIG" 2>/dev/null
+        else
+            printf '\n%s\n' "$limit" 2>/dev/null >> "$SSHD_CONFIG"
+        fi && CONFIG_CHANGED=1 || log "Could not set sshd $limit"
+    done
+}
+
 harden_sshd_config() {
+    limit_sshd_logins
     sshd_config="$SSHD_CONFIG"
     [ -f "$sshd_config" ] || return 0
     if grep -q '^# lium-hardened$' "$sshd_config" 2>/dev/null; then
@@ -381,12 +397,6 @@ harden_sshd_config() {
         log "Could not harden sshd config (read-only?); skipping"
         return 0
     fi
-    # Port 22 is public: by default sshd drops logins at random once ten scanner connections are open, and keeps each 120 s.
-    # First line of the file: neither option is allowed inside a Match block. A value the image sets itself stays.
-    for limit in "LoginGraceTime 30" "MaxStartups 60:30:200"; do
-        grep -qiE "^[[:space:]]*${limit%% *}[[:space:]=]" "$sshd_config" ||
-            sed -i "1i $limit" "$sshd_config" 2>/dev/null || log "Could not set sshd $limit"
-    done
     if ! printf '\n# lium-hardened\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\n' >> "$sshd_config" 2>/dev/null; then
         log "Could not append hardened sshd config; skipping"
         return 0
@@ -706,9 +716,11 @@ ensure_vulkan_egl_icd() {
     done
 }
 ensure_vulkan_egl_icd || true
-# an image that starts its own sshd (docker_service: image_manages_services) gets the ICD step and
+# an image that starts its own sshd (docker_service: image_manages_services) gets the ICD step, the login limits and
 # the watchdog: its start-up script starts sshd once and nothing brings it back (DAH-6042)
 if [ -n "${VULKAN_ICD_ONLY:-}" ]; then
+    limit_sshd_logins
+    reload_sshd_if_config_changed
     spawn_watchdog
     exit 0
 fi
