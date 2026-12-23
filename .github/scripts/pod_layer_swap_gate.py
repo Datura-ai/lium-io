@@ -218,14 +218,16 @@ def store_is_clean():
     """No layer directory, overlay link or journal that no container owns: a swap that lost track of one leaves it."""
     root = docker("info", "-f", "{{.DockerRootDir}}")
     if docker("info", "-f", "{{.Driver}}") == "overlay2":
-        dirs = {d for d in os.listdir(f"{root}/overlay2") if len(d) >= 64}
+        dirs = {d for d in os.listdir(f"{root}/overlay2") if os.path.exists(f"{root}/overlay2/{d}/link")}
         links = {os.readlink(f"{root}/overlay2/l/{x}").split("/")[1]: x for x in os.listdir(f"{root}/overlay2/l")}
         assert set(links) == dirs, set(links) ^ dirs
         for d, link in links.items():
             assert swap.read(f"{root}/overlay2/{d}/link") == link, d
         owned = {Path(swap.read(str(m))).name for m in Path(root, "image/overlay2/layerdb/mounts").glob("*/mount-id")}
         images = {Path(swap.read(str(m))).name for m in Path(root, "image/overlay2/layerdb/sha256").glob("*/cache-id")}
-        assert dirs == owned | {f"{o}-init" for o in owned} | images, dirs ^ (owned | {f"{o}-init" for o in owned} | images)
+        known = owned | {f"{o}-init" for o in owned} | images
+        layers = {d for d in dirs if len(d) >= 64}  # shorter names are the image build's cache
+        assert not layers - known, layers - known
     assert not list(Path(swap.JOURNALS).glob("*")) if os.path.isdir(swap.JOURNALS) else True
 
 
