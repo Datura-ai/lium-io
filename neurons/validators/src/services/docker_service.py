@@ -679,6 +679,7 @@ _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS = 30
 # chown and write probe) ends on the host by then: a wedged dockerd or FUSE mount must not hold a start, and with it
 # the pod's start lock, forever. The mount exec is the longest, a key derivation and a mount: seconds.
 _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS = 60
+_START_AFTER_MOUNT_LIMIT_SECONDS = _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS + 30
 _ENCRYPTED_VOLUME_IMAGE_LABEL = "lium.volume_encryption.enable"
 DOCKER_FILLER_VOLUME_LS_NAME_DRIVER_CMD = DOCKER_VOLUME_LS_NAME_DRIVER_CMD.replace(
     "volume ls",
@@ -4540,7 +4541,15 @@ def _shell_branch_when_gocryptfs_config_missing(allow_init: bool) -> str:
         # scrypt N=2^10, not the default 2^16 (0.44 s less per create). The passphrase is HKDF of
         # VOLUME_MASTER_SECRET, so N only slows guessing that secret (2^16 is 64x slower); a random
         # secret of 128 bits or more needs no stretching. A volume keeps the N it was made with.
-        return f'  gocryptfs -init {_LIUM_CIPHER_MOUNT} -scryptn 10 -passfile "$_pf"'
+        # In a subfolder, as -init refuses a folder that is not empty and the start command, already running, may have
+        # put files on the volume. gocryptfs.conf moves last: it marks the volume as initialised.
+        return (
+            f"  _i={_LIUM_CIPHER_MOUNT}/.lium-init\n"
+            '  mkdir "$_i"\n'
+            '  gocryptfs -init "$_i" -scryptn 10 -passfile "$_pf"\n'
+            f'  mv "$_i/gocryptfs.diriv" "$_i/gocryptfs.conf" {_LIUM_CIPHER_MOUNT}/\n'
+            '  rmdir "$_i"'
+        )
     return (
         f'  echo "gocryptfs.conf missing under {_LIUM_CIPHER_MOUNT};'
         ' refusing to re-initialise an existing rental volume" >&2\n'
@@ -4555,6 +4564,29 @@ def _gocryptfs_mount_listed(plaintext_path: str, mounts_file: str = "/proc/mount
         f"awk -v target={shlex.quote(plaintext_path)} -v source={_LIUM_CIPHER_MOUNT} "
         "'$1 == source && $2 == target && $3 == \"fuse.gocryptfs\" {found=1} END {exit !found}' "
         f"{shlex.quote(mounts_file)}"
+    )
+
+
+def _start_after_mount(plaintext_path: str, start: str, mounts_file: str = "/proc/mounts") -> tuple[str, ...]:
+    """Entrypoint prefix for a start command stored on the pod's encrypted volume, () when ``start`` names no file there.
+
+    The volume is mounted after the container starts. Without the wait such a command exits first, and the mount
+    then meets a container Docker restarted. A named path the image itself has starts at once: the mount hides it.
+    Bounded, so a restart nobody remounts still runs its command.
+    """
+    named = set(re.findall(rf"(?<![\w./-]){re.escape(plaintext_path.rstrip('/'))}/[\w./+@-]*\w", start))
+    if not named:
+        return ()
+    in_image = " || ".join(f"[ -e {shlex.quote(path)} ]" for path in sorted(named))
+    return (
+        "sh",
+        "-c",
+        f"i=0; until {in_image} || {_gocryptfs_mount_listed(plaintext_path, mounts_file)} "
+        # whole seconds: some images' sleep refuses 0.2
+        f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]; do i=$((i + 1)); sleep 1; done; "
+        # the working directory may be on the volume: enter it again, now mounted
+        'cd "$PWD"; exec "$@"',
+        "sh",
     )
 
 
@@ -14025,6 +14057,16 @@ class DockerService:
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
+                # shortcut: a pod with a variable `sh` cannot hold (`discovery.type`) starts as before, since dash would
+                # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
+                if use_encrypted_volume and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in run_spec.environment):
+                    start = " ".join((run_spec.entrypoint or "", *run_spec.command))
+                    if wait := _start_after_mount(local_volume_path, start):
+                        current_step = "encrypted_volume_image_inspect"
+                        entrypoint = (run_spec.entrypoint,) if run_spec.entrypoint else (
+                            await docker_client.image_default_command(image=payload.docker_image)
+                        )[0]
+                        run_spec.entrypoint = (*wait, *entrypoint)
 
                 logger.info(
                     _m(

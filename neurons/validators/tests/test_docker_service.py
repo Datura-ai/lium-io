@@ -9746,6 +9746,116 @@ async def test_create_container_encrypted_local_volume_docker_run_flags(
     assert result.volume_encryption_status == VolumeEncryptionStatus.ENABLED
 
 
+@pytest.mark.parametrize("on_volume", [True, False])
+def test_a_start_command_on_the_encrypted_volume_waits_for_the_mount(tmp_path, on_volume):
+    volume, mounts = tmp_path / "root", tmp_path / "mounts"
+    volume.mkdir()
+    mounts.write_text("")
+    script = volume / "launch.sh"
+    if not on_volume:  # the image ships it: the mount would hide it, so it starts at once
+        script.write_text("echo started")
+    argv = ["sh", str(script)]
+    wait = docker_service_module._start_after_mount(str(volume), " ".join(argv), str(mounts))
+    started = subprocess.Popen([*wait, *argv], stdout=subprocess.PIPE, text=True)
+    if on_volume:
+        with pytest.raises(subprocess.TimeoutExpired):
+            started.wait(timeout=0.5)
+        script.write_text("echo started")
+        mounts.write_text(f"{_LIUM_CIPHER_MOUNT} {volume} fuse.gocryptfs rw 0 0\n")
+    assert started.communicate(timeout=10)[0] == "started\n"
+
+
+def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path):
+    slept = tmp_path / "slept"
+    sleep = tmp_path / "sleep"  # takes whole seconds only, as in some images
+    sleep.write_text(f'#!/bin/sh\ncase "$1" in *[!0-9]*) exit 1 ;; esac\necho "$1" >> {slept}\n')
+    sleep.chmod(0o755)
+    wait = docker_service_module._start_after_mount("/no-volume", "sh /no-volume/launch.sh", "/dev/null")
+
+    started = subprocess.run(
+        [*wait, "echo", "started"],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert started.stdout == "started\n"
+    assert sum(map(int, slept.read_text().split())) == 90
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error"),
+    [
+        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None),
+        ("/root/app/launch.sh", "bash", {}, ("bash",), None),
+        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None, None),
+        ("bash /opt/launch.sh", None, {}, None, None),
+        ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed")),
+    ],
+)
+async def test_create_container_holds_only_a_start_command_on_the_encrypted_volume(
+    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error
+):
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
+    monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
+    client = docker_service.rental_docker_client_factory.client
+    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)), side_effect=inspect_error)
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/dlph:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=2,
+        storage_limit_gb=1,
+        is_sysbox=True,
+        enable_volume_encryption=True,
+        custom_options=CustomOptions(
+            startup_commands=startup_commands, entrypoint=entrypoint, environment=environment
+        ),
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    if inspect_error:  # its own step: under the step before it, the node was blamed for its GPU settings
+        assert result.failure_step == "encrypted_volume_image_inspect"
+        return
+    run_spec = client.run_specs[-1]
+    assert run_spec.command == tuple(startup_commands.split())
+    if wrapped is None:
+        assert run_spec.entrypoint == entrypoint
+    else:
+        assert run_spec.entrypoint[:2] == ("sh", "-c")
+        assert run_spec.entrypoint[3:] == ("sh", *wrapped)
+
+
 @pytest.mark.asyncio
 async def test_create_container_uses_plain_volume_when_encrypted_label_missing(
     docker_service,
@@ -10779,6 +10889,7 @@ def _run_gocryptfs_setup_script_in_sandbox(script: str) -> tuple[int, str, str]:
     with open(gocryptfs_stub, "w") as handle:
         handle.write(
             "#!/bin/sh\n"
+            '[ "$1" != "-init" ] || touch "$2/gocryptfs.diriv" "$2/gocryptfs.conf" || exit 1\n'
             'for arg in "$@"; do\n'
             '  [ "$arg" = "-passfile" ] && exit 0\n'
             "done\n"
@@ -12373,7 +12484,33 @@ def test_gocryptfs_script_still_initialises_at_create_time():
         passfile_path="/tmp/pf",
     )
 
-    assert "gocryptfs -init /lium-cipher -scryptn 10 " in script
+    assert 'gocryptfs -init "$_i" -scryptn 10 ' in script
+
+
+def test_a_new_volume_is_initialised_beside_files_the_start_command_already_wrote(tmp_path):
+    # -init on the volume itself failed the create: "Invalid cipherdir: directory /lium-cipher not empty"
+    volume, bin_dir = tmp_path / "cipher", tmp_path / "bin"
+    volume.mkdir()
+    bin_dir.mkdir()
+    (volume / "engine").write_text("the start command's")
+    gocryptfs = bin_dir / "gocryptfs"  # as the real -init: only an empty folder, and both files into it
+    gocryptfs.write_text(
+        '#!/bin/sh\n[ -z "$(ls -A "$2")" ] || { echo "Invalid cipherdir: directory $2 not empty" >&2; exit 6; }\n'
+        'touch "$2/gocryptfs.diriv" "$2/gocryptfs.conf"\n'
+    )
+    gocryptfs.chmod(0o755)
+    init = docker_service_module._shell_branch_when_gocryptfs_config_missing(allow_init=True)
+
+    result = subprocess.run(
+        ["sh", "-ec", init.replace("/lium-cipher", str(volume))],
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "_pf": "/dev/null"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert sorted(os.listdir(volume)) == ["engine", "gocryptfs.conf", "gocryptfs.diriv"]
 
 
 def test_gocryptfs_mount_keeps_the_page_cache_on_open():
