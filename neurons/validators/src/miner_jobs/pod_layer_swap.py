@@ -405,6 +405,10 @@ class LayerSwap:
 
     def commit(self):
         """B is the pod from here on. What is left of the cleanup does not fail the recreate: the next process ends it."""
+        if not self.journal or self.journal["decision"] == "DELETING":
+            raise Refused("nothing_to_commit")
+        if self.holder() != "b":
+            raise Refused("not_exchanged")
         self.save(decision="COMMITTED")
         try:
             self._finish()
