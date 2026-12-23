@@ -20,6 +20,7 @@ from ..pipeline import CheckResult, Context, MemoryHealthRead
 from .banned_provider import has_live_rental
 from .gpu_fault_probe import OUTPUT_TAIL_CHARS, _cap, _parse_report, probe_source
 from .post_rental_gpu_recheck import RecheckMarker, record_marker
+from .rental_owner import rental_of_this_node
 
 logger = logging.getLogger(__name__)
 
@@ -478,14 +479,17 @@ class GpuMemoryHealthCheck:
                 failure_message = Msg.FAILED if status == "flagged" else Msg.RESET_REQUIRED_FAILED
                 rented = has_live_rental(ctx)
                 # ResultHandler sends this reset only when the cycle fails. The backend then sets the node inactive, which
-                # stops a live rental's billing, so under a rental it is withheld while a listed card still works: the
-                # renter keeps the rental and pays for it. what["flags"] is display-capped, so
+                # stops a live rental's billing, so under a rental it is withheld while a card a renter holds still
+                # works: the renter keeps the rental and pays for it. what["flags"] is display-capped, so
                 # this reads the report's full flags; "None" is a flag naming no card
                 full = report.get("flags") if status == "flagged" and isinstance(report.get("flags"), list) else []
                 named = {m.group(1) if (m := _FLAG_UUID.match(str(f))) else "None" for f in full}
                 broken = named | set(failing) | set(card_fault_uuids(report) or [])
                 listed = {g.get("uuid") for g in (report.get("nvml") or {}).get("gpus") or [] if isinstance(g, dict)}
                 working = set() if "None" in broken else listed - {None} - broken
+                held = [pod.gpu_uuids for pod in rental_of_this_node(ctx).pods] if rented else []
+                if all(held):  # an older backend names no cards: then any listed card counts
+                    working &= {uuid for uuids in held for uuid in uuids}
                 if rented and working:
                     what["working_cards"] = len(working)
                 event = render_message(failure_message, ctx=ctx, check_id=self.check_id, what=what)

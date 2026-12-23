@@ -1028,6 +1028,27 @@ async def test_reports_carry_the_observation_time_and_a_retried_recovery_keeps_i
 
 
 @pytest.mark.asyncio
+async def test_a_restart_during_the_recovery_post_keeps_the_recovery_time(context_factory):
+    times = [f"2026-11-02T10:{minute}:00+00:00" for minute in ("00", "05", "10")]
+    services = _services()
+    report = services.backend.report_rented_gpu_drop
+    clock = _at(*times)
+    try:
+        await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS[:7], count=7))
+        report.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS))
+        report.side_effect = None
+        _restart_validator()
+        await RentedGpuDropCheck().run(_ctx(context_factory, services, listed=UUIDS))
+    finally:
+        clock.stop()
+
+    last = report.await_args_list[-1].kwargs
+    assert (last["state"], last["observed_at"]) == ("recovered", times[1])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("answer", [None, RentedGpuDropResponse(recorded=False, delivery="notify_failed")])
 async def test_a_fault_never_recorded_is_delivered_before_the_recovery(context_factory, answer):
     # lio#2765 review: the card healed before the next faulty cycle, and a lone recovery credits nothing

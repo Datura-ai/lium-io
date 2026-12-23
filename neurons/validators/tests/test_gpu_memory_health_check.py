@@ -167,7 +167,7 @@ def _flags8(faulty) -> list[str]:
     ]
 
 
-def _live_rental() -> RentedExecutorsResponse:
+def _live_rental(gpu_uuids: list[str] | None = None) -> RentedExecutorsResponse:
     executor = default_executor()
     return RentedExecutorsResponse(
         executors={
@@ -175,7 +175,7 @@ def _live_rental() -> RentedExecutorsResponse:
                 miner_hotkey="miner-hotkey",
                 executor_ip_address=executor.address,
                 executor_ip_port=str(executor.port),
-                pods=[RentedPod(pod_id="pod-1", container_name="pod_p1")],
+                pods=[RentedPod(pod_id="pod-1", container_name="pod_p1", gpu_uuids=gpu_uuids)],
             )
         },
         banned_guids=[],
@@ -371,6 +371,19 @@ async def test_under_a_live_rental_a_reset_required_card_beside_a_working_one_se
 
     assert (result.passed, result.fatal) == (False, False)
     assert result.updates == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held, reset", [(["GPU-4"], True), (["GPU-0", "GPU-4"], False), (None, False)])
+async def test_a_free_working_card_does_not_withhold_the_reset_of_a_rental_whose_cards_all_failed(
+    context_factory, held, reset
+):
+    nvml = {"available": True, "gpus": [{"index": 0, "uuid": "GPU-0"}, {"index": 4, "uuid": "GPU-4"}]}
+    runner = FakeRunner(_report("flagged", flags=["gpu 4 (GPU-4): row remap failed"], nvml=nvml))
+
+    result = await GpuMemoryHealthCheck().run(make_ctx(context_factory, runner, rented_data=_live_rental(held)))
+
+    assert result.updates == ({"clear_verified_job_info": True} if reset else {})
 
 
 @pytest.mark.asyncio

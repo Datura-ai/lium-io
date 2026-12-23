@@ -860,11 +860,15 @@ class RentedGpuDropCheck:
             recovering=True,
             observed_at=(mark.recovering and mark.observed_at) or now_iso,
         )
+        if changed or owed != mark:
+            # before the posts: a restart during them must not move the recovery to a later cycle
+            await self._save(ctx, pod.pod_id, owed, redis_ok)
+        saved = owed
         owed, answer = await self._deliver(ctx, pod, owed, rented_total, nvml_count)
         done = answer is not None and answer.delivery in _NO_RETRY_DELIVERIES
         if done:
             await self._forget(ctx, pod.pod_id, mark)
-        elif changed or owed != mark:
+        elif owed != saved:
             await self._save(ctx, pod.pod_id, owed, redis_ok)
         return {
             "pod_id": pod.pod_id,
