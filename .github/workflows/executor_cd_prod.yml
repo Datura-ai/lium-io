@@ -99,8 +99,7 @@ jobs:
   # the section appended once, a section that is not the generated one (a moved tag, a stale digest next
   # to the current hash, a doubled heading) is replaced, a missing release is created with generated
   # notes plus the section. The script is
-  # neurons/executor/dstacktee/scripts/release_notes_update.sh; the validator's
-  # tests/test_tdx_compose_hash_whitelist.py runs it against a stubbed `gh` for each of those cases.
+  # neurons/executor/dstacktee/scripts/release_notes_update.sh.
   release-notes:
     name: "Release notes: CVM attestation section"
     needs: deploy

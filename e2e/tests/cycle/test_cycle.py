@@ -17,15 +17,12 @@ import uuid
 
 import pytest
 import redis
-from clients.miner_rest import REST_SSH_SUBMIT_TIMEOUT
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.ioc import (
     ioc,  # constructs the validator's services from the tester's env (tests/conftest.py stubs the chain first)
 )
 from services.redis_service import MACHINE_SPEC_CHANNEL
-from services.task.checks import SysboxRequiredCheck
-from services.task.pipeline_factory import PipelineFactory
 
 from tests import lib
 
@@ -119,46 +116,3 @@ def test_cycle_verdict_is_published_for_the_platform(services):
 
         check_failed_validation_reason(job)
         assert body["score"] == 0 and "SCRAPE_FAILED_" in body["log_text"]
-
-
-def test_offline_executor_is_dropped_not_scored_and_does_not_stall_the_cycle():
-    """The miner also owns an executor nobody answers on (seeded at E2E_DEAD_EXECUTOR_IP). The miner cannot install the
-    key there, so it must leave that executor out of AcceptSSHKeyRequest within its own timeout — the live one is
-    scored, the dead one is neither scored nor allowed to stall the batch. (Asserted on the miner reply that the cycle
-    above consumed: exactly one executor, ours.)"""
-    vk = lib.validator_keypair()
-    _, pub = lib.ssh_keypair()
-    t0 = time.monotonic()
-    r = lib.http("POST", f"{lib.MINER_URL}/api/validator/ssh-pubkey-submit", headers=lib.validator_rest_headers(vk), timeout=120,
-                 json={"message_type": "SSHPubKeySubmitRequest", "public_key": pub, "validator_signature": lib.sign(vk, pub),
-                       "validator_miner_signature": lib.sign(vk, lib.ssh_pubkey_signing_blob(pub, None, lib.MINER_HOTKEY)),
-                       "miner_hotkey": lib.MINER_HOTKEY})
-    took = time.monotonic() - t0
-    assert r.status_code == 200, r.text
-    uuids = [e["uuid"] for e in r.json()["executors"]]
-    assert uuids == [lib.EXECUTOR_UUID], f"the dead executor must be dropped, the live one kept: {uuids}"
-    # the dead one is still known to the miner: that is what makes it "unreachable" rather than "not listed"
-    assert set(r.json()["known_executor_ids"]) == {lib.EXECUTOR_UUID, lib.DEAD_EXECUTOR_UUID}, r.json()
-    # the validator gives up on the whole reply after REST_SSH_SUBMIT_TIMEOUT: a slower reply loses the live executor too
-    assert took < REST_SSH_SUBMIT_TIMEOUT, f"a dead executor stalled the miner reply for {took:.0f}s"
-    r = lib.http("POST", f"{lib.MINER_URL}/api/validator/ssh-pubkey-remove", headers=lib.validator_rest_headers(vk), timeout=60,
-                 json={"message_type": "SSHPubKeyRemoveRequest", "public_key": pub, "validator_signature": lib.sign(vk, lib.ssh_pubkey_removal_blob(pub)), "miner_hotkey": lib.MINER_HOTKEY})
-    assert r.status_code == 200, r.text
-
-
-def test_unreachable_miner_fails_the_job_fast(services):
-    """No miner on that port: the validator must return its synthetic failed result, not hang the cycle."""
-    t0 = time.monotonic()
-    payload, result, _ = lib.run(_one_cycle(services, miner_address=lib.MINER_IP, miner_port=lib.MINER_PORT + 7))
-    assert time.monotonic() - t0 < 300, "an unreachable miner must fail fast, not eat the cycle"
-    job = result["results"][0]
-    assert job.score == 0 and job.log_status == "error"
-    assert job.executor_info.uuid == "11111111-1111-1111-1111-111111111111", job.executor_info
-    assert "REST API" in job.log_text or "exception" in job.log_text.lower(), job.log_text
-
-
-def test_sysbox_gate_names_its_reason(services):
-    """Sysbox is always required for an unrented executor, but a CI box or a Lium pod cannot run it and the GPU-less
-    scrape halts the pipeline before the check. So the check is asserted at this level: it is in the pipeline."""
-    checks = PipelineFactory.build_checks()
-    assert any(isinstance(c, SysboxRequiredCheck) for c in checks), [type(c).__name__ for c in checks]

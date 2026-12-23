@@ -1,12 +1,6 @@
 from __future__ import annotations
 
-import ast
-import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock
 
 import redis.exceptions
@@ -44,92 +38,9 @@ def scoring_rates(
     )
 
 
-def _definition_name(node: ast.stmt) -> str:
-    if isinstance(node, ast.FunctionDef | ast.ClassDef):
-        return node.name
-    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-        return node.targets[0].id
-    return ""
-
-
-@lru_cache(maxsize=2)
-def _parse_scrape_source(source: str) -> ast.Module:
-    return ast.parse(source)
-
-
-def build_scrape_namespace(
-    source_path: Path, helper_names: set[str], seed_namespace: dict[str, Any]
-) -> dict[str, Any]:
-    # the named top-level definitions of a standalone script, executed in a namespace of their own
-    tree = _parse_scrape_source(source_path.read_text())
-    kept_definitions = [node for node in tree.body if _definition_name(node) in helper_names]
-    assert {_definition_name(node) for node in kept_definitions} == helper_names, (
-        f"{source_path.name} no longer defines all of {sorted(helper_names)} at module level"
-    )
-
-    namespace = dict(seed_namespace)
-    kept_module = ast.Module(body=kept_definitions, type_ignores=[])
-    exec(compile(kept_module, source_path.stem, "exec"), namespace)
-    return namespace
-
-
-def dict_literal_keys(module: ast.Module, dict_name: str) -> list[str]:
-    """Keys of the single dict literal assigned to `dict_name`, in source order."""
-    for node in ast.walk(module):
-        if (
-            isinstance(node, ast.Assign)
-            and getattr(node.targets[0], "id", "") == dict_name
-            and isinstance(node.value, ast.Dict)
-        ):
-            return [key.value for key in node.value.keys]
-    raise AssertionError(f"{dict_name} dict literal not found")
-
-
 # Every Fernet token is base64url of a 0x80 version byte, so all of them start with "gAAAAA" —
 # and MachineSpecScrapeCheck only tries to decrypt the stdout lines shaped like that.
 FERNET_TOKEN = "gAAAAABscrape-payload"
-
-
-@dataclass(frozen=True)
-class SFTPPutCall:
-    local_path: str
-    remote_path: str
-    recurse: bool
-
-
-class DummySFTPClient:
-    """Mock SFTP client that simulates file upload."""
-
-    def __init__(self, *, should_raise: bool = False, error_message: str = ""):
-        self.should_raise = should_raise
-        self.error_message = error_message
-        self.put_called_with: SFTPPutCall | None = None
-        self.put_call_count = 0
-
-    async def put(self, local_path: str, remote_path: str, recurse: bool = False) -> None:
-        self.put_call_count += 1
-        self.put_called_with = SFTPPutCall(local_path, remote_path, recurse)
-        if self.should_raise:
-            raise RuntimeError(self.error_message)
-
-
-class DummySSHClient:
-    """Mock SSH client that provides SFTP access."""
-
-    def __init__(self, *, sftp_should_raise: bool = False, sftp_error: str = ""):
-        self.sftp_client = DummySFTPClient(
-            should_raise=sftp_should_raise,
-            error_message=sftp_error,
-        )
-
-    def start_sftp_client(self):
-        return self
-
-    async def __aenter__(self):
-        return self.sftp_client
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        pass
 
 
 class DummyScoreCalc:
@@ -448,12 +359,6 @@ def extract_incentive_section(log_text: str) -> str:
     return log_text.split("Incentive Scores Calculation Logs:")[1]
 
 
-def count_incentive_log_entries(log_text: str) -> int:
-    """Count incentive log entries by counting 'executor_id:' occurrences."""
-    section = extract_incentive_section(log_text)
-    return section.count("executor_id:")
-
-
 # Rental price incentive log (rental_price.py lines 146-165): message + extra keys
 RENTAL_PRICE_INCENTIVE_LOG_MESSAGE = (
     "Rental price incentive for executor is calculated successfully. "
@@ -489,22 +394,3 @@ def assert_rental_price_incentive_log_full_content(full_log_text: str) -> None:
         RENTAL_PRICE_INCENTIVE_LOG_MESSAGE in full_log_text
     ), f"Expected rental price incentive message not found in full_log_text"
     assert_log_contains_keys(full_log_text, RENTAL_PRICE_INCENTIVE_EXTRA_KEYS)
-
-
-def shared_pod_start_stop_lock(locks: dict[str, asyncio.Lock]):
-    """RedisService.pod_start_stop_lock for a Mock Redis service: one lock per slot across every DockerService given
-    this function, as the validator and the connector share Redis."""
-
-    @asynccontextmanager
-    async def pod_start_stop_lock(slot: str):
-        async with locks.setdefault(slot, asyncio.Lock()):
-            yield True
-
-    return pod_start_stop_lock
-
-
-@asynccontextmanager
-async def no_host_start_lock(*args):
-    """DockerService._hold_pod_start_host_lock for doubles that model no host shell: the host lock is tested on its
-    own with a real shell (test_docker_service: the fenced stop and its hold command)."""
-    yield

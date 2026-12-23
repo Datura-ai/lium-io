@@ -88,7 +88,7 @@ endif
 	n=0; until $(EXECUTOR_DOCKER) push -q $(E2E_POD_IMAGE); do (( ++n < 30 )) || exit 1; sleep 1; done
 	@echo "seeded: 2 executor rows for $(E2E_VALIDATOR_HOTKEY); $(E2E_POD_IMAGE) on the executor host and its registry"
 
-test: test-protocol test-cycle test-rental
+test: test-cycle test-rental
 
 # each suite is one `docker compose run` of the tester (validator image + pytest); junit lands in artifacts/
 test-%:

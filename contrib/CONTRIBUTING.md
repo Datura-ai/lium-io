@@ -216,7 +216,7 @@ Thank you for considering contributing to Bittensor! Any help is greatly appreci
 
 ## Running the Tests
 
-Python 3.11 and [pdm](https://pdm-project.org). Each service is its own pdm project; the validator suite is the large one (about three minutes, SQLite — no Postgres needed). From the repository root, each service in its own subshell so the block runs top to bottom:
+Python 3.11 and [pdm](https://pdm-project.org). Each service is its own pdm project; the validator suite uses SQLite, no Postgres needed. From the repository root, each service in its own subshell so the block runs top to bottom:
 
 ```bash
 (cd neurons/validators && pdm install && \

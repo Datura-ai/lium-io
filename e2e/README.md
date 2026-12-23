@@ -35,16 +35,16 @@ Needs Docker with compose v2 (`additional_contexts: … service:validator` → v
 
 ```sh
 cd e2e
-make e2e          # build, up (+seed), the three suites, down
+make e2e          # build, up (+seed), the two suites, down
 make e2e-full     # the merge gate exactly as CI runs it (gate.sh, below)
-make build up     # keep the stack for test-writing; `make test-protocol` etc.; `make logs`; `make down`
+make build up     # keep the stack for test-writing; `make test-cycle` etc.; `make logs`; `make down`
 E2E_GPU=1 make e2e-full   # on a GPU host: the executor uses this machine's dockerd + GPUs (docker-compose.gpu.yml)
 ```
 
 `E2E_GPU` comes from the environment (`E2E_GPU=1 make …`, not a line in `stack.env`: a value there would override the
 caller's). On a GPU host the executor shares the host network, so its sshd cannot take :22 (a Lium pod's own sshd
 holds it); it listens on `E2E_EXECUTOR_SSH_PORT` (2222) the same way the CPU path does — the compose `command:`
-configures sshd's `Port` from `SSH_PORT`, and `tests/protocol` checks the SSH banner on the advertised port every run.
+configures sshd's `Port` from `SSH_PORT`.
 With host networking the executor's :8001 and sshd :2222 bind on every interface of the box, the hotkeys it trusts are
 the public test-vector keys from `stack.env` and the container holds the host's docker socket — run `E2E_GPU=1` only
 where those two ports are not reachable from outside (a Lium pod, a firewalled dev box), never on a provider's
@@ -91,18 +91,6 @@ posts `summary.md` as one sticky PR comment. A new suite = `tests/<name>/` + not
 
 ## What the suites prove
 
-**`tests/protocol`** — the wire contract, accepted for the right keys and refused for everything else:
-executor `/version`; the miner lists both seeded executors for the validator's signed `POST /executors` and refuses a
-stranger's signature under the validator's hotkey (401); the four REST headers (`AuthenticationPayload`) are
-accepted, the miner installs the key on the executor and the key opens it over SSH, `ssh-pubkey-remove` closes it
-again; a stranger's signature → 401, an unregistered validator → 403, a stale or future timestamp → 401, headers
-naming another miner → 403; on the executor, the miner+validator double signature is accepted
-(`/upload_ssh_key` → SSH coordinates → SSH works → `/remove_ssh_key`), a spoofed validator signature → 401, a spoofed
-miner signature → 401/403, a substituted public key (#744) → 400/401. The stack's executor enforces the miner binding
-(`REQUIRE_MINER_BOUND_SSH_KEY=true`, `executor/e2e.env`), so every suite proves the validator and the miner send it: a
-key bound to the pool hotkey (`E2E_POOL_HOTKEY`) is accepted, one bound to another miner, one without a binding and a
-binding a stranger signed → 403. A fresh dated nonce is accepted; a stale one, a stripped one and a swapped one → 401.
-
 **`tests/cycle`** — `MinerService.request_job_to_miner` (the REST path `lium mine` providers are on):
 the pyarmor+PyInstaller scrape build, key install through the miner, SSH, scrape upload + run, the check pipeline,
 a `JobResult` for OUR executor (not the synthetic `1111…` failure), with the deterministic verdict for the host — on
@@ -110,28 +98,14 @@ a GPU-less runner the scrape runs and fails on the executor (its stderr comes ba
 halts with **`SCRAPE_FAILED_ON_HOST`**, score 0, "GPU unverified" (a provider whose driver is gone gets exactly this today;
 known verdicts below); with `E2E_GPU=1` the suite expects `gpu_count ≥ 1` and a model (not yet observed — see above). Then
 `publish_machine_specs` → the `MACHINE_SPEC_CHANNEL` message the connector relays to the platform, with the fields
-the platform reads (`executor_uuid`, `score`, `log_text`, `incentive_reasons`, …). Failure paths: the seeded
-offline executor is dropped by the miner within its timeout and never scored while the live one is; an unreachable
-miner yields the synthetic failed result in seconds, not a hung cycle; `SysboxRequiredCheck` is in the pipeline
-and its refusal is `SYSBOX_REQUIRED_MISSING` (the requirement is always on; neither a CI box nor a Lium pod can run
-sysbox, and on a GPU-less runner the scrape halts the pipeline before the check, so bare metal is the only place the
-AVAILABLE verdict can be observed).
+the platform reads (`executor_uuid`, `score`, `log_text`, `incentive_reasons`, …). The seeded offline
+executor is in the miner's list too: only the live one may come back.
 
 **`tests/rental`** — `ContainerService.handle_container`: `ContainerCreateRequest` for the executor → a container from
 `pod/Dockerfile` (ubuntu + openssh-server; `seed` loads it onto the executor's dockerd) with the renter's key,
 `ContainerCreated` with the port map; the renter's key opens the pod on the executor's address (what `lium exec`
 does); no `/dev/nvidia0` inside on a GPU-less host (with `E2E_GPU=1` the suite expects `nvidia-smi -L` to list GPUs — not yet observed);
-`ContainerDeleteRequest` → `ContainerDeleted` and the port is closed. A create for an executor the miner does not own
-→ `FailedContainerRequest`, fast. A delayed duplicate of a create the platform has not recorded yet → `RentingInProgress`,
-and the first pod keeps its container; a re-sent create that meets its own leftover `pod_<id>` replaces it and runs; a
-customer create on a node running a `filler_*` container removes the filler and starts the pod.
-
-Also, each in its own file beside the suite's main one: the executor's public `GET /miner-identity` names the
-configured miner hotkey and echoes a hex nonce (422 without one), and `GET /update-status` answers 200 without a
-signature (`tests/protocol/test_executor_public_routes.py`); with `UNREACHABLE_EXECUTOR_REPORT_ENABLED` on, the seeded
-offline executor gets its own `EXECUTOR_UNREACHABLE_BY_MINER` result at score 0 (`tests/cycle/test_cycle_unreachable_executor.py`);
-a pod whose image defaults to a bare shell (`CMD ["/bin/bash"]`) stays up and opens to the renter, and the cycle's rented
-pod SSH probe reads a banner from a live pod and none once its container is stopped (`tests/rental/test_rental_pod_runtime.py`).
+`ContainerDeleteRequest` → `ContainerDeleted` and the port is closed.
 
 ## Known verdicts the suite pins
 
