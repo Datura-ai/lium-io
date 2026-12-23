@@ -46,7 +46,7 @@ for d in $(seq 1 20); do mkdir many/$d; for f in $(seq 1 50); do echo $d-$f > ma
 head -c 20000000 /dev/urandom > big; ln big hard; ln -s big soft; mkfifo pipe
 echo 'echo suid' > suid; chown 1000:1000 many/1 suid; chmod 4755 suid
 cp /bin/cat capable; setcap cap_net_raw+ep capable
-echo acl > acl; setfacl -m u:1234:r acl
+echo acl > acl; setfacl -m u:1234:r acl || true  # not on every kernel under Sysbox
 rm /usr/share/gate/deleted; echo renter > /usr/share/gate/changed; mkdir /usr/share/gate/new
 """
 MANIFEST = r"""set -e
@@ -96,6 +96,8 @@ class Session:
 
 
 class Pod:
+    noted = False
+
     def __init__(self, runtime="sysbox-runc", image=IMAGE, args=(), quota=None):
         self.id = str(uuid.uuid4())
         self.name = f"gate_{self.id[:8]}"
@@ -121,8 +123,15 @@ class Pod:
         docker("update", "--restart=unless-stopped", self.name)
         docker("start", self.name)
         self.sh(FILL)
+        filled = self.sh(MANIFEST)
+        # a recreate must cost no more than a stop and a start do: Sysbox changes every owner on both
+        docker("restart", "-t", "2", self.name)
         self.manifest = self.sh(MANIFEST)
-        assert "cap_net_raw" in self.manifest and "4755" in self.manifest
+        assert " 4755 1000 1000 " in self.manifest, self.manifest[-3000:]
+        lost = sorted(set(filled.splitlines()) - set(self.manifest.splitlines()))
+        if lost and not Pod.noted:
+            print("    a plain restart alone already loses:", *lost, sep="\n      ", flush=True)
+            Pod.noted = True
         os.sync()
         return self
 

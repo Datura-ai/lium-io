@@ -20,7 +20,7 @@ cloud-localds seed.iso user-data
 sudo qemu-system-x86_64 -enable-kvm -cpu host -smp "$(nproc)" -m 8G -display none -serial file:serial.log -daemonize \
     -pidfile qemu.pid -netdev user,id=net,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=net \
     -drive file=root.qcow2,if=virtio -drive file=data.qcow2,if=virtio -drive file=seed.iso,if=virtio,format=raw,readonly=on
-trap 'sudo kill "$(sudo cat "$work/qemu.pid")"; tail -n 30 "$work/serial.log"' EXIT
+trap 'sudo kill "$(sudo cat "$work/qemu.pid")"; sudo tail -n 30 "$work/serial.log"' EXIT
 options=(-i key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5
          -o ServerAliveInterval=5 -o ServerAliveCountMax=6)
 vm() { ssh "${options[@]}" -p 2222 root@127.0.0.1 "$@"; }
