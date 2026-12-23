@@ -131,6 +131,7 @@ class Pod:
         devices = [{"Driver": "nvidia", "DeviceIDs": gpus.split(","), "Capabilities": [["gpu"]]}] if gpus else None
         return {"Image": self.image, "Cmd": ["sleep", "infinity"], "Env": [f"ROUND={self.round}"],
                 "Labels": {swap.TOKEN_LABEL: f"{self.id}-{self.round}"},
+                "ExposedPorts": {port: {} for port in host.get("PortBindings", ())},  # Docker 26 needs both
                 "HostConfig": {**self.host, "DeviceRequests": devices, **host}}
 
     def up(self):
