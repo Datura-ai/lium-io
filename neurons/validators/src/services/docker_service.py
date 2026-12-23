@@ -14075,8 +14075,9 @@ class DockerService:
                 try:
                     # DAH-4663 (review): inside the failed-create cleanup, so a GPU it cannot reset refuses the create
                     # without leaving its new volume or build artifacts behind
-                    current_step = "gpu_clock_reset"
-                    await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
+                    if not beside_fillers:  # the probe shares its GPUs with a running PEARL, whose clock lock stays
+                        current_step = "gpu_clock_reset"
+                        await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
                     current_step = "gpu_clock_cap"
                     await self._lock_clocks_of_uncapped_filler_gpus(ssh_client, payload)
                     current_step = "docker_run"

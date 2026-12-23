@@ -23,7 +23,7 @@ import logging
 import secrets
 import shlex
 import time
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -498,20 +498,29 @@ async def lock_filler_gpu_clocks(
 
 
 async def relock_filler_gpu(runner: SSHCommandRunner, redis: RedisService, uuid: str, raw_record: str | bytes) -> None:
-    """Set a filler's recorded lock again: a host reboot drops it and docker restarts the filler at full clock."""
+    """Set a filler's recorded lock again: a host reboot drops it and docker restarts the filler at full clock.
+    Under the node's create lock, so a customer's create (another process) resets the GPU after this, never during it;
+    a create already running keeps the GPU, and the next cycle looks again."""
     record = json.loads(raw_record)
-    if await redis.get(_lock_key(uuid)) != raw_record:
+    create_lock = redis.executor_create_lock(record["executor_id"])
+    if not await create_lock.acquire(blocking=False):
         return
-    await _run(runner, f"nvidia-smi -i {shlex.quote(uuid)} -pm 1")
-    lock = build_clock_command("lock", uuid, min_mhz=record["min_mhz"], max_mhz=record["max_mhz"])
-    locked = await _run(runner, lock)
-    logger.info(
-        "gpu_clock_action=filler_relock node=%s pod=%s gpu=%s exit=%s",
-        record["executor_id"], record["pod_id"], uuid, locked.exit_code,
-    )
-    if await redis.get(_lock_key(uuid)) != raw_record:
-        # a customer's create (the connector, another process) reset the GPU meanwhile: never leave it locked
-        await _reset_gpu_clocks(runner, redis, [uuid], purpose="relock_undone", forget=False)
+    try:
+        if await redis.get(_lock_key(uuid)) != raw_record:
+            return
+        await _run(runner, f"nvidia-smi -i {shlex.quote(uuid)} -pm 1")
+        lock = build_clock_command("lock", uuid, min_mhz=record["min_mhz"], max_mhz=record["max_mhz"])
+        locked = await _run(runner, lock)
+        logger.info(
+            "gpu_clock_action=filler_relock node=%s pod=%s gpu=%s exit=%s",
+            record["executor_id"], record["pod_id"], uuid, locked.exit_code,
+        )
+        if await redis.get(_lock_key(uuid)) != raw_record:
+            # the filler's delete takes no create lock: the idle GPU must not stay locked with no record of it
+            await _reset_gpu_clocks(runner, redis, [uuid], purpose="relock_undone", forget=False)
+    finally:
+        with suppress(Exception):  # a release past the TTL, or with Redis gone: the lock is not held anyway
+            await create_lock.release()
 
 
 async def reset_pod_clock_locks(

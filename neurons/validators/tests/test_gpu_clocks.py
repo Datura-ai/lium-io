@@ -1388,6 +1388,12 @@ async def test_a_power_capped_filler_another_job_and_a_rental_get_no_clock_lock(
     assert host.commands == []
 
 
+def _with_create_lock(redis, *, free: bool = True):
+    lock = AsyncMock(acquire=AsyncMock(return_value=free))
+    redis.executor_create_lock = lambda executor_id: lock
+    return lock
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("clock", "relocked"), [(1794, False), (2093, True)])
 async def test_a_running_fillers_lock_is_kept_and_set_again_once_a_reboot_dropped_it(context_factory, clock, relocked):
@@ -1397,6 +1403,7 @@ async def test_a_running_fillers_lock_is_kept_and_set_again_once_a_reboot_droppe
     from tests.helpers import build_services
 
     redis, host = FakeRedis(), FakeHost()
+    _with_create_lock(redis)
     key = f"gpu_clock_lock:{U[0]}"
     redis.store[key] = record = json.dumps(
         {"pod_id": "run1", "miner_hotkey": "hk", "executor_id": "ex", "locked_at": 0, "min_mhz": 300, "max_mhz": 1800}
@@ -1416,18 +1423,41 @@ async def test_a_running_fillers_lock_is_kept_and_set_again_once_a_reboot_droppe
 
 
 @pytest.mark.asyncio
-async def test_a_relock_that_meets_a_customers_create_is_reset_again():
+@pytest.mark.parametrize("create_running", [False, True])
+async def test_a_relock_runs_under_the_nodes_create_lock_and_leaves_the_gpu_to_a_running_create(create_running):
     host, redis = FakeHost(), FakeRedis()
+    lock = _with_create_lock(redis, free=not create_running)
+    redis.store[f"gpu_clock_lock:{U[0]}"] = raw = json.dumps(
+        {"pod_id": "run1", "executor_id": "ex", "min_mhz": 300, "max_mhz": 1800}
+    )
+    run = host.run
+
+    async def run_under_the_lock(cmd, **kw):
+        lock.acquire.assert_awaited_once_with(blocking=False)
+        lock.release.assert_not_awaited()
+        return await run(cmd, **kw)
+
+    host.run = run_under_the_lock
+    await relock_filler_gpu(host, redis, U[0], raw)
+
+    assert any(" -lgc " in c for c in host.commands) is not create_running
+    assert lock.release.await_count == int(not create_running)
+
+
+@pytest.mark.asyncio
+async def test_a_relock_that_meets_the_fillers_delete_is_reset_again():
+    host, redis = FakeHost(), FakeRedis()
+    _with_create_lock(redis)
     key = f"gpu_clock_lock:{U[0]}"
     redis.store[key] = raw = json.dumps({"pod_id": "run1", "executor_id": "ex", "min_mhz": 300, "max_mhz": 1800})
     run = host.run
 
-    async def customer_create_drops_the_record(cmd, **kw):
+    async def the_delete_drops_the_record(cmd, **kw):
         if " -lgc " in cmd:
             del redis.store[key]
         return await run(cmd, **kw)
 
-    host.run = customer_create_drops_the_record
+    host.run = the_delete_drops_the_record
     await relock_filler_gpu(host, redis, U[0], raw)
 
     assert _reset_uuids(host.commands[-1]) == [U[0]]
