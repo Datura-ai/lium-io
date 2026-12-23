@@ -357,6 +357,9 @@ def case_slow_stop():
     halted in the middle of it. The park must wait, or the exchange would leave files with a wrong owner."""
     pod = Pod(quota=False).up()
     pod.sh("mkdir /files; cd /files; seq 200000 | xargs touch")
+    if not owners(pod.info()):
+        pod.delete()
+        return "Sysbox changes no owners on this kernel (shiftfs)"
     manager = int(sh("pgrep", "-x", "sysbox-mgr"))
     s = pod.session()
     arguments = pod.arguments()
@@ -366,7 +369,7 @@ def case_slow_stop():
     s.send("park", **arguments["park"])
     try:
         while not any(p.startswith(path) for p in swap.open_in_sysbox()):
-            assert s.silent_for(0), "parked before Sysbox was seen in the layer"
+            assert s.silent_for(0), ("answered before Sysbox was seen in the layer", s.answer())
         os.kill(manager, signal.SIGSTOP)
         begun = time.monotonic()
         while swap.running(swap.inspect(pod.old)) and time.monotonic() - begun < 180:

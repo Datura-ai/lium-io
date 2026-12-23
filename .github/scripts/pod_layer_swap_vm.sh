@@ -51,8 +51,16 @@ cat > /etc/docker/daemon.json <<JSON
 JSON
 apt-get -qq update
 apt-get -qq install -y jq rsync fuse3 "docker-ce=5:$2-*" "docker-ce-cli=5:$2-*" containerd.io docker-buildx-plugin ./sysbox.deb >/dev/null
+# Sysbox looks for a pod's folder here only and drops the pod's inner Docker data when it is missing (DAH-8784)
+[ -e /var/lib/docker/containers ] || { mkdir -p /var/lib/docker; ln -s "$root/containers" /var/lib/docker/containers; }
 bash nvidia_docker_sysbox_setup.sh --install-layer-reset
 sysbox-runc --version | head -3
+for _ in 1 2; do  # no pod starts before sysbox-fs listens
+    timeout 60 bash -c 'until [ -S /run/sysbox/sysfs.sock ]; do sleep 1; done' && exit
+    systemctl status --no-pager sysbox sysbox-mgr sysbox-fs || true; journalctl --no-pager -u sysbox-fs -u sysbox-mgr | tail -n 40
+    systemctl restart sysbox
+done
+exit 1
 SETUP
 if [ "$4" = cases ]; then vm python3 pod_layer_swap_gate.py run; exit; fi
 vm python3 pod_layer_swap_gate.py arm || true  # the connection dies with the machine
