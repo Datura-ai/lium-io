@@ -3262,6 +3262,9 @@ class _InflightCreateRegistry:
         """A create of the pod runs on some registration and no delete has cancelled it."""
         return any(not create.cancelled_by_delete for create in self._matching(pod_id, None))
 
+    def another_pod_starts_on(self, pod_id: str, executor: ExecutorKey) -> bool:
+        return any(pod != pod_id and node == executor for pod, node in self._creates)
+
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
         return sum(create.running for create in self._matching(pod_id, executor)) == 1
@@ -17890,7 +17893,9 @@ class DockerService:
 
                 # DAH-6314: never a host-wide prune here: it collects the layers a renter's pull on this host is
                 # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
-                if image_id:
+                # An image pulled by digest never has a tag, and a create on this node that found it present has no
+                # container on it yet: kept while one runs, or its start fails with "No such image".
+                if image_id and not inflight_creates.another_pod_starts_on(payload.pod_id, executor_key(payload)):
                     with _best_effort_delete_step(log, "remove_untagged_pod_image"):
                         await run_logged_rental_docker_sdk_operation(
                             operation="remove_untagged_image",

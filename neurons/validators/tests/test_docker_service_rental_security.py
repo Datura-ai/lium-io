@@ -1560,6 +1560,37 @@ async def test_remove_ssh_key_writes_public_keys_as_stdin_data(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("starting_pod", "same_node", "kept"),
+    [("other-pod", True, True), ("other-pod", False, False), ("pod-id", True, False)],
+)
+async def test_delete_keeps_the_image_while_another_pod_starts_on_the_node(
+    docker_service, executor_info, keypair, monkeypatch, starting_pod, same_node, kept
+):
+    _patch_common(monkeypatch, docker_service, RecordingSSHClient())
+    monkeypatch.setattr("services.docker_service.retry_ssh_command", AsyncMock())
+    monkeypatch.setattr(docker_service, "_cleanup_custom_build_artifacts", AsyncMock())
+    # the pod's own create would hold the delete for its abort timeout
+    monkeypatch.setattr(docker_service, "_stop_create_before_delete", AsyncMock(return_value=None))
+    docker_service.redis_service.remove_rented_machine = AsyncMock()
+    payload = ContainerDeleteRequest(
+        miner_hotkey="miner-hotkey",
+        executor_id=str(uuid4()),
+        pod_id="pod-id",
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        container_name="pod_pod-id",
+        local_volume="volume_pod-id",
+    )
+    node = docker_service_module.executor_key(payload) if same_node else ("miner-hotkey", "another-node")
+
+    with docker_service_module.inflight_creates.track(starting_pod, node):
+        await docker_service.delete_container(payload, executor_info, keypair, "encrypted-private-key")
+
+    docker_client = docker_service.rental_docker_client_factory.client
+    assert docker_client.removed_untagged_images == ([] if kept else ["sha256:pod-image"])
+
+
+@pytest.mark.asyncio
 async def test_lifecycle_operations_pass_container_names_as_sdk_data(
     docker_service,
     executor_info,
