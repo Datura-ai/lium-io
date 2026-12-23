@@ -88,7 +88,7 @@ class RecordingSSHClient:
 
     async def create_process(self, command, *args, **kwargs):
         # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
-        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
+        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
 
@@ -1028,6 +1028,8 @@ async def test_an_arm_node_gets_the_arm_plugin_and_loses_the_x86_one(docker_serv
     )
 
     assert is_success is True, message
+    # the host ends the CPU read itself, so a stalled one cannot hold the rent
+    assert ssh_client.commands[0] == "timeout -k 5 10 sh -c 'uname -m'"
     removal = ssh_client.commands.index("/usr/bin/docker plugin rm s3fs-celium-volume-safe")
     installs = [i for i, command in enumerate(ssh_client.commands) if "plugin install" in command]
     assert len(installs) == 1 and installs[0] > removal

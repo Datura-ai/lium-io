@@ -10138,8 +10138,8 @@ class DockerService:
         if sysbox_subuid_base is not None:
             mount_options = f"allow_other,umask=0000,uid={sysbox_subuid_base},gid={sysbox_subuid_base}"
 
-        # an unread CPU gets the x86 build, as in loopback_plugin_build
-        uname = await ssh_client.run("uname -m")
+        # bounded, and an unread CPU gets the x86 build, both as in _set_up_loopback_plugin
+        uname = await _run_with_host_timeout(ssh_client, "uname -m", _LOOPBACK_PLUGIN_UNAME_TIMEOUT_SECONDS)
         is_arm = (uname.stdout or "").strip() in ("aarch64", "arm64")
         plugin_image = S3FS_PLUGIN_IMAGE_ARM64 if is_arm else S3FS_PLUGIN_IMAGE
 
