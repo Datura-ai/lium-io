@@ -144,13 +144,13 @@ def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_
     assert before != "filled" or (seen / "aaaa").is_dir()
 
 
-def _install_on_a_live_host(root, enable_fails: bool) -> subprocess.CompletedProcess:
+def _install_on_a_live_host(root, enable_fails: bool, data_root: str = "/var/lib/docker") -> subprocess.CompletedProcess:
     # the live-host path (no SYSBOX_SETUP_HOST_ROOT), its files under `root`; systemctl and docker are stand-ins
     log = root / "systemctl.log"
     script = (
         f'host_path() {{ echo "{root}$1"; }}\nwarn() {{ echo "WARN $*"; }}\n'
         + f'systemctl() {{ echo "$*" >> "{log}"; [ "$1" = enable ] && {"return 1" if enable_fails else "return 0"}; [ "$1" = is-active ] && return 1; return 0; }}\n'
-        + f'docker() {{ echo "docker $*" >> "{log}"; return 1; }}\n'
+        + f'docker() {{ echo "docker $*" >> "{log}"; echo "{data_root}"; }}\n'
         + f"LAYER_RESET_VERSION={_layer_reset_version()}\n"
         + _function("docker_containerd_address")
         + _function("systemd_quote")
@@ -177,6 +177,17 @@ def test_a_failed_enable_leaves_no_docker_dependency_and_no_new_version(tmp_path
     assert not dropin.exists()
     unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
     assert not unit.startswith("# lium-layer-reset-version=")
+
+
+@pytest.mark.parametrize("data_root", ["", "/data/docker"], ids=["root unknown", "link fails"])
+def test_without_the_containers_link_no_version_is_recorded(tmp_path, data_root):
+    (tmp_path / "var/lib").mkdir(parents=True)
+    (tmp_path / "var/lib/docker").write_text("")  # a file: the link cannot be made below it
+
+    result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root=data_root)
+
+    assert result.returncode != 0
+    assert not (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()
 
 
 def test_once_enable_works_the_next_install_adds_the_dependency_and_the_version(tmp_path):
@@ -233,7 +244,7 @@ def _install_mode_answer(root, fail: str = "", why: str = "boom") -> str:
     script = (
         f'host_path() {{ echo "{root}$1"; }}\nid() {{ echo 0; }}\n'
         + 'command() { [ "$1" = -v ] && { [ "$FAIL:$2" != no-systemd:systemctl ]; return; }; builtin command "$@"; }\n'
-        + f"docker() {{ return 1; }}\nFAIL={fail!r}\nWHY={why!r}\n"
+        + f"docker() {{ echo /var/lib/docker; }}\nFAIL={fail!r}\nWHY={why!r}\n"
         + f'systemctl() {{ echo "$1" >> "{log}"; case "$FAIL:$1:$(grep -c . "{log}")" in '
         + "daemon-reload:daemon-reload:3|enable:enable:*|last-daemon-reload:daemon-reload:5) "
         + 'echo "$WHY" >&2; return 1;; *:is-active:*) return 1;; esac; return 0; }\n'

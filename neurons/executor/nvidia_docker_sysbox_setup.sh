@@ -938,7 +938,10 @@ shift_sysbox_layers_back_at_boot() {
     local bin unit dropin address mounts seen root=""
     address=$(docker_containerd_address)
     # Docker's effective data-root (its --data-root flag or --config-file included), as check_total_disk_for_vram reads it
-    [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    if [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ]; then
+        root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+        [ -n "$root" ] || layer_reset_step docker-root || return 1
+    fi
     # the disk the reset reads: Docker's own unit waits for a nofail data-disk mount, local-fs.target does not
     mounts=$root
     [ -n "$mounts" ] || mounts=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1])).get("data-root") or "")' \
@@ -949,7 +952,10 @@ shift_sysbox_layers_back_at_boot() {
     if [ -n "$mounts" ] && [ "${mounts%/}" != /var/lib/docker ] && ! [ "$seen" -ef "$mounts/containers" ]; then
         rmdir "$seen" 2>/dev/null || true  # empty, from an earlier data-root; a filled one is the provider's and stays
         if [ -L "$seen" ] || [ ! -e "$seen" ]; then
-            mkdir -p "$(dirname "$seen")" && ln -sfn "$mounts/containers" "$seen" || true
+            { mkdir -p "$(dirname "$seen")" && ln -sfn "$mounts/containers" "$seen"; } \
+                || layer_reset_step containers-link || return 1
+        else
+            warn "$seen holds old containers, so Sysbox deletes pod data at each stop: move it away, then run this step again"
         fi
     fi
     bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
