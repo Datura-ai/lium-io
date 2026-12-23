@@ -68,9 +68,10 @@ if [ "$4" = validator ]; then
     git -C "$repo" archive HEAD e2e datura lium_protocol neurons | vm 'mkdir repo && tar x -C repo'
     rc=0
     # E2E_GPU=1 is "the executor uses the host's own Docker"; the hook gives the pods no GPU
-    vm bash -s <<'RUN' || rc=$?
+    vm "PART='${5:-}' bash -s" <<'RUN' || rc=$?
 apt-get -qq install -y make docker-compose-plugin >/dev/null
 install -m 755 repo/e2e/dind/nvidia-container-runtime-hook /usr/bin/ && systemctl restart docker
+export PART
 E2E_GPU=1 SUITES=recreate T_BUILD=45m T_SUITE=100m repo/e2e/gate.sh
 RUN
     mkdir -p "$repo/e2e/artifacts"

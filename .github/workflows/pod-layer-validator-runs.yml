@@ -12,9 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        machine:
           - {store: xfs, system: 'noble 29.10.2'}
           - {store: containerd, system: 'jammy 26.1.0'}
+        part:  # the last one runs whatever the others do not name
+          - {id: 1, cases: 'node_check or two_recreates'}
+          - {id: 2, cases: 'next_recreate or late_delete'}
+          - {id: 3, cases: 'then_a_delete or rental_ended'}
+          - {id: 4, cases: 'not (node_check or two_recreates or next_recreate or late_delete or then_a_delete or rental_ended)'}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -23,9 +28,9 @@ jobs:
           persist-credentials: false
       - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
       - run: sudo apt-get -qq update && sudo apt-get -qq install -y qemu-system-x86 qemu-utils cloud-image-utils
-      - run: .github/scripts/pod_layer_swap_vm.sh ${{ matrix.system }} ${{ matrix.store }} validator
+      - run: .github/scripts/pod_layer_swap_vm.sh ${{ matrix.machine.system }} ${{ matrix.machine.store }} validator "${{ matrix.part.cases }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: ${{ matrix.store }}
+          name: ${{ matrix.machine.store }}-${{ matrix.part.id }}
           path: e2e/artifacts

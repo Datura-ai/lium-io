@@ -218,7 +218,10 @@ def node_check(pod, rental_over=False):
             )
 
     try:
-        lib.wait_for(lambda: lib.run(cycle()), timeout=300, interval=5, what="the node check finished the recreate")
+        # twice, as the platform repeats it: a cut-off `prepare` can write its journal after the first check has looked
+        for pause in (3, 0):
+            lib.wait_for(lambda: lib.run(cycle()), timeout=300, interval=5, what="the node check finished the recreate")
+            time.sleep(pause)
     finally:
         lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key", json=lib.remove_ssh_key_payload(*keys))
 
