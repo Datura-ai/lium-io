@@ -22,7 +22,7 @@ from ..availability import ReachSource, ReachTarget
 from ..check_schedule import CheckSchedule, Measurement
 from ..invalidation import CAPABILITY_RULE
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
-from ..pipeline import CheckResult, Context
+from ..pipeline import CheckResult, Context, _session_dropped
 from .gpu_model_truth import (
     FULL_CHECK_FAILED,
     NOT_MEASURED,
@@ -393,6 +393,8 @@ class CapabilityCheck:
             if waived is not None:
                 return waived
 
+        if await _a_card_failed(ctx, result):
+            await _restart_gpu_loss_load(ctx)
         template = _failure_template(result)
         event = render_message(
             template,
@@ -645,6 +647,24 @@ def _probe_gave_wrong_answer(result: ValidationResult | None) -> bool:
     if (result.error_message or "").startswith(ALL_CARDS_FAILED_ERROR_PREFIX):
         return result.all_cards is not None and result.all_cards.wrong_answer
     return not _probe_gave_no_answer(result)
+
+
+async def _a_card_failed(ctx: Context, result: ValidationResult | None) -> bool:
+    """False when our side, a lost connection or a slow run of good cards failed the probe."""
+    if result is None or result.validator_error or await _session_dropped(ctx.ssh):
+        return False
+    probe = result.all_cards
+    if probe is None or not (result.error_message or "").startswith(ALL_CARDS_FAILED_ERROR_PREFIX):
+        return True
+    if probe.connection_lost:
+        return False
+    return any(not c.get("ok") and c.get("reason") != "validator_error" for c in probe.per_card)
+
+
+async def _restart_gpu_loss_load(ctx: Context) -> None:
+    from .post_rental_gpu_recheck import restart_gpu_loss_load  # it imports this module
+
+    await restart_gpu_loss_load(ctx)
 
 
 @dataclass(frozen=True)
@@ -1144,6 +1164,8 @@ async def judge_gpu_model(
     erases a stored mismatch."""
     _, stored, measured_ok, read_ok = await _read_gpu_model_verdict(ctx)
     failed = {m.card_index for m in found}
+    if failed:
+        await _restart_gpu_loss_load(ctx)
     measured_ok = (measured_ok - failed) | (measured_cards - failed)
     mismatches = [m for m in stored if m.card_index not in measured_cards] + found
     for card in sorted(unmeasured - measured_cards):

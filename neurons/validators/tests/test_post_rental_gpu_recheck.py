@@ -1,13 +1,19 @@
 """POST_RENTAL_GPU_RECHECK (DAH-4482): a node flagged during a rental proves every card before it re-lists."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from neurons.validators.src.protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from neurons.validators.src.services.matrix_validation_service import AllCardsProbe
+from neurons.validators.src.services.matrix_validation_service import (
+    ALL_CARDS_FAILED_ERROR_PREFIX,
+    AllCardsProbe,
+    ValidationResult,
+)
 from neurons.validators.src.services.task.checks import (
+    CapabilityCheck,
     GpuFaultProbeCheck,
     GpuModelValidCheck,
     PinnedMemoryProbeCheck,
@@ -18,7 +24,9 @@ from neurons.validators.src.services.task.checks import (
 )
 from neurons.validators.src.services.task.checks import gpu_fault_probe as probe_module
 from neurons.validators.src.services.task.checks import post_rental_gpu_recheck as module
+from neurons.validators.src.services.task.checks.capability import judge_gpu_model
 from neurons.validators.src.services.task.checks.gpu_memory_health import GpuMemoryHealthCheck
+from neurons.validators.src.services.task.checks.gpu_model_truth import work_proof_failed
 from neurons.validators.src.services.task.messages import PostRentalGpuRecheckMessages as Msg
 from neurons.validators.src.services.task.pipeline import ParallelStage
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
@@ -26,9 +34,11 @@ from neurons.validators.src.services.task.pipeline_factory import PipelineFactor
 from tests.helpers import build_context_config, build_services, build_state, default_executor
 from tests.test_gpu_fault_probe_check import FakeRunner, probe_stdout
 from tests.test_gpu_memory_health_check import FLAGS, _live_rental, _report
+from tests.test_pinned_memory_probe_check import probe_stdout as pinned_probe_stdout
 
 KEY = module.marker_key("miner-hotkey", default_executor().uuid)
 MARKER = {"at": "2026-10-15T00:00:00+00:00", "source": "gpu.validate.memory_health", "flags": []}
+LOSS_MARKER = {**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD}
 LOAD_DONE = {"load_seconds": module.GPU_LOSS_LOAD_SECONDS}
 
 
@@ -619,6 +629,86 @@ async def test_a_load_that_did_not_finish_on_every_card_is_not_counted(context_f
     assert not result.passed
     lost = result.extra_events[0] if result.extra_events else result.event
     assert lost.reason_code == "GPU_LOST" and lost.what_we_saw["load_test"] == load_test
+    assert json.loads(ctx.services.redis.store[KEY])["load_seconds"] == kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cards_now", "summed"), [("GPU-b,GPU-a", 1000), ("GPU-a,GPU-new", 500)])
+async def test_the_load_sum_counts_only_for_the_cards_it_ran_on(context_factory, cards_now, summed):
+    marker = {**LOSS_MARKER, "load_seconds": 500, "loaded_gpu_uuids": ["GPU-a", "GPU-b"]}
+    ctx = _idle_ctx(context_factory, FakeRunner(_loaded()), FakeValidation(_all_cards("", "")), marker=marker)
+    ctx = ctx.model_copy(update={"state": replace(ctx.state, gpu_uuids=cards_now)})
+
+    with patch.object(module, "task_seconds_left", return_value=755.0):  # room for 500 s of load
+        await PostRentalGpuRecheckCheck().run(ctx)
+
+    stored = json.loads(ctx.services.redis.store[KEY])
+    assert (stored["load_seconds"], stored["loaded_gpu_uuids"]) == (summed, sorted(cards_now.split(",")))
+
+
+_WRONG_ANSWER = ValidationResult(success=False, returned_uuid="wrong", error_message="UUID mismatch: got 'wrong'")
+_SSH_ERROR = ValidationResult(success=False, validator_error=True, error_message="Failed to execute SSH command: x")
+
+
+def _all_cards_failure(*reasons, **probe):
+    return ValidationResult(
+        success=False,
+        error_message=f"{ALL_CARDS_FAILED_ERROR_PREFIX}: x",
+        all_cards=_all_cards(*reasons, **probe),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "session_closed", "kept"),
+    [
+        (_WRONG_ANSWER, False, 0),
+        (_WRONG_ANSWER, True, 600),  # the dead session failed, not the card
+        (_SSH_ERROR, False, 600),
+        (_all_cards_failure("", "exit_status=1"), False, 0),
+        (_all_cards_failure("", "wrong_answer"), False, 0),
+        (_all_cards_failure("", "validator_error"), False, 600),
+        (_all_cards_failure("", "", over_wall_clock=True), False, 600),
+    ],
+)
+async def test_a_card_that_fails_the_capability_check_starts_the_load_again(
+    context_factory, result, session_closed, kept
+):
+    validation = SimpleNamespace(validate_gpu_model_and_process_job=AsyncMock(return_value=result))
+    ctx = _idle_ctx(context_factory, FakeRunner(), validation, marker={**LOSS_MARKER, "load_seconds": 600})
+    ctx = ctx.model_copy(update={"ssh": SimpleNamespace(is_closed=lambda: session_closed)})
+
+    assert not (await CapabilityCheck().run(ctx)).passed
+
+    assert json.loads(ctx.services.redis.store[KEY])["load_seconds"] == kept
+
+
+@pytest.mark.asyncio
+async def test_a_card_below_its_model_starts_the_load_again(context_factory):
+    ctx = _idle_ctx(context_factory, FakeRunner(), None, marker={**LOSS_MARKER, "load_seconds": 600})
+
+    await judge_gpu_model(ctx, [work_proof_failed(ctx.state.specs, 1)], {1})
+
+    assert json.loads(ctx.services.redis.store[KEY])["load_seconds"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("check", "stdout", "kept"),
+    [
+        (GpuFaultProbeCheck(), probe_stdout("fault", faults=["gpu 1: wrong result in gather"]), 0),
+        (GpuFaultProbeCheck(), "", 600),  # no verdict
+        (PinnedMemoryProbeCheck(), pinned_probe_stdout("fault", faults=["gpu 1: wrong data"]), 0),
+        (GpuMemoryHealthCheck(), _report("flagged", flags=FLAGS), 0),
+        (GpuMemoryHealthCheck(), _report("ok"), 600),
+    ],
+)
+async def test_a_card_that_fails_an_earlier_gpu_probe_starts_the_load_again(context_factory, check, stdout, kept):
+    ctx = _idle_ctx(context_factory, FakeRunner(stdout), None, marker={**LOSS_MARKER, "load_seconds": 600})
+
+    result = await check.run(ctx)
+
+    assert result.passed == bool(kept)
     assert json.loads(ctx.services.redis.store[KEY])["load_seconds"] == kept
 
 

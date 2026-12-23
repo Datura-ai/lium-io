@@ -14,9 +14,11 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.redis_service import create_started_at_key
+from services.task.availability import run_availability_errors
 from services.task.checks import idle_disk_write as module
 from services.task.checks import task_time
 from services.task.checks.idle_disk_write import IdleDiskWriteCheck
+from services.task.pipeline import Pipeline
 from services.task.runner import SSHCommandResult
 
 from tests.helpers import build_services, build_state, default_executor, make_context
@@ -159,7 +161,7 @@ async def test_the_second_slow_reading_an_hour_later_hides_the_node_until_one_pa
         held = await IdleDiskWriteCheck().run(ctx)
         assert writes(runner) == 2
         for res in (slow, held):
-            assert res.passed != enforce and res.event.is_availability_error == enforce
+            assert res.passed and res.event.is_availability_error == enforce
             assert not res.fatal and res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(13, rel=0.01)
 
         clock.now += module.SLOW_RETRY_SECONDS
@@ -169,6 +171,16 @@ async def test_the_second_slow_reading_an_hour_later_hides_the_node_until_one_pa
         clock.now += module.SLOW_RETRY_SECONDS
         await IdleDiskWriteCheck().run(ctx)
         assert writes(runner) == 3  # back to once a day
+
+
+async def test_a_session_that_drops_does_not_make_the_slow_disk_fail_the_run():
+    with flags() as clock:
+        ctx, _, redis = make_ctx(clock, IDLE, write(13))
+        redis.store[module._reading_key(ctx)] = f"13.0:{clock.now}:1"
+        ctx = ctx.model_copy(update={"ssh": SimpleNamespace(is_closed=lambda: True)})
+        ok, events, _ = await Pipeline([IdleDiskWriteCheck()], AsyncMock(), reconnect=AsyncMock()).run(ctx)
+    assert ok and [e.reason_code for e in events] == ["IDLE_DISK_WRITE_SLOW"]
+    assert [e["reason_code"] for e in run_availability_errors(ok, events)] == ["IDLE_DISK_WRITE_SLOW"]
 
 
 async def test_a_fast_reading_between_two_slow_ones_starts_the_count_again():

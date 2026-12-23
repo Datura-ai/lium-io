@@ -158,6 +158,9 @@ class GpuFaultProbeCheck:
                 event=render_message(Msg.PROBE_OK, ctx=ctx, check_id=self.check_id, what=what),
             )
         if status == "fault":
+            from .post_rental_gpu_recheck import restart_gpu_loss_load  # it imports this module
+
+            await restart_gpu_loss_load(ctx)
             faults = _cap(report.get("faults"))
             error = (
                 "; ".join(str(fault) for fault in faults if fault is not None)

@@ -24,7 +24,8 @@ do while the row is still active) and keeps the marker, where a post-rental rech
 
 DAH-8759: a pass there needs GPU_LOSS_LOAD_SECONDS of dense load on every card at once: a card that drops out under a
 renter's load passes the short probes (15-22 Dec: 22 of 47 nodes lost a card again after they listed). One cycle has
-no room for it, so each cycle adds what fits and the marker keeps the sum; a failure starts it again from zero.
+no room for it, so each cycle adds what fits and the marker keeps the sum. It starts again from zero when a card fails
+here or in an earlier GPU check (`restart_gpu_loss_load`), or when the node lists other cards.
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ from .capability import (
     unanswered_cards_on_lium_workload,
 )
 from .gpu_fault_probe import PROBE_TIMEOUT_SECONDS, GpuFaultProbeCheck
+from .gpu_fingerprint import split_uuids
 from .gpu_model_truth import (
     expected_cc_and_sm,
     gpu_model_mismatches,
@@ -96,6 +98,7 @@ class RecheckMarker:
     cards: list[dict[str, str]] = field(default_factory=list)
     at: str = ""  # when the marker was last written; record_marker sets it
     load_seconds: int = 0  # load passed so far, of GPU_LOSS_LOAD_SECONDS
+    loaded_gpu_uuids: list[str] = field(default_factory=list)  # the cards that passed it
 
     @classmethod
     def parse(cls, raw: Any) -> RecheckMarker:
@@ -135,6 +138,13 @@ async def record_marker(ctx: Context, marker: RecheckMarker) -> None:
                 extra=get_extra_info({**ctx.default_extra, "error": str(exc)}),
             )
         )
+
+
+async def restart_gpu_loss_load(ctx: Context) -> None:
+    """A card failed a GPU check that can end the cycle before the recheck: the load it owes starts again from zero."""
+    marker = await PostRentalGpuRecheckCheck._read_marker(ctx, marker_key(ctx.miner_hotkey, ctx.executor.uuid))
+    if marker is not None and marker.load_seconds:
+        await record_marker(ctx, replace(marker, load_seconds=0))
 
 
 async def record_gpu_drop(ctx: Context, missing_uuids: list[str]) -> None:
@@ -220,7 +230,9 @@ class PostRentalGpuRecheckCheck:
                 return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
 
         after_gpu_loss = marker.source == SOURCE_GPU_LOSS_HOLD
-        load_owed = GPU_LOSS_LOAD_SECONDS - marker.load_seconds if after_gpu_loss else 0
+        gpu_uuids = split_uuids(ctx.state.gpu_uuids or "")
+        load_passed = marker.load_seconds if marker.loaded_gpu_uuids == gpu_uuids else 0
+        load_owed = GPU_LOSS_LOAD_SECONDS - load_passed if after_gpu_loss else 0
         probes = await self._run_every_card_probes(ctx, what, load_owed)
         if probes.failures:
             what["error"] = "; ".join(probes.failures)
@@ -243,8 +255,8 @@ class PostRentalGpuRecheckCheck:
             self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
             return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
         if probes.load_seconds < load_owed:
-            loaded = marker.load_seconds + probes.load_seconds
-            await record_marker(ctx, replace(marker, load_seconds=loaded))
+            loaded = load_passed + probes.load_seconds
+            await record_marker(ctx, replace(marker, load_seconds=loaded, loaded_gpu_uuids=gpu_uuids))
             what["load_seconds"] = loaded
             self._log(ctx, "POST_RENTAL_GPU_RECHECK_LOAD_OWED", what, logging.INFO)
             progress = f"passed {loaded // 60} of {GPU_LOSS_LOAD_SECONDS // 60} minutes"

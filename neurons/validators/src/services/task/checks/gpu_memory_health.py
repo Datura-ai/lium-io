@@ -19,7 +19,7 @@ from ..messages import render_message
 from ..pipeline import CheckResult, Context, MemoryHealthRead
 from .banned_provider import has_live_rental
 from .gpu_fault_probe import OUTPUT_TAIL_CHARS, _cap, _parse_report, probe_source
-from .post_rental_gpu_recheck import RecheckMarker, record_marker
+from .post_rental_gpu_recheck import RecheckMarker, record_marker, restart_gpu_loss_load
 
 logger = logging.getLogger(__name__)
 
@@ -469,6 +469,8 @@ class GpuMemoryHealthCheck:
                 await record_marker(
                     ctx, RecheckMarker(self.check_id, "flagged", flags=what["flags"])
                 )
+            else:
+                await restart_gpu_loss_load(ctx)
             if settings.GPU_MEMORY_HEALTH_ENFORCEMENT_ENABLED:
                 what["reach_source"] = str(ReachSource.VALIDATOR)
                 what["reach_target"] = str(ReachTarget.GPU)

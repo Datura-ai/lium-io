@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import replace
+from typing import NamedTuple
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -84,6 +85,12 @@ _READING_PREFIX = "idle_disk_write_reading"
 _READING_TTL_SECONDS = 3 * INTERVAL_SECONDS
 
 
+class DiskReading(NamedTuple):
+    mb_per_s: float
+    measured_at: float  # epoch seconds
+    slow_in_a_row: int
+
+
 class IdleDiskWriteCheck:
     """DAH-5320: the disk a renter's container writes to, on idle and filler nodes. A renter's pod on a node crawled
     because the docker root disk wrote 12.8 MB/s with fsync; RentedThroughputCheck only reads rented nodes.
@@ -134,14 +141,15 @@ class IdleDiskWriteCheck:
         )
         await ctx.services.redis.set(key, str(started_at), ex=2 * INTERVAL_SECONDS)
         disk = parse_disk(result.stdout or "")
-        slow_before = (await _last_reading(ctx) or (0.0, 0.0, 0))[2]
+        last = await _last_reading(ctx)
+        slow_before = last.slow_in_a_row if last else 0
         # a write that timed out with nothing written parses as 0.0 MB/s: no measurement, not a slow disk
         measured = disk.mb_per_s is not None and disk.bytes > 0
         verdict = None
         if measured:
             verdict = "fail" if disk.mb_per_s < settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S else "pass"
             # sent this cycle even if Redis then fails to keep it
-            what["reading"] = (disk.mb_per_s, time.time(), slow_before + 1 if verdict == "fail" else 0)
+            what["reading"] = DiskReading(disk.mb_per_s, time.time(), slow_before + 1 if verdict == "fail" else 0)
         gpu_details = ctx.state.gpu_details or ctx.state.specs.get("gpu", {}).get("details", [])
         logger.info(
             _m(
@@ -206,7 +214,7 @@ class IdleDiskWriteCheck:
             await redis.set(key, str(now - _node_fraction_of_day(ctx) * INTERVAL_SECONDS), ex=2 * INTERVAL_SECONDS)
             return "first sight"
         last = await _last_reading(ctx)
-        if now < float(raw) + (SLOW_RETRY_SECONDS if last and last[2] else INTERVAL_SECONDS):
+        if now < float(raw) + (SLOW_RETRY_SECONDS if last and last.slow_in_a_row else INTERVAL_SECONDS):
             return "not due"
         if task_seconds_left(ctx) < _RESERVE_SECONDS:
             return "no time left"
@@ -238,17 +246,18 @@ class IdleDiskWriteCheck:
             return "rent in progress"
         return None
 
-    def _result(self, ctx: Context, what: dict, reading: tuple[float, float, int] | None) -> CheckResult:
+    def _result(self, ctx: Context, what: dict, reading: DiskReading | None) -> CheckResult:
         if reading is None:
             return CheckResult(passed=True, event=render_message(Msg.LOGGED, ctx=ctx, check_id=self.check_id, what=what))
         what["mb_per_s_sent"], what["measured_at"], what["slow_in_a_row"] = reading
-        specs = {**ctx.state.specs, SPECS_KEY: reading[0], SPECS_MEASURED_AT_KEY: reading[1]}
-        slow = settings.IDLE_DISK_WRITE_ENFORCE_ENABLED and reading[2] >= SLOW_READINGS_BEFORE_VERDICT
+        specs = {**ctx.state.specs, SPECS_KEY: reading.mb_per_s, SPECS_MEASURED_AT_KEY: reading.measured_at}
+        slow = settings.IDLE_DISK_WRITE_ENFORCE_ENABLED and reading.slow_in_a_row >= SLOW_READINGS_BEFORE_VERDICT
         if slow:
             what["min_mb_per_s"] = settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S
             what["reach_source"], what["reach_target"] = str(ReachSource.VALIDATOR), str(ReachTarget.NODE)
         event = render_message(Msg.SLOW if slow else Msg.LOGGED, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(passed=not slow, event=event, updates={"state": replace(ctx.state, specs=specs)})
+        # the SLOW event alone hides the node: a failed result becomes fatal (score 0) if the SSH session drops here
+        return CheckResult(passed=True, event=event, updates={"state": replace(ctx.state, specs=specs)})
 
 
 def parse_sustained(stdout: str) -> dict:
@@ -285,16 +294,15 @@ def _reading_key(ctx: Context) -> str:
     return f"{_READING_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
 
 
-async def _last_reading(ctx: Context) -> tuple[float, float, int] | None:
-    """The stored (MB/s, measured_at, slow readings in a row); not refreshed here, so it expires _READING_TTL_SECONDS
-    after its probe."""
+async def _last_reading(ctx: Context) -> DiskReading | None:
+    """The stored reading; not refreshed here, so it expires _READING_TTL_SECONDS after its probe."""
     try:
         raw = await ctx.services.redis.get(_reading_key(ctx))
         if raw is None:
             return None
         # a reading stored before the count has two fields
         mb_per_s, measured_at, *slow = str(raw if isinstance(raw, str) else raw.decode()).split(":")
-        return float(mb_per_s), float(measured_at), int(slow[0]) if slow else 0
+        return DiskReading(float(mb_per_s), float(measured_at), int(slow[0]) if slow else 0)
     except Exception:  # noqa: BLE001 — no reading is sent as none: the backend then allows every filler
         return None
 
