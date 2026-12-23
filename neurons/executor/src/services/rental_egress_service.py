@@ -17,6 +17,8 @@ import docker
 from core.logger import get_logger
 from datura import rental_egress as rules
 
+from services import docker_daemon_egress
+
 logger = get_logger(__name__)
 
 # a failed apply (dockerd still starting after a reboot, a busy xtables lock) is tried again this soon
@@ -133,6 +135,7 @@ def _apply_forever(due: threading.Event) -> None:
         due.wait(timeout=wait)
         due.clear()
         wait = rules.APPLY_INTERVAL_SECONDS if apply_once() else RETRY_SECONDS
+        docker_daemon_egress.apply()
 
 
 def start_rental_egress_rules() -> None:
