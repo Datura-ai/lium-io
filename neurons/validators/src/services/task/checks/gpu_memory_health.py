@@ -484,7 +484,9 @@ class GpuMemoryHealthCheck:
                 # this reads the report's full flags; "None" is a flag naming no card
                 full = report.get("flags") if status == "flagged" and isinstance(report.get("flags"), list) else []
                 named = {m.group(1) if (m := _FLAG_UUID.match(str(f))) else "None" for f in full}
-                broken = named | set(failing) | set(card_fault_uuids(report) or [])
+                # a card whose recovery action this read could not read keeps the run it had
+                unread = {c for c, n in reset_unread_streaks(ctx, report).items() if n >= RESET_REQUIRED_STREAK_LIMIT}
+                broken = named | set(failing) | unread | set(card_fault_uuids(report) or [])
                 listed = {g.get("uuid") for g in (report.get("nvml") or {}).get("gpus") or [] if isinstance(g, dict)}
                 working = set() if "None" in broken else listed - {None} - broken
                 pods = rental_of_this_node(ctx).pods if rented else []

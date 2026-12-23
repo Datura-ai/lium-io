@@ -391,6 +391,28 @@ async def test_a_free_working_card_does_not_withhold_the_reset_of_a_rental_whose
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing_reads, reset", [(0, True), (1, False)])
+async def test_a_card_with_a_full_reset_run_counts_as_broken_while_its_action_is_unread(
+    context_factory, missing_reads, reset
+):
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
+    check = GpuMemoryHealthCheck()
+
+    def ctx(out):
+        return make_ctx(context_factory, FakeRunner(out), rented_data=_live_rental(["GPU-2", "GPU-4"]))
+
+    for _ in range(gpu_memory_health.RESET_REQUIRED_STREAK_LIMIT - missing_reads):
+        await check.run(ctx(_report("ok", flags=[], warnings=RESET_REQUIRED)))
+    nvml = {"available": True, "gpus": [BROKEN, {"index": 4, "uuid": "GPU-4", "recovery_action": None}]}
+    result = await check.run(ctx(_report("flagged", flags=FLAGS, nvml=nvml)))
+
+    assert result.updates == (RENTED_RESET if reset else {})
+
+
+@pytest.mark.asyncio
 async def test_a_reset_run_of_a_card_no_longer_listed_ends(context_factory):
     # review on lio#2548: after the GPU set is re-anchored the old card is gone, so its run must not stand forever
     from neurons.validators.src.services.task.checks import gpu_memory_health
