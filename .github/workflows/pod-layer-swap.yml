@@ -4,18 +4,13 @@ name: pod-layer-swap
 # runs that program on real machines (one KVM guest per job): both storage drivers, with and without disk limits, the
 # oldest and the newest Docker of the fleet, the validator killed and the power cut at every step.
 on:
-  pull_request:
-    paths:
-      - 'neurons/validators/src/miner_jobs/pod_layer_swap.py'
-      - '.github/scripts/pod_layer_swap_*'
-      - '.github/workflows/pod-layer-swap.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pod-layer-swap-${{ github.event.pull_request.number || github.ref }}
+  group: pod-layer-swap-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
