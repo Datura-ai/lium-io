@@ -329,11 +329,15 @@ async def test_a_stalled_inspect_is_cut_off_before_the_deadline_and_the_run_is_k
     from services.task.pipeline import CheckResult, Pipeline
 
     margin = rental_egress_guard.BUDGET_MARGIN_SECONDS
-    # enough for the pre-check, then 0.2 s of budget for the remote calls
-    left = iter([rental_egress_guard.HELPER_TIMEOUT_SECONDS + margin, margin + 0.2])
+    # enough for the stored-miss read and the pre-check, then 0.2 s of budget for the remote calls
+    enough = rental_egress_guard.HELPER_TIMEOUT_SECONDS + margin
+    left = iter([enough, enough, margin + 0.2])
     monkeypatch.setattr(rental_egress_guard, "task_seconds_left", lambda ctx: next(left))
 
+    stalls = []
+
     async def stalled(*a, **k):
+        stalls.append(True)
         await asyncio.Event().wait()
 
     finalized = []
@@ -354,7 +358,7 @@ async def test_a_stalled_inspect_is_cut_off_before_the_deadline_and_the_run_is_k
     ok, events, _ = await asyncio.wait_for(Pipeline([_RootLogin(), guard, _Finalize()], sink).run(ctx), timeout=5)
 
     assert asyncio.get_running_loop().time() - started < 2
-    assert ok is True and finalized == [True]
+    assert ok is True and finalized == [True] and stalls
     assert sink.emit.await_args_list[-1].args[0].reason_code == "RENTAL_EGRESS_GUARD_SKIPPED"
     assert guard._last_run == {}  # not a run: the next cycle tries again
 
@@ -1289,7 +1293,7 @@ async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_f
 
     _capable(monkeypatch)
     _rented(monkeypatch)
-    monkeypatch.setattr(rental_egress_guard, "_REDIS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(rental_egress_guard, "_REDIS_READ_TIMEOUT_SECONDS", 0.05)
     ctx = context_factory(ssh=_ssh(helper_rc=4), services=build_services(redis=Unread()))
     if position == "in_run":
         run = RentalEgressGuardCheck(rented_only=True).run(ctx)
@@ -1298,6 +1302,24 @@ async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_f
 
     with pytest.raises((redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
         await asyncio.wait_for(run, timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_a_held_miss_read_queued_on_a_busy_pool_does_not_end_the_run(context_factory, monkeypatch):
+    # a wave's burst waits in the pool for a connection longer than a write is given; the read waits with it
+    from helpers import FakeRedis, build_services
+
+    class BusyPool(FakeRedis):
+        async def get(self, key):
+            await asyncio.sleep(1.2)
+            return await super().get(key)
+
+    _capable(monkeypatch)
+    _rented(monkeypatch)
+    monkeypatch.setattr(rental_egress_guard, "_REDIS_TIMEOUT_SECONDS", 0.05)
+    ctx = context_factory(ssh=_ssh(helper_rc=4), services=build_services(redis=BusyPool()))
+
+    assert _reported(await RentalEgressGuardCheck(rented_only=True).run(ctx)) == []
 
 
 @pytest.mark.asyncio

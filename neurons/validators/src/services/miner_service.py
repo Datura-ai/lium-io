@@ -34,6 +34,7 @@ from services.node_host import (
 )
 from services.redis_service import RedisService
 from services.efa_link_probe import measure_and_attach as measure_and_attach_efa
+from services.overlay_path_probe import probe_and_log as probe_and_log_overlay_path
 from services.roce_link_probe import CYCLE_JOB_WAIT_SECONDS, PROBE_TAIL_MARGIN_SECONDS, measure_and_attach
 from services.ssh_service import SSHService
 from services.task.checks.duplicate_executor import _gpu_uuids
@@ -680,6 +681,8 @@ class MinerService:
                 await measure_and_attach(results, decrypted_key, default_extra, job_started_at)
                 # DAH-5932: EFA pairs the same way, in whatever budget the RoCE sweep left.
                 await measure_and_attach_efa(results, decrypted_key, default_extra, job_started_at)
+                # DAH-8578: log only, whether pods of these hosts can reach each other.
+                await probe_and_log_overlay_path(results, decrypted_key, default_extra, job_started_at)
 
                 job_log.info("Finished running tasks for executors", executors=len(results))
 

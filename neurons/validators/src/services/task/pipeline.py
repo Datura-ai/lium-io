@@ -35,7 +35,7 @@ from services.ssh_service import SSHService
 from services.verifyx_validation_service import VerifyXResponse, VerifyXValidationService
 
 from .availability import REASONS_THAT_HIDE_AT_ONCE, REASONS_THAT_KEEP_STORED, AvailabilityErrorCode
-from .check_schedule import Measurement
+from .check_schedule import Measurement, NodeStates
 from .messages import (
     HostKtlsBlockMessages,
     LoginUserMessages,
@@ -160,6 +160,7 @@ class ContextServices:
     backend: BackendClient
     container_cleanup: ContainerCleanup
     pod_recovery: PodRecoverer
+    node_states: NodeStates
 
 
 @dataclass(frozen=True)

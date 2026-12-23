@@ -133,6 +133,7 @@ def flags(*, reachable=True, enforced=True):
         CONTAINER_UPLOAD_SPEED_MIN_MBPS=10.0,
         CONTAINER_SPEED_FLEET_RULE_ENFORCED=enforced,
         CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS=6.0,
+        CONTAINER_LONG_RTT_SINK="",
     )
     clock = Clock()
 
@@ -438,6 +439,106 @@ def test_parse_an_upload_that_did_not_finish_records_no_rate_and_is_judged_by_it
     assert parse_download_speed(line("cf_up", 0, 0.1, 1, "wget: bad address 'speed.cloudflare.com'"))[2].error == (
         "dns_failed"
     )
+
+
+# DAH-7387: the pod path's packet loss and one long-RTT flow, recorded with every reading
+PATH_OUT = (
+    "lium_path_loss target=1.1.1.1 50 packets transmitted, 49 packets received, 2% packet loss\n"
+    "lium_path_loss target=8.8.8.8 ping: permission denied (are you root?)\n"
+    "lium_path_rtt bytes=8000000 seconds=8\n"
+    "lium_path_rtt_err \n"
+)
+
+
+def test_parse_path_reads_each_targets_loss_and_the_long_rtt_rate():
+    path = module.parse_path(PATH_OUT)
+    assert path["loss"][0] == {"target": "1.1.1.1", "sent": 50, "received": 49, "loss_pct": 2.0, "detail": None}
+    assert path["loss"][1]["loss_pct"] is None and "permission denied" in path["loss"][1]["detail"]
+    assert path["long_rtt_upload"] == {"bytes": 8000000, "seconds": 8.0, "mbps": 8.0, "detail": None}
+    refused = module.parse_path("lium_path_rtt bytes=0 seconds=8\nlium_path_rtt_err nc: can't connect\n")
+    # a refused connection measured no rate, so it is not a 0 Mbps flow
+    assert refused["long_rtt_upload"]["mbps"] is None and refused["long_rtt_upload"]["detail"] == "nc: can't connect"
+    assert module.parse_path("") == {"loss": [], "long_rtt_upload": None}
+
+
+def test_the_path_read_pings_alongside_the_fetches_and_flows_to_the_sink_only_when_one_is_set():
+    import subprocess
+
+    with patch.object(module.settings, "CONTAINER_LONG_RTT_SINK", ""):
+        script = module.network_script()
+        no_upload = module.network_script(upload=False)
+    assert "upl cf_up" not in no_upload
+    assert script.index("ping -q -c 50 -i 0.2 1.1.1.1") < script.index("probe pypi") < script.index("; wait;")
+    assert "upl cf_up" in script and " nc " not in script
+    with patch.object(module.settings, "CONTAINER_LONG_RTT_SINK", "sink.example:9"):
+        with_sink = module.network_script()
+    assert " nc sink.example 9 </dev/zero" in with_sink and "/proc/net/dev" in with_sink and "/sys/" not in with_sink
+    for s in (script, no_upload, with_sink):
+        assert subprocess.run(["sh", "-n", "-c", s], capture_output=True).returncode == 0  # parses in a POSIX shell
+    with patch.object(module.settings, "CONTAINER_LONG_RTT_SINK", "no-port"):
+        assert " nc " not in module.network_script()
+
+
+# /proc/net/dev as sysbox-runc shows it: the namespace's own interface is not called eth0
+PROC_NET_DEV = (
+    "Inter-|   Receive                                                |  Transmit\n"
+    " face |bytes    packets errs drop fifo frame compressed multicast"
+    "|bytes    packets errs drop fifo colls carrier compressed\n"
+    "    lo:  900 9 0 0 0 0 0 0  900 9 0 0 0 0 0 0\n"
+    "  veth1a2b: 5000 50 0 0 0 0 0 0 5502025728 70 0 0 0 0 0 0\n"
+)
+
+
+def test_the_flow_counter_reads_the_namespaces_own_interfaces_without_eth0(tmp_path):
+    import subprocess
+
+    dev = tmp_path / "dev"
+    dev.write_text(PROC_NET_DEV)
+    out = subprocess.run(["sh", "-c", module._tx_bytes_cmd(str(dev))], capture_output=True, text=True).stdout
+    assert out.strip() == "5502025728"  # lo left out
+
+
+@pytest.mark.parametrize(
+    "rc, stderr, err",
+    [
+        ("1", "", "nc exited rc=1"),  # busybox nc to a closed port: rc 1 and no message
+        ("1", "nc: can't connect", "nc: can't connect"),
+        ("143", "", None),  # ran its full time and timeout ended it
+        ("0", "", None),  # the sink closed it
+        (None, "", None),  # still running when the counter was read
+    ],
+)
+def test_a_flow_that_failed_without_a_word_still_reports_an_error(tmp_path, rc, stderr, err):
+    import subprocess
+
+    rc_file, err_file = tmp_path / "rc", tmp_path / "err"
+    err_file.write_text(stderr)
+    if rc is not None:
+        rc_file.write_text(rc + "\n")
+    cmd = module._rtt_err_cmd(str(rc_file), str(err_file))
+    out = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True).stdout
+    path = module.parse_path("lium_path_rtt bytes=0 seconds=8\n" + out)
+    assert path["long_rtt_upload"]["detail"] == err
+    assert (path["long_rtt_upload"]["mbps"] is None) == (err is not None)
+
+
+async def test_the_idle_check_runs_the_path_read_and_logs_it():
+    with flags():
+        ctx, runner, _ = make_ctx(FAST + PATH_OUT)
+        with patch.object(module.logger, "info") as info:
+            res = await ContainerDownloadSpeedCheck().run(ctx)
+    assert res.passed and "ping -q -c 50" in runner.commands[0]
+    [logged] = [c.args[0].extra for c in info.call_args_list if str(c.args[0]) == "CONTAINER_DOWNLOAD_SPEED"]
+    assert logged["path"]["loss"][0]["loss_pct"] == 2.0 and logged["path"]["long_rtt_upload"]["mbps"] == 8.0
+
+
+@pytest.mark.parametrize("seconds_left, path_read", [(10_000, True), (1, False)])
+async def test_the_idle_path_read_runs_only_when_the_cycle_has_its_seconds_too(seconds_left, path_read):
+    with flags(), patch.object(module, "task_seconds_left", lambda ctx: seconds_left):
+        ctx, runner, _ = make_ctx(FAST + PATH_OUT)
+        readings, path = await ContainerDownloadSpeedCheck()._measure(ctx)
+    assert ("ping -q -c 50" in runner.commands[0]) is path_read
+    assert (path is not None) is path_read and readings
 
 
 def test_the_upload_posts_the_capped_body_to_the_speed_test_sink():

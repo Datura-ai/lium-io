@@ -16,6 +16,7 @@ from neurons.validators.src.protocol.vc_protocol.compute_requests import (
     FillerRunActiveResponse,
     PodRentalActiveResponse,
 )
+from neurons.validators.src.services.task.check_schedule import NodeStates
 from neurons.validators.src.services.task.pipeline import (
     Context,
     ContextConfig,
@@ -371,6 +372,7 @@ def build_services(**overrides) -> ContextServices:
         backend=backend,
         container_cleanup=None,
         pod_recovery=pod_recovery,
+        node_states=NodeStates(),
     )
     base.update(overrides)
     return ContextServices(**base)

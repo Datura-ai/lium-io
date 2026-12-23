@@ -21,6 +21,7 @@ from .rented_throughput import (
     phase_offset_seconds,
 )
 from .task_time import task_seconds_left
+from .verifyx import RENTAL_STATE_TIMEOUT_SECONDS, _not_idle_now
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,36 @@ _AFTER_CHECK_SLACK_SECONDS = 60
 _RESERVE_SECONDS = (
     SNAPSHOT_TIMEOUT_SECONDS + _RENTED_REREAD_TIMEOUT_SECONDS + WRITE_TIMEOUT_SECONDS + _AFTER_CHECK_SLACK_SECONDS
 )
+# The 256 MiB write ends inside a drive's own write cache: a host whose disk held ~90 MB/s under load read ~3 GB/s.
+# This write runs past that cache and logs the rate over its second half, the drive's own speed. Shadow only.
+SUSTAINED_SECONDS = 30
+SUSTAINED_MAX_MIB = 16 * 1024
+# written over and over: a rent that starts meanwhile is sized on the free disk, so the write must not take much of it
+SUSTAINED_FILE_MIB = 1024
+SUSTAINED_CHUNK_MIB = 64
+SUSTAINED_MIN_FREE_MIB = 4 * SUSTAINED_FILE_MIB
+SUSTAINED_MARKER = "lium_disk_sustained"
+# shortcut: O_DIRECT only (a buffered write would measure the page cache), so a filesystem that refuses it logs
+# direct_refused; add a dsync fallback if those nodes turn out to matter
+_SUSTAINED_SCRIPT = (
+    "up() { cut -d' ' -f1 /proc/uptime; }; f=/root/lium_sus; rm -f $f; "
+    "a=$(df -Pk /root | awk 'NR==2{print $4}'); "
+    f'if [ $(( ${{a:-0}} / 1024 )) -lt {SUSTAINED_MIN_FREE_MIB} ]; then echo "{SUSTAINED_MARKER} skipped=low_space"; else '
+    "s=$(up); e=$s; i=0; rc=0; m=; "
+    f"while [ $i -lt {SUSTAINED_MAX_MIB // SUSTAINED_CHUNK_MIB} ]; do "
+    f"left=$(( ${{s%.*}} + {SUSTAINED_SECONDS} - ${{e%.*}} )); [ $left -gt 0 ] || break; "
+    f"timeout $left dd if=/dev/zero of=$f bs=1M count={SUSTAINED_CHUNK_MIB} "
+    f"seek=$(( i % {SUSTAINED_FILE_MIB // SUSTAINED_CHUNK_MIB} * {SUSTAINED_CHUNK_MIB} )) conv=notrunc oflag=direct 2>/dev/null; "
+    "rc=$?; e=$(up); [ $rc = 0 ] || break; i=$(( i + 1 )); "
+    f'if [ -z "$m" ] && [ $(( ${{e%.*}} - ${{s%.*}} )) -ge {SUSTAINED_SECONDS // 2} ]; then '
+    f'm="mid=$e mid_bytes=$(( i * {SUSTAINED_CHUNK_MIB * 1024 * 1024} ))"; fi; done; '
+    f'echo "{SUSTAINED_MARKER} bytes=$(( i * {SUSTAINED_CHUNK_MIB * 1024 * 1024} )) start=$s end=$e rc=$rc $m"; rm -f $f; fi; '
+)
+# container start and the write
+SUSTAINED_TIMEOUT_SECONDS = SUSTAINED_SECONDS + 45
+# only a node that got here early (9 of 10 do): the liumd shadow, the egress guard and the sysbox upgrade still run
+# after this, and the batch's GPU migration retries wait for its slowest node
+_SUSTAINED_RESERVE_SECONDS = 540
 _REDIS_PREFIX = "idle_disk_write"
 # DAH-5385: the last reading and when it was taken (epoch seconds), sent in the specs every cycle (the backend keeps
 # only the latest specs) for filler start
@@ -58,6 +89,8 @@ class IdleDiskWriteCheck:
     RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S, a throwaway container writes RentedThroughputCheck's DISK_PROBE_BYTES with
     fsync into its writable layer. Logs IDLE_DISK_WRITE with the MB/s, the card, the provider and a shadow verdict
     (fail under RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). Always passes: IDLE_DISK_WRITE_ENFORCE_ENABLED is read by nothing.
+    A second container then writes O_DIRECT for SUSTAINED_SECONDS, past the drive's own write cache, and logs
+    IDLE_DISK_WRITE_SUSTAINED: no verdict, not sent to the backend.
     A node running a filler counts as busy from IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S (sectors read plus written): a
     filler moving its disk under the rented busy line would otherwise lower the reading. The filler comes from the
     cycle-start list, or else from the backend's fresh list, so a filler started mid-cycle counts too. DAH-5385:
@@ -131,7 +164,31 @@ class IdleDiskWriteCheck:
                 )
             except Exception:  # noqa: BLE001 — the next cycles send nothing until the next probe; this one still does
                 logger.warning(_m("Idle disk write: reading not stored", extra=get_extra_info(ctx.default_extra)))
+            await self._log_sustained_write(ctx, started_at)
         return f"measured: {verdict or 'no verdict'}"
+
+    async def _log_sustained_write(self, ctx: Context, idle_since: float) -> None:
+        # a container of its own, after the short reading is stored: a disk that stalls here cannot lose that reading
+        if ctx.state.verifyx_cold_retry is not None:
+            # the retry decides whether the node passes, so the task's last minutes belong to it
+            return
+        if task_seconds_left(ctx) < _SUSTAINED_RESERVE_SECONDS:
+            return
+        # also sees a rent that was created and finished its create during the short write
+        busy, _ = await _not_idle_now(ctx, RENTAL_STATE_TIMEOUT_SECONDS, backend=False, created_since=idle_since)
+        if busy is not None:
+            return
+        result = await ctx.runner.run(
+            download_speed_command(bool(ctx.state.sysbox_runtime), _SUSTAINED_SCRIPT),
+            timeout=SUSTAINED_TIMEOUT_SECONDS,
+            retryable=False,
+        )
+        logger.info(
+            _m(
+                "IDLE_DISK_WRITE_SUSTAINED",
+                extra=get_extra_info({**ctx.default_extra, **parse_sustained(result.stdout or "")}),
+            )
+        )
 
     async def _skip_reason(self, ctx: Context, key: str, what: dict) -> str | None:
         """Why not now: not due, too little task time, or the node not idle. None = write now."""
@@ -182,6 +239,36 @@ class IdleDiskWriteCheck:
             return CheckResult(passed=True, event=event)
         specs = {**ctx.state.specs, SPECS_KEY: reading[0], SPECS_MEASURED_AT_KEY: reading[1]}
         return CheckResult(passed=True, event=event, updates={"state": replace(ctx.state, specs=specs)})
+
+
+def parse_sustained(stdout: str) -> dict:
+    """The sustained write's log fields: MB/s over the whole write and over its second half (the tail, None when the
+    write ended before the half-way sample), or sustained_error."""
+    line = next((ln for ln in stdout.splitlines() if ln.startswith(f"{SUSTAINED_MARKER} ")), None)
+    if line is None:
+        return {"sustained_error": "no_output"}
+    t = dict(w.partition("=")[::2] for w in line[len(SUSTAINED_MARKER) :].split())
+    if "skipped" in t:
+        return {"sustained_error": t["skipped"]}
+    try:
+        n, rc = int(t["bytes"]), int(t["rc"])
+        start, end = float(t["start"]), float(t["end"])
+        # a write that ended before the half-way sample prints no mid
+        h, mid = int(t.get("mid_bytes", n)), float(t.get("mid", end))
+    except (KeyError, ValueError):
+        return {"sustained_error": "no_output"}
+    timed_out = rc in (124, 137, 143)
+    if n == 0:
+        return {"sustained_error": "stalled" if timed_out else "direct_refused"}
+    if rc != 0 and not timed_out:
+        return {"sustained_error": "write_failed"}
+    tail = (n - h) / (end - mid) / 1e6 if end - mid > 1 else None
+    return {
+        "sustained_mb_per_s": n / max(end - start, 0.01) / 1e6,
+        "sustained_tail_mb_per_s": tail,
+        "sustained_bytes": n,
+        "sustained_seconds": end - start,
+    }
 
 
 def _reading_key(ctx: Context) -> str:

@@ -2381,7 +2381,12 @@ step 3 7 "Installing packages"
 ensure_nvidia_container_toolkit_repo || exit 1
 apt_install update -qq || exit 1
 # fuse3 before the .deb: its postinst starts sysbox-fs, which needs fusermount3 (see check_fuse3)
-apt_install install -y -qq nvidia-container-toolkit jq fuse3 || exit 1
+if ! apt_install install -y -qq nvidia-container-toolkit jq fuse3; then
+    # the docs tell providers to hold nvidia-*, and apt refuses to upgrade a held package
+    apt_install install -y -qq --no-upgrade nvidia-container-toolkit jq fuse3 || exit 1
+    LAST_FAIL=""
+    warn "Kept the installed versions of these packages."
+fi
 ok "nvidia-container-toolkit, jq, fuse3"
 allow_sysboxfs_in_fusermount3_apparmor || exit 1
 

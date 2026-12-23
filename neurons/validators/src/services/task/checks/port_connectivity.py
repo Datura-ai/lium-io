@@ -24,6 +24,7 @@ from ..host_disk import (
     parse_disk_pressure,
 )
 from ..check_schedule import CheckSchedule, Measurement
+from ..invalidation import PORT_CONNECTIVITY_RULE
 from ..messages import PortConnectivityMessages as Msg
 from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context, ContextState
@@ -198,16 +199,11 @@ class PortConnectivityCheck:
     # starts named containers / recovers the pod on the host: never replayed after a dropped session
     replays_after_session_drop = False
     fatal = False
-    schedule = CheckSchedule(interval=timedelta(hours=2))
+    schedule = CheckSchedule(interval=timedelta(hours=2), invalidate_rule=PORT_CONNECTIVITY_RULE)
 
-    def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any] | None:
+    def updates_from_measurement(self, ctx: Context, measurement: PortsMeasurement) -> dict[str, Any]:
         # the ports and Sysbox of the last clean pass, on this cycle's state
-        declared = {(pair.internal, pair.external) for pair in declared_ports(ctx.executor)}
-        if not set(measurement.verified_port_pairs) <= declared:
-            return None  # the node's port setup changed since: a saved port may no longer be its own
         rented_executor = rental_of_this_node(ctx)
-        if rented_executor is not None and scrape_measured_sysbox_down(ctx.state.specs):
-            return None  # only a live pass reports sysbox_daemon_down, which keeps a renter from rebooting into it
         rented_ports = set(rented_executor.get_rented_ports()) if rented_executor else set()
         rented_data = ctx.state.rented_data
         filler_ports = set(rented_data.get_filler_ports(ctx.executor.uuid)) if rented_data else set()
@@ -545,7 +541,7 @@ class PortConnectivityCheck:
         )
 
     @staticmethod
-    def _port_setup_fingerprint(ctx: Context) -> str:
+    def port_setup_fingerprint(ctx: Context) -> str:
         # every input of the port selector: a memory from another setup is not republished
         return (
             f"{ctx.executor.address}|{ctx.executor.port_range}|{ctx.executor.port_mappings}|{ctx.executor.ssh_port}"
@@ -620,7 +616,7 @@ class PortConnectivityCheck:
             try:
                 redis = ctx.services.redis
                 memory = await redis.last_verified_ports(
-                    ctx.miner_hotkey, ctx.executor.uuid, self._port_setup_fingerprint(ctx)
+                    ctx.miner_hotkey, ctx.executor.uuid, self.port_setup_fingerprint(ctx)
                 )
                 sysbox_verified = await redis.is_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
                 deferrals = await redis.disk_pressure_deferrals(ctx.miner_hotkey, ctx.executor.uuid, shadow=shadow)
@@ -698,7 +694,7 @@ class PortConnectivityCheck:
             await redis.record_verified_ports(
                 ctx.miner_hotkey,
                 ctx.executor.uuid,
-                self._port_setup_fingerprint(ctx),
+                self.port_setup_fingerprint(ctx),
                 [(p.internal, p.external) for p in result.successful_ports],
                 VERIFIED_PORTS_MEMORY_TTL_SECONDS,
             )

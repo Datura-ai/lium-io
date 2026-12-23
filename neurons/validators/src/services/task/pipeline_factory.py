@@ -315,6 +315,7 @@ class PipelineFactory:
                 backend=self.backend_client,
                 container_cleanup=self.container_cleanup,
                 pod_recovery=self.pod_recovery,
+                node_states=self.snapshot_store.node_states,
             ),
             config=ContextConfig(
                 compute_rest_app_url=settings.COMPUTE_REST_API_URL,
