@@ -39,6 +39,7 @@ LOCKS = "/run/lock/lium-pod-start."  # every start and remount of the pod holds 
 DOCKER_TIMEOUT = 120
 FILES_TIMEOUT = 1800  # Sysbox writes the owner of each file at every stop and start: minutes on a slow disk
 FREE_READS = 3
+PATH_MAX = 4096
 START_NEEDS = 1 << 20  # Docker makes directories in the layer at each start and cannot with a used-up disk limit
 lock = None
 repair_program = ""
@@ -314,11 +315,19 @@ class LayerSwap:
                 raise Refused("image_gone", info["Image"]) from e
             raise
         # on XFS this is what the layer's own disk limit leaves
-        space = os.statvfs(layer["dir"] + "/" + os.path.basename(layer["upper"]))
+        files = layer["dir"] + "/" + os.path.basename(layer["upper"])
+        space = os.statvfs(files)
         if space.f_bavail * space.f_frsize < START_NEEDS:
             raise Refused("no_space", "the pod's disk is full, so no container can start on it")
         if under_sysbox(info) and os.path.exists(OWNER_REPAIR_UNFINISHED):
             raise Refused("owner_repair_unfinished", retry=True)
+        if under_sysbox(info) and running(info) and os.stat(files).st_uid >= 65536:
+            # Sysbox changes the owner of every file on this host and fails at a path this long: at the stop too, and then
+            # it never starts this container again
+            too_long = on_host("env", "LC_ALL=C", "find", layer["upper"], "-path", "?" * PATH_MAX + "*", "-printf", "x",
+                               "-quit", timeout=FILES_TIMEOUT)
+            if too_long.stdout:
+                raise Refused("path_too_long", f"with the layer's own path a file has {PATH_MAX} bytes or more")
         self.save(decision="PREPARED", name=names[0], token=token, a=layer, b=None, creating=False,
                   restart=info["HostConfig"].get("RestartPolicy") or {"Name": "no"}, sysbox=under_sysbox(info))
         return {"container": container, "image": info["Image"]}
