@@ -20,7 +20,7 @@ def host(tmp_path, monkeypatch):
         containers[cid] = {
             "Id": cid, "Name": f"/{name}", "Image": "sha256:image", "Config": {"Labels": labels},
             "State": {"Running": False, "Pid": 0}, "GraphDriver": {"Name": "overlay2", "Data": {"UpperDir": f"{layer}/diff"}},
-            "HostConfig": {"Runtime": "runc", "RestartPolicy": {"Name": "unless-stopped"}},
+            "HostConfig": {"Runtime": "runc", "RestartPolicy": {"Name": "unless-stopped"}}, "Mounts": [],
         }
         return layer
 
@@ -104,6 +104,16 @@ def test_a_running_replacement_or_another_image_is_refused(host):
     host.containers["bbbb"]["State"] = {"Running": False}
     with pytest.raises(swap.Refused, match="other_image_layers"):
         host.job.replace("bbbb")
+
+
+def test_a_volume_that_would_go_with_the_old_container_is_refused(host):
+    host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
+    host.containers["aaaa"]["Mounts"] = [{"Type": "volume", "Name": "f" * 64, "Destination": "/var/lib/docker"},
+                                         {"Type": "volume", "Name": "volume_1", "Destination": "/root"}, {"Type": "bind"}]
+    with pytest.raises(swap.Refused, match="volume_not_carried_over: /var/lib/docker$"):
+        host.job.replace("bbbb")
+    host.containers["bbbb"]["Mounts"] = [{"Type": "volume", "Name": "f" * 64, "Destination": "/var/lib/docker"}]
+    host.job.replace("bbbb")
 
 
 def test_files_at_neither_path_change_nothing(host):

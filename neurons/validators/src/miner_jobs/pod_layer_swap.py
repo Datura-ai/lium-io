@@ -277,6 +277,12 @@ class LayerSwap:
         old = inspect(a["id"])
         self._check(old, a)
         self._check(info, b)
+        # an image's VOLUME and the pod's inner Docker data are in volumes with no name of their own: they go with A
+        mounted = {m.get("Name") for m in info["Mounts"]}
+        lost = [m["Destination"] for m in old["Mounts"]
+                if re.fullmatch("[0-9a-f]{64}", m.get("Name") or "") and m["Name"] not in mounted]
+        if lost:
+            raise Refused("volume_not_carried_over", " ".join(lost))
         if under_sysbox(old):
             said = wait_for_sysbox(a["id"])
             if not said:

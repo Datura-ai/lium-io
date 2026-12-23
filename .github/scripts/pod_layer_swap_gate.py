@@ -291,6 +291,22 @@ def case_encrypted_volume():
     docker("volume", "rm", volume)
 
 
+def case_anonymous_volumes():
+    """The volume of a pod's inner Docker data has no name and goes with its container, unless the next one mounts it."""
+    pod = Pod(args=["-v", "/var/lib/docker"])
+    pod.up()
+    s = pod.session()
+    assert s.try_("replace", container=pod.create(pod.park(s)))["reason"] == "volume_not_carried_over"
+    pod.undo(s)
+    pod.check()
+    volume = next(m["Name"] for m in pod.info()["Mounts"])
+    pod.args = ["-v", f"{volume}:/var/lib/docker"]
+    pod.recreate()
+    pod.check()
+    pod.delete()
+    docker("volume", "rm", volume)
+
+
 def case_full_quota():
     if not has_quota():
         return "no disk quota in this setup"
