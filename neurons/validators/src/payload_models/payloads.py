@@ -478,7 +478,7 @@ class ContainerCreateRequest(ContainerBaseRequest):
     # (RDMA, nvidia-caps) even when every GPU the host shows is requested. None from an older backend.
     whole_host: bool | None = None
     # True on a recreate the platform started itself: the replacement gets the writable layer of the pod's current
-    # container (services/pod_layer_swap_session.py) or the recreate is refused. None from an older backend.
+    # container (services/pod_layer_keep.py) or the recreate is refused. None from an older backend.
     keep_container_layer: bool | None = None
 
 
