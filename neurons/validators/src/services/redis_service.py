@@ -370,6 +370,10 @@ def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
     # lapsed must not free a retry's lock, and a restarted connector releases exactly its cut-off creates' locks
     return f"create:{pod_id}:{create_id}" if create_id else f"create:{pod_id}"
 
+
+# goes before the token of a customer's create: another customer's create does not wait behind it
+_CUSTOMER_CREATE = b"customer-"
+
 # DAH-2475: connection-pool resilience. The client used to be built with no options at all, which
 # meant an UNBOUNDED pool and no retries: a wave of concurrent container creates each grabbed a fresh
 # connection, and the resulting thundering herd of new TCP connects timed out ("Timeout connecting to
@@ -822,13 +826,14 @@ class RedisService:
         )
 
     @asynccontextmanager
-    async def executor_create_exclusion(self, executor_id: str, pod_id: str):
+    async def executor_create_exclusion(self, executor_id: str, pod_id: str, customer: bool = False):
         """Hold the per-executor create lock around a renter's create_container (DAH-3436, review).
 
         The lock keeps the rental probe off a node whose rent is being created (the probe's sweep would
         remove the renter's `pod_*` container) and makes a renter's create wait while the probe's create
-        is on the host, at most EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT (a second renter create on the same
-        executor waits behind the first the same way). A lock that cannot be taken (Redis unreachable, or
+        is on the host, at most EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT. A customer's create takes the lock over
+        from another customer's at once: on a split node it used to wait out the neighbour's image pull, and the
+        sweep keeps a pod it was not told of (DAH-5392). A lock that cannot be taken (Redis unreachable, or
         still held at the deadline) is logged and the create goes ahead: the validator's own housekeeping
         never refuses a renter. Yields whether the lock is held. A release after the TTL passed
         (LockNotOwnedError) is expected for a slow create and ignored.
@@ -836,7 +841,14 @@ class RedisService:
         lock = self.executor_create_lock(executor_id)
         held = False
         try:
-            held = bool(await lock.acquire(token=_renter_create_lock_token(pod_id, renter_create_id.get())))
+            token = _renter_create_lock_token(pod_id, renter_create_id.get()).encode()
+            if customer:
+                token = _CUSTOMER_CREATE + token
+            for _ in range(EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT):
+                held = customer and await self._take_over_neighbours_create_lock(lock, pod_id, token)
+                held = held or await lock.acquire(token=token, blocking_timeout=1)
+                if held:
+                    break
             if not held:
                 logger.warning(
                     _m(f"Create lock for executor {executor_id} still held at the deadline; creating without it")
@@ -861,6 +873,22 @@ class RedisService:
                             extra={"error": str(e)},
                         )
                     )
+
+    async def _take_over_neighbours_create_lock(self, lock: aioredis.lock.Lock, pod_id: str, token: bytes) -> bool:
+        async with self.redis.pipeline(transaction=True) as pipe:
+            await pipe.watch(lock.name)
+            holder = await pipe.get(lock.name) or b""
+            # a retry still waits for its own pod's earlier create, whose container it would remove
+            if not holder.startswith(_CUSTOMER_CREATE) or f"create:{pod_id}".encode() in holder:
+                return False
+            pipe.multi()
+            pipe.set(lock.name, token, ex=EXECUTOR_CREATE_LOCK_TIMEOUT)
+            try:
+                await pipe.execute()
+            except redis.exceptions.WatchError:
+                return False
+        lock.local.token = token  # what lock.release() compares; the neighbour's own release now frees nothing
+        return True
 
     @asynccontextmanager
     async def pod_start_stop_lock(self, slot: str):
@@ -926,7 +954,9 @@ class RedisService:
         try:
             async with self.redis.pipeline(transaction=True) as pipe:
                 await pipe.watch(key)
-                if await pipe.get(key) != _renter_create_lock_token(pod_id, create_id).encode():
+                if (await pipe.get(key) or b"").removeprefix(_CUSTOMER_CREATE) != _renter_create_lock_token(
+                    pod_id, create_id
+                ).encode():
                     return
                 pipe.multi()
                 pipe.delete(key)

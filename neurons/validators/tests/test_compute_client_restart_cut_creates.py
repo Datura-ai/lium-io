@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1566,6 +1567,45 @@ async def test_a_late_release_by_a_create_whose_lock_lapsed_keeps_the_retrys_loc
     await create_a.__aexit__(None, None, None)
 
     assert not await redis_service.executor_create_lock("exec-1").acquire(blocking=False)
+
+
+@pytest.mark.asyncio
+async def test_a_customers_create_does_not_wait_behind_another_customers() -> None:
+    redis_service = _fakeredis_service()
+    first = redis_service.executor_create_exclusion("exec-1", "pod-1", customer=True)
+    assert await first.__aenter__()
+    second = redis_service.executor_create_exclusion("exec-1", "pod-2", customer=True)
+
+    assert await asyncio.wait_for(second.__aenter__(), 0.5)
+
+    # the first create's end leaves the lock to the second, which still keeps the rental probe off the node
+    await first.__aexit__(None, None, None)
+    assert not await redis_service.executor_create_lock("exec-1").acquire(blocking=False)
+    await second.__aexit__(None, None, None)
+    assert await redis_service.executor_create_lock("exec-1").acquire(blocking=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("holder", ["probe", "filler", "same-pod"])
+async def test_a_customers_create_still_waits_for_the_probe_a_filler_and_its_own_pod(holder: str) -> None:
+    redis_service = _fakeredis_service()
+    lock = redis_service.executor_create_lock("exec-1")
+    if holder == "probe":
+        assert await lock.acquire(blocking=False)
+        release = lock.release
+    else:
+        pod_id, customer = ("filler-1", False) if holder == "filler" else ("pod-1", True)
+        other = redis_service.executor_create_exclusion("exec-1", pod_id, customer=customer)
+        assert await other.__aenter__()
+        release = functools.partial(other.__aexit__, None, None, None)
+    create = redis_service.executor_create_exclusion("exec-1", "pod-1", customer=True)
+    waiting = asyncio.ensure_future(create.__aenter__())
+    await asyncio.sleep(0.3)
+    assert not waiting.done()
+
+    await release()
+
+    assert await asyncio.wait_for(waiting, 3)
 
 
 @pytest.mark.asyncio
