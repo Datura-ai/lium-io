@@ -54,6 +54,8 @@ head -c 20000000 /dev/urandom > big; ln big hard; ln -s big soft; mkfifo pipe
 echo 'echo suid' > suid; chown 1000:1000 many/1 suid; chmod 4755 suid
 cp /bin/cat capable; setcap cap_net_raw+ep capable
 echo acl > acl; setfacl -m u:1234:r acl || true  # not on every kernel under Sysbox
+n=$(printf 'd%.0s' $(seq 200)); deep=/renter; for i in $(seq 20); do deep=$deep/$n; done  # too long only on the host
+mkdir -p $deep; echo deep > $deep/file; chown 1000:1000 $deep/file
 mkdir -p /var/lib/docker/gate; echo nested > /var/lib/docker/gate/file; chown 1000:1000 /var/lib/docker/gate/file
 rm /usr/share/gate/deleted; echo renter > /usr/share/gate/changed; mkdir /usr/share/gate/new
 """

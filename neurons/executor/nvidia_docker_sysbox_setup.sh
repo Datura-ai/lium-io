@@ -381,7 +381,7 @@ layer_reset_program() {
 #!/usr/bin/python3 -I
 # Lium (nvidia_docker_sysbox_setup.sh): shift back the writable layer a sysbox pod kept after an unclean stop, the way
 # sysbox's own stop does. Runs at boot before Docker; --dry-run only prints. Setuid bits and file capabilities kept.
-import atexit, errno, hashlib, itertools, json, os, re, stat, struct, subprocess, sys, time
+import atexit, contextlib, errno, hashlib, itertools, json, os, re, resource, stat, struct, subprocess, sys, time
 
 DRY = "--dry-run" in sys.argv
 ROOT = os.environ.get("LIUM_LAYER_RESET_ROOT", "")
@@ -392,6 +392,7 @@ ADDRESS = os.environ.get("LIUM_CONTAINERD_ADDRESS", "/run/containerd/containerd.
 _socket = None
 # mode and file capabilities of each entry of a batch whose chown clears them, written before its chowns, replayed first
 JOURNAL = ROOT + "/var/lib/lium-sysbox-layer-reset/pending.jsonl"
+SHORT = 4000  # bytes of a path a system call still takes (PATH_MAX is 4096)
 BATCH = 512  # entries per journal write: bounds its size and the fsyncs a layer with many files costs
 ACLS = ("system.posix_acl_access", "system.posix_acl_default")
 # set on tmpfs each time Docker starts (unit drop-in): a reset belongs only before Docker's first start of a boot
@@ -479,6 +480,21 @@ def pod_base(i, ids):
     return start + (i - start) // RANGE * RANGE if start <= i < start + count else None
 
 
+@contextlib.contextmanager
+def reach(path):
+    # a renter's path can pass PATH_MAX on the host: its folders are then opened piece by piece, the rest goes by /proc
+    fds = []
+    try:
+        while len(os.fsencode(path)) > SHORT:
+            cut = path.rindex("/", 0, SHORT // 4)  # a character is at most 4 bytes
+            fds.append(os.open(path[:cut], os.O_PATH | os.O_DIRECTORY))
+            path = f"/proc/self/fd/{fds[-1]}{path[cut:]}"
+        yield path
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
 def xattr(path, name):
     # None only when the attribute is absent or the filesystem has none; any other read error must stop the reset
     # before a chown drops what could not be read
@@ -561,36 +577,32 @@ def shift_batch(paths, base):
     n = 0
     todo = []
     for path in paths:
-        try:
-            st = os.lstat(path)
+        with reach(path) as p:
+            st = os.lstat(p)
             link = stat.S_ISLNK(st.st_mode)
-            changed = 0 if link else shift_acls(path, base)
-        except OSError as e:
-            # a renter's path past PATH_MAX on the host (ENAMETOOLONG) stays as it is in that pod and must not fail
-            # the reset for every pod; any other error fails the unit, so the next boot retries the layer
-            if e.errno != errno.ENAMETOOLONG:
-                raise
-            print(f"skipped ...{path[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
-            continue
-        uid, gid = back(st.st_uid, base[0]), back(st.st_gid, base[1])
-        if (uid, gid) != (st.st_uid, st.st_gid):
-            changed = 1
-            if not DRY:
-                caps = None if link else xattr(path, "security.capability")
-                todo.append((path, uid, gid, link, stat.S_IMODE(st.st_mode), caps))
+            changed = 0 if link else shift_acls(p, base)
+            uid, gid = back(st.st_uid, base[0]), back(st.st_gid, base[1])
+            if (uid, gid) != (st.st_uid, st.st_gid):
+                changed = 1
+                if not DRY:
+                    caps = None if link else xattr(p, "security.capability")
+                    todo.append((path, uid, gid, link, stat.S_IMODE(st.st_mode), caps))
         n += changed
     # journaled resolved (Docker is down now), so replay's check holds for a data root behind a link and for layers
     # outside it (containerd's image store)
     entries = [{"p": os.path.realpath(p), "m": m, "c": c.hex() if c else None}
                for p, _, _, link, m, c in todo if not link and (c or m & (stat.S_ISUID | stat.S_ISGID))]
+    # shortcut: restore() cannot check a longer path for links, so a power cut in this batch loses that file's setuid bit
+    entries = [e for e in entries if len(os.fsencode(e["p"])) <= SHORT]
     if entries:
         journal(entries)
     for path, uid, gid, link, mode, caps in todo:
-        os.lchown(path, uid, gid)
-        if not link:
-            os.chmod(path, mode)  # chown clears setuid/setgid
-            if caps:
-                os.setxattr(path, "security.capability", caps, follow_symlinks=False)
+        with reach(path) as p:
+            os.lchown(p, uid, gid)
+            if not link:
+                os.chmod(p, mode)  # chown clears setuid/setgid
+                if caps:
+                    os.setxattr(p, "security.capability", caps, follow_symlinks=False)
     if entries:
         os.sync()  # the batch's restored metadata is on disk before its journal goes
         os.remove(JOURNAL)
@@ -627,40 +639,32 @@ def save_point(cursor, key, n, last):
     os.replace(tmp, cursor)
 
 
-def unreadable(e):
-    if e.errno != errno.ENAMETOOLONG:
-        raise e
-    print(f"skipped ...{(e.filename or '')[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
-
-
 def walk(top):
     # every entry under top, a directory before its contents. One open directory per level, read entry by entry:
     # memory stays at the depth, however many entries a directory holds, and no recursion (os.walk before Python 3.12
     # recursed once per level). Unchanged directories list in the same order, which resume_point relies on
     dirs = []
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # the usual 1024 ends a tree deeper than that
 
     def enter(path):
-        try:
-            dirs.append(os.scandir(path))
-        except OSError as e:
-            unreadable(e)
+        with reach(path) as p:
+            dirs.append((path, os.scandir(p)))
 
     enter(top)
     try:
         while dirs:
-            try:
-                entry = next(dirs[-1], None)
-            except OSError as e:
-                unreadable(e)
-                entry = None
+            path, it = dirs[-1]
+            entry = next(it, None)
             if entry is None:
-                dirs.pop().close()
+                dirs.pop()[1].close()
                 continue
-            yield entry.path
+            path += "/" + entry.name
+            yield path
             if entry.is_dir(follow_symlinks=False):
-                enter(entry.path)
+                enter(path)
     finally:
-        for it in dirs:
+        for _, it in dirs:
             it.close()
 
 
@@ -931,7 +935,8 @@ def layer_mode(upper):
         return CLEAN  # no sysbox range: no layer can be in one
     slices = set()
     for path in itertools.chain([ROOT + upper], walk(ROOT + upper)):
-        owner = os.lstat(path)
+        with reach(path) as p:
+            owner = os.lstat(p)
         for base, first in ((pod_base(owner.st_uid, uids), uids[0]), (pod_base(owner.st_gid, gids), gids[0])):
             if base is not None:
                 slices.add(base - first)
