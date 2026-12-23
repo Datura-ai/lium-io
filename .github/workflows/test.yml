@@ -93,7 +93,7 @@ jobs:
   validators:
     name: Validators Tests
     needs: route
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    if: ${{ !cancelled() && needs.route.outputs.validators == 'true' && needs.route.outputs.approved == 'true' && (github.event_name == 'merge_group' || vars.MERGE_QUEUE_ENABLED != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -131,7 +131,7 @@ jobs:
   executor:
     name: Executor Tests
     needs: route
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    if: ${{ !cancelled() && needs.route.outputs.executor == 'true' && needs.route.outputs.approved == 'true' && (github.event_name == 'merge_group' || vars.MERGE_QUEUE_ENABLED != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
