@@ -232,9 +232,10 @@ class ExpressLane:
         self._rechecks_in_flight: dict[str, str] = {}  # executor id -> miner hotkey
         # Recheck-only runs kept between ticks, so a deferral and the lost-session count outlive one tick.
         self._recheck_pending: dict[str, _Pending] = {}
-        # (miner hotkey, executor id) -> when the portal last listed it (monotonic).
+        # (miner hotkey, executor id) of the last snapshot, and since when a node of an earlier one is missing (monotonic).
         # shortcut: in memory, so a node removed while the validator restarts keeps its GPUs until its own expiry.
-        self._last_listed: dict[tuple[str, str], float] = {}
+        self._listed: set[tuple[str, str]] = set()
+        self._missing_since: dict[tuple[str, str], float] = {}
 
     def directories_in_use(self) -> set[str]:
         """Job-files directories a running express verification still reads."""
@@ -317,16 +318,21 @@ class ExpressLane:
         can still take them again. Only for miners routed through the central miner: of the others the portal lists new
         nodes only, so a node missing there is not a removed one."""
         now = time.monotonic()
-        central = self.subtensor_client.hotkeys_routed_via_central_miner
         listed = {(hotkey, e.id) for hotkey, executors in snapshot.items() for e in executors}
-        self._last_listed.update(dict.fromkeys(listed, now))
-        for node, last_listed in list(self._last_listed.items()):
-            if node in listed:
-                continue
-            if node[0] in central:
+        self._missing_since = {
+            node: since
+            for node, since in {**dict.fromkeys(self._listed - listed, now), **self._missing_since}.items()
+            if node not in listed and now - since <= SCHEDULED_WINDOW_SECONDS
+        }
+        self._listed = listed
+        central = self.subtensor_client.hotkeys_routed_via_central_miner
+        missing = [node for node in self._missing_since if node[0] in central]
+        # that set can be older than the snapshot: a miner that just left the central miner has removed no node
+        opted_in = await self.portal_api.get_opted_in_miners() if missing else None
+        still_central = {miner.miner_hotkey for miner in opted_in or []}
+        for node in missing:
+            if node[0] in still_central:
                 await self.redis_service.release_gpus_of_removed_node(*node)
-            if now - last_listed > SCHEDULED_WINDOW_SECONDS:
-                del self._last_listed[node]
 
     async def _restore_first_seen(self) -> None:
         """Newly queued executors take their first sighting from Redis (written now when there is none),

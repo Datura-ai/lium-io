@@ -319,13 +319,21 @@ async def test_nothing_runs_before_the_first_cycle_has_started(monkeypatch, wall
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("central", [True, False])
-async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(monkeypatch, wallet, central):
+@pytest.mark.parametrize(
+    "central,opted_in",
+    [(True, ["miner-a"]), (False, []), (True, []), (True, None)],
+    ids=["removed", "self-hosted", "just-left-the-central-miner", "portal-read-failed"],
+)
+async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(monkeypatch, wallet, central, opted_in):
     old, other, new = str(uuid4()), str(uuid4()), str(uuid4())
     kept = _portal_executor(other, registered_seconds_ago=None)
     harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(old, None), kept]}, [_Neuron("miner-a")])
     if central:
         harness.lane.subtensor_client.hotkeys_routed_via_central_miner = frozenset({"miner-a"})
+    harness.portal_api.get_opted_in_miners = AsyncMock(
+        return_value=opted_in and [Mock(miner_hotkey=hotkey) for hotkey in opted_in]
+    )
+    removed = opted_in == ["miner-a"]
     redis_service = harness.redis_service
 
     async def passes(executor_id: str, gpu: str) -> bool:
@@ -343,14 +351,16 @@ async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(mon
 
     harness.portal_api.get_all_executors.return_value = {"miner-a": [kept]}
     await harness.tick_and_settle()
-    if central:
+    if removed:
         assert await passes(old, "gpu-1")  # a check that was running at the removal ends after it
         await harness.tick_and_settle()
-    assert await passes(new, "gpu-1") is central  # a self-hosted miner's node can be missing without being removed
+    assert await passes(new, "gpu-1") is removed  # any other missing node can still be there
     assert not await passes(str(uuid4()), "gpu-2")  # a node still listed keeps its GPU
-    if central:
+    assert (await redis_service.get_verified_job_info("miner-a", old))["uuids"] == "gpu-1"  # as after a lapse
+    if removed:
         await harness.tick_and_settle()
-        assert not await passes(old, "gpu-1")
+        await passes(old, "gpu-1")
+        assert await redis_service.redis.get(gpu_anchor_holder_key("gpu-1")) == f"miner-a:{new}".encode()
 
 
 @pytest.mark.asyncio

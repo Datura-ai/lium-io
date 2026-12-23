@@ -563,9 +563,9 @@ def holder_still_held(
     card the claimant's attestation shows under it (`attested`, the holder's GPU_IDENTITY_ATTESTED_PREFIX value, JSON
     UUID -> identity; `claimed_identity`, the claimant's): the host picks which UUID it shows with an attested card, so
     a UUID alone is not proof the two nodes list the same card. Only the
-    holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), so no other node's run
-    releases a holder. A bare executor id (a record from before the per-hotkey key) holds none; get_verified_job_info
-    moves it to its listed owner."""
+    holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS) or when its provider
+    removes the node, so no other node's run releases a holder. A bare executor id (a record from before the per-hotkey
+    key) holds none; get_verified_job_info moves it to its listed owner."""
     if ":" not in holder or not pass_covers(last_pass, card):
         return False
     if holder.rpartition(":")[0] == claimant.rpartition(":")[0]:
@@ -2345,11 +2345,9 @@ class RedisService:
         return lost
 
     async def release_gpus_of_removed_node(self, miner_hotkey: str, executor_id: str) -> None:
-        """The provider removed the node: its record lets its GPUs go, so the same host added again under a new id is
-        listed by its first check instead of after GPU_HOLDER_RELEASE_SECONDS."""
-        field = _verified_job_field(miner_hotkey, executor_id)
-        if anchor_uuids(json.loads(await self.hget(VERIFIED_JOB_COUNT_KEY, field) or "{}")):
-            await self._write_record(field, lambda current: {**current, GPU_ANCHOR_KEY: ""}, holders_seen=None)
+        """The provider removed the node: its pass mark ends now instead of after GPU_HOLDER_RELEASE_SECONDS, so the
+        same host added again under a new id is listed by its first check. The record keeps its GPUs, as after a lapse."""
+        await self.redis.delete(gpu_identity_pass_key(_verified_job_field(miner_hotkey, executor_id)))
 
     async def _write_held_reset(
         self,
