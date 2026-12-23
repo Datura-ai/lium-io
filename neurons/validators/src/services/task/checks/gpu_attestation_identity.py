@@ -328,6 +328,11 @@ async def new_cards_withheld(ctx: Context) -> str | None:
     GpuFingerprintCheck): judged once per cycle (the verdict is kept on ctx for the others) and only within the
     task's time left, so a slow read withholds the cards instead of the deadline cancelling the cycle."""
     listed = _listed(ctx)
+    judged_uuids = reported_gpu_uuids(ctx)
+    rows = ((ctx.state.specs or {}).get("gpu") or {}).get("details") or []
+    # the backend gets these rows: a partial scrape sets no UUID list, and a card outside the list is never judged
+    if not judged_uuids or any(not isinstance(row, dict) or row.get("uuid") not in judged_uuids for row in rows):
+        return FAULT_IDENTITY_UNREAD
     cached = ctx.gpu_cards_judged.get(listed)
     if isinstance(cached, str):
         return cached

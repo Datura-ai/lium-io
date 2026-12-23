@@ -1,6 +1,7 @@
 """RENTED_GPU_DROP: a rented node that lost a GPU is reported the cycle it is seen, once per incident."""
 
 import asyncio
+import dataclasses
 import json
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from neurons.validators.src.services.task.checks import (
     GpuMemoryHealthCheck,
     MachineSpecScrapeCheck,
     RentedGpuDropCheck,
+    machine_spec_scrape,
     rented_gpu_drop,
 )
 from neurons.validators.src.services.task.checks.rented_gpu_drop import (
@@ -1426,6 +1428,36 @@ async def test_a_new_set_the_identity_judgment_does_not_pass_is_reported_without
     assert what.get("withheld_fault") == fault
     # judged only: the drop check writes no identity pass mark of its own
     assert not [key for key in redis.store if key.startswith("gpu_identity:pass:")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("judged", [None, "", ",".join(NEW_SET[:7])], ids=["unset", "empty", "one-card-short"])
+async def test_new_cards_outside_the_judged_list_are_never_posted(context_factory, judged):
+    services = _services()
+    ctx = _ctx(context_factory, services, listed=NEW_SET)
+    state = dataclasses.replace(ctx.state, gpu_uuids=judged)
+    result = await RentedGpuDropCheck().run(
+        ctx.model_copy(update={"runner": FakeRunner(_report("ok")), "state": state})
+    )
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
+    assert (call.kwargs["gpu_details"], call.kwargs["cpu_count"], call.kwargs["ram_total"]) == (None, None, None)
+    assert result.event.what_we_saw["withheld_fault"] == "identity_unread"
+
+
+@pytest.mark.asyncio
+async def test_a_partial_scrape_posts_no_new_cards(context_factory):
+    services = _services()
+    ctx = _ctx(context_factory, services, listed=NEW_SET)
+    specs = ctx.state.specs
+    # as the scrape check calls it after a partial read: no UUID list on the state yet
+    ctx = ctx.model_copy(
+        update={"runner": FakeRunner(_report("ok")), "state": dataclasses.replace(ctx.state, gpu_uuids=None)}
+    )
+    await machine_spec_scrape._report_rented_gpu_loss(ctx, specs, gpu_details=specs["gpu"]["details"])
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
+    assert call.kwargs["gpu_details"] is None
 
 
 async def _held_by(redis, holder, *gpu_uuids, attested=True):
