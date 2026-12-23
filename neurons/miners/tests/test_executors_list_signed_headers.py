@@ -1,5 +1,5 @@
-"""DAH-6430: POST /executors accepts the signed headers (bound to this miner and a 10 s window); the
-signature over the validator's own hotkey stays accepted only while ACCEPT_UNBOUND_SIGNATURES."""
+"""DAH-6430: POST /executors accepts only the signed headers (bound to this miner and a 10 s window); the
+signature over the validator's own hotkey is not enough."""
 
 import asyncio
 import time
@@ -38,7 +38,7 @@ def _legacy():
     )
 
 
-def _verify(miner_hotkey=None, timestamp=None, request=None):
+def _verify(miner_hotkey=None, timestamp=None):
     kwargs = {}
     if miner_hotkey is not None:
         payload = AuthenticationPayload(
@@ -50,7 +50,7 @@ def _verify(miner_hotkey=None, timestamp=None, request=None):
             x_timestamp=timestamp,
             x_signature=f"0x{VALIDATOR.sign(payload.blob_for_signing()).hex()}",
         )
-    return asyncio.run(auth_module.verify_simple_validator_signature(request or _legacy(), _service(), **kwargs))
+    return asyncio.run(auth_module.verify_simple_validator_signature(_legacy(), _service(), **kwargs))
 
 
 def test_signed_headers_for_this_miner_are_accepted():
@@ -58,29 +58,14 @@ def test_signed_headers_for_this_miner_are_accepted():
 
 
 @pytest.mark.parametrize("miner,age", [("own", 60), ("other", 0)], ids=["stale", "another-miner"])
-def test_stale_or_other_miner_headers_are_refused(miner, age, monkeypatch):
+def test_stale_or_other_miner_headers_are_refused(miner, age):
     hotkey = MINER.ss58_address if miner == "own" else OTHER.ss58_address
-    # during the rollout the valid body signature still carries the request (e.g. a skewed clock)
-    assert _verify(hotkey, int(time.time()) - age) == VALIDATOR.ss58_address
-
-    monkeypatch.setattr(auth_module, "ACCEPT_UNBOUND_SIGNATURES", False)
     with pytest.raises(HTTPException) as err:
         _verify(hotkey, int(time.time()) - age)
     assert err.value.status_code in (401, 403)
 
 
-def test_legacy_body_signature_only_while_accepted(monkeypatch):
-    assert _verify() == VALIDATOR.ss58_address
-
-    monkeypatch.setattr(auth_module, "ACCEPT_UNBOUND_SIGNATURES", False)
+def test_the_body_signature_alone_is_refused():
     with pytest.raises(HTTPException) as err:
         _verify()
-    assert err.value.status_code == 401
-
-
-def test_headers_for_another_miner_with_a_bad_body_signature_are_refused():
-    # replayed headers: valid and fresh, but signed for another miner; the body signature is not valid
-    forged = SimpleValidatorRequest(signature="0x" + "00" * 64, validator_hotkey=VALIDATOR.ss58_address)
-    with pytest.raises(HTTPException) as err:
-        _verify(OTHER.ss58_address, int(time.time()), request=forged)
     assert err.value.status_code == 401
