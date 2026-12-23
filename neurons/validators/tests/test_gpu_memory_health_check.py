@@ -167,6 +167,10 @@ def _flags8(faulty) -> list[str]:
     ]
 
 
+IDLE_RESET = {"clear_verified_job_info": True, "clear_verified_job_unrented_only": True}
+RENTED_RESET = {"clear_verified_job_info": True, "clear_verified_job_evidence": {"rented_pod_ids": ["pod-1"]}}
+
+
 def _live_rental(gpu_uuids: list[str] | None = None) -> RentedExecutorsResponse:
     executor = default_executor()
     return RentedExecutorsResponse(
@@ -195,7 +199,7 @@ async def test_a_broken_card_fails_an_idle_node_and_stops_its_pipeline(context_f
         True,
         Msg.FAILED.reason,
     )
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates == IDLE_RESET
     assert result.event.what_we_saw["flags"] == FLAGS
     assert success is False
     assert runner.calls[0]["cmd"].endswith("-I - --nvml-only")
@@ -213,7 +217,7 @@ async def test_a_broken_card_under_a_live_rental_fails_without_stopping_verifica
     result = await GpuMemoryHealthCheck().run(ctx)
 
     assert (result.passed, result.fatal) == (False, False)
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates == RENTED_RESET
     # DAH-4683: the backend hides the node and refuses new rentals; the live pod is untouched
     [entry] = availability_errors([result.event])
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
@@ -245,7 +249,7 @@ async def test_under_a_live_rental_a_broken_card_resets_only_when_no_card_works(
     result = await GpuMemoryHealthCheck().run(ctx)
 
     assert (result.passed, result.fatal) == (False, False)
-    assert result.updates == ({"clear_verified_job_info": True} if reset else {})
+    assert result.updates == (RENTED_RESET if reset else {})
     # the node stays hidden from new rentals either way; the renter keeps the rental and pays for it
     [entry] = availability_errors([result.event])
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
@@ -323,7 +327,7 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
     result = await check.run(ctx())
 
     assert (result.passed, result.fatal) == (False, False)
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates == RENTED_RESET
     [entry] = availability_errors([result.event])
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert entry.what_we_saw["flags"] == RESET_REQUIRED
@@ -383,7 +387,7 @@ async def test_a_free_working_card_does_not_withhold_the_reset_of_a_rental_whose
 
     result = await GpuMemoryHealthCheck().run(make_ctx(context_factory, runner, rented_data=_live_rental(held)))
 
-    assert result.updates == ({"clear_verified_job_info": True} if reset else {})
+    assert result.updates == (RENTED_RESET if reset else {})
 
 
 @pytest.mark.asyncio
@@ -491,3 +495,4 @@ async def test_a_fault_read_before_the_session_drops_in_its_marker_write_is_kept
     [entry] = availability_errors(events)
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert last.clear_verified_job_info is True
+    assert last.clear_verified_job_evidence["rented_pod_ids"] == ["pod-1"]

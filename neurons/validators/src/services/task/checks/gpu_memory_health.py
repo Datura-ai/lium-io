@@ -487,16 +487,21 @@ class GpuMemoryHealthCheck:
                 broken = named | set(failing) | set(card_fault_uuids(report) or [])
                 listed = {g.get("uuid") for g in (report.get("nvml") or {}).get("gpus") or [] if isinstance(g, dict)}
                 working = set() if "None" in broken else listed - {None} - broken
-                held = [pod.gpu_uuids for pod in rental_of_this_node(ctx).pods] if rented else []
+                pods = rental_of_this_node(ctx).pods if rented else []
+                held = [pod.gpu_uuids for pod in pods]
                 if all(held):  # an older backend names no cards: then any listed card counts
                     working &= {uuid for uuids in held for uuid in uuids}
                 if rented and working:
                     what["working_cards"] = len(working)
+                # the backend leaves the node active when a pod this cycle did not see runs on it by now
+                reset = {"clear_verified_job_unrented_only": True}
+                if rented:
+                    reset = {"clear_verified_job_evidence": {"rented_pod_ids": [pod.pod_id for pod in pods]}}
                 event = render_message(failure_message, ctx=ctx, check_id=self.check_id, what=what)
                 return CheckResult(
                     passed=False,
                     event=event,
-                    updates={} if rented and working else {"clear_verified_job_info": True},
+                    updates={} if rented and working else {"clear_verified_job_info": True, **reset},
                     fatal=not rented,
                 )
             message = Msg.FLAGGED
