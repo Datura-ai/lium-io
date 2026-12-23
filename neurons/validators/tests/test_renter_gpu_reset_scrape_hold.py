@@ -134,6 +134,8 @@ async def _cycle(context_factory, service, *, specs, pod_gpu_count: int | None =
         ok, events, ctx = await Pipeline(
             [MachineSpecScrapeCheck(), GpuLossHoldCheck(), GpuFingerprintCheck(), TenantEnforcementCheck()], _Sink()
         ).run(ctx)
+    # the GPU identity check is not in this pipeline: its pass (the holders it read) is taken as given
+    ctx = ctx.model_copy(update={"gpu_anchor_holders_seen": {}})
     await ResultHandler(redis_service=service, dry_run=False)._persist_verification_data(
         miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, verified_job_info=ctx.verified, context=ctx, success=ok
     )
@@ -454,6 +456,7 @@ async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_o
     service = _redis_service()
     previous = _rented_scored("node-1").model_copy(update=_TIER_FLAGS[scored_on])
     previous.gpu_model = "NVIDIA H100 80GB HBM3"
+    previous.filler_revenue_per_gpu_hour_at_secure_sample = 9.9
     await remember_rented_scored_results({"5Miner": [previous]}, service, job_block=PREV_BLOCK)
     held = _failed("node-1", Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason).model_copy(update=_TIER_FLAGS[held_on])
     job_results = {"5Miner": [held]}
@@ -468,6 +471,8 @@ async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_o
     assert (carried.is_flex, carried.is_spot) == (held.is_flex, held.is_spot)
     assert carried.filler_revenue_per_gpu_hour == (2.5 if average_read_as == "spot" else None)
     assert carried.filler_revenue_per_gpu_hour_at_spot_sample == (2.5 if held_on == "flex" else None)
+    # read fresh too: this sample is too thin for a secure node
+    assert carried.filler_revenue_per_gpu_hour_at_secure_sample is None
 
 
 @pytest.mark.asyncio

@@ -875,7 +875,7 @@ def _gate_ctx(
 def _remember(redis_service, ctx, pairs=MEMORY_PAIRS):
     # a completed check this validator process saved: the memory in Redis and the readiness to republish it
     redis_service.verified_ports[(ctx.miner_hotkey, "executor-123")] = {
-        "identity": PortConnectivityCheck._port_setup_fingerprint(ctx),
+        "identity": PortConnectivityCheck.port_setup_fingerprint(ctx),
         "pairs": pairs,
         "ttl": 86400,
     }
