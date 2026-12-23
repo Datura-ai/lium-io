@@ -102,6 +102,21 @@ def test_host_probe_command_reads_the_current_alias_at_call_time(
     assert named in command and other not in command
 
 
+def test_host_probe_reads_the_docker_root_filesystem_and_its_free_disk_through_the_host_view():
+    # DAH-7683: the executor shares the host's PIDs, so pid 1's root is the host's filesystem
+    assert "stat -f -c '%T %a %S' \"/proc/1/root$root\"" in _volume_host_probe_command(with_df=False)
+
+    stdout = "ROOT\t/var/lib/docker\nROOTFS\txfs 1000 4096\nVOLS\t0\nPLUGIN\ttrue\n"
+    probe = _parse_volume_host_probe(stdout, with_df=False)
+    assert (probe.docker_root_fs_type, probe.docker_root_free_bytes) == ("xfs", 4_096_000)
+    # stat names a filesystem it does not know with a space in the name
+    unknown = _parse_volume_host_probe(stdout.replace("xfs 1000", "UNKNOWN (0x2fc12fc1) 1000"), with_df=False)
+    assert (unknown.docker_root_fs_type, unknown.docker_root_free_bytes) == ("UNKNOWN (0x2fc12fc1)", 4_096_000)
+    # no answer from stat: unknown, never an error
+    no_answer = _parse_volume_host_probe(stdout.replace("ROOTFS\txfs 1000 4096\n", "ROOTFS\t\n"), with_df=False)
+    assert (no_answer.docker_root_fs_type, no_answer.docker_root_free_bytes) == ("", None)
+
+
 @pytest.mark.asyncio
 async def test_probe_volume_host_lets_a_session_that_may_stay_taken_stop_the_create(
     docker_service, monkeypatch

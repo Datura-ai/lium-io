@@ -9,7 +9,7 @@ import re
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
@@ -148,6 +148,7 @@ def flags(*, read_pressure: bool = True, enforce_pressure: bool = False, reachab
         CONTAINER_DOWNLOAD_SPEED_MIN_MBPS=10.0,
         CONTAINER_SPEED_FLEET_RULE_ENFORCED=enforced,
         CONTAINER_UPLOAD_SPEED_MIN_MBPS=10.0,
+        CONTAINER_LONG_RTT_SINK="",
         DISK_PRESSURE_CHECK_ENABLED=read_pressure,
         DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED=enforce_pressure,
     )
@@ -632,8 +633,47 @@ async def test_the_rented_upload_and_its_time_come_only_with_the_enforced_rule(e
         assert module.min_task_seconds_left() == module.MIN_TASK_SECONDS_LEFT + (module.UPLOAD_SECONDS if enforced else 0)
         command = throughput_command(False, ["c"])
     assert ("upl cf_up" in command) is enforced
+    # DAH-7387: the rented reading runs the idle check's own path read, never a measurement of its own
+    assert "ping -q -c 50 -i 0.2 1.1.1.1" in command
     # enforced, the missing upload line is a probe that died early; record-only nothing was asked of it
     assert net == ("inconclusive" if enforced else "pass")
+
+
+async def test_the_rented_reading_records_the_path_read():
+    downloads = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0) + UP
+    path = "lium_path_loss target=1.1.1.1 50 packets transmitted, 40 packets received, 20% packet loss\n"
+    with flags():
+        ctx = make_ctx(snaps() + disk() + downloads + path)[0]
+        reading, _, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+    assert reading["path"]["loss"][0]["loss_pct"] == 20.0 and reading["path"]["long_rtt_upload"] is None
+
+
+# DAH-7387 review: the record-only path read never turns a due reading into a late skip; with only the reading's own
+# budget left the reading runs without it
+@pytest.mark.parametrize("extra, with_path", [(1, False), (download_module.PING_SECONDS, True)])
+async def test_the_path_read_runs_only_when_the_cycle_has_its_seconds_too(extra, with_path):
+    with flags():
+        ctx, runner = make_ctx(GOOD)
+        with patch.object(module, "task_seconds_left", lambda ctx: module.min_task_seconds_left() + extra):
+            result = await RentedThroughputCheck().run(ctx)
+    assert result.passed and len(runner.commands) == 1 and stored(ctx)["late_skips"] == 0
+    assert ("ping -q -c 50" in runner.commands[0]) is with_path
+    assert (stored(ctx)["reading"]["path"] is not None) is with_path
+
+
+# DAH-7387 review: the network side's counters end when the fetches end, not after the path read's pings and flow
+def test_the_network_snapshot_is_taken_when_the_fetches_end():
+    out = subprocess.run(
+        ["sh", "-c", "snap() { echo SNAP; }; printf 'a\\nlium_path_begin\\nloss\\nlast' " + module.SNAP_AT_PATH],
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert out.splitlines() == ["a", "lium_path_begin", "SNAP", "loss", "last"]
+    cmd = throughput_command(True, ["c"])
+    fetch_run = cmd.split("/usr/bin/docker run")[2]
+    assert fetch_run.index("; wait;") > fetch_run.index('echo "lium_path_begin"') and module.SNAP_AT_PATH in fetch_run
+    assert module.SNAP_AT_PATH not in throughput_command(True, ["c"], path=False)
+    assert subprocess.run(["sh", "-n", "-c", cmd], capture_output=True).returncode == 0
 
 
 # a fetch cut mid-transfer (BusyBox wget's premature-EOF exit 1) is the node's when the validator reaches the endpoint
@@ -1190,8 +1230,8 @@ async def test_a_throughput_failed_node_earns_from_neither_pool(
     job = _make_job(gpu_count=8, rented_gpu_count=rented_gpus)
     job.score, job.job_score = score, job_score
     incentive = _build_incentive(job)
-    incentive._calculate_rental_share = AsyncMock(return_value=0.1)
-    await incentive.calculate_mining_scores()
+    incentive._calculate_rental_share = Mock(return_value=0.1)
+    incentive.calculate_mining_scores()
 
     idle = job.incentive_idle or 0.0
     assert ((job.incentive or 0.0) - idle > 0) is earns  # mining (rented) pool
@@ -1559,6 +1599,8 @@ def test_a_standing_disk_verdict_names_only_a_write_this_reading_judged_failing(
             ["pypi 1.5 Mbps", "cf_up 3.0 Mbps"],
             "network: pypi 1.5 Mbps, cf_up 3.0 Mbps measured, 10 Mbps download, 5 Mbps upload required",
         ),
+        # an upload that did not finish names no rate (ticket 1623)
+        (["cf_up did not finish in 30 s"], "network: cf_up did not finish in 30 s, 5 Mbps required"),
     ],
 )
 def test_a_failed_upload_is_shown_against_the_upload_minimum(failed, detail):

@@ -76,13 +76,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from core.config import settings
-from core.utils import _m, _StructuredMessage, get_extra_info
-from services.executor_image_policy import outdated_image_remediation
+from core.log_message import _m, _StructuredMessage, get_extra_info
+from services.executor_image_policy import image_remediation
 from services.const import MIN_PORT_COUNT
 
 if TYPE_CHECKING:
-    from incentive.rental_price import (
+    from incentive.rental_limits import (
         DiskLimitedRemainder,
         InsufficientDisk,
         InsufficientRam,
@@ -90,7 +89,7 @@ if TYPE_CHECKING:
         PortLimitedRemainder,
         PowerCapIncapable,
     )
-    from services.task_service import JobResult
+    from services.task.models import JobResult
 
 
 class ZeroIncentiveReason(StrEnum):
@@ -182,7 +181,7 @@ class MinerLogLine(BaseModel):
 
     def to_log_line(self) -> str:
         """Render as one string; the caller appends it to result.incentive_logs."""
-        return self.as_internal_log().to_full_string()
+        return _m(self.message, extra=self.fields).to_full_string()
 
     def to_incentive_reason(self) -> IncentiveReason:
         """Typed wire reason for MACHINE_SPEC_CHANNEL (DAH-2340): zero-incentive lines only, never internal_* fields."""
@@ -246,8 +245,8 @@ class MinerLogLine(BaseModel):
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.BANNED_NETWORK_ABUSE,
-            message="Banned for network abuse. Ineligible for scoring and rentals",
-            internal_message="Executor excluded from both pools - banned for network abuse",
+            message="Provider or a GPU on this node is banned. Ineligible for scoring and rentals",
+            internal_message="Executor excluded from both pools - provider or GPU banned",
         )
 
     @staticmethod
@@ -344,13 +343,13 @@ class MinerLogLine(BaseModel):
         )
 
     @staticmethod
-    def no_payout_because_outdated_executor_image(result: JobResult) -> MinerLogLine:
+    def no_payout_because_outdated_executor_image(result: JobResult, executor_image_ref: str) -> MinerLogLine:
         report = result.executor_image_report or {}
-        expected_ref = report.get("expected_ref") or settings.EXECUTOR_IMAGE_REF
+        expected_ref = report.get("expected_ref") or executor_image_ref
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.OUTDATED_EXECUTOR_IMAGE,
-            message=outdated_image_remediation(str(expected_ref), report.get("status")),
+            message=image_remediation(str(expected_ref), report.get("status"), report.get("observed_digest")),
             extra_fields={
                 "executor_image_status": report.get("status"),
                 "observed_digest": report.get("observed_digest"),
@@ -493,17 +492,19 @@ class MinerLogLine(BaseModel):
         )
 
     @staticmethod
-    def no_payout_because_nvidia_driver_below_minimum(result: JobResult) -> MinerLogLine:
+    def no_payout_because_nvidia_driver_below_minimum(result: JobResult, required: str | None) -> MinerLogLine:
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.NVIDIA_DRIVER_BELOW_MINIMUM,
             message=(
                 f"No unrented incentive: NVIDIA driver {result.nvidia_driver_version} is below "
-                "the minimum version required by the network. Upgrade the NVIDIA driver on this "
-                "executor to earn the unrented incentive."
+                f"{required or 'the minimum version'}, the version the network requires for its branch. Upgrade the "
+                "NVIDIA driver on this executor to earn the unrented incentive."
             ),
             extra_fields={
                 "nvidia_driver_version": result.nvidia_driver_version,
+                # the portal and the CLI show this instead of their own copy of the rule
+                "required_nvidia_driver_version": required,
                 # recorded only at multiplier 0; a node blocked before pricing never gets it set
                 "driver_multiplier": 0.0,
             },
@@ -648,11 +649,11 @@ class MinerLogLine(BaseModel):
 
     @staticmethod
     def no_payout_because_disk_limited_remainder(
-        result: JobResult, disk_limited: DiskLimitedRemainder
+        result: JobResult, disk_limited: DiskLimitedRemainder, min_free_disk_gb: int
     ) -> MinerLogLine:
         # `result` is the free portion; the message names the GPUs the missing disk room leaves unpaid
         unpaid: int = disk_limited.unpaid_gpu_count
-        floor: str = f"{settings.MIN_FREE_DISK_GB} GB"
+        floor: str = f"{min_free_disk_gb} GB"
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.DISK_LIMITED_REMAINDER,
@@ -665,7 +666,7 @@ class MinerLogLine(BaseModel):
                 "gpu_count": unpaid,
                 "free_split_count": disk_limited.free_split_count,
                 "paid_split_count": disk_limited.paid_split_count,
-                "required_free_gb": settings.MIN_FREE_DISK_GB,
+                "required_free_gb": min_free_disk_gb,
             },
         )
 
@@ -893,6 +894,7 @@ class MinerLogLine(BaseModel):
         paid_fraction: float,
         pay_factor: float,
         secure_share: float = 1.0,
+        floor_factor: float = 0.0,
     ) -> MinerLogLine:
         cap_note: str = (
             f" Spot cap dilution applied: {result.spot_gpus_in_bucket} idle Spot GPUs of this GPU model "
@@ -906,7 +908,10 @@ class MinerLogLine(BaseModel):
                 "Spot-tier incentive for executor is calculated successfully. Formula: "
                 "unbucketed_share * gpu_count * effective_rate / unbucketed_rental_cost, "
                 f"effective_rate = min({pay_factor:g} * filler_revenue_per_gpu_hour, secure_rate) "
-                f"(secure_rate = {secure_share:g} * hourly_rate * sysbox_multiplier * driver_multiplier) "
+                f"(secure_rate = {secure_share:g} * secure_pay * sysbox_multiplier * driver_multiplier; secure_pay = "
+                f"max(hourly_rate * the Secure cap multiplier of the GPU model and bucket, {floor_factor:g} * "
+                "filler_revenue_per_gpu_hour where a Secure node gets that floor: a sample at the Secure size): "
+                "what an idle Secure node of this configuration is paid) "
                 "* spot_cap_multiplier (min(spot GPUs, spot_cap) / spot GPUs: idle Spot GPUs of the "
                 "GPU model and bucket share the Secure cap, in a pool of their own) "
                 "* spot_pool_multiplier (below 1 when the GPU model's spot nodes together would be paid "

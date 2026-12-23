@@ -246,6 +246,9 @@ TESLA_BOARD_NAME_RE = re.compile(r"Tesla ([A-Z]\d+)(?:-[A-Z0-9]+)?(?:[- ]\d+GB)?
 # The driver can put a board's memory size inside the name ("NVIDIA RTX PRO 5000 72GB Blackwell"): a size variant
 # of a model with its own key is that model, and the VRAM range still judges the card.
 MID_NAME_MEMORY_SIZE_RE = re.compile(r" \d+ ?GB(?= )")
+# Or at its end ("NVIDIA GeForce GTX 1060 3GB", "NVIDIA RTX A2000 12GB"): that model too, but only for a size the model
+# comes in. A size it does not (a memory mod) is no factory variant and keeps its own name.
+END_NAME_MEMORY_SIZE_RE = re.compile(r"(.+) (\d+) ?GB")
 
 
 def normalize_gpu_model(name: str | None) -> str:
@@ -254,8 +257,9 @@ def normalize_gpu_model(name: str | None) -> str:
     Returns:
         - "" if `name` is empty/None.
         - The mapped canonical name if `name.strip()` is in NORMALIZATION_MAP, names a V100 board, or names
-          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key, or carries a memory size inside
-          a GPU_MODEL_RATES key's name.
+          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key, or is such a key without
+          "NVIDIA ", or carries a memory size inside
+          a GPU_MODEL_RATES key's name, or ends in a size that key's model comes in.
         - Otherwise `name.strip()` unchanged (caller decides what to do).
     """
     if not name:
@@ -268,9 +272,20 @@ def normalize_gpu_model(name: str | None) -> str:
     tesla = TESLA_BOARD_NAME_RE.fullmatch(stripped)
     if tesla and f"NVIDIA Tesla {tesla.group(1)}" in GPU_MODEL_RATES:
         return f"NVIDIA Tesla {tesla.group(1)}"
+    # an older workstation card is named without the "NVIDIA " prefix ("Quadro P4000")
+    if f"NVIDIA {stripped}" in GPU_MODEL_RATES:
+        return f"NVIDIA {stripped}"
     family = MID_NAME_MEMORY_SIZE_RE.sub("", stripped, count=1)
     if stripped not in GPU_MODEL_RATES and family in GPU_MODEL_RATES:
         return family
+    sized = END_NAME_MEMORY_SIZE_RE.fullmatch(stripped)
+    if (
+        sized
+        and stripped not in GPU_MODEL_RATES
+        and sized.group(1) in GPU_MODEL_RATES
+        and int(sized.group(2)) * 1024 in GPU_VRAM_SIZES_MB.get(sized.group(1), ())
+    ):
+        return sized.group(1)
     return stripped
 
 
@@ -373,6 +388,49 @@ def matmul_probe_vram_mb(model: str | None, reported_vram_mb: int | None = None)
             return round(reported_vram_mb * VRAM_FLOOR_RATIO)
         return None
     return round(min(sizes) * VRAM_FLOOR_RATIO)
+
+
+# Seconds one wave of the all-cards work-proof took per GB of its sized VRAM (matmul_probe_vram_mb) in the slowest
+# honest pass seen, per canonical model (source on the ticket): the work is sized from VRAM and runs at the card's FP64
+# rate, so it differs ~40x by model. Keyed by the normalize_gpu_model name; a model not listed keeps the fixed bound
+# (matrix_validation_service.allcards_wall_clock_seconds).
+MATMUL_PROOF_SECONDS_PER_GB: dict[str, float] = {
+    "NVIDIA GeForce RTX 5090": 1.264,
+    "NVIDIA GeForce RTX 3090": 3.805,
+    "NVIDIA B300 SXM6 AC": 0.346,
+    "NVIDIA GeForce GTX 1660 Ti": 6.268,
+    "NVIDIA GeForce GTX 1080": 9.25,
+    "NVIDIA GeForce RTX 4090": 2.19,
+    "NVIDIA H100 80GB HBM3": 0.594,
+    "NVIDIA L40S": 1.02,
+    "NVIDIA GeForce RTX 5060 Ti": 4.924,
+    "NVIDIA GeForce RTX 3080": 3.657,
+    "NVIDIA H200": 0.29,
+    "NVIDIA L40": 1.183,
+    "NVIDIA GB300": 0.459,
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition": 0.858,
+    "NVIDIA RTX A4000": 4.566,
+    "NVIDIA B200": 0.378,
+    "NVIDIA RTX A6000": 2.7,
+    "NVIDIA RTX PRO 6000 Blackwell Workstation Edition": 0.84,
+    "NVIDIA RTX 6000 Ada Generation": 1.44,
+    "NVIDIA Tesla V100 Tensor Core GPU": 2.653,
+    "NVIDIA GeForce RTX 5080": 1.114,
+    "NVIDIA GeForce RTX 3060": 5.155,
+    "NVIDIA A100-SXM4-80GB": 0.774,
+    "NVIDIA GeForce RTX 4060 Ti": 3.257,
+    "NVIDIA CMP 170HX": 3.793,
+    "NVIDIA GeForce RTX 4070 Ti SUPER": 2.267,
+    "NVIDIA GeForce RTX 4080 SUPER": 1.49,
+    "NVIDIA RTX PRO 2000 Blackwell": 1.226,
+}
+# the PC name is an alias of the AC card, as in GPU_VRAM_SIZES_MB
+MATMUL_PROOF_SECONDS_PER_GB["NVIDIA B300 SXM6 PC"] = MATMUL_PROOF_SECONDS_PER_GB["NVIDIA B300 SXM6 AC"]
+
+
+def matmul_proof_seconds_per_gb(model: str | None) -> float | None:
+    """The calibrated seconds per GB per wave of the all-cards work-proof for this model, or None if uncalibrated."""
+    return MATMUL_PROOF_SECONDS_PER_GB.get(normalize_gpu_model(model))
 
 
 # DAH-5863: GPUs with no memory of their own that use the host RAM (UNIFIED_MEMORY_GPU_NAMES in the scrape)

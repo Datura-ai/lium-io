@@ -7,13 +7,13 @@ fields, and that a line actually lands in JobResult.incentive_logs.
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
-from incentive.rental_price import (
+from incentive.rental_limits import (
     InsufficientDisk,
     MissingFull8xCapability,
     PortLimitedRemainder,
     PowerCapIncapable,
-    RentalPriceIncentive,
 )
+from incentive.rental_price import RentalPriceIncentive
 from services.task_service import JobResult
 
 H200 = "NVIDIA H200"
@@ -90,7 +90,7 @@ def _job(**overrides) -> JobResult:
         (
             lambda job: MinerLogLine.no_payout_because_banned_network_abuse(job),
             "banned_network_abuse",
-            "network abuse",
+            "GPU on this node is banned",
         ),
         (lambda job: MinerLogLine.no_payout_because_spot_tier(job), "spot_tier", "spot tier"),
         (
@@ -141,7 +141,7 @@ def _job(**overrides) -> JobResult:
             "no unrented-incentive capacity",
         ),
         (
-            lambda job: MinerLogLine.no_payout_because_nvidia_driver_below_minimum(job),
+            lambda job: MinerLogLine.no_payout_because_nvidia_driver_below_minimum(job, "580.178.04"),
             "nvidia_driver_below_minimum",
             "driver",
         ),
@@ -219,7 +219,7 @@ def test_banned_network_abuse_message():
 
     assert (
         line.message
-        == "Banned for network abuse. Ineligible for scoring and rentals"
+        == "Provider or a GPU on this node is banned. Ineligible for scoring and rentals"
     )
 
 

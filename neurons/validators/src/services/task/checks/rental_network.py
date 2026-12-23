@@ -102,7 +102,7 @@ class RentalNetworkCheck:
                     passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what)
                 )
             what["held_from_last_read"] = True
-            return self._unusable(ctx, what)
+            return self._unusable(ctx, what).model_copy(update={"held_from_last_read": True})
         if network is None or rental_network_isolated(network):
             await self._record(ctx, key, unusable=False, read_started=read_started)
             what["present"] = network is not None

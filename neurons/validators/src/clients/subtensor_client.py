@@ -474,10 +474,11 @@ class SubtensorClient:
     def get_evm_address_for_hotkey(self, hotkey):
         return self.hotkey_to_evm_address.get(hotkey, None)
 
-    async def _run_chain_read(
+    async def run_chain_read(
         self, chain_read: Callable[..., ChainReadResult], *args: object, timeout: float | None = None
     ) -> ChainReadResult:
-        # a blocking chain read: in the connector off the event loop, one at a time
+        # every blocking chain call: off the event loop and one at a time, since the substrate websocket is not
+        # thread-safe and a call on the loop stalls every other task (Redis pool waits included) until it returns
         if not self._chain_reads_in_thread:
             return chain_read(*args)
         # the timeout covers the wait behind an earlier read too, since that read can hang
@@ -489,9 +490,9 @@ class SubtensorClient:
             read_in_thread.add_done_callback(lambda _: self._chain_read_lock.release())
             return await asyncio.shield(read_in_thread)
 
-    def _pause_chain_reads_in_thread(self) -> contextlib.AbstractAsyncContextManager:
-        # the loop-side redial closes or replaces the websocket a chain read thread may be using
-        return self._chain_read_lock if self._chain_reads_in_thread else contextlib.nullcontext()
+    def _redial(self) -> None:
+        self._return_to_first_endpoint()
+        self.set_subtensor()
 
     def _read_uid_to_evm_address(self) -> dict[int, str]:
         with _log_sync_block("sync_evm_address_maps", extra=self.default_extra):
@@ -503,7 +504,7 @@ class SubtensorClient:
 
     async def sync_evm_address_maps(self) -> None:
         # the maps are read by the loop, so they are updated here, never from the thread
-        self.uid_to_evm_address.update(await self._run_chain_read(self._read_uid_to_evm_address))
+        self.uid_to_evm_address.update(await self.run_chain_read(self._read_uid_to_evm_address))
 
         for miner in self.miners:
             self.hotkey_to_evm_address[miner.hotkey] = self.uid_to_evm_address.get(miner.uid, None)
@@ -695,7 +696,7 @@ class SubtensorClient:
                     )
                 )
                 return
-            miners = await self._run_chain_read(
+            miners = await self.run_chain_read(
                 self._build_serving_miners_with_opted_in_routing, opted_in_miners, timeout=chain_read_timeout
             )
 
@@ -807,8 +808,9 @@ class SubtensorClient:
         active_hotkeys: set[str] | None = None,
         wait_for_inclusion: bool = False,
         include_registered_scored: bool = False,
-    ) -> bool:
-        """Set weights using accumulated scores with burning already applied.
+    ) -> tuple[bool, int | None]:
+        """Set weights using accumulated scores with burning already applied. Returns whether the chain accepted
+        them and, when it did, the block the chain recorded them in (LastUpdate; None when that read failed).
 
         The miner_scores dict already includes burning logic from calculate_final_weights
         called per cycle. This method just normalizes and sends to chain.
@@ -836,9 +838,9 @@ class SubtensorClient:
                     extra=get_extra_info(self.default_extra),
                 ),
             )
-            return False
+            return False, None
 
-        metagraph = self.get_metagraph()
+        metagraph = await self.run_chain_read(self.get_metagraph)
         if include_registered_scored:
             # DAH-4001: a settled vector is a day old. A provider that removed its last node since then is no longer
             # in the served-miner list, but its hotkey is still registered and the pay the backend approved is its.
@@ -878,14 +880,14 @@ class SubtensorClient:
         message = {"normalized_scores": normalized_scores}
         await self.redis_service.publish(NORMALIZED_SCORE_CHANNEL, message)
 
-        # Process weights for blockchain
-        processed_uids, processed_weights = process_weights_for_netuid(
-            uids=uids,
-            weights=weights,
-            netuid=self.netuid,
-            subtensor=self.subtensor,
-            metagraph=metagraph,
-        )
+        # Process weights for blockchain: reads the subnet's weight limits from the chain. The client is read inside
+        # the chain read, since a redial running in a thread leaves none until it connects
+        def process_weights():
+            return process_weights_for_netuid(
+                uids=uids, weights=weights, netuid=self.netuid, subtensor=self.subtensor, metagraph=metagraph
+            )
+
+        processed_uids, processed_weights = await self.run_chain_read(process_weights)
 
         logger.info(
             _m(
@@ -941,7 +943,7 @@ class SubtensorClient:
         )
 
         try:
-            current_block = self.get_current_block()
+            current_block = await self.run_chain_read(self.get_current_block)
         except Exception:
             current_block = None
 
@@ -958,17 +960,26 @@ class SubtensorClient:
         }
         await self.send_weights_to_lium(payload)
 
-        # stays on the event loop on purpose: the substrate websocket behind `self.subtensor` is shared with every
-        # other chain read and is not thread-safe, so a thread here could interleave frames with a concurrent read
-        result, msg = self.subtensor.set_weights(
-            wallet=self.wallet,
-            netuid=self.netuid,
-            uids=uint_uids,
-            weights=uint_weights,
-            version_key=self.version_key,
-            wait_for_finalization=False,
-            wait_for_inclusion=wait_for_inclusion,
-        )
+        def submit() -> tuple[bool, str, int | None]:
+            result, msg = self.subtensor.set_weights(
+                wallet=self.wallet,
+                netuid=self.netuid,
+                uids=uint_uids,
+                weights=uint_weights,
+                version_key=self.version_key,
+                wait_for_finalization=False,
+                wait_for_inclusion=wait_for_inclusion,
+            )
+            if result is not True:
+                return result, msg, None
+            # the chain's own record of the block the weights landed in: the head has moved on by any later read, and
+            # a block a tempo late puts the epoch on the previous submission (reviews 6305462817, 6306442047)
+            try:
+                return result, msg, self.get_my_last_update_block()
+            except Exception:
+                return result, msg, None
+
+        result, msg, block = await self.run_chain_read(submit)
         if result is True:
             logger.info(
                 _m(
@@ -988,31 +999,19 @@ class SubtensorClient:
                     ),
                 ),
             )
-        return result is True
+        return result is True, block
+
+    def get_my_last_update_block(self) -> int:
+        """The block this validator's latest accepted weights were included in (LastUpdate of its uid)."""
+        node = self.get_node()
+        uid = node.query("SubtensorModule", "Uids", [self.netuid, self.wallet.hotkey.ss58_address]).value
+        return int(node.query("SubtensorModule", "LastUpdate", [self.netuid]).value[uid])
 
     def get_last_update(self, block):
-        try:
-            node = self.get_node()
-            last_update_blocks = (
-                block
-                - node.query("SubtensorModule", "LastUpdate", [self.netuid]).value[
-                    self.get_my_uid()
-                ]
-            )
-        except Exception as e:
-            logger.error(
-                _m(
-                    "[get_last_update] Error getting last update",
-                    extra=get_extra_info(
-                        {
-                            **self.default_extra,
-                            "error": str(e),
-                        }
-                    ),
-                ),
-            )
-            # means that the validator is not registered yet. The validator should break if this is the case anyways
-            last_update_blocks = 1000
+        # a failed read raises: a made-up age would send weights early, and they replace the last ones before the
+        # chain's epoch has used them
+        last_updates = self.get_node().query("SubtensorModule", "LastUpdate", [self.netuid]).value
+        last_update_blocks = block - last_updates[self.get_my_uid()]
 
         logger.info(
             _m(
@@ -1022,13 +1021,14 @@ class SubtensorClient:
         )
         return last_update_blocks
 
+    def _read_weights_timing(self) -> tuple[int, int, int, int]:
+        current_block = self.get_current_block()
+        return current_block, self.get_last_update(current_block), self.get_tempo(), self.get_weights_rate_limit()
+
     async def should_set_weights(self) -> bool:
         """Check if current block is for setting weights."""
         try:
-            current_block = self.get_current_block()
-            last_update = self.get_last_update(current_block)
-            tempo = self.get_tempo()
-            weights_rate_limit = self.get_weights_rate_limit()
+            current_block, last_update, tempo, weights_rate_limit = await self.run_chain_read(self._read_weights_timing)
 
             blocks_till_epoch = tempo - (current_block + self.netuid + 1) % (tempo + 1)
 
@@ -1065,16 +1065,19 @@ class SubtensorClient:
             )
             return False
 
+    def _read_time_from_block(self, block: int) -> str:
+        node = self.get_node()
+        block_hash = node.get_block_hash(block)
+        return datetime.fromtimestamp(
+            node.query("Timestamp", "Now", block_hash=block_hash).value / 1000
+        ).strftime("%Y-%m-%d %H:%M:%S")
+
     async def get_time_from_block(self, block: int):
         max_retries = 3
         retries = 0
         while retries < max_retries:
             try:
-                node = self.get_node()
-                block_hash = node.get_block_hash(block)
-                return datetime.fromtimestamp(
-                    node.query("Timestamp", "Now", block_hash=block_hash).value / 1000
-                ).strftime("%Y-%m-%d %H:%M:%S")
+                return await self.run_chain_read(self._read_time_from_block, block)
             except Exception as e:
                 logger.error(
                     _m(
@@ -1096,9 +1099,9 @@ class SubtensorClient:
         backoff = SUBTENSOR_BACKOFF_INITIAL
         while True:
             try:
-                async with self._pause_chain_reads_in_thread():
-                    self._return_to_first_endpoint()
-                    self.set_subtensor()
+                # the dial blocks on the endpoint: on the loop, a stalled proxy froze the connector's pings and lead
+                # renewal for 64 s and it lost its lead (21 Dec), so it runs as a chain read
+                await self.run_chain_read(self._redial)
 
                 if SubtensorClient._subtensor is None:
                     raise RuntimeError("subtensor is not initialized")
@@ -1131,8 +1134,7 @@ class SubtensorClient:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, SUBTENSOR_BACKOFF_MAX)
             except Exception as e:
-                async with self._pause_chain_reads_in_thread():
-                    self._switch_endpoint_after_read_failure(e)
+                await self.run_chain_read(self._switch_endpoint_after_read_failure, e)
                 logger.error(
                     _m(
                         "[_warm_up_subtensor] Failed to connect into subtensor",
@@ -1184,6 +1186,31 @@ class SubtensorClient:
             instance = cls.get_instance()
             instance.set_subtensor()
         return cls._subtensor
+
+    def get_miner_alpha_per_block(self) -> float:
+        # Read both inputs at one block so a split change cannot mix chain states.
+        node = self.get_node()
+        block_hash = node.get_chain_head()
+        if not block_hash:
+            raise ValueError("Missing chain head for miner allocation")
+        # query_multi raises on a node error. query decodes the storage default instead: miner 0.41.
+        storage_keys = [
+            node.create_storage_key("SubtensorModule", storage_name, [self.netuid], block_hash=block_hash)
+            for storage_name in ("SubnetEmissionWeights", "SubnetAlphaOutEmission")
+        ]
+        values = {key.storage_function: value for key, value in node.query_multi(storage_keys, block_hash=block_hash)}
+        weights, issuance_rao = values.get("SubnetEmissionWeights"), values.get("SubnetAlphaOutEmission")
+
+        u64_max = (1 << 64) - 1
+        if not isinstance(weights, list) or len(weights) != 5 or any(
+            not isinstance(weight, int) or isinstance(weight, bool) or not 0 <= weight <= u64_max for weight in weights
+        ):
+            raise ValueError("Expected five unsigned 64-bit subnet emission weights")
+        # Burn, recycle, owner, validator, miner. Gamma can receive a separate share.
+        miner_weight = weights[4]
+        if not miner_weight or not isinstance(issuance_rao, int) or isinstance(issuance_rao, bool) or issuance_rao <= 0:
+            raise ValueError("Miner weight and alpha issuance must be positive")
+        return (miner_weight / u64_max) * (issuance_rao / 1_000_000_000)
 
     def get_alpha_rate(self) -> float:
         # `subtensor.get_subnet_price()` reads the `Swap.AlphaSqrtPrice` storage item,

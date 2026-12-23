@@ -28,6 +28,7 @@ class RequestType(enum.Enum):
     EstimateResponse = "EstimateResponse"
     PodStatesReport = "PodStatesReport"
     ResumedCreatesReport = "ResumedCreatesReport"
+    CreateDriverHeartbeat = "CreateDriverHeartbeat"
 
 
 class BaseValidatorRequest(BaseRequest, DeliveryStamps):
@@ -104,6 +105,7 @@ class PodContainerState(pydantic.BaseModel):
     pod_id: str
     container_state: ContainerState
     observed_at: datetime
+    cleanup_rental_id: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PodSshResult(str, enum.Enum):
@@ -123,6 +125,7 @@ class PodSshObservation(pydantic.BaseModel):
     result: PodSshResult
     errno: int | None = None
     fleet_ok: bool = True
+    observed_at: datetime | None = None
 
 
 # The backend bounds ExecutorSpecRequest.pod_states at 256 entries (lium-platform#312,
@@ -164,6 +167,8 @@ class PodStatesReport(BaseValidatorRequest):
     chunk_index: int = pydantic.Field(ge=0)
     chunk_total: int = pydantic.Field(ge=1)
     pod_states: list[PodContainerState] = pydantic.Field(min_length=1, max_length=POD_STATES_MAX_ITEMS)
+    # the spec's own check_started_at, so the backend dates these states by the check that saw them, not the batch
+    check_started_at: datetime | None = None
 
 
 class ResumedCreatesReport(BaseValidatorRequest):
@@ -173,6 +178,16 @@ class ResumedCreatesReport(BaseValidatorRequest):
 
     message_type: RequestType = RequestType.ResumedCreatesReport
     pod_ids: list[str] = pydantic.Field(default_factory=list)
+
+
+class CreateDriverHeartbeat(BaseValidatorRequest):
+    """Sent every command heartbeat while this connector still drives the create `command_id` for `pod_id`, the
+    hand-back drain included, so the backend holds a restart sweep's resend of it until the beats stop. No sender
+    yet: this release only adds the wire type."""
+
+    message_type: RequestType = RequestType.CreateDriverHeartbeat
+    pod_id: str
+    command_id: str
 
 
 class ExecutorSpecRequest(BaseValidatorRequest):
@@ -234,6 +249,12 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     # DAH-5651: this cycle's DinD test container on the host never answered. None from an older validator;
     # the backend reads it with a silent rented pod as a down host.
     host_runtime_fault: bool | None = None
+    # the validator's own kernel GPU read of this cycle (ContextState.kernel_gpu_uuids), never taken from specs.
+    # None when no read was made or it failed; an older backend ignores the key.
+    kernel_gpu_uuids_read: list[str] | None = None
+    # A rented node whose scrape saw sysbox-fs or sysbox-mgr down; `sysbox_runtime` keeps the last verified value.
+    # None from an older validator; an older backend ignores the key.
+    sysbox_daemon_down: bool | None = None
     # lium_protocol 2.17.0: the rented pods this cycle's pod checks judged, each with its host-side fault codes
     # ([] = clean).
     rented_pod_faults: dict[str, list[str]] | None = None
@@ -241,7 +262,7 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     rental_held_failures: list[ValidationEvent] | None = None
     # DAH-6784: the check_ids of the idle-only checks this cycle ran in full and passed; None from an older publisher.
     idle_checks_passed: list[str] | None = None
-    # When an express recheck outside the cycle started (lium_protocol 2.11.0); None for a cycle's own report.
+    # When this node check started (lium_protocol 2.11.0): a wave check, a rerun or an express recheck.
     check_started_at: datetime | None = None
 
 

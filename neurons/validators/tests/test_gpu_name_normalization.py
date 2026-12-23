@@ -48,8 +48,13 @@ def test_every_tesla_board_name_is_its_rate_key(raw, canonical):
     assert normalize_gpu_model(raw) == canonical
 
 
-@pytest.mark.parametrize("raw", ["Tesla K80", "Tesla P4", "Tesla P100-PCIE-16GB-extra"])
-def test_a_tesla_with_no_rate_key_passes_through(raw):
+@pytest.mark.parametrize("raw", ["Quadro P4000", "Quadro RTX 5000", "Quadro RTX 6000", "Quadro RTX 8000"])
+def test_a_quadro_named_without_the_nvidia_prefix_is_its_rate_key(raw):
+    assert normalize_gpu_model(raw) == f"NVIDIA {raw}"
+
+
+@pytest.mark.parametrize("raw", ["Quadro P2000", "Tesla K80", "Tesla P4", "Tesla P100-PCIE-16GB-extra"])
+def test_a_card_with_no_rate_key_passes_through(raw):
     assert normalize_gpu_model(raw) == raw
 
 
@@ -75,6 +80,38 @@ def test_a_memory_size_inside_the_name_is_its_models_size_variant():
     ],
 )
 def test_a_name_that_is_a_key_or_whose_family_is_not_passes_through(raw):
+    assert normalize_gpu_model(raw) == raw
+
+
+@pytest.mark.parametrize(
+    ("raw", "canonical", "base"),
+    [
+        ("NVIDIA GeForce GTX 1060 3GB", "NVIDIA GeForce GTX 1060", "GTX 1060"),
+        ("NVIDIA GeForce GTX 1060 6GB", "NVIDIA GeForce GTX 1060", "GTX 1060"),
+        ("NVIDIA RTX A2000 12GB", "NVIDIA RTX A2000", "RTX A2000"),
+    ],
+)
+def test_a_memory_size_at_the_end_of_the_name_is_its_models_size_variant(raw, canonical, base):
+    """The driver names some cards with their size at the end: they are listed and paid as their model, not as
+    whatever card a reference lookup picks for their VRAM (a 6 GB GTX 1060 was paid as an RTX 2060)."""
+    from incentive.config import BASE_GPU_MAP
+    from services.gpu_spec_table import reference_gpu_model
+
+    assert normalize_gpu_model(raw) == canonical
+    assert BASE_GPU_MAP[reference_gpu_model(raw, int(raw.split()[-1][:-2]) * 1024)] == base
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "NVIDIA GeForce RTX 4090 48GB",
+        "NVIDIA GeForce RTX 4080 SUPER 32GB",
+        "NVIDIA GeForce RTX 2080 Ti 22GB",
+        "NVIDIA GeForce GTX 1060 5GB",
+        "NVIDIA GeForce RTX 3090 48GB",
+    ],
+)
+def test_a_size_at_the_end_that_is_a_key_or_not_its_models_size_passes_through(raw):
     assert normalize_gpu_model(raw) == raw
 
 

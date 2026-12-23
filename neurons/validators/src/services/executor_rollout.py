@@ -29,7 +29,9 @@ from datetime import UTC, datetime
 from core.config import settings
 from core.utils import _m
 from incentive.config import BASE_GPU_MAP
+from incentive.estimates import score_added_result
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
+from services.const import MAX_ROLLOUT_GRACE_CYCLES
 from services.executor_image_policy import normalize_sha256_digest
 from services.redis_service import (
     LAST_SCORED_RESULT_TTL_SECONDS,
@@ -38,13 +40,12 @@ from services.redis_service import (
     last_scored_result_key,
     last_scored_result_vouch_key,
 )
-from services.task.availability import AvailabilityErrorCode, _is_the_nodes_own_fault
+from services.task.availability import APPLIES_WHEN_FREE, AvailabilityErrorCode, _is_the_nodes_own_fault
 from services.task.checks.rental_owner import listed_under_another_miner, rental_owned_by
 from services.task.checks.executor_image import observed_executor_digest
 from services.task.messages import (
     CYCLE_END_READ_REASONS,
     ExecutorImageMessages,
-    FinalizeMessages,
     GpuPowerLimitMessages,
     GpuUsageMessages,
     MachineSpecMessages,
@@ -75,8 +76,7 @@ ROLLOUT_GRACE = "ROLLOUT_GRACE"
 # the next scored cycle is not shorter than the last (3600 s + d_next − d_last), and the hourly
 # sweep catches it whenever it runs inside the excess, so the cap stays at 2. A new window may open
 # only once one uncovered cycle has published (`cycles_seen >= grace_cycles + 2`), so two pushes
-# back to back cannot chain windows either.
-MAX_ROLLOUT_GRACE_CYCLES = 2
+# back to back cannot chain windows either. MAX_ROLLOUT_GRACE_CYCLES (services/const.py) is that cap.
 # DAH-6560: how long the release just replaced still reads CURRENT, counted like the window (the cycle
 # the change is seen is cycle 1) and restarted by every change, a second push inside the window too.
 # Separate from the window: it changes only the image verdict, never withholds a result, so it has no
@@ -117,15 +117,6 @@ ROLLOUT_FAILURE_REASONS = frozenset(
 ROLLOUT_RESET_CAUSES = ROLLOUT_FAILURE_REASONS | {AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value}
 _OUTDATED = ExecutorImageMessages.OUTDATED.reason
 _NODE_ACCOUNT_UNVERIFIED = AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value
-# The ways a run ends with score 0 and the OUTDATED report attached instead of failing at the
-# image check: a rented executor's image check passes and the tenant-enforcement halt ends the run
-# (RENTED); a run that reaches finalize ends on VALIDATION_COMPLETED.
-RUN_ENDED_WITHOUT_FAILING = frozenset(
-    {
-        FinalizeMessages.COMPLETED.reason,
-        TenantEnforcementMessages.ALREADY_RENTED.reason,
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -684,7 +675,11 @@ def _rental_change(
     if result.validation_event and _is_the_nodes_own_fault(result.validation_event.model_dump()):
         return None
     # an earlier check's finding (a GPU fault) hides the node and must be published
-    if any(error.get("reason_code") != reason for error in result.availability_errors or []):
+    # an entry the node takes only once free (DAH-8541) is no finding of this cycle
+    if any(
+        error.get("reason_code") != reason and error.get(APPLIES_WHEN_FREE) is not True
+        for error in result.availability_errors or []
+    ):
         return None
     before, after = node_rentals(at_start, miner_hotkey, result), node_rentals(at_end, miner_hotkey, result)
     return None if before == after else (before, after)
@@ -942,6 +937,9 @@ async def carry_renter_gpu_reset_results(
                     "filler_revenue_per_gpu_hour_at_spot_sample": _flex_spot_sample_filler_revenue_now(
                         rented_data, previous, held.is_flex
                     ),
+                    "filler_revenue_per_gpu_hour_at_secure_sample": _spot_secure_sample_filler_revenue_now(
+                        rented_data, previous, held.is_spot
+                    ),
                     "filler_revenue_usd_per_hour": (
                         rented_data.get_filler_revenue_usd_per_hour(
                             BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -994,6 +992,9 @@ def _carried_row(
             ),
             "filler_revenue_per_gpu_hour_at_spot_sample": _flex_spot_sample_filler_revenue_now(
                 rented_data, previous, pay_flags.get("is_flex", previous.is_flex)
+            ),
+            "filler_revenue_per_gpu_hour_at_secure_sample": _spot_secure_sample_filler_revenue_now(
+                rented_data, previous, pay_flags.get("is_spot", previous.is_spot)
             ),
             "filler_revenue_usd_per_hour": (
                 rented_data.get_filler_revenue_usd_per_hour(
@@ -1134,8 +1135,6 @@ async def log_would_credit(
     """DAH-7118, flag off: log each row the credit would add with the reward it would earn, scored as the enabled run
     scores it (same pipeline, this cycle's snapshot plus the row). No snapshot (not the rental-price incentive): the
     log carries no reward."""
-    from incentive.rental_price import score_added_result
-
     for miner_hotkey, credited, extra in would_credit:
         reward = None
         if snapshot is not None:
@@ -1190,6 +1189,17 @@ def _flex_spot_sample_filler_revenue_now(
     if rented_data is None:
         return previous.filler_revenue_per_gpu_hour_at_spot_sample
     return _filler_revenue_now(rented_data, previous, is_spot=True)
+
+
+def _spot_secure_sample_filler_revenue_now(
+    rented_data: RentedExecutorsResponse | None, previous: JobResult, is_spot: bool
+) -> float | None:
+    """This cycle's filler average at the Secure sample size, which only a Spot node reads next to its own."""
+    if not is_spot:
+        return None
+    if rented_data is None:
+        return previous.filler_revenue_per_gpu_hour_at_secure_sample
+    return _filler_revenue_now(rented_data, previous, is_spot=False)
 
 
 async def _spend_kept_result(redis_service: RedisService, miner_hotkey: str, held: JobResult) -> bool:
@@ -1308,8 +1318,7 @@ async def remember_rented_scored_results(
             writes.delete(key)
             writes.delete(vouch)
             if result.is_successful:
-                # a copy as it stands now, as the rented pass's Redis copy is: scoring later sets flags on `result`
-                idle_passes[(miner_hotkey, result.executor_info.uuid)] = (result.model_copy(deep=True), job_block)
+                idle_passes[(miner_hotkey, result.executor_info.uuid)] = (result.copy_for_scoring(), job_block)
     _idle_passes.clear()
     _idle_passes.update(idle_passes)
     _passed_last_cycle.clear()

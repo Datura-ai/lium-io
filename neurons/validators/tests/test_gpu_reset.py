@@ -14,6 +14,7 @@ import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from services.container_service import ContainerService
 from payload_models.payloads import GpuResetErrorCode
 from services.gpu_reset import (
     build_fabric_reset_command,
@@ -38,6 +39,11 @@ TOPO_PAIR01 = TOPO_PCIE.replace("GPU0\t X \tSYS", "GPU0\t X \tNV12").replace("GP
 TOPO_PAIR02 = TOPO_PCIE.replace("GPU0\t X \tSYS\tSYS", "GPU0\t X \tSYS\tNV12").replace(
     "GPU2\tSYS\tSYS\t X ", "GPU2\tNV12\tSYS\t X "
 )
+
+
+def _first_attempt(reset_command: str) -> str:
+    found = re.match(r"\( o=\$\((nvidia-smi -r.*?) 2>&1\);", reset_command)
+    return found.group(1) if found else reset_command
 
 
 class FakeHost:
@@ -126,6 +132,7 @@ class FakeHost:
         self.fm_log: list[tuple[str, str]] = []
 
     async def run(self, cmd: str, *, timeout: int = 60, retryable: bool = True, **_):
+        cmd = _first_attempt(cmd)
         self.commands.append(cmd)
         if cmd == gpu_reset.DOCKER_PS_COMMAND:
             return make_command_result(True, self.ps)
@@ -180,7 +187,7 @@ class FakeHost:
                 self.active[unit] = False
                 self.fm_log.append(("stop", unit))
             self.stopped_file += units + [gpu_reset.LATE_MARK + u for u in self.late_units]
-            self.commands.append(re.search(r"\{ (nvidia-smi -r\b[^;]*);", script).group(1))
+            self.commands.append(_first_attempt(re.search(r"\{ (\( o=.*? \)); rc=", script).group(1)))
             self.active_during_reset = dict(self.active)
             if self.reset_hangs:
                 # the SSH timeout fires while the host unit still holds the fabric down
@@ -434,7 +441,8 @@ def test_a_whole_fabric_reset_refuses_a_partial_gpu_set():
         build_reset_command(U[:2], container_uuids=U, pod_gpu_uuids=U, whole_fabric=True)
     with pytest.raises(ValueError):
         build_reset_command(U[:2], container_uuids=U[:2], pod_gpu_uuids=U, whole_fabric=True)
-    assert build_reset_command(U, container_uuids=U, pod_gpu_uuids=U, whole_fabric=True) == "nvidia-smi -r"
+    command = build_reset_command(U, container_uuids=U, pod_gpu_uuids=U, whole_fabric=True)
+    assert _first_attempt(command) == "nvidia-smi -r"
 
 
 @pytest.mark.asyncio
@@ -817,6 +825,8 @@ def _run_fabric_script(
     assert cmd.startswith("nsenter -t 1 -m -- systemd-run ")
     script = _unit_script(cmd, tmp_path).replace("/proc/", f"{proc}/")
     script = script.replace("-lname '/dev/nvidia*'", f"-lname '{dev}/nvidia*'")
+    # Check once early in each second, keeping the full wait if the background scan is still running.
+    script = script.replace('do sleep 1; i=$((i+1))', 'do sleep 0.1; [ -s "$f.rc" ] || sleep 0.9; i=$((i+1))')
     # what systemd does to the command line before the shell runs: unknown ${...} becomes "", $$ becomes $
     script = re.sub(r"\$\{[^}]*\}", "", script).replace("$$", "$")
     env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "STOP_FAILS": stop_fails, "START_FAILS": start_fails, "NEEDS": needs,
@@ -827,7 +837,7 @@ def _run_fabric_script(
 
 def test_a_service_stop_that_never_returns_skips_the_reset_and_still_starts_the_pod(tmp_path, monkeypatch):
     # a host service with no stop limit of its own: its stop is no longer waited on, so the unit reaches its starts
-    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 1)
+    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 0.25)
     began = time.monotonic()
     done, log = _run_fabric_script(tmp_path, containers=("e1",), hangs=f"stop {FM}")
     assert time.monotonic() - began < 15
@@ -837,7 +847,7 @@ def test_a_service_stop_that_never_returns_skips_the_reset_and_still_starts_the_
 
 
 def test_a_service_start_that_never_returns_still_starts_the_pod(tmp_path, monkeypatch):
-    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 1)
+    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 0.25)
     began = time.monotonic()
     done, log = _run_fabric_script(tmp_path, containers=("e1",), hangs=f"start {NVLSM}")
     assert time.monotonic() - began < 15
@@ -902,12 +912,15 @@ def test_a_late_look_stalled_on_an_open_file_skips_the_reset_and_still_starts_ev
 
 def test_a_scan_launch_that_does_not_return_skips_the_reset_and_starts_everything(tmp_path, monkeypatch):
     # DAH-6741 review: a busy systemd manager holding the launch call cannot keep the stopped services down
-    monkeypatch.setattr(gpu_reset, "LATE_SCAN_LAUNCH_SECONDS", 1)
+    monkeypatch.setattr(gpu_reset, "LATE_SCAN_LAUNCH_SECONDS", 0.25)
     began = time.monotonic()
     done, log = _run_fabric_script(tmp_path, procs={4242: ("agent", f"0::/system.slice/{AGENT}")}, scan_launch_hangs=True)
     assert time.monotonic() - began < 10  # the launch (20 s here) is cut at its deadline, the scan is not waited for
     assert done.returncode == gpu_reset._FABRIC_STOP_FAILED_EXIT
     assert log == [f"stop {FM}", f"stop {NVLSM}", f"start {NVLSM}", f"start {FM}"]
+    assert (tmp_path / "units").read_text().split("\n")[0] == (
+        f"systemd-run --quiet --collect --no-block --unit={gpu_reset.LATE_SCAN_UNIT}"
+    )
 
 
 def test_a_holder_scan_unit_still_there_skips_the_reset_at_once_and_starts_everything(tmp_path):
@@ -1212,14 +1225,21 @@ def test_two_stuck_exporters_each_get_their_own_restart_unit(tmp_path):
 def test_hanging_docker_calls_hit_their_deadline_and_still_hand_off(tmp_path, monkeypatch):
     # dockerd accepted the calls but never answers: the deadlines end them and the recovery path still runs
     monkeypatch.setattr(gpu_reset, "STOP_GRACE_SECONDS", 0)
-    monkeypatch.setattr(gpu_reset, "_DOCKER_CALL_SECONDS", 1)
+    monkeypatch.setattr(gpu_reset, "_DOCKER_CALL_SECONDS", 0.25)
     env, units = _stuck_exporter_bin(tmp_path, "stop|kill|inspect|start) exec sleep 60;; wait) exit 124;;")
     script = _unit_script(build_fabric_reset_command([], "true", ["e1"]), tmp_path)
     done = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=30, env=env)
     assert done.returncode == gpu_reset._FABRIC_STOP_FAILED_EXIT and "could not stop e1" in done.stderr
     assert "e1 did not exit after a kill: restart pending" in done.stderr
     assert [p.name for p in units.iterdir()] == [f"{gpu_reset.EXPORTER_RESTART_UNIT}-e1"]
-    assert (tmp_path / "log").read_text().splitlines()[-1] == "docker start e1"
+    assert (tmp_path / "log").read_text().splitlines() == [
+        "docker stop -t 0 e1",
+        "docker wait e1",
+        "docker inspect e1",
+        "docker kill e1",
+        "docker wait e1",
+        "docker start e1",
+    ]
 
 
 def test_the_host_unit_starts_the_listed_prerequisites_before_a_found_holder(tmp_path):
@@ -1586,7 +1606,47 @@ def test_reset_command_always_names_its_gpus_and_only_the_pods():
         build_reset_command([U[2]], container_uuids=U[:2], pod_gpu_uuids=U)
     with pytest.raises(ValueError):  # in the container but not the backend's list
         build_reset_command([U[2]], container_uuids=U, pod_gpu_uuids=U[:2])
-    assert build_reset_command([U[0]], container_uuids=U, pod_gpu_uuids=U) == f"nvidia-smi -r -i {U[0]}"
+    command = build_reset_command([U[0]], container_uuids=U, pod_gpu_uuids=U)
+    assert _first_attempt(command) == f"nvidia-smi -r -i {U[0]}"
+
+
+@pytest.mark.parametrize(
+    "answers, exit_code",
+    [
+        (["ok"], 0),
+        (["GPU 1 is currently in use by another process.", "ok"], 0),
+        (["In use by another client", "Unknown Error"], 1),
+        (["1 device is currently being used by one or more other processes", "In use by another client"], 1),
+        (["Unknown Error"], 1),
+    ],
+    ids=["works", "in use once", "in use, then another failure", "stays in use", "another failure"],
+)
+@pytest.mark.parametrize("in_host_unit", [False, True])
+def test_only_a_reset_refused_for_a_gpu_in_use_is_tried_once_more(
+    tmp_path, monkeypatch, answers, exit_code, in_host_unit
+):
+    # Arrange: nvidia-smi gives the answers in turn, on stderr, and works only on "ok"
+    monkeypatch.setattr(gpu_reset, "_GPU_IN_USE_RETRY_SECONDS", 0)
+    command = build_reset_command([U[0]], container_uuids=U, pod_gpu_uuids=U)
+    if in_host_unit:
+        unit_script = shlex.split(build_fabric_reset_command([], command))[-1]
+        command = re.search(r"\{ \( o=.*? \); rc=\$\?;", unit_script).group(0) + " }; exit $rc"
+    log = tmp_path / "log"
+    for number, answer in enumerate(answers, start=1):
+        (tmp_path / f"answer{number}").write_text(answer)
+    (tmp_path / "nvidia-smi").write_text(
+        f'#!/bin/sh\necho "$*" >> {log}\na=$(cat {tmp_path}/answer$(grep -c . {log}))\necho "$a" >&2\n[ "$a" = ok ]\n'
+    )
+    (tmp_path / "nvidia-smi").chmod(0o755)
+
+    # Act
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    done = subprocess.run(["/bin/sh", "-c", command], env=env, capture_output=True, text=True)
+
+    # Assert
+    assert done.returncode == exit_code
+    assert done.stdout.strip() == answers[-1]
+    assert log.read_text().splitlines() == [f"-r -i {U[0]}"] * len(answers)
 
 
 def test_topology_parse_reads_nvlink_cells_only():
@@ -1621,6 +1681,9 @@ class PendingRedis(FakeRedis):
     renting_in_progress = RedisService.renting_in_progress
     remove_unacked_container_created = RedisService.remove_unacked_container_created
     _remove_unacked_container_created_unless = RedisService._remove_unacked_container_created_unless
+
+    async def release_pending_pod_ports(self, executor_id, pod_id):  # no port claims in this fake
+        pass
 
 
 @pytest.mark.asyncio
@@ -1736,7 +1799,7 @@ async def test_no_verified_job_reset_is_sent_for_a_node_whose_renter_is_resettin
     client.lock = asyncio.Lock()
     client.message_queue = []
     client.logging_extra = {}
-    client.miner_service = MagicMock(redis_service=redis)
+    client.container_service = MagicMock(redis_service=redis)
     client.my_hotkey = MagicMock(return_value="validator-hotkey")
 
     with pytest.raises(asyncio.CancelledError):
@@ -1781,7 +1844,7 @@ async def test_the_forwarded_reset_carries_its_idle_only_mark_as_its_own_field()
     client.lock = asyncio.Lock()
     client.message_queue = []
     client.logging_extra = {}
-    client.miner_service = MagicMock(redis_service=redis)
+    client.container_service = MagicMock(redis_service=redis)
     client.my_hotkey = MagicMock(return_value="validator-hotkey")
 
     with pytest.raises(asyncio.CancelledError):
@@ -1802,14 +1865,12 @@ async def test_a_reset_that_never_reached_the_executor_answers_with_a_reset_resu
         PodGpuResetResult,
         ResetPodGpuRequest,
     )
-    from services.miner_service import MinerService
 
     payload = ResetPodGpuRequest(
         miner_hotkey="hk", executor_id="ex", pod_id="pod1", container_name=NAME, gpu_uuids=U[:2], request_id="r1"
     )
-    service = MinerService.__new__(MinerService)
-    busy = service._handle_container_error(payload, "busy", FailedContainerErrorCodes.RentingInProgress)
-    gone = service._handle_container_error(payload, "gone", FailedContainerErrorCodes.UnknownError)
+    busy = ContainerService.container_error_reply(payload, "busy", FailedContainerErrorCodes.RentingInProgress)
+    gone = ContainerService.container_error_reply(payload, "gone", FailedContainerErrorCodes.UnknownError)
 
     assert isinstance(busy, PodGpuResetResult) and busy.request_id == "r1" and not busy.ok
     assert busy.error_code == GpuResetErrorCode.OperationInProgress

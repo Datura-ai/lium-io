@@ -16,6 +16,7 @@ from services.task.availability import (
     build_availability_event,
     build_ssh_unreachable_event,
     failed_check_event,
+    is_partial_report,
     run_availability_errors,
     silence_availability_errors_on_our_own_outage,
 )
@@ -41,6 +42,7 @@ HIDES_AT_ONCE = [
     ("gpu.validate.fingerprint", "GPU_UUID_CHANGED"),
     ("gpu.validate.nvlink_fault", "NVLINK_FAULT"),
     ("executor.validate.rental_probe", "RENTAL_PROBE_NOT_YET_PROVEN"),
+    ("executor.validate.rental_probe", "NVIDIA_DRIVER_BELOW_MINIMUM"),
     ("executor.validate.login_user", "LOGIN_USER_NOT_ROOT"),
     ("executor.validate.image_version", "EXECUTOR_IMAGE_UNOFFICIAL"),
 ]
@@ -60,6 +62,14 @@ def test_an_allowlisted_failure_hides_the_node(check_id, reason) -> None:
     assert errors[0]["reach_source"] == "validator"
     assert errors[0]["reach_target"] == "node"
     assert errors[0]["what_we_saw"] == {"failed_check": check_id, "failed_reason": reason}
+
+
+def test_the_entry_carries_the_failed_checks_own_fix() -> None:
+    event = build_msg(event="x", reason="LOGIN_USER_NOT_ROOT", severity="error", impact="x", remediation="Do this.")
+
+    [error] = _errors_the_service_sends(False, [event])
+
+    assert error["remediation"] == "Do this. The node is listed again on the first check that passes."
 
 
 @pytest.mark.parametrize(
@@ -452,6 +462,52 @@ async def test_create_task_says_nothing_against_the_node_for_our_own_errors(erro
     result = await _create_task(_service(build_context_error=error))
 
     assert result.availability_errors == []
+
+
+def test_a_refused_reanchor_keeps_stored_restrictions() -> None:
+    event = _event("gpu.validate.attestation_identity", "GPU_REANCHOR_REFUSED", "warning")
+
+    assert run_availability_errors(False, [event]) is None
+
+
+def test_a_refused_reanchor_withholds_a_completion_finding() -> None:
+    missing = build_availability_event(
+        code=AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
+        reach_source=ReachSource.VALIDATOR,
+        reach_target=ReachTarget.NODE,
+        event_text="missing rules",
+        impact="x",
+        remediation="x",
+        what_we_saw={},
+    )
+    refused = _event("gpu.validate.attestation_identity", "GPU_REANCHOR_REFUSED", "warning")
+
+    errors = run_availability_errors(False, [missing, refused])
+
+    assert errors is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_reanchor_withholds_the_gpu_loss_wait() -> None:
+    from services.task.messages import GpuLossHoldMessages
+
+    events = [
+        _event("gpu.loss_hold", GpuLossHoldMessages.CLEAN_AGAIN.reason, "info"),
+        _event("gpu.validate.attestation_identity", "GPU_REANCHOR_REFUSED", "warning"),
+    ]
+
+    result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
+
+    assert result.availability_errors is None
+    assert result.failure_reason_code == "GPU_REANCHOR_REFUSED"
+    assert result.reached_the_node is True
+
+
+def test_the_backend_does_not_merge_a_refused_reanchor() -> None:
+    result = _result(None)
+    result.validation_event = _event("gpu.validate.attestation_identity", "GPU_REANCHOR_REFUSED", "warning")
+
+    assert not is_partial_report(result)
 
 
 def test_a_run_stopped_on_an_unread_pod_with_no_errors_sends_none_so_stored_restrictions_stay() -> None:

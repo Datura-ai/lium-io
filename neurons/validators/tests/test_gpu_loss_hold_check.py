@@ -108,7 +108,11 @@ def _ctx(
         executor=executor,
         verified={"spec": f"{MODEL}:4", "uuids": ",".join(anchor)},
         config=build_context_config(gpu_model_rates={MODEL: 1.0}),
-        ssh=_DockerHost(listed if pod_gpus is None else pod_gpus, [f"container_pod{n}" for n in range(1, len(pods) + 1)]),
+        ssh=_DockerHost(
+            listed if pod_gpus is None else pod_gpus,
+            [f"container_pod{n}" for n in range(1, len(pods) + 1)],
+            rows=[{"uuid": u, "cert_rc": 3} for u in listed],
+        ),
     )
 
 
@@ -116,13 +120,15 @@ class _DockerHost:
     """The host's `docker inspect` of the pods' containers: each given `gpus`, or its own list when `gpus` is a list
     of lists, one per container (None = cannot be read)."""
 
-    def __init__(self, gpus, names, status="running"):
-        self.gpus, self.names, self.status, self.calls = gpus, names, status, []
+    def __init__(self, gpus, names, status="running", rows=()):
+        self.gpus, self.names, self.status, self.calls, self.rows = gpus, names, status, [], list(rows)
 
     async def run(self, cmd, timeout=None):
         self.calls.append(cmd)
         if self.gpus is None:
             raise OSError("ssh lost")
+        if "--gpu-attest--" in cmd:
+            return SimpleNamespace(exit_status=0, stdout="--gpu-attest--" + json.dumps(self.rows) + "\n", stderr="")
         per_pod = self.gpus if self.gpus and isinstance(self.gpus[0], list) else [self.gpus] * len(self.names)
         return SimpleNamespace(
             stdout="".join(
@@ -295,9 +301,10 @@ async def test_a_node_back_from_a_dropout_is_not_listed_until_the_load_test_has_
     probe = "not json" if case == "probe_error" else probe_stdout("ok")
     ctx, _, pipeline = _hold_then_load_test_pipeline(context_factory, redis, all_cards=all_cards, probe=probe)
 
-    filler = {"id": "filler"} if case == "filler" else None
-    with patch.object(post_rental_gpu_recheck, "get_filler_only_container", return_value=filler):
-        ok, events, _ = await pipeline.run(ctx)
+    if case == "filler":
+        # the snapshot lists a filler the fake host cannot remove, so it keeps holding VRAM
+        ctx.state.rented_data.filler_containers_by_executor[ctx.executor.uuid] = "filler"
+    ok, events, _ = await pipeline.run(ctx)
 
     assert not ok
     assert events[-1].reason_code == RecheckMsg.WAITING_AFTER_GPU_LOSS.reason
@@ -510,6 +517,7 @@ async def test_a_card_missing_while_the_renter_resets_it_holds_the_cycle_without
 
 
 OTHER_CARDS = [f"GPU-b0b{i}-0000-0000-0000-00000000000{i}" for i in range(4)]
+MOVED_TO_OTHER_CARDS = {"gpu_reanchor": True, "gpu_set_moved": {"previous": UUIDS, "current": OTHER_CARDS}}
 
 
 @pytest.mark.asyncio
@@ -526,7 +534,8 @@ async def test_a_full_set_of_other_cards_is_no_hold_and_verifies_the_same_cycle(
     assert result.passed and result.event.reason_code == Msg.OK.reason and not _hidden(result)
     assert gpu_loss_hold._key(ctx) not in redis.store
     fingerprint = await GpuFingerprintCheck().run(ctx)
-    assert fingerprint.passed and fingerprint.updates == {"gpu_reanchor": True}
+    assert fingerprint.passed
+    assert fingerprint.updates == (MOVED_TO_OTHER_CARDS if listed == OTHER_CARDS else {"gpu_reanchor": True})
 
 
 @pytest.mark.asyncio
@@ -575,7 +584,9 @@ async def test_a_set_change_under_a_rental_posts_the_renters_incident_and_a_pod_
     assert not hold.passed and _fatal(hold) and _hidden(hold)
     assert hold.event.event == Msg.POD_GPUS_GONE.event
     assert hold.event.what_we_saw["missing_uuids"] == sorted(UUIDS)
-    assert "docker inspect" in ctx.ssh.calls[0] and "exec" not in ctx.ssh.calls[0]
+    # the other reads are the identity check's NVML read of the new cards
+    inspects = [c for c in ctx.ssh.calls if "docker inspect" in c]
+    assert inspects and not any("exec" in c for c in inspects)
     rented_gpu_drop._LOCAL_MARKS.clear()
 
 
@@ -698,7 +709,7 @@ async def test_a_dropout_hold_ends_when_the_node_is_back_with_a_full_set_of_othe
 
     assert result.passed and not _hidden(result) and gpu_loss_hold._key(ctx) not in redis.store
     fingerprint = await GpuFingerprintCheck().run(ctx)
-    assert fingerprint.passed and fingerprint.updates == {"gpu_reanchor": True}
+    assert fingerprint.passed and fingerprint.updates == MOVED_TO_OTHER_CARDS
 
 
 PARTLY_SWAPPED = UUIDS[:3] + OTHER_CARDS[:1]
@@ -739,7 +750,7 @@ async def test_a_pod_on_the_old_cards_keeps_the_node_back_and_drops_the_dropout_
     # the pod recreated on the new cards: the next cycle passes and re-anchors
     cured = _ctx(context_factory, redis, listed=OTHER_CARDS, pods=(4,))
     assert (await GpuLossHoldCheck().run(cured)).passed
-    assert (await GpuFingerprintCheck().run(cured)).updates == {"gpu_reanchor": True}
+    assert (await GpuFingerprintCheck().run(cured)).updates == MOVED_TO_OTHER_CARDS
 
 
 @pytest.mark.asyncio
@@ -785,7 +796,7 @@ async def test_a_container_docker_no_longer_has_does_not_pin_the_node_at_zero(co
         (_pod(1, 4).pod_id, ContainerState.ABSENT)
     ]
     assert redis.recheck_requests == []
-    assert (await GpuFingerprintCheck().run(ctx)).updates == {"gpu_reanchor": True}
+    assert (await GpuFingerprintCheck().run(ctx)).updates == MOVED_TO_OTHER_CARDS
 
 
 @pytest.mark.asyncio
@@ -938,3 +949,262 @@ async def test_one_cycle_advances_the_weak_evidence_count_at_most_once(
     assert any(e.reason_code == AvailabilityErrorCode.GPU_LOST for e in availability_errors(events)) is hidden
     if not hidden:
         assert ok and events[-1].reason_code == Msg.PENDING.reason
+
+
+# --- the pod is moved onto the new cards only when the GPU identity check would accept them -----------------------
+
+
+NEW_CARDS = [f"GPU-d0d{i}e5a1-4b2c-4d3e-8f4a-5b6c7d8e9f0{i}" for i in range(4)]
+FILLER = "GPU-11111111-1111-1111-1111-111111111111"
+
+
+class _AttestingDockerHost(_DockerHost):
+    """The docker host above, also answering the GPU identity check's NVML read with these card rows."""
+
+    def __init__(self, gpus, names, rows):
+        super().__init__(gpus, names, rows=rows)
+
+
+def _swapped(context_factory, redis, listed, serials=None):
+    ctx = _ctx(context_factory, redis, listed=listed, pods=(4,), pod_gpus=UUIDS)
+    rows = [{"uuid": u, "cert_rc": 3, "serial": s, "pci": None} for u, s in zip(listed, serials or [None] * 4)]
+    return ctx.model_copy(update={"ssh": _AttestingDockerHost(UUIDS, ["container_pod1"], rows)})
+
+
+def _withheld(result, fault="cards_withheld") -> bool:
+    # the run ends on the withheld reason (a partial report); the pod's lost cards ride along as GPU_LOST
+    return (
+        result.event.reason_code == Msg.CARDS_WITHHELD.reason
+        and result.event.what_we_saw["faults"] == [fault]
+        and [event.reason_code for event in result.extra_events] == [AvailabilityErrorCode.GPU_LOST]
+        and _fatal(result)
+        and not result.passed
+        and "clear_verified_job_info" not in result.updates
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_placeholder_set_under_a_pod_is_withheld_not_pod_gpus_gone(context_factory):
+    result = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
+    assert _withheld(result)
+    assert result.event.event != Msg.POD_GPUS_GONE.event and not _hidden(result)
+    # the pod's lost cards still carry GPU_LOST, so the backend never recreates the pod on them; no pod move rides on it
+    (loss,) = availability_errors([*result.extra_events, result.event])
+    assert loss.reason_code == AvailabilityErrorCode.GPU_LOST
+    assert loss.what_we_saw["missing_uuids"] == result.event.what_we_saw["missing_uuids"]
+    assert "pod_gpus_gone" not in loss.what_we_saw["faults"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listed,serials,kept",
+    [
+        pytest.param([*NEW_CARDS[:3], FILLER], None, True, id="withheld-keeps-the-hold"),
+        pytest.param(NEW_CARDS, [f"165000000030{i}" for i in range(4)], False, id="accepted-ends-the-hold"),
+    ],
+)
+async def test_a_dropout_hold_ends_only_when_the_replacement_under_a_pod_is_accepted(
+    context_factory, listed, serials, kept
+):
+    """F-59: a refused replacement must not erase the hold that makes the returning cards pass a load test."""
+    redis = FakeRedis()
+    ctx = _swapped(context_factory, redis, listed, serials)
+    redis.store[gpu_loss_hold._key(ctx)] = json.dumps(HELD_BY_A_DROPOUT)
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert _withheld(result) is kept
+    assert (gpu_loss_hold._key(ctx) in redis.store) is kept
+
+
+@pytest.mark.asyncio
+async def test_a_pod_move_is_not_published_on_a_clearance_lost_during_the_kernel_read(context_factory):
+    """F-108: the clearance the move rides on is re-confirmed after the bounded kernel read, right before publishing."""
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    verdicts = AsyncMock(side_effect=[None, "identity_unread"])
+    with patch.object(gpu_loss_hold, "new_cards_withheld", verdicts):
+        result = await GpuLossHoldCheck().run(ctx)
+    assert _withheld(result, "identity_unread")
+    assert result.event.event != Msg.POD_GPUS_GONE.event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault,kept", [("cards_withheld", True), ("identity_unread", True), (None, False)])
+async def test_a_dropout_hold_on_an_idle_node_ends_only_when_the_replacement_is_accepted(context_factory, fault, kept):
+    """F-123: with no pod, a full set of other cards ends the dropout hold only once it cleared the identity check."""
+    redis = FakeRedis()
+    ctx = _ctx(context_factory, redis, listed=NEW_CARDS, pods=())
+    redis.store[gpu_loss_hold._key(ctx)] = json.dumps(HELD_BY_A_DROPOUT)
+    with patch.object(gpu_loss_hold, "new_cards_withheld", AsyncMock(return_value=fault)):
+        result = await GpuLossHoldCheck().run(ctx)
+    assert (gpu_loss_hold._key(ctx) in redis.store) is kept
+    # a kept hold reports GPU_LOST, so the backend keeps the node off the rental list while it stands
+    assert (result.event.event == Msg.LOST.event) is kept and result.passed is not kept
+
+
+@pytest.mark.asyncio
+async def test_a_clean_vm_restart_set_under_a_pod_is_still_pod_gpus_gone(context_factory):
+    result = await GpuLossHoldCheck().run(
+        _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    )
+    assert result.event.event == Msg.POD_GPUS_GONE.event and result.event.what_we_saw["faults"] == ["pod_gpus_gone"]
+
+
+@pytest.mark.asyncio
+async def test_a_card_whose_serial_is_known_under_another_uuid_is_withheld_under_enforcement(context_factory):
+    redis = FakeRedis()
+    await redis.set("gpu_identity:serial:1650000000042", UUIDS[0])
+    serials = [f"165000000030{i}" for i in range(3)] + ["1650000000042"]
+    # a serial is NVML data: it withholds only under enforcement, as any finding
+    with patch.object(gpu_loss_hold.settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", True):
+        assert _withheld(await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS, serials)))
+
+
+@pytest.mark.asyncio
+async def test_blank_serials_never_withhold_a_set(context_factory):
+    redis = FakeRedis()
+    await redis.set("gpu_identity:serial:[N/A]", UUIDS[0])
+    result = await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS, ["[N/A]", "n/a", "", " N/A "]))
+    assert result.event.event == Msg.POD_GPUS_GONE.event
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_cycle_keeps_nothing_once_redis_reads_again(context_factory):
+    redis = FakeRedis()
+    mget = redis.mget
+
+    async def down(keys):
+        raise ConnectionError("redis down")
+
+    redis.mget = down
+    first = await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS))
+    assert _withheld(first, "identity_unread")
+    redis.mget = mget
+    again = await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS))
+    assert again.event.event == Msg.POD_GPUS_GONE.event and again.event.what_we_saw["faults"] == ["pod_gpus_gone"]
+
+
+@pytest.mark.asyncio
+async def test_a_node_whose_anchor_another_record_is_indexed_for_still_reports_pod_gpus_gone(context_factory):
+    import time
+
+    # the index build gave this node's anchored cards to another record that anchors them too
+    redis = FakeRedis()
+    redis.store["gpu_anchor:holders_built"] = "1"
+    for key in {*UUIDS, *(u.lower() for u in UUIDS)}:  # the listed and the lower-case spelling
+        await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
+    await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ",".join(UUIDS)}))
+    await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    own = f"miner-hotkey:{default_executor().uuid}"
+    await redis.hset("verified_job_counts", own, json.dumps({"uuids": ",".join(UUIDS)}))
+    # the new set keeps one of the node's own anchored cards
+    listed = [*NEW_CARDS[:3], UUIDS[0]]
+    result = await GpuLossHoldCheck().run(
+        _swapped(context_factory, redis, listed, [f"165000000030{i}" for i in range(4)])
+    )
+    assert result.event.event == Msg.POD_GPUS_GONE.event and result.event.what_we_saw["faults"] == ["pod_gpus_gone"]
+
+
+@pytest.mark.asyncio
+async def test_the_new_cards_are_judged_once_per_cycle_across_the_drop_report_and_the_loss_hold(context_factory):
+    from neurons.validators.src.services.task.checks.rented_gpu_drop import RentedGpuDropCheck
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    reads = []
+    run = ctx.ssh.run
+
+    async def counted(cmd, timeout=None):
+        if "--gpu-attest--" in cmd:
+            reads.append(cmd)
+        return await run(cmd, timeout=timeout)
+
+    ctx.ssh.run = counted
+    await RentedGpuDropCheck().run(ctx)
+    assert len(reads) == 1  # the drop report judged the set
+    result = await GpuLossHoldCheck().run(ctx.model_copy(update={"gpu_reanchor": False}))
+    assert result.event.event == Msg.POD_GPUS_GONE.event
+    assert len(reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unread_record_and_a_refusal_report_different_faults(context_factory):
+    refused = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
+    unread = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(failing=True), NEW_CARDS))
+    assert _withheld(refused, "cards_withheld") and _withheld(unread, "identity_unread")
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_cycle_keeps_the_stored_restrictions_it_never_rechecked(context_factory):
+    from neurons.validators.src.services.task.availability import (
+        is_partial_report,
+        list_after_report,
+        run_availability_errors,
+    )
+
+    result = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
+    assert _withheld(result)
+    # the pipeline emits the extra events first, so the run's last event is the withheld one: a partial report
+    sent = run_availability_errors(False, [*result.extra_events, result.event])
+    assert [entry["reason_code"] for entry in sent] == [AvailabilityErrorCode.GPU_LOST]
+    partial = is_partial_report(SimpleNamespace(validation_event=result.event, scored_at=None))
+    assert partial
+    # a restriction stored by an earlier cycle (a GPU details mismatch) stays: this run stopped before rechecking it
+    stored = {"reason_code": "GPU_DETAILS_MISMATCH"}
+    assert stored in list_after_report(sent, [stored], partial)
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_cycle_still_reports_a_fresh_completion_finding(context_factory):
+    from neurons.validators.src.services.task.availability import run_availability_errors
+    from neurons.validators.src.services.task.messages import RentalEgressGuardMessages, render_message
+    from neurons.validators.src.services.task.pipeline import CheckResult
+    from tests.helpers import make_context
+
+    class _Withheld:
+        check_id, fatal = "gpu.validate.loss_hold", True
+
+        async def run(self, ctx):
+            return CheckResult(passed=False, fatal=True, event=render_message(Msg.CARDS_WITHHELD, ctx=ctx, check_id=self.check_id))
+
+    class _EgressMissing:
+        check_id, fatal, on_completion = "executor.rental_egress_guard", False, True
+
+        async def run(self, ctx):
+            return CheckResult(passed=True, event=render_message(RentalEgressGuardMessages.MISSING, ctx=ctx, check_id=self.check_id))
+
+    ok, events, _ = await Pipeline([_Withheld(), _EgressMissing()], _ListSink()).run(make_context())
+    assert not ok and events[-1].reason_code == "GPU_LOST_CARDS_WITHHELD"
+    # a partial report replaces only the codes it carries: the egress finding goes with it, the stored rest stays
+    sent = run_availability_errors(ok, events)
+    assert "RENTAL_EGRESS_RULES_MISSING" in [entry["reason_code"] for entry in sent or []]
+
+
+@pytest.mark.asyncio
+async def test_a_set_not_judged_before_the_task_deadline_is_withheld_not_cancelled(context_factory):
+    import time
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    # the cycle is about to reach the task's deadline: no time left to judge the new cards
+    ctx = ctx.model_copy(update={"deadline_monotonic": time.monotonic() + 5})
+    assert _withheld(await GpuLossHoldCheck().run(ctx), "identity_unread")
+
+
+@pytest.mark.asyncio
+async def test_a_judgement_that_would_eat_the_pod_moves_own_kernel_read_reserve_is_withheld(context_factory):
+    import asyncio
+    import time
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    run = ctx.ssh.run
+
+    async def hangs(cmd, timeout=None):
+        if "--gpu-attest--" in cmd:
+            await asyncio.sleep(3600)
+        return await run(cmd, timeout=timeout)
+
+    ctx.ssh.run = hangs
+    # just past the reserve kept for the pod move's own kernel read and the report
+    ctx = ctx.model_copy(update={"deadline_monotonic": time.monotonic() + 61})
+    started = time.monotonic()
+    assert _withheld(await GpuLossHoldCheck().run(ctx), "identity_unread")
+    assert time.monotonic() - started < 5
