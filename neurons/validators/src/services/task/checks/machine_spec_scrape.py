@@ -91,10 +91,33 @@ def _deobfuscate(spec: dict[str, Any], obfuscation_keys: dict[str, str] | None) 
 VALIDATOR_KERNEL_KEYS = ("kernel_gpu_uuids", "kernel_gpu_uuids_last_seen")
 
 
+# A VM whose CPUID hides the brand string (a TDX guest, some clouds) has no model name but "06/cf",
+# the raw family/model in hex. Intel family 6 ids from arch/x86/include/asm/intel-family.h; the raw id stays
+# in the name, so the validator's TDX host check still reads it.
+INTEL_FAMILY6_SERVER_CPUS = {
+    "8f": "Intel Xeon 4th Gen Scalable (Sapphire Rapids)",
+    "cf": "Intel Xeon 5th Gen Scalable (Emerald Rapids)",
+    "ad": "Intel Xeon 6 (Granite Rapids)",
+    "ae": "Intel Xeon 6 (Granite Rapids-D)",
+    "af": "Intel Xeon 6 (Sierra Forest)",
+}
+
+
+def cpu_model_name(model: str) -> str:
+    raw = re.fullmatch(r"\s*0*([0-9a-fA-F]+)/([0-9a-fA-F]+)\s*", model or "")
+    if not raw or int(raw.group(1), 16) != 6:
+        return model
+    name = INTEL_FAMILY6_SERVER_CPUS.get(raw.group(2).lower())
+    return f"{name}, CPUID {model.strip()}" if name else model
+
+
 def _normalize_liumd_document(raw: dict[str, Any]) -> dict[str, Any]:
     specs = _update_keys(_deobfuscate(raw, None), ORIGINAL_KEYS)
     for key in VALIDATOR_KERNEL_KEYS:
         specs.pop(key, None)
+    cpu = specs.get("cpu")
+    if isinstance(cpu, dict) and isinstance(cpu.get("model"), str):
+        cpu["model"] = cpu_model_name(cpu["model"])
     return specs
 
 
