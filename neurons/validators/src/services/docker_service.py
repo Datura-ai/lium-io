@@ -6184,20 +6184,24 @@ class DockerService:
         ceiling_gb = max(int(((host_ram_kib - reserve_kib) * share) // _KIB_PER_GIB), 1)
         return min(memory_gb, ceiling_gb) if memory_gb else ceiling_gb
 
-    @staticmethod
-    def _rental_oom_score_adj(memory_gb: int | None, host_ram_kib: int | None) -> int | None:
-        """The share of host RAM (per mille) the limit leaves, at most RENTAL_CONTAINER_OOM_SCORE_ADJ.
+    @classmethod
+    def _rental_oom_score_adj(cls, memory_gb: int | None, host_ram_kib: int | None) -> int | None:
+        """The share of host RAM no rental gets, in the kernel's points, at most RENTAL_CONTAINER_OOM_SCORE_ADJ.
 
-        The kernel adds a process's own share of RAM to this. A renter's process at the limit then stays at 1000 or
-        below, so a host-wide OOM picks a storage helper (1000 plus its own RAM) first, however many run. It is still
-        above every host process smaller than the RAM left, and the executor (-900).
+        The kernel adds a process's own RAM to this. A renter's process at the limit stays at 1000 points or below, so a
+        host-wide OOM picks a storage helper (1000 plus its own RAM) first, however many run. It still scores above
+        a host process smaller than that share, and the executor (-900). One value for all pods of a host: between
+        them the process with the most RAM goes first.
         """
         if not memory_gb:
             return None
-        most = settings.RENTAL_CONTAINER_OOM_SCORE_ADJ
-        if not host_ram_kib:
-            return most
-        return max(1, min(most, 1000 * (host_ram_kib - memory_gb * _KIB_PER_GIB) // host_ram_kib))
+        # a point is total pages // 1000: rounded for 64 KiB pages (Arm), which is also low enough for 4 KiB ones
+        point_kib = (host_ram_kib or 0) // 64_000 * 64
+        if not point_kib:
+            return 1  # RAM unreadable: the lowest score, a storage helper still goes first
+        largest_pod_gb = max(memory_gb, cls._rental_memory_gb(None, host_ram_kib))
+        kept_points = 1000 - math.ceil(largest_pod_gb * _KIB_PER_GIB / point_kib)
+        return max(1, min(settings.RENTAL_CONTAINER_OOM_SCORE_ADJ, kept_points))
 
     @classmethod
     def _capabilities_for(cls, devices: tuple[DeviceMount, ...]) -> tuple[str, ...]:
