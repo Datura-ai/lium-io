@@ -8,13 +8,14 @@ reclaims, and it decides on real free space: below the rental listing floor the 
 
 import asyncio
 import re
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 
-from services.container_cleanup import ContainerCleanup, never_started_check_containers
+from services.container_cleanup import LIST_FINISHED_HELPERS, ContainerCleanup, never_started_check_containers
 
 GB = 1024**3
 
@@ -160,17 +161,30 @@ async def test_an_empty_snapshot_or_a_kept_verdict_removes_no_volume(cleanup):
 
 
 @pytest.mark.asyncio
-async def test_a_stopped_backup_helper_no_longer_keeps_an_ended_pods_volume(cleanup):
+@pytest.mark.parametrize("finished_hours_ago, removed", [(25, 1), (1, 0)])
+async def test_a_stopped_backup_helper_keeps_an_ended_pods_volume_only_for_a_day(cleanup, finished_hours_ago, removed):
+    finished = datetime.fromtimestamp(NOW - finished_hours_ago * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+
     class HelperHoldsVolume(VolumeHostSsh):
         async def run(self, command: str, *args, **kwargs):
-            if "container prune" in command and "label=lium.storage-wrapper" in command and "until=24h" in command:
+            stdout = None
+            if command == LIST_FINISHED_HELPERS:
+                stdout = "abc123\n"
+            elif "State.FinishedAt" in command and "abc123" in command:
+                stdout = f"{NOW}\nabc123full {finished}\n"
+            elif "docker rm abc123full" in command:
                 self._dangling = [f"volume_{POD}"]
-            return await super().run(command, *args, **kwargs)
+                stdout = ""
+            if stdout is None:
+                return await super().run(command, *args, **kwargs)
+            self.commands.append(command)
+            return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
 
     created = {f"volume_{POD}": "2026-09-10T08:00:00Z"}
     ssh_client = HelperHoldsVolume(dangling=[], created=created, volumes=[f"volume_{POD}"])
     is_orphan = AsyncMock(return_value=True)
-    assert await cleanup.remove_orphan_rental_volumes(ssh_client, _snapshot([LIVE]), "exec-1", is_orphan) == 1
+    assert await cleanup.remove_orphan_rental_volumes(ssh_client, _snapshot([LIVE]), "exec-1", is_orphan) == removed
+    assert any("docker rm" in command for command in ssh_client.commands) == bool(removed)
 
 
 @pytest.mark.asyncio
