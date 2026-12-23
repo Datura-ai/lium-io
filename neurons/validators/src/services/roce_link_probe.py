@@ -43,6 +43,8 @@ from services.task.models import JobResult
 logger = logging.getLogger(__name__)
 
 PROBE_IMAGE = "daturaai/lium-rdma-probe:0.0.1"
+# ARM hosts (GB10): a tag of its own, the x86 one has no ARM build.
+PROBE_IMAGE_ARM64 = "daturaai/lium-rdma-probe:0.0.2-arm64"
 # The image's own entrypoint, named again because the server run replaces it with `timeout`.
 PROBE_ENTRYPOINT = "/usr/local/bin/lium-roce-probe"
 # Both sides open this for the out-of-band handshake; the data path is card to card and never
@@ -252,21 +254,25 @@ def attach_measurement(
     result.spec[spec_key] = kept + [measurement.model_dump(mode="json")]
 
 
-def _server_command() -> str:
+def probe_image_of(host: JobResult) -> str:
+    return PROBE_IMAGE_ARM64 if (host.spec or {}).get("machine_arch") == "aarch64" else PROBE_IMAGE
+
+
+def _server_command(probe_image: str) -> str:
     # `timeout` in front of the probe, because the server waits for a client forever and the
     # cleanup below can be cancelled with the sweep. A container that outlives its measurement
     # holds a card a renter is about to take, so it ends itself even if nobody comes back for it.
     return (
         f"docker rm -f {PROBE_CONTAINER_NAME} >/dev/null 2>&1; "
         f"docker run --rm -d --name {PROBE_CONTAINER_NAME} --network host --device /dev/infiniband "
-        f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {PROBE_IMAGE} {PROBE_TIMEOUT_SECONDS} "
+        f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {probe_image} {PROBE_TIMEOUT_SECONDS} "
         f"{PROBE_ENTRYPOINT} server {PROBE_HANDSHAKE_PORT} {PROBE_ITERATIONS}"
     )
 
 
-def _client_command(server_roce_address: str) -> str:
+def _client_command(probe_image: str, server_roce_address: str) -> str:
     return (
-        f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} {PROBE_IMAGE} "
+        f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} {probe_image} "
         f"client {PROBE_HANDSHAKE_PORT} {PROBE_ITERATIONS} {shlex.quote(server_roce_address)}"
     )
 
@@ -284,11 +290,11 @@ async def _measure_pair(
 
     pkey = asyncssh.import_private_key(decrypted_private_key)
     async with _connected(server.executor_info, pkey) as server_ssh:
-        await server_ssh.run(_server_command(), check=False, timeout=PROBE_TIMEOUT_SECONDS)
+        await server_ssh.run(_server_command(probe_image_of(server)), check=False, timeout=PROBE_TIMEOUT_SECONDS)
         try:
             async with _connected(client.executor_info, pkey) as client_ssh:
                 completed = await client_ssh.run(
-                    _client_command(server_host.roce_address),
+                    _client_command(probe_image_of(client), server_host.roce_address),
                     check=False,
                     timeout=PROBE_TIMEOUT_SECONDS,
                 )

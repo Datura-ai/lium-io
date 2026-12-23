@@ -1,9 +1,14 @@
 import asyncio
+import logging
 
 from asyncssh import SSHClientConnection
 
 from core.docker_utils import DockerCommand
+from core.utils import _m, get_extra_info
+from services.executor_connectivity.dind_probe import REMOVE_TIMEOUT_SECONDS
 from services.executor_connectivity.models import ContainerStartResult
+
+logger = logging.getLogger(__name__)
 
 
 class ContainerRunner:
@@ -63,5 +68,10 @@ class ContainerRunner:
         )
 
     async def cleanup(self, ssh_client: SSHClientConnection, name: str):
-        """Remove container."""
-        await ssh_client.run(DockerCommand.remove_with_volumes(name))
+        """Remove container. A Docker that does not answer in time is no error: the test containers end by themselves,
+        and the ports measured before it stay valid."""
+        try:
+            async with asyncio.timeout(REMOVE_TIMEOUT_SECONDS):
+                await ssh_client.run(DockerCommand.remove_with_volumes(name))
+        except TimeoutError:
+            logger.warning(_m("Port test container removal timed out", extra=get_extra_info({"container": name})))

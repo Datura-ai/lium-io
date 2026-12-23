@@ -1,5 +1,12 @@
+import asyncio
+import subprocess
+import time
+
 import pytest
 
+from core.docker_utils import DockerCommand
+from services.executor_connectivity import container_runner
+from services.executor_connectivity import orchestrator as orchestrator_module
 from services.executor_connectivity.models import DindProbeResult, PortPair, PortProbeResult
 from services.executor_connectivity.orchestrator import ConnectivityOrchestrator
 from services.executor_connectivity.dind_probe import DindProbe
@@ -521,3 +528,49 @@ async def test_orchestrator_a_failing_claims_store_never_fails_the_check(sample_
     )
 
     assert result.status == "no_ports"
+
+
+@pytest.mark.asyncio
+async def test_a_container_list_that_never_answers_reads_as_unknown(monkeypatch):
+    # prod 23 Dec 2026: one node's Docker never answered, and its miner's nodes lost the RoCE probe in every cycle
+    monkeypatch.setattr(orchestrator_module, "CONTAINER_LIST_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(orchestrator_module, "CONTAINER_LIST_SSH_GRACE_SECONDS", 0)
+
+    class SilentSSH:
+        async def run(self, command):
+            await asyncio.Event().wait()
+
+    async with asyncio.timeout(2):
+        assert await orchestrator_module.ports_held_by_containers(SilentSSH()) is None
+
+
+@pytest.mark.asyncio
+async def test_the_node_itself_ends_a_container_list_that_hangs(monkeypatch):
+    monkeypatch.setattr(orchestrator_module, "CONTAINER_LIST_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(DockerCommand, "host_port_bindings", lambda: "ids=$(echo a) && { sleep 20; echo $ids; }")
+    commands: list[str] = []
+
+    class RecordingSSH:
+        async def run(self, command):
+            commands.append(command)
+            raise OSError
+
+    await orchestrator_module.ports_held_by_containers(RecordingSSH())
+    started = time.monotonic()
+    completed = subprocess.run(["bash", "-c", commands[0]], capture_output=True, text=True)
+
+    # 137 or -9: `timeout` sent SIGKILL
+    assert completed.returncode in (137, -9) and completed.stdout == ""
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.asyncio
+async def test_a_removal_that_never_answers_does_not_hold_the_check(monkeypatch):
+    monkeypatch.setattr(container_runner, "REMOVE_TIMEOUT_SECONDS", 0.05)
+
+    class SilentSSH:
+        async def run(self, command):
+            await asyncio.Event().wait()
+
+    async with asyncio.timeout(2):
+        await container_runner.ContainerRunner().cleanup(SilentSSH(), "port_test_1")

@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import random
+import shlex
 import time
 from datetime import UTC, datetime
 
@@ -22,6 +24,10 @@ logger = logging.getLogger(__name__)
 # a port check's hold outlives its own deadline only by this much if the release is lost
 PROBE_HOLD_TTL_SECONDS = 600
 
+# A hung dockerd never answers. The node ends the command itself; the grace covers an SSH link that died.
+CONTAINER_LIST_TIMEOUT_SECONDS = 30
+CONTAINER_LIST_SSH_GRACE_SECONDS = 10
+
 # Our own short-lived probe containers; any other container's published port belongs to a pod or a filler.
 PROBE_CONTAINER_PREFIXES = ("/port_test", "/container_")
 
@@ -32,9 +38,13 @@ async def ports_held_by_containers(ssh_client) -> set[int] | None:
     A rental created while a validation job runs publishes its ports after the job picked its own. If its
     container exits and Docker restarts it while our DinD container sits on one of them, the restart fails
     with "port is already allocated" and the pod stays down. None when the inventory is unknown: the read
-    raised, exited non-zero or printed a line it cannot parse."""
+    raised, ran out of time, exited non-zero or printed a line it cannot parse."""
+    command = (
+        f"timeout -s KILL {CONTAINER_LIST_TIMEOUT_SECONDS} sh -c {shlex.quote(DockerCommand.host_port_bindings())}"
+    )
     try:
-        result = await ssh_client.run(DockerCommand.host_port_bindings())
+        async with asyncio.timeout(CONTAINER_LIST_TIMEOUT_SECONDS + CONTAINER_LIST_SSH_GRACE_SECONDS):
+            result = await ssh_client.run(command)
     except Exception:
         return None
     if result.exit_status != 0 or not isinstance(result.stdout, str):
