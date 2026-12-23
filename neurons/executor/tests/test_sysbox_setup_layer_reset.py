@@ -118,6 +118,32 @@ def test_the_unit_carries_the_version_the_validator_compares(tmp_path):
     assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
 
 
+@pytest.mark.parametrize(
+    ("data_root", "before", "link"),
+    [
+        ("/data/docker", None, "/data/docker/containers"),
+        ("/data/docker", "empty", "/data/docker/containers"),
+        ("/data/docker", "old link", "/data/docker/containers"),
+        ("/data/docker", "filled", None),  # the provider's old containers
+        ("/var/lib/docker", None, None),
+    ],
+)
+def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_root, before, link):
+    (tmp_path / "etc/docker").mkdir(parents=True)
+    (tmp_path / "etc/docker/daemon.json").write_text(json.dumps({"data-root": data_root}))
+    seen = tmp_path / "var/lib/docker/containers"
+    if before:
+        seen.parent.mkdir(parents=True)
+        os.symlink("/old/containers", seen) if before == "old link" else seen.mkdir()
+    if before == "filled":
+        (seen / "aaaa").mkdir()
+
+    _install(tmp_path)
+
+    assert (os.readlink(seen) if seen.is_symlink() else None) == link
+    assert before != "filled" or (seen / "aaaa").is_dir()
+
+
 def _install_on_a_live_host(root, enable_fails: bool) -> subprocess.CompletedProcess:
     # the live-host path (no SYSBOX_SETUP_HOST_ROOT), its files under `root`; systemctl and docker are stand-ins
     log = root / "systemctl.log"
