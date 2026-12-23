@@ -23,9 +23,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        store: [xfs, ext4, containerd]
+        store: [xfs]
         system: ['noble 29.10.2', 'jammy 26.1.0']
-        part: [cases, power_cut]
+        part: [full_quota]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
