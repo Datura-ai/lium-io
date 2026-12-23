@@ -170,7 +170,7 @@ Go to `/etc/docker/daemon.json` and add `"exec-opts": ["native.cgroupdriver=cgro
 }
 ```
 
-The executor stops the Docker daemon itself from connecting to this host's loopback and link-local addresses (containers and published ports are not affected). A registry mirror, proxy or insecure registry on `127.0.0.1` keeps working if Docker's configuration names it with its port, for example `"insecure-registries": ["127.0.0.1:5000"]`.
+The executor stops the Docker daemon itself from connecting to this host's loopback and link-local addresses (containers and published ports are not affected). A registry mirror, proxy or insecure registry on `127.0.0.1` keeps working if Docker's configuration names it with its port, for example `"insecure-registries": ["127.0.0.1:5000"]`. This needs Docker to run as the systemd service `docker.service` with a default log driver that stays on the host (`json-file`, `local`, `journald` or `none`); with any other, the rule is not set. If setting it fails, the executor logs `DOCKER_DAEMON_EGRESS_NOT_APPLIED` and keeps running.
 
 ### Step 5: Sysbox setup
 
