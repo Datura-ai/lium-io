@@ -328,7 +328,7 @@ class _FakeRentalDockerClient:
     ) -> str | None:
         return None
 
-    async def container_image_id(self, *, container: str) -> str:
+    async def container_image_id(self, *, container: str, skip_pinned: bool = False) -> str:
         return "sha256:pod-image"
 
     async def remove_image_if_untagged(self, *, image_id: str) -> bool:

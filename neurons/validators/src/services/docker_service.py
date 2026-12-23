@@ -17786,10 +17786,13 @@ class DockerService:
                                 self.redis_service, cleared_cap_claims, log_extra=default_extra
                             )
 
-                # DAH-6314: the image this pod ran, removed after the pod if a re-pull left it untagged
+                # DAH-6314: the image this pod ran, removed after the pod if a re-pull left it untagged. An image
+                # rented by digest is untagged from the start and stays, or every next pod pulls it whole again.
                 image_id = ""
                 with _best_effort_delete_step(log, "read_pod_image_id"):
-                    image_id = await docker_client.container_image_id(container=payload.container_name)
+                    image_id = await docker_client.container_image_id(
+                        container=payload.container_name, skip_pinned=True
+                    )
 
                 # a failed or skipped first wipe keeps the SDK stop: its fresh SSH dial may fail while the open
                 # Docker connection is healthy, and the own-connection wait would then skip the grace
