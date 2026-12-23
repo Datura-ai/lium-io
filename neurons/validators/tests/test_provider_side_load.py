@@ -1,5 +1,8 @@
 """DAH-2734: provider-side CPU/disk gate — the twin of the DAH-2735 foreign-GPU gate."""
 import asyncio
+import os
+import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
@@ -153,6 +156,7 @@ def confirming_runner(
     core_count: int,
     rows: list[tuple[str, str, float]],
     dockerd_cores: float = 0.0,
+    processes: str = "",
 ):
     """A runner whose second reading repeats what the scrape saw — a real load, not a spike."""
     total_jiffies = 100_000
@@ -162,7 +166,7 @@ def confirming_runner(
     body = "\n".join(f"{container_id}|{name}|{percent:.2f}%" for container_id, name, percent in rows)
     stdout = (
         f"0 0 {core_count} 0\n@@@\n{body}\n@@@\n"
-        f"{total_jiffies} {total_jiffies - busy} {core_count} {dockerd_jiffies}"
+        f"{total_jiffies} {total_jiffies - busy} {core_count} {dockerd_jiffies}{processes}"
     )
     runner = AsyncMock()
     runner.run = AsyncMock(return_value=MagicMock(success=True, stdout=stdout))
@@ -487,6 +491,126 @@ async def test_an_unreadable_second_look_withholds_nothing(context_factory):
 
     assert result.passed is True
     assert result.event.reason_code == Msg.NOT_MEASURABLE.reason
+
+
+async def _seen_with_processes(context_factory, processes: str) -> dict[str, object]:
+    rows = [("c1", "pod_renter", 158.0), ("f00df00df00d", "sn13", 400.0)]
+    ctx = context_factory(
+        state=_rented_state(CPU_ONLY_SPECS),
+        runner=confirming_runner(11.0, 32, rows, dockerd_cores=0.5, processes=processes),
+    )
+    return (await ProviderSideLoadCheck().run(ctx)).event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_the_verdict_names_the_providers_processes(context_factory):
+    lines = [
+        "4.00|f00df00df00d|python3",
+        "3.10||a) b (c|d",
+        "1.50|c1|renter-job",  # Lium's own pod is not the provider's load
+        "0.90|0123456789ab|gone",  # its container ended before docker stats
+        "0.40||@@@",
+        "0.30||kswapd0",
+        "0.20||sixth",
+    ]
+
+    seen = await _seen_with_processes(context_factory, "\n@@@\n" + "\n".join(lines) + "\n")
+
+    assert seen["top_provider_processes"] == [
+        {"name": "python3", "cores": 4.0, "container": "sn13"},
+        {"name": "a) b (c|d", "cores": 3.1, "container": "host"},
+        {"name": "gone", "cores": 0.9, "container": "0123456789ab"},
+        {"name": "@@@", "cores": 0.4, "container": "host"},
+        {"name": "kswapd0", "cores": 0.3, "container": "host"},
+    ]
+    assert (seen["host_cores"], seen["lium_container_cores"], seen["dockerd_cores"]) == (11.0, 1.6, 0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "processes", ["", "\n@@@\n", "\n@@@\nawk: error\nnan||x\ninf||x\n1e999||x\n-1||x\n2.0\n|||\n"]
+)
+async def test_an_unreadable_process_section_leaves_the_verdict_alone(context_factory, processes):
+    seen = await _seen_with_processes(context_factory, processes)
+
+    assert seen["provider_cpu_cores"] == 8.9
+    assert seen["top_provider_processes"] == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_the_second_look_command_runs_in_a_plain_shell():
+    result = subprocess.run(
+        ["sh", "-c", provider_side_load_module.CPU_RESAMPLE_COMMAND],
+        capture_output=True, text=True, timeout=60,
+    )
+
+    before, _, after, processes = result.stdout.split("@@@", 3)
+    assert "awk" not in result.stderr
+    assert len(before.split()) == len(after.split()) == 4
+    assert all(line.count("|") >= 2 for line in processes.strip().splitlines())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_the_process_snapshot_reads_the_right_proc_fields():
+    snapshot = subprocess.run(
+        ["sh", "-c", f"{provider_side_load_module._PROCESS_SNAPSHOT}; process_snapshot"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout.splitlines()
+    cpu = os.times()
+    with open("/proc/self/stat") as stat, open("/proc/self/comm") as comm:
+        start, name = stat.read().rpartition(") ")[2].split()[19], comm.read().strip()
+
+    [row] = [line for line in snapshot if line.startswith(f"{os.getpid()} {start} ")]
+    _, _, jiffies, seen_name = row.split(" ", 3)
+    assert seen_name == name
+    assert abs(int(jiffies) / 100 - (cpu.user + cpu.system)) < 0.5
+    assert snapshot[-1].startswith("up ")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_a_slow_process_snapshot_is_cut_off_and_the_reading_stands(tmp_path):
+    # the first processes arrive, the rest never does: a cut list would bill a lifetime of CPU to the window
+    slow_cat = tmp_path / "cat"
+    slow_cat.write_text(
+        '#!/bin/sh\ncase "$*" in *uptime*) /bin/cat /proc/[0-9]*/stat 2>/dev/null; exec sleep 60;; esac\n'
+        'exec /bin/cat "$@"\n'
+    )
+    slow_cat.chmod(0o755)
+    started = time.monotonic()
+
+    result = subprocess.run(
+        ["sh", "-c", provider_side_load_module.CPU_RESAMPLE_COMMAND],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True, text=True, timeout=60,
+    )
+
+    before, _, after, processes = result.stdout.split("@@@", 3)
+    assert len(before.split()) == len(after.split()) == 4
+    assert processes.strip() == ""
+    assert time.monotonic() - started < provider_side_load_module.CPU_RESAMPLE_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("helper_percent", "dockerd_cores", "excused", "expected"),
+    [
+        (800.0, 2.0, {"executor0000", "pod_renter"}, ["miner"]),
+        (900.0, 2.1, {"pod_renter"}, ["restic", "dockerd", "python3", "containerd", "miner"]),
+    ],
+    ids=["within-the-caps", "over-the-caps"],
+)
+def test_only_the_load_the_verdict_counts_is_named(helper_percent, dockerd_cores, excused, expected):
+    rows = [
+        ContainerRow("executor0000", "executor", cpu_percent=1.0),
+        ContainerRow("c1", "pod_renter", cpu_percent=1.0),
+        ContainerRow("bacbacbacbac", BACKUP_HELPER, cpu_percent=helper_percent),
+    ]
+    section = "9|bacbacbacbac|restic\n5||dockerd\n4|self|python3\n3|c1|job\n2||containerd\n1||miner"
+
+    top = provider_side_load_module.top_provider_processes(
+        section, rows, {*excused, storage_helper_key(OPERATION)}, "executor0000ffff", dockerd_cores
+    )
+
+    assert [process["name"] for process in top] == expected
 
 
 @pytest.mark.asyncio
