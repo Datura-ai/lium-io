@@ -17642,7 +17642,9 @@ class DockerService:
             return self._failed_delete(payload, msg="A create of the pod is running; nothing deleted")
         pkey = asyncssh.import_private_key(self.ssh_service.decrypt_payload(keypair.ss58_address, private_key))
         try:
-            known_hosts_policy = await self._prepare_known_hosts_policy(executor_info, payload.miner_hotkey, log.base_extra)
+            known_hosts_policy = await self._prepare_known_hosts_policy(
+                executor_info, payload.miner_hotkey, log.base_extra, teardown=True
+            )
             require_rental_docker_ssh_host_key(executor_info)
             with inflight_creates.watch_starts(payload.pod_id, executor_key(payload)) as started:
                 async with node_ssh_connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as ssh_client:
