@@ -37,7 +37,8 @@ COMPOSE := docker compose --env-file stack.env $(COMPOSE_FILES)
 # fs.read=..: the build contexts read ../neurons and ../datura; buildx refuses them otherwise.
 E2E_CACHE ?=
 E2E_CACHE_REF ?=
-BAKE_IMAGES := dind executor miner validator tester
+# no tester: it is the validator image plus a small pip install, and its cache upload took 42 s
+BAKE_IMAGES := dind executor miner validator
 ifeq ($(E2E_CACHE),registry)
 BAKE_CACHE = $(foreach i,$(BAKE_IMAGES),--set '$(i).cache-from=type=registry,ref=$(E2E_CACHE_REF):$(i)' --set '$(i).cache-to=type=registry,ref=$(E2E_CACHE_REF):$(i),mode=min,ignore-error=true')
 POD_CACHE = --cache-from type=registry,ref=$(E2E_CACHE_REF):pod --cache-to type=registry,ref=$(E2E_CACHE_REF):pod,mode=min,ignore-error=true
@@ -54,7 +55,6 @@ e2e:
 	$(MAKE) test || { $(MAKE) logs; $(MAKE) down; exit 1; }
 	$(MAKE) down
 
-# a new suite = a tests/<name> directory plus a test-<name> target here; gate.sh picks it up by name
 e2e-full:
 	./gate.sh
 
@@ -88,9 +88,14 @@ endif
 	n=0; until $(EXECUTOR_DOCKER) push -q $(E2E_POD_IMAGE); do (( ++n < 30 )) || exit 1; sleep 1; done
 	@echo "seeded: 2 executor rows for $(E2E_VALIDATOR_HOTKEY); $(E2E_POD_IMAGE) on the executor host and its registry"
 
-test: test-cycle test-rental
+test: test-core
 
-# each suite is one `docker compose run` of the tester (validator image + pytest); junit lands in artifacts/
+# the merge gate's two suites in one tester run
+test-core:
+	mkdir -p $(ARTIFACTS)
+	$(COMPOSE) --profile tools run --rm -T tester pytest tests/cycle tests/rental -v --junitxml=/e2e/artifacts/core-junit.xml
+
+# one suite by hand: tests/<name>
 test-%:
 	mkdir -p $(ARTIFACTS)
 	$(COMPOSE) --profile tools run --rm -T tester pytest tests/$* -v --junitxml=/e2e/artifacts/$*-junit.xml

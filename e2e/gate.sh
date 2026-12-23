@@ -4,7 +4,7 @@
 # What makes it a gate rather than `make e2e`:
 #   - every step runs under a hard timeout (GNU timeout, SIGKILL 30 s after SIGTERM), so a hung image build or a
 #     stack that never becomes healthy can hold a CI runner or a pod for minutes, never for an hour;
-#   - every suite in tests/<name> runs even after an earlier one failed, so one push shows every failure;
+#   - every suite in SUITES runs even after an earlier one failed, so one push shows every failure;
 #   - artifacts/ always holds timings.txt, summary.md, <suite>-junit.xml, compose.log, compose-ps.txt and the
 #     suites' JSON dumps (cycle-result.json, rental-*.json), pass or fail; CI uploads the directory and posts summary.md on the PR;
 #   - the stack is torn down (volumes too) on every exit the script itself takes — a failed step included; a kill
@@ -14,7 +14,7 @@
 # lium-platform#186 (not merged) adds the platform side's gate.sh from the same origin; that version also caps the
 # whole run with a T_TOTAL budget and traps INT/TERM. Keep the two in step when both land.
 #
-# Env: SUITES (default: every tests/<name>; each needs a test-<name> Makefile target), T_BUILD T_UP T_SUITE
+# Env: SUITES (default: core = tests/cycle + tests/rental; any test-<name> Makefile target), T_BUILD T_UP T_SUITE
 # T_MISC (timeout durations, defaults 25m 8m 20m 3m), KEEP_UP=1.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -22,7 +22,7 @@ A=artifacts
 mkdir -p "$A"
 : > "$A/timings.txt"
 rm -f "$A"/*-junit.xml "$A/summary.md"
-SUITES=${SUITES:-$(for d in tests/*/; do basename "$d"; done | tr '\n' ' ')}
+SUITES=${SUITES:-core}
 T_BUILD=${T_BUILD:-25m}; T_UP=${T_UP:-8m}; T_SUITE=${T_SUITE:-20m}; T_MISC=${T_MISC:-3m}
 FAILED=""
 

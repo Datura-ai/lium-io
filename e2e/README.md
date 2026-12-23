@@ -59,7 +59,7 @@ to comment on and leaves them in its `e2e-gate-*` artifact.
 
 `E2E_CACHE=gha make build` (what CI sets; `gha` is the only value the Makefile's `scope=` attributes fit) builds the five
 compose images with one `docker buildx bake` over the same compose file(s), one GitHub Actions cache scope per image
-(`e2e-dind`, `e2e-executor`, `e2e-miner`, `e2e-validator`, `e2e-tester`; `mode=max`, `ignore-error=true` on the export),
+(`e2e-dind`, `e2e-executor`, `e2e-miner`, `e2e-validator`; `mode=max`, `ignore-error=true` on the export),
 and `--load`s them onto the daemon under the same `image:` tags. Unset (the default here and on the GPU path), `make build`
 is `docker compose build` as before. A CI runner starts with an empty daemon, so before this every run rebuilt every layer
 (`gate: build` p50 171 s, p90 191 s over the 39 green runs of 15–16 Sep 2026); with the cache a run rebuilds only the
@@ -81,13 +81,13 @@ writes to its merge ref; a push to main writes main's, which every later PR read
 ## The merge gate (`make e2e-full` = `gate.sh`, CI job `e2e-gate`)
 
 The same shape as the gate lium-platform#186 adds for the platform side (not merged; that version also caps the whole
-run with a `T_TOTAL` budget): build → up → every `tests/<name>` suite → logs → down, each under GNU `timeout`
+run with a `T_TOTAL` budget): build → up → the suites → logs → down, each under GNU `timeout`
 (`T_BUILD` 25m, `T_UP` 8m, `T_SUITE` 20m per suite, SIGKILL 30 s after SIGTERM), every suite run even after one
 fails, `artifacts/` holding `timings.txt`, `summary.md`, `<suite>-junit.xml`, `compose.log`, `compose-ps.txt`,
 `executor-docker-ps.txt` and the suites' JSON dumps on every exit the script takes itself (the per-step ceilings sum
 to more than the CI step's 55 minutes, so a build and two suites all at their ceiling would be killed from outside
 before the summary is written; the PR comment then says so). CI uploads the directory on every run and, on a PR run,
-posts `summary.md` as one sticky PR comment. A new suite = `tests/<name>/` + nothing else (`test-%` in the Makefile).
+posts `summary.md` as one sticky PR comment. Any other `tests/<name>/` runs by hand: `SUITES=<name> ./gate.sh`.
 
 ## What the suites prove
 
