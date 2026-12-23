@@ -402,9 +402,13 @@ def case_shifted_owners():
         stat = entry.lstat()
         if stat.st_uid >= first:
             continue  # a hard link seen before
-        os.lchown(entry, stat.st_uid + first, stat.st_gid + first)
+        capability = "security.capability"
+        kept = capability in os.listxattr(entry, follow_symlinks=False) and os.getxattr(entry, capability)
+        os.lchown(entry, stat.st_uid + first, stat.st_gid + first)  # the kernel drops setuid bits and capabilities
         if not entry.is_symlink():
             entry.chmod(stat.st_mode & 0o7777)
+        if kept:
+            os.setxattr(entry, capability, kept)
     assert owners(pod.info()) and top.stat().st_uid == 0
     pod.recreate()
     pod.check()

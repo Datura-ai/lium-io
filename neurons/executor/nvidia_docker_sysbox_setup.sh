@@ -381,7 +381,7 @@ layer_reset_program() {
 #!/usr/bin/python3 -I
 # Lium (nvidia_docker_sysbox_setup.sh): shift back the writable layer a sysbox pod kept after an unclean stop, the way
 # sysbox's own stop does. Runs at boot before Docker; --dry-run only prints. Setuid bits and file capabilities kept.
-import atexit, errno, hashlib, json, os, re, stat, struct, subprocess, sys, time
+import atexit, errno, hashlib, itertools, json, os, re, stat, struct, subprocess, sys, time
 
 DRY = "--dry-run" in sys.argv
 ROOT = os.environ.get("LIUM_LAYER_RESET_ROOT", "")
@@ -930,7 +930,7 @@ def layer_mode(upper):
     if not uids or not gids:
         return CLEAN  # no sysbox range: no layer can be in one
     slices = set()
-    for path in [ROOT + upper, *walk(ROOT + upper)]:
+    for path in itertools.chain([ROOT + upper], walk(ROOT + upper)):
         owner = os.lstat(path)
         for base, first in ((pod_base(owner.st_uid, uids), uids[0]), (pod_base(owner.st_gid, gids), gids[0])):
             if base is not None:
