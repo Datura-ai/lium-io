@@ -9794,7 +9794,8 @@ def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path)
     [
         ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None),
         ("/root/app/launch.sh", "bash", {}, ("bash",), None),
-        ("/root/app/launch.sh", "bash -e", {}, ("bash", "-e"), None),
+        # CustomOptions.sanitize keeps the first word of a custom entrypoint
+        ("/root/app/launch.sh", "bash -e", {}, ("bash",), None),
         ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None, None),
         ("bash /opt/launch.sh", None, {}, None, None),
         ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed")),
