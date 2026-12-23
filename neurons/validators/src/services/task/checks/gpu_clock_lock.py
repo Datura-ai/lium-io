@@ -5,6 +5,9 @@ stays every create on that GPU is refused (docker_service). Without this check a
 would stay listed but unrentable. On a node that is not rented (after TenantEnforcementCheck), a record that
 names no live pod of this executor and is older than the backend snapshot's lag is retried with ``-rgc``; a GPU
 still locked after that fails the node (fatal, score 0) until a later cycle's reset succeeds.
+
+DAH-8763: the lock of a running PEARL filler (a GPU without a settable power limit) is kept, and set again when the
+card runs above it: a host reboot drops the lock while docker restarts the filler.
 """
 
 from __future__ import annotations
@@ -13,7 +16,8 @@ import json
 import logging
 import time
 
-from services.gpu_clocks import CLOCK_LOCK_KEY_PREFIX, reset_leftover_clock_locks
+from services.const import FILLER_CONTAINER_PREFIX
+from services.gpu_clocks import CLOCK_LOCK_KEY_PREFIX, relock_filler_gpu, reset_leftover_clock_locks
 
 from core.utils import _m, get_extra_info
 
@@ -34,17 +38,24 @@ class GpuClockLockCheck:
     fatal = True
 
     async def run(self, ctx: Context) -> CheckResult:
-        uuids = [d["uuid"] for d in ctx.state.gpu_details or [] if d.get("uuid")]
-        rented = ctx.state.rented_data.executors.get(ctx.executor.uuid) if ctx.state.rented_data else None
+        clocks = {d["uuid"]: d.get("graphics_speed") for d in ctx.state.gpu_details or [] if d.get("uuid")}
+        rented_data = ctx.state.rented_data
+        rented = rented_data.executors.get(ctx.executor.uuid) if rented_data else None
         live_pods = {pod.pod_id for pod in rented.pods} if rented else set()
+        # a filler has no pod in `executors`
+        filler_names = rented_data.get_filler_containers(ctx.executor.uuid) if rented_data else []
+        fillers = {name.removeprefix(FILLER_CONTAINER_PREFIX) for name in filler_names}
         stale: dict[str, str] = {}
         try:
-            for uuid in uuids:
+            for uuid, clock in clocks.items():
                 raw = await ctx.services.redis.get(f"{CLOCK_LOCK_KEY_PREFIX}{uuid}")
                 if not isinstance(raw, (str, bytes)):
                     continue
                 record = json.loads(raw)
-                if record.get("pod_id") not in live_pods and time.time() - record.get("locked_at", 0) >= STALE_LOCK_GRACE_SECONDS:
+                if record.get("pod_id") in fillers:
+                    if clock and clock > record["max_mhz"]:
+                        await relock_filler_gpu(ctx.runner, ctx.services.redis, uuid, raw)
+                elif record.get("pod_id") not in live_pods and time.time() - record.get("locked_at", 0) >= STALE_LOCK_GRACE_SECONDS:
                     stale[uuid] = raw
         except Exception:
             stale = {}  # Redis down: the create path still refuses a recorded GPU; judged next cycle

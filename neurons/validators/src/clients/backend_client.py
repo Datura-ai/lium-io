@@ -542,7 +542,15 @@ class BackendClient:
                     miner_hotkey=row.miner_hotkey,
                     executor_ip_address=row.ip,
                     executor_ip_port="",
-                    pods=[RentedPod(pod_id=row.pod_id, container_name="", ssh_port=row.port, status=row.status)],
+                    pods=[
+                        RentedPod(
+                            pod_id=row.pod_id,
+                            container_name="",
+                            ssh_port=row.port,
+                            status=row.status,
+                            ssh_unreachable_since=row.ssh_unreachable_since,
+                        )
+                    ],
                 )
                 for row in answer.root
             }

@@ -56,6 +56,7 @@ async def test_context_first_pass_follows_the_caller(monkeypatch, first_pass, ex
         "backend_client",
         "pod_recovery",
         "container_cleanup",
+        "snapshot_store",
     ):
         setattr(factory, name, MagicMock())
     shell = SimpleNamespace(ssh_client=MagicMock())
@@ -85,6 +86,8 @@ async def test_context_first_pass_follows_the_caller(monkeypatch, first_pass, ex
     )
 
     assert ctx.config.first_pass is expected
+    # the scrape writes the node state where the check runner reads it
+    assert ctx.services.node_states is factory.snapshot_store.node_states
     # DAH-5320: the task budget counts from the task start, not from the context build
     assert ctx.started_at_monotonic == 123.0
 

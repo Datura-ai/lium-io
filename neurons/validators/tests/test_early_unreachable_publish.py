@@ -2,6 +2,7 @@
 miner answers, while the cycle's share so far does not look like our own outage."""
 
 import asyncio
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -12,8 +13,11 @@ from core.miner_wave import MinerWave
 from core.wave_rollout import WaveRollout
 from services.machine_spec_publisher import MachineSpecPublisher
 from services.miner_service import MinerService
-from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
-from services.task.models import JobResult
+from services.task.availability import (
+    RunningOutageTally,
+    silence_availability_errors_on_our_own_outage,
+)
+from services.task.models import JobResult, ValidationEvent
 
 BATCH = "2026-11-03 13:20:00"
 SSH = {"reason_code": "EXECUTOR_SSH_UNREACHABLE", "reach_source": "validator"}
@@ -211,6 +215,37 @@ async def test_a_partial_finding_forgets_the_remembered_list_unless_it_is_the_ea
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("remembered", "recorded"),
+    [
+        # the backend keeps the codes a partial report lacks, so the restore must put them back too
+        ([BY_MINER, GPU_LOST], [GPU_LOST, BY_MINER]),
+        # a partial report on a list this process never recorded: the backend's list is unknown
+        (None, None),
+    ],
+    ids=["merged", "unknown"],
+)
+async def test_a_partial_report_records_the_backends_merged_list(monkeypatch, remembered, recorded):
+    service, node = _publisher(monkeypatch, receivers=1, remembered=remembered)
+    if remembered is None:
+        service.cycle_published_availability = {}
+    node.validation_event = ValidationEvent(
+        event="pod unread",
+        reason_code="GPU_LOST_POD_UNREAD",
+        severity="error",
+        impact="x",
+        check_id="x",
+        what_we_saw={},
+        context={},
+        when=datetime(2026, 12, 12, tzinfo=UTC),
+    )
+
+    await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
+
+    assert service.cycle_published_availability.get(("hk", str(node.executor_info.uuid).lower())) == recorded
+
+
+@pytest.mark.asyncio
 async def test_a_run_that_could_not_read_the_released_image_publishes_its_empty_list_after_a_restart(monkeypatch):
     # the backend keeps the image hold itself, so the run's own list goes out and a recovered SSH failure clears
     from services.task.checks.executor_image import ExecutorImageCheck
@@ -229,7 +264,6 @@ async def test_a_run_that_could_not_read_the_released_image_publishes_its_empty_
     await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
 
     assert service.redis_service.publish.await_args[0][1]["availability_errors"] == []
-
 
 
 OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
@@ -311,7 +345,8 @@ async def test_an_older_registry_read_finishing_last_never_clears_a_seen_push(mo
 
 
 @pytest.mark.asyncio
-async def test_a_run_whose_reset_is_held_waits_for_the_cycle_end_where_a_failed_reset_withholds_it():
+@pytest.mark.parametrize("error", ["connection", "read_changed"])
+async def test_a_run_whose_reset_is_held_waits_for_the_cycle_end_where_a_failed_reset_withholds_it(error):
     """DAH-6951: a run whose verified-job reset is still held is not published early; the cycle end decides the reset
     first, and a reset Redis refuses withholds the run (VALIDATOR_REDIS_UNAVAILABLE), so the node was never hidden
     on a verdict the cycle then withholds. A run with nothing held goes early as before."""
@@ -329,7 +364,11 @@ async def test_a_run_whose_reset_is_held_waits_for_the_cycle_end_where_a_failed_
     [(published, *_), _] = service.spec_publisher.publish_machine_specs.await_args
     assert published == [other]
 
-    redis_service = MagicMock(clear_verified_job_info=AsyncMock(side_effect=redis.exceptions.ConnectionError()))
+    from services.redis_service import ReadChanged
+
+    # a reset whose watched write kept aborting past its retries is withheld like one Redis refused
+    exc = redis.exceptions.ConnectionError() if error == "connection" else ReadChanged("5 commits aborted")
+    redis_service = MagicMock(clear_verified_job_info=AsyncMock(side_effect=exc))
     rollout = WaveRollout(MagicMock(redis_service=redis_service), SimpleNamespace(take_held_resets=lambda batch: [held]), {})
     window = RolloutWindow(digest=OLD, previous_digest=None, started_at=None, opened_job_block=None, cycles_seen=0,
                            grace_cycles=2)
@@ -377,3 +416,15 @@ async def test_the_early_publish_runs_off_the_miner_jobs_path():
     [running] = wave.early_publishes
     await wave.collect_results({}, BATCH)
     assert running.cancelled() and not wave.early_publishes
+
+
+def test_dah8541_a_list_holding_only_a_hold_taken_once_free_is_not_published_early():
+    """Review: a node rented mid-cycle sent only the marked entry; published early, it replaced the stored holds
+    before the cycle-end silencer could keep them."""
+    marked = {"reason_code": "VERIFICATION_FAILED", "applies_when_free": True}
+    tally = RunningOutageTally(BATCH)
+    deferred, failing = _result([marked]), _result([SSH])
+
+    published = tally.add([deferred, failing] + [_result([], passed=True) for _ in range(8)])
+
+    assert published == [failing]

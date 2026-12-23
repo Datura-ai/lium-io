@@ -165,6 +165,7 @@ from services.prerun_host_probe import (
 )
 from services.gpu_clocks import (
     GpuClocksReport,
+    lock_filler_gpu_clocks,
     lock_pod_gpu_clocks,
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
@@ -214,6 +215,7 @@ from services.nvidia_devices import (
     parse_complete_counted_gpu_list,
 )
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
+from services.overlay_path_probe import REMOVE_CONTAINER_AND_WAIT as REMOVE_OVERLAY_PROBE
 from services.redis_service import (
     GPU_CLOCKS_PENDING_KIND,
     GPU_RESET_PENDING_KIND,
@@ -679,6 +681,7 @@ _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS = 30
 # chown and write probe) ends on the host by then: a wedged dockerd or FUSE mount must not hold a start, and with it
 # the pod's start lock, forever. The mount exec is the longest, a key derivation and a mount: seconds.
 _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS = 60
+_START_AFTER_MOUNT_LIMIT_SECONDS = _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS + 30
 _ENCRYPTED_VOLUME_IMAGE_LABEL = "lium.volume_encryption.enable"
 DOCKER_FILLER_VOLUME_LS_NAME_DRIVER_CMD = DOCKER_VOLUME_LS_NAME_DRIVER_CMD.replace(
     "volume ls",
@@ -843,6 +846,11 @@ _FRESH_SIZING_HEADROOM_GB = 10   # min free space left on the fs after volume al
 _FRESH_SIZING_GB_BYTES = 1024 ** 3
 # The loopback plugin backs a volume with one sparse file and ext4 caps a file at 16 TiB.
 _FRESH_SIZING_MAX_VOLUME_GB = 16 * 1024 - 1
+
+
+def rental_volume_is_sparse(disk_share: float | None, storage_limit_gb: int | None) -> bool:
+    """A rental's loop volume is sparse only for a full-node rental whose container disk has a limit."""
+    return disk_share is not None and disk_share >= 1.0 and storage_limit_gb is not None
 _VOLUME_SIZE_OPTION_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kmgt]?)b?", re.IGNORECASE)
 _VOLUME_SIZE_SUFFIX_MULTIPLIERS = {
     "": 1,
@@ -951,6 +959,29 @@ class VolumeHostProbe:
     loopback_plugin_enabled: bool       # `docker plugin inspect --format {{.Enabled}}` said true (v3: and its probe marker is there)
     loopback_plugin_installed: bool = False  # said true or false (installed, maybe disabled)
     root_error: str = ""  # why `docker info` gave no root, when docker_root_dir is ""
+    docker_root_fs_type: str = ""  # `stat -f -c %T` of the root ("ext2/ext3", "xfs", "btrfs", ...), "" when unknown
+    docker_root_free_bytes: int | None = None  # free disk of that filesystem, None when unknown
+
+
+# DAH-7683: a loop volume needs this under it. On btrfs a full host disk shuts down the volume's filesystem;
+# ZFS refuses the plugin's direct I/O, so the volume does not mount.
+_LOOP_VOLUME_DOCKER_ROOT_FS_TYPES = ("ext2/ext3", "xfs")
+# Free disk that stays beside a preallocated volume: the backend's own system reserve in calc_volume_storage_limit.
+_FREE_GB_BESIDE_PREALLOCATED_VOLUME = 20
+
+
+def docker_disk_takes_preallocated_loop_volume(
+    host_probe: VolumeHostProbe | None, volume_limit_gb: int, flatten_copy_bytes: int | None
+) -> bool:
+    """DAH-7683: True when the Docker root is on ext4 or XFS and has room for the whole volume file beside the system
+    reserve and the one-layer copy that a many-layer image on Sysbox needs (`flatten_copy_bytes`). The backend sized
+    the volume before the image pull; the probe reads the disk after it."""
+    if host_probe is None or host_probe.docker_root_fs_type not in _LOOP_VOLUME_DOCKER_ROOT_FS_TYPES:
+        return False
+    if host_probe.docker_root_free_bytes is None:
+        return False
+    needed_bytes = (volume_limit_gb + _FREE_GB_BESIDE_PREALLOCATED_VOLUME) * 1024**3 + (flatten_copy_bytes or 0)
+    return host_probe.docker_root_free_bytes >= needed_bytes
 
 
 @dataclass
@@ -1116,6 +1147,8 @@ def _volume_host_probe_command(*, with_df: bool) -> str:
         f"{df_part}"
         "/usr/bin/docker volume ls --format 'VOL\\t{{.Name}}\\t{{.Driver}}'; "
         "printf 'VOLS\\t%s\\n' \"$?\"; "
+        # the executor shares the host's PIDs: pid 1's root is the host's filesystem
+        "case \"$root\" in /*) printf 'ROOTFS\\t%s\\n' \"$(stat -f -c '%T %a %S' \"/proc/1/root$root\" 2>/dev/null)\" ;; esac; "
         # the space keeps `$( (` from reading as arithmetic `$((`
         f"printf 'PLUGIN\\t%s\\n' \"$( {_current_loopback_plugin_state_command()})\""
     )
@@ -1128,6 +1161,8 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
     volume_names: list[str] = []
     volume_ls_status: str | None = None
     plugin_state: str | None = None
+    docker_root_fs_type = ""
+    docker_root_free_bytes: int | None = None
     # the echoed output is host-controlled: cap what reaches the log
     shown = stdout[:_PROBE_OUTPUT_LOG_CAP]
     # split on "\n" only: str.splitlines() would also split at the "\r" the DF record uses
@@ -1151,6 +1186,13 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
             volume_ls_status = rest.strip()
         elif tag == "PLUGIN":
             plugin_state = rest.strip()
+        elif tag == "ROOTFS":
+            # "<type> <free blocks> <block size>"; the type of an unknown filesystem has a space in it
+            fs_type, _, block_size = rest.strip().rpartition(" ")
+            fs_type, _, free_blocks = fs_type.rpartition(" ")
+            if free_blocks.isdigit() and block_size.isdigit():
+                docker_root_fs_type = fs_type[:_PROBE_OUTPUT_LOG_CAP]
+                docker_root_free_bytes = int(free_blocks) * int(block_size)
     if docker_root_dir is None:
         raise Exception(f"volume host probe: no ROOT line in {shown!r}")
     # an empty root is an answer (docker info gave none, root_error says why): re-asking would cost its time again
@@ -1169,6 +1211,8 @@ def _parse_volume_host_probe(stdout: str, *, with_df: bool) -> VolumeHostProbe:
         loopback_plugin_enabled=plugin_state == "true",
         loopback_plugin_installed=plugin_state in ("true", "false"),
         root_error=root_error,
+        docker_root_fs_type=docker_root_fs_type,
+        docker_root_free_bytes=docker_root_free_bytes,
     )
 
 
@@ -1540,7 +1584,9 @@ def _flatten_reserved_bytes(
     if disk_share is None:
         return None
     if disk_share >= 1.0:
-        return ((storage_limit_gb or 0) + (volume_limit_gb or 0)) * 1024**3
+        # DAH-7683: a volume beside an uncapped container is preallocated: it has taken its disk already
+        sparse_volume_gb = (volume_limit_gb or 0) if rental_volume_is_sparse(disk_share, storage_limit_gb) else 0
+        return ((storage_limit_gb or 0) + sparse_volume_gb) * 1024**3
     if storage_limit_gb is None:
         return None
     return storage_limit_gb * 1024**3
@@ -3388,9 +3434,11 @@ def _is_filler_create_beside_customer_create(payload: ContainerCreateRequest) ->
 
 class _RentalEgressRulesMissing(ContainerCreateRefused):
     """The rental network's isolation rules were read back missing on the node: the container is never created, or
-    an existing one never started; ``pod_running`` as on :class:`RentalEgressGuardRefused`."""
+    an existing one never started; ``pod_running`` as on :class:`RentalEgressGuardRefused`. ``read`` is the
+    confirmed read that found them missing."""
 
     pod_running = False
+    read: dict | None = None
 
 
 # a pre-start guard's own refusal: refused, or a capable executor's rules read back missing; the pod is never started
@@ -3490,7 +3538,9 @@ async def require_rental_egress_rules(
     if error is None and found is not None and (
         found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
     ):
-        raise _RentalEgressRulesMissing(f"rental egress rules missing after the write: {found!r}")
+        missing = _RentalEgressRulesMissing(f"rental egress rules missing after the write: {found!r}")
+        missing.read = found
+        raise missing
     if error is not None and (not applied or edit):
         raise RentalEgressGuardRefused(f"rental egress rules not read: {error}")
     return executor_apply
@@ -4493,7 +4543,15 @@ def _shell_branch_when_gocryptfs_config_missing(allow_init: bool) -> str:
         # scrypt N=2^10, not the default 2^16 (0.44 s less per create). The passphrase is HKDF of
         # VOLUME_MASTER_SECRET, so N only slows guessing that secret (2^16 is 64x slower); a random
         # secret of 128 bits or more needs no stretching. A volume keeps the N it was made with.
-        return f'  gocryptfs -init {_LIUM_CIPHER_MOUNT} -scryptn 10 -passfile "$_pf"'
+        # In a subfolder, as -init refuses a folder that is not empty and the start command, already running, may have
+        # put files on the volume. gocryptfs.conf moves last: it marks the volume as initialised.
+        return (
+            f"  _i={_LIUM_CIPHER_MOUNT}/.lium-init\n"
+            '  mkdir "$_i"\n'
+            '  gocryptfs -init "$_i" -scryptn 10 -passfile "$_pf"\n'
+            f'  mv "$_i/gocryptfs.diriv" "$_i/gocryptfs.conf" {_LIUM_CIPHER_MOUNT}/\n'
+            '  rmdir "$_i"'
+        )
     return (
         f'  echo "gocryptfs.conf missing under {_LIUM_CIPHER_MOUNT};'
         ' refusing to re-initialise an existing rental volume" >&2\n'
@@ -4508,6 +4566,29 @@ def _gocryptfs_mount_listed(plaintext_path: str, mounts_file: str = "/proc/mount
         f"awk -v target={shlex.quote(plaintext_path)} -v source={_LIUM_CIPHER_MOUNT} "
         "'$1 == source && $2 == target && $3 == \"fuse.gocryptfs\" {found=1} END {exit !found}' "
         f"{shlex.quote(mounts_file)}"
+    )
+
+
+def _start_after_mount(plaintext_path: str, start: str, mounts_file: str = "/proc/mounts") -> tuple[str, ...]:
+    """Entrypoint prefix for a start command stored on the pod's encrypted volume, () when ``start`` names no file there.
+
+    The volume is mounted after the container starts. Without the wait such a command exits first, and the mount
+    then meets a container Docker restarted. A named path the image itself has starts at once: the mount hides it.
+    Bounded, so a restart nobody remounts still runs its command.
+    """
+    named = set(re.findall(rf"(?<![\w./-]){re.escape(plaintext_path.rstrip('/'))}/[\w./+@-]*\w", start))
+    if not named:
+        return ()
+    in_image = " || ".join(f"[ -e {shlex.quote(path)} ]" for path in sorted(named))
+    return (
+        "sh",
+        "-c",
+        f"i=0; until {in_image} || {_gocryptfs_mount_listed(plaintext_path, mounts_file)} "
+        # whole seconds: some images' sleep refuses 0.2
+        f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]; do i=$((i + 1)); sleep 1; done; "
+        # the working directory may be on the volume: enter it again, now mounted
+        'cd "$PWD"; exec "$@"',
+        "sh",
     )
 
 
@@ -4547,6 +4628,8 @@ def _build_gocryptfs_setup_and_mount_script(
     # -kernel_cache: without it every open() of a file drops its page cache, and on kernel 6.8 two such opens racing
     # a backup read of the same file spun forever in invalidate_inode_pages2 and hung the host (DAH-5363). Only this
     # mount writes the ciphertext, so the kept cache cannot go stale.
+    # A failed mount adds what the container sees of fuse to its error: "fuse device not found" (DAH-8642) is the same
+    # text for a container without /dev/fuse and for a kernel without the module.
     plaintext = shlex.quote(plaintext_path)
     cache_root = shlex.quote(_MODEL_CACHE_ROOT)
     passfile = shlex.quote(passfile_path)
@@ -4578,7 +4661,12 @@ if [ ! -f {_LIUM_CIPHER_MOUNT}/gocryptfs.conf ]; then
 {_shell_branch_when_gocryptfs_config_missing(allow_init)}
 fi
 if ! {mount_check}; then
-  gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty
+  gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty || {{
+    _rc=$?
+    ls -ln /dev/fuse >&2 || true
+    grep fuse /proc/misc /proc/filesystems >&2 || echo "no fuse in /proc/misc or /proc/filesystems" >&2
+    exit "$_rc"
+  }}
 fi
 """ + (f"mkdir -p {cache_root} 2>/dev/null || true\n" if create_model_cache else "")
 
@@ -5910,10 +5998,11 @@ class DockerService:
         mappings. Checking first turns that into an answer that names the port and the holder
         (DAH-2620).
         """
+        # Our own overlay probe holds the port for seconds; it does not start again once this rent is pending.
         # UDP only: a co-tenant's TCP mapping can hold the same number, and a protocol-agnostic
         # filter would name that container as the holder and refuse a create nothing is blocking.
         result = await ssh_client.run(
-            f"docker ps --filter publish={WIREGUARD_LISTEN_PORT}/udp --format '{{{{.Names}}}}'"
+            f"{REMOVE_OVERLAY_PROBE}; docker ps --filter publish={WIREGUARD_LISTEN_PORT}/udp --format '{{{{.Names}}}}'"
         )
         holders = [name.strip() for name in result.stdout.splitlines() if name.strip()]
         if not holders:
@@ -10604,7 +10693,12 @@ class DockerService:
         sparse: bool = False,
         host_probe: VolumeHostProbe | None = None,
         labels: dict[str, str] | None = None,
+        folder_volume_without_loop_plugin: bool = False,
     ):
+        """Returns the volume's driver, None for a folder volume.
+
+        `folder_volume_without_loop_plugin` (DAH-7683, an uncapped container): a host with no usable loop plugin
+        gets a folder volume with no size, as before the sized volume, in place of a failed rent."""
         if limit is not None and limit > _FRESH_SIZING_MAX_VOLUME_GB:
             raise ValueError(
                 f"New local volume size {limit} GB exceeds the "
@@ -10616,10 +10710,16 @@ class DockerService:
             field_name="local_volume",
         )
         if limit:
-            loopback_plugin_name = await self._pick_loopback_driver_for_new_volume(
-                ssh_client, requested_timeout, log_extra, host_probe
-            )
-
+            try:
+                loopback_plugin_name = await self._pick_loopback_driver_for_new_volume(
+                    ssh_client, requested_timeout, log_extra, host_probe
+                )
+            except NoUsableLoopbackPluginError as exc:
+                if not folder_volume_without_loop_plugin:
+                    raise
+                logger.warning(_m("folder_volume_without_loop_plugin", extra=get_extra_info({**log_extra, "error": str(exc)})))
+                limit = None
+        if limit:
             # DAH-2265 Plan 3: the loopback plugin preallocates the whole backing file
             # by default (creation time scales with size). `sparse=true` writes a sparse
             # file (creation ~flat) while still capping the volume at `size`. Gated to
@@ -10804,6 +10904,8 @@ class DockerService:
                     "df_avail_bytes": probe.df_avail_bytes,
                     "vloopback_volumes": len(probe.vloopback_volume_names),
                     "loopback_plugin_enabled": probe.loopback_plugin_enabled,
+                    "docker_root_fs_type": probe.docker_root_fs_type,
+                    "docker_root_free_bytes": probe.docker_root_free_bytes,
                     "probe_ms": now_ms() - started,
                 }),
             )
@@ -10855,6 +10957,15 @@ class DockerService:
         the run with "supported only for overlay over xfs with 'pquota'".
         """
         if not self.measures_host_for_volume_sizing(payload):
+            if (
+                payload.storage_limit_gb is None
+                and payload.volume_limit_gb
+                and not docker_disk_takes_preallocated_loop_volume(host_probe, payload.volume_limit_gb, flatten_copy_bytes)
+            ):
+                # DAH-7683: no loop volume on such a disk; the folder volume works as before the sized volume
+                return VolumeSizingResult(
+                    volume_limit_gb=None, storage_limit_gb=None, path="storage_opt_unsupported_folder_volume"
+                )
             return VolumeSizingResult(
                 volume_limit_gb=payload.volume_limit_gb,
                 storage_limit_gb=payload.storage_limit_gb,
@@ -12888,13 +12999,24 @@ class DockerService:
                 current_step = "rental_egress"
                 if synthetic_probe:
                     _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
-                executor_apply = await require_rental_egress_rules(
-                    partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
-                    executor_info,
-                    keypair,
-                    payload.miner_hotkey,
-                    edit=bool(local_volume),
-                )
+                try:
+                    executor_apply = await require_rental_egress_rules(
+                        partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                        executor_info,
+                        keypair,
+                        payload.miner_hotkey,
+                        edit=bool(local_volume),
+                    )
+                except _RentalEgressRulesMissing as missing:
+                    # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read
+                    from services.task.checks.rental_egress_guard import hold_create_miss
+
+                    await hold_create_miss(
+                        self.redis_service,
+                        (payload.miner_hotkey, executor_info.uuid, executor_info.address, executor_info.ssh_port),
+                        missing.read,
+                    )
+                    raise
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
                 profilers.append(ProfilerStep.since(ProfilerStepName.RENTAL_EGRESS, prev_timestamp))
                 prev_timestamp = now_ms()
@@ -13632,8 +13754,9 @@ class DockerService:
                             )
 
                     flatten_copy: int | None = None
+                    preallocates_beside_uncapped_container = payload.storage_limit_gb is None and bool(payload.volume_limit_gb)
                     if (
-                        measures_host
+                        (measures_host or preallocates_beside_uncapped_container)
                         and payload.is_sysbox
                         and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
                         # a full node's grant can take the whole disk; a split pod's share leaves the rest
@@ -13679,9 +13802,10 @@ class DockerService:
                     # nothing to overcommit against; partial (< 1.0) and legacy (None)
                     # rentals must stay preallocated to keep the DAH-2183 fresh-sizing
                     # math (df_avail + existing declared sizes) balanced.
-                    full_node_rental = (
-                        payload.disk_share is not None and payload.disk_share >= 1.0
-                    )
+                    # DAH-7683: and only beside a capped container disk. Beside an uncapped one the volume and
+                    # the container together can take the host disk to zero: the loop device loses writes,
+                    # Docker stops and the pod cannot start again. A preallocated volume holds its space.
+                    sparse_volume = rental_volume_is_sparse(payload.disk_share, effective_storage_limit_gb)
                     local_volume_driver = await self.create_local_volume(
                         ssh_client=ssh_client,
                         docker_client=docker_client,
@@ -13690,10 +13814,13 @@ class DockerService:
                         log_text=f"Creating docker volume {local_volume}",
                         log_extra=default_extra,
                         limit=effective_volume_limit_gb,
-                        sparse=full_node_rental,
+                        sparse=sparse_volume,
                         host_probe=volume_probe,
                         labels=FILLER_VOLUME_LABELS if payload.workload_kind == WorkloadKind.FILLER else None,
+                        folder_volume_without_loop_plugin=effective_storage_limit_gb is None,
                     )
+                    if local_volume_driver is None:
+                        effective_volume_limit_gb = None
                     created_local_volume = True
 
                     # DAH-1524: profile local volume sizing + creation on its own;
@@ -13724,6 +13851,22 @@ class DockerService:
                 # a fresh rental fails before its container exists rather than start without what it asked for
                 is_fresh_create = not payload.local_volume
                 if external_volume_info:
+                    if is_fresh_create:
+
+                        async def remove_volumes_unless_pod_is_up() -> None:
+                            # whatever step fails from here on: a failed rental's delete never reaches this node, so
+                            # nothing later removes the Volume, its plugin and the plugin's 20 GB cache disk. An edit
+                            # keeps its pod, whose own delete removes them.
+                            if edit_swap.replacement_is_up or not inflight_creates.is_only_create(payload.pod_id):
+                                return
+                            await self._remove_host_volumes_of_refused_create(
+                                ssh_client,
+                                default_extra,
+                                local_volume=local_volume if created_local_volume else None,
+                                external_volume_name=external_volume_info.name,
+                            )
+
+                        connections.push_async_callback(remove_volumes_unless_pod_is_up)
                     current_step = "external_volume_creation"
                     sysbox_subuid_base: int | None = None
                     if payload.is_sysbox:
@@ -13745,12 +13888,6 @@ class DockerService:
                         if payload.is_sysbox and sysbox_subuid_base is None:
                             if is_fresh_create:
                                 current_step = "external_volume_sysbox_owner"
-                                await self._remove_host_volumes_of_refused_create(
-                                    ssh_client,
-                                    default_extra,
-                                    local_volume=local_volume if created_local_volume else None,
-                                    external_volume_name=external_volume_name,
-                                )
                                 raise RequestedCapabilityUnavailable(
                                     "This node cannot run the pod with its Volume attached (its sysbox uid range "
                                     "cannot own the Volume); rent another node"
@@ -13765,12 +13902,6 @@ class DockerService:
                                 log_tag,
                             )
                     elif is_fresh_create:
-                        await self._remove_host_volumes_of_refused_create(
-                            ssh_client,
-                            default_extra,
-                            local_volume=local_volume if created_local_volume else None,
-                            external_volume_name=external_volume_info.name,
-                        )
                         raise RequestedCapabilityUnavailable(
                             "The attached Volume could not be mounted on this node; rent again or another node"
                         )
@@ -13936,6 +14067,16 @@ class DockerService:
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
+                # shortcut: a pod with a variable `sh` cannot hold (`discovery.type`) starts as before, since dash would
+                # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
+                if use_encrypted_volume and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in run_spec.environment):
+                    start = " ".join((run_spec.entrypoint or "", *run_spec.command))
+                    if wait := _start_after_mount(local_volume_path, start):
+                        current_step = "encrypted_volume_image_inspect"
+                        entrypoint = (run_spec.entrypoint,) if run_spec.entrypoint else (
+                            await docker_client.image_default_command(image=payload.docker_image)
+                        )[0]
+                        run_spec.entrypoint = (*wait, *entrypoint)
 
                 logger.info(
                     _m(
@@ -13985,8 +14126,11 @@ class DockerService:
                 try:
                     # DAH-4663 (review): inside the failed-create cleanup, so a GPU it cannot reset refuses the create
                     # without leaving its new volume or build artifacts behind
-                    current_step = "gpu_clock_reset"
-                    await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
+                    if not beside_fillers:  # the probe shares its GPUs with a running PEARL, whose clock lock stays
+                        current_step = "gpu_clock_reset"
+                        await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
+                    current_step = "gpu_clock_cap"
+                    await self._lock_clocks_of_uncapped_filler_gpus(ssh_client, payload)
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
@@ -14154,6 +14298,11 @@ class DockerService:
                         await restore_filler_pod_gpu_power_limits(
                             ssh_client, self.redis_service, payload.pod_id, log_extra=default_extra
                         )
+                        with _best_effort_delete_step(_BoundLog(default_extra), "reset_filler_gpu_clocks"):
+                            await reset_pod_clock_locks(
+                                SSHCommandRunner(ssh_client, max_retries=0), self.redis_service, payload.pod_id,
+                                payload.miner_hotkey, payload.executor_id,
+                            )
                         # A run that failed because the customer's sweep removed the container (create
                         # lock lapsed), before its start or before the running-state check, is that
                         # refusal, not a filler fault: not ContainerVanished, counted against the host.
@@ -14665,6 +14814,9 @@ class DockerService:
                     image_layers=image_facts.layers,
                     image_size_bytes=image_facts.size_bytes,
                 )
+                # the mark is about the container this one replaced (DAH-8642); no earlier: a create that fails puts that
+                # one back, still stopped by us
+                await self._clear_stopped_by_recovery(payload.pod_id)
                 # Last, so nothing can fail after it: the pod is usable, the reply goes now, and
                 # the steps after it take over this create's sessions and close them.
                 edit_swap.replacement_is_up = True
@@ -17413,6 +17565,24 @@ class DockerService:
                 f"GPU clocks could not be confirmed reset to default (the reset failed or gave no answer): "
                 f"{', '.join(still_locked)}"
             )
+
+    async def _lock_clocks_of_uncapped_filler_gpus(self, ssh_client, payload: ContainerCreateRequest) -> None:
+        """DAH-8763: a GPU the backend could plan no power cap for (GB10: no settable limit) runs PEARL under a clock
+        lock instead. Fail-closed as the power cap is: PEARL never starts on it at full clock."""
+        # only PEARL carries gpu_power_limits, an empty list when no GPU of the node has a settable limit
+        if payload.workload_kind != WorkloadKind.FILLER or payload.gpu_power_limits is None:
+            return
+        capped = {limit.gpu_uuid for limit in payload.gpu_power_limits}
+        uncapped = [uuid for uuid in payload.gpu_uuids or [] if uuid not in capped]
+        if not uncapped:
+            return
+        _refuse_filler_during_customer_create(payload)  # its own clock reset may already be done
+        failure = await lock_filler_gpu_clocks(
+            SSHCommandRunner(ssh_client, max_retries=0), self.redis_service, uncapped, pod_id=payload.pod_id,
+            miner_hotkey=payload.miner_hotkey, executor_id=payload.executor_id,
+        )
+        if failure is not None:
+            raise RuntimeError(f"GPU clock cap could not be applied; refusing to start PEARL filler uncapped: {failure}")
 
     async def delete_container(
         self,
