@@ -16,6 +16,7 @@ from neurons.validators.src.protocol.vc_protocol.compute_requests import (
     FillerRunActiveResponse,
     PodRentalActiveResponse,
 )
+from neurons.validators.src.services.task.check_schedule import NodeStates
 from neurons.validators.src.services.task.pipeline import (
     Context,
     ContextConfig,
@@ -229,7 +230,7 @@ class FakeRedis:
             if name == "set":
                 key, value = args
                 self.store[key] = value
-                self.ttl[key] = kwargs.get("ex")
+                self.ttl[key] = self.ttl.get(key) if kwargs.get("keepttl") else kwargs.get("ex")
             elif name == "delete":
                 (key,) = args
                 self.store.pop(key, None)
@@ -254,6 +255,13 @@ class FakeRedis:
         self.hashes.pop(key, None)
         self.ttl.pop(key, None)
 
+    async def backfill_gpu_anchor_holders(self):
+        """`RedisService.backfill_gpu_anchor_holders` with no records to index (the real one is tested on fakeredis)."""
+        self._touch()
+        if self.store.setdefault("gpu_anchor:holders_built", "1") != "1":  # another call is still building it
+            return False
+        return True
+
     async def hset(self, key: str, field: str, value: str):
         self._touch()
         self.hashes.setdefault(key, {})[field] = value
@@ -261,6 +269,10 @@ class FakeRedis:
     async def hget(self, key: str, field: str):
         self._touch()
         return self.hashes.get(key, {}).get(field)
+
+    async def hmget(self, key: str, fields: list[str]):
+        self._touch()
+        return [self.hashes.get(key, {}).get(field) for field in fields]
 
     async def hgetall(self, key: str):
         self._touch()
@@ -361,6 +373,7 @@ def build_services(**overrides) -> ContextServices:
         backend=backend,
         container_cleanup=None,
         pod_recovery=pod_recovery,
+        node_states=NodeStates(),
     )
     base.update(overrides)
     return ContextServices(**base)

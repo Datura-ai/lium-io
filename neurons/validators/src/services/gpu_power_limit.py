@@ -6,9 +6,10 @@ with ``nvidia-smi -pl``, clamped to each GPU's hardware ``[min, max]``, before t
 
 Redis state (all keys written only by this validator):
 - ``gpu_power_restore:<gpu_uuid>`` — one frozen ``GpuPowerRestoreRecord`` per capped GPU holding the
-  pre-cap limit. Never overwritten (a leftover record from a failed restore holds the TRUE original
-  limit; overwriting on a re-cap would ratchet the "original" down forever). Deleted only after the
-  recorded limit has been successfully restored with ``nvidia-smi -pl``.
+  pre-cap limit. Never lowered (a leftover record from a failed restore holds the TRUE original
+  limit; taking the live one on a re-cap would ratchet the "original" down forever). A live limit above
+  it is the provider's newer setting and replaces it. Deleted only after the limit has been
+  successfully restored with ``nvidia-smi -pl``.
 - ``gpu_power_restore_pod:<pod_id>`` — the gpu_uuids a filler pod capped, so its delete can restore
   exactly its own GPUs without an SSH enumeration and without sweeping a replacement filler's fresh
   records.
@@ -137,7 +138,7 @@ class GpuPowerRestoreStateError(RuntimeError):
 
 
 class GpuPowerRestoreRecord(BaseModel):
-    """One GPU's pre-cap power limit, frozen in Redis until successfully restored."""
+    """One GPU's pre-cap power limit, kept in Redis until successfully restored."""
 
     gpu_uuid: str
     watts: int
@@ -627,16 +628,6 @@ async def _ensure_restore_record(
     except Exception as exc:
         _log(logging.ERROR, f"gpu power cap: redis read failed for {key}: {exc}", {"gpu_uuid": gpu_uuid}, log_extra)
         return False
-    if existing_raw:
-        # Frozen invariant: a leftover record (earlier restore failed) holds the TRUE original limit.
-        _log(
-            logging.WARNING,
-            f"gpu power cap: keeping frozen pre-cap record for {gpu_uuid} (an earlier restore failed); "
-            f"current limit {pre_cap_watts}W is NOT recorded",
-            {"gpu_uuid": gpu_uuid},
-            log_extra,
-        )
-        return True
     record = GpuPowerRestoreRecord(
         gpu_uuid=gpu_uuid,
         watts=pre_cap_watts,
@@ -645,6 +636,22 @@ async def _ensure_restore_record(
         capped_at=time.time(),
         boot_id=boot_id,
     )
+    if existing_raw:
+        try:
+            frozen = GpuPowerRestoreRecord.model_validate_json(existing_raw)
+        except ValueError:
+            frozen = None  # corrupt: left as it is, cleanup is manual
+        if frozen is None or pre_cap_watts <= frozen.watts:
+            # Frozen invariant: a leftover record (earlier restore failed) holds the TRUE original limit.
+            _log(
+                logging.WARNING,
+                f"gpu power cap: keeping frozen pre-cap record for {gpu_uuid} (an earlier restore failed); "
+                f"current limit {pre_cap_watts}W is NOT recorded",
+                {"gpu_uuid": gpu_uuid},
+                log_extra,
+            )
+            return True
+        record = frozen.model_copy(update={"watts": pre_cap_watts})
     try:
         await redis.set(key, record.model_dump_json())
         return True
@@ -725,7 +732,12 @@ async def reapply_filler_cap_after_reboot(
             stored = GpuPowerRestoreRecord.model_validate_json(raw)
             # same rule as the first cap: only a cap that holds with persistence on can accuse later (DAH-2702)
             applied = record.capped_to_watts if outcome.persistence_enabled else None
-            refreshed = {"capped_at": time.time(), "capped_to_watts": applied, "boot_id": boot_id}
+            refreshed = {
+                "watts": max(stored.watts, found_watts or 0),
+                "capped_at": time.time(),
+                "capped_to_watts": applied,
+                "boot_id": boot_id,
+            }
             await redis.set(key, stored.model_copy(update=refreshed).model_dump_json())
     except Exception as exc:
         _log(logging.ERROR, f"gpu power cap: could not refresh the record of {record.gpu_uuid} after a re-cap: {exc}", {"gpu_uuid": record.gpu_uuid}, log_extra)
@@ -958,8 +970,10 @@ async def _restore_records(
             # DAH-2786: the restore below raises the limit itself, so a record that outlives a
             # failed delete must not keep claiming a cap of ours is standing.
             await _set_applied_cap_on_restore_record(redis, record.gpu_uuid, None, None, log_extra)
+        # the provider raised the limit while our job ran: a restore never lowers it
+        watts = max(record.watts, watts_before or 0)
         restore_outcome = await setter(
-            ssh, "restore", record.executor_id, record.gpu_uuid, watts_before, record.watts, log_extra
+            ssh, "restore", record.executor_id, record.gpu_uuid, watts_before, watts, log_extra
         )
         if restore_outcome.failure is not None:
             return False

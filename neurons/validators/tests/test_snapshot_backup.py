@@ -6,6 +6,7 @@ from neurons.validators.src.services.task.check_schedule import Snapshot, Snapsh
 from neurons.validators.src.services.task.checks.capability import CapabilityMeasurement
 from neurons.validators.src.services.task.checks.port_connectivity import PortsMeasurement
 from neurons.validators.src.services.task.checks.verifyx import VerifyxMeasurement
+from neurons.validators.src.services.task.invalidation import NodeState
 from neurons.validators.src.services.task.messages import CheckScheduleMessages
 from neurons.validators.src.services.task.snapshot_backup import (
     SNAPSHOT_BACKUP_KEY,
@@ -56,12 +57,14 @@ async def test_store_restored_after_a_restart_holds_every_measurement_as_it_was_
     store_before_restart.save("hotkey:node:ports", Snapshot(1000.0, PortsMeasurement(((22, 8000), (80, 8001)), 2, 100, True)))
     store_before_restart.save("hotkey:node:capability", Snapshot(1100.0, CapabilityMeasurement({"0": {"tflops": 2**70}})))
     store_before_restart.save("hotkey:node:verifyx", Snapshot(1200.0, VerifyxMeasurement()))
+    store_before_restart.node_states.by_node["hotkey:node"] = NodeState("GPU-a", "203.0.113.7|8000-8001", "boot-1", 900.0, 800.0, 700.0)
     await SnapshotBackup(redis, store_before_restart).save_store_to_redis()
     store_after_restart = SnapshotStore()
 
     await SnapshotBackup(redis, store_after_restart).restore_store_from_redis()
 
     assert store_after_restart.snapshots == store_before_restart.snapshots
+    assert store_after_restart.node_states.by_node == store_before_restart.node_states.by_node
     assert list(store_after_restart.snapshots) == list(store_before_restart.snapshots)
     assert redis.lifetimes[SNAPSHOT_BACKUP_KEY] == 7 * 24 * 3600
 
@@ -115,17 +118,18 @@ async def test_restore_with_nothing_saved_leaves_the_store_empty(caplog):
 async def test_restore_leaves_out_a_measurement_this_build_cannot_read(monkeypatch):
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 2000.0)
     redis = KeyValueRedis()
-    redis.values[SNAPSHOT_BACKUP_KEY] = json.dumps([
+    redis.values[SNAPSHOT_BACKUP_KEY] = json.dumps({"node_states": {"hotkey:node": {"gpu_uuids": "GPU-a"}}, "snapshots": [
         {"key": "hotkey:node:gone", "measured_at": 1000.0, "type": "MeasurementOfARemovedCheck", "measurement": {}},
         {"key": "hotkey:node:ports", "measured_at": 1100.0, "type": "PortsMeasurement", "measurement": {"ports": []}},
         {"key": "hotkey:node:capability", "measured_at": None, "type": "CapabilityMeasurement", "measurement": {"gpu_metrics": None}},
         {"key": "hotkey:node:verifyx", "measured_at": 1200.0, "type": "VerifyxMeasurement", "measurement": {}},
-    ])
+    ]})
     store = SnapshotStore()
 
     await SnapshotBackup(redis, store).restore_store_from_redis()
 
     assert store.snapshots == {"hotkey:node:verifyx": Snapshot(1200.0, VerifyxMeasurement())}
+    assert store.node_states.by_node == {}
 
 
 @pytest.mark.asyncio
