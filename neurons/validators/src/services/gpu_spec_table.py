@@ -257,7 +257,8 @@ def normalize_gpu_model(name: str | None) -> str:
     Returns:
         - "" if `name` is empty/None.
         - The mapped canonical name if `name.strip()` is in NORMALIZATION_MAP, names a V100 board, or names
-          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key, or carries a memory size inside
+          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key, or is such a key without
+          "NVIDIA ", or carries a memory size inside
           a GPU_MODEL_RATES key's name, or ends in a size that key's model comes in.
         - Otherwise `name.strip()` unchanged (caller decides what to do).
     """
@@ -271,6 +272,9 @@ def normalize_gpu_model(name: str | None) -> str:
     tesla = TESLA_BOARD_NAME_RE.fullmatch(stripped)
     if tesla and f"NVIDIA Tesla {tesla.group(1)}" in GPU_MODEL_RATES:
         return f"NVIDIA Tesla {tesla.group(1)}"
+    # an older workstation card is named without the "NVIDIA " prefix ("Quadro P4000")
+    if f"NVIDIA {stripped}" in GPU_MODEL_RATES:
+        return f"NVIDIA {stripped}"
     family = MID_NAME_MEMORY_SIZE_RE.sub("", stripped, count=1)
     if stripped not in GPU_MODEL_RATES and family in GPU_MODEL_RATES:
         return family
