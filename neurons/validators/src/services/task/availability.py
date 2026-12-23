@@ -332,7 +332,10 @@ def build_executor_unreachable_by_miner_event(
                 "that `timedatectl status` shows the clock synchronized."
             )
         else:
-            remediation = "Check the executor's log for why it refused the /upload_ssh_key request."
+            remediation = (
+                f"The executor answered: {refusal}. Its log has the cause: run "
+                "`docker logs --tail 200 executor-executor-1` on the machine and look for /upload_ssh_key."
+            )
         return build_availability_event(
             code=AvailabilityErrorCode.EXECUTOR_UNREACHABLE_BY_MINER,
             reach_source=ReachSource.MINER,
@@ -349,8 +352,11 @@ def build_executor_unreachable_by_miner_event(
         event_text="Miner could not reach this node to install the validator's key",
         impact="Score 0 for this cycle; the node is hidden from the market until a cycle reaches it.",
         remediation=(
-            "Check that the executor is running and that its API port accepts the miner's "
-            "/upload_ssh_key request."
+            "Nothing answered at the IP and port registered for this node. On the machine, `docker ps` must show the "
+            "executor container up and publishing the registered port (`EXTERNAL_PORT` in `.env`). Then run "
+            "`curl -i http://<registered IP>:<registered port>/` from another machine: any HTTP answer, even an "
+            "error, means the port is open; no answer means the IP is wrong, or a firewall or a missing router port "
+            "forward blocks it."
         ),
         what_we_saw={"executor_uuid": executor_uuid, "miner_hotkey": miner_hotkey},
     )
@@ -586,7 +592,6 @@ def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEve
         reach_target=ReachTarget.NODE,
         event_text="The node failed a verification check",
         impact="Hidden and takes no new rentals until a check passes; a rental already on it is not touched",
-        remediation="See the failed check's message for the cause. The node is listed again on the first check "
-        "that passes.",
+        remediation=f"{last_event.remediation} The node is listed again on the first check that passes.".lstrip(),
         what_we_saw={"failed_check": last_event.check_id, "failed_reason": last_event.reason_code},
     )

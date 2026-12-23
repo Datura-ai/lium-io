@@ -198,6 +198,7 @@ def _patch_filler_touching_steps(svc, monkeypatch) -> dict[str, AsyncMock]:
             )
         ),
         "_restore_gpu_power_for_uncapped_pod": AsyncMock(),
+        "_reset_leftover_clock_locks_before_create": AsyncMock(),
         "reclaim_dphn_cache_for_rental": AsyncMock(return_value=[]),
     }
     for name, mock in steps.items():

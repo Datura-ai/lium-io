@@ -64,6 +64,14 @@ def test_an_allowlisted_failure_hides_the_node(check_id, reason) -> None:
     assert errors[0]["what_we_saw"] == {"failed_check": check_id, "failed_reason": reason}
 
 
+def test_the_entry_carries_the_failed_checks_own_fix() -> None:
+    event = build_msg(event="x", reason="LOGIN_USER_NOT_ROOT", severity="error", impact="x", remediation="Do this.")
+
+    [error] = _errors_the_service_sends(False, [event])
+
+    assert error["remediation"] == "Do this. The node is listed again on the first check that passes."
+
+
 @pytest.mark.parametrize(
     ("check_id", "reason"),
     [
