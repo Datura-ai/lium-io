@@ -142,6 +142,25 @@ def test_committed_is_finished_and_not_undone(host, monkeypatch):
     assert_pod(host, "bbbb")
 
 
+@pytest.mark.parametrize("until", ("prepare", "park", "create"))
+def test_a_commit_before_the_exchange_is_refused_and_keeps_the_files(host, until):
+    job = go(host, until)
+    with pytest.raises(swap.Refused, match="not_exchanged"):
+        job.commit()
+    assert job.undo() == {"pod": "aaaa"}
+    assert_pod(host, "aaaa")
+
+
+@pytest.mark.parametrize("end", ("commit", "undo", "delete"))
+def test_a_commit_after_the_end_writes_no_journal(host, end):
+    job = go(host, "start")
+    getattr(job, end)()
+    left = set(host.containers)
+    with pytest.raises(swap.Refused, match="nothing_to_commit"):
+        job.commit()
+    assert set(host.containers) == left and not host.journal.exists()
+
+
 @pytest.mark.parametrize("until", STEPS)
 def test_a_delete_removes_both_and_undoes_nothing(host, until):
     go(host, until)
