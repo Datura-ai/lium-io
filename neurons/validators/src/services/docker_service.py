@@ -221,6 +221,8 @@ from services.redis_service import (
     EDIT_PARKED_CONTAINER_AFTER_EDIT_SECONDS,
     EDIT_PARKED_CONTAINER_PREFIX,
     EDIT_PARKED_CONTAINER_TTL_SECONDS,
+    KEPT_LAYER_SWAP_PREFIX,
+    KEPT_LAYER_SWAP_TTL_SECONDS,
     FILLER_IMAGE_DIGESTS_PREFIX,
     FILLER_IMAGE_DIGESTS_TTL_SECONDS,
     FILLER_IMAGE_REPOSITORY_PREFIX,
@@ -2554,6 +2556,8 @@ class _EditSwap:
         self.undo_guard_refused = False
         # the undo's bridge-lost refusal (the host's), kept to hold the node on it
         self.undo_bridge_lost: BaseException | None = None
+        # a kept-layer undo did not end, so the pod's files may not be back yet: never the host's fault (DAH-8672)
+        self.put_back_failed = False
         # why the failed edit's undo did not bring the pod back, None when it did: the failure reason says so, never the park
         self.undo_error: str | None = None
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
@@ -2596,11 +2600,18 @@ class _EditSwap:
     async def _park(self) -> str | None:
         parked = f"{self.container_name}{EDIT_PARKED_SUFFIX}"
         kept_prefix = _kept_container_prefix(self.container_name)
-        listed = await self._run(
+        pod_id = self.container_name.removeprefix(POD_CONTAINER_PREFIX)
+        listing_command = (
+            f"{journal_check_command(pod_id)}; "
             f'/usr/bin/docker ps -a --no-trunc --format "{{{{.Names}}}} {{{{.ID}}}}" '
             f"--filter name=^{shlex.quote(self.container_name)}$ --filter name=^{shlex.quote(parked)}$ "
             f"--filter name=^{shlex.quote(kept_prefix)}"
         )
+        listed = await self._run(listing_command)
+        if (listed.stdout or "").startswith("unfinished"):
+            # what a cut-off kept-layer recreate left is put back before anything else touches the pod
+            await finish_layer_swap(self.ssh_client, pod_id, timeout=LAYER_FINISH_TIMEOUT_SECONDS)
+            listed = await self._run(listing_command)
         if listed.exit_status != 0:
             # a host timeout (exit 124) prints nothing: read as "no container", the sweep would remove the pod
             raise Exception(f"[park_current_container] docker ps exited {listed.exit_status}; the pod was left as it was")
@@ -3173,7 +3184,7 @@ class _KeepLayerSwap(_EditSwap):
         found = await self._unless_deleted(
             self.layer.ask(
                 "prepare",
-                names=[self.container_name, f"{self.container_name}{EDIT_PARKED_SUFFIX}"],
+                names=[self.container_name, *(f"{self.container_name}{suffix}" for suffix in PARKED_SUFFIXES)],
                 kept_prefix=_kept_container_prefix(self.container_name),
                 token=self.create_token,
             )
@@ -3193,12 +3204,27 @@ class _KeepLayerSwap(_EditSwap):
         if self.redis is not None and self.executor_id:
             self.parked_record_key = f"{EDIT_PARKED_CONTAINER_PREFIX}{self.executor_id}:{parked}"
             self.parked_recorded = False
+            try:
+                async with asyncio.timeout(_EDIT_PARKED_RECORD_TIMEOUT_SECONDS):
+                    await self.redis.set(self._own_swap_key, "1", ex=KEPT_LAYER_SWAP_TTL_SECONDS)
+            except Exception as exc:
+                raise LayerNotKept("park_not_recorded") from exc
         await self._record_parked(True)
         if self.parked_record_key is not None and not self.parked_recorded:
             raise LayerNotKept("park_not_recorded")
         self.parked_name = parked
         await self._unless_deleted(self.layer.ask("park", aside=parked))
         return parked
+
+    @property
+    def _own_swap_key(self) -> str:
+        return f"{KEPT_LAYER_SWAP_PREFIX}{self.executor_id}:{self.pod_id}"
+
+    async def _forget_own_swap(self) -> None:
+        if self.redis is not None and self.executor_id:
+            with contextlib.suppress(Exception):  # it expires
+                async with asyncio.timeout(_EDIT_PARKED_RECORD_TIMEOUT_SECONDS):
+                    await self.redis.delete(self._own_swap_key)
 
     async def park_again(self) -> None:
         """Before the run is tried once more: the failed replacement goes, the pod gets its files back and is parked anew."""
@@ -3227,6 +3253,7 @@ class _KeepLayerSwap(_EditSwap):
             logger.warning(
                 _m("Old container not removed yet; the node check does it", extra=get_extra_info({**self.default_extra, "error": left}))
             )
+        await self._forget_own_swap()
         await self.layer.close()
 
     async def _finish(self, exc) -> bool:
@@ -3245,7 +3272,10 @@ class _KeepLayerSwap(_EditSwap):
             if stopped_by_us:
                 self.undo_error = "the undo did not finish"  # stays if the undo raises
             if self.parked_id is not None:
+                self.put_back_failed = True
                 await self._put_back()
+                self.put_back_failed = False
+                await self._forget_own_swap()
             await self.layer.close()  # its start lock would refuse the start below
             if stopped_by_us:
                 self.parked_id = self.parked_id or self.recovered_id
@@ -4079,11 +4109,13 @@ def _pod_start_fence_lock(pod_id: str) -> str:
 def _pod_start_fence_hold_command(pod_id: str) -> str:
     """Held for a whole start/remount (the process lives until the SSH session closes, a dead validator's included):
     prints "held" once the shared lock is taken, "none" on a host without flock or the lock dir, where the fence
-    stops nothing (exit 3) either and so no start is let in."""
+    stops nothing (exit 3) either and so no start is let in. "unfinished": a kept-layer recreate was cut off
+    (DAH-8672); the lock is not kept, so the caller can finish it and take the lock again."""
     return (
         f"l={_pod_start_fence_lock(pod_id)}; "
         'if command -v flock >/dev/null 2>&1 && touch "$l" 2>/dev/null; then '
-        f'exec 9>>"$l"; flock -s -w {_FENCED_STOP_TIMEOUT_SEC + 10} 9 || exit 1; echo held; '
+        f'exec 9>>"$l"; flock -s -w {_FENCED_STOP_TIMEOUT_SEC + 10} 9 || exit 1; '
+        f'if [ -n "$({journal_check_command(pod_id)})" ]; then echo unfinished; exit 0; fi; echo held; '
         "else echo none; fi; exec cat >/dev/null"
     )
 
@@ -13579,9 +13611,6 @@ class DockerService:
                         )
                     # a delete that landed during the wait must find the pod as it was, not parked
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
-                    if not payload.keep_container_layer:
-                        # what a failed kept-layer recreate left is put back before anything else touches the pod
-                        await finish_layer_swap(ssh_client, payload.pod_id, timeout=LAYER_FINISH_TIMEOUT_SECONDS)
                     try:
                         parked_name = await edit_swap.park()
                     except _UnkillableParkedContainer:
@@ -15076,8 +15105,9 @@ class DockerService:
                 last_exc,
                 container_vanished=container_vanished,
                 filler_refused=isinstance(e, _FillerRefusedForCustomerCreate),
-                # a recreate the platform started that left the pod down is ours, whatever it failed on (DAH-8672)
-                undo_guard_refused=edit_swap is not None and (edit_swap.undo_guard_refused or edit_swap.keeps_layer),
+                # a pod left down by keeping its files, or by an undo that did not end, is ours (DAH-8672)
+                undo_guard_refused=edit_swap is not None
+                and (isinstance(last_exc, LayerNotKept) or edit_swap.undo_guard_refused or edit_swap.put_back_failed),
                 undo_bridge_lost=edit_swap is not None and edit_swap.undo_bridge_lost is not None,
                 pod_left_down=edit_swap is None or edit_swap.pod_state_after_undo == "down",
             )
@@ -15947,12 +15977,22 @@ class DockerService:
             connect = partial(_connect_own_ssh, executor_info, asyncssh.import_private_key(private_key), policy)
         async with connect() as own_ssh:
             process = None
-            await finish_layer_swap(own_ssh, pod_id, timeout=LAYER_FINISH_TIMEOUT_SECONDS)
-            try:
+
+            async def take_lock() -> str:
+                nonlocal process
                 # bounded only while waiting: a pending stop's fence holds the lock for at most its host timeout
                 async with asyncio.timeout(_FENCED_STOP_TIMEOUT_SEC + 10 + _OWN_SSH_CONNECTION_MARGIN_SEC):
                     process = await own_ssh.create_process(_pod_start_fence_hold_command(pod_id))
                     taken = (await process.stdout.readline()).strip()
+                    if taken == "unfinished":
+                        await process.wait_closed()  # frees its session (MaxSessions=1)
+                    return taken
+
+            try:
+                taken = await take_lock()
+                if taken == "unfinished":
+                    await finish_layer_swap(own_ssh, pod_id, timeout=LAYER_FINISH_TIMEOUT_SECONDS)
+                    taken = await take_lock()
                 # "none" (no flock or lock dir) holds nothing a pending stop's fence would see: no start goes ahead
                 if taken != "held":
                     raise RentalDockerOperationError("the pod's host start lock could not be taken")

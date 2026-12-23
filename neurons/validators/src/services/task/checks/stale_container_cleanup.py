@@ -26,6 +26,7 @@ from services.container_cleanup import LIST_LAYER_SWAPS, SnapshotSSH, rented_lis
 from services.pod_layer_keep import finish_layer_swap
 from services.redis_service import (
     CLEANUP_SEEN_EXECUTORS_SET,
+    KEPT_LAYER_SWAP_PREFIX,
     STOPPED_BY_RECOVERY_PREFIX,
     STOPPED_BY_RECOVERY_RENAMING,
 )
@@ -382,11 +383,14 @@ async def _finish_layer_swaps(ctx: Context, ssh_client, ended: Callable[[str], A
                 unfinished.add(pod_id)
                 continue
             over = await ended(f"{POD_CONTAINER_PREFIX}{pod_id}")
-            if not over:
+            own_swap = f"{KEPT_LAYER_SWAP_PREFIX}{ctx.executor.uuid}:{pod_id}"
+            # the journal alone proves nothing: a file on the node can name any pod
+            if not over and await ctx.services.redis.get(own_swap):
                 await ctx.services.redis.set(f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}", STOPPED_BY_RECOVERY_RENAMING)
             await finish_layer_swap(
                 ssh_client, pod_id, "delete" if over else "recover", timeout=LAYER_SWAP_FINISH_SECONDS
             )
+            await ctx.services.redis.delete(own_swap)
         except Exception as e:  # noqa: BLE001 - the journal stays for the next cycle
             unfinished.add(pod_id)
             logger.warning(_m("Interrupted layer swap not finished", extra={"pod_id": pod_id, "error": str(e)}))

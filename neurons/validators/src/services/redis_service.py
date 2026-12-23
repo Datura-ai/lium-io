@@ -88,6 +88,11 @@ FILLER_IMAGE_REPOSITORY_PREFIX = "filler_image_repository:"
 EDIT_PARKED_CONTAINER_PREFIX = "edit_parked_container:"
 EDIT_PARKED_CONTAINER_TTL_SECONDS = 30 * 60
 EDIT_PARKED_CONTAINER_AFTER_EDIT_SECONDS = 5 * 60
+# executor uuid:pod id -> this validator began a kept-layer recreate of the pod there (DAH-8672). Only with it does a
+# journal found on the node mean that our own recreate stopped the pod. Deleted when that recreate or the
+# node check ends it; else it expires
+KEPT_LAYER_SWAP_PREFIX = "kept_layer_swap:"
+KEPT_LAYER_SWAP_TTL_SECONDS = 7 * 24 * 3600
 # pod id -> set by the rented-pod recovery when it stops a pod or before it renames one back, cleared
 # once the pod is started again (no expiry: it is the only evidence the stop was ours): a stopped
 # pod_<id> it marked is its own to start next cycle, even when the rename's reply and its cleanup

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import shlex
+import subprocess
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -83,6 +84,7 @@ def recreate(monkeypatch):
             mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)),
             set=AsyncMock(),
             expire=AsyncMock(),
+            delete=AsyncMock(),
             write_atomically=AsyncMock(),
             get_rented_machine=AsyncMock(return_value=None),
             rented_machines_synced=AsyncMock(return_value=True),
@@ -136,7 +138,9 @@ def recreate(monkeypatch):
         assert not [c for c in ssh.commands if any(f"docker {verb}" in c for verb in ("rename", "stop", "rm", "start"))]
         assert not api.create_container.called and not api.start.called
         assert not client.pulled_images
-        return SimpleNamespace(result=result, svc=svc, payload=payload, pod=f"pod_{payload.pod_id}")
+        return SimpleNamespace(
+            result=result, svc=svc, payload=payload, pod=f"pod_{payload.pod_id}", executor_id=payload.executor_id
+        )
 
     return go
 
@@ -149,7 +153,11 @@ async def test_the_replacement_gets_the_files_and_the_old_container_goes_before_
     assert isinstance(done.result, ContainerCreated)
     assert helper.events == ["open", *SWAP, "commit", "close"]
     prepared, created = helper.requests["prepare"], helper.requests["create"]
-    assert prepared["names"] == [done.pod, f"{done.pod}__prev"]
+    # also under the name the recovery parks a pod it stopped (__stopped): the pod's only copy then
+    assert prepared["names"] == [done.pod, f"{done.pod}__prev", f"{done.pod}__stopped"]
+    own = f"kept_layer_swap:{done.executor_id}:{done.payload.pod_id}"
+    assert own in [call.args[0] for call in done.svc.redis_service.set.await_args_list]
+    done.svc.redis_service.delete.assert_any_await(own)  # this recreate is over
     assert helper.requests["park"]["aside"].startswith(prepared["kept_prefix"])  # a name no sweep removes
     assert created["version"] == "1.45"
     assert created["config"]["image"] == IMAGE  # not the template's tag, and no build
@@ -173,6 +181,18 @@ async def test_a_failed_step_puts_the_pod_back_and_starts_it(recreate, step, aft
     # the start only once the session, and the pod's start lock with it, is closed
     assert helper.events == ["open", *SWAP[: SWAP.index(step) + 1], "undo", "close", f"start {done.pod}"]
     assert done.svc.hold_node_until_probe_passes.called == (code != FailedContainerErrorCodes.PodDownNotHostFault)
+
+
+@pytest.mark.parametrize("undo_fails", [False, True])
+@pytest.mark.asyncio
+async def test_a_host_fault_is_the_hosts_unless_the_files_are_not_back(recreate, undo_fails):
+    refused = {"start": [{"reason": "docker", "detail": "nvidia-container-cli: device error: unknown device"}]}
+    helper = Helper(answers={**refused, **({"undo": [{"reason": "in_use_by_sysbox"}]} if undo_fails else {})})
+    done = await recreate(helper, "down")
+
+    ours = done.result.error_code == FailedContainerErrorCodes.PodDownNotHostFault
+    assert ours == undo_fails
+    assert done.svc.hold_node_until_probe_passes.called != undo_fails
 
 
 @pytest.mark.asyncio
@@ -278,16 +298,22 @@ async def test_what_a_recreate_left_is_finished_only_where_there_is_a_journal():
         await finish_layer_swap(busy, "pod-1", timeout=5)
 
 
+@pytest.mark.parametrize("own", [True, False])
 @pytest.mark.parametrize(
     "over, inflight, first", [(False, False, "recover"), (True, False, "delete"), (False, True, None)]
 )
 @pytest.mark.asyncio
-async def test_the_node_check_finishes_a_recreate_that_was_cut_off(monkeypatch, over, inflight, first):
+async def test_the_node_check_finishes_a_recreate_that_was_cut_off(monkeypatch, over, inflight, first, own):
     from services.task.checks import stale_container_cleanup as check
 
     finish = AsyncMock()
     monkeypatch.setattr(check, "finish_layer_swap", finish)
-    redis = Mock(backend_create_inflight=AsyncMock(return_value=inflight), set=AsyncMock())
+    redis = Mock(
+        backend_create_inflight=AsyncMock(return_value=inflight),
+        set=AsyncMock(),
+        get=AsyncMock(side_effect=lambda key: b"1" if own and key == "kept_layer_swap:node:pod-1" else None),
+        delete=AsyncMock(),
+    )
     ctx = SimpleNamespace(services=SimpleNamespace(redis=redis), executor=SimpleNamespace(uuid="node"))
     ssh = Mock(run=AsyncMock(return_value=_ssh_result(stdout="/proc/1/root/var/lib/lium-pod-layer-swap/pod-1.json\n")))
 
@@ -295,8 +321,51 @@ async def test_the_node_check_finishes_a_recreate_that_was_cut_off(monkeypatch, 
 
     assert unfinished == ({"pod-1"} if inflight else set())
     assert [call.args[2] for call in finish.await_args_list] == ([first] if first else [])
-    # the mark lets the rented-pod check start the pod it finds stopped
-    assert redis.set.called == (first == "recover")
+    # the mark lets the rented-pod check start the pod it finds stopped; never on the word of a file on the node alone
+    assert redis.set.called == (first == "recover" and own)
+    assert redis.delete.called == bool(first)
+
+
+@pytest.mark.parametrize("left", [True, False])
+def test_the_start_lock_says_when_a_recreate_was_cut_off_and_is_not_kept_then(tmp_path, left):
+    hold = docker_service._pod_start_fence_hold_command("pod-1").replace("/run/lock/", f"{tmp_path}/")
+    hold = hold.replace(pod_layer_keep.SWAP_JOURNALS_DIR, str(tmp_path))
+    if left:
+        (tmp_path / "pod-1.json").write_text("{}")
+    with subprocess.Popen(["sh", "-c", hold], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+        assert holder.stdout.readline().strip() == ("unfinished" if left else "held")
+        if left:
+            assert holder.wait(timeout=5) == 0  # and the lock with it
+
+
+@pytest.mark.asyncio
+async def test_a_start_finishes_what_a_cut_off_recreate_left_and_takes_the_lock_again(monkeypatch):
+    svc = DockerService(ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock())
+    steps, answers = [], iter(["unfinished\n", "held\n"])
+
+    async def create_process(command):
+        steps.append("lock")
+        return Mock(stdout=Mock(readline=AsyncMock(return_value=next(answers))), wait_closed=AsyncMock())
+
+    async def finish(ssh, pod_id, **kwargs):
+        steps.append(f"finish {pod_id}")
+
+    monkeypatch.setattr(docker_service, "finish_layer_swap", finish)
+    connect = lambda: contextlib.nullcontext(Mock(create_process=create_process))  # noqa: E731
+
+    async with svc._hold_pod_start_host_lock(Mock(uuid="node"), "key", "pod-1", connect):
+        assert steps == ["lock", "finish pod-1", "lock"]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_finishes_what_a_cut_off_recreate_left_before_it_parks(monkeypatch):
+    finish, listings = AsyncMock(), iter(["unfinished\npod_pod-1 old\n", ""])
+    monkeypatch.setattr(docker_service, "finish_layer_swap", finish)
+    swap = docker_service._EditSwap(Mock(), "pod_pod-1", {})
+    swap._run = AsyncMock(side_effect=lambda command, **_: _ssh_result(stdout=next(listings)))
+
+    assert await swap.park() is None  # the second listing decides: no container left
+    assert finish.await_args.args[1] == "pod-1"
 
 
 @pytest.mark.parametrize("unfinished", [False, True])
