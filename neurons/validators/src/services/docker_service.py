@@ -427,6 +427,8 @@ IMAGE_JUPYTER_DOCKER_PORT = 8888
 # mochoa/s3fs-volume-plugin carries s3fs 1.86, whose retried requests go out unsigned, so S3 refuses a renter's read
 # after a network blip and it fails with an I/O error
 S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
+# the same build for ARM nodes (GB10): the x86 one installs there but never starts
+S3FS_PLUGIN_IMAGE_ARM64 = f"{S3FS_PLUGIN_IMAGE}-arm64"
 S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 
@@ -455,9 +457,9 @@ def _published_ports(
     )
 
 
-def _s3fs_plugin_is_current(reference: str) -> bool:
+def _s3fs_plugin_is_current(reference: str, plugin_image: str) -> bool:
     # `docker plugin create` records the name without the registry, a pull with it
-    return reference.removeprefix("docker.io/") == S3FS_PLUGIN_IMAGE
+    return reference.removeprefix("docker.io/") == plugin_image
 
 
 def _s3fs_plugin_alias(volume_name: str) -> str:
@@ -10178,7 +10180,17 @@ class DockerService:
         if sysbox_subuid_base is not None:
             mount_options = f"allow_other,umask=0000,uid={sysbox_subuid_base},gid={sysbox_subuid_base}"
 
-        stale = await self._remove_s3fs_plugin_of_another_build(ssh_client, plugin_alias, volume_info.name)
+        # an unread CPU, a timed-out read included, gets the x86 build, so an x86 rental never fails on this read
+        try:
+            uname = await _run_with_host_timeout(ssh_client, "uname -m", _LOOPBACK_PLUGIN_UNAME_TIMEOUT_SECONDS)
+            is_arm = (uname.stdout or "").strip() in ("aarch64", "arm64")
+        except TimeoutError:
+            is_arm = False
+        plugin_image = S3FS_PLUGIN_IMAGE_ARM64 if is_arm else S3FS_PLUGIN_IMAGE
+
+        stale = await self._remove_s3fs_plugin_of_another_build(
+            ssh_client, plugin_alias, volume_info.name, plugin_image
+        )
         if stale is not None:
             logger.warning(_m(f"s3fs_volume failed. {stale}", extra=get_extra_info({**log_extra})))
             return False, stale
@@ -10187,6 +10199,7 @@ class DockerService:
             await self._install_s3fs_plugin_instance(
                 ssh_client=ssh_client,
                 plugin_alias=plugin_alias,
+                plugin_image=plugin_image,
                 volume_info=volume_info,
                 mount_options=mount_options,
                 log_extra=log_extra,
@@ -10232,13 +10245,14 @@ class DockerService:
         self,
         ssh_client: asyncssh.SSHClientConnection,
         plugin_alias: str,
+        plugin_image: str,
         volume_info: ExternalVolumeInfo,
         mount_options: str,
         log_extra: dict,
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
         install_command: str = (
-            f"/usr/bin/docker plugin install {S3FS_PLUGIN_IMAGE} "
+            f"/usr/bin/docker plugin install {plugin_image} "
             f"--alias {plugin_alias} --grant-all-permissions --disable"
         )
         # the install pulls the plugin from Docker Hub every time; one TLS timeout there failed the whole rental
@@ -10268,15 +10282,16 @@ class DockerService:
         ssh_client: asyncssh.SSHClientConnection,
         plugin_alias: str,
         volume_name: str,
+        plugin_image: str,
     ) -> str | None:
-        """Remove this volume's plugin instance when it is of another build (the old s3fs 1.86 one), which the install
-        would only reconfigure ("already exists") and leave serving the rental. None when nothing of another build is
-        left; else why it stays, and the rental fails rather than run on it."""
+        """Remove this volume's plugin instance when it is of another build (the old s3fs 1.86 one, or the x86 one on
+        an ARM node), which the install would only reconfigure ("already exists") and leave serving the rental. None
+        when nothing of another build is left; else why it stays, and the rental fails rather than run on it."""
         installed = await ssh_client.run(
             f"/usr/bin/docker plugin inspect --format '{{{{.PluginReference}}}}' {plugin_alias}"
         )
         reference = (installed.stdout or "").strip() if installed.exit_status == 0 else ""
-        if not reference or _s3fs_plugin_is_current(reference):
+        if not reference or _s3fs_plugin_is_current(reference, plugin_image):
             return None
         # a container that references the volume, running or stopped (an edit/reboot parks the pod's one), keeps the
         # instance in use: disabling it would leave that pod without its Volume, so the old build serves it until no
