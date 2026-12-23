@@ -178,6 +178,30 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rented", [False, True])
+async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_at_once(context_factory, rented):
+    error = (
+        "Sysbox runtime does not support GPU access. docker: OCI runtime create failed: failed to get config from "
+        "sysbox-fs: failed to get sysbox-fs mountpoint: dial unix /run/sysbox/sysfs.sock: connect: connection refused"
+    )
+    state = build_state(
+        sysbox_runtime=False,
+        specs={"sysbox_runtime_scrape_error": error},
+        **({"rented_data": _rented_data()} if rented else {}),
+    )
+
+    result = await SysboxRequiredCheck().run(context_factory(state=state))
+
+    assert result.passed is rented
+    if rented:
+        assert result.updates == {}
+    else:
+        assert result.updates == {"clear_verified_job_info": True, "clear_verified_job_unrented_only": True}
+        assert "systemctl restart sysbox" in result.event.remediation
+        assert Msg.SYSBOX_MISSING.remediation not in result.event.remediation
+
+
+@pytest.mark.asyncio
 async def test_unreadable_spec_in_the_nodes_own_sysbox_test_gets_its_own_code_not_sysbox_missing(context_factory):
     """The node's own sysbox GPU test was refused by the NVIDIA hook because it cannot read config.json: sysbox
     and the GPUs are there, so the event names the spec read, not "install sysbox" nor "make nvidia-smi work"."""

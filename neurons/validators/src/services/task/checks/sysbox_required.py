@@ -12,6 +12,7 @@ from ..messages import MessageTemplate, render_message
 from ..messages import SysboxRequiredMessages as Msg
 from ..models import ValidationEvent
 from ..pipeline import CheckResult, Context
+from .port_connectivity import scrape_measured_sysbox_down
 from .rental_owner import rental_of_this_node
 
 # DAH-3634: probe causes that get their own reason code instead of SYSBOX_REQUIRED_MISSING, keyed
@@ -23,6 +24,7 @@ _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE: dict[str, MessageTemplate] = {
     Msg.NVIDIA_HOOK_SPEC_UNREADABLE.reason: Msg.NVIDIA_HOOK_SPEC_UNREADABLE,
 }
 
+SYSBOX_DOWN_REMEDIATION = "Sysbox is installed but not running. Run `sudo systemctl restart sysbox docker` on the host."
 
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
@@ -51,7 +53,14 @@ class SysboxRequiredCheck:
             # DAH-2742: the verification is deliberately kept. ConnectivityOrchestrator.verify
             # forces sysbox_runtime=False whenever the DinD probe fails at all, not only on a
             # genuinely missing runtime, so a transient miss must not flip the executor instantly.
-            return CheckResult(passed=False, event=self._render_missing_sysbox_event(ctx, is_rented))
+            # DAH-8839: the node's own test naming a dead sysbox daemon is no miss: no pod can start there, so the
+            # node leaves the listing now, not after the cycle's report. The reset spares a rental placed since.
+            down = scrape_measured_sysbox_down(ctx.state.specs)
+            return CheckResult(
+                passed=False,
+                event=self._render_missing_sysbox_event(ctx, is_rented),
+                updates={"clear_verified_job_info": True, "clear_verified_job_unrented_only": True} if down else {},
+            )
 
         what: dict[str, bool | str] = {"sysbox_runtime": ctx.state.sysbox_runtime, "is_rented": is_rented}
         outdated = self._version_below_minimum(ctx)
@@ -153,7 +162,8 @@ class SysboxRequiredCheck:
                 template = Msg.DIND_PROBE_UNREACHABLE
                 remediation += f" {template.remediation}"
         elif scrape_error:
-            remediation = f"The node's sysbox GPU test failed: {scrape_error} {template.remediation}"
+            fix = SYSBOX_DOWN_REMEDIATION if scrape_measured_sysbox_down(ctx.state.specs) else template.remediation
+            remediation = f"The node's sysbox GPU test failed: {scrape_error} {fix}"
         return render_message(
             template,
             ctx=ctx,
