@@ -246,7 +246,7 @@ async def test_under_a_live_rental_a_broken_card_resets_only_when_no_card_works(
 
     assert (result.passed, result.fatal) == (False, False)
     assert result.updates == ({"clear_verified_job_info": True} if reset else {})
-    # the node stays hidden from new rentals either way; the renter pays for the working cards (share credit)
+    # the node stays hidden from new rentals either way; the renter keeps the rental and pays for it
     [entry] = availability_errors([result.event])
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
 
@@ -345,16 +345,15 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "action, flags, reset",
+    "action, flags",
     [
-        ("GPU_RESET", [], False),
-        # not a CARD_RECOVERY_ACTIONS action: credited only when the card is flagged too
-        ("BUS_RESET", [], True),
-        ("BUS_RESET", ["gpu 4 (GPU-4): row remap failed"], False),
+        ("GPU_RESET", []),
+        ("BUS_RESET", []),
+        ("BUS_RESET", ["gpu 4 (GPU-4): row remap failed"]),
     ],
 )
-async def test_under_a_live_rental_a_reset_required_card_the_share_credit_skips_keeps_the_reset(
-    context_factory, action, flags, reset
+async def test_under_a_live_rental_a_reset_required_card_beside_a_working_one_sends_no_reset(
+    context_factory, action, flags
 ):
     from neurons.validators.src.services.task.checks import gpu_memory_health
 
@@ -371,7 +370,7 @@ async def test_under_a_live_rental_a_reset_required_card_the_share_credit_skips_
     result = await check.run(make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental()))
 
     assert (result.passed, result.fatal) == (False, False)
-    assert result.updates == ({"clear_verified_job_info": True} if reset else {})
+    assert result.updates == {}
 
 
 @pytest.mark.asyncio
