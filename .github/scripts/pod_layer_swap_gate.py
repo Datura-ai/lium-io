@@ -531,8 +531,8 @@ def case_refusals():
 
 # --- crashes -------------------------------------------------------------------------------------------------------
 
-POINTS = ["journal", "parked", "repaired", "creating", "registered", "created", "linked", "exchanged", "starting", "started",
-          "committed", "removed", "undo_exchanged", "deleting", "swapped_synced", "swapped"]
+POINTS = ["journal", "stopping", "parked", "repaired", "creating", "registered", "created", "linked", "exchanged", "starting",
+          "started", "committed", "removed", "undo_exchanged", "deleting", "swapped_synced", "swapped"]
 
 
 def bring_to(pod, point, die):
@@ -571,6 +571,11 @@ def bring_to(pod, point, die):
     if point in whole_step:
         until(whole_step[point])
         die()
+    if point == "stopping":  # Docker ends this stop ten seconds later, with nobody waiting for it
+        until("prepare")
+        swap.restart_policy(pod.old, {"Name": "no"})
+        swap.rename(pod.old, arguments["park"]["aside"])
+        unanswered("POST", f"/containers/{pod.old}/stop", t=10)
     if point == "parked":
         after((swap, "stop"))
     if point == "repaired":
@@ -625,6 +630,8 @@ def recovered(pod, point, then_delete):
     if point == "deleting":
         assert s.first["pod"] is None and not pod.containers()
         return
+    if point == "stopping":
+        assert not pod.info()["State"]["Running"], "recovered while Docker was still stopping the pod"
     docker("start", pod.name)
     pod.round = int(pod.sh("echo $ROUND"))
     assert pod.round == (2 if point in ("committed", "removed") else 1)

@@ -126,6 +126,34 @@ def test_an_undo_after_any_step_gives_the_pod_back(host, until):
         assert host.repairs[-1] == f"{host.b}/diff"  # before the files leave that path
 
 
+def test_an_undo_waits_for_the_stop_a_cut_off_park_left(host, monkeypatch):
+    def killed(container):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(swap, "stop", killed)
+        go(host, "park")
+    pod = host.containers["aaaa"]
+    assert pod["State"]["Running"] and pod["Name"] == "/pod__prev"
+
+    def unconfirmed(container):
+        raise swap.Refused("stop_unconfirmed", container, retry=True)
+
+    with monkeypatch.context() as m, pytest.raises(swap.Refused, match="stop_unconfirmed"):
+        m.setattr(swap, "stop", unconfirmed)
+        swap.LayerSwap("pod-id").recover()
+    assert host.journal.exists()  # the next recover asks again
+    assert swap.LayerSwap("pod-id").recover() == {"pod": "aaaa"}
+    assert not pod["State"]["Running"]  # so the caller's start is the last word
+    assert_pod(host, "aaaa")
+
+
+def test_an_undo_before_the_park_leaves_the_pod_running(host):
+    go(host, "prepare").undo()
+    assert host.containers["aaaa"]["State"]["Running"]
+    assert_pod(host, "aaaa")
+
+
 def test_a_start_that_docker_has_not_ended_is_not_undone(host):
     job = go(host, "exchange")
     host.start_error = TimeoutError()

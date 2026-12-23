@@ -456,6 +456,9 @@ class LayerSwap:
         side = self.holder()
         for container in self._replacements():
             stop(container)  # waits for a start of it that is still under way
+        info = inspect(a["id"])
+        if running(info) and info["Name"] != "/" + self.journal["name"]:
+            stop(a["id"])  # a park was cut off: its stop may be under way and would end the pod after the caller's start
         if side == "b" or not running(inspect(a["id"])):
             try:
                 wait_free(*filter(None, (a, b)))
