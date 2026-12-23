@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import requests
 import urllib3
@@ -478,6 +478,8 @@ class ContainerRunSpec:
     # runs in the Docker thread right before the start call, on every path (created or adopted); may raise
     # ContainerCreateRefused, and the container is then left unstarted
     before_start_call: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # a pod_layer_keep.KeptLayer: the create and the start call go through the layer helper on the node (DAH-8672)
+    keep_layer: Any = field(default=None, repr=False, compare=False)
     # stamped on this spec's create as RENTAL_CREATE_TOKEN_LABEL: a transport retry adopts only the container it made
     create_token: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False, compare=False)
 
@@ -1347,25 +1349,30 @@ class RentalDockerSdkClient:
             # runs below, once a container exists for the caller's removal by name to find.
             if spec.before_create is not None and not adopt_existing:
                 spec.before_create()
+            config = dict(
+                image=spec.image,
+                command=list(spec.command) or None,
+                detach=True,
+                ports=_container_ports(spec.ports) or None,
+                environment=spec.environment or None,
+                volumes=_container_volumes(spec.volumes) or None,
+                entrypoint=spec.entrypoint or None,
+                host_config=host_config,
+                labels={
+                    **spec.labels,
+                    **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
+                    # with the create token: an image LABEL of this key cannot hold it, so the check tells ours apart
+                    **({RENTAL_MEMORY_GB_LABEL: f"{spec.memory_gb}:{spec.create_token}"} if spec.memory_gb else {}),
+                    RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
+                },
+            )
             try:
-                created = self._api_client.create_container(
-                    image=spec.image,
-                    command=list(spec.command) or None,
-                    detach=True,
-                    ports=_container_ports(spec.ports) or None,
-                    environment=spec.environment or None,
-                    volumes=_container_volumes(spec.volumes) or None,
-                    name=spec.name,
-                    entrypoint=spec.entrypoint or None,
-                    host_config=host_config,
-                    labels={
-                        **spec.labels,
-                        **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
-                        # with the create token: an image LABEL of this key cannot hold it, so the check tells ours apart
-                        **({RENTAL_MEMORY_GB_LABEL: f"{spec.memory_gb}:{spec.create_token}"} if spec.memory_gb else {}),
-                        RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
-                    },
-                )
+                if spec.keep_layer is not None:
+                    created = spec.keep_layer.create(
+                        self._api_client.api_version, self._api_client.create_container_config(**config)
+                    )
+                else:
+                    created = self._api_client.create_container(name=spec.name, **config)
             except Exception:
                 if spec.network and spec.network != RENTAL_NETWORK_NAME:
                     # the bridge removed between the check above and the create: the same refusal, the host's
@@ -1389,7 +1396,10 @@ class RentalDockerSdkClient:
             if spec.before_start_call is not None:
                 spec.before_start_call()
             try:
-                self._api_client.start(container_id or spec.name)
+                if spec.keep_layer is not None:
+                    spec.keep_layer.start()
+                else:
+                    self._api_client.start(container_id or spec.name)
             except Exception:
                 if spec.network and spec.network != RENTAL_NETWORK_NAME:
                     self._guarded_pod_network_sync(spec.network, spec.network_id)

@@ -4345,7 +4345,7 @@ async def test_a_start_is_refused_before_docker_when_the_host_start_lock_is_unav
 
     @contextlib.asynccontextmanager
     async def own_ssh(*args):
-        yield Mock(create_process=AsyncMock(return_value=process))
+        yield Mock(create_process=AsyncMock(return_value=process), run=AsyncMock())
 
     monkeypatch.setattr(docker_service_module, "_connect_own_ssh", own_ssh)
     monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock(return_value="pkey"))
@@ -4365,7 +4365,7 @@ async def test_the_pod_start_lock_on_a_lent_connection_dials_nothing_and_ends_it
     # the connection an edit opened at its start outlives the hold: the holder is ended with the hold, never left to
     # keep the lock until the connection closes
     process = Mock(stdout=Mock(readline=AsyncMock(return_value="held\n")))
-    lent = Mock(create_process=AsyncMock(return_value=process))
+    lent = Mock(create_process=AsyncMock(return_value=process), run=AsyncMock())
 
     @contextlib.asynccontextmanager
     async def connect():

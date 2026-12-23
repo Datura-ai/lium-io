@@ -13,7 +13,6 @@ import asyncssh
 
 from services.executor_payload import EXECUTOR_PYTHON, MINER_JOBS
 from services.rental_docker_sdk import ContainerCreateRefused, RentalDockerOperationError
-from services.task.checks.sysbox_layer_reset import PROGRAM_HEREDOC, setup_script
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +34,16 @@ class LayerNotKept(ContainerCreateRefused):
 
 @cache
 def _helper_programs() -> tuple[str, str]:
+    from services.task.checks.sysbox_layer_reset import PROGRAM_HEREDOC, setup_script  # imports docker_service
+
     script = setup_script()
     if script is None:
         raise LayerNotKept("owner_repair_missing")
     return (MINER_JOBS / "pod_layer_swap.py").read_text(), PROGRAM_HEREDOC.search(script[0]).group(1)
+
+
+def journal_check_command(pod_id: str) -> str:
+    return f"if [ -e {shlex.quote(f'{SWAP_JOURNALS_DIR}/{pod_id}.json')} ]; then echo unfinished; fi"
 
 
 def _helper_command(pod_id: str, first: str, lock_wait: float) -> str:
@@ -62,6 +67,9 @@ async def finish_layer_swap(
     """Finish what a recreate left on the node, or with ``first="delete"`` remove both of its containers. The id of the
     container that is the pod now; None when nothing was left. A step this call stops waiting for still ends on the node."""
     try:
+        journal = await ssh.run(journal_check_command(pod_id), timeout=timeout)
+        if "unfinished" not in str(journal.stdout):
+            return None
         result = await ssh.run(f"{_helper_command(pod_id, first, lock_wait)} </dev/null", timeout=timeout)
     except TimeoutError as exc:
         raise LayerNotKept("still_working") from exc
@@ -77,6 +85,8 @@ class LayerSession:
         self._connect, self._pod_id = connect, pod_id
         self._process: asyncssh.SSHClientProcess | None = None
         self._stack = AsyncExitStack()
+        # a step whose caller gave up still ends first: the helper answers in order
+        self._turn = asyncio.Lock()
 
     async def open(self) -> str | None:
         """Start the helper; its first step finishes what an earlier recreate left (see ``finish_layer_swap``)."""
@@ -96,13 +106,14 @@ class LayerSession:
             raise LayerNotKept("connection_lost", type(exc).__name__) from exc
 
     async def ask(self, do: str, **arguments: Any) -> dict[str, Any]:
-        if self._process is None:
-            raise LayerNotKept("connection_lost")
-        try:
-            self._process.stdin.write(json.dumps({"do": do, **arguments}) + "\n")
-        except (asyncssh.Error, OSError) as exc:
-            raise LayerNotKept("connection_lost", type(exc).__name__) from exc
-        return await self._read()
+        async with self._turn:
+            if self._process is None:
+                raise LayerNotKept("connection_lost")
+            try:
+                self._process.stdin.write(json.dumps({"do": do, **arguments}) + "\n")
+            except (asyncssh.Error, OSError) as exc:
+                raise LayerNotKept("connection_lost", type(exc).__name__) from exc
+            return await self._read()
 
     async def close(self) -> None:
         """The helper ends once its step under way has, and the lock with it."""

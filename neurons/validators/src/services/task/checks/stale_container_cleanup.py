@@ -5,8 +5,10 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 from uuid import UUID
 
 from core.docker_utils import reports_missing_container
@@ -20,8 +22,13 @@ from protocol.vc_protocol.compute_requests import (
     PodRentalActiveResponse,
 )
 from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState
-from services.container_cleanup import SnapshotSSH, rented_list_unknown_reason
-from services.redis_service import CLEANUP_SEEN_EXECUTORS_SET
+from services.container_cleanup import LIST_LAYER_SWAPS, SnapshotSSH, rented_list_unknown_reason
+from services.pod_layer_keep import finish_layer_swap
+from services.redis_service import (
+    CLEANUP_SEEN_EXECUTORS_SET,
+    STOPPED_BY_RECOVERY_PREFIX,
+    STOPPED_BY_RECOVERY_RENAMING,
+)
 
 from ...const import (
     unparked_name,
@@ -63,6 +70,8 @@ REAPED_GPU_EXEMPT_KEY_PREFIX = "reaped_gpu_exempt:"
 # min on some nodes (prod, 4-5 Nov), so the executor task hit its own timeout and the cycle ended
 # with no result. Healthy runs take under ~140 s; past this budget the step gives up for the cycle.
 STALE_CLEANUP_BUDGET_SECONDS = 180
+# Each pod whose recreate was cut off, inside the budget above.
+LAYER_SWAP_FINISH_SECONDS = 60
 # After a timeout: the backend lookups and exemption claim for the containers already removed.
 GPU_EXEMPTION_BUDGET_AFTER_TIMEOUT_SECONDS = 30
 
@@ -230,6 +239,7 @@ class StaleContainerCleanupCheck:
         if first_sight:
             removed_count, removed_names, unremovable_names = 0, [], []
         else:
+            unfinished_swaps = await _finish_layer_swaps(ctx, ssh_client, lium_workload_ended)
             (
                 removed_count,
                 removed_names,
@@ -243,6 +253,7 @@ class StaleContainerCleanupCheck:
                 lium_pod_elsewhere=lium_pod_elsewhere,
                 reserve_removal=reserve_removal,
                 on_removed=record_removal,
+                unfinished_swaps=unfinished_swaps,
             )
             # run() claims the GPU exemption from `removed`
             removed.extend(name for name in removed_names if name not in removed)
@@ -351,6 +362,35 @@ class StaleContainerCleanupCheck:
                 )
             )
             return True
+
+
+async def _finish_layer_swaps(ctx: Context, ssh_client, ended: Callable[[str], Awaitable[bool]]) -> frozenset[str]:
+    """A recreate that must keep the pod's files and was cut off (DAH-8672) leaves the pod parked: put it back, or end
+    what it had already decided. The rented-pod check of this cycle then starts it. Of a rental that is over both
+    containers go. The pods whose recreate has not ended are returned: it goes on on the node, and the next cycle looks
+    again."""
+    unfinished: set[str] = set()
+    try:
+        journals = str((await ssh_client.run(LIST_LAYER_SWAPS)).stdout or "").splitlines()
+    except Exception as e:  # noqa: BLE001 - the next cycle looks again
+        logger.warning(_m("Interrupted layer swaps not read", extra={"executor_uuid": ctx.executor.uuid, "error": str(e)}))
+        return frozenset()
+    for journal in journals:
+        pod_id = PurePosixPath(journal).stem
+        try:
+            if await ctx.services.redis.backend_create_inflight(pod_id):
+                unfinished.add(pod_id)
+                continue
+            over = await ended(f"{POD_CONTAINER_PREFIX}{pod_id}")
+            if not over:
+                await ctx.services.redis.set(f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}", STOPPED_BY_RECOVERY_RENAMING)
+            await finish_layer_swap(
+                ssh_client, pod_id, "delete" if over else "recover", timeout=LAYER_SWAP_FINISH_SECONDS
+            )
+        except Exception as e:  # noqa: BLE001 - the journal stays for the next cycle
+            unfinished.add(pod_id)
+            logger.warning(_m("Interrupted layer swap not finished", extra={"pod_id": pod_id, "error": str(e)}))
+    return frozenset(unfinished)
 
 
 async def _pending_cleanup_absences(ctx: Context, pending: list[dict[str, str]]) -> list[PodContainerState]:

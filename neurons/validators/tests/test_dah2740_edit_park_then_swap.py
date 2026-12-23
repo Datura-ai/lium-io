@@ -39,6 +39,7 @@ from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, STOPPED_UNITS_RE
 from services.host_memory_guard import host_memory_guard_script
 from services.hung_gpu_reset import HUNG_GPU_QUERY_COMMAND, HungGpuResult
 from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD
+from services.pod_layer_keep import journal_check_command
 from services.redis_service import GPU_RESET_PENDING_KIND
 from services.rental_docker_sdk import build_gpu_docker_config
 from services.prerun_host_probe import prerun_host_probe_command
@@ -227,6 +228,8 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
         prerun_host_probe_command(
             docker_image=payload.docker_image, image_label=None, with_power=True, miner_hotkey=payload.miner_hotkey
         ),
+        # an unfinished kept-layer recreate of the pod is put back first (DAH-8672): none here
+        journal_check_command(payload.pod_id),
         f'/usr/bin/docker ps -a --no-trunc --format "{{{{.Names}}}} {{{{.ID}}}}" --filter name=^{name}$ --filter name=^{name}{EDIT_PARKED_SUFFIX}$ '
         f"--filter name=^kept_unmounted_{payload.pod_id}_",
         # the layer read: renter files under the volume path keep it after the edit
@@ -693,6 +696,7 @@ async def test_a_failed_edit_outliving_its_ssh_key_still_restores_the_pod_under_
         holders.append(process)
         conn = Mock(create_process=AsyncMock(side_effect=lambda command: holds.append(command) or process))
         conn.is_closed = Mock(return_value=False)
+        conn.run = AsyncMock(return_value=_ssh_result())  # no unfinished kept-layer recreate of the pod
         return conn
 
     @contextlib.asynccontextmanager

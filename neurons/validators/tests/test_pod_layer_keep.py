@@ -1,0 +1,319 @@
+"""DAH-8672: a recreate the platform started keeps the pod's files, or leaves the pod as it was."""
+
+import asyncio
+import contextlib
+import json
+import shlex
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import pytest
+from helpers import no_host_start_lock, shared_pod_start_stop_lock
+from payload_models.payloads import (
+    ContainerCreated,
+    ContainerWarningCode,
+    FailedContainerErrorCodes,
+    FailedContainerRequest,
+)
+from services import docker_service, pod_layer_keep
+from services.container_cleanup import ContainerCleanup
+from services.docker_service import DockerService, _CreateCancelledByDelete
+from services.pod_layer_keep import LayerNotKept, finish_layer_swap
+from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL, RentalDockerSdkClient
+from test_container_cleanup import _real_rented_data
+from test_dah2740_edit_park_then_swap import _run, _ssh_recording
+from test_deploy_optimizations import _patch_happy, _payload, _ssh_result
+
+OLD, NEW, IMAGE = "old-id", "new-id", "sha256:what-the-pod-runs"
+SWAP = ["prepare", "park", "create", "exchange", "start"]
+
+
+class Helper:
+    """miner_jobs/pod_layer_swap.py as the validator sees it: a line in, a line out, a journal that outlives it."""
+
+    def __init__(self, container=OLD, found_journal=False, answers=None):
+        self.container = container
+        self.journal = found_journal
+        self.answers = answers or {}  # operation -> answers given before its ordinary one; None: the connection drops
+        self.asked, self.events = [], []
+        self.requests = {}
+
+    def answer(self, do, **arguments):
+        if do in ("undo", "commit", "delete"):
+            self.journal = False
+        if do == "prepare":
+            self.journal = self.container is not None
+            return {"container": self.container, **({"image": IMAGE} if self.container else {})}
+        return {"create": {"container": NEW}, "undo": {"pod": OLD}}.get(do, {})
+
+    async def create_process(self, command):
+        lines = asyncio.Queue()
+        self.events.append("open")
+        found = self.answers["recover"].pop(0) if "recover" in self.answers else OLD if self.journal else None
+        lines.put_nowait(json.dumps({"ok": True, "pod": found}))
+        self.journal = False
+
+        def write(line):
+            request = json.loads(line)
+            do = request.pop("do")
+            self.asked.append(do)
+            self.events.append(do)
+            self.requests[do] = request
+            if queued := self.answers.get(do):
+                scripted = queued.pop(0)
+                refusal = {"ok": False, "detail": "", "retry": True, **(scripted or {})}
+                lines.put_nowait("" if scripted is None else json.dumps(refusal))
+            else:
+                lines.put_nowait(json.dumps({"ok": True, **self.answer(do, **request)}))
+
+        return Mock(
+            stdin=Mock(write=write, write_eof=lambda: self.events.append("close")),
+            stdout=Mock(readline=lines.get),
+            wait_closed=AsyncMock(),
+        )
+
+
+@pytest.fixture
+def recreate(monkeypatch):
+    svc = DockerService(
+        ssh_service=Mock(),
+        redis_service=Mock(
+            mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)),
+            set=AsyncMock(),
+            expire=AsyncMock(),
+            write_atomically=AsyncMock(),
+            get_rented_machine=AsyncMock(return_value=None),
+            rented_machines_synced=AsyncMock(return_value=True),
+        ),
+        attestation_service=Mock(),
+    )
+    svc.redis_service.pod_start_stop_lock = shared_pod_start_stop_lock({})
+    svc._hold_pod_start_host_lock = no_host_start_lock
+    svc._read_host_pid_max = AsyncMock(return_value=4_194_304)
+    svc._read_host_ram_kib = AsyncMock(return_value=None)
+    monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
+    monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
+
+    async def go(helper, after_undo="running", **payload):
+        # a custom build: with the pod's container there, neither its build nor its tag is used
+        defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
+        payload = _payload(**{**defaults, **payload})
+        ssh = _ssh_recording(after_undo=after_undo)
+        run_with_retries = svc._run_rental_docker_create_with_port_retry
+        _patch_happy(svc, monkeypatch, ssh)
+        monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", run_with_retries)
+        monkeypatch.setattr(svc, "_guard_pod_network_before_start", AsyncMock(return_value="net-id"))
+        monkeypatch.setattr(svc, "hold_node_until_probe_passes", AsyncMock())
+
+        async def bring_up(**kwargs):
+            helper.events.append(f"start {kwargs['container_name']}")
+
+        monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock(side_effect=bring_up))
+        # the real run on a Docker API double: what the helper gets is what Docker would have got
+        api = Mock(
+            api_version="1.45",
+            create_host_config=dict,
+            create_container_config=lambda **config: {"Labels": config["labels"], **config},
+        )
+        sdk = RentalDockerSdkClient(api)
+        monkeypatch.setattr(sdk, "_guarded_pod_network_sync", Mock(return_value={}))
+        monkeypatch.setattr("services.rental_docker_sdk._require_icc_off", Mock())
+        client = svc.rental_docker_client_factory.client
+        client.run_container = sdk.run_container
+        client.image_default_command = AsyncMock(return_value=((), ("sleep", "infinity")))
+
+        @contextlib.asynccontextmanager
+        async def own_ssh(*args, **kwargs):
+            yield Mock(
+                create_process=helper.create_process, run=AsyncMock(return_value=_ssh_result()), is_closed=lambda: False
+            )
+
+        monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
+        result = await asyncio.wait_for(_run(svc, payload), 20)
+        # only the helper touches the pod's two containers
+        assert not [c for c in ssh.commands if any(f"docker {verb}" in c for verb in ("rename", "stop", "rm", "start"))]
+        assert not api.create_container.called and not api.start.called
+        assert not client.pulled_images
+        return SimpleNamespace(result=result, svc=svc, payload=payload, pod=f"pod_{payload.pod_id}")
+
+    return go
+
+
+@pytest.mark.asyncio
+async def test_the_replacement_gets_the_files_and_the_old_container_goes_before_the_reply(recreate):
+    helper = Helper()
+    done = await recreate(helper)
+
+    assert isinstance(done.result, ContainerCreated)
+    assert helper.events == ["open", *SWAP, "commit", "close"]
+    prepared, created = helper.requests["prepare"], helper.requests["create"]
+    assert prepared["names"] == [done.pod, f"{done.pod}__prev"]
+    assert helper.requests["park"]["aside"].startswith(prepared["kept_prefix"])  # a name no sweep removes
+    assert created["version"] == "1.45"
+    assert created["config"]["image"] == IMAGE  # not the template's tag, and no build
+    assert created["config"]["Labels"][RENTAL_CREATE_TOKEN_LABEL] == prepared["token"]
+    assert ContainerWarningCode.ContainerLayerGone not in done.result.warnings
+
+
+@pytest.mark.parametrize("after_undo, code", [
+    ("running", FailedContainerErrorCodes.UnknownError),
+    ("down", FailedContainerErrorCodes.PodDownNotHostFault),  # not billed, and the node is not held for it
+])
+@pytest.mark.parametrize("step", SWAP[1:])
+@pytest.mark.asyncio
+async def test_a_failed_step_puts_the_pod_back_and_starts_it(recreate, step, after_undo, code):
+    helper = Helper(answers={step: [{"reason": "in_use_by_sysbox"}]})
+    done = await recreate(helper, after_undo)
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.error_code == code
+    assert "container_layer_not_kept" in done.result.detail
+    # the start only once the session, and the pod's start lock with it, is closed
+    assert helper.events == ["open", *SWAP[: SWAP.index(step) + 1], "undo", "close", f"start {done.pod}"]
+    assert done.svc.hold_node_until_probe_passes.called == (code != FailedContainerErrorCodes.PodDownNotHostFault)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_before_the_park_leaves_the_running_pod_alone(recreate):
+    helper = Helper(answers={"prepare": [{"reason": "image_gone", "retry": False}]})
+    done = await recreate(helper)
+
+    assert "container_layer_cannot_be_kept" in done.result.detail
+    assert done.result.error_code == FailedContainerErrorCodes.UnknownError
+    assert helper.events == ["open", "prepare", "close"]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_an_earlier_recreate_left_parked_is_started_when_this_one_is_refused(recreate):
+    helper = Helper(found_journal=True, answers={"prepare": [{"reason": "no_space"}]})
+    done = await recreate(helper)
+
+    assert helper.events == ["open", "prepare", "close", f"start {done.pod}"]
+
+
+@pytest.mark.asyncio
+async def test_a_start_docker_has_not_ended_is_left_to_the_node_check(recreate):
+    helper = Helper(answers={"start": [{"reason": "still_starting"}]})
+    done = await recreate(helper)
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert helper.events == ["open", *SWAP, "close"]
+
+
+@pytest.mark.asyncio
+async def test_a_taken_port_is_tried_again_from_the_pod_as_it_was(recreate, monkeypatch):
+    monkeypatch.setattr(DockerService, "_remap_colliding_port", AsyncMock(return_value=None))  # the same port again
+    taken = "Bind for 0.0.0.0:20001 failed: port is already allocated"
+    helper = Helper(answers={"start": [{"reason": "docker", "detail": taken}]})
+    done = await recreate(helper)
+
+    assert isinstance(done.result, ContainerCreated)
+    assert helper.asked == [*SWAP, "undo", *SWAP, "commit"]
+
+
+@pytest.mark.parametrize("recovered, created", [(NEW, True), (OLD, False)])
+@pytest.mark.asyncio
+async def test_a_lost_answer_to_the_commit_is_settled_by_the_next_helper(recreate, recovered, created):
+    helper = Helper(answers={"commit": [None], "recover": [None, recovered]})
+    done = await recreate(helper)
+
+    assert isinstance(done.result, ContainerCreated) == created
+    assert (f"start {done.pod}" in helper.events) != created
+
+
+@pytest.mark.asyncio
+async def test_with_no_container_left_the_pod_starts_from_its_image_and_the_renter_is_told(recreate, monkeypatch):
+    helper = Helper(container=None)
+    plain = AsyncMock(return_value="cid")
+    monkeypatch.setattr(DockerService, "_run_rental_docker_create_with_port_retry", plain)
+    done = await recreate(helper, dockerfile_content=None)
+
+    assert isinstance(done.result, ContainerCreated)
+    assert ContainerWarningCode.ContainerLayerGone in done.result.warnings
+    assert helper.events == ["open", "prepare", "close"]
+    spec = plain.await_args.kwargs["run_spec"]
+    assert spec.keep_layer is None and spec.image == done.payload.docker_image
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_park_undoes_nothing(recreate, monkeypatch):
+    # the delete waits 30 s for the recreate, then removes both containers through the helper
+    helper = Helper()
+
+    async def parked(do, **arguments):
+        raise _CreateCancelledByDelete("deleted")
+
+    ask = pod_layer_keep.LayerSession.ask
+    monkeypatch.setattr(
+        pod_layer_keep.LayerSession, "ask", lambda self, do, **a: parked(do) if do == "park" else ask(self, do, **a)
+    )
+    await recreate(helper)
+
+    assert helper.events == ["open", "prepare", "close"]
+
+
+def _node(journal, helper_answer=None):
+    async def run(command, **kwargs):
+        if command == pod_layer_keep.journal_check_command("pod-1"):
+            return _ssh_result(stdout="unfinished\n" if journal else "")
+        return _ssh_result(stdout=json.dumps(helper_answer) + "\n")
+
+    return Mock(run=AsyncMock(side_effect=run))
+
+
+@pytest.mark.asyncio
+async def test_what_a_recreate_left_is_finished_only_where_there_is_a_journal():
+    clean, left = _node(journal=False), _node(journal=True, helper_answer={"ok": True, "pod": OLD})
+    assert await finish_layer_swap(clean, "pod-1", timeout=5) is None
+    assert clean.run.await_count == 1
+
+    assert await finish_layer_swap(left, "pod-1", "delete", lock_wait=5, timeout=5) == OLD
+    sent = shlex.split(left.run.await_args.args[0])
+    assert sent[4:7] == ["pod-1", "5", "delete"]
+
+    busy = _node(journal=True, helper_answer={"ok": False, "reason": "locked", "detail": "", "retry": True})
+    with pytest.raises(LayerNotKept, match="locked"):
+        await finish_layer_swap(busy, "pod-1", timeout=5)
+
+
+@pytest.mark.parametrize(
+    "over, inflight, first", [(False, False, "recover"), (True, False, "delete"), (False, True, None)]
+)
+@pytest.mark.asyncio
+async def test_the_node_check_finishes_a_recreate_that_was_cut_off(monkeypatch, over, inflight, first):
+    from services.task.checks import stale_container_cleanup as check
+
+    finish = AsyncMock()
+    monkeypatch.setattr(check, "finish_layer_swap", finish)
+    redis = Mock(backend_create_inflight=AsyncMock(return_value=inflight), set=AsyncMock())
+    ctx = SimpleNamespace(services=SimpleNamespace(redis=redis), executor=SimpleNamespace(uuid="node"))
+    ssh = Mock(run=AsyncMock(return_value=_ssh_result(stdout="/proc/1/root/var/lib/lium-pod-layer-swap/pod-1.json\n")))
+
+    unfinished = await check._finish_layer_swaps(ctx, ssh, AsyncMock(return_value=over))
+
+    assert unfinished == ({"pod-1"} if inflight else set())
+    assert [call.args[2] for call in finish.await_args_list] == ([first] if first else [])
+    # the mark lets the rented-pod check start the pod it finds stopped
+    assert redis.set.called == (first == "recover")
+
+
+@pytest.mark.parametrize("unfinished", [False, True])
+@pytest.mark.asyncio
+async def test_a_sweep_removes_the_container_it_saw_and_none_of_an_unfinished_recreate(unfinished):
+    # the name can have gone to the replacement, with the pod's files, since the sweep listed it
+    pod_id, seen_id = str(uuid4()), "a" * 12
+    listing = json.dumps([f"pod_{pod_id}", pod_id, "2026-01-01 00:00:00 +0000 UTC", seen_id])
+    ssh = Mock(run=AsyncMock(side_effect=lambda command, **_: _ssh_result(stdout=f"{int(time.time())}\n{listing}")))
+
+    await ContainerCleanup().cleanup(
+        ssh,
+        _real_rented_data("node", ["pod_another"]),
+        "node",
+        lium_workload_ended=AsyncMock(return_value=True),
+        unfinished_swaps=frozenset({pod_id} if unfinished else ()),
+    )
+
+    removals = [c.args[0] for c in ssh.run.await_args_list if "docker rm -fv" in c.args[0]]
+    assert removals == ([] if unfinished else [f"/usr/bin/docker rm -fv {seen_id}"])
