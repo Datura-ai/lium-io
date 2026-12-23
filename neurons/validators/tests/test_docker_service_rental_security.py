@@ -1014,6 +1014,26 @@ def test_only_our_plugin_build_counts_as_current(reference, current):
 
 
 @pytest.mark.asyncio
+async def test_a_cpu_read_that_times_out_still_mounts_the_x86_plugin(docker_service, monkeypatch):
+    ssh_client = InstalledPluginSSHClient("")
+    monkeypatch.setattr(docker_service_module, "_run_with_host_timeout", AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True, message
+    installs = [command for command in ssh_client.commands if "plugin install" in command]
+    assert len(installs) == 1
+    assert f"plugin install {docker_service_module.S3FS_PLUGIN_IMAGE} " in installs[0]
+
+
+@pytest.mark.asyncio
 async def test_an_arm_node_gets_the_arm_plugin_and_loses_the_x86_one(docker_service, monkeypatch):
     # prod 18-22 Dec 2026: the x86 plugin installed on GB10 nodes but never started, so no Volume could be mounted
     ssh_client = InstalledPluginSSHClient(f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", stdout="aarch64\n")
