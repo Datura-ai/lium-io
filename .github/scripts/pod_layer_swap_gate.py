@@ -416,6 +416,29 @@ def case_shifted_owners():
     pod.delete()
 
 
+def case_long_path():
+    """A path that is too long only on the host. Where Sysbox changes owners, a stop would end the pod for good."""
+    pod = Pod().up()
+    pod.sh("n=$(printf 'd%.0s' $(seq 200)); d=/long; for i in $(seq 20); do d=$d/$n; done; mkdir -p $d; echo long > $d/file")
+    layer = swap.layer_of(pod.info())
+    changes_owners = os.stat(layer["upper"]).st_uid >= 65536
+    pod.old = pod.info()["Id"]
+    s = pod.session()
+    reply = s.try_("prepare", **pod.arguments()["prepare"])
+    assert (reply.get("reason"), reply.get("retry")) == (("path_too_long", False) if changes_owners else (None, None)), reply
+    if changes_owners:
+        s.close()
+        assert pod.info()["Id"] == pod.old and pod.info()["State"]["Running"]
+        pod.sh("rm -r /long")  # what the renter can do
+    else:
+        s.ask("undo")
+        s.close()
+    pod.recreate()
+    pod.check()
+    pod.delete()
+    return "refused, then recreated without it" if changes_owners else "recreated with it"
+
+
 def case_connection_lost():
     """During the create and during the start: the pod's lock stays taken until Docker answers, and the next process
     gives the pod back. Then the same with the helper killed, where nothing holds the lock but Docker still works."""

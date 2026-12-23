@@ -1,6 +1,7 @@
 """miner_jobs/pod_layer_swap.py on plain directories with a fake Docker; the pod-layer-swap workflow proves it on real ones."""
 import json
 import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -236,6 +237,30 @@ def test_refused_while_the_pod_is_untouched(host, monkeypatch):
     assert reason() == ("no_space", False)
     host.containers["aaaa"]["GraphDriver"]["Name"] = "btrfs"
     assert reason() == ("storage_driver", False)
+
+
+@pytest.mark.parametrize("length, owner, refused", [(4095, 165536, False), (4096, 165536, True), (4096, 0, False)])
+def test_a_path_sysbox_fails_at_is_refused_before_the_stop(host, monkeypatch, length, owner, refused):
+    files = f"{host.a}/diff"
+    folder, left = os.open(files, os.O_PATH), length - len(files)
+    while left:
+        name = "d" * min(left - 1, 200 if left != 202 else 199)
+        os.mkdir(name, dir_fd=folder)
+        inner = os.open(name, os.O_PATH, dir_fd=folder)
+        os.close(folder)
+        folder, left = inner, left - len(name) - 1
+    os.close(folder)
+    stat, on_host = os.stat, swap.on_host
+    monkeypatch.setattr(swap.os, "stat", lambda p, **kw: SimpleNamespace(st_uid=owner) if p == files else stat(p, **kw))
+    monkeypatch.setattr(swap, "on_host", lambda *command, **kw: (
+        subprocess.run(command, capture_output=True, text=True) if command[0] == "env" else on_host(*command)))
+    if refused:
+        with pytest.raises(swap.Refused, match="path_too_long") as error:
+            go(host, "prepare")
+        assert not error.value.retry and not host.journal.exists()
+    else:
+        go(host, "prepare")
+    assert host.containers["aaaa"]["State"]["Running"]
 
 
 def test_the_container_an_earlier_failed_try_left_is_the_pod(host):
