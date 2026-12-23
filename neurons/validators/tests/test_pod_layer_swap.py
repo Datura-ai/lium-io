@@ -65,7 +65,7 @@ def host(tmp_path, monkeypatch):
     def on_host(command, *args, **_):
         if command == "python3":
             fake.repairs.append(args[-1])
-        return SimpleNamespace(returncode=0, stdout=args[-1], stderr="")
+        return SimpleNamespace(returncode=0, stdout="" if command == "env" else args[-1], stderr="")
 
     monkeypatch.setattr(swap, "HOST", "")
     monkeypatch.setattr(swap, "JOURNALS", str(tmp_path / "journals"))
@@ -241,8 +241,10 @@ def test_refused_while_the_pod_is_untouched(host, monkeypatch):
     assert reason() == ("kernel_too_old", False)
 
 
-@pytest.mark.parametrize("length, owner, refused", [(4095, 165536, False), (4096, 165536, True), (4096, 0, False)])
-def test_a_path_sysbox_fails_at_is_refused_before_the_stop(host, monkeypatch, length, owner, refused):
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("length, refused", [(4095, False), (4096, True)])
+def test_a_path_sysbox_fails_at_is_refused(host, monkeypatch, length, refused, running):
+    host.containers["aaaa"]["State"]["Running"] = running
     files = f"{host.a}/diff"
     folder, left = os.open(files, os.O_PATH), length - len(files)
     while left:
@@ -252,8 +254,7 @@ def test_a_path_sysbox_fails_at_is_refused_before_the_stop(host, monkeypatch, le
         os.close(folder)
         folder, left = inner, left - len(name) - 1
     os.close(folder)
-    stat, on_host = os.stat, swap.on_host
-    monkeypatch.setattr(swap.os, "stat", lambda p, **kw: SimpleNamespace(st_uid=owner) if p == files else stat(p, **kw))
+    on_host = swap.on_host
     monkeypatch.setattr(swap, "on_host", lambda *command, **kw: (
         subprocess.run(command, capture_output=True, text=True) if command[0] == "env" else on_host(*command)))
     if refused:
@@ -262,7 +263,7 @@ def test_a_path_sysbox_fails_at_is_refused_before_the_stop(host, monkeypatch, le
         assert not error.value.retry and not host.journal.exists()
     else:
         go(host, "prepare")
-    assert host.containers["aaaa"]["State"]["Running"]
+    assert host.containers["aaaa"]["State"]["Running"] == running
 
 
 def test_prepare_tells_the_disk_limit_the_pod_keeps(host):
