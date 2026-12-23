@@ -1,2 +1,0 @@
-minor
-`CreateDriverHeartbeat` (`pod_id`, `command_id`): sent by a validator connector every command heartbeat while it still drives that create, including during the drain after it hands back the lead. The backend holds a restart sweep's resend of the create while the beats come from the socket that sent it, and resends it only after they stop. An older backend drops the unknown type; an older validator never sends it.
