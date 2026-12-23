@@ -356,15 +356,16 @@ async def test_the_tight_disk_reclaim_keeps_a_providers_job_cache_lookalike(clea
 CHECK_ID = "a1" * 32
 
 
-def test_only_never_started_capability_checks_are_picked():
+@pytest.mark.parametrize("check", ["capability_check", "storage_check", "egress_probe"])
+def test_only_never_started_checks_are_picked(check):
     listing = "\n".join(
         [
-            f"{CHECK_ID} lium_capability_check_12_0a1b2c",
+            f"{CHECK_ID} lium_{check}_12_0a1b2c",
             # a short or non-hex id is not a container id docker prints, so it is never removed
-            "a1 lium_capability_check_12_0a1b2c",
+            f"a1 lium_{check}_12_0a1b2c",
             # a provider's container: a lookalike name, or an unnamed executor-image diagnostic, survives
-            "b2 lium_capability_check_backup",
-            "b3 lium_capability_check_12_0a1b2c_mine",
+            f"b2 lium_{check}_backup",
+            f"b3 lium_{check}_12_0a1b2c_mine",
             "b4 eager_kalam",
             "c3 executor",
         ]
