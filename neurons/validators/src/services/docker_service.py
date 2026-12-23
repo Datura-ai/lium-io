@@ -2164,11 +2164,11 @@ IMAGE_VOLUMES_DIR = ".lium-image-volumes"
 
 
 def image_volume_subpath(target: str) -> str:
-    """Where an image VOLUME path lives inside the workspace volume: one flat directory per path, named by the
-    path's hash, so the same path finds the same data after a restart or an edit, and a nested pair (/data,
-    /data/cache) never puts the child inside the parent's directory (Docker seeds only an empty one)."""
+    """Where an image VOLUME path lives inside the workspace volume: one directory per path, named by the path's
+    hash with the path itself below it, so the same path finds the same data after a restart or an edit, and a nested
+    pair (/data, /data/cache) never puts the child inside the parent's directory (Docker seeds only an empty one)."""
     normalized = posixpath.normpath("/" + target.lstrip("/"))
-    return f"{IMAGE_VOLUMES_DIR}/{hashlib.sha256(normalized.encode()).hexdigest()}"
+    return f"{IMAGE_VOLUMES_DIR}/{hashlib.sha256(normalized.encode()).hexdigest()}{normalized.rstrip('/')}"
 
 
 class ContainerKilledDuringBootstrap(Exception):

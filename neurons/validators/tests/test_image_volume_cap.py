@@ -2,7 +2,6 @@
 a directory of the pod's own workspace volume, and the build of a custom Dockerfile writes only inside a capped
 volume."""
 
-import posixpath
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -164,17 +163,27 @@ def test_only_a_capped_pod_checks_its_created_container(svc):  # noqa: F811
 
 
 @pytest.mark.parametrize(("target", "same_as"), [("/b/", "/b"), ("//x/../y", "/y"), ("y", "/y")])
-def test_image_volume_subpath_is_one_flat_directory_per_normalized_path(target, same_as):
+def test_image_volume_subpath_is_one_directory_per_normalized_path(target, same_as):
     subpath = image_volume_subpath(target)
     assert subpath == image_volume_subpath(same_as)
-    assert posixpath.dirname(subpath) == ".lium-image-volumes" and ".." not in subpath
+    assert subpath.startswith(".lium-image-volumes/") and ".." not in subpath
+
+
+@pytest.mark.parametrize("target", ["/data", "/root/.aws", "/srv/a b,c"])
+def test_image_volume_subpath_keeps_the_path_below_its_hash(target):
+    top, digest, path = image_volume_subpath(target).split("/", 2)
+    assert (top, len(digest), "/" + path) == (".lium-image-volumes", 64, target)
+
+
+def test_image_volume_subpath_of_the_root_has_no_trailing_slash():
+    assert not image_volume_subpath("/").endswith("/")
 
 
 def test_a_nested_pair_gets_sibling_directories(svc):  # noqa: F811
     # Docker seeds an image's files only into an empty mount source: the child must not sit inside the parent's
     mounts = _subpath_mounts(_build_host_config_kwargs(_spec(svc, ["/data", "/data/cache"])))
     parent, child = mounts["/data"][1], mounts["/data/cache"][1]
-    assert parent != child and posixpath.dirname(parent) == posixpath.dirname(child) == ".lium-image-volumes"
+    assert parent.split("/")[1] != child.split("/")[1]
     assert not child.startswith(parent + "/")
 
 
