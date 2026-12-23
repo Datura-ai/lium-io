@@ -123,6 +123,8 @@ class ContainerWarningCode(enum.Enum):
     HungGpuNotResetNvlinkShared = "HungGpuNotResetNvlinkShared"
     HungGpuNotResetInUse = "HungGpuNotResetInUse"
     HungGpuNotResetUnsupported = "HungGpuNotResetUnsupported"
+    # a create with `keep_container_layer` found no container of the pod on the node: it started from the image
+    ContainerLayerGone = "ContainerLayerGone"
 
 
 class ValidatorMessage(Message, DeliveryStamps):
@@ -142,6 +144,8 @@ class AuthenticateRequest(ValidatorMessage):
     message_type: ValidatorMessageType = ValidatorMessageType.AuthenticateRequest
     payload: AuthenticationPayload
     signature: str
+    # outside the signed payload: the validator acts on ContainerCreateRequest.keep_container_layer
+    keeps_container_layer: bool | None = None
 
     def blob_for_signing(self) -> str:
         return self.payload.blob_for_signing()

@@ -47,6 +47,8 @@ class AuthenticateRequest(BaseValidatorRequest):
     message_type: RequestType = RequestType.AuthenticateRequest
     payload: AuthenticationPayload
     signature: str
+    # the backend sends ContainerCreateRequest.keep_container_layer only to a validator that says this
+    keeps_container_layer: bool = True
 
     def blob_for_signing(self):
         return self.payload.blob_for_signing()
