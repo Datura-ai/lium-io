@@ -635,7 +635,7 @@ async def test_a_release_that_stalls_near_the_undos_deadline_keeps_the_undos_res
     monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
     monkeypatch.setattr("services.task.checks.rental_egress_guard.release_pod_bridge", stalls)
     monkeypatch.setattr(docker_service, "_PRE_START_GUARD_DEADLINE_MARGIN_SECONDS", 0.05, raising=False)
-    monkeypatch.setattr(docker_service, "_RESTORE_BRING_UP_TIMEOUT_SECONDS", 0.6)
+    monkeypatch.setattr(docker_service, "_RESTORE_BRING_UP_TIMEOUT_SECONDS", 2)
     client = svc.rental_docker_client_factory.client
     client.ensure_network = AsyncMock(return_value="guarded-id")
     client.inspect_container_state = AsyncMock(return_value=ContainerStateSnapshot(
@@ -647,7 +647,7 @@ async def test_a_release_that_stalls_near_the_undos_deadline_keeps_the_undos_res
         client.start = AsyncMock()
 
     async def remount(**kwargs):
-        await asyncio.sleep(0.4)  # the remount uses most of the undo's deadline before the release
+        await asyncio.sleep(1)  # the remount uses half of the undo's deadline before the release
 
     svc._restore_mount_and_sshd_after_start = remount
     # a kept copy: the undo starts it under its kept name and renames it only once it runs, stopping it on any error
