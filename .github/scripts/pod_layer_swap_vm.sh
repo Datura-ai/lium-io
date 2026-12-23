@@ -10,8 +10,8 @@ work=$(mktemp -d); cd "$work"
 image=$ubuntu-server-cloudimg-amd64.img
 curl -fsSLO "https://cloud-images.ubuntu.com/$ubuntu/current/$image"
 curl -fsSL "https://cloud-images.ubuntu.com/$ubuntu/current/SHA256SUMS" | grep " \*$image\$" | sha256sum -c -
-qemu-img create -q -f qcow2 -b "$image" -F qcow2 root.qcow2 40G
-qemu-img create -q -f qcow2 data.qcow2 40G
+qemu-img create -q -f qcow2 -b "$image" -F qcow2 root.qcow2 200G  # sparse
+qemu-img create -q -f qcow2 data.qcow2 200G  # sparse
 ssh-keygen -q -t ed25519 -N '' -f key
 printf '#cloud-config\ndisable_root: false\nssh_authorized_keys: ["%s"]\n' "$(cat key.pub)" > user-data
 cloud-localds seed.iso user-data

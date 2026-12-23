@@ -179,12 +179,17 @@ class Pod:
 
     def recreate(self, extra=()):
         s = self.session()
-        new = self.create(self.park(s), extra)
+        times = [time.monotonic()]
+        image = self.park(s)
+        times.append(time.monotonic())
+        new = self.create(image, extra)
         s.ask("replace", container=new)
-        t = time.monotonic()
+        times.append(time.monotonic())
         s.ask("move")
-        self.moved_in = time.monotonic() - t
+        times.append(time.monotonic())
         docker("start", new)
+        times.append(time.monotonic())
+        self.took = dict(zip(("stop", "create", "move", "start"), (b - a for a, b in zip(times, times[1:]))))
         s.ask("started")
         assert s.ask("settle")["pod"] == new
         s.close()
@@ -319,6 +324,18 @@ def disk_limit(pod):
 def assert_full_and_limited(pod):
     hard, used = disk_limit(pod)
     assert hard > SIZE_MB * 2048 and hard - used < swap.QUOTA_HEADROOM // 512 + 2048, (hard, used)
+
+
+def case_large():
+    """100 GB (allocated, not written) and a million files: the move itself takes no longer."""
+    pod = Pod(quota=False).up()
+    pod.sh("fallocate -l 100G /large; mkdir /files; cd /files; seq 1000000 | xargs touch")
+    pod.recreate()
+    assert pod.sh("stat -c %s /large; ls -U /files | wc -l").split() == [str(100 << 30), "1000000"]
+    assert pod.took["move"] < 1, pod.took
+    pod.check()
+    pod.delete()
+    return "ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
 
 
 def case_five_in_a_row():
