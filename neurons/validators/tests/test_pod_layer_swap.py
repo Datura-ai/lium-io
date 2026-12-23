@@ -3,7 +3,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from miner_jobs import pod_layer_swap as swap
 
 
