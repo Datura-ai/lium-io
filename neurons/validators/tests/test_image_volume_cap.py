@@ -22,6 +22,7 @@ from services.rental_docker_sdk import (
     ContainerRunSpec,
     GpuDockerConfig,
     ImageFilesUnderTmpfs,
+    ImageVolumePathUnreadable,
     RentalDockerOperationError,
     RentalDockerSdkClient,
     RentalDockerTransportError,
@@ -493,12 +494,13 @@ def test_archive_error_removes_probe_and_leaves_rental_unstarted(monkeypatch):
     api = _ArchiveApi({})
 
     def unavailable(container, path):
-        raise RuntimeError("archive unavailable")
+        raise RuntimeError("lstat /root/nvidia-container-cli: initialization error: archive unavailable")
 
     monkeypatch.setattr(api, "get_archive", unavailable)
     spec = ContainerRunSpec(image="sha256:abc", name="pod_a", tmpfs=("/root/cache",))
-    with pytest.raises(RuntimeError, match="archive unavailable") as failed:
+    with pytest.raises(ImageVolumePathUnreadable) as failed:
         RentalDockerSdkClient(api)._run_container_sync(spec)
+    assert "nvidia" not in str(failed.value)  # the image's own text never reaches the backend's host-fault check
     assert api.removed == ["probe"]
     assert not api.started and failed.value.container_id == "cid"
 

@@ -172,6 +172,14 @@ class ImageFilesUnderTmpfs(RentalDockerOperationError):
         )
 
 
+class ImageVolumePathUnreadable(RentalDockerOperationError):
+    """Docker could not read a VOLUME path of the image. Fixed text, as above: Docker's own names the image's paths,
+    and the backend reads host faults from the detail."""
+
+    def __init__(self) -> None:
+        super().__init__("a VOLUME path of the image could not be read; the pod was not started")
+
+
 class RentalDockerPullStalled(RentalDockerOperationError):
     """The pull moved under PULL_STALL_MIN_BYTES and advanced no other way in a PULL_STALL_WINDOW_SECONDS window."""
 
@@ -1474,7 +1482,12 @@ class RentalDockerSdkClient:
         )["Id"]
         inspected = False
         try:
-            if any(self._image_has_files_at_sync(probe, target) for target in spec.tmpfs):
+            try:
+                has_files = any(self._image_has_files_at_sync(probe, target) for target in spec.tmpfs)
+            except Exception as exc:
+                logger.warning("Cannot read an image VOLUME path: %s", str(exc)[:2000])
+                raise ImageVolumePathUnreadable() from exc
+            if has_files:
                 raise ImageFilesUnderTmpfs()
             inspected = True
         finally:
