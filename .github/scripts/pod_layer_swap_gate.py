@@ -518,12 +518,13 @@ def recovered(pod, point, then_delete):
     s = pod.session()  # recovery is the first thing the next process does
     assert s.first["pod"], s.first
     s.close()
-    docker("start", pod.name)
-    if point.startswith("full"):
-        assert_full_and_limited(pod)
-        pod.sh("rm /full")
-    pod.check()
-    pod.round = int(pod.sh("echo $ROUND"))
+    if point != "parked":  # that one is recreated as it is: after a power cut it has not run since the boot
+        docker("start", pod.name)
+        if point.startswith("full"):
+            assert_full_and_limited(pod)
+            pod.sh("rm /full")
+        pod.check()
+    pod.round = next(int(e[6:]) for e in pod.info()["Config"]["Env"] if e.startswith("ROUND="))
     pod.recreate()
     pod.check()
     pod.delete()

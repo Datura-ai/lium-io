@@ -254,7 +254,7 @@ class LayerSwap:
             raise Refused("container_missing", container)
         layer = layer_of(info)
         self._check(info, layer, stopped=False)
-        self.journal = {"name": name, "token": token, "a": layer, "b": None,
+        self.journal = {"name": name, "token": token, "a": layer, "b": None, "ran": info["State"]["Running"],
                         "restart": info["HostConfig"].get("RestartPolicy") or {}}
         self.save()
         docker("update", "--restart=no", layer["id"])
@@ -274,8 +274,9 @@ class LayerSwap:
         old = inspect(a["id"])
         self._check(old, a)
         self._check(info, b)
-        if under_sysbox(old) and not wait_for_sysbox(a["id"]):
-            raise Refused("stop_unconfirmed", a["id"])
+        if under_sysbox(old) and not wait_for_sysbox(a["id"]) and self.journal["ran"]:
+            # it stopped just now, so Sysbox must know it; one that has not run since the host's boot is unknown to it
+            raise Refused("stop_unconfirmed", a["id"], retry=True)
         if under_sysbox(old) and not under_sysbox(info) and os.stat(a["upper"]).st_uid != 0:
             raise Refused("layer_owner", "in Sysbox's range, and the replacement does not run under Sysbox")
         if os.stat(a["dir"]).st_dev != os.stat(b["dir"]).st_dev:

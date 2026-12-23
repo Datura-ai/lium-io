@@ -125,5 +125,7 @@ def test_a_stop_that_sysbox_has_not_finished_is_waited_for(host, monkeypatch):
     monkeypatch.setattr(swap, "sysbox_log", lambda c: log.pop(0) if c == "aaaa" and log else "")
     host.job.replace("bbbb")
     assert log == []
+    host.job.replace("bbbb")  # not running when the recreate began: Sysbox need not know it
+    host.job.journal["ran"] = True
     with pytest.raises(swap.Refused, match="stop_unconfirmed"):
         host.job.replace("bbbb")
