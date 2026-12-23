@@ -168,6 +168,7 @@ from services.prerun_host_probe import (
 )
 from services.gpu_clocks import (
     GpuClocksReport,
+    lock_filler_gpu_clocks,
     lock_pod_gpu_clocks,
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
@@ -14824,8 +14825,9 @@ class DockerService:
                 prev_timestamp = now_ms()
 
                 async with preparing_workspace():
-                    current_step = "gpu_clock_reset"
-                    await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
+                    if not beside_fillers:  # the probe shares its GPUs with a running PEARL, whose clock lock stays
+                        current_step = "gpu_clock_reset"
+                        await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
                     if image_volume_dirs:
                         # Docker mounts a volume subpath only once it exists; it then copies the image's files into
                         # it. Inside the failed-create cleanup, so a failure here removes the new volume and build.
@@ -14847,6 +14849,8 @@ class DockerService:
                 container_id = None
                 attempted_token = None
                 try:
+                    current_step = "gpu_clock_cap"
+                    await self._lock_clocks_of_uncapped_filler_gpus(ssh_client, payload)
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
@@ -15020,6 +15024,11 @@ class DockerService:
                         await restore_filler_pod_gpu_power_limits(
                             ssh_client, self.redis_service, payload.pod_id, log_extra=default_extra
                         )
+                        with _best_effort_delete_step(_BoundLog(default_extra), "reset_filler_gpu_clocks"):
+                            await reset_pod_clock_locks(
+                                SSHCommandRunner(ssh_client, max_retries=0), self.redis_service, payload.pod_id,
+                                payload.miner_hotkey, payload.executor_id,
+                            )
                         # A run that failed because the customer's sweep removed the container (create
                         # lock lapsed), before its start or before the running-state check, is that
                         # refusal, not a filler fault: not ContainerVanished, counted against the host.
@@ -18279,6 +18288,24 @@ class DockerService:
                 f"GPU clocks could not be confirmed reset to default (the reset failed or gave no answer): "
                 f"{', '.join(still_locked)}"
             )
+
+    async def _lock_clocks_of_uncapped_filler_gpus(self, ssh_client, payload: ContainerCreateRequest) -> None:
+        """DAH-8763: a GPU the backend could plan no power cap for (GB10: no settable limit) runs PEARL under a clock
+        lock instead. Fail-closed as the power cap is: PEARL never starts on it at full clock."""
+        # only PEARL carries gpu_power_limits, an empty list when no GPU of the node has a settable limit
+        if payload.workload_kind != WorkloadKind.FILLER or payload.gpu_power_limits is None:
+            return
+        capped = {limit.gpu_uuid for limit in payload.gpu_power_limits}
+        uncapped = [uuid for uuid in payload.gpu_uuids or [] if uuid not in capped]
+        if not uncapped:
+            return
+        _refuse_filler_during_customer_create(payload)  # its own clock reset may already be done
+        failure = await lock_filler_gpu_clocks(
+            SSHCommandRunner(ssh_client, max_retries=0), self.redis_service, uncapped, pod_id=payload.pod_id,
+            miner_hotkey=payload.miner_hotkey, executor_id=payload.executor_id,
+        )
+        if failure is not None:
+            raise RuntimeError(f"GPU clock cap could not be applied; refusing to start PEARL filler uncapped: {failure}")
 
     async def delete_container(
         self,
