@@ -47,11 +47,12 @@ head -c 20000000 /dev/urandom > big; ln big hard; ln -s big soft; mkfifo pipe
 echo 'echo suid' > suid; chown 1000:1000 many/1 suid; chmod 4755 suid
 cp /bin/cat capable; setcap cap_net_raw+ep capable
 echo acl > acl; setfacl -m u:1234:r acl || true  # not on every kernel under Sysbox
+mkdir -p /var/lib/docker/gate; echo nested > /var/lib/docker/gate/file; chown 1000:1000 /var/lib/docker/gate/file
 rm /usr/share/gate/deleted; echo renter > /usr/share/gate/changed; mkdir /usr/share/gate/new
 """
 MANIFEST = r"""set -e
-cd /; find renter usr/share/gate -printf '%p %y %m %U %G %n %l\n' | sort
-find renter usr/share/gate -type f -print0 | sort -z | xargs -0 sha256sum
+cd /; find renter usr/share/gate var/lib/docker/gate -printf '%p %y %m %U %G %n %l\n' | sort
+find renter usr/share/gate var/lib/docker/gate -type f -print0 | sort -z | xargs -0 sha256sum
 getcap renter/capable; getfacl -n renter/acl
 stat -c '%n %u %g %a' / /usr/bin/passwd /etc/shadow
 """
@@ -327,30 +328,20 @@ def assert_full_and_limited(pod):
 
 
 def case_large():
-    def owners(when):
-        layer = swap.layer_of(pod.info())
-        found = sh("bash", "-c", f"find {layer['upper']} -printf '%U\\n' | sort | uniq -c | tr '\\n' ';'")
-        shims = sh("bash", "-c", f"pgrep -af {pod.info()['Id'][:20]} | cut -c1-160", ok=False).stdout
-        print(f"    DIAG {when}: top {os.stat(layer['upper']).st_uid}, mounted {bool(swap.live_mount(layer))}, {found} | {shims}", flush=True)
-
+    """100 GB (allocated, not written) and a million files: the move itself takes no longer. Sysbox changes the owner of
+    every file at a stop, which can outlast docker stop's own wait of 30 s: an undo right then must wait for it too."""
     pod = Pod(quota=False).up()
     pod.sh("fallocate -l 100G /large; mkdir /files; cd /files; seq 1000000 | xargs touch")
-    owners("running")
-    t = time.monotonic()
-    docker("stop", "-t", "2", pod.name)
-    print(f"    DIAG stop took {time.monotonic() - t:.1f} s", flush=True)
-    for wait in (0, 3, 15):
-        time.sleep(wait)
-        owners(f"stopped +{wait}")
-    t = time.monotonic()
-    docker("start", pod.name)
-    print(f"    DIAG start took {time.monotonic() - t:.1f} s", flush=True)
-    owners("started")
-    print("    DIAG inside after a plain stop and start:", pod.sh("stat -c '%u %n' / /renter /files /files/1 /files/999999 /usr/share/gate"), flush=True)
-    print(sh("bash", "-c", "tail -n 6 /var/log/lium/sysbox-runc.jsonl | cut -c1-600", ok=False).stdout, flush=True)
-    print(sh("bash", "-c", "journalctl --no-pager -o cat -u docker -u containerd -u sysbox-mgr -u sysbox-fs | grep -iE 'warn|error|delete|timeout|revert|chown' | tail -30 | cut -c1-400"), flush=True)
+    s = pod.session()
+    pod.park(s)
+    pod.undo(s)
     pod.check()
-    return "ok"
+    pod.recreate()
+    assert pod.sh("stat -c %s /large; ls -U /files | wc -l").split() == [str(100 << 30), "1000000"]
+    assert pod.took["move"] < 1, pod.took
+    pod.check()
+    pod.delete()
+    return "ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
 
 
 def case_five_in_a_row():
@@ -411,6 +402,17 @@ def case_refusals():
     assert s.ask("settle")["pod"] == pod.old
     docker("start", pod.name)
     pod.check()
+
+    # nested Docker data beyond the disk limit: Sysbox cannot save it in the layer, so it would go with the old container
+    if has_quota():
+        pod.sh(f"head -c {(SIZE_MB + 200) << 20} /dev/zero > /var/lib/docker/big")
+        refused = s.try_("replace", container=pod.create(pod.park(s)))
+        assert refused["reason"] == "nested_docker_not_saved", refused
+        pod.undo(s)
+        assert pod.sh("stat -c %s /var/lib/docker/big") == str((SIZE_MB + 200) << 20)
+        pod.sh("rm /var/lib/docker/big")
+        pod.check()
+        s = pod.session()
 
     # Sysbox without the wrapper that repairs owners after a failed start
     assert swap.repairs_owners(pod.info()), "install lium-sysbox-runc first"

@@ -33,7 +33,7 @@ OWNER_REPAIR_RUNTIME = "/usr/local/sbin/lium-sysbox-runc"
 TOKEN_LABEL = "io.lium.create-token"
 CONTAINERD = "/run/containerd/containerd.sock"
 DOCKER_TIMEOUT = 120
-REMOVE_TIMEOUT = 3600  # a layer with millions of files
+FILES_TIMEOUT = 3600  # a layer with millions of files: its removal, and Sysbox's owner change after a stop
 NAME_HELD_TIMEOUT = 600  # dockerd may still be registering a create whose caller died
 QUOTA_HEADROOM = 16 << 20  # Docker cannot mount a layer whose quota is used up
 
@@ -69,7 +69,7 @@ def inspect(container):
 
 def remove(container):
     try:
-        docker("rm", "-fv", container, timeout=REMOVE_TIMEOUT)
+        docker("rm", "-fv", container, timeout=FILES_TIMEOUT)
     except DockerError as e:
         if "no such container" not in str(e).lower():
             raise
@@ -167,6 +167,31 @@ def repairs_owners(info):
     return (runtimes.get(info["HostConfig"]["Runtime"]) or {}).get("path") == OWNER_REPAIR_RUNTIME
 
 
+def sysbox_log(container):
+    """What sysbox-mgr said about a container since its last start, newest line first. Nothing: it does not know it."""
+    unit = subprocess.run(["systemctl", "show", "--property=InvocationID", "--value", "sysbox-mgr"],
+                          capture_output=True, text=True, timeout=DOCKER_TIMEOUT).stdout.strip()
+    if not unit:
+        return []
+    r = subprocess.run(["journalctl", "--quiet", "--no-pager", "--output=cat", "--reverse", "--lines=50",
+                        f"--grep={container[:12]}", f"_SYSTEMD_INVOCATION_ID={unit}"],
+                       capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
+    lines = r.stdout.splitlines()
+    start = next((n for n, line in enumerate(lines) if re.search(r"\bregistered (new )?container", line)), len(lines))
+    return lines[:start + 1]
+
+
+def wait_for_sysbox(container):
+    """docker stop returns after 30 s even if sysbox-mgr is not done: it still gives each file back to uid 0, by path, and
+    then saves the pod's nested Docker data. Until it is done the layer must not move, and the container cannot start."""
+    deadline = time.monotonic() + FILES_TIMEOUT
+    while (said := sysbox_log(container)) and "unregistered container" not in said[0]:
+        if time.monotonic() > deadline:
+            raise Refused("still_stopping", container, retry=True)
+        time.sleep(1)
+    return said
+
+
 class ProjectQuota:
     """The XFS project quota Docker sets on an overlay2 layer (--storage-opt size); limits and use in 512-byte blocks."""
 
@@ -252,6 +277,14 @@ class LayerSwap:
         old = inspect(a["id"])
         self._check(old, a)
         self._check(info, b)
+        if under_sysbox(old):
+            said = wait_for_sysbox(a["id"])
+            if not said:
+                raise Refused("stop_unconfirmed", a["id"])
+            unsaved = [line for line in said if "sync-out" in line]
+            if unsaved:
+                # more than the disk limit allows: Sysbox keeps it outside the layer, and it goes with the old container
+                raise Refused("nested_docker_not_saved", unsaved[0][-300:])
         if under_sysbox(old) and not under_sysbox(info) and os.stat(a["upper"]).st_uid != 0:
             raise Refused("layer_owner", "in Sysbox's range, and the replacement does not run under Sysbox")
         if os.stat(a["dir"]).st_dev != os.stat(b["dir"]).st_dev:
@@ -263,9 +296,11 @@ class LayerSwap:
 
     def _check(self, info, layer, stopped=True):
         state = info["State"]
-        mount = live_mount(layer)
         if stopped and (state["Running"] or state.get("Pid")):
             raise Refused("container_running", layer["id"], retry=True)
+        if stopped:
+            wait_for_sysbox(layer["id"])
+        mount = live_mount(layer)
         if stopped and mount:
             raise Refused("layer_mounted", layer["id"], retry=True)
         feature = overlay_feature(mount or layer["options"])
@@ -317,17 +352,19 @@ class LayerSwap:
             starts = f"{VALIDATOR_STARTS}/{self.journal['a']['id']}"
             if os.path.exists(starts):
                 shutil.copyfile(starts, f"{VALIDATOR_STARTS}/{self.journal['b']['id']}")
-        self._make_room(self.journal[to])
+        self._let_it_start(self.journal[to])
         self.moved_at = time.time()
 
     def move_back(self):
         if self.journal["b"]:
             self.move(to="a")
         else:
-            self._make_room(self.journal["a"])
+            self._let_it_start(self.journal["a"])
 
-    def _make_room(self, layer):
-        """The limit stays raised: every later start of a pod with a full disk needs the room again."""
+    def _let_it_start(self, layer):
+        """A start needs Sysbox to be done with the last stop, and room on a full disk. The limit stays raised: every
+        later start needs that room again."""
+        wait_for_sysbox(layer["id"])
         quota = ProjectQuota.of(layer)
         if quota is None:
             return
@@ -370,7 +407,7 @@ class LayerSwap:
             side = "a"
         pod = journal[side]["id"]
         if not inspect(pod)["State"]["Running"]:
-            self._make_room(journal[side])
+            self._let_it_start(journal[side])
         if side == "b":
             remove(journal["a"]["id"])
         deadline = time.monotonic() + NAME_HELD_TIMEOUT
