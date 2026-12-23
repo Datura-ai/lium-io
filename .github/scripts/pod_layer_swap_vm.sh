@@ -54,24 +54,7 @@ apt-get -qq install -y jq rsync fuse3 "docker-ce=5:$2-*" "docker-ce-cli=5:$2-*" 
 bash nvidia_docker_sysbox_setup.sh --install-runtime-wrapper
 sysbox-runc --version | head -3
 SETUP
-vm bash -s <<'MEASURE'
-python3 -u pod_layer_swap_gate.py run full_quota > gate.log 2>&1 < /dev/null &
-gate=$!
-for _ in $(seq 70); do
-  sleep 4; kill -0 $gate 2>/dev/null || break
-  j=$(ls -t /var/lib/lium-pod-layer-swap/*.json 2>/dev/null | head -n 1)
-  [ -n "$j" ] && [ $(( $(date +%s) - $(stat -c %Y "$j") )) -gt 60 ] && break
-done
-echo "=== gate"; tail -n 40 gate.log
-ps -eo pid,ppid,etimes,stat,wchan:20,args --forest | grep -E 'docker|sysbox|rsync|gate|swap|runc|journalctl' | grep -v grep | cut -c1-230
-echo "=== sysbox-mgr"; journalctl --no-pager -o short-precise -u sysbox-mgr | tail -n 40 | cut -c1-420
-echo "=== docker"; journalctl --no-pager -o short-precise -u docker -u containerd | grep -iE 'warn|error|timeout' | tail -n 25 | cut -c1-420
-docker ps -a --no-trunc --format '{{.ID}} {{.Names}} {{.Status}}'
-echo "=== journals"; tail -n +1 /var/lib/lium-pod-layer-swap/*.json
-for c in $(docker ps -aq); do echo "== $c"; journalctl --quiet --no-pager --output=cat --reverse --lines=3 --grep=$c _SYSTEMD_INVOCATION_ID=$(systemctl show --property=InvocationID --value sysbox-mgr); done
-pkill -f pod_layer_swap; exit 1
-MEASURE
-exit
+if [ "$4" = cases ]; then vm python3 pod_layer_swap_gate.py run; exit; fi
 vm python3 pod_layer_swap_gate.py arm || true  # the connection dies with the machine
 wait_up
 vm systemctl is-system-running --wait || true

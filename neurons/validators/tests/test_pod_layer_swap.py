@@ -1,5 +1,6 @@
 """miner_jobs/pod_layer_swap.py on plain directories with a fake Docker; the pod-layer-swap workflow proves it on real ones."""
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -129,3 +130,19 @@ def test_a_stop_that_sysbox_has_not_finished_is_waited_for(host, monkeypatch):
     host.job.journal["ran"] = True
     with pytest.raises(swap.Refused, match="stop_unconfirmed"):
         host.job.replace("bbbb")
+
+
+def test_the_line_after_a_finished_stop_does_not_hide_it(monkeypatch):
+    lines = ["registered new container aaaa", "unregister aaaa: chown rootfs overlayfs upper layer at /data/docker/x",
+             "unregistered container aaaa", "released resources for container aaaa"]
+
+    def run(command, **kwargs):
+        if command[0] == "systemctl":
+            return SimpleNamespace(stdout="unit\n")
+        pattern = next(a for a in command if a.startswith("--grep=")).partition("=")[2]
+        return SimpleNamespace(stdout=next(line for line in reversed(lines) if re.search(pattern, line)))
+
+    monkeypatch.setattr(swap.subprocess, "run", run)
+    assert swap.wait_for_sysbox("aaaa") == "unregistered container aaaa"
+    del lines[2:]
+    assert swap.sysbox_log("aaaa") == "registered new container aaaa"

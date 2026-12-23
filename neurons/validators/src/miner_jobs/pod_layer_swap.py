@@ -168,13 +168,15 @@ def repairs_owners(info):
 
 
 def sysbox_log(container):
-    """The last line sysbox-mgr wrote about a container, empty if it has not seen it since it started itself."""
+    """sysbox-mgr's last "registered [new] container" or "unregistered container" line for a container, empty if it has not
+    seen it since it started itself. Other lines can follow: with Docker's data outside /var/lib/docker it also releases
+    the container's resources right after each stop."""
     unit = subprocess.run(["systemctl", "show", "--property=InvocationID", "--value", "sysbox-mgr"],
                           capture_output=True, text=True, timeout=DOCKER_TIMEOUT).stdout.strip()
     if not unit:
         return ""
     return subprocess.run(["journalctl", "--quiet", "--no-pager", "--output=cat", "--reverse", "--lines=1",
-                           f"--grep={container[:12]}", f"_SYSTEMD_INVOCATION_ID={unit}"],
+                           f"--grep=registered (new )?container {container[:12]}", f"_SYSTEMD_INVOCATION_ID={unit}"],
                           capture_output=True, text=True, timeout=DOCKER_TIMEOUT).stdout
 
 
