@@ -688,6 +688,8 @@ class Settings(BaseSettings):
     CONTAINER_UPLOAD_SPEED_MIN_MBPS: float = Field(
         env="CONTAINER_UPLOAD_SPEED_MIN_MBPS", default=10.0, gt=0
     )
+    # DAH-7387: host:port of a TCP discard sink far from most nodes; the pod's one long-RTT flow goes there (empty: none)
+    CONTAINER_LONG_RTT_SINK: str = Field(env="CONTAINER_LONG_RTT_SINK", default="")
     # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
     CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(
         env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True

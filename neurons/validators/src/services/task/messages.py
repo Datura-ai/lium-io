@@ -901,7 +901,8 @@ class BannedGpuMessages:
 
 class BannedProviderMessages:
     PROVIDER_BANNED = MessageTemplate(
-        event="Provider banned for network abuse",
+        # every ban match lands here (hotkey, coldkey, node or one of its GPUs), whatever the ban was for
+        event="Provider or a GPU on this node is banned",
         reason="PROVIDER_BANNED",
         severity="warning",
         category="policy",

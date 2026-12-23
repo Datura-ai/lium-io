@@ -88,7 +88,7 @@ class RecordingSSHClient:
 
     async def create_process(self, command, *args, **kwargs):
         # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
-        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
+        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
 
@@ -1009,7 +1009,51 @@ class InstalledPluginSSHClient(RecordingSSHClient):
     ],
 )
 def test_only_our_plugin_build_counts_as_current(reference, current):
-    assert docker_service_module._s3fs_plugin_is_current(reference) is current
+    plugin_image = docker_service_module.S3FS_PLUGIN_IMAGE
+    assert docker_service_module._s3fs_plugin_is_current(reference, plugin_image) is current
+
+
+@pytest.mark.asyncio
+async def test_a_cpu_read_that_times_out_still_mounts_the_x86_plugin(docker_service, monkeypatch):
+    ssh_client = InstalledPluginSSHClient("")
+    monkeypatch.setattr(docker_service_module, "_run_with_host_timeout", AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True, message
+    installs = [command for command in ssh_client.commands if "plugin install" in command]
+    assert len(installs) == 1
+    assert f"plugin install {docker_service_module.S3FS_PLUGIN_IMAGE} " in installs[0]
+
+
+@pytest.mark.asyncio
+async def test_an_arm_node_gets_the_arm_plugin_and_loses_the_x86_one(docker_service, monkeypatch):
+    # prod 18-22 Dec 2026: the x86 plugin installed on GB10 nodes but never started, so no Volume could be mounted
+    ssh_client = InstalledPluginSSHClient(f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", stdout="aarch64\n")
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True, message
+    # the host ends the CPU read itself, so a stalled one cannot hold the rent
+    assert ssh_client.commands[0] == "timeout -k 5 10 sh -c 'uname -m'"
+    removal = ssh_client.commands.index("/usr/bin/docker plugin rm s3fs-celium-volume-safe")
+    installs = [i for i, command in enumerate(ssh_client.commands) if "plugin install" in command]
+    assert len(installs) == 1 and installs[0] > removal
+    assert f"plugin install {docker_service_module.S3FS_PLUGIN_IMAGE}-arm64 " in ssh_client.commands[installs[0]]
 
 
 @pytest.mark.asyncio
@@ -1032,7 +1076,7 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
     )
 
     # no container references the volume; its handle goes first, then the instance it held in use
-    assert ssh_client.commands[1:6] == [
+    assert ssh_client.commands[2:7] == [
         "/usr/bin/docker ps -aq --filter volume=celium-volume-safe",
         "/usr/bin/docker plugin enable s3fs-celium-volume-safe",
         "/usr/bin/docker volume rm celium-volume-safe",
@@ -1193,10 +1237,12 @@ def test_only_v2_is_installed_or_enabled_and_only_s3fs_instances_are_disabled_re
     assert set(targets) == {"{plugin_alias}"}
     installed_or_enabled = re.findall(r"""docker plugin (?:install|enable) ([^\s"']+)""", source)
     assert set(installed_or_enabled) == {
-        "{S3FS_PLUGIN_IMAGE}",
+        "{plugin_image}",
         "{plugin_alias}",
         "{LEGACY_S3FS_PLUGIN_ALIAS}",
     }
+    images = re.findall(r"\bplugin_image = (.+)", source)
+    assert images == ["S3FS_PLUGIN_IMAGE_ARM64 if is_arm else S3FS_PLUGIN_IMAGE"]
     assert set(re.findall(r"\bplugin_alias(?:: str)? = (\w+)", source)) == {"_s3fs_plugin_alias"}
 
 

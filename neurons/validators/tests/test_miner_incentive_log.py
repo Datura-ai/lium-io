@@ -90,7 +90,7 @@ def _job(**overrides) -> JobResult:
         (
             lambda job: MinerLogLine.no_payout_because_banned_network_abuse(job),
             "banned_network_abuse",
-            "network abuse",
+            "GPU on this node is banned",
         ),
         (lambda job: MinerLogLine.no_payout_because_spot_tier(job), "spot_tier", "spot tier"),
         (
@@ -219,7 +219,7 @@ def test_banned_network_abuse_message():
 
     assert (
         line.message
-        == "Banned for network abuse. Ineligible for scoring and rentals"
+        == "Provider or a GPU on this node is banned. Ineligible for scoring and rentals"
     )
 
 

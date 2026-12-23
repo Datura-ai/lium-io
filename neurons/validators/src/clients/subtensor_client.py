@@ -1008,28 +1008,10 @@ class SubtensorClient:
         return int(node.query("SubtensorModule", "LastUpdate", [self.netuid]).value[uid])
 
     def get_last_update(self, block):
-        try:
-            node = self.get_node()
-            last_update_blocks = (
-                block
-                - node.query("SubtensorModule", "LastUpdate", [self.netuid]).value[
-                    self.get_my_uid()
-                ]
-            )
-        except Exception as e:
-            logger.error(
-                _m(
-                    "[get_last_update] Error getting last update",
-                    extra=get_extra_info(
-                        {
-                            **self.default_extra,
-                            "error": str(e),
-                        }
-                    ),
-                ),
-            )
-            # means that the validator is not registered yet. The validator should break if this is the case anyways
-            last_update_blocks = 1000
+        # a failed read raises: a made-up age would send weights early, and they replace the last ones before the
+        # chain's epoch has used them
+        last_updates = self.get_node().query("SubtensorModule", "LastUpdate", [self.netuid]).value
+        last_update_blocks = block - last_updates[self.get_my_uid()]
 
         logger.info(
             _m(
