@@ -14114,7 +14114,7 @@ class DockerService:
                     start = " ".join((run_spec.entrypoint or "", *run_spec.command))
                     if wait := _start_after_mount(local_volume_path, start):
                         current_step = "encrypted_volume_image_inspect"
-                        entrypoint = (run_spec.entrypoint,) if run_spec.entrypoint else (
+                        entrypoint = tuple(shlex.split(run_spec.entrypoint)) if run_spec.entrypoint else (
                             await docker_client.image_default_command(image=payload.docker_image)
                         )[0]
                         run_spec.entrypoint = (*wait, *entrypoint)
