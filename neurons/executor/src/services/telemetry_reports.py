@@ -7,7 +7,6 @@ with its answer: while it refuses (401 for an unknown host, 404 when the route i
 import asyncio
 import json
 import os
-import random
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,9 +35,19 @@ def report_origin(api_url: str) -> str:
     return f"{address.scheme}://{address.netloc}"
 
 
-def is_reporting_host() -> bool:
+def read_host_number() -> int:
     host_key = load_ssh_public_key(Path(settings.SSH_HOST_KEY_PATH).read_bytes())
-    return int(key_id(host_key), 16) % 100 < REPORTING_HOSTS_PERCENT
+    return int(key_id(host_key), 16)
+
+
+def is_reporting_host(host_number: int) -> bool:
+    return host_number % 100 < REPORTING_HOSTS_PERCENT
+
+
+def seconds_until_host_send_time(host_number: int, now: float) -> float:
+    # each host has its own millisecond of the interval, so hosts spread out and a restart keeps the send time
+    send_time = host_number // 100 % (REPORT_INTERVAL_SECONDS * 1000) / 1000
+    return (send_time - now) % REPORT_INTERVAL_SECONDS
 
 
 async def send_report(origin: str) -> int:
@@ -71,16 +80,16 @@ async def run_telemetry_reports() -> None:
     if not settings.TELEMETRY_REPORTS_ENABLED or not settings.COMPUTE_REST_API_URL:
         return
     try:
-        if not is_reporting_host():
-            return
+        host_number = read_host_number()
     except (OSError, ValueError, UnsupportedAlgorithm) as error:
         logger.error(f"Telemetry reports are off: the host key is unreadable ({error})")
+        return
+    if not is_reporting_host(host_number):
         return
     origin = report_origin(settings.COMPUTE_REST_API_URL)
     refused_in_a_row = 0
     last_outcome = None
-    # spread a fleet that restarts together over one interval
-    await asyncio.sleep(random.uniform(0, REPORT_INTERVAL_SECONDS))
+    await asyncio.sleep(seconds_until_host_send_time(host_number, time.time()))
     while True:
         started = time.monotonic()
         try:
