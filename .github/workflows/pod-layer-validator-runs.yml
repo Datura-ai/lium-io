@@ -1,0 +1,31 @@
+name: pod-layer-validator-runs
+on:
+  push:
+    branches: [DAH-8672-validator-runs]
+permissions:
+  contents: read
+concurrency:
+  group: pod-layer-validator-runs
+  cancel-in-progress: true
+jobs:
+  runs:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {store: xfs, system: 'noble 29.10.2'}
+          - {store: containerd, system: 'jammy 26.1.0'}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
+      - run: sudo apt-get -qq update && sudo apt-get -qq install -y qemu-system-x86 qemu-utils cloud-image-utils
+      - run: .github/scripts/pod_layer_swap_vm.sh ${{ matrix.system }} ${{ matrix.store }} validator
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ${{ matrix.store }}
+          path: e2e/artifacts
