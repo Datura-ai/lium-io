@@ -267,18 +267,20 @@ def case_flattened_image():
 
 
 def case_encrypted_volume():
-    """The volume is mounted by the validator after each start; files the layer holds under it stay hidden there."""
+    """The validator mounts the volume after each start; files the layer holds under the mount path stay hidden there."""
     volume = f"gate_{uuid.uuid4().hex[:8]}"
-    pod = Pod(args=["-v", f"{volume}:/lium-cipher", "--device", "/dev/fuse"])
-    mount = "echo pw | gocryptfs -q -allow_other /lium-cipher /workspace"
-    pod.up()
-    pod.sh("mkdir -p /workspace; echo hidden > /workspace/under; echo pw | gocryptfs -q -init /lium-cipher")
-    pod.sh(f"{mount.replace('-q', '-q -nonempty')}; echo secret > /workspace/file")
+    pod = Pod(args=["-v", f"{volume}:/lium-cipher", "--device", "/dev/fuse"]).up()
+    mount = "set -e; echo pw | gocryptfs -q -nonempty -allow_other /lium-cipher /workspace; "
+    pod.sh("set -e; mkdir -p /workspace; echo hidden > /workspace/under; echo pw | gocryptfs -q -init /lium-cipher")
+    if pod.sh("ls -l /dev/fuse; " + mount, ok=False).returncode:
+        print("    no FUSE device after a plain restart", pod.sh("ls -l /dev/fuse; mount | grep fuse", ok=False), flush=True)
+        pod.recreate()
+        pod.sh(mount)
+    pod.sh("echo secret > /workspace/file")
     for _ in range(2):
         pod.recreate()
         assert pod.sh("cat /workspace/under") == "hidden"
-        pod.sh(mount.replace("-q", "-q -nonempty"))
-        assert pod.sh("cat /workspace/file; test ! -e /workspace/under") == "secret"
+        assert pod.sh(mount + "test ! -e /workspace/under; cat /workspace/file") == "secret"
         pod.check()
     pod.delete()
     docker("volume", "rm", volume)
