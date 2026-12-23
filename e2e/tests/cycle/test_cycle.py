@@ -34,13 +34,13 @@ def services():
     return ioc
 
 
-async def _one_cycle(svc, miner_address=lib.MINER_IP, miner_port=lib.MINER_PORT, *, rented_data=None):
+async def _one_cycle(svc, rented_data):
     payload = MinerJobRequestPayload(
         job_batch_id=f"e2e-{uuid.uuid4()}",
         miner_hotkey=lib.MINER_HOTKEY,
         miner_coldkey=lib.MINER_HOTKEY,
-        miner_address=miner_address,
-        miner_port=miner_port,
+        miner_address=lib.MINER_IP,
+        miner_port=lib.MINER_PORT,
     )
     t0 = time.monotonic()
     encrypted_files = svc["FileEncryptService"].ecrypt_miner_job_files()
@@ -48,15 +48,20 @@ async def _one_cycle(svc, miner_address=lib.MINER_IP, miner_port=lib.MINER_PORT,
     result = await svc["MinerService"].request_job_to_miner(
         payload=payload,
         encrypted_files=encrypted_files,
-        rented_data=rented_data or RentedExecutorsResponse(executors={}),
+        rented_data=rented_data,
         default_docker_image_digests={},
         executor_image_snapshot=None,
     )
     return payload, result, {"scrape_build_s": round(t_build, 1), "cycle_s": round(time.monotonic() - t0, 1)}
 
 
-def test_cycle_reaches_the_executor_and_returns_a_verdict(services):
-    payload, result, timing = lib.run(_one_cycle(services))
+def test_cycle_returns_a_verdict_and_publishes_it_for_the_platform(services):
+    """publish_machine_specs → MACHINE_SPEC_CHANNEL: the connector relays exactly this to the compute app."""
+    # the cycle also carries a provider's Spot listing from the platform feed; no filler runs on this stack
+    listing = RentedExecutorsResponse(
+        executors={}, spot_executor_ids=[lib.EXECUTOR_UUID], provider_spot_executor_ids=[lib.EXECUTOR_UUID]
+    )
+    payload, result, timing = lib.run(_one_cycle(services, listing))
     lib.write_artifact("cycle-result.json", {"timing": timing, "result": {k: (v if k != "results" else [r.model_dump(mode="json") for r in v]) for k, v in result.items()}})
     assert result["miner_hotkey"] == lib.MINER_HOTKEY
     results = result["results"]
@@ -77,22 +82,11 @@ def test_cycle_reaches_the_executor_and_returns_a_verdict(services):
         assert '"delivery": "liumd"' in job.log_text, job.log_text
         assert "SCRAPE_FAILED_" in job.log_text, job.log_text
         assert "GPU unverified" in job.log_text, job.log_text
-
-
-def test_cycle_verdict_is_published_for_the_platform(services):
-    """publish_machine_specs → MACHINE_SPEC_CHANNEL: the connector relays exactly this to the compute app."""
     r = redis.Redis(host=lib.ENV["REDIS_HOST"], port=int(lib.ENV.get("REDIS_PORT", "6379")))
     sub = r.pubsub(ignore_subscribe_messages=True)
     sub.subscribe(MACHINE_SPEC_CHANNEL)
     time.sleep(0.5)
 
-    # Reuse this cycle to carry a provider's Spot listing from the platform feed
-    # through the real validator. No filler runs on this stack.
-    listing = RentedExecutorsResponse(
-        executors={}, spot_executor_ids=[lib.EXECUTOR_UUID], provider_spot_executor_ids=[lib.EXECUTOR_UUID]
-    )
-    payload, result, _ = lib.run(_one_cycle(services, rented_data=listing))
-    job, = result["results"]
     assert job.is_spot and job.is_on_spot_pay_list
     assert not job.has_lium_filler
     lib.run(
