@@ -825,8 +825,11 @@ class RentedGpuDropCheck:
             due = not mark.reported or mark.evidence != evidence
             if due and not held:
                 report = {**asdict(drop), "observed_at": now_iso, "rented_total": rented_total}
-                if not mark.unsent or {**mark.unsent[-1], "observed_at": now_iso} != report:
-                    mark = replace(mark, unsent=[*mark.unsent, report])
+                same = [{**queued, "observed_at": now_iso} == report for queued in mark.unsent[-2:]]
+                # only this cycle's own report carries the new cards, so with cards a repeat is queued too, at most once
+                if not (same and same[-1]) or (drop.has_replacements and not drop.withheld_fault):
+                    kept = mark.unsent[:-1] if same == [True, True] else mark.unsent
+                    mark = replace(mark, unsent=[*kept, report])
                 if redis_ok:
                     # saved before the post: a restart during it, or the recovery's cycle in another process, finds the
                     # incident only in Redis
@@ -842,7 +845,7 @@ class RentedGpuDropCheck:
                 if mark.earlier:
                     mark = mark.after_answer(None, evidence)
                 else:
-                    mark, answer = await self._deliver_unsent(ctx, pod, mark, evidence)
+                    mark, answer = await self._deliver_unsent(ctx, pod, mark, evidence, now_iso)
                     posted = True
             await self._save(ctx, pod.pod_id, mark, redis_ok)
             return {
@@ -916,15 +919,22 @@ class RentedGpuDropCheck:
         )
 
     async def _deliver_unsent(
-        self, ctx: Context, pod: RentedPod, mark: DropMark, evidence: list[Any] | None
+        self, ctx: Context, pod: RentedPod, mark: DropMark, evidence: list[Any] | None, now_iso: str | None = None
     ) -> tuple[DropMark, RentedGpuDropResponse | None]:
-        """Post the owed fault reports, oldest first, up to the first one the backend did not take."""
+        """Post the owed fault reports, oldest first, up to the first one the backend did not take. Only the report of
+        this cycle (`now_iso`) carries the new cards: the cards listed now are not the ones an older report saw."""
         answer = None
         for report in mark.unsent:
             fault = dict(report)
             seen_at, rented_total = fault.pop("observed_at"), fault.pop("rented_total")
             drop = GpuDrop(**fault)
-            answer = await self._post(ctx, pod, STATE_FAULT, mark, drop, rented_total, drop.nvml_count, seen_at)
+            cards = seen_at == now_iso and drop.has_replacements and not drop.withheld_fault
+            if cards and await new_cards_withheld(ctx):
+                # refused while the older reports went out: no evidence kept, so the next cycle reports again
+                cards, evidence = False, None
+            answer = await self._post(
+                ctx, pod, STATE_FAULT, mark, drop, rented_total, drop.nvml_count, seen_at, cards=cards
+            )
             mark = mark.after_answer(answer, evidence)
             if not _taken(answer):
                 break
@@ -980,12 +990,12 @@ class RentedGpuDropCheck:
         rented_total: int | None,
         nvml_count: int,
         observed_at: str,
+        cards: bool = False,
     ) -> RentedGpuDropResponse | None:
         # Never fatal: a backend that is down, older (404) or raising is no answer, and the next cycle asks again.
         specs = ctx.state.specs or {}
-        # the anchored cards are gone: the cards the node lists now, so the pod can move onto them, and the host's
+        # cards: the anchored ones are gone, so the cards the node lists now, for the pod to move onto, and the host's
         # counts, so its recreate fits the host it is on now (DAH-7143)
-        swapped = bool(drop and drop.has_replacements and not drop.withheld_fault)
         try:
             answer = await ctx.services.backend.report_rented_gpu_drop(
                 pod.pod_id,
@@ -1002,9 +1012,9 @@ class RentedGpuDropCheck:
                 rented_gpu_count=_gpus(rented_total),
                 nvml_gpu_count=_gpus(nvml_count),
                 observed_at=observed_at,
-                gpu_details=(specs.get("gpu") or {}).get("details") if swapped else None,
-                cpu_count=_count((specs.get("cpu") or {}).get("count")) if swapped else None,
-                ram_total=_count((specs.get("ram") or {}).get("total")) if swapped else None,
+                gpu_details=(specs.get("gpu") or {}).get("details") if cards else None,
+                cpu_count=_count((specs.get("cpu") or {}).get("count")) if cards else None,
+                ram_total=_count((specs.get("ram") or {}).get("total")) if cards else None,
             )
         except Exception:
             logger.warning(

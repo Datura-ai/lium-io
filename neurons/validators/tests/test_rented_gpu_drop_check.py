@@ -1103,9 +1103,80 @@ async def test_a_fault_never_recorded_is_delivered_before_the_recovery(context_f
         ("fault", times[0], times[0]),
         ("recovered", times[0], times[1]),
     ]
-    # gpu_details is always the cards the node lists now
-    facts = [{k: v for k, v in kwargs.items() if k != "gpu_details"} for kwargs in sent[:3]]
-    assert facts[0] == facts[1] == facts[2]
+    assert sent[0] == sent[1] == sent[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listed, withheld, second",
+    [
+        # still swapped and cleared: this cycle's own report carries the cards
+        ("new", None, ("fault", 1, "new")),
+        ("new", "cards_withheld", ("fault", 1, None)),
+        ("old", None, ("recovered", 1, None)),
+    ],
+)
+async def test_a_replayed_swap_carries_no_cards(context_factory, listed, withheld, second):
+    times = [f"2026-11-02T10:{minute}:00+00:00" for minute in ("00", "05", "10", "15")]
+    sets = {"new": NEW_SET, "old": UUIDS}
+    services = _services(answer=None)
+    report = services.backend.report_rented_gpu_drop
+
+    async def cycle(cards):
+        ctx = _ctx(context_factory, services, listed=cards)
+        await RentedGpuDropCheck().run(ctx.model_copy(update={"runner": FakeRunner(_report("ok"))}))
+
+    clock = _at(*times)
+    try:
+        await cycle(NEW_SET)
+        report.reset_mock()
+        report.return_value = NOTIFIED
+        with patch.object(rented_gpu_drop, "new_cards_withheld", return_value=withheld):
+            await cycle(sets[listed])
+    finally:
+        clock.stop()
+
+    state, at, cards = second
+    assert [(c.kwargs["state"], c.kwargs["observed_at"], c.kwargs["gpu_details"]) for c in report.await_args_list] == [
+        ("fault", times[0], None),
+        (state, times[at], cards and _details(sets[cards])),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_swap_the_backend_did_not_answer_queues_at_most_one_repeat(context_factory):
+    times = [f"2026-11-02T10:{minute}:00+00:00" for minute in ("00", "05", "10", "15")]
+    services = _services(answer=None)
+    report = services.backend.report_rented_gpu_drop
+    clock = _at(*times)
+    try:
+        for up in (False, False, False, True):
+            report.reset_mock()
+            report.return_value = NOTIFIED if up else None
+            ctx = _ctx(context_factory, services, listed=NEW_SET)
+            await RentedGpuDropCheck().run(ctx.model_copy(update={"runner": FakeRunner(_report("ok"))}))
+    finally:
+        clock.stop()
+
+    assert [(c.kwargs["observed_at"], c.kwargs["gpu_details"]) for c in report.await_args_list] == [
+        (times[0], None),
+        (times[3], _details(NEW_SET)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cards_refused_just_before_the_post_are_withheld_and_reported_again(context_factory):
+    services = _services()
+    report = services.backend.report_rented_gpu_drop
+    sent = []
+    for verdicts in ([None, None, "cards_withheld"], [None, None, None]):
+        ctx = _ctx(context_factory, services, listed=NEW_SET)
+        with patch.object(rented_gpu_drop, "new_cards_withheld", side_effect=verdicts):
+            await RentedGpuDropCheck().run(ctx.model_copy(update={"runner": FakeRunner(_report("ok"))}))
+        sent.append(report.await_args.kwargs["gpu_details"])
+
+    assert sent == [None, _details(NEW_SET)]
+    assert report.await_count == 2
 
 
 @pytest.mark.asyncio
