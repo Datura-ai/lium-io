@@ -21,8 +21,6 @@ from core.config import settings
 logger = get_logger(__name__)
 
 LIUMD = "/usr/local/bin/liumd"
-# first rollout step; the validator knows the same key, so it can tell which hosts should report
-REPORTING_HOSTS_PERCENT = 10
 REPORT_INTERVAL_SECONDS = 30
 MAX_BACKOFF_SECONDS = 600
 REFUSED_STATUSES = (401, 404)
@@ -38,10 +36,6 @@ def report_origin(api_url: str) -> str:
 def read_host_number() -> int:
     host_key = load_ssh_public_key(Path(settings.SSH_HOST_KEY_PATH).read_bytes())
     return int(key_id(host_key), 16)
-
-
-def is_reporting_host(host_number: int) -> bool:
-    return host_number % 100 < REPORTING_HOSTS_PERCENT
 
 
 def seconds_until_host_send_time(host_number: int, now: float) -> float:
@@ -83,8 +77,6 @@ async def run_telemetry_reports() -> None:
         host_number = read_host_number()
     except (OSError, ValueError, UnsupportedAlgorithm) as error:
         logger.error(f"Telemetry reports are off: the host key is unreadable ({error})")
-        return
-    if not is_reporting_host(host_number):
         return
     origin = report_origin(settings.COMPUTE_REST_API_URL)
     refused_in_a_row = 0
