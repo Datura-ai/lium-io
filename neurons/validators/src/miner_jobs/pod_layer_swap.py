@@ -324,11 +324,11 @@ class LayerSwap:
         return {"container": container, "image": info["Image"]}
 
     def park(self, aside):
-        """Take A off its name and stop it; its layer is then free and every file has its own owner."""
+        """Take A off its name, to one no sweep removes, and stop it; its layer is then free and every file has its own
+        owner."""
         a = self.journal["a"]
         restart_policy(a["id"], {"Name": "no"})
-        if inspect(a["id"])["Name"] == "/" + self.journal["name"]:
-            rename(a["id"], aside)
+        rename(a["id"], aside)
         stop(a["id"])
         wait_free(a)
         if self.journal["sysbox"]:
