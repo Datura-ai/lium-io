@@ -1,10 +1,11 @@
-"""DAH-8578: does the cluster overlay connect between two pods of a RoCE segment? Log only.
+"""DAH-8578: does the cluster overlay connect between two pods of a RoCE segment?
 
 `roce_link_probe` runs on the host network, but a renter's pod sits behind a Docker bridge. On GB10 hosts the
 RDMA link measured 98 Gbit/s while no IP packet of a pod reached the other host, so WireGuard never connected.
 This probe sends UDP the way the overlay does: from a bridge container to the WireGuard port the other host
 publishes. It must be that port: providers open only UDP 51820 between their hosts, as our docs ask.
-Nothing is written into the specs: the log shows how many hosts a gate would take out of the cluster listing.
+A pair whose overlay does not connect loses its measured link in the specs (DAH-8657): the backend sells a cluster only
+on measured links.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import contextlib
 import logging
 import re
 import shlex
+from collections import Counter
 
 import asyncssh
 from pydantic import BaseModel
@@ -38,8 +40,9 @@ logger = logging.getLogger(__name__)
 
 # The shared prefix keeps the container in LIUM_INFRA_CONTAINER_PREFIXES.
 OVERLAY_PROBE_CONTAINER_NAME = f"{PROBE_CONTAINER_NAME}_overlay"
-# Two rounds give each host two peers, which shows the host that fails. All pairs would not fit the cycle.
-OVERLAY_PROBE_ROUNDS = 2
+# Three rounds give each host at least two peers, also in an odd segment, which shows the host that fails. All pairs would
+# not fit the cycle.
+OVERLAY_PROBE_ROUNDS = 3
 DATAGRAMS = 5
 CONTAINER_LIFETIME_SECONDS = 15
 COMMAND_TIMEOUT_SECONDS = 20
@@ -93,6 +96,9 @@ class OverlayPath(BaseModel):
     server_overlay_port: str
     client_overlay_port: str
     error: str
+
+
+ProbedPair = tuple[str, str, OverlayPath]  # the server's and the client's executor uuid
 
 
 def _container_command(options: str, script: str, *arguments: str) -> str:
@@ -211,6 +217,7 @@ async def _probe_and_log_pair(
     log_extra: dict,
     redis_service: RedisService,
     miner_hotkey: str,
+    paths: list[ProbedPair],
 ) -> None:
     server_host = roce_fabric_host_of(server)
     if server_host is None or not _has_a_measured_rdma_link(server, client):
@@ -225,7 +232,25 @@ async def _probe_and_log_pair(
     except Exception as error:
         logger.warning(_m("Overlay path probe failed", extra=get_extra_info({**pair_extra, "error": str(error)})))
         return
+    paths.append((server.executor_info.uuid, client.executor_info.uuid, path))
     logger.info(_m("Overlay path probed", extra=get_extra_info({**pair_extra, **path.model_dump()})))
+
+
+def _drop_links_without_an_overlay(results: list[JobResult], paths: list[ProbedPair]) -> list[str]:
+    """No measured link for a pair without a reply, nor for any pair of a host whose overlay port is held or that got no
+    reply from two peers and one from none. Returns those hosts. A probe that did not run changes nothing."""
+    silent_pairs = [{server, client} for server, client, path in paths if path.replies == 0]
+    answered = {host for server, client, path in paths if path.replies for host in (server, client)}
+    silent_peers = Counter(host for pair in silent_pairs for host in pair)
+    cut_off = {host for host, peers in silent_peers.items() if peers > 1 and host not in answered}
+    cut_off |= {server for server, _, path in paths if path.server_overlay_port == "busy"}
+    cut_off |= {client for _, client, path in paths if path.client_overlay_port == "busy"}
+    for result in results:
+        for link in (result.spec or {}).get(ROCE_MEASUREMENTS_KEY) or []:
+            pair = {result.executor_info.uuid, link.get("peer_executor_uuid")}
+            if pair in silent_pairs or pair & cut_off:
+                link["gigabits_per_second"] = None
+    return sorted(cut_off)
 
 
 async def _probe_every_round(
@@ -234,12 +259,13 @@ async def _probe_every_round(
     log_extra: dict,
     redis_service: RedisService,
     miner_hotkey: str,
+    paths: list[ProbedPair],
 ) -> None:
     concurrent_pairs = asyncio.Semaphore(PROBE_CONCURRENT_PAIRS)
 
     async def probe_within_the_limit(server: JobResult, client: JobResult) -> None:
         async with concurrent_pairs:
-            await _probe_and_log_pair(server, client, pkey, log_extra, redis_service, miner_hotkey)
+            await _probe_and_log_pair(server, client, pkey, log_extra, redis_service, miner_hotkey, paths)
 
     for pairs in rounds_to_measure(results)[:OVERLAY_PROBE_ROUNDS]:
         await asyncio.gather(*(probe_within_the_limit(server, client) for server, client in pairs))
@@ -254,13 +280,16 @@ async def probe_and_log(
     miner_hotkey: str,
 ) -> None:
     """Probe the free RoCE hosts in the time the link sweeps left. An error never reaches the miner's job."""
+    paths: list[ProbedPair] = []
     try:
         budget_seconds = budget_left_for_probe(job_started_at)
         if budget_seconds < PROBE_MINIMUM_BUDGET_SECONDS or not rounds_to_measure(results):
             return
         pkey = asyncssh.import_private_key(decrypted_private_key)
         await asyncio.wait_for(
-            _probe_every_round(results, pkey, log_extra, redis_service, miner_hotkey), timeout=budget_seconds
+            _probe_every_round(results, pkey, log_extra, redis_service, miner_hotkey, paths), timeout=budget_seconds
         )
     except Exception as error:
         logger.warning(_m("Overlay path probe stopped", extra=get_extra_info({**log_extra, "error": repr(error)})))
+    if cut_off := _drop_links_without_an_overlay(results, paths):
+        logger.warning(_m("Hosts without a cluster overlay", extra=get_extra_info({**log_extra, "executors": cut_off})))
