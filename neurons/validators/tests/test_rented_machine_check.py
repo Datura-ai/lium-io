@@ -3256,8 +3256,17 @@ async def test_the_rented_halt_reports_the_container_of_a_sibling_pod_being_dele
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("other, passed", [("pod_gone", True), ("pod_someone_else", False)])
-async def test_a_pod_being_deleted_owns_its_gpu_process(context_factory, other, passed):
+@pytest.mark.parametrize(
+    "other, recorded_id, deleting, passed",
+    [
+        ("pod_gone", "c-gone", True, True),
+        ("pod_someone_else", "c-gone", True, False),
+        ("pod_gone", "c-before", True, False),
+        ("pod_gone", "", True, False),
+        ("pod_gone", "c-gone", False, False),
+    ],
+)
+async def test_a_pod_being_deleted_owns_its_gpu_process(context_factory, other, recorded_id, deleting, passed):
     """23 Dec: a node with six rented pods scored 0 because the scan still saw the seventh pod, whose delete was under
     way, on its GPU."""
     ctx = _unnamed_pod_ctx(
@@ -3265,9 +3274,10 @@ async def test_a_pod_being_deleted_owns_its_gpu_process(context_factory, other, 
         _DeletingSiblingSSH(pod_running=True),
         [{"container_name": "pod_53a68595", "pid": 1}, {"container_name": other, "pid": 2}],
     )
-    ctx.state.rented_data.deleting_pods_by_executor = {
-        ctx.executor.uuid: [{"pod_id": "pod-gone", "container_name": "pod_gone"}]
-    }
+    pod = {"pod_id": "pod-gone", "container_name": "pod_gone"}
+    ctx.state.rented_data.deleting_pods_by_executor = {ctx.executor.uuid: [pod]} if deleting else {}
+    ctx.state.rented_data.cleanup_pending_by_executor = {ctx.executor.uuid: [{**pod, "container_id": recorded_id}]}
+    ctx.state.specs["docker"] = {"containers": [{"name": other, "container_id": "c-gone" if other == "pod_gone" else "c"}]}
 
     result = await TenantEnforcementCheck().run(ctx)
 

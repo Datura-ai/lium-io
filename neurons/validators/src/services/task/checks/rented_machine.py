@@ -125,6 +125,21 @@ def _pod_exec_host_bound(deadline: float | None) -> int:
     return min(POD_KEYS_READ_TIMEOUT_SECONDS, int(left))
 
 
+def _deleting_containers(ctx: Context, deleting_pods: list[dict[str, str]]) -> list[str]:
+    """The scanned containers of the node's pods being deleted, by recorded id."""
+    if not deleting_pods:
+        return []
+    pod_ids = {pod.get("pod_id") for pod in deleting_pods}
+    scraped = _scraped_container_ids(ctx)
+    return [
+        entry["container_name"]
+        for entry in ctx.state.rented_data.cleanup_pending_by_executor.get(ctx.executor.uuid, [])
+        if entry["pod_id"] in pod_ids
+        and entry["container_id"]
+        and scraped.get(entry["container_name"]) == entry["container_id"]
+    ]
+
+
 def _scraped_container_ids(ctx: Context) -> dict[str, str]:
     return {
         str(entry.get("name") or ""): str(entry.get("container_id") or "")
@@ -673,7 +688,7 @@ class TenantEnforcementCheck:
         # a closed pod's container is still the renter's, and the GPU snapshot may predate its end; the same goes for a
         # pod whose delete is under way
         container_names = [pod.docker_container_name for pod in rented_pods]
-        container_names.extend(pod.get("container_name", "") for pod in deleting_pods)
+        container_names.extend(_deleting_containers(ctx, deleting_pods))
         container_names.extend(filler_containers)
         gpu_processes = list(ctx.state.gpu_processes)
         gpu_running_outside = _has_gpu_process_outside_container(container_names, gpu_processes)
