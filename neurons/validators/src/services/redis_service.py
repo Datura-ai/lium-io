@@ -2344,6 +2344,13 @@ class RedisService:
         )
         return lost
 
+    async def release_gpus_of_removed_node(self, miner_hotkey: str, executor_id: str) -> None:
+        """The provider removed the node: its record lets its GPUs go, so the same host added again under a new id is
+        listed by its first check instead of after GPU_HOLDER_RELEASE_SECONDS."""
+        field = _verified_job_field(miner_hotkey, executor_id)
+        if anchor_uuids(json.loads(await self.hget(VERIFIED_JOB_COUNT_KEY, field) or "{}")):
+            await self._write_record(field, lambda current: {**current, GPU_ANCHOR_KEY: ""}, holders_seen=None)
+
     async def _write_held_reset(
         self,
         field: str,

@@ -39,7 +39,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.machine_spec_publisher import MachineSpecPublisher
 from clients.miner_rest import MinerRestClient
 from services.miner_service import CYCLE_DONE, MinerService
-from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock
+from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock, gpu_anchor_holder_key
 from services.task.models import JobResult
 
 pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]
@@ -316,6 +316,41 @@ async def test_nothing_runs_before_the_first_cycle_has_started(monkeypatch, wall
     assert await harness.tick_and_settle() == 0
     harness.portal_api.get_all_executors.assert_not_awaited()
     harness.miner_service.request_job_to_miner.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("central", [True, False])
+async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(monkeypatch, wallet, central):
+    old, other, new = str(uuid4()), str(uuid4()), str(uuid4())
+    kept = _portal_executor(other, registered_seconds_ago=None)
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(old, None), kept]}, [_Neuron("miner-a")])
+    if central:
+        harness.lane.subtensor_client.hotkeys_routed_via_central_miner = frozenset({"miner-a"})
+    redis_service = harness.redis_service
+
+    async def passes(executor_id: str, gpu: str) -> bool:
+        """A passed check of the node: whether it now holds the GPU."""
+        seen = await redis_service.redis.get(gpu_anchor_holder_key(gpu))
+        verified = await redis_service.get_verified_job_info("miner-a", executor_id)
+        lost = await redis_service.set_verified_job_info(
+            "miner-a", executor_id, verified, uuids=gpu, holders_seen={gpu: seen and seen.decode()}
+        )
+        return not lost
+
+    assert await passes(old, "gpu-1") and await passes(other, "gpu-2")
+    await harness.tick_and_settle()
+    assert not await passes(new, "gpu-1")  # both ids are listed: the first one holds the GPU
+
+    harness.portal_api.get_all_executors.return_value = {"miner-a": [kept]}
+    await harness.tick_and_settle()
+    if central:
+        assert await passes(old, "gpu-1")  # a check that was running at the removal ends after it
+        await harness.tick_and_settle()
+    assert await passes(new, "gpu-1") is central  # a self-hosted miner's node can be missing without being removed
+    assert not await passes(new, "gpu-2")
+    if central:
+        await harness.tick_and_settle()
+        assert not await passes(old, "gpu-1")
 
 
 @pytest.mark.asyncio
