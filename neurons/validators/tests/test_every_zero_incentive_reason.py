@@ -24,6 +24,7 @@ from services.task.messages import (
     TenantEnforcementMessages,
 )
 from services.task.models import build_msg
+from services.task.score_calculator import _format_return
 from services.task_service import JobResult
 from tests.helpers import scoring_rates
 
@@ -366,15 +367,23 @@ def test_a_run_that_passed_every_check_gets_no_validation_failed(engine, event_r
 @pytest.mark.parametrize("engine", [RentalPriceIncentive, DefaultIncentive])
 def test_a_rented_node_zeroed_by_a_non_fatal_check_says_why(engine):
     slow = "A rented pod gets far too little network or disk throughput (network: pypi 2.1 Mbps, 10 Mbps required)"
-    result = _passed_but_zero(
-        TenantEnforcementMessages.ALREADY_RENTED.reason,
-        f"No action needed. WARNING: {slow} | A GPU is not the model the node reports",
-        is_rented=True,
+    # the calculator's own output: a rented node keeps job_score 1 while its pay score is 0
+    score, job_score, warning = _format_return(0.0, 0.0, [slow, "A GPU is not the model the node reports"], True)
+    event = build_msg(
+        event="Executor already rented",
+        reason=TenantEnforcementMessages.ALREADY_RENTED.reason,
+        severity="info",
+        impact=f"Reported rented score={job_score} (actual={score})",
+        remediation=f"No action needed.{warning}",
+    )
+    result = _idle_full_8x(
+        score=score, job_score=job_score, is_rented=True, validation_event=event, failure_reason_code=event.reason_code
     )
     incentive = engine(IncentiveConfig(), scoring_rates(), {"hk": [result]}, {}, policy=ScoringPolicy.current())
 
     incentive._pre_process_job_result("hk", result)
 
+    assert result.mining_score == 0
     assert _codes(result) == [ZeroIncentiveReason.RENTED_SCORE_ZEROED]
     reason = result.zero_incentive_reasons[0]
     assert reason.message_for_miner == (

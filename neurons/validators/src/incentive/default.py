@@ -132,23 +132,17 @@ class DefaultIncentive(BaseIncentive):
         """A result whose run stopped at a failed check earns 0; record that check's code.
 
         A run that passed every check and still scored 0 (CPU truth, an outdated image) records nothing here: it
-        names no check to fix. A rented node's halt records the score warning its event carries.
+        names no check to fix. `calculate_executor_score` records why a rented node's halt scored 0.
         """
         if result.is_successful:
             return
         reason_code: str = MinerLogLine.validation_failure_code(result)
-        has_image_reason = any(
+        if reason_code in RUN_ENDED_WITHOUT_FAILING:
+            return
+        if reason_code in (ExecutorImageMessages.OUTDATED.reason, ExecutorImageMessages.UNOFFICIAL.reason) and any(
             reason.reason == ZeroIncentiveReason.OUTDATED_EXECUTOR_IMAGE.value
             for reason in result.zero_incentive_reasons
-        )
-        if reason_code in RUN_ENDED_WITHOUT_FAILING:
-            event = result.validation_event
-            if reason_code == TenantEnforcementMessages.ALREADY_RENTED.reason and event and not has_image_reason:
-                warning = (event.remediation or "").partition("WARNING: ")[2]
-                if warning:
-                    result.record_incentive_log(MinerLogLine.no_payout_because_rented_score_zeroed(result, warning))
-            return
-        if reason_code in (ExecutorImageMessages.OUTDATED.reason, ExecutorImageMessages.UNOFFICIAL.reason) and has_image_reason:
+        ):
             # the image check failed on the image: outdated_executor_image already says so
             return
         result.record_incentive_log(MinerLogLine.no_payout_because_validation_failed(result))
@@ -209,6 +203,13 @@ class DefaultIncentive(BaseIncentive):
 
         # Early exit check - if job score is 0, return immediately
         if not job_result.score:
+            event = job_result.validation_event
+            if job_result.is_rented and event and event.reason_code == TenantEnforcementMessages.ALREADY_RENTED.reason:
+                # the rented halt reports job_score 1, so this zero never counts as a failed run: its event says why
+                warning = (event.remediation or "").partition("WARNING: ")[2]
+                if warning:
+                    line = MinerLogLine.no_payout_because_rented_score_zeroed(job_result, warning)
+                    job_result.record_incentive_log(line)
             job_result.mining_score = 0
             return job_result
 
