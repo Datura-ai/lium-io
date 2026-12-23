@@ -3256,6 +3256,26 @@ async def test_the_rented_halt_reports_the_container_of_a_sibling_pod_being_dele
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other, passed", [("pod_gone", True), ("pod_someone_else", False)])
+async def test_a_pod_being_deleted_owns_its_gpu_process(context_factory, other, passed):
+    """23 Dec: a node with six rented pods scored 0 because the scan still saw the seventh pod, whose delete was under
+    way, on its GPU."""
+    ctx = _unnamed_pod_ctx(
+        context_factory,
+        DummySSHClient(pod_running=True),
+        [{"container_name": "pod_53a68595", "pid": 1}, {"container_name": other, "pid": 2}],
+    )
+    ctx.state.rented_data.deleting_pods_by_executor = {
+        ctx.executor.uuid: [{"pod_id": "pod-gone", "container_name": "pod_gone"}]
+    }
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is passed
+    assert result.event.reason_code == (Msg.ALREADY_RENTED if passed else Msg.GPU_OUTSIDE_TENANT).reason
+
+
+@pytest.mark.asyncio
 async def test_the_rented_halt_reads_no_container_when_no_pod_is_being_deleted(context_factory):
     ssh = _DeletingSiblingSSH(pod_running=True, ssh_keys=["ssh-rsa AAA"])
     ctx = _tenant_ctx(context_factory, ssh, {"containers": [{"name": "tenant-123", "pod_id": "pod-1"}]})
