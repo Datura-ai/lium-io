@@ -326,9 +326,9 @@ class LayerSwap:
             raise Refused("no_space", "the pod's disk is full, so no container can start on it")
         if under_sysbox(info) and os.path.exists(OWNER_REPAIR_UNFINISHED):
             raise Refused("owner_repair_unfinished", retry=True)
-        if under_sysbox(info) and running(info) and os.stat(files).st_uid >= 65536:
-            # Sysbox changes the owner of every file on this host and fails at a path this long: at the stop too, and then
-            # it never starts this container again
+        if under_sysbox(info):
+            # Sysbox changes the owner of every file and fails at a path this long: at a stop, after which it never starts
+            # this container again, and at a start, so at the replacement's too
             too_long = on_host("env", "LC_ALL=C", "find", layer["upper"], "-path", "?" * PATH_MAX + "*", "-printf", "x",
                                "-quit", timeout=FILES_TIMEOUT)
             if too_long.stdout:

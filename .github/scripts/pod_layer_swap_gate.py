@@ -17,6 +17,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -414,16 +415,35 @@ def case_shifted_owners():
 
 
 def case_long_path():
-    """A path that is too long only on the host: a stop would end the pod for good."""
+    """A path that is too long only on the host: a stop would end the pod for good, and no replacement starts on it."""
     pod = Pod().up()
     pod.sh("n=$(printf 'd%.0s' $(seq 200)); d=/long; for i in $(seq 20); do d=$d/$n; done; mkdir -p $d; echo long > $d/file")
     pod.old = pod.info()["Id"]
-    s = pod.session()
-    reply = s.try_("prepare", **pod.arguments()["prepare"])
-    assert (reply["reason"], reply["retry"]) == ("path_too_long", False), reply
-    s.close()
-    assert pod.info()["Id"] == pod.old and pod.info()["State"]["Running"]
+
+    def refused(runs):
+        s = pod.session()
+        reply = s.try_("prepare", **pod.arguments()["prepare"])
+        assert (reply["reason"], reply["retry"]) == ("path_too_long", False), reply
+        s.close()
+        assert pod.info()["Id"] == pod.old and pod.info()["State"]["Running"] == runs
+
+    refused(runs=True)
     pod.sh("rm -r /long")  # what the renter can do
+
+    # the same path in the layer of a stopped pod
+    docker("stop", "-t", "2", pod.name)
+    time.sleep(5)
+    layer = swap.layer_of(pod.info())
+    top = Path(layer["dir"], os.path.basename(layer["upper"]))
+    folder = os.open(top, os.O_PATH)
+    for name in ("long", *["d" * 200] * 20):
+        os.mkdir(name, dir_fd=folder)
+        inner = os.open(name, os.O_PATH, dir_fd=folder)
+        os.close(folder)
+        folder = inner
+    os.close(folder)
+    refused(runs=False)
+    shutil.rmtree(top / "long")
     pod.recreate()
     pod.check()
     pod.delete()
