@@ -33,6 +33,7 @@ Safety invariants, each pinned by a test:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -1009,9 +1010,11 @@ async def reset_pod_gpus(
     stop_receipt: ResetStopReceipt | None = None,
     before_stop: Callable[[list[str]], Awaitable[None]] | None = None,
     save_progress: Callable[[GpuResetReport], Awaitable[None]] | None = None,
+    connect: Callable[[], contextlib.AbstractAsyncContextManager[SSHCommandRunner]] | None = None,
 ) -> GpuResetReport:
     """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
-    started once it ends (False once anything else waits on the pod, such as its delete)."""
+    started once it ends (False once anything else waits on the pod, such as its delete).
+    connect: a session of its own for the wait for the container's exit, as the reset's may be the one that dropped."""
 
     async def precheck() -> _Plan:
         return await _precheck(
@@ -1267,10 +1270,13 @@ async def reset_pod_gpus(
             # start that fails for any other reason gets one more try after the same wait.
             for attempt in range(2):
                 try:
+                    settled = True
                     if stop_failed or attempt:
-                        await _wait_exited(runner, container_name)
+                        settled = await _wait_exited(connect or (lambda: contextlib.nullcontext(runner)), container_name)
                     await start_container()
-                    report.container_restarted = True
+                    # a stop whose session dropped may still be running: docker accepts the start of a container that
+                    # exits seconds later, so without an answer from the wait the restart is not known
+                    report.container_restarted = settled or not (stop_failed and stopped.exit_code < 0)
                     break
                 except Exception as exc:
                     if attempt:
@@ -1296,16 +1302,21 @@ async def reset_pod_gpus(
     return report
 
 
-async def _wait_exited(runner: SSHCommandRunner, container_name: str) -> None:
-    """Until the container has exited, at most EXIT_WAIT_SECONDS (`docker wait` answers at once for a stopped one)."""
+async def _wait_exited(
+    connect: Callable[[], contextlib.AbstractAsyncContextManager[SSHCommandRunner]], container_name: str
+) -> bool:
+    """Until the container has exited, at most EXIT_WAIT_SECONDS (`docker wait` answers at once for a stopped one).
+    True when the host answered: it exited, or it still runs after the whole wait (124), longer than any stop takes."""
     try:
-        await _run(
-            runner,
-            f"timeout {EXIT_WAIT_SECONDS} {DOCKER} wait {shlex.quote(container_name)}",
-            timeout=EXIT_WAIT_SECONDS + 30,
-        )
+        async with connect() as runner:
+            waited = await _run(
+                runner,
+                f"timeout {EXIT_WAIT_SECONDS} {DOCKER} wait {shlex.quote(container_name)}",
+                timeout=EXIT_WAIT_SECONDS + 30,
+            )
+        return waited.exit_code in (0, 124)
     except Exception:  # best effort: the start runs over its own session either way
-        pass
+        return False
 
 
 def run_steps_pattern(container_name: str, gpu_uuids: list[str]) -> str:

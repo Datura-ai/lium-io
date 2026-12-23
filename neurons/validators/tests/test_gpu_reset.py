@@ -5,6 +5,7 @@ DeviceRequests and the backend's GPUs, `nvidia-smi -r` never runs without `-i`, 
 inside the pod, and a stopped container is always started again.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -1954,6 +1955,33 @@ async def test_a_stop_without_an_exit_event_waits_for_the_exit_then_starts():
     report, start = await _reset(host)
     assert not report.ok and report.container_restarted
     assert _waited(host)
+    start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wait_exit, restarted",
+    [(0, True), (124, True), (-1, False), (None, False)],  # exited, still up after the whole wait, dropped, no session
+)
+async def test_a_restart_counts_only_when_the_container_runs(wait_exit, restarted):
+    # the stop's session drops while docker may still be stopping: a start is then accepted and undone seconds later
+    commands = []
+
+    class Fresh:
+        async def run(self, cmd, **_):
+            commands.append(cmd)
+            return make_command_result(wait_exit == 0, exit_code=wait_exit)
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        if wait_exit is None:
+            raise RuntimeError("no session")
+        yield Fresh()
+
+    host = FakeHost(stop_exit=-1)
+    report, start = await _reset(host, connect=connect)
+    assert not report.ok and report.container_restarted is restarted
+    assert not _waited(host) and len(commands) == (wait_exit is not None)
     start.assert_awaited_once()
 
 

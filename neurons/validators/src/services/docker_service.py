@@ -18407,6 +18407,14 @@ class DockerService:
                 payload.container_name, payload.pod_id, payload.request_id, payload.command_id
             ) if payload.answer_until_receipt and payload.command_id else None
 
+            @contextlib.asynccontextmanager
+            async def connect():
+                async with _connect_own_ssh(
+                    executor_info, asyncssh.import_private_key(private_key), known_hosts_policy,
+                    connect_timeout=POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS,
+                ) as fresh:
+                    yield SSHCommandRunner(fresh, max_retries=0)
+
             async def confirm_reset_stop() -> bool:
                 assert receipt is not None
                 # Even an empty outcome list records a confirmed stop of this command.
@@ -18422,11 +18430,8 @@ class DockerService:
                     return await receipt.confirmed(runner)
                 except Exception:
                     # A long reset can outlive the original SSH session. Retry only the read.
-                    async with _connect_own_ssh(
-                        executor_info, asyncssh.import_private_key(private_key), known_hosts_policy,
-                        connect_timeout=POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS,
-                    ) as fresh:
-                        return await receipt.confirmed(SSHCommandRunner(fresh, max_retries=0))
+                    async with connect() as fresh:
+                        return await receipt.confirmed(fresh)
 
             async def start_container() -> None:
                 try:
@@ -18457,6 +18462,7 @@ class DockerService:
             return await reset_pod_gpus(
                 runner,
                 stop_receipt=receipt,
+                connect=connect,
                 before_stop=before_stop,
                 save_progress=save_progress if payload.answer_until_receipt and payload.command_id else None,
                 container_name=payload.container_name,
