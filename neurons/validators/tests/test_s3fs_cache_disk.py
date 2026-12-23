@@ -34,20 +34,25 @@ def test_the_plugin_uses_a_cache_only_on_its_own_disk(tmp_path, mounted):
     assert args == [*cache, "/mnt/x", "-o", "allow_other,bucket=b"]
 
 
-def _run_host_script(tmp_path, *, free_gb) -> tuple[str, str]:
+def _run_host_script(tmp_path, *, free_gb, node_has_cryptsetup=True) -> tuple[str, str]:
     rootfs = tmp_path / "plugins" / "abcdef0123456789" / "rootfs"
     (rootfs / "usr/local/bin").mkdir(parents=True)
     (rootfs / "usr/local/bin/s3fs").touch(0o755)
+    loader = rootfs / "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    loader.parent.mkdir(parents=True)
+    loader.write_text(f'#!/bin/sh\necho "loader $*" >> "{tmp_path}/calls"\n')
+    loader.chmod(0o755)
     env = _stubs(
         tmp_path,
         mountpoint="exit 1",
         df=f"echo header; echo disk 0 0 {free_gb * 1024**2}",
         fallocate=': > "$3"',
         losetup="echo /dev/loop7",
-        cryptsetup="",
         mkfs_ext4="exit 1",
         umount="",
+        **({"cryptsetup": ""} if node_has_cryptsetup else {}),
     )
+    env["PATH"] = f"{tmp_path}/bin:/usr/bin:/bin"  # not /usr/sbin, where this machine's own cryptsetup is
     out = subprocess.run(
         ["sh", "-c", s3fs_cache_disk._HOST_SCRIPT, "sh", str(tmp_path), "abcdef0123456789"],
         env=env, capture_output=True, text=True, check=True,
@@ -61,6 +66,15 @@ def test_a_failed_step_releases_the_disk(tmp_path):
 
     assert result == "s3fs_cache_skipped mkfs"
     assert calls.endswith("cryptsetup close lium-s3fs-abcdef012345\nlosetup -d /dev/loop7\n")
+
+
+def test_a_node_without_cryptsetup_runs_the_copy_in_the_plugin(tmp_path):
+    result, calls = _run_host_script(tmp_path, free_gb=100, node_has_cryptsetup=False)
+
+    rootfs = tmp_path / "plugins/abcdef0123456789/rootfs"
+    plugin_cryptsetup = f"loader --library-path {rootfs}/usr/lib/x86_64-linux-gnu {rootfs}/usr/sbin/cryptsetup"
+    assert f"{plugin_cryptsetup} -q open --type plain" in calls
+    assert result == "s3fs_cache_skipped mkfs"  # the stubbed next step, so the disk was opened
 
 
 def test_a_node_short_of_space_gets_no_disk(tmp_path):
