@@ -3240,13 +3240,22 @@ class _KeepLayerSwap(_EditSwap):
                 raise
             await self.layer.open()  # a new helper's first step is the undo
 
+    async def _is_there(self, container: str) -> bool:
+        found = await self._run(f"/usr/bin/docker inspect -f '{{{{.Id}}}}' {shlex.quote(container)}")
+        return found.exit_status == 0 and (found.stdout or "").strip() == container
+
     async def commit(self) -> None:
         """The replacement is the pod from here on; the old container goes."""
         try:
             left = (await self.layer.ask("commit")).get("left")
         except LayerNotKept as exc:
             # the answer was lost: a new helper finishes a commit it finds, and undoes the swap otherwise
-            if exc.reason != "connection_lost" or await self.layer.open() != self.replacement_id:
+            if exc.reason != "connection_lost":
+                raise
+            pod = await self.layer.open()
+            if pod is None and await self._is_there(self.replacement_id):
+                pod = self.replacement_id  # the first helper had finished the commit; an undo removes the replacement
+            if pod != self.replacement_id:
                 raise
             left = None
         if left:

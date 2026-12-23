@@ -98,11 +98,17 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", **payload):
+    async def go(helper, after_undo="running", on_node="", **payload):
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
         payload = _payload(**{**defaults, **payload})
         ssh = _ssh_recording(after_undo=after_undo)
+        answer = ssh.run.side_effect
+        ssh.run.side_effect = lambda cmd, *args, **kwargs: (
+            _ssh_result(stdout=on_node, exit_status=0 if on_node else 1)
+            if cmd == f"/usr/bin/docker inspect -f '{{{{.Id}}}}' {NEW}"
+            else answer(cmd, *args, **kwargs)
+        )
         run_with_retries = svc._run_rental_docker_create_with_port_retry
         _patch_happy(svc, monkeypatch, ssh)
         monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", run_with_retries)
@@ -233,11 +239,14 @@ async def test_a_taken_port_is_tried_again_from_the_pod_as_it_was(recreate, monk
     assert helper.asked == [*SWAP, "undo", *SWAP, "commit"]
 
 
-@pytest.mark.parametrize("recovered, created", [(NEW, True), (OLD, False)])
+# with no journal left the first helper had finished: the commit if the replacement is there, a delete otherwise
+@pytest.mark.parametrize(
+    "recovered, on_node, created", [(NEW, NEW, True), (OLD, "", False), (None, NEW, True), (None, "", False)]
+)
 @pytest.mark.asyncio
-async def test_a_lost_answer_to_the_commit_is_settled_by_the_next_helper(recreate, recovered, created):
+async def test_a_lost_answer_to_the_commit_is_settled_by_the_next_helper(recreate, recovered, on_node, created):
     helper = Helper(answers={"commit": [None], "recover": [None, recovered]})
-    done = await recreate(helper)
+    done = await recreate(helper, on_node=on_node)
 
     assert isinstance(done.result, ContainerCreated) == created
     assert (f"start {done.pod}" in helper.events) != created
