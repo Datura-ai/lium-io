@@ -462,7 +462,7 @@ class ContainerRunSpec:
     shm_size: str | None = None
     # json-file log options (max-size, max-file); empty keeps the daemon's log driver
     log_opts: dict[str, str] = field(default_factory=dict)
-    entrypoint: str | None = None
+    entrypoint: str | tuple[str, ...] | None = None
     # --init: docker-init as PID 1, reaping orphaned processes
     init: bool = False
     # None keeps the daemon's default bridge (the CVM quote broker talks over unix sockets only)
