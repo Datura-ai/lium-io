@@ -9073,7 +9073,8 @@ class DockerService:
             )
             logger.warning(
                 _m(
-                    "Pod had no /dev/fuse, put it back",
+                    "Pod had no /dev/fuse, "
+                    + ("put it back" if put.exit_status == 0 else "could not put it back"),
                     extra=get_extra_info({
                         **log_extra,
                         "container_name": container_name,

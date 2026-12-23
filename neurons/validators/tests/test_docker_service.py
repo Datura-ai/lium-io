@@ -10639,8 +10639,9 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
     ids=["device_put_back", "host_has_none", "other_failure"],
 )
 async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
-    docker_service, mount_error, put_exit, commands_run, raised
+    docker_service, caplog, mount_error, put_exit, commands_run, raised
 ):
+    caplog.set_level(logging.WARNING, logger="services.docker_service")
     commands = []
 
     async def host(cmd, *args, **kwargs):
@@ -10670,6 +10671,9 @@ async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
         )
 
     assert commands == commands_run
+    fuse_logs = [str(record.msg) for record in caplog.records if "/dev/fuse" in str(record.msg)]
+    outcome = "could not put it back" if put_exit else "put it back"
+    assert fuse_logs == [f"Pod had no /dev/fuse, {outcome}"] * ("put" in commands_run)
 
 
 @pytest.mark.asyncio
