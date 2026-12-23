@@ -22,8 +22,9 @@ import time
 import uuid
 from pathlib import Path
 
-PROGRAM = next(p for p in (Path(__file__).with_name("pod_layer_swap.py"),
-                           Path(__file__).resolve().parents[2] / "neurons/validators/src/miner_jobs/pod_layer_swap.py") if p.exists())
+HERE = Path(__file__).resolve().parent
+PROGRAM = next(p for p in (HERE / "pod_layer_swap.py", HERE / "../../neurons/validators/src/miner_jobs/pod_layer_swap.py")
+               if p.exists())
 spec = importlib.util.spec_from_file_location("pod_layer_swap", PROGRAM)
 swap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(swap)
