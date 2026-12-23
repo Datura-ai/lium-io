@@ -2,11 +2,14 @@ name: pod-layer-swap
 
 # DAH-8672: a recreated pod keeps its files because its layer directory changes places with the new container's. This
 # runs that program on real machines (one KVM guest per job): both storage drivers, with and without disk limits, the
-# oldest and the newest Docker of the fleet, the validator killed and the power cut at every step.
+# oldest and the newest Docker of the fleet, the validator killed and the power cut at every step. The validator job runs
+# the whole recreate with the e2e stack's validator (e2e/tests/recreate).
 on:
   pull_request:
     paths:
       - 'neurons/validators/src/miner_jobs/pod_layer_swap.py'
+      - 'neurons/validators/src/services/pod_layer_keep.py'
+      - 'e2e/tests/recreate/**'
       - '.github/scripts/pod_layer_swap_*'
       - '.github/workflows/pod-layer-swap.yml'
   workflow_dispatch:
@@ -34,3 +37,23 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get -qq update && sudo apt-get -qq install -y qemu-system-x86 qemu-utils cloud-image-utils
       - run: .github/scripts/pod_layer_swap_vm.sh ${{ matrix.system }} ${{ matrix.store }} ${{ matrix.part }}
+
+  validator:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ['noble 29.10.2 xfs', 'jammy 26.1.0 containerd']
+        cases:  # the last one runs whatever the others do not name
+          - 'node_check or two_recreates'
+          - 'next_recreate or late_delete'
+          - 'then_a_delete or rental_ended'
+          - 'not (node_check or two_recreates or next_recreate or late_delete or then_a_delete or rental_ended)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - run: sudo apt-get -qq update && sudo apt-get -qq install -y qemu-system-x86 qemu-utils cloud-image-utils
+      - run: .github/scripts/pod_layer_swap_vm.sh ${{ matrix.machine }} validator '${{ matrix.cases }}'
