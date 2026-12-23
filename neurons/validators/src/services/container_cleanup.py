@@ -104,8 +104,9 @@ FILLER_WORKLOADS: dict[str, FillerWorkload] = {
     "daturaai/dolphin": FillerWorkload("DPHN", ("dolphinpod", "sonar", "vllm", MULTIPROCESSING_CHILD)),
     # the first Dolphin image, no longer started: no GPU process of a Lium workload runs in it
     "daturaai/dlph": FillerWorkload("DPHN", ()),
-    # small and has no cache volume, so a reclaim gains nothing from removing it
-    "daturaai/pearl-miner": FillerWorkload("PEARL", ("peakminer",), image_removed_when_idle=False),
+    # small and has no cache volume, so a reclaim gains nothing from removing it; its arm64 variant mines with
+    # KRig, as PeakMiner ships no arm64 build (DAH-7509)
+    "daturaai/pearl-miner": FillerWorkload("PEARL", ("peakminer", "krig-miner"), image_removed_when_idle=False),
 }
 
 # The images of the fillers whose caches the reclaims below give back (Engy's alone is ~32 GB). No
@@ -431,10 +432,9 @@ class ContainerCleanup:
         ssh_client,
         rented_data: Optional[RentedExecutorsResponse],
         executor_uuid: str,
-        on_before_remove: Callable[[str], Awaitable[None]] | None = None,
         lium_workload_ended: Callable[[str], Awaitable[bool]] | None = None,
         reserve_removal: Callable[[str], bool] | None = None,
-        on_removed: Callable[[str], None] | None = None,
+        on_removed: Callable[[str], Awaitable[None]] | None = None,
         lium_pod_inactive: Callable[[str], Awaitable[bool]] | None = None,
         lium_pod_elsewhere: Callable[[str], bool] | None = None,
     ) -> tuple[int, list[str], list[str]]:
@@ -447,19 +447,15 @@ class ContainerCleanup:
         A pod_ container, labelled or not, goes only on that confirmation: a rented list that leaves
         out a live pod must not cost the renter its container. A labelled one whose volume the list
         retains goes, keeping the volume, once ``lium_pod_inactive(container_name)`` confirms the
-        backend no longer counts its rental live (no callback: never): that list also names stopped
+        backend allows cleanup with the volume kept (no callback: never): that list also names stopped
         pods whose rental is still open. A labelled one whose record ``lium_pod_elsewhere(container_name)``
         places on another node goes on the fixed rule (reserve_removal): a rent-retry move keeps the pod
         id, so the copy left here would otherwise stay for good.
 
-        ``on_before_remove(container_name)`` is awaited right before each removal (DAH-3338: the
-        check queues the reap for the backend first, so a crash between the removal and the report
-        does not lose it). It must not raise; an error inside it is the caller's to swallow.
-
         ``reserve_removal(container_name)`` is asked before removing a labelled filler_ container
         past the grace; False defers it to a later cycle (the caller's per-cycle lookup budget is spent).
 
-        ``on_removed(container_name)`` is called right after each successful removal, so a caller that
+        ``on_removed(container_name)`` is awaited right after each successful removal, so a caller that
         times out mid-sweep still knows what is gone.
 
         Returns:
@@ -559,8 +555,6 @@ class ContainerCleanup:
                         )
                         continue
 
-                    if on_before_remove is not None:
-                        await on_before_remove(stripped_name)
                     if await self._remove_container(
                         ssh_client, stripped_name, on_removed, keep_volume=keep_volume
                     ):
@@ -1115,7 +1109,7 @@ class ContainerCleanup:
         self,
         ssh_client,
         container_name: str,
-        on_removed: Callable[[str], None] | None = None,
+        on_removed: Callable[[str], Awaitable[None]] | None = None,
         keep_volume: bool = False,
     ) -> bool:
         """Remove a container and its associated resources.
@@ -1168,7 +1162,7 @@ class ContainerCleanup:
 
         # before the volume step: a hang there must not keep the gone container's GPU processes judged
         if on_removed is not None:
-            on_removed(container_name)
+            await on_removed(container_name)
         # A create names both the container and its volume after payload.pod_id (the pod id or the
         # filler run id), so `volume_<id>` is this container's own volume and no one else's.
         for prefix in (POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX):

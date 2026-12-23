@@ -17,11 +17,13 @@ from services.nvidia_devices import read_kernel_gpu_view
 from core.config import settings
 from core.utils import _m, get_extra_info
 
+from ..check_schedule import node_key
 from ..messages import MachineSpecMessages as Msg
 from ..messages import MessageTemplate, render_message
 from ..models import ValidationEvent
-from ..pipeline import CheckResult, Context
+from ..pipeline import CheckResult, Context, ContextState
 from .banned_provider import KernelGpuViews, kernel_gpu_view_with_source
+from .gpu_fingerprint import split_uuids
 from .gpu_loss_hold import GpuLossHoldCheck
 from .gpu_identity import (
     PARTIAL_READ_REASONS,
@@ -30,6 +32,7 @@ from .gpu_identity import (
     event_fields,
     log_gpu_identity,
 )
+from .port_connectivity import PortConnectivityCheck
 from .rented_gpu_drop import RentedGpuDropCheck, missing_gpus_under_reset
 
 logger = logging.getLogger(__name__)
@@ -83,8 +86,16 @@ def _deobfuscate(spec: dict[str, Any], obfuscation_keys: dict[str, str] | None) 
     return _update_keys(first_pass, ORIGINAL_KEYS)
 
 
+# Spec keys only the validator's own kernel read writes (BannedProviderCheck, the GPU loss hold): the executor's
+# document never supplies them, so a read that fails or is skipped sends no kernel list instead of the host's.
+VALIDATOR_KERNEL_KEYS = ("kernel_gpu_uuids", "kernel_gpu_uuids_last_seen")
+
+
 def _normalize_liumd_document(raw: dict[str, Any]) -> dict[str, Any]:
-    return _update_keys(_deobfuscate(raw, None), ORIGINAL_KEYS)
+    specs = _update_keys(_deobfuscate(raw, None), ORIGINAL_KEYS)
+    for key in VALIDATOR_KERNEL_KEYS:
+        specs.pop(key, None)
+    return specs
 
 
 def normalize_liumd_specs(raw: dict[str, Any]) -> dict[str, Any]:
@@ -565,11 +576,31 @@ class MachineSpecScrapeCheck:
                 host_all_kernel_gpu_uuids=kernel_views.host_all_uuids,
             )
         updated_state = replace(ctx.state, **state_updates)
+        self._remember_node(ctx, updated_state)
         return CheckResult(
             passed=True,
             event=event,
             updates={"state": updated_state, "default_extra": {**ctx.default_extra, **extra_info}},
         )
+
+    @staticmethod
+    def _remember_node(ctx: Context, scraped: ContextState) -> None:
+        # what the saved measurements of the scheduled checks depend on; a failure here only makes those run live
+        node = node_key(ctx.miner_hotkey, ctx.executor.uuid)
+        try:
+            ctx.services.node_states.remember(
+                node,
+                # a card may be read twice or in another order: that is no change of cards
+                gpu_uuids=",".join(split_uuids(scraped.gpu_uuids or "")),
+                port_setup=PortConnectivityCheck.port_setup_fingerprint(ctx),
+                boot_id=str(scraped.specs.get("boot_id") or ""),
+            )
+        except Exception as exc:
+            ctx.services.node_states.forget(node)
+            logger.error(
+                _m("Node state not remembered", extra=get_extra_info({**ctx.default_extra, "error": repr(exc)[:300]})),
+                exc_info=True,
+            )
 
     @staticmethod
     def _fail_liumd(

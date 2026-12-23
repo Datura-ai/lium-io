@@ -131,6 +131,15 @@ def test_rented_pod_resources_flag_zeroes_a_rented_score():
     assert "below its deployed CPUs" in warning
 
 
+def test_rented_pod_host_ram_names_the_memory_not_the_cpus():
+    # F-2120: the portal matches this prefix to RENTED_POD_HOST_RAM_TAKEN
+    ctx = _ctx(500.0).model_copy(update={"rented_pod_resources_passed": False, "rented_pod_host_ram_taken": True})
+    actual_score, _, warning = calculate_scores(ctx, rented=True)
+    assert actual_score == 0.0
+    assert "Host memory outside Lium containers exceeds what the rented pods' limits leave" in warning
+    assert "deployed CPUs" not in warning
+
+
 def test_spec_floor_flag_zeroes_a_rented_score():
     """SpecFloorCheck is non-fatal under a live rental: only this flag zeroes it."""
     ctx = _ctx(500.0).model_copy(update={"spec_floor_passed": False})

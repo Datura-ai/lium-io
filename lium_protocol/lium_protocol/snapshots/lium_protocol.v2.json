@@ -1139,6 +1139,30 @@
           "default": null,
           "title": "Forwarded At"
         },
+        "image_layers": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Layers"
+        },
+        "image_size_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Size Bytes"
+        },
         "jupyter_url": {
           "anyOf": [
             {
@@ -2654,6 +2678,21 @@
           "title": "Job Batch Id",
           "type": "string"
         },
+        "kernel_gpu_uuids_read": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kernel Gpu Uuids Read"
+        },
         "log_status": {
           "anyOf": [
             {
@@ -3209,6 +3248,30 @@
           ],
           "default": null,
           "title": "Forwarded At"
+        },
+        "image_layers": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Layers"
+        },
+        "image_size_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Size Bytes"
         },
         "message_type": {
           "$ref": "#/$defs/ValidatorMessageType",
@@ -4752,6 +4815,18 @@
     },
     "PodContainerState": {
       "properties": {
+        "cleanup_rental_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cleanup Rental Id"
+        },
         "container_state": {
           "$ref": "#/$defs/ContainerState"
         },
@@ -5217,6 +5292,16 @@
           "title": "Active",
           "type": "boolean"
         },
+        "balance_cleanup_allowed": {
+          "default": false,
+          "title": "Balance Cleanup Allowed",
+          "type": "boolean"
+        },
+        "cleanup_allowed": {
+          "default": false,
+          "title": "Cleanup Allowed",
+          "type": "boolean"
+        },
         "executor_id": {
           "anyOf": [
             {
@@ -5293,6 +5378,19 @@
           "title": "Fleet Ok",
           "type": "boolean"
         },
+        "observed_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observed At"
+        },
         "pod_id": {
           "title": "Pod Id",
           "type": "string"
@@ -5348,6 +5446,19 @@
     "PodStatesReport": {
       "description": "DAH-3338: one chunk of the container states one cycle saw on one node, sent after that cycle's\n`ExecutorSpecRequest`. The backend writes the\nstates onto the rental rows and nothing else (no cycle row, no validation report); the write is\nidempotent. `job_batch_id` is the cycle; `chunk_index` counts from 0 up to `chunk_total - 1`.",
       "properties": {
+        "check_started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Check Started At"
+        },
         "chunk_index": {
           "minimum": 0,
           "title": "Chunk Index",
@@ -5639,6 +5750,20 @@
           },
           "title": "Banned Provider Guids",
           "type": "array"
+        },
+        "cleanup_pending_by_executor": {
+          "additionalProperties": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "title": "Cleanup Pending By Executor",
+          "type": "object"
         },
         "default_job_owner_by_executor": {
           "additionalProperties": {
@@ -7073,7 +7198,7 @@
       "$ref": "#/$defs/RentedExecutorsResponse"
     }
   },
-  "protocol_version": "2.21.0",
+  "protocol_version": "2.24.0",
   "socket_replies": {
     "RentedMachineResponse": {
       "$ref": "#/$defs/RentedMachineResponse"

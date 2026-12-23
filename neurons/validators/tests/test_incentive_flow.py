@@ -83,7 +83,8 @@ async def _run_set_weights_and_capture(
 
 
 async def _run_sync_with_jobs(
-    validator, miners, job_results_by_hotkey, *, job_batch_id="2024-01-01 00:00:00", refreshed_miners=None
+    validator, miners, job_results_by_hotkey, *, job_batch_id="2024-01-01 00:00:00", refreshed_miners=None,
+    expected_published_counts=None,
 ):
     async def request_job_side_effect(
         payload,
@@ -130,7 +131,8 @@ async def _run_sync_with_jobs(
         rows, hotkey, _ = call.args
         published[hotkey] = rows
     for hotkey, rows in job_results_by_hotkey.items():
-        assert len(published[hotkey]) == len(rows)
+        expected = len(rows) if expected_published_counts is None else expected_published_counts[hotkey]
+        assert len(published[hotkey]) == expected
     return published
 
 

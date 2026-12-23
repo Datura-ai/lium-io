@@ -93,9 +93,8 @@ def _signs_in(validator: str) -> bool:
 
 
 async def _nodes(engine, validator: str) -> set[str]:
-    service = ExecutorService.__new__(ExecutorService)
     with Session(engine) as session:
-        service.executor_dao = ExecutorDao(session=session)
+        service = ExecutorService(ExecutorDao(session=session), ssh_service=None)
         return {e.address for e in await service.get_executors_for_validator(validator, "miner")}
 
 
@@ -260,3 +259,24 @@ async def test_a_staging_build_follows_only_its_own_owner_key_and_never_reads_th
     assert trust.offer(_signed(owner, new_validator, 2)) is False
     assert await trust.refresh_owner() is False and trust.owner == staging.ss58_address
     assert trust.offer(_signed(staging, new_validator, 2)) is True
+
+
+@pytest.mark.asyncio
+async def test_a_release_build_ignores_another_owner_in_kept_state(
+    tmp_path, monkeypatch, engine, owner, old_validator, new_validator
+):
+    other_owner = Keypair.create_from_uri("//MinerTrustOtherOwner")
+    read_owner = AsyncMock()
+    monkeypatch.setattr(trust_service, "read_subnet_owner_coldkey", read_owner)
+    with Session(engine) as session:
+        session.add(ValidatorTrustMessage(revision=1, signer=owner.ss58_address, **_signed(owner, old_validator, 1)._asdict()))
+        session.add(ValidatorTrustMessage(revision=2, signer=other_owner.ss58_address, **_signed(other_owner, new_validator, 2)._asdict()))
+        session.commit()
+    trust = ValidatorTrust(engine=engine, image_message=tmp_path / "absent.json", read_chain=False)
+    trust.load()
+    assert trust.owner == owner.ss58_address and trust.held.validator == old_validator.ss58_address
+    assert await trust.refresh_owner() is False
+    read_owner.assert_not_called()
+    assert trust.offer(_signed(other_owner, new_validator, 3)) is False
+    assert trust.offer(_signed(owner, new_validator, 2)) is True
+    assert trust.held.validator == new_validator.ss58_address and trust.held.revision == 2

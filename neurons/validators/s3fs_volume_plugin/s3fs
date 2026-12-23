@@ -1,0 +1,9 @@
+#!/bin/sh
+# First in PATH, so the driver runs this instead of /usr/bin/s3fs (DAH-7320). With a cache dir a lookup never waits
+# behind an upload. The cache goes only to the fixed-size disk the validator mounts here (services/s3fs_cache_disk.py):
+# after a Docker restart that disk is gone, and a cache would fill the node's own disk, so s3fs then runs without one.
+CACHE=/var/cache/s3fs
+if mountpoint -q "$CACHE"; then
+    set -- -o "use_cache=$CACHE,del_cache,ensure_diskfree=1024" "$@"
+fi
+exec /usr/bin/s3fs "$@"

@@ -60,6 +60,7 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import GpuLossHoldMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
+from .gpu_attestation_identity import new_cards_withheld
 from .gpu_fingerprint import full_set_changed, split_uuids
 from .post_rental_gpu_recheck import SOURCE_GPU_LOSS_HOLD, RecheckMarker, record_marker
 from .rented_gpu_drop import (
@@ -278,8 +279,6 @@ class GpuLossHoldCheck:
             if stranded is not None:
                 # only for the reset decision below: renter pod ids stay out of the event
                 affected = stranded.pop("affected_pod_ids", [])
-                if mark is not None and replaced_all:
-                    await self._forget(ctx, key)
                 await self._recheck_soon(ctx)
                 if not stranded["missing_uuids"]:
                     # no container read names an old GPU: no verdict on the pod, not a GPU loss. Fatal all the same,
@@ -288,8 +287,32 @@ class GpuLossHoldCheck:
                         Msg.POD_UNREAD, ctx=ctx, check_id=self.check_id, what={"faults": ["pod_unread"], **stranded}
                     )
                     return _with_pod_states(CheckResult(passed=False, event=event, fatal=True), ctx, pod_states)
+                fault = await new_cards_withheld(ctx)
+                if not fault:
+                    ctx = await _with_kernel_gpu_uuids(ctx)
+                    # the move is published on this clearance: re-confirmed after the bounded read, right before it goes
+                    fault = await new_cards_withheld(ctx)
+                if fault:
+                    # the backend moves a pod onto the scraped cards on pod_gpus_gone: not onto cards the identity
+                    # check refuses or could not judge. Fatal, nothing re-anchors; judged again next cycle, nothing kept.
+                    logger.warning("%s: new GPUs not accepted, pod not moved onto them", fault, extra=ctx.default_extra)
+                    event = render_message(
+                        Msg.CARDS_WITHHELD,
+                        ctx=ctx,
+                        check_id=self.check_id,
+                        what={"faults": [fault], **stranded},
+                    )
+                    # the run ends on the withheld reason, a partial report: the stored restrictions this run never
+                    # rechecked stay (the backend prorates it as a GPU loss). The pod's lost cards ride along as
+                    # GPU_LOST; its fault is not pod_gpus_gone, so it moves no pod onto the withheld cards
+                    stamp = now.isoformat()
+                    loss = self._lost(ctx, DropMark(True, stamp, stamp), {"faults": [fault], **stranded}, fatal=True)
+                    result = CheckResult(passed=False, event=event, fatal=True, extra_events=[loss.event])
+                    return _with_pod_states(result, ctx, pod_states)
+                # the hold ends only once the new set cleared the identity check: an unread or refused set keeps it
+                if mark is not None and replaced_all:
+                    await self._forget(ctx, key)
                 stamp = now.isoformat()
-                ctx = await _with_kernel_gpu_uuids(ctx)
                 # fatal: the cycle scores 0 (no passing report for a pod with no GPU) and nothing re-anchors yet
                 lost = self._lost(
                     ctx,
@@ -333,6 +356,13 @@ class GpuLossHoldCheck:
             # a weak sighting the next cycle did not confirm, a hold for a changed set (no fault), or a hold an
             # earlier dropout left on a node now back with a full set of other cards: it re-anchors and lists.
             # A partial swap goes on below: its remaining old cards still owe the load test.
+            dropout = mark.is_held and not mark.replaced
+            # a dropout hold ends only once the full other set cleared the identity check: a refused or unread set
+            # keeps it, so returning cards still owe the load test, and reports GPU_LOST so the node stays unlisted
+            fault = await new_cards_withheld(ctx) if dropout else None
+            if fault:
+                await self._save(ctx, key, mark, GPU_LOSS_MARK_TTL_SECONDS)
+                return self._lost(ctx, mark, {"faults": [fault]}, fatal=False)
             await self._forget(ctx, key)
             return CheckResult(
                 passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id)

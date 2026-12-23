@@ -29,15 +29,18 @@ from ..messages import render_message, rented_throughput_remediation
 from ..pipeline import CheckResult, Context
 from ..runner import SSHCommandResult
 from .container_download_speed import (
-    _DOWNLOAD_SCRIPT,
-    _FETCH_SCRIPT,
     _TIMEOUT_EXITS,
     _UPLOAD_NAMES,
+    FETCH_TIMEOUT_SECONDS,
+    PATH_BEGIN,
     UPLOAD_HTTP_ERROR_READINGS_HELD,
     ContainerDownloadSpeedCheck,
     _is_slow,
     download_speed_command,
+    network_script,
     parse_download_speed,
+    parse_path,
+    path_seconds,
 )
 from .rented_gpu_drop import POD_STATUS_RUNNING
 from .task_time import task_seconds_left
@@ -47,7 +50,8 @@ logger = logging.getLogger(__name__)
 DISK_PROBE_BYTES = 256 * 1024 * 1024
 DISK_TIMEOUT_SECONDS = 60
 # the 2 s busy window, the disk-pressure reading (2 s snapshots, syncfs poll cap), the disk probe (direct, then
-# buffered), both fetches and a second container start
+# buffered), both fetches and a second container start. The record-only path read (DAH-7387) is not in it: it runs
+# only when the cycle also has path_seconds() left, so it never turns a due reading into a late skip.
 COMMAND_TIMEOUT_SECONDS = 270 + SNAPSHOT_SECONDS + SYNCFS_POLL_SECONDS
 # the upload's own fetch time; it runs only while the fleet rule is enforced, so record-only it costs no cycle time
 UPLOAD_SECONDS = 30
@@ -61,8 +65,8 @@ def _with_upload() -> bool:
     return bool(settings.CONTAINER_SPEED_FLEET_RULE_ENFORCED)
 
 
-def command_timeout_seconds() -> int:
-    return COMMAND_TIMEOUT_SECONDS + (UPLOAD_SECONDS if _with_upload() else 0)
+def command_timeout_seconds(path: bool = False) -> int:
+    return COMMAND_TIMEOUT_SECONDS + (UPLOAD_SECONDS if _with_upload() else 0) + (path_seconds() if path else 0)
 
 
 def min_task_seconds_left() -> int:
@@ -155,6 +159,10 @@ _COUNTER_SNAPSHOTS = (
     f"snap; sleep {BUSY_WINDOW_SECONDS}; snap; "
 )
 _SNAPSHOT = DOCKER_ROOT_DEVICES + _COUNTER_SNAPSHOTS
+# Passes the fetch container's output through and snaps the counters the moment its fetches are done, so the record-only
+# path read after them (pings, the long-RTT flow) stays out of the network side's interval. The snap after the container
+# still comes and is the interval's end only when the marker never printed (the container died early).
+SNAP_AT_PATH = f' | while IFS= read -r l || [ -n "$l" ]; do echo "$l"; [ "$l" = {PATH_BEGIN} ] && snap; done'
 # In the probe container, whose writable layer sits on the disk a renter's container writes to. O_DIRECT where the
 # filesystem takes it, else buffered with the fsync timed in; a timed-out write is the slow reading itself.
 _DISK_SCRIPT = (
@@ -169,7 +177,12 @@ _DISK_SCRIPT = (
 
 
 def throughput_command(
-    sysbox: bool, containers: list[str], *, read_pressure: bool = True, skip_under_pressure: bool = False
+    sysbox: bool,
+    containers: list[str],
+    *,
+    read_pressure: bool = True,
+    skip_under_pressure: bool = False,
+    path: bool = True,
 ) -> str:
     """The disk-pressure reading (read_pressure), the busy snapshot, then one probe container per side with the
     counters after each: what the renter's pods moved while that side was measured. The reading goes first so its
@@ -182,7 +195,8 @@ def throughput_command(
     probe = (
         download_speed_command(sysbox, _DISK_SCRIPT)
         + "; snap; "
-        + download_speed_command(sysbox, _FETCH_SCRIPT if _with_upload() else _DOWNLOAD_SCRIPT)
+        + download_speed_command(sysbox, network_script(upload=_with_upload(), path=path))
+        + (SNAP_AT_PATH if path else "")
         + "; snap"
     )
     if not read_pressure:
@@ -416,13 +430,15 @@ def slow_detail(state: _State) -> str:
         # each failed endpoint against its own minimum: an upload is judged by the upload one (lio#2411)
         mins = {"download": reading.get("min_mbps"), "upload": reading.get("min_upload_mbps", reading.get("min_mbps"))}
         kinds = sorted({"upload" if entry.split(" ", 1)[0] in _UPLOAD_NAMES else "download" for entry in slow})
+        # "measured" only over rates: an unfinished upload names no rate
+        said = " measured" if all(entry.endswith(" Mbps") for entry in slow) else ""
         if not slow or not all(mins[kind] for kind in kinds):
             parts.append("network")
         elif len({mins[kind] for kind in kinds}) == 1:
-            parts.append(f"network: {', '.join(slow)} measured, {mins[kinds[0]]:g} Mbps required")
+            parts.append(f"network: {', '.join(slow)}{said}, {mins[kinds[0]]:g} Mbps required")
         else:
             need = ", ".join(f"{mins[kind]:g} Mbps {kind}" for kind in kinds)
-            parts.append(f"network: {', '.join(slow)} measured, {need} required")
+            parts.append(f"network: {', '.join(slow)}{said}, {need} required")
     if state.disk_failures >= READINGS_BEFORE_VERDICT:
         mb, need = (reading.get("disk") or {}).get("mb_per_s"), reading.get("disk_min_mb_per_s")
         # a standing verdict can carry a later passing, excused or unjudged write; only a write this reading judged
@@ -562,7 +578,9 @@ class RentedThroughputCheck:
             return self._skipped(ctx, "too little cycle time left")
 
         skip_under_pressure = await self._reserve_probe_skip(ctx, key, state)
-        reading, net, disk = await self._measure_and_judge(ctx, skip_under_pressure=skip_under_pressure)
+        # DAH-7387: the record-only path read only when the cycle has its seconds too; else the reading runs without it
+        path = task_seconds_left(ctx) >= min_task_seconds_left() + path_seconds()
+        reading, net, disk = await self._measure_and_judge(ctx, skip_under_pressure=skip_under_pressure, path=path)
         if reading.pop("upload_refused", False) and net == "none":
             # DAH-6887: the upload endpoint's HTTP errors hold the network side for a bounded number of readings
             held = int(state.reading.get("upload_http_errors_in_a_row", 0)) + 1
@@ -615,7 +633,7 @@ class RentedThroughputCheck:
         return await self._save(ctx, key, reserved, timeout=budget)
 
     async def _measure_and_judge(
-        self, ctx: Context, *, skip_under_pressure: bool = False
+        self, ctx: Context, *, skip_under_pressure: bool = False, path: bool = True
     ) -> tuple[dict[str, Any], str, str]:
         """The reading and each side's verdict: "fail", "pass", "none" (no verdict) or "inconclusive"
         (a slow side that may not be the host's fault: no strike, re-probed sooner)."""
@@ -635,8 +653,9 @@ class RentedThroughputCheck:
                 ],
                 read_pressure=settings.DISK_PRESSURE_CHECK_ENABLED,
                 skip_under_pressure=skip_under_pressure,
+                path=path,
             ),
-            timeout=command_timeout_seconds(),
+            timeout=command_timeout_seconds(path),
             retryable=False,
         )
         stdout = result.stdout or ""
@@ -702,7 +721,7 @@ class RentedThroughputCheck:
             # the validator cannot reach that endpoint either, or it answered with an HTTP error: not the node's doing
             net = "none"
             upload_refused = not net_unsure and all(
-                r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in endpoints if r.mbps is None
+                r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in endpoints if r.judged_mbps is None
             )
         else:
             net = "none" if net_unsure else "pass"
@@ -721,7 +740,7 @@ class RentedThroughputCheck:
             # renter load excuses a failed endpoint only when it and the probe together reached that endpoint's floor:
             # the link carried the floor, so the shortfall is the shared link; a collapsed link with a trickle is judged
             return net_load(during) and all(
-                during[0] + (r.mbps or 0.0)
+                during[0] + (r.judged_mbps or 0.0)
                 >= (
                     settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
                     if r.endpoint in _UPLOAD_NAMES
@@ -759,11 +778,17 @@ class RentedThroughputCheck:
             "min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
             "min_upload_mbps": settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS,
             "disk_min_mb_per_s": settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S,
+            # DAH-7387: this reading's own path read; recorded only (None: the cycle had no time for it)
+            "path": parse_path(stdout) if path else None,
         }
         if net == "fail":
             # what _judge confirmed, reused: no second control request to any endpoint
             reading["net_failed"] = [
-                f"{r.endpoint} {r.mbps:.1f} Mbps" if r.mbps is not None else f"{r.endpoint} {r.error}"
+                f"{r.endpoint} {r.mbps:.1f} Mbps"
+                if r.mbps is not None
+                else f"{r.endpoint} did not finish in {FETCH_TIMEOUT_SECONDS} s"
+                if r.unfinished
+                else f"{r.endpoint} {r.error}"
                 for r in judged.failed
             ]
         if pressure is not None:

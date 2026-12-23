@@ -1,10 +1,10 @@
 """Spot-node pay and the secure floor.
 
 Spot: an idle spot node running Lium fillers is paid min(0.9 x its GPU configuration's average
-filler revenue per GPU-hour, 0.8 x its secure rate before secure cap dilution), outside the secure
+filler revenue per GPU-hour, 0.8 x the secure pay after the secure cap and the secure floor), outside the secure
 buckets, diluted above the secure cap of its GPU model and bucket in a spot pool of its own
 (DAH-5944), and a GPU model's spot nodes together at most 0.9 x what its fillers earn per hour (DAH-5128).
-Secure floor: an idle secure node's cap-diluted rate is raised to 1.0 x that average, even
+Secure floor: an idle secure node's cap-diluted rate is raised to 0.8 x that average, even
 above its listed rate. The two factors are separate constants. No cap (owner rule): spot pay and floor top-ups are paid on top of the
 burn-capped rental share, up to the whole incentive pool.
 """
@@ -44,7 +44,7 @@ ALPHA_RATE = 1.0
 MINER_POOL_RATIO = 0.5
 # the owner's factors, written out rather than imported so that a change to either constant fails here
 SPOT_FACTOR = 0.9
-FLOOR_FACTOR = 1.0
+FLOOR_FACTOR = 0.8
 SPOT_RENTAL_FACTOR = 0.5
 
 
@@ -77,6 +77,7 @@ def _node(uuid: str, **overrides) -> JobResult:
         gpu_count=8,
         collateral_deposited=True,
         sysbox_runtime=True,
+        has_lium_filler=True,
     )
     fields.update(overrides)
     return JobResult(**fields)
@@ -231,10 +232,10 @@ def test_spot_is_paid_the_filler_side_when_it_is_lower():
     _assert_pool_pays_exactly(incentive)
 
 
-def test_spot_is_paid_0p9x_default_job_earnings_and_the_secure_floor_1x():
-    # DAH-6328: Spot gets 0.9x what Default Jobs earn; the Secure floor stays at 1x
+def test_spot_is_paid_0p9x_default_job_earnings_and_the_secure_floor_0p8x():
+    # DAH-6328: Spot gets 0.9x what Default Jobs earn; DAH-8593: the Secure floor is 0.8x
     assert rental_price.FILLER_REVENUE_PAY_FACTOR == pytest.approx(0.9)
-    assert rental_price.SECURE_FILLER_REVENUE_FLOOR_FACTOR == pytest.approx(1.0)
+    assert rental_price.SECURE_FILLER_REVENUE_FLOOR_FACTOR == pytest.approx(0.8)
 
 
 def test_a_crowded_model_s_spot_nodes_together_get_0p9x_its_filler_earnings():
@@ -321,14 +322,51 @@ def test_model_earnings_add_every_usable_configuration():
 
 
 def test_spot_is_paid_the_secure_side_when_it_is_lower():
-    spot = _spot(filler_revenue_per_gpu_hour=4 * HOURLY_RATE)
+    spot = _spot(filler_revenue_per_gpu_hour=1.2 * HOURLY_RATE)
     secure = _node("secure-1")
 
     _run([spot, secure])
 
     assert spot.effective_rate == pytest.approx(rental_price.SPOT_IDLE_SECURE_RATE_SHARE * HOURLY_RATE)
     assert spot.incentive == pytest.approx(rental_price.SPOT_IDLE_SECURE_RATE_SHARE * secure.incentive)
-    assert "secure_rate = 0.8 * hourly_rate" in _messages(spot, SPOT_LINE)[0]
+    assert "secure_rate = 0.8 * secure_pay" in _messages(spot, SPOT_LINE)[0]
+    assert "max(hourly_rate * the Secure cap multiplier of the GPU model and bucket, 0.8 * " in _messages(spot, SPOT_LINE)[0]
+
+
+def test_spot_ceiling_follows_the_secure_rate_after_the_cap():
+    # DAH-8593: two 8x secure nodes in an 8-GPU bucket are paid HOURLY_RATE / 2; spot gets at most 0.8 x that
+    spot = _spot(filler_revenue_per_gpu_hour=6.0)
+    secure_nodes = _over_cap_cycle(None)
+
+    incentive = _run([spot, *secure_nodes])
+
+    assert _paid_rate(secure_nodes[0]) == pytest.approx(HOURLY_RATE * 0.5)
+    assert spot.effective_rate == pytest.approx(rental_price.SPOT_IDLE_SECURE_RATE_SHARE * HOURLY_RATE * 0.5)
+    _assert_pool_pays_exactly(incentive)
+
+
+def test_spot_ceiling_follows_the_secure_floor():
+    # the floor lifts the diluted secure rate to 0.8 x 20; spot gets at most 0.8 x that, under its own 0.9 x 20
+    spot = _spot(filler_revenue_per_gpu_hour=20.0, filler_revenue_per_gpu_hour_at_secure_sample=20.0)
+    secure_nodes = _over_cap_cycle(20.0)
+
+    incentive = _run([spot, *secure_nodes])
+
+    assert _paid_rate(secure_nodes[0]) == pytest.approx(FLOOR_FACTOR * 20.0)
+    assert spot.effective_rate == pytest.approx(rental_price.SPOT_IDLE_SECURE_RATE_SHARE * FLOOR_FACTOR * 20.0)
+    assert spot.effective_rate < _paid_rate(secure_nodes[0])
+    _assert_pool_pays_exactly(incentive)
+
+
+def test_spot_ceiling_takes_no_floor_from_a_sample_too_thin_for_a_secure_node():
+    # 2 to under 24 filler GPU-hours: a secure node gets no floor, so the spot ceiling has none either
+    spot = _spot(filler_revenue_per_gpu_hour=20.0, filler_revenue_per_gpu_hour_at_secure_sample=None)
+    secure_nodes = _over_cap_cycle(None)
+
+    _run([spot, *secure_nodes])
+
+    assert _paid_rate(secure_nodes[0]) == pytest.approx(HOURLY_RATE * 0.5)
+    assert spot.effective_rate == pytest.approx(rental_price.SPOT_IDLE_SECURE_RATE_SHARE * HOURLY_RATE * 0.5)
 
 
 def test_spot_secure_side_carries_the_nodes_own_sysbox_and_driver():
@@ -396,7 +434,7 @@ def test_spot_over_its_cap_is_diluted_and_does_not_dilute_secure_nodes():
     _assert_pool_pays_exactly(incentive)
 
 
-@pytest.mark.parametrize("filler_revenue_per_gpu_hour", [100.0, None], ids=["measured", "unmeasured"])
+@pytest.mark.parametrize("filler_revenue_per_gpu_hour", [12.0, None], ids=["measured", "unmeasured"])
 def test_four_8x_spot_nodes_over_the_cap_are_paid_the_capped_total(filler_revenue_per_gpu_hour):
     # 4 x 8 GPUs at 0.8 x the 10 $/h Secure rate is 256 $/h uncapped; the 8-GPU cap pays 8 x 8 = 64 $/h
     spots = [_spot(f"spot-{i}", filler_revenue_per_gpu_hour=filler_revenue_per_gpu_hour) for i in range(4)]
@@ -596,6 +634,16 @@ def test_the_free_remainder_of_a_partially_rented_spot_node_takes_spot_idle_pay(
     assert ZeroIncentiveReason.SPOT_NO_FILLER_REVENUE_FOR_GPU_CONFIG not in _codes(split)
 
 
+def test_a_spot_remainder_ceiling_takes_the_floor_as_a_secure_remainder_takes_it():
+    # DAH-8593: a secure remainder is paid max(its rate, 0.8 x 20), so the spot one gets at most 0.8 x that
+    split = _split_spot(filler_revenue_per_gpu_hour=20.0, filler_revenue_per_gpu_hour_at_secure_sample=20.0)
+
+    incentive = _run([split], _split_config())
+
+    [(_, free)] = incentive._spot_pay_candidates
+    assert free.effective_rate == pytest.approx(rental_price.SPOT_IDLE_SECURE_RATE_SHARE * FLOOR_FACTOR * 20.0)
+
+
 def test_a_spot_remainder_and_its_rented_part_are_each_paid_once(spot_rental_on):
     split = _split_spot()
     rates = scoring_rates({H100: 1.0}, tao_price=TAO_PRICE, alpha_rate=ALPHA_RATE, miner_pool_ratio=MINER_POOL_RATIO)
@@ -712,6 +760,18 @@ def test_floor_lifts_a_diluted_rate_after_dilution():
     _assert_pool_pays_exactly(incentive)
 
 
+def test_floor_is_0p8x_default_job_earnings_when_the_cap_cuts_the_rate_below_it():
+    # DAH-8593: 2 slots, 10 nodes: the rate is cut to 0.2 x HOURLY_RATE = 2.0; jobs earn 5.0, so the node gets 4.0
+    nodes = [_node(f"secure-{i}", filler_revenue_per_gpu_hour=5.0) for i in range(10)]
+
+    incentive = _run(nodes, _config(cap=16))
+
+    for node in nodes:
+        assert node.effective_rate == pytest.approx(HOURLY_RATE * 0.2)
+        assert _paid_rate(node) == pytest.approx(0.8 * 5.0)
+    _assert_pool_pays_exactly(incentive)
+
+
 def test_floor_lifts_above_the_listed_rate():
     incentive = _run(_over_cap_cycle(4 * HOURLY_RATE))
 
@@ -787,7 +847,21 @@ def test_a_floored_node_below_the_minimum_driver_adds_no_floor_cost():
     _assert_pool_pays_exactly(incentive)
 
 
-def test_floor_skips_the_free_remainder_of_a_partially_rented_split_node(
+def test_a_secure_node_with_no_default_job_on_it_gets_no_floor():
+    # DAH-8593: the floor pays for what the Default Job earns on the node, so a node with none keeps its rate
+    with_job, without_job = (
+        _node(f"secure-{i}", has_lium_filler=has_job, filler_revenue_per_gpu_hour=2 * HOURLY_RATE)
+        for i, has_job in enumerate((True, False))
+    )
+
+    incentive = _run([with_job, without_job])
+
+    assert with_job.floor_top_up_rate > 0
+    assert not without_job.floor_top_up_rate
+    assert incentive._unbucketed_rental_cost == pytest.approx(8 * with_job.floor_top_up_rate)
+
+
+def test_floor_lifts_the_free_remainder_of_a_partially_rented_split_node(
     monkeypatch
 ):
     config = IncentiveConfig(
@@ -811,12 +885,11 @@ def test_floor_skips_the_free_remainder_of_a_partially_rented_split_node(
     free = split.incentive_formula_inputs["unrented"]
     assert free["unrented_cap_multiplier"] == 0.25
     assert free["effective_rate"] == HOURLY_RATE * 0.25
-    # no top-up on the remainder: nothing paid from the unbucketed share, nothing in its cost
-    assert "unbucketed_share" not in free
-    assert "floor_top_up_rate" not in free
-    assert split.floor_top_up_rate is None
-    assert incentive._unbucketed_rental_cost == 0
-    assert incentive.unbucketed_share == 0
+    # DAH-8593: the 4 free GPUs are topped up from 0.25 x the rate to 0.8 x what Default Jobs earn
+    top_up = FLOOR_FACTOR * 8.0 - HOURLY_RATE * 0.25
+    assert free["floor_top_up_rate"] == pytest.approx(top_up)
+    assert incentive._unbucketed_rental_cost == pytest.approx(4 * top_up)
+    assert incentive.unbucketed_share > 0
 
 
 def test_spot_pay_and_the_floor_apply_together():
@@ -1043,6 +1116,21 @@ def test_a_price_outage_reports_no_burn_cap_reason_or_note(caplog):
         assert _logged(node, FLOOR_NOT_PAID) == []
         assert _logged(node, FLOOR_APPLIED) == []
     assert [r for r in caplog.records if "clamped to the incentive pool" in r.message] == []
+
+
+def test_usd_components_keep_their_targets_at_sixty_percent_miner_allocation():
+    nodes = [*_over_cap_cycle(8.0), _spot(filler_revenue_per_gpu_hour=2.0), _half_clamp_flex()]
+    rates = scoring_rates(tao_price=TAO_PRICE, alpha_rate=ALPHA_RATE, miner_pool_ratio=0.60)
+    incentive = RentalPriceIncentive(_config(), rates, {"hk": nodes}, {}, policy=ScoringPolicy.current())
+
+    incentive.calculate_mining_scores(observe_portions=cycle_monitor())
+
+    for node in nodes:
+        assert node.incentive_formula_inputs["fixed_ratio"] == pytest.approx(0.60)
+        paid_usd = node.incentive * TEMPO * TAO_PRICE * ALPHA_RATE * 0.60
+        assert paid_usd == pytest.approx(_paid_rate(node) * node.gpu_count * TEMPO * SECONDS_PER_BLOCK / 3600)
+    assert nodes[0].floor_top_up_rate > 0
+    assert nodes[-1].flex_spot_half_rate > 0
 
 
 def test_spot_and_floored_nodes_publish_both_terms_of_the_formula():
@@ -1532,6 +1620,7 @@ async def test_secure_keeps_the_24_gpu_hour_threshold_while_spot_uses_2(
     assert secure.floor_top_up_rate is None
     assert spot.is_spot is True
     assert spot.filler_revenue_per_gpu_hour == 2.0
+    assert spot.filler_revenue_per_gpu_hour_at_secure_sample is None
 
 
 @pytest.mark.asyncio
@@ -1539,8 +1628,12 @@ async def test_secure_uses_an_average_taken_over_24_gpu_hours(context_factory):
     sample = {"filler_revenue_by_gpu_config": [{**_GOOD_ENTRY, "gpu_hours": 24.0}]}
 
     secure = await _handled(context_factory, _spot_reply(spot_executor_ids=[], **sample))
+    spot = await _handled(context_factory, _spot_reply(**sample))
 
     assert secure.filler_revenue_per_gpu_hour == 2.0
+    # a Spot node reads it too: the floor part of its ceiling
+    assert spot.filler_revenue_per_gpu_hour_at_secure_sample == 2.0
+    assert secure.filler_revenue_per_gpu_hour_at_secure_sample is None
 
 
 def test_the_spot_line_names_the_pay_factor_the_pool_multiplier_uses() -> None:
@@ -1641,9 +1734,10 @@ _FLEX_IDLE_CASES: dict[str, tuple] = {
     "medium-filler": (16, 7.0, 7.0, True, 10.0, 6.3),
     "strong-filler-spot-half-at-its-secure-share": (16, 9.5, 9.5, True, 10.0, 8.0),
     "no-lium-filler": (16, 7.0, 7.0, False, 10.0, 0.0),
-    "average-at-the-spot-sample-only": (8, None, 7.0, True, 5.0, 6.3),
+    # DAH-8593: the spot rate is at most 0.8 x the secure pay after the cap and the floor
+    "average-at-the-spot-sample-only": (8, None, 7.0, True, 5.0, 4.0),
     "diluted-without-an-average": (8, None, None, True, 5.0, 0.0),
-    "diluted-and-lifted-by-the-secure-floor": (8, 7.0, 7.0, True, 7.0, 6.3),
+    "diluted-and-lifted-by-the-secure-floor": (8, 7.0, 7.0, True, 5.6, 4.48),
 }
 
 
@@ -1661,7 +1755,11 @@ def test_an_idle_flex_node_is_paid_the_midpoint_of_its_secure_twin_and_its_spot_
         has_lium_filler=has_filler,
     )
     secure = _node("secure-1", filler_revenue_per_gpu_hour=secure_sample_average)
-    spot = _spot(filler_revenue_per_gpu_hour=spot_sample_average, has_lium_filler=has_filler)
+    spot = _spot(
+        filler_revenue_per_gpu_hour=spot_sample_average,
+        filler_revenue_per_gpu_hour_at_secure_sample=secure_sample_average,
+        has_lium_filler=has_filler,
+    )
 
     incentive = _run([flex, secure, spot], _config(cap))
 
@@ -1716,7 +1814,7 @@ def test_a_rented_flex_node_earns_a_fixed_share_of_a_rented_secure_node_whatever
     assert _logged(flex, "Mining score is calculated")[0]["flex_rental_factor"] == FLEX_RENTAL_FACTOR
 
 
-def test_a_partly_rented_split_flex_node_earns_the_rented_share_and_the_idle_midpoint_and_no_floor():
+def test_a_partly_rented_split_flex_node_earns_the_rented_share_and_the_idle_midpoint_with_the_floor():
     # 4 of 8 GPUs rented in 1-GPU splits; the average at the secure sample is above the rate of the free GPUs
     split: dict = {"is_rented": True, "rented_gpu_count": 4, "supports_gpu_splitting": True, "gpu_splitting_min_count": 1}
     flex = _flex(**split, filler_revenue_per_gpu_hour=80.0, filler_revenue_per_gpu_hour_at_spot_sample=2.0)
@@ -1726,8 +1824,11 @@ def test_a_partly_rented_split_flex_node_earns_the_rented_share_and_the_idle_mid
 
     assert flex.incentive_rented == pytest.approx(FLEX_RENTAL_FACTOR * secure.incentive_rented) and secure.incentive_rented > 0
     free, secure_free = (node.incentive_formula_inputs["unrented"] for node in (flex, secure))
-    assert free["flex_secure_half_rate"] == pytest.approx(secure_free["effective_rate"] / 2) and secure_free["effective_rate"] > 0
-    assert (free["flex_spot_half_rate"], free["floor_top_up_rate"]) == pytest.approx((SPOT_FACTOR * 2.0 / 2, 0.0))
+    # DAH-8593: the free GPUs take the floor too; the secure half of a FLEX node takes half of it
+    secure_half = secure_free["effective_rate"] / 2
+    assert secure_half > 0 and free["flex_secure_half_rate"] == pytest.approx(FLOOR_FACTOR * 80.0 / 2)
+    assert free["flex_spot_half_rate"] == pytest.approx(SPOT_FACTOR * 2.0 / 2)
+    assert free["floor_top_up_rate"] == pytest.approx(FLOOR_FACTOR * 80.0 / 2 - secure_half)
 
 
 def test_a_split_flex_node_moved_out_of_an_over_cap_bucket_takes_its_secure_half_with_it():

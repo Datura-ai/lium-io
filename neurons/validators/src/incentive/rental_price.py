@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 
 from core.log_message import _m
-from core.nvidia_driver import compliant_driver_version
+from core.nvidia_driver import compliant_driver_version, driver_below_minimum, driver_below_network_minimum
 from incentive import rental_limits
 from incentive.base import PortionObserver
 from incentive.default import DefaultIncentive, get_min_driver_multiplier
@@ -45,9 +45,11 @@ logger = logging.getLogger(__name__)
 # Two constants on purpose: the owner sets each on its own, so changing one must not move the other.
 # Spot is paid 0.9x what Default Jobs earn (DAH-6328), per node and for a GPU model's spot nodes together.
 FILLER_REVENUE_PAY_FACTOR = 0.9
-SECURE_FILLER_REVENUE_FLOOR_FACTOR = 1.0
-# The share of an idle secure node's rate that an idle spot node of the same configuration earns at most
+# DAH-8593: 0.8, so that Lium keeps at least 20% of what Default Jobs earn on a floored secure node (was 1.0).
+SECURE_FILLER_REVENUE_FLOOR_FACTOR = 0.8
+# The share of an idle secure node's pay that an idle spot node of the same configuration earns at most
 # (Fish, 6 Nov 2026, DAH-5930): spot idle pay stays below secure idle pay, to keep secure supply worth offering.
+# DAH-8593: the secure pay after its bucket cap and its floor, not the listed rate.
 SPOT_IDLE_SECURE_RATE_SHARE = 0.8
 # The share of the secure rental incentive that a rented spot node earns (ENABLE_SPOT_RENTAL_INCENTIVE).
 SPOT_RENTAL_INCENTIVE_FACTOR = 0.5
@@ -107,6 +109,8 @@ class RentalPriceIncentive(DefaultIncentive):
         self.spot_count_by_bucket: dict[tuple[str, int], int] = {}
         # every Spot node counted there, diluted by _dilute_spot_pay_over_cap whichever pay list it is on
         self._spot_cap_members: list[tuple[str, JobResult]] = []
+        # Idle FLEX nodes: their spot half is priced once the secure cap multipliers are known.
+        self._flex_nodes: list[JobResult] = []
         # Idle secure nodes the secure floor may lift once the cap multipliers are known.
         self._secure_floor_candidates: list[tuple[str, JobResult]] = []
         self.total_rental_cost = 0.0
@@ -117,7 +121,7 @@ class RentalPriceIncentive(DefaultIncentive):
         self.epoch_subnet_emission: float = 0.0
         self.validator_tao_price_usd: float | None = None
         self.validator_alpha_rate_tao_per_block: float | None = None
-        # alpha per block the chain pays miners, read from the metagraph; None means no pay can be converted
+        # alpha per block the chain pays miners; None means no pay can be converted
         self.miner_pool_ratio: float | None = None
         # Store the snapshot so estimation can derive per-model totals from it.
         self._seed_snapshot = snapshot
@@ -248,7 +252,9 @@ class RentalPriceIncentive(DefaultIncentive):
             result.sysbox_multiplier = 1.0 if result.sysbox_runtime else 0.0
 
             # Minimum NVIDIA driver penalty: applied later via effective_rate
-            result.driver_multiplier = get_min_driver_multiplier(result.nvidia_driver_version, policy=self.policy.driver)
+            result.driver_multiplier = get_min_driver_multiplier(
+                result.nvidia_driver_version, is_split_remainder=result.is_split_remainder, policy=self.policy.driver
+            )
 
             cap_spec = self.config.max_unrented_gpus.get(base_model, {})
             bucket = self._resolve_bucket(result, cap_spec)
@@ -256,8 +262,7 @@ class RentalPriceIncentive(DefaultIncentive):
             result.count_bucket = bucket
             result.max_cap = max_cap
             if result.is_flex:
-                result.flex_spot_half_rate = self._flex_spot_half_rate(result) if max_cap > 0 else 0.0
-                self._unbucketed_rental_cost += result.gpu_count * result.flex_spot_half_rate
+                self._flex_nodes.append(result)
 
             # accumulate raw unrented GPU count and weighted rate sum per bucket
             if result.hourly_rate > 0 and max_cap > 0:
@@ -357,6 +362,7 @@ class RentalPriceIncentive(DefaultIncentive):
         for key, weighted_sum in self._weighted_rate_sum_by_bucket.items():
             cap_mult = self.cap_multiplier_by_bucket.get(key, 0.0)
             self.total_rental_cost += cap_mult * weighted_sum
+        self._cap_spot_rates_at_secure_pay()
         self._dilute_spot_pay_over_cap()
         self._unbucketed_rental_cost += self._spot_pay_within_filler_earnings()
         self._unbucketed_rental_cost += self._secure_floor_top_up()
@@ -477,6 +483,7 @@ class RentalPriceIncentive(DefaultIncentive):
                         paid_fraction=self.unbucketed_paid_fraction,
                         pay_factor=FILLER_REVENUE_PAY_FACTOR,
                         secure_share=SPOT_IDLE_SECURE_RATE_SHARE,
+                        floor_factor=SECURE_FILLER_REVENUE_FLOOR_FACTOR,
                     )
                 )
             self.miner_incentives[hotkey] = self.miner_incentives.get(hotkey, 0.0) + result.incentive
@@ -584,14 +591,16 @@ class RentalPriceIncentive(DefaultIncentive):
             result.record_incentive_log(reason)
         self._record_zero_driver_and_sysbox_reasons(result, result.driver_multiplier, result.sysbox_multiplier)
 
-    @staticmethod
     def _record_zero_driver_and_sysbox_reasons(
-        result: JobResult, driver_multiplier: float | None, sysbox_multiplier: float | None
+        self, result: JobResult, driver_multiplier: float | None, sysbox_multiplier: float | None
     ) -> None:
         # the two effective_rate factors that are the node's own, not the cohort's
         if driver_multiplier == 0:
+            # the version that zeroed the multiplier: the same choice get_min_driver_multiplier makes
+            below = driver_below_network_minimum if result.is_split_remainder else driver_below_minimum
+            required = below(result.nvidia_driver_version, self.policy.driver)
             result.record_incentive_log(
-                MinerLogLine.no_payout_because_nvidia_driver_below_minimum(result)
+                MinerLogLine.no_payout_because_nvidia_driver_below_minimum(result, required)
             )
         if sysbox_multiplier == 0:
             result.record_incentive_log(MinerLogLine.no_payout_because_sysbox_not_enabled(result))
@@ -634,10 +643,11 @@ class RentalPriceIncentive(DefaultIncentive):
 
     def _price_spot_node(self, result: JobResult) -> None:
         """Spot rate per GPU = min(FILLER_REVENUE_PAY_FACTOR x filler average,
-        SPOT_IDLE_SECURE_RATE_SHARE x the secure rate for this node).
+        SPOT_IDLE_SECURE_RATE_SHARE x the secure pay for this node).
 
-        The secure rate is what an idle secure node with this node's GPUs, split setting, sysbox
-        runtime and driver is listed at, before secure bucket-cap dilution. It is 0 where a secure
+        The secure pay is what an idle secure node with this node's GPUs, split setting, sysbox
+        runtime and driver is paid after the secure bucket cap and the secure floor (_spot_secure_rate);
+        here the cap is not known yet, _cap_spot_rates_at_secure_pay applies it. It is 0 where a secure
         node of this configuration earns no idle pay, so the min() pays 0 there. Spot GPUs are
         then capped per (GPU model, bucket) at the secure caps, in a pool of their own
         (_dilute_spot_pay_over_cap, DAH-5944).
@@ -650,7 +660,9 @@ class RentalPriceIncentive(DefaultIncentive):
         # own fields, not max_cap & co: those mark a Secure tier member for every reader (portal tier breakdown)
         result.spot_cap = cap_spec.get(bucket, 0)
         result.sysbox_multiplier = 1.0 if result.sysbox_runtime else 0.0
-        result.driver_multiplier = get_min_driver_multiplier(result.nvidia_driver_version, policy=self.policy.driver)
+        result.driver_multiplier = get_min_driver_multiplier(
+            result.nvidia_driver_version, is_split_remainder=result.is_split_remainder, policy=self.policy.driver
+        )
         if base_model not in self.config.rental_incentive_gpu_types:
             result.hourly_rate = 0.0
             result.record_incentive_log(MinerLogLine.no_payout_because_gpu_model_not_in_unrented_program(result))
@@ -672,6 +684,15 @@ class RentalPriceIncentive(DefaultIncentive):
             self.spot_count_by_bucket[key] = self.spot_count_by_bucket.get(key, 0) + result.gpu_count
             self._spot_cap_members.append((base_model, result))
         self._spot_pay_candidates.append((base_model, result))
+
+    def _cap_spot_rates_at_secure_pay(self) -> None:
+        """DAH-8593: the secure cap multipliers are known only now, so the secure side of each spot rate and of
+        each FLEX spot half is applied here, before the spot cap and pool."""
+        for _, result in self._spot_pay_candidates:
+            result.effective_rate = min(result.effective_rate, self._spot_secure_rate(result))
+        for result in self._flex_nodes:
+            result.flex_spot_half_rate = self._flex_spot_half_rate(result) if result.max_cap else 0.0
+            self._unbucketed_rental_cost += result.gpu_count * result.flex_spot_half_rate
 
     def _dilute_spot_pay_over_cap(self) -> None:
         """DAH-5944 (Fish): idle spot GPUs of a GPU model and bucket are capped at the secure cap, in a
@@ -719,10 +740,19 @@ class RentalPriceIncentive(DefaultIncentive):
             total += result.gpu_count * result.effective_rate
         return total
 
-    @staticmethod
-    def _spot_secure_rate(result: JobResult) -> float:
-        """The ceiling of a spot node's rate: SPOT_IDLE_SECURE_RATE_SHARE of what an idle secure node like it is paid."""
-        return SPOT_IDLE_SECURE_RATE_SHARE * result.hourly_rate * result.sysbox_multiplier * result.driver_multiplier
+    def _spot_secure_rate(self, result: JobResult) -> float:
+        """The ceiling of a spot rate: SPOT_IDLE_SECURE_RATE_SHARE of what an idle secure node like it is paid,
+        after the secure cap of its bucket and the secure floor. A bucket with no idle secure node has no cap
+        multiplier and reads as not diluted."""
+        key: tuple[str, int | None] = (self.get_base_model_for_gpu(result.gpu_model), result.count_bucket)
+        secure_rate: float = (result.hourly_rate or 0.0) * self.cap_multiplier_by_bucket.get(key, 1.0)
+        # the floor a secure node gets: from the average at the Secure sample size
+        secure_sample_average: float | None = (
+            result.filler_revenue_per_gpu_hour_at_secure_sample if result.is_spot else result.filler_revenue_per_gpu_hour
+        )
+        if secure_rate > 0 and secure_sample_average is not None:
+            secure_rate = max(secure_rate, SECURE_FILLER_REVENUE_FLOOR_FACTOR * secure_sample_average)
+        return SPOT_IDLE_SECURE_RATE_SHARE * secure_rate * result.sysbox_multiplier * result.driver_multiplier
 
     def _flex_spot_half_rate(self, result: JobResult) -> float:
         """The spot half of an idle FLEX rate per GPU: FLEX_MIDPOINT_WEIGHT x the spot rate of _price_spot_node
@@ -748,6 +778,8 @@ class RentalPriceIncentive(DefaultIncentive):
         the unbucketed cost carries no top-up for them."""
         if (
             result.filler_revenue_per_gpu_hour is None
+            # DAH-8593: the floor pays for what the Default Job earns on the node, so a node with none has no floor
+            or not result.has_lium_filler
             or not result.max_cap
             or not result.hourly_rate
         ):
@@ -985,7 +1017,11 @@ class RentalPriceIncentive(DefaultIncentive):
         if idle_pool_candidate and not eligible_for_rental_share:
             self._record_zero_driver_and_sysbox_reasons(
                 job_result,
-                get_min_driver_multiplier(job_result.nvidia_driver_version, policy=self.policy.driver),
+                get_min_driver_multiplier(
+                    job_result.nvidia_driver_version,
+                    is_split_remainder=job_result.is_split_remainder,
+                    policy=self.policy.driver,
+                ),
                 1.0 if job_result.sysbox_runtime else 0.0,
             )
 
@@ -1148,7 +1184,7 @@ class RentalPriceIncentive(DefaultIncentive):
         epoch_subnet_emission = TEMPO * tao_price * alpha_rate
         rental_share = (total_rental_cost * (TEMPO * SECONDS_PER_BLOCK) / 3600
                        / miner_pool_ratio / epoch_subnet_emission)
-        miner_pool_ratio = alpha per block the chain pays miners, read from the metagraph
+        miner_pool_ratio = alpha per block the chain pays miners
 
         Args:
             total_rental_cost: Total rental cost in USD per hour

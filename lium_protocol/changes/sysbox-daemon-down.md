@@ -1,2 +1,0 @@
-minor
-`ExecutorSpecRequest.sysbox_daemon_down` (optional): the machine scrape of a rented node saw its Sysbox daemons down (the sysbox-runc test refused by sysbox-fs or sysbox-mgr), while `sysbox_runtime` keeps the node's last verified value and the report can still pass. Separate from `host_runtime_fault`, so no billing, refund or penalty read sees it. An older backend ignores the key; an older validator never sends it.
