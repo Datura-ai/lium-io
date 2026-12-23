@@ -6188,16 +6188,18 @@ class DockerService:
     def _rental_oom_score_adj(memory_gb: int | None, host_ram_kib: int | None) -> int | None:
         """The share of host RAM (per mille) the limit leaves, at most RENTAL_CONTAINER_OOM_SCORE_ADJ.
 
-        The kernel adds a process's own share of RAM to this. A renter's process at the limit then stays at 1000 or
-        below, so a host-wide OOM picks a storage helper (1000 plus its own RAM) first, however many run. It is still
-        above every host process smaller than the RAM left, and the executor (-900).
+        The kernel adds a process's own share of RAM to this, counted in whole pages // 1000. The largest page (64 KiB)
+        rounds the most, so it is used for every host. A renter's process at the limit then stays at 1000 or below, so
+        a host-wide OOM prefers a storage helper (1000 plus its own RAM), however many run. It is still above every
+        host process smaller than the RAM left, and the executor (-900).
         """
         if not memory_gb:
             return None
         most = settings.RENTAL_CONTAINER_OOM_SCORE_ADJ
         if not host_ram_kib:
             return most
-        return max(1, min(most, 1000 * (host_ram_kib - memory_gb * _KIB_PER_GIB) // host_ram_kib))
+        point_kib = max(host_ram_kib // 64 // 1000, 1) * 64
+        return max(1, min(most, 1000 - math.ceil(memory_gb * _KIB_PER_GIB / point_kib)))
 
     @classmethod
     def _capabilities_for(cls, devices: tuple[DeviceMount, ...]) -> tuple[str, ...]:

@@ -338,8 +338,8 @@ class Settings(BaseSettings):
         env="POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", default=False
     )
     # A rental container with a memory limit runs with swap off (--memory-swap = --memory) and
-    # at most RENTAL_CONTAINER_OOM_SCORE_ADJ (docker_service._rental_oom_score_adj), so a host-wide OOM picks its
-    # processes before the executor and after a storage helper. The
+    # at most RENTAL_CONTAINER_OOM_SCORE_ADJ (docker_service._rental_oom_score_adj), so a host-wide OOM prefers
+    # its processes over the executor, and a storage helper over them. The
     # memory limit stays the backend's memory_gb. 0 or below would protect the renter over host services, and Docker
     # refuses anything past 1000, which would fail every rental create.
     RENTAL_CONTAINER_OOM_SCORE_ADJ: int = Field(

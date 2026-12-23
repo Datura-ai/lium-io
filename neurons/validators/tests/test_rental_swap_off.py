@@ -75,12 +75,13 @@ def test_run_spec_swap_off_follows_the_memory_limit(svc, memory_gb, expected):  
 def test_a_renter_at_the_limit_scores_below_a_storage_helper_and_above_the_host(svc, host_gib, memory_gb):  # noqa: F811
     run_spec = _run_spec(svc, memory_gb, host_ram_kib=host_gib << 20)
 
-    # the kernel's score of a process: its adj plus its own share of RAM, per mille
-    renter_at_the_limit = run_spec.oom_score_adj + 1000 * run_spec.memory_gb / host_gib
     host_process_of_half_the_rest = 1000 * (host_gib - run_spec.memory_gb) / 2 / host_gib
     assert run_spec.memory_gb == memory_gb
     assert host_process_of_half_the_rest < run_spec.oom_score_adj <= 500
-    assert renter_at_the_limit <= 1000
+    # the kernel's score of a process: its own pages plus its adj times (all pages // 1000)
+    for pages_per_gib in (1 << 18, 1 << 14):  # 4 KiB and 64 KiB pages
+        point = host_gib * pages_per_gib // 1000
+        assert run_spec.memory_gb * pages_per_gib + run_spec.oom_score_adj * point <= 1000 * point
 
 
 def test_run_spec_labels_the_container_with_its_pod_id_and_create(svc):  # noqa: F811
