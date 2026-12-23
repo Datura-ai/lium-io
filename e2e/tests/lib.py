@@ -6,6 +6,7 @@ import time
 
 import requests
 from bittensor_wallet import Keypair
+from datura.requests.validator_requests import AuthenticationPayload, ssh_pubkey_removal_blob, ssh_pubkey_signing_blob
 
 ENV = os.environ
 MINER_URL = f"http://{ENV['E2E_MINER_IP']}:{ENV['E2E_MINER_PORT']}"
@@ -32,8 +33,87 @@ def run(coro):
     return asyncio.get_event_loop().run_until_complete(coro)
 
 
+def keypair(mnemonic: str) -> Keypair:
+    return Keypair.create_from_mnemonic(mnemonic)
+
+
+def miner_keypair() -> Keypair:
+    return keypair(ENV["E2E_MINER_MNEMONIC"])
+
+
+def stranger_keypair() -> Keypair:
+    return keypair(ENV["E2E_STRANGER_MNEMONIC"])
+
+
+def validator_keypair() -> Keypair:
+    # the tester's wallet is the validator's (entrypoint.sh regenerated it from the same mnemonic)
+    from core.config import settings
+
+    return settings.get_bittensor_wallet().get_hotkey()
+
+
 def sign(kp: Keypair, message: str) -> str:
     return f"0x{kp.sign(message).hex()}"
+
+
+def validator_rest_headers(kp: Keypair, miner_hotkey: str = MINER_HOTKEY, timestamp: int | None = None) -> dict:
+    """The four headers the validator sends the miner (MinerRestClient.auth_headers)."""
+    payload = AuthenticationPayload(
+        validator_hotkey=kp.ss58_address, miner_hotkey=miner_hotkey, timestamp=timestamp or int(time.time())
+    )
+    return {
+        "X-Validator-Hotkey": kp.ss58_address,
+        "X-Miner-Hotkey": miner_hotkey,
+        "X-Timestamp": str(payload.timestamp),
+        "X-Signature": sign(kp, payload.blob_for_signing()),
+        "Content-Type": "application/json",
+    }
+
+
+def upload_ssh_key_payload(
+    miner_kp: Keypair, validator_kp: Keypair, public_key: str, nonce: str | None = None, bound_to: str | None = MINER_HOTKEY
+) -> dict:
+    """What the miner posts to the executor's /upload_ssh_key (ExecutorService.send_pubkey_to_executor).
+
+    `bound_to` is the miner hotkey the validator issued the key for (`validator_miner_signature`), as every validator
+    upload carries; the stack's executor refuses a key without it (REQUIRE_MINER_BOUND_SSH_KEY, executor/e2e.env)."""
+    body = {
+        "public_key": public_key,
+        "validator_signature": sign(validator_kp, ssh_pubkey_signing_blob(public_key, nonce)),
+        "data_to_sign": public_key,
+        "signature": sign(miner_kp, public_key),
+    }
+    if nonce is not None:
+        body["nonce"] = nonce
+    if bound_to is not None:
+        body["miner_hotkey"] = bound_to
+        body["validator_miner_signature"] = sign(validator_kp, ssh_pubkey_signing_blob(public_key, nonce, bound_to))
+    return body
+
+
+def remove_ssh_key_payload(miner_kp: Keypair, validator_kp: Keypair, public_key: str) -> dict:
+    """What the miner posts to the executor's /remove_ssh_key: the validator signs the removal message, never an
+    upload one (the executor refuses an upload signature there)."""
+    return {
+        "public_key": public_key,
+        "validator_signature": sign(validator_kp, ssh_pubkey_removal_blob(public_key)),
+        "data_to_sign": public_key,
+        "signature": sign(miner_kp, public_key),
+    }
+
+
+def executor_sh(command: str, timeout: float = 60) -> tuple[int, str]:
+    """Run one shell command on the executor over SSH (its docker CLI talks to the host's dockerd, where pods land);
+    the key is installed for this command and removed after it."""
+    priv, pub = ssh_keypair()
+    body = upload_ssh_key_payload(miner_keypair(), validator_keypair(), pub)
+    r = http("POST", f"{EXECUTOR_URL}/upload_ssh_key", json=body)
+    assert r.status_code == 200, r.text
+    try:
+        return run(ssh_run(EXECUTOR_IP, r.json()["ssh_port"], r.json()["ssh_username"], priv, command, timeout=timeout))
+    finally:
+        r = http("POST", f"{EXECUTOR_URL}/remove_ssh_key", json=remove_ssh_key_payload(miner_keypair(), validator_keypair(), pub))
+        assert r.status_code == 200, r.text
 
 
 def ssh_keypair() -> tuple[str, str]:

@@ -110,3 +110,12 @@ def test_rental_creates_a_container_the_renter_can_ssh_into_then_deletes_it(serv
     assert isinstance(deleted, ContainerDeleted), deleted
     with pytest.raises(Exception):
         lib.run(lib.ssh_run(lib.EXECUTOR_IP, external_ssh, "root", renter_priv, "true", timeout=15))
+
+
+# tests/recreate (run by hand) uses this one
+def _renter_can_ssh(created, renter_priv: str) -> None:
+    rc, _ = lib.wait_for(
+        lambda: lib.run(lib.ssh_run(lib.EXECUTOR_IP, next(m[1] for m in created.port_maps if m[0] == 22), "root", renter_priv, "true")),
+        timeout=120, interval=3, what="ssh into the rented container",
+    )
+    assert rc == 0
