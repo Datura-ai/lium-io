@@ -144,13 +144,16 @@ def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_
     assert before != "filled" or (seen / "aaaa").is_dir()
 
 
-def _install_on_a_live_host(root, enable_fails: bool, data_root: str = "/var/lib/docker") -> subprocess.CompletedProcess:
+def _install_on_a_live_host(
+    root, enable_fails: bool, data_root: str = "/var/lib/docker", stand_ins: str = ""
+) -> subprocess.CompletedProcess:
     # the live-host path (no SYSBOX_SETUP_HOST_ROOT), its files under `root`; systemctl and docker are stand-ins
     log = root / "systemctl.log"
     script = (
         f'host_path() {{ echo "{root}$1"; }}\nwarn() {{ echo "WARN $*"; }}\n'
         + f'systemctl() {{ echo "$*" >> "{log}"; [ "$1" = enable ] && {"return 1" if enable_fails else "return 0"}; [ "$1" = is-active ] && return 1; return 0; }}\n'
         + f'docker() {{ echo "docker $*" >> "{log}"; echo "{data_root}"; }}\n'
+        + stand_ins
         + f"LAYER_RESET_VERSION={_layer_reset_version()}\n"
         + _function("docker_containerd_address")
         + _function("systemd_quote")
@@ -185,6 +188,16 @@ def test_without_the_containers_link_no_version_is_recorded(tmp_path, data_root)
     (tmp_path / "var/lib/docker").write_text("")  # a file: the link cannot be made below it
 
     result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root=data_root)
+
+    assert result.returncode != 0
+    assert not (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()
+
+
+def test_an_empty_containers_folder_that_cannot_be_removed_records_no_version(tmp_path):
+    (tmp_path / "var/lib/docker/containers").mkdir(parents=True)
+    busy = 'rmdir() { echo "rmdir: Device or resource busy" >&2; return 1; }\n'
+
+    result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker", stand_ins=busy)
 
     assert result.returncode != 0
     assert not (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()

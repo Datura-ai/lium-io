@@ -950,7 +950,10 @@ shift_sysbox_layers_back_at_boot() {
     # With Docker's data elsewhere, each stop then deleted what Sysbox keeps for the pod (its containerd, k3s, BuildKit)
     seen=$(host_path /var/lib/docker/containers)
     if [ -n "$mounts" ] && [ "${mounts%/}" != /var/lib/docker ] && ! [ "$seen" -ef "$mounts/containers" ]; then
-        rmdir "$seen" 2>/dev/null || true  # empty, from an earlier data-root; a filled one is the provider's and stays
+        # empty, from an earlier data-root; a filled one is the provider's and stays
+        if [ -d "$seen" ] && [ ! -L "$seen" ] && [ -z "$(ls -A "$seen")" ]; then
+            rmdir "$seen" || layer_reset_step containers-link || return 1
+        fi
         if [ -L "$seen" ] || [ ! -e "$seen" ]; then
             { mkdir -p "$(dirname "$seen")" && ln -sfn "$mounts/containers" "$seen"; } \
                 || layer_reset_step containers-link || return 1
