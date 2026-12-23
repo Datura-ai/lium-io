@@ -34,6 +34,7 @@ from services.const import (
     RENTAL_CONTAINER_PREFIXES,
     is_cache_volume,
 )
+from services.storage_operations import WRAPPER_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -777,6 +778,12 @@ class ContainerCleanup:
         try:
             if rented_list_unknown_reason(rented_data) is not None:
                 return 0
+            if not self.dry_run:
+                # a backup still running at the pod's delete ends later, and its stopped helper keeps the volume in use.
+                # A day is far past any read of its exit status
+                await ssh_client.run(
+                    f"/usr/bin/docker container prune -f --filter label={WRAPPER_LABEL} --filter until=24h"
+                )
             dangling: Optional[list[str]] = await self._get_dangling_volumes(ssh_client)
             listed_names: set[str] = listed_container_names(rented_data)
             kept_volumes: set[str] = retained_volume_pod_ids(rented_data)

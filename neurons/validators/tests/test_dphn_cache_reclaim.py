@@ -160,6 +160,20 @@ async def test_an_empty_snapshot_or_a_kept_verdict_removes_no_volume(cleanup):
 
 
 @pytest.mark.asyncio
+async def test_a_stopped_backup_helper_no_longer_keeps_an_ended_pods_volume(cleanup):
+    class HelperHoldsVolume(VolumeHostSsh):
+        async def run(self, command: str, *args, **kwargs):
+            if "container prune" in command and "label=lium.storage-wrapper" in command and "until=24h" in command:
+                self._dangling = [f"volume_{POD}"]
+            return await super().run(command, *args, **kwargs)
+
+    created = {f"volume_{POD}": "2026-09-10T08:00:00Z"}
+    ssh_client = HelperHoldsVolume(dangling=[], created=created, volumes=[f"volume_{POD}"])
+    is_orphan = AsyncMock(return_value=True)
+    assert await cleanup.remove_orphan_rental_volumes(ssh_client, _snapshot([LIVE]), "exec-1", is_orphan) == 1
+
+
+@pytest.mark.asyncio
 async def test_kept_candidates_never_starve_the_volumes_behind_the_per_pass_cap(cleanup):
     ids = [str(UUID(int=i)) for i in range(1, 52)]
     names = [f"volume_{uid}" for uid in ids]
