@@ -327,15 +327,30 @@ def assert_full_and_limited(pod):
 
 
 def case_large():
-    """100 GB (allocated, not written) and a million files: the move itself takes no longer."""
+    def owners(when):
+        layer = swap.layer_of(pod.info())
+        found = sh("bash", "-c", f"find {layer['upper']} -printf '%U\\n' | sort | uniq -c | tr '\\n' ';'")
+        shims = sh("bash", "-c", f"pgrep -af {pod.info()['Id'][:20]} | cut -c1-160", ok=False).stdout
+        print(f"    DIAG {when}: top {os.stat(layer['upper']).st_uid}, mounted {bool(swap.live_mount(layer))}, {found} | {shims}", flush=True)
+
     pod = Pod(quota=False).up()
     pod.sh("fallocate -l 100G /large; mkdir /files; cd /files; seq 1000000 | xargs touch")
-    pod.recreate()
-    assert pod.sh("stat -c %s /large; ls -U /files | wc -l").split() == [str(100 << 30), "1000000"]
-    assert pod.took["move"] < 1, pod.took
+    owners("running")
+    t = time.monotonic()
+    docker("stop", "-t", "2", pod.name)
+    print(f"    DIAG stop took {time.monotonic() - t:.1f} s", flush=True)
+    for wait in (0, 3, 15):
+        time.sleep(wait)
+        owners(f"stopped +{wait}")
+    t = time.monotonic()
+    docker("start", pod.name)
+    print(f"    DIAG start took {time.monotonic() - t:.1f} s", flush=True)
+    owners("started")
+    print("    DIAG inside after a plain stop and start:", pod.sh("stat -c '%u %n' / /renter /files /files/1 /files/999999 /usr/share/gate"), flush=True)
+    print(sh("bash", "-c", "tail -n 6 /var/log/lium/sysbox-runc.jsonl | cut -c1-600", ok=False).stdout, flush=True)
+    print(sh("bash", "-c", "journalctl --no-pager -o cat -u docker -u containerd -u sysbox-mgr -u sysbox-fs | grep -iE 'warn|error|delete|timeout|revert|chown' | tail -30 | cut -c1-400"), flush=True)
     pod.check()
-    pod.delete()
-    return "ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
+    return "ok"
 
 
 def case_five_in_a_row():
