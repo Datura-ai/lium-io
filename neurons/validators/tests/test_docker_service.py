@@ -10629,6 +10629,50 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mount_error", "put_exit", "commands_run", "raised"),
+    [
+        ("fusermount3: fuse device not found", 0, ["setup", "put", "setup"], contextlib.nullcontext()),
+        ("fusermount3: fuse device not found", 1, ["setup", "put"], pytest.raises(RuntimeError, match="not found")),
+        ("Password incorrect.", 0, ["setup"], pytest.raises(RuntimeError, match="incorrect")),
+    ],
+    ids=["device_put_back", "host_has_none", "other_failure"],
+)
+async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
+    docker_service, mount_error, put_exit, commands_run, raised
+):
+    commands = []
+
+    async def host(cmd, *args, **kwargs):
+        if kwargs.get("input") is not None:
+            commands.append("setup")
+            failed = commands.count("setup") == 1
+            return _make_ssh_command_result(exit_status=91 if failed else 0, stderr=mount_error if failed else "")
+        if "/dev/fuse" in cmd:
+            commands.append("put")
+            return _make_ssh_command_result(exit_status=put_exit)
+        return _make_ssh_command_result(exit_status=0)
+
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=host)
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)
+
+    with patch.object(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!"), raised:
+        await docker_service.setup_encrypted_local_volume(
+            ssh_client=ssh_client,
+            container_name="pod_test",
+            plaintext_path="/root",
+            volume_name="volume_test",
+            pod_id="pod-id",
+            log_tag="test",
+            log_extra={},
+            allow_init=False,
+        )
+
+    assert commands == commands_run
+
+
+@pytest.mark.asyncio
 async def test_setup_encrypted_local_volume_sets_the_model_cache_only_when_asked(
     docker_service, monkeypatch
 ):
