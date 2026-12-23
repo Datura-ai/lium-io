@@ -358,9 +358,6 @@ def case_slow_stop():
     halted in the middle of it. The park must wait, or the exchange would leave files with a wrong owner."""
     pod = Pod(quota=False).up()
     pod.sh("mkdir /files; cd /files; seq 200000 | xargs touch")
-    if not owners(pod.info()):
-        pod.delete()
-        return "Sysbox changes no owners on this kernel (shiftfs)"
     manager = int(sh("pgrep", "-x", "sysbox-mgr"))
     s = pod.session()
     arguments = pod.arguments()
@@ -417,26 +414,20 @@ def case_shifted_owners():
 
 
 def case_long_path():
-    """A path that is too long only on the host. Where Sysbox changes owners, a stop would end the pod for good."""
+    """A path that is too long only on the host: a stop would end the pod for good."""
     pod = Pod().up()
     pod.sh("n=$(printf 'd%.0s' $(seq 200)); d=/long; for i in $(seq 20); do d=$d/$n; done; mkdir -p $d; echo long > $d/file")
-    layer = swap.layer_of(pod.info())
-    changes_owners = os.stat(layer["upper"]).st_uid >= 65536
     pod.old = pod.info()["Id"]
     s = pod.session()
     reply = s.try_("prepare", **pod.arguments()["prepare"])
-    assert (reply.get("reason"), reply.get("retry")) == (("path_too_long", False) if changes_owners else (None, None)), reply
-    if changes_owners:
-        s.close()
-        assert pod.info()["Id"] == pod.old and pod.info()["State"]["Running"]
-        pod.sh("rm -r /long")  # what the renter can do
-    else:
-        s.ask("undo")
-        s.close()
+    assert (reply["reason"], reply["retry"]) == ("path_too_long", False), reply
+    s.close()
+    assert pod.info()["Id"] == pod.old and pod.info()["State"]["Running"]
+    pod.sh("rm -r /long")  # what the renter can do
     pod.recreate()
     pod.check()
     pod.delete()
-    return "refused, then recreated without it" if changes_owners else "recreated with it"
+    return "refused, then recreated without it"
 
 
 def case_connection_lost():

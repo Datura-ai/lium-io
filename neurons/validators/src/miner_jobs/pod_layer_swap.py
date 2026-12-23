@@ -40,6 +40,7 @@ DOCKER_TIMEOUT = 120
 FILES_TIMEOUT = 1800  # Sysbox writes the owner of each file at every stop and start: minutes on a slow disk
 FREE_READS = 3
 PATH_MAX = 4096
+SYSBOX_KERNEL = (5, 19)
 START_NEEDS = 1 << 20  # Docker makes directories in the layer at each start and cannot with a used-up disk limit
 lock = None
 repair_program = ""
@@ -307,6 +308,10 @@ class LayerSwap:
         if container is None:
             return {"container": None}
         info = inspect(container)
+        kernel = os.uname().release
+        if under_sysbox(info) and tuple(map(int, re.findall(r"\d+", kernel)[:2])) < SYSBOX_KERNEL:
+            # Sysbox can run a pod on a copy of its layer there and deletes that copy with the container or at its own stop
+            raise Refused("kernel_too_old", kernel)
         layer = layer_of(info)
         try:
             docker("GET", f"/images/{info['Image']}/json")
@@ -330,7 +335,8 @@ class LayerSwap:
                 raise Refused("path_too_long", f"with the layer's own path a file has {PATH_MAX} bytes or more")
         self.save(decision="PREPARED", name=names[0], token=token, a=layer, b=None, creating=False,
                   restart=info["HostConfig"].get("RestartPolicy") or {"Name": "no"}, sysbox=under_sysbox(info))
-        return {"container": container, "image": info["Image"]}
+        return {"container": container, "image": info["Image"],
+                "disk_limit": (info["HostConfig"].get("StorageOpt") or {}).get("size")}
 
     def park(self, aside):
         """Take A off its name, to one no sweep removes, and stop it; its layer is then free and every file has its own
