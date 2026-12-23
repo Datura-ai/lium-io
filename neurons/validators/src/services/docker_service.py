@@ -2515,6 +2515,8 @@ class _EditSwap:
         self.left_to_delete = False
         # the wait after `docker kill` ended with Docker answering that the container still runs
         self.running_after_kill = False
+        # the host pid of the init the direct kill saw gone: while Docker still names it, its "running" is stale
+        self.dead_init_pid: str | None = None
         # the create's Docker SDK connection, independent of the SSH session: stops a renamed pod a dead SSH lost track of
         self.docker_client = docker_client
         self.container_name = container_name
@@ -2527,6 +2529,7 @@ class _EditSwap:
         # the parked container's own Docker ID: its removal after the reply can land after a later edit
         # of the pod parked another container under the same name, and removing by name would delete that one
         self.parked_id: str | None = None
+        self.park_restore_state: str | None = None
         self.default_extra = default_extra
         # How restore() brings the parked container back up. Set by the create path once it knows
         # the pod's volume path: a bare `docker start` drops the gocryptfs plaintext mount and the
@@ -2695,8 +2698,8 @@ class _EditSwap:
         self.parked_id = container_id
         stopped = await self._run(f"/usr/bin/docker stop -t 10 {shlex.quote(parked)}")
         if stopped.exit_status != 0 and not await self._killed_after_failed_stop(parked, stopped):
-            # The container cannot be stopped: give it its name back and fail the edit with the
-            # pod exactly as it was. This is the wedge that used to surface as RetryError[...]
+            self.park_restore_state = "unknown"
+            # Try to give the pod its name back. This is the wedge that used to surface as RetryError[...]
             # after a destructive `docker rm -fv`. If even the rename back fails, parked_name
             # stays set so __aexit__ tries the full restore once more. The kill can still land after
             # the wait, so rename back only while Docker still says it runs; a stopped or unreadable
@@ -2710,8 +2713,8 @@ class _EditSwap:
                 if renamed_back.exit_status == 0:
                     self.parked_name = None
             raise (_UnkillableParkedContainer if self.unkillable else Exception)(
-                "[park_current_container] the running container could not be stopped, the pod was left "
-                f"as it was: {(stopped.stderr or '').strip() or f'exit {stopped.exit_status}'}"
+                "[park_current_container] the running container could not be stopped: "
+                f"{(stopped.stderr or '').strip() or f'exit {stopped.exit_status}'}"
             )
         if not self.keep_parked and not await self._layer_safe_to_remove(
             container_id, upper_dir, already_kept=bool(recover_kept)
@@ -2874,6 +2877,8 @@ class _EditSwap:
         stopped, init_gone = await self._docker_reports_stopped(parked, deadline, probe)
         if init_gone:
             direct = re.sub(r"init=\w+", "init=gone", direct)
+        if dead_init := re.search(r"\bpid=(\d+) .*init=gone", direct or ""):
+            self.dead_init_pid = dead_init.group(1)
         # processes of the container that outlived the direct kill (or a kill that verified no id) fail the park,
         # whatever Docker reports of the container
         return direct, stopped and not DockerCommand.processes_left(direct)
@@ -2938,7 +2943,7 @@ class _EditSwap:
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         try:
-            return await self._finish(exc)
+            result = await self._finish(exc)
         finally:
             # after the parked container is gone or renamed back, never before
             await self._record_parked(False)
@@ -2953,6 +2958,37 @@ class _EditSwap:
             )
             if ours_may_leave_it_down and not self.replacement_is_up:
                 self.pod_state_after_undo = await self._observed_pod_state()
+
+        # Keep reporting off the critical path for cleanup and billing classification.
+        if self.park_restore_state and not self.left_to_delete:
+            self.park_restore_state = await self._park_restore_observation()
+        return result
+
+    async def _park_restore_observation(self) -> str:
+        """DAH-8371: report only the original container, separately from billing classification."""
+        if not self.parked_id:
+            return "unknown"
+        try:
+            command = (
+                "/usr/bin/docker inspect --type container -f '{{.Id}} {{.Name}} {{.State.Status}} {{.State.Pid}}' "
+                + shlex.quote(self.parked_id)
+            )
+            # Bound open, wait and close separately. The normal ten-second margin on
+            # each phase could outlast the delete's 30-second cancellation budget.
+            result = await _run_closing_channel_on_timeout(
+                self.ssh_client, _host_bounded_command(command, 2), timeout=2
+            )
+            identity, name, status, init_pid = (result.stdout or "").split()
+            if result.exit_status or identity != self.parked_id or name != f"/{self.container_name}":
+                return "unknown"
+            if status == "running":
+                return "unknown" if init_pid == self.dead_init_pid else "running"
+            if status in ("dead", "exited"):
+                return "down"
+        except Exception:
+            # A diagnostic read must never replace the original failure.
+            return "unknown"
+        return "unknown"
 
     async def _observed_pod_state(self) -> str:
         """What Docker reports for the pod after a failed edit, by its own name and its parked name: "running" when
@@ -14885,6 +14921,11 @@ class DockerService:
                         else {}
                     ),
                     # a failed edit's undo that did not bring the pod back: the reason never reads as restored
+                    **(
+                        {"pod_state_after_undo": edit_swap.park_restore_state}
+                        if edit_swap is not None and edit_swap.park_restore_state
+                        else {}
+                    ),
                     **({"undo_error": edit_swap.undo_error} if edit_swap is not None and edit_swap.undo_error else {}),
                 }),
             )
