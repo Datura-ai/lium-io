@@ -1,6 +1,6 @@
 """miner_jobs/pod_layer_swap.py on plain directories with a fake Docker; the pod-layer-swap workflow proves it on real ones."""
 import json
-import re
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -9,140 +9,192 @@ from miner_jobs import pod_layer_swap as swap
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
-    """Two overlay2 layers, A with a renter's file, and a Docker that knows both containers."""
+    """Two overlay2 layers, A with a renter's file, and a Docker that knows A."""
     overlay = tmp_path / "overlay2"
-    containers = {}
+    (overlay / "l").mkdir(parents=True)
+    fake = SimpleNamespace(containers={}, sysbox=[], repairs=[], images={"sha256:image"}, start_error=None)
 
-    def add(cid, name, **labels):
+    def add(cid, name, config):
         layer = overlay / cid
         (layer / "diff").mkdir(parents=True)
         (layer / "link").write_text(f"LINK{cid}")
         (layer / "lower").write_text(f"l/INIT{cid}:l/IMAGE")
-        containers[cid] = {
-            "Id": cid, "Name": f"/{name}", "Image": "sha256:image", "Config": {"Labels": labels},
-            "State": {"Running": False, "Pid": 0}, "GraphDriver": {"Name": "overlay2", "Data": {"UpperDir": f"{layer}/diff"}},
-            "HostConfig": {"Runtime": "runc", "RestartPolicy": {"Name": "unless-stopped"}},
+        (overlay / "l" / f"LINK{cid}").symlink_to(f"../{cid}/diff")
+        fake.containers[cid] = {
+            "Id": cid, "Name": f"/{name}", "Image": config["Image"], "Labels": config.get("Labels", {}),
+            "State": {"Running": False, "Pid": 0}, "HostConfig": config["HostConfig"],
+            "GraphDriver": {"Name": "overlay2", "Data": {"UpperDir": f"{layer}/diff"}},
         }
         return layer
 
-    def docker(command, *args, **_):
-        if command == "container":
-            if args[1] not in containers:
-                raise swap.DockerError("No such container")
-            return json.dumps([containers[args[1]]])
-        if command == "rm":
-            containers.pop(args[1], None)
-        if command == "rename":
-            if f"/{args[1]}" in [c["Name"] for c in containers.values()]:
-                raise swap.DockerError("name is already in use")
-            containers[args[0]]["Name"] = f"/{args[1]}"
-        if command == "update":
-            containers[args[1]]["HostConfig"]["RestartPolicy"] = {"Name": args[0].partition("=")[2]}
-        if command == "ps":
-            token = args[-1].rpartition("=")[2]
-            return "\n".join(c for c, i in containers.items() if i["Config"]["Labels"].get(swap.TOKEN_LABEL) == token)
-        return ""
+    def docker(method, path, body=None, timeout=0, **query):
+        kind, _, rest = path.lstrip("/").partition("/")
+        if kind.startswith("v1"):
+            add("bbbb", query["name"], body)
+            return {"Id": "bbbb"}
+        if kind == "info":
+            return {"DockerRootDir": str(tmp_path)}
+        if kind == "images":
+            if rest.removesuffix("/json") not in fake.images:
+                raise swap.DockerError(404, "No such image")
+            return {}
+        if rest == "json":
+            token = json.loads(query["filters"])["label"][0].partition("=")[2] if "filters" in query else None
+            return [{"Id": c, "Names": [i["Name"]]} for c, i in fake.containers.items()
+                    if token is None or i["Labels"].get(swap.TOKEN_LABEL) == token]
+        cid, _, action = rest.partition("/")
+        info = fake.containers.get(cid)
+        if info is None:
+            raise swap.DockerError(404, "No such container")
+        if method == "DELETE":
+            swap.shutil.rmtree(overlay / cid)
+            del fake.containers[cid]
+        elif action == "rename":
+            if f"/{query['name']}" in [c["Name"] for c in fake.containers.values()]:
+                raise swap.DockerError(409, "name is already in use")
+            info["Name"] = f"/{query['name']}"
+        elif action == "update":
+            info["HostConfig"]["RestartPolicy"] = body["RestartPolicy"]
+        elif action == "start" and fake.start_error:
+            raise fake.start_error
+        elif action in ("start", "stop"):
+            info["State"]["Running"] = action == "start"
+        return info
 
-    monkeypatch.setattr(swap, "docker", docker)
+    def on_host(command, *args, **_):
+        if command == "python3":
+            fake.repairs.append(args[-1])
+        return SimpleNamespace(returncode=0, stdout=args[-1], stderr="")
+
+    monkeypatch.setattr(swap, "HOST", "")
     monkeypatch.setattr(swap, "JOURNALS", str(tmp_path / "journals"))
-    monkeypatch.setattr(swap, "VALIDATOR_STARTS", str(tmp_path))
-    monkeypatch.setattr(swap, "overlay_feature", lambda options: None)
-    monkeypatch.setattr(swap, "sysbox_log", lambda container: "")
-    a = add("aaaa", "pod")
-    (a / "diff/file").write_text("the renter's")
+    monkeypatch.setattr(swap, "docker", docker)
+    monkeypatch.setattr(swap, "on_host", on_host)
+    monkeypatch.setattr(swap, "open_in_sysbox", lambda: fake.sysbox.pop(0) if fake.sysbox else [])
+    monkeypatch.setattr(swap.time, "sleep", lambda seconds: None)
+    fake.config = {"Image": "ignored", "Labels": {swap.TOKEN_LABEL: "token"}, "HostConfig": {"Runtime": "sysbox-runc"}}
+    fake.a = add("aaaa", "pod", {"Image": "sha256:image", "HostConfig": {
+        "Runtime": "sysbox-runc", "RestartPolicy": {"Name": "unless-stopped"}, "StorageOpt": {"size": "1g"}}})
+    fake.b = overlay / "bbbb"
+    (fake.a / "diff/file").write_text("the renter's")
+    fake.containers["aaaa"]["State"]["Running"] = True
+    fake.journal = tmp_path / "journals/pod-id.json"
+    return fake
+
+
+STEPS = ("prepare", "park", "create", "exchange", "start")
+
+
+def go(host, until):
     job = swap.LayerSwap("pod-id")
-    job.begin("pod", "aaaa", "token")
-    containers["aaaa"]["Name"] = "/pod__kept"
-    return SimpleNamespace(a=a, add=add, containers=containers, job=job, journal=tmp_path / "journals/pod-id.json")
+    arguments = {"prepare": (["pod"], "kept_", "token"), "park": ("pod__prev",), "create": ("1.44", host.config)}
+    for step in STEPS[:STEPS.index(until) + 1]:
+        getattr(job, step)(*arguments.get(step, ()))
+    return job
 
 
-def test_the_replacement_gets_the_files_the_name_and_the_restart_policy(host):
-    assert host.containers["aaaa"]["HostConfig"]["RestartPolicy"]["Name"] == "no"
-    b = host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
-    host.job.replace("bbbb")
-    host.job.move()
-    host.job.move()  # a repeated request must not swap them back
-    assert (b / "diff/file").read_text() == "the renter's" and not (host.a / "diff/file").exists()
-    assert [(d / "link").read_text() for d in (host.a, b)] == ["LINKaaaa", "LINKbbbb"]
-    assert (b / "lower").read_text() == "l/INITbbbb:l/IMAGE"
-    assert host.job.settle() == {"pod": "bbbb", "kept_by": "b"}
-    assert list(host.containers) == ["bbbb"] and not host.journal.exists()
-    assert host.containers["bbbb"]["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped"
+def assert_pod(host, cid):
+    assert list(host.containers) == [cid] and host.containers[cid]["Name"] == "/pod"
+    assert host.containers[cid]["HostConfig"]["RestartPolicy"] == {"Name": "unless-stopped"}
+    layer = {"aaaa": host.a, "bbbb": host.b}[cid]
+    assert (layer / "diff/file").read_text() == "the renter's"
+    assert (layer / "link").read_text() == f"LINK{cid}" and (layer / "lower").read_text() == f"l/INIT{cid}:l/IMAGE"
+    assert not host.journal.exists()
 
 
-def test_a_failed_start_gives_the_files_back(host):
-    b = host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
-    host.job.replace("bbbb")
-    host.job.move()
-    host.job.move_back()
-    assert (host.a / "diff/file").exists() and (b / "link").read_text() == "LINKbbbb"
-    assert host.job.settle() == {"pod": "aaaa", "kept_by": "a"}
-    assert host.containers["aaaa"]["Name"] == "/pod" and list(host.containers) == ["aaaa"]
+def test_the_replacement_gets_the_files_and_only_then_the_name(host):
+    job = go(host, "create")
+    new = host.containers["bbbb"]
+    assert new["Name"] == "/layer_swap_new_pod-id" and new["Image"] == "sha256:image"
+    assert new["HostConfig"] == {"Runtime": "sysbox-runc", "RestartPolicy": {"Name": "no"}, "StorageOpt": {"size": "1g"}}
+    job.exchange()
+    job.exchange()  # a repeated request must not swap them back
+    job.start()
+    assert job.commit() is None
+    assert_pod(host, "bbbb")
+    assert host.repairs == [f"{host.a}/diff"]
 
 
-def test_a_crash_before_the_replacement_was_written_down_keeps_the_pod(host):
-    host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
-    assert swap.LayerSwap("pod-id").settle() == {"pod": "aaaa", "kept_by": "a"}
-    assert host.containers["aaaa"]["Name"] == "/pod" and list(host.containers) == ["aaaa"]
+@pytest.mark.parametrize("until", STEPS)
+def test_an_undo_after_any_step_gives_the_pod_back(host, until):
+    go(host, until)
+    # the next process does it: the one that failed may be gone
+    assert swap.LayerSwap("pod-id").recover() == {"pod": "aaaa"}
+    assert_pod(host, "aaaa")
+    assert not host.b.exists() or until in ("prepare", "park")
+    if until in ("exchange", "start"):
+        assert host.repairs[-1] == f"{host.b}/diff"  # before the files leave that path
 
 
-def test_a_crash_right_after_the_exchange_is_finished_for_the_replacement(host):
-    b = host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
-    host.job.replace("bbbb")
-    swap.exchange(str(host.a), str(b))
-    assert swap.LayerSwap("pod-id").settle() == {"pod": "bbbb", "kept_by": "b"}
-    assert (b / "diff/file").exists() and (b / "link").read_text() == "LINKbbbb"
+def test_a_start_that_docker_has_not_ended_is_not_undone(host):
+    job = go(host, "exchange")
+    host.start_error = TimeoutError()
+    with pytest.raises(swap.Refused, match="still_starting"):
+        job.start()
+    assert host.journal.exists() and (host.b / "diff/file").exists()
 
 
-def test_a_running_replacement_or_another_image_is_refused(host):
-    b = host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
-    host.job.replace("bbbb")
-    host.containers["bbbb"]["State"] = {"Running": True, "Pid": 7}
-    with pytest.raises(swap.Refused, match="container_running"):
-        host.job.move()
-    assert (host.a / "diff/file").exists()
-    (b / "lower").write_text("l/INITbbbb:l/OTHER")
-    host.containers["bbbb"]["State"] = {"Running": False}
-    with pytest.raises(swap.Refused, match="other_image_layers"):
-        host.job.replace("bbbb")
+def test_committed_is_finished_and_not_undone(host, monkeypatch):
+    job = go(host, "start")
+    monkeypatch.setattr(job, "_finish", lambda: 1 / 0)
+    assert "ZeroDivisionError" in job.commit()["left"]  # the recreate is still a success
+    assert swap.LayerSwap("pod-id").recover() == {"pod": "bbbb"}
+    assert_pod(host, "bbbb")
+
+
+@pytest.mark.parametrize("until", STEPS)
+def test_a_delete_removes_both_and_undoes_nothing(host, until):
+    go(host, until)
+    repairs = len(host.repairs)
+    swap.LayerSwap("pod-id").delete()
+    assert not host.containers and not host.journal.exists() and len(host.repairs) == repairs
+    assert not host.a.exists() and not host.b.exists()
+
+
+def test_a_replacement_docker_forgot_in_a_power_cut_leaves_nothing_behind(host):
+    go(host, "exchange")
+    del host.containers["bbbb"]
+    swap.LayerSwap("pod-id").recover()
+    assert_pod(host, "aaaa")
+    assert not host.b.exists() and not os.path.lexists(host.b.parent / "l/LINKbbbb")
 
 
 def test_files_at_neither_path_change_nothing(host):
-    host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
-    host.job.replace("bbbb")
+    go(host, "create")
     host.a.rename(host.a.with_name("gone"))
     with pytest.raises(RuntimeError, match="neither path"):
-        swap.LayerSwap("pod-id").settle()
+        swap.LayerSwap("pod-id").recover()
     assert set(host.containers) == {"aaaa", "bbbb"} and host.journal.exists()
 
 
-def test_a_stop_that_sysbox_has_not_finished_is_waited_for(host, monkeypatch):
-    host.add("bbbb", "pod", **{swap.TOKEN_LABEL: "token"})
-    for container in host.containers.values():
-        container["HostConfig"]["Runtime"] = "sysbox-runc"
-    monkeypatch.setattr(swap, "repairs_owners", lambda info: True)
-    monkeypatch.setattr(swap.time, "sleep", lambda seconds: None)
-    log = ["unregister aaaa: chown", "unregister aaaa: chown", "unregistered container aaaa", "unregistered container aaaa"]
-    monkeypatch.setattr(swap, "sysbox_log", lambda c: log.pop(0) if c == "aaaa" and log else "")
-    host.job.replace("bbbb")
-    assert log == []
-    host.job.replace("bbbb")  # not running when the recreate began: Sysbox need not know it
-    host.job.journal["ran"] = True
-    with pytest.raises(swap.Refused, match="stop_unconfirmed"):
-        host.job.replace("bbbb")
+def test_a_layer_is_free_after_three_reads_with_nothing_open_in_it(host):
+    inside = [f"{host.a}/diff/some/dir"]
+    host.sysbox = [[], inside, [], [], inside, [], [], [], inside]
+    go(host, "park")
+    assert host.sysbox == [inside]
 
 
-def test_the_line_after_a_finished_stop_does_not_hide_it(monkeypatch):
-    lines = ["registered new container aaaa", "unregister aaaa: chown rootfs overlayfs upper layer at /data/docker/x",
-             "unregistered container aaaa", "released resources for container aaaa"]
+def test_refused_while_the_pod_is_untouched(host, monkeypatch):
+    def reason():
+        before = json.dumps(host.containers)
+        with pytest.raises(swap.Refused) as refused:
+            go(host, "prepare")
+        assert json.dumps(host.containers) == before and not host.journal.exists()
+        return refused.value.reason, refused.value.retry
 
-    def run(command, **kwargs):
-        if command[0] == "systemctl":
-            return SimpleNamespace(stdout="unit\n")
-        pattern = next(a for a in command if a.startswith("--grep=")).partition("=")[2]
-        return SimpleNamespace(stdout=next(line for line in reversed(lines) if re.search(pattern, line)))
+    host.images.clear()
+    assert reason() == ("image_gone", False)
+    host.images.add("sha256:image")
+    monkeypatch.setattr(swap.os, "statvfs", lambda path: SimpleNamespace(f_bavail=0, f_frsize=4096))
+    assert reason() == ("no_space", False)
+    host.containers["aaaa"]["GraphDriver"]["Name"] = "btrfs"
+    assert reason() == ("storage_driver", False)
 
-    monkeypatch.setattr(swap.subprocess, "run", run)
-    assert swap.wait_for_sysbox("aaaa") == "unregistered container aaaa"
-    del lines[2:]
-    assert swap.sysbox_log("aaaa") == "registered new container aaaa"
+
+def test_the_container_an_earlier_failed_try_left_is_the_pod(host):
+    host.containers["aaaa"]["Name"] = "/kept_2"
+    assert go(host, "prepare").journal["a"]["id"] == "aaaa"
+    host.journal.unlink()
+    host.containers.clear()
+    assert swap.LayerSwap("pod-id").prepare(["pod"], "kept_", "token") == {"container": None}
+    assert not host.journal.exists()  # nothing to keep: the caller starts the pod fresh

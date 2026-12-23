@@ -118,32 +118,6 @@ def test_the_unit_carries_the_version_the_validator_compares(tmp_path):
     assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
 
 
-@pytest.mark.parametrize(
-    ("data_root", "before", "link"),
-    [
-        ("/data/docker", None, "/data/docker/containers"),
-        ("/data/docker", "empty", "/data/docker/containers"),
-        ("/data/docker", "old link", "/data/docker/containers"),
-        ("/data/docker", "filled", None),  # the provider's old containers
-        ("/var/lib/docker", None, None),
-    ],
-)
-def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_root, before, link):
-    (tmp_path / "etc/docker").mkdir(parents=True)
-    (tmp_path / "etc/docker/daemon.json").write_text(json.dumps({"data-root": data_root}))
-    seen = tmp_path / "var/lib/docker/containers"
-    if before:
-        seen.parent.mkdir(parents=True)
-        os.symlink("/old/containers", seen) if before == "old link" else seen.mkdir()
-    if before == "filled":
-        (seen / "aaaa").mkdir()
-
-    _install(tmp_path)
-
-    assert (os.readlink(seen) if seen.is_symlink() else None) == link
-    assert before != "filled" or (seen / "aaaa").is_dir()
-
-
 def _install_on_a_live_host(root, enable_fails: bool) -> subprocess.CompletedProcess:
     # the live-host path (no SYSBOX_SETUP_HOST_ROOT), its files under `root`; systemctl and docker are stand-ins
     log = root / "systemctl.log"
@@ -628,6 +602,51 @@ def test_a_reset_cut_off_part_way_is_finished_on_the_next_boot(tmp_path, cut_aft
     reset["main"]()
     assert fs.owners == {p: 1000 if p.endswith("renterfile") else 0 for p in fs.modes}
     assert stat.S_IMODE(fs.modes[str(fs.upper / "sudo")]) == 0o4755
+
+
+@pytest.mark.parametrize("cut_after", [None, 0, 1])
+def test_one_stopped_layer_gets_all_its_owners_back_also_under_a_clean_top(tmp_path, cut_after):
+    # DAH-8672: Sysbox changes the top first, so a stop that was cut off leaves shifted files under a top owned by 0
+    reset, fs = _fake_fs(tmp_path)
+    layer = str(fs.upper)[len(str(tmp_path)):]
+    boot_journal = reset["JOURNAL"]
+    fs.owners[str(fs.upper)] = 0
+    real, calls = reset["os"].lchown, []
+
+    def interrupted(*a):
+        if len(calls) == cut_after:
+            raise InterruptedError()
+        calls.append(a)
+        return real(*a)
+
+    reset["os"].lchown = interrupted
+    if cut_after is None:
+        assert reset["layer_mode"](layer) == reset["SHIFTED_BACK"]
+    else:
+        with pytest.raises(InterruptedError):
+            reset["layer_mode"](layer)
+        reset["os"].lchown, reset["JOURNAL"] = real, boot_journal  # the next run is a new process
+        reset["layer_mode"](layer)
+    assert fs.owners == {p: 1000 if p.endswith("renterfile") else 0 for p in fs.modes}
+    assert stat.S_IMODE(fs.modes[str(fs.upper / "sudo")]) == 0o4755
+    assert fs.xattrs[str(fs.upper / "sudo")] == {"security.capability": b"cap-bytes"}
+    reset["JOURNAL"] = boot_journal
+    assert reset["layer_mode"](layer) == reset["CLEAN"]
+
+
+def test_one_layer_is_left_alone_when_its_owners_are_not_one_pods(tmp_path):
+    reset, fs = _fake_fs(tmp_path)
+    boot_journal = reset["JOURNAL"]
+    (tmp_path / "etc/subuid").write_text(f"sysbox:{POD_BASE}:131072\n")
+    fs.owners[str(fs.upper / "sudo")] += 65536
+    before = dict(fs.owners)
+    assert reset["layer_mode"](str(fs.upper)[len(str(tmp_path)):]) == 1 and fs.owners == before
+    # nor while the repair of every layer at boot is unfinished
+    reset["JOURNAL"] = boot_journal
+    Path(boot_journal).parent.mkdir(parents=True, exist_ok=True)
+    Path(boot_journal).write_text("")
+    fs.owners[str(fs.upper / "sudo")] = 100000
+    assert reset["layer_mode"](str(fs.upper)[len(str(tmp_path)):]) == 1
 
 
 def test_the_journal_holds_one_batch_at_most(tmp_path):

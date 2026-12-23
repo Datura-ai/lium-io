@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 """Proves pod_layer_swap.py on a real machine before a validator uses it (DAH-8672). Not part of the test suite.
 
-Root on a throwaway machine with Docker, Sysbox and lium-sysbox-runc (nvidia_docker_sysbox_setup.sh); run it once per
-storage setup: overlay2 on XFS with pquota, overlay2 without quotas, the containerd image store.
+Root on a throwaway machine with Docker, Sysbox and the boot repair of nvidia_docker_sysbox_setup.sh; run it once per
+storage setup: overlay2 on XFS with pquota, overlay2 without quotas, the containerd image store. The program runs in a
+container like the executor's.
 
     pod_layer_swap_gate.py run [case ...]        every case, stops at the first failure
     pod_layer_swap_gate.py arm                   brings one pod to each crash point, then cuts the power (sysrq b)
@@ -11,10 +12,11 @@ storage setup: overlay2 on XFS with pquota, overlay2 without quotas, the contain
 GATE_GPUS=0,1:1,2,3 gives the pods GPUs before:after a recreate. Exit 0: every assert held.
 """
 import fcntl
-import hashlib
 import importlib.util
 import json
 import os
+import re
+import select
 import signal
 import subprocess
 import sys
@@ -25,14 +27,19 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROGRAM = next(p for p in (HERE / "pod_layer_swap.py", HERE / "../../neurons/validators/src/miner_jobs/pod_layer_swap.py")
                if p.exists())
+SETUP = next(p for p in (HERE / "nvidia_docker_sysbox_setup.sh", HERE / "../../neurons/executor/nvidia_docker_sysbox_setup.sh")
+             if p.exists())
+REPAIR = re.search(r"^layer_reset_program\(\) \{\n.*?<<'PY'\n(.*?\n)PY\n", SETUP.read_text(), re.S | re.M)[1]
 spec = importlib.util.spec_from_file_location("pod_layer_swap", PROGRAM)
 swap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(swap)
+swap.repair_program = REPAIR
 
-IMAGE, FLAT = "gate-image", "gate-flat"
+IMAGE, FLAT, EXECUTOR = "gate-image", "gate-flat", "gate_executor"
 STATE = Path("/root/pod_layer_swap_gate.json")
 BOOT = "/proc/sys/kernel/random/boot_id"
 SIZE_MB = 512
+STEPS = ("prepare", "park", "create", "exchange", "start")
 GPUS = (os.environ.get("GATE_GPUS") or ":").split(":")
 
 DOCKERFILE = """FROM debian:bookworm-slim
@@ -74,17 +81,27 @@ def has_quota():
 
 
 class Session:
-    """What the validator does over SSH: one process, one JSON line each way."""
+    """What the validator does over SSH into the executor's container: one process, one JSON line each way."""
 
-    def __init__(self, pod, wait=5):
-        self.process = subprocess.Popen([sys.executable, "-I", str(PROGRAM), pod.id, str(wait)], text=True,
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        self.first = json.loads(self.process.stdout.readline())
+    def __init__(self, pod, wait=5, first="recover"):
+        self.process = subprocess.Popen(
+            ["docker", "exec", "-i", EXECUTOR, "python3", "-I", str(PROGRAM), pod.id, str(wait), first, REPAIR],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.first = self.answer()
+
+    def send(self, do, **args):
+        self.process.stdin.write(json.dumps({"do": do, **args}).encode() + b"\n")
+        self.process.stdin.flush()
+
+    def answer(self):
+        return json.loads(self.process.stdout.readline())
+
+    def silent_for(self, seconds):
+        return not select.select([self.process.stdout], [], [], seconds)[0]
 
     def try_(self, do, **args):
-        self.process.stdin.write(json.dumps({"do": do, **args}) + "\n")
-        self.process.stdin.flush()
-        return json.loads(self.process.stdout.readline())
+        self.send(do, **args)
+        return self.answer()
 
     def ask(self, do, **args):
         reply = self.try_(do, **args)
@@ -99,28 +116,25 @@ class Session:
 class Pod:
     noted = False
 
-    def __init__(self, runtime="sysbox-runc", image=IMAGE, args=(), quota=None):
+    def __init__(self, runtime="sysbox-runc", image=IMAGE, quota=None, **host):
         self.id = str(uuid.uuid4())
         self.name = f"gate_{self.id[:8]}"
-        self.runtime, self.image, self.args = runtime, image, list(args)
+        self.image = image
         self.size = f"{SIZE_MB}m" if (has_quota() if quota is None else quota) else None
+        self.host = {"Runtime": runtime, **({"StorageOpt": {"size": self.size}} if self.size else {}), **host}
         self.round, self.manifest = 0, None
 
-    def create(self, image=None, extra=(), background=False):
+    def config(self, **host):
+        """The next container: Docker's own create body, as the validator sends it."""
         self.round += 1
-        self.token = f"{self.id}-{self.round}"
         gpus = GPUS[0] if self.round == 1 else GPUS[-1]
-        command = ["docker", "create", "--name", self.name, "--label", f"{swap.TOKEN_LABEL}={self.token}",
-                   "--runtime", self.runtime, "-e", f"ROUND={self.round}",
-                   *(["--storage-opt", f"size={self.size}"] if self.size else []),
-                   *(["--gpus", f'"device={gpus}"'] if gpus else []), *self.args, *extra, image or self.image,
-                   "sleep", "infinity"]
-        if background:
-            return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return sh(*command)
+        devices = [{"Driver": "nvidia", "DeviceIDs": gpus.split(","), "Capabilities": [["gpu"]]}] if gpus else None
+        return {"Image": self.image, "Cmd": ["sleep", "infinity"], "Env": [f"ROUND={self.round}"],
+                "Labels": {swap.TOKEN_LABEL: f"{self.id}-{self.round}"},
+                "HostConfig": {**self.host, "DeviceRequests": devices, **host}}
 
     def up(self):
-        self.create()
+        swap.docker("POST", "/containers/create", self.config(), name=self.name)
         docker("update", "--restart=unless-stopped", self.name)
         docker("start", self.name)
         self.sh(FILL)
@@ -162,53 +176,46 @@ class Pod:
             self.sh("rm /filler")
 
     def containers(self):
-        return docker("ps", "-aq", "--no-trunc", "--filter", f"name={self.name}").split()
+        rows = docker("ps", "-a", "--no-trunc", "--format", f'{{{{.ID}}}} {{{{.Label "{swap.TOKEN_LABEL}"}}}}').splitlines()
+        return [row.split()[0] for row in rows if f" {self.id}-" in row]
 
-    def session(self):
-        s = Session(self)
+    def session(self, wait=5, first="recover"):
+        s = Session(self, wait, first)
         assert s.first["ok"], s.first
         return s
 
-    def park(self, s):
-        """begin, then what the validator does with the old container today"""
-        self.old = self.info()["Id"]
-        self.next_token = f"{self.id}-{self.round + 1}"
-        got = s.ask("begin", name=self.name, container=self.old, token=self.next_token)
-        docker("rename", self.name, f"{self.name}__kept_{int(time.time())}")
-        docker("stop", "-t", "2", self.old)
-        return got["image"]
+    def arguments(self, **host):
+        """What each step of a recreate is asked with."""
+        config = self.config(**host)
+        return {"prepare": {"names": [self.name], "kept_prefix": f"kept_{self.id}_", "token": config["Labels"][swap.TOKEN_LABEL]},
+                "park": {"aside": f"{self.name}__prev"}, "create": {"version": "1.44", "config": config}}
 
-    def recreate(self, extra=()):
+    def go(self, s, until="start", **host):
+        """The steps of a recreate up to and with `until`; returns how long each took."""
+        self.old, arguments, took = self.info()["Id"], self.arguments(**host), {}
+        for step in STEPS[:STEPS.index(until) + 1]:
+            begun = time.monotonic()
+            s.ask(step, **arguments.get(step, {}))
+            took[step] = time.monotonic() - begun
+        return took
+
+    def recreate(self, **host):
         s = self.session()
-        times = [time.monotonic()]
-        image = self.park(s)
-        times.append(time.monotonic())
-        new = self.create(image, extra)
-        s.ask("replace", container=new)
-        times.append(time.monotonic())
-        s.ask("move")
-        times.append(time.monotonic())
-        docker("start", new)
-        times.append(time.monotonic())
-        self.took = dict(zip(("stop", "create", "move", "start"), (b - a for a, b in zip(times, times[1:]))))
-        s.ask("started")
-        assert s.ask("settle")["pod"] == new
+        self.took = self.go(s, **host)
+        assert "left" not in s.ask("commit")
         s.close()
         assert docker("ps", "-aq", "--filter", f"id={self.old}") == ""
 
     def undo(self, s):
-        s.ask("move_back")
-        docker("start", self.old)
-        s.ask("started")
-        assert s.ask("settle")["pod"] == self.old
+        assert s.ask("undo")["pod"] == self.old
         s.close()
+        docker("start", self.name)
 
     def delete(self):
-        """A pod's delete: finish what is journaled, then remove the pod; nothing of it stays on the disk."""
-        s = self.session()
-        s.close()
+        """Nothing of the pod stays on the disk, with a journal or without."""
         paths = [swap.layer_of(json.loads(docker("inspect", c))[0]) for c in self.containers()]
-        for container in self.containers():
+        self.session(first="delete").close()
+        for container in self.containers():  # had no journal: a delete as today
             docker("rm", "-fv", container)
         deadline = time.monotonic() + 30  # containerd removes a snapshot's directory a moment later
         while any(os.path.exists(p["dir"]) for p in paths) and time.monotonic() < deadline:
@@ -233,6 +240,7 @@ def store_is_clean():
         known = owned | {f"{o}-init" for o in owned} | images
         layers = {d for d in dirs if len(d) >= 64}  # shorter names are the image build's cache
         assert not layers - known, layers - known
+    assert "layer_swap_new_" not in docker("ps", "-a", "--format", "{{.Names}}")
     assert not list(Path(swap.JOURNALS).glob("*")) if os.path.isdir(swap.JOURNALS) else True
 
 
@@ -242,9 +250,8 @@ def whole_life(pod):
     """An undone recreate keeps the pod, a done one keeps the files, and a delete leaves nothing."""
     pod.up()
     s = pod.session()
-    s.ask("replace", container=pod.create(pod.park(s)))
-    s.ask("move")
-    s.ask("move")  # a repeated request moves nothing back
+    pod.go(s, "exchange")
+    s.ask("exchange")  # a repeated request moves nothing back
     pod.undo(s)
     pod.check()
     pod.recreate()
@@ -274,7 +281,8 @@ def case_flattened_image():
 def case_encrypted_volume():
     """The validator mounts the volume after each start; files the layer holds under the mount path stay hidden there."""
     volume = f"gate_{uuid.uuid4().hex[:8]}"
-    pod = Pod(args=["-v", f"{volume}:/lium-cipher", "--device", "/dev/fuse"]).up()
+    fuse = {"PathOnHost": "/dev/fuse", "PathInContainer": "/dev/fuse", "CgroupPermissions": "rwm"}
+    pod = Pod(Binds=[f"{volume}:/lium-cipher"], Devices=[fuse]).up()
     mount = "set -e; echo pw | gocryptfs -q -nonempty -allow_other /lium-cipher /workspace; "
     pod.sh("set -e; mkdir -p /workspace; echo hidden > /workspace/under; echo pw | gocryptfs -q -init /lium-cipher")
     if pod.sh("ls -l /dev/fuse; " + mount, ok=False).returncode:
@@ -292,56 +300,143 @@ def case_encrypted_volume():
 
 
 def case_full_quota():
+    """Docker cannot start any container on a used-up limit, today either: refused, and the pod runs on."""
     if not has_quota():
         return "no disk quota in this setup"
     pod = Pod().up()
-    fill_quota(pod)
+    pod.sh("head -c 4G /dev/zero > /full; cat /dev/zero >> /full", ok=False)
     s = pod.session()
-    s.ask("replace", container=pod.create(pod.park(s)))
-    s.ask("move")
-    pod.undo(s)
-    pod.recreate()
-    assert_full_and_limited(pod)
+    refused = s.try_("prepare", **pod.arguments()["prepare"])
+    assert refused["reason"] == "no_space" and not refused["retry"], refused
+    s.close()
+    pod.round = 1
     pod.sh("rm /full")
+    pod.check()
+    pod.recreate()
     pod.check()
     pod.delete()
 
 
-def fill_quota(pod):
-    pod.sh("head -c 4G /dev/zero > /full", ok=False)
-    pod.sh("for i in $(seq 1 2000); do echo x > /renter/.x$i || break; done; rm -f /renter/.x*; cat /dev/zero >> /full", ok=False)
-    hard, _, used = swap.ProjectQuota.of(swap.layer_of(pod.info())).get()
-    assert hard - used < 128, (hard, used)
-
-
 def disk_limit(pod):
-    """The pod's own limit, plus the room a start needs for each time its disk was found full."""
-    hard, soft, used = swap.ProjectQuota.of(swap.layer_of(pod.info())).get()
-    room = swap.QUOTA_HEADROOM // 512
-    assert hard == soft and hard - SIZE_MB * 2048 in (0, room, 2 * room), (hard, soft, used)
-    return hard, used
-
-
-def assert_full_and_limited(pod):
-    hard, used = disk_limit(pod)
-    assert hard > SIZE_MB * 2048 and hard - used < swap.QUOTA_HEADROOM // 512 + 2048, (hard, used)
+    """The pod's own limit moved with its files."""
+    kb = int(pod.sh("df -k --output=size / | tail -n 1"))
+    assert kb == SIZE_MB * 1024, kb
 
 
 def case_large():
-    """100 GB (allocated, not written) and a million files: the move itself takes no longer. Sysbox changes the owner of
-    every file at a stop, which can outlast docker stop's own wait of 30 s: an undo right then must wait for it too."""
+    """100 GB (allocated, not written) and a million files: the exchange itself takes no longer. Sysbox changes the owner
+    of every file at a stop, which can outlast docker stop."""
     pod = Pod(quota=False).up()
     pod.sh("fallocate -l 100G /large; mkdir /files; cd /files; seq 1000000 | xargs touch")
     s = pod.session()
-    pod.park(s)
+    pod.go(s, "park")
     pod.undo(s)
     pod.check()
     pod.recreate()
     assert pod.sh("stat -c %s /large; ls -U /files | wc -l").split() == [str(100 << 30), "1000000"]
-    assert pod.took["move"] < 1, pod.took
+    assert pod.took["exchange"] < 6, pod.took  # of it 2 s are the three reads that show the layers free
     pod.check()
     pod.delete()
     return "ok, " + ", ".join(f"{step} {seconds:.2f} s" for step, seconds in pod.took.items())
+
+
+def owners(pod):
+    """How many entries of the pod's layer are owned from Sysbox's range."""
+    first, count = subuid_range()
+    layer = swap.layer_of(pod)["dir"][len(swap.HOST):]
+    return int(sh("bash", "-c", f"find {layer}/{{diff,fs}} -uid +{first - 1} -uid -{first + count} 2>/dev/null | wc -l"))
+
+
+def subuid_range():
+    line = next(x for x in Path("/etc/subuid").read_text().splitlines() if x.startswith("sysbox:"))
+    return tuple(map(int, line.split(":")[1:]))
+
+
+def case_slow_stop():
+    """Docker says exited while Sysbox still gives the files their owners back, as on a slow disk: here sysbox-mgr is
+    halted in the middle of it. The park must wait, or the exchange would leave files with a wrong owner."""
+    pod = Pod(quota=False).up()
+    pod.sh("mkdir /files; cd /files; seq 200000 | xargs touch")
+    if not owners(pod.info()):
+        pod.delete()
+        return "Sysbox changes no owners on this kernel (shiftfs)"
+    manager = int(sh("pgrep", "-x", "sysbox-mgr"))
+    s = pod.session()
+    arguments = pod.arguments()
+    pod.old = pod.info()["Id"]
+    s.ask("prepare", **arguments["prepare"])
+    path = swap.layer_of(pod.info())["dir"][len(swap.HOST):] + "/"
+    s.send("park", **arguments["park"])
+    try:
+        while not any(p.startswith(path) for p in swap.open_in_sysbox()):
+            assert s.silent_for(0), ("answered before Sysbox was seen in the layer", s.answer())
+        os.kill(manager, signal.SIGSTOP)
+        begun = time.monotonic()
+        while swap.running(swap.inspect(pod.old)) and time.monotonic() - begun < 180:
+            time.sleep(1)
+        exited = not swap.running(swap.inspect(pod.old))
+        assert s.silent_for(10), s.answer()
+        left = owners(swap.inspect(pod.old))
+        assert left, "Sysbox was done before it was halted"
+    finally:
+        os.kill(manager, signal.SIGCONT)
+    assert s.answer()["ok"]
+    assert owners(swap.inspect(pod.old)) == 0
+    for step in ("create", "exchange", "start", "commit"):
+        s.ask(step, **arguments.get(step, {}))
+    s.close()
+    pod.check()
+    pod.delete()
+    return f"ok, Docker said {'exited' if exited else 'running'} with {left} files not yet given back"
+
+
+def case_shifted_owners():
+    """What a stop that was cut off leaves: files in Sysbox's range below a top that is already owned by 0."""
+    pod = Pod().up()
+    docker("stop", "-t", "2", pod.name)
+    time.sleep(5)
+    first, _ = subuid_range()
+    layer = swap.layer_of(pod.info())
+    top = Path(layer["dir"], os.path.basename(layer["upper"]))
+    for entry in [*top.glob("renter/**/*"), top / "renter"]:
+        stat = entry.lstat()
+        if stat.st_uid >= first:
+            continue  # a hard link seen before
+        os.lchown(entry, stat.st_uid + first, stat.st_gid + first)
+        if not entry.is_symlink():
+            entry.chmod(stat.st_mode & 0o7777)
+    assert owners(pod.info()) and top.stat().st_uid == 0
+    pod.recreate()
+    pod.check()
+    pod.delete()
+
+
+def case_connection_lost():
+    """During the create and during the start: the pod's lock stays taken until Docker answers, and the next process
+    gives the pod back. Then the same with the helper killed, where nothing holds the lock but Docker still works."""
+    pod = Pod(quota=False).up()
+    pod.sh("mkdir /files; cd /files; seq 200000 | xargs touch")
+    for step in ("create", "start"):
+        for killed in (False, True):
+            s = pod.session()
+            arguments = pod.arguments()
+            pod.old = pod.info()["Id"]
+            for before in STEPS[:STEPS.index(step)]:
+                s.ask(before, **arguments.get(before, {}))
+            s.send(step, **arguments.get(step, {}))
+            time.sleep(0.3 if step == "start" else 0)
+            if killed:
+                sh("pkill", "-KILL", "-f", f"pod_layer_swap.py {pod.id}")
+            s.process.stdin.close()
+            if step == "start" and not killed:
+                assert Session(pod, wait=0).first["reason"] == "locked"
+            s = pod.session(wait=600)
+            assert s.first["pod"] == pod.old, s.first
+            s.close()
+            docker("start", pod.name)
+            pod.round -= 1
+            pod.check()
+    pod.delete()
 
 
 def case_five_in_a_row():
@@ -361,14 +456,13 @@ def case_start_fails():
     port = subprocess.Popen([sys.executable, "-m", "http.server", "18099", "--bind", "127.0.0.1"], stderr=subprocess.DEVNULL)
     time.sleep(2)
     try:
-        for extra in (["-p", "127.0.0.1:18099:80"], ["--sysctl", "net.ipv4.gate_none=1"]):
+        for bad in ({"PortBindings": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18099"}]}},
+                    {"Sysctls": {"net.ipv4.gate_none": "1"}}):
             pod = Pod().up()
             s = pod.session()
-            new = pod.create(pod.park(s), extra)
-            s.ask("replace", container=new)
-            s.ask("move")
-            assert docker("start", new, ok=False).returncode != 0
-            assert s.try_("started")["reason"] == "not_running"
+            pod.go(s, "exchange", **bad)
+            refused = s.try_("start")
+            assert refused["reason"] == "docker", refused
             pod.undo(s)
             pod.check()
             pod.recreate()
@@ -384,104 +478,109 @@ def case_refusals():
 
     # another process holds the pod's lock
     s = pod.session()
-    assert Session(pod, wait=1).first == {"ok": False, "reason": "locked", "retry": True}
+    assert Session(pod, wait=1).first["reason"] == "locked"
 
-    # the replacement comes from another image
-    pod.park(s)
-    other = pod.create(FLAT if docker("images", "-q", FLAT) else "debian:bookworm-slim")
-    assert s.try_("replace", container=other)["reason"] in ("other_image_layers", "layer_format")
-    assert s.ask("settle")["pod"] == pod.old
-    docker("start", pod.name)
+    # the replacement would run under another runtime
+    arguments = pod.arguments(Runtime="runc")
+    pod.old = pod.info()["Id"]
+    s.ask("prepare", **arguments["prepare"])
+    s.ask("park", **arguments["park"])
+    refused = s.try_("create", **arguments["create"])
+    assert refused["reason"] == "other_runtime" and not refused["retry"], refused
+    pod.undo(s)
     pod.check()
 
-    # somebody started the empty replacement before the move: it is not swapped under a running pod
-    new = pod.create(pod.park(s))
-    s.ask("replace", container=new)
-    docker("start", new)
-    assert s.try_("move")["reason"] == "container_running"
-    assert s.ask("settle")["pod"] == pod.old
-    docker("start", pod.name)
+    # somebody started the empty replacement: nothing is exchanged under a running container
+    s = pod.session()
+    pod.go(s, "create")
+    docker("start", f"layer_swap_new_{pod.id}")
+    assert s.try_("exchange")["reason"] == "container_running"
+    pod.undo(s)
     pod.check()
 
-    # Sysbox without the wrapper that repairs owners after a failed start
-    assert swap.repairs_owners(pod.info()), "install lium-sysbox-runc first"
-    swap.OWNER_REPAIR_RUNTIME += "-not-there"
-    try:
-        swap.LayerSwap(pod.id).begin(pod.name, pod.name, "x")
-        raise AssertionError("not refused")
-    except swap.Refused as e:
-        assert e.reason == "owner_repair_not_installed" and e.retry
-    finally:
-        swap.OWNER_REPAIR_RUNTIME = swap.OWNER_REPAIR_RUNTIME.removesuffix("-not-there")
-
-    # an owner repair that was cut off: the layer stays at its path, whose next start finishes it
-    layer = swap.layer_of(pod.info())
-    docker("stop", "-t", "2", pod.name)
-    suid = layer["upper"] + "/renter/suid"
-    pending = Path(swap.OWNER_REPAIRS, f"pending-{hashlib.sha256(layer['upper'].encode()).hexdigest()[:16]}.jsonl")
+    # the boot's repair of every layer was cut off
+    pending = Path(swap.OWNER_REPAIR_UNFINISHED)
     pending.parent.mkdir(exist_ok=True)
-    pending.write_text(json.dumps({"p": suid, "m": 0o4755, "c": None}) + "\n")
-    os.chmod(suid, 0o755)
-    refused = s.try_("begin", name=pod.name, container=pod.info()["Id"], token="x")
-    assert refused["reason"] == "owner_repair_pending" and refused["retry"], refused
-    assert not os.path.exists(f"{swap.JOURNALS}/{pod.id}.json")
-    docker("start", pod.name)
-    assert not pending.exists()
-    pod.check()
+    pending.write_text("")
+    s = pod.session()
+    refused = s.try_("prepare", **pod.arguments()["prepare"])
+    assert refused["reason"] == "owner_repair_unfinished" and refused["retry"], refused
+    pending.unlink()
     s.close()
-    pod.recreate()
+    pod.check()
+
+    # an earlier failed try left the pod under the name it is kept with
+    docker("stop", pod.name)
+    kept = f"kept_{pod.id}_1"
+    docker("rename", pod.name, kept)
+    s = pod.session()
+    arguments = pod.arguments()
+    assert s.ask("prepare", **arguments["prepare"])["container"]
+    for step in (*STEPS[1:], "commit"):
+        s.ask(step, **arguments.get(step, {}))
+    s.close()
     pod.check()
     pod.delete()
+    assert pod.session().try_("prepare", **pod.arguments()["prepare"]) == {"ok": True, "container": None}
 
 
 # --- crashes -------------------------------------------------------------------------------------------------------
 
-POINTS = ["journal", "parked", "creating", "created", "replaced", "full_parked", "full_raised", "links", "moved",
-          "started", "settling", "removed", "exchanged_synced", "exchanged"]
+POINTS = ["journal", "parked", "repaired", "creating", "registered", "created", "linked", "exchanged", "starting", "started",
+          "committed", "removed", "undo_exchanged", "deleting", "swapped_synced", "swapped"]
 
 
 def bring_to(pod, point, die):
     """One recreate inside this process, cut off by die() at the point."""
-    lock = open(f"{swap.LOCKS}/lium-pod-layer-swap.{pod.id}", "a")
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    swap.lock = open(swap.LOCKS + pod.id, "a")
+    fcntl.flock(swap.lock, fcntl.LOCK_EX)
     job = swap.LayerSwap(pod.id)
+    arguments = pod.arguments()
 
-    def after(function, when=lambda n: True, sync=False):
-        original, calls = getattr(*function), []
+    def after(function, when=lambda *args: True, sync=False):
+        original = getattr(*function)
 
         def wrapped(*args, **kw):
             result = original(*args, **kw)
-            calls.append(1)
-            if when(len(calls)):
+            if when(*args):
                 if sync:
                     os.sync()
                 die()
             return result
         setattr(*function, wrapped)
 
-    pod.old = pod.info()["Id"]
-    if point == "journal":
-        after((job, "save"))
-    image = job.begin(pod.name, pod.old, f"{pod.id}-{pod.round + 1}")["image"]
-    docker("rename", pod.name, f"{pod.name}__kept_1")
-    docker("stop", "-t", "2", pod.old)
-    if point in ("parked", "full_parked"):
-        die()
-    if point == "creating":
-        pod.create(image, background=True)
+    def unanswered(method, path, body=None, timeout=0, **query):
+        """The request reaches Docker, and then this process is gone."""
+        connection = swap.DockerConnection("docker", timeout=60)
+        connection.request(method, f"{path}?{swap.urllib.parse.urlencode(query)}", body and json.dumps(body),
+                           {"Content-Type": "application/json"})
         time.sleep(0.05)
         die()
-    new = pod.create(image)
-    if point == "created":
+
+    def until(step):
+        for s in STEPS[:STEPS.index(step) + 1]:
+            getattr(job, s)(**arguments.get(s, {}))
+
+    pod.old = pod.info()["Id"]
+    whole_step = {"journal": "prepare", "created": "create", "exchanged": "exchange", "started": "start"}
+    if point in whole_step:
+        until(whole_step[point])
         die()
-    job.replace(new)
-    if point == "replaced":
-        die()
-    if point == "full_raised":
-        after((swap.ProjectQuota, "limit"))
-    if point.startswith("exchanged"):
-        after((swap, "exchange"), sync=point.endswith("synced"))
-    if point == "links":
+    if point == "parked":
+        after((swap, "stop"))
+    if point == "repaired":
+        after((swap, "repair_owners"))
+    if point == "creating":
+        until("park")
+        config = arguments["create"]["config"]
+        config["HostConfig"]["StorageOpt"] = pod.host.get("StorageOpt")
+        job.save(creating=True)
+        unanswered("POST", "/containers/create", config, name=job.staging)
+    if point == "registered":  # Docker has it, the journal does not
+        after((swap, "docker"), lambda method, path, *_: path.endswith("/containers/create"))
+    if point.startswith("swapped"):
+        after((swap, "swap_directories"), sync=point.endswith("synced"))
+    if point == "linked":
         original = swap.overwrite
 
         def first_only(path, text):
@@ -490,25 +589,26 @@ def bring_to(pod, point, die):
             if changed:
                 die()
         swap.overwrite = first_only
-    job.move()
-    assert point != "full_raised", "the limit was not raised"
-    if point == "moved":
-        die()
-    docker("start", new)
-    if point == "started":
-        die()
-    job.started()
-    if point == "settling":
-        after((job, "holder"))
+    if point == "starting":
+        until("exchange")
+        unanswered("POST", f"/containers/{job.journal['b']['id']}/start")
+    until("start")
+    if point == "undo_exchanged":
+        after((swap, "swap_directories"))
+        job.undo()
+    if point == "deleting":
+        after((swap, "remove"))
+        job.delete()
+    if point == "committed":
+        after((job, "save"))
     if point == "removed":
         after((swap, "remove"))
-    job.settle()
+    job.commit()
     raise AssertionError(f"{point} was never reached")
 
 
 def points():
-    overlay2 = docker("info", "-f", "{{.Driver}}") == "overlay2"
-    return [p for p in POINTS if (has_quota() or not p.startswith("full")) and (overlay2 or p != "links")]
+    return [p for p in POINTS if p != "linked" or docker("info", "-f", "{{.Driver}}") == "overlay2"]
 
 
 def recovered(pod, point, then_delete):
@@ -516,15 +616,14 @@ def recovered(pod, point, then_delete):
         pod.delete()
         return
     s = pod.session()  # recovery is the first thing the next process does
-    assert s.first["pod"], s.first
     s.close()
-    if point != "parked":  # that one is recreated as it is: after a power cut it has not run since the boot
-        docker("start", pod.name)
-        if point.startswith("full"):
-            assert_full_and_limited(pod)
-            pod.sh("rm /full")
-        pod.check()
-    pod.round = next(int(e[6:]) for e in pod.info()["Config"]["Env"] if e.startswith("ROUND="))
+    if point == "deleting":
+        assert s.first["pod"] is None and not pod.containers()
+        return
+    docker("start", pod.name)
+    pod.round = int(pod.sh("echo $ROUND"))
+    assert pod.round == (2 if point in ("committed", "removed") else 1)
+    pod.check()
     pod.recreate()
     pod.check()
     pod.delete()
@@ -534,8 +633,6 @@ def case_validator_killed():
     for point in points():
         for then_delete in (False, True):
             pod = Pod().up()
-            if point.startswith("full"):
-                fill_quota(pod)
             child = os.fork()
             if child == 0:
                 try:
@@ -555,8 +652,6 @@ def arm():
     for point in points():
         for then_delete in (False, True):
             pod = Pod().up()
-            if point.startswith("full"):
-                fill_quota(pod)
             armed.append((pod, point, then_delete))
     pods = [{**vars(p), "point": point, "then_delete": d} for p, point, d in armed]
     STATE.write_text(json.dumps({"boot": swap.read(BOOT), "pods": pods}))
@@ -588,6 +683,9 @@ def check():
 def build():
     if not docker("images", "-q", IMAGE):
         sh("docker", "build", "-q", "-t", IMAGE, "-", input=DOCKERFILE)
+        docker("run", "-d", "--name", EXECUTOR, "--restart=always", "--privileged", "--pid=host",
+               "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", f"{PROGRAM.parent}:{PROGRAM.parent}:ro",
+               "python:3.11-slim", "sleep", "infinity")
 
 
 def run(names):
