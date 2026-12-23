@@ -22,12 +22,8 @@ from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
-# Redis set of executor UUIDs that have ever presented a valid TDX quote.
-# Minimal-G5 ratchet: once an executor is known-CVM, an omitted quote is treated
-# as a bypass attempt (fail-closed), not as a
-# bare-metal node.
-TDX_ATTESTED_EXECUTOR_SET = "tdx_attested_executors"
-# executor uuid -> the host keys ("<type> <base64>", one per line) its last verified quote came with
+# Minimal-G5 ratchet: executor uuid -> the host keys ("<type> <base64>", one per line) its last verified quote came
+# with. An executor in it that omits its quote is a bypass attempt (fail-closed), not a bare-metal node.
 TDX_ATTESTED_HOST_KEYS = "tdx_attested_host_keys"
 
 
@@ -614,15 +610,12 @@ class AttestationService:
         if self.redis_service is None:
             return
         try:
-            await self.redis_service.sadd(TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid))
-            attested_keys = _host_key_bodies(executor.ssh_host_key)
-            if attested_keys:
-                await self.redis_service.hset(
-                    TDX_ATTESTED_HOST_KEYS, str(executor.uuid), "\n".join(sorted(attested_keys))
-                )
+            await self.redis_service.hset(
+                TDX_ATTESTED_HOST_KEYS, str(executor.uuid), "\n".join(sorted(_host_key_bodies(executor.ssh_host_key)))
+            )
         except Exception as exc:
             logger.warning(_m(
-                "Failed to record attested executor in ratchet set",
+                "Failed to record attested executor in the ratchet",
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
 
@@ -634,57 +627,36 @@ class AttestationService:
         if executor.tdx_quote or self.redis_service is None:
             return
         try:
-            is_ratcheted = await self.redis_service.is_elem_exists_in_set(
-                TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid)
-            )
+            stored = await self.redis_service.hget(TDX_ATTESTED_HOST_KEYS, str(executor.uuid))
         except Exception as exc:
             logger.warning(_m(
-                "Failed to check attested-executor ratchet set",
+                "Failed to check the attested-executor ratchet",
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
             return
-        if (
-            is_ratcheted
-            and teardown
-            and await self._reports_attested_host_key(executor)
-            and self._build_known_hosts(executor) is not None
-        ):
+        if not stored:
+            return
+        attested = _host_key_bodies(stored.decode() if isinstance(stored, bytes) else stored)
+        reported = _host_key_bodies(executor.ssh_host_key)
+        if teardown and reported and reported <= attested and self._build_known_hosts(executor) is not None:
             # stopping or deleting a rental needs only the host key the node was attested with, never unpinned SSH
             logger.warning(_m(
                 "Previously attested executor omitted its TDX quote; host-key-only teardown",
                 extra=get_extra_info({"executor_uuid": executor.uuid, "reason": "quote_omitted_teardown"}),
             ))
             return
-        if is_ratcheted:
-            logger.warning(_m(
-                "Attestation rejected: previously attested executor omitted its TDX quote",
-                extra=get_extra_info({
-                    "executor": f"{executor.address}:{executor.port}",
-                    "executor_uuid": executor.uuid,
-                    "reason": "quote_omitted_ratcheted",
-                }),
-            ))
-            raise AttestationError(
-                f"Executor {executor.address}:{executor.port} previously attested as a CVM "
-                "but omitted its TDX quote (fail-closed)"
-            )
-
-    async def _reports_attested_host_key(self, executor: ExecutorSSHInfo) -> bool:
-        """Every host key the node reports now is one it was attested with (`_record_attested_executor`). No stored
-        key (recorded before keys were kept) or an unreadable one is False: the quote-less teardown fails closed."""
-        reported = _host_key_bodies(executor.ssh_host_key)
-        try:
-            stored = await self.redis_service.hget(TDX_ATTESTED_HOST_KEYS, str(executor.uuid))
-        except Exception as exc:
-            logger.warning(_m(
-                "Failed to read the attested host keys",
-                extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
-            ))
-            return False
-        if isinstance(stored, bytes):
-            stored = stored.decode()
-        attested = _host_key_bodies(stored)
-        return bool(reported) and bool(attested) and reported <= attested
+        logger.warning(_m(
+            "Attestation rejected: previously attested executor omitted its TDX quote",
+            extra=get_extra_info({
+                "executor": f"{executor.address}:{executor.port}",
+                "executor_uuid": executor.uuid,
+                "reason": "quote_omitted_ratcheted",
+            }),
+        ))
+        raise AttestationError(
+            f"Executor {executor.address}:{executor.port} previously attested as a CVM "
+            "but omitted its TDX quote (fail-closed)"
+        )
 
     def _build_known_hosts(
         self,
