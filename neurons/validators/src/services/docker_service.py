@@ -3212,6 +3212,15 @@ class _KeepLayerSwap(_EditSwap):
         await self._record_parked(True)
         if self.parked_record_key is not None and not self.parked_recorded:
             raise LayerNotKept("park_not_recorded")
+        if self.redis is not None:
+            # the undo ends the node's journal before the pod runs again: until it does, the node check may start it
+            try:
+                async with asyncio.timeout(_EDIT_PARKED_RECORD_TIMEOUT_SECONDS):
+                    await self.redis.set(
+                        self._restart_key, STOPPED_BY_RECOVERY_RENAMING, ex=KEPT_LAYER_SWAP_TTL_SECONDS, nx=True
+                    )
+            except Exception as exc:
+                raise LayerNotKept("park_not_recorded") from exc
         self.parked_name = parked
         await self._unless_deleted(self.layer.ask("park", aside=parked))
         return parked
@@ -3220,11 +3229,15 @@ class _KeepLayerSwap(_EditSwap):
     def _own_swap_key(self) -> str:
         return f"{KEPT_LAYER_SWAP_PREFIX}{self.executor_id}:{self.pod_id}"
 
-    async def _forget_own_swap(self) -> None:
-        if self.redis is not None and self.executor_id:
+    @property
+    def _restart_key(self) -> str:
+        return f"{STOPPED_BY_RECOVERY_PREFIX}{self.pod_id}"
+
+    async def _forget(self, key: str) -> None:
+        if self.redis is not None:
             with contextlib.suppress(Exception):  # it expires
                 async with asyncio.timeout(_EDIT_PARKED_RECORD_TIMEOUT_SECONDS):
-                    await self.redis.delete(self._own_swap_key)
+                    await self.redis.delete(key)
 
     async def park_again(self) -> None:
         """Before the run is tried once more: the failed replacement goes, the pod gets its files back and is parked anew."""
@@ -3262,7 +3275,8 @@ class _KeepLayerSwap(_EditSwap):
             logger.warning(
                 _m("Old container not removed yet; the node check does it", extra=get_extra_info({**self.default_extra, "error": left}))
             )
-        await self._forget_own_swap()
+        await self._forget(self._own_swap_key)
+        await self._forget(self._restart_key)
         await self.layer.close()
 
     async def _finish(self, exc) -> bool:
@@ -3284,11 +3298,13 @@ class _KeepLayerSwap(_EditSwap):
                 self.put_back_failed = True
                 await self._put_back()
                 self.put_back_failed = False
-                await self._forget_own_swap()
+                await self._forget(self._own_swap_key)
             await self.layer.close()  # its start lock would refuse the start below
             if stopped_by_us:
                 self.parked_id = self.parked_id or self.recovered_id
                 await self._start_restored(start=not await self._parked_gpus_missing_from_node())
+                if self.undo_error is None:
+                    await self._forget(self._restart_key)
         except Exception as undo_exc:  # noqa: BLE001 — logged; the create's own result stands
             logger.error(
                 _m(

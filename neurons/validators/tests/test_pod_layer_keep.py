@@ -98,7 +98,8 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, redis_set=None, **payload):
+        svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
         payload = _payload(**{**defaults, **payload})
@@ -115,8 +116,20 @@ def recreate(monkeypatch):
         monkeypatch.setattr(svc, "_guard_pod_network_before_start", AsyncMock(return_value="net-id"))
         monkeypatch.setattr(svc, "hold_node_until_probe_passes", AsyncMock())
 
+        restart_key = f"stopped_by_recovery:{payload.pod_id}"
+
+        def restart_on_record():
+            redis = svc.redis_service
+            written = [call for call in redis.set.await_args_list if call.args[0] == restart_key]
+            # "renaming": the node check starts the pod, and a stop's own mark is not written over
+            assert all(call.args[1] == "renaming" and call.kwargs["nx"] for call in written)
+            return bool(written) and restart_key not in [call.args[0] for call in redis.delete.await_args_list]
+
         async def bring_up(**kwargs):
             helper.events.append(f"start {kwargs['container_name']}")
+            helper.on_record_at_start = restart_on_record()
+            if start_error:
+                raise start_error
 
         monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock(side_effect=bring_up))
         # the real run on a Docker API double: what the helper gets is what Docker would have got
@@ -145,7 +158,12 @@ def recreate(monkeypatch):
         assert not api.create_container.called and not api.start.called
         assert not client.pulled_images
         return SimpleNamespace(
-            result=result, svc=svc, payload=payload, pod=f"pod_{payload.pod_id}", executor_id=payload.executor_id
+            result=result,
+            svc=svc,
+            payload=payload,
+            pod=f"pod_{payload.pod_id}",
+            executor_id=payload.executor_id,
+            restart_on_record=restart_on_record(),
         )
 
     return go
@@ -164,6 +182,7 @@ async def test_the_replacement_gets_the_files_and_the_old_container_goes_before_
     own = f"kept_layer_swap:{done.executor_id}:{done.payload.pod_id}"
     assert own in [call.args[0] for call in done.svc.redis_service.set.await_args_list]
     done.svc.redis_service.delete.assert_any_await(own)  # this recreate is over
+    assert not done.restart_on_record
     assert helper.requests["park"]["aside"].startswith(prepared["kept_prefix"])  # a name no sweep removes
     assert created["version"] == "1.45"
     assert created["config"]["image"] == IMAGE  # not the template's tag, and no build
@@ -187,6 +206,31 @@ async def test_a_failed_step_puts_the_pod_back_and_starts_it(recreate, step, aft
     # the start only once the session, and the pod's start lock with it, is closed
     assert helper.events == ["open", *SWAP[: SWAP.index(step) + 1], "undo", "close", f"start {done.pod}"]
     assert done.svc.hold_node_until_probe_passes.called == (code != FailedContainerErrorCodes.PodDownNotHostFault)
+
+
+@pytest.mark.parametrize("start_error", [None, RuntimeError("no answer")])
+@pytest.mark.asyncio
+async def test_the_node_check_may_start_the_pod_until_it_runs_again(recreate, start_error):
+    # the undo ended the node's journal: were the validator to stop before the start, only this record is left
+    helper = Helper(answers={"start": [{"reason": "docker", "detail": "no such device"}]})
+    done = await recreate(helper, start_error=start_error)
+
+    assert helper.on_record_at_start
+    assert done.restart_on_record == (start_error is not None)
+
+
+@pytest.mark.asyncio
+async def test_a_restart_that_cannot_be_recorded_parks_nothing(recreate):
+    helper = Helper()
+
+    async def no_redis(key, *args, **kwargs):
+        if key.startswith("stopped_by_recovery:"):
+            raise ConnectionError("redis")
+
+    done = await recreate(helper, redis_set=no_redis)
+
+    assert "container_layer_not_kept" in done.result.detail
+    assert "park" not in helper.asked
 
 
 @pytest.mark.parametrize("undo_fails", [False, True])
