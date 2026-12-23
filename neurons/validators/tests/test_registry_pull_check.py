@@ -230,23 +230,46 @@ async def test_resets_fail_the_node_only_twice_in_a_row_and_only_while_the_valid
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,correct_digest", [(404, True), (401, True), (503, True), (200, False), (200, True)])
-async def test_ghcr_failure_requires_the_pinned_manifest(context_factory, status, correct_digest):
+@pytest.mark.parametrize("image", [module.REGISTRY_PULL_IMAGE, module.GHCR_PULL_IMAGE], ids=["docker-hub", "ghcr"])
+@pytest.mark.parametrize(
+    "status,correct_digest,layer",
+    [
+        (404, True, 206),
+        (401, True, 206),
+        (503, True, 206),
+        (200, False, 206),
+        (200, True, TimeoutError()),  # the host that has the layers is down, the manifest API works
+        (200, True, 503),
+        (200, True, 206),  # both answer: the fault is the node's
+        (200, True, 200),  # as above, from a host that ignores Range
+    ],
+)
+async def test_a_failure_counts_only_if_the_validator_reads_the_manifest_and_a_layer(
+    context_factory, image, status, correct_digest, layer
+):
     from unittest.mock import AsyncMock, MagicMock
 
-    image = module.GHCR_PULL_IMAGE
+    control_url = module.REGISTRY_PULL_CONTROLS[image]
+    token_url, _, layer_digest = module._PUBLIC_REGISTRIES[control_url]
+    layer_url = f"{control_url.split('/manifests/')[0]}/blobs/{layer_digest}"
     digest = image.split("@")[1]
     clock = SimpleNamespace(now=1_790_000_000.0)
     clock.time = lambda: clock.now
     session = MagicMock()
-    # A responsive registry root alone used to count a shared missing image against every node.
-    session.get.return_value.__aenter__.return_value = SimpleNamespace(
+    token_answer, layer_answer = MagicMock(), MagicMock()
+    token_answer.__aenter__.return_value = SimpleNamespace(
         status=200, json=AsyncMock(return_value={"token": "anonymous"})
     )
+    if isinstance(layer, Exception):
+        layer_answer.__aenter__.side_effect = layer
+    else:
+        layer_answer.__aenter__.return_value = SimpleNamespace(status=layer)
+    session.get.side_effect = lambda url, **_: {token_url: token_answer, layer_url: layer_answer}[url]
     session.head.return_value.__aenter__.return_value = SimpleNamespace(
         status=status, headers={"Docker-Content-Digest": digest if correct_digest else "sha256:other"}
     )
-    runner = _PerImageRunner({module.REGISTRY_PULL_IMAGE: _pull_output(), image: _pull_output("manifest unknown")})
+    outputs = {module.REGISTRY_PULL_IMAGE: _pull_output(), module.GHCR_PULL_IMAGE: _pull_output()}
+    runner = _PerImageRunner({**outputs, image: _pull_output("manifest unknown")})
     ctx = context_factory(runner=runner, services=build_services(redis=FakeRedis()))
     check = module.RegistryPullCheck()
     with (
@@ -262,10 +285,12 @@ async def test_ghcr_failure_requires_the_pinned_manifest(context_factory, status
         second = await check.run(ctx)
 
     assert first.passed
-    available = status == 200 and correct_digest
+    available = status == 200 and correct_digest and layer in (200, 206)
     assert second.passed is (not available)
     assert second.event.what_we_saw["failures_in_a_row"] == (2 if available else 0)
-    assert session.head.call_args.args[0] == f"https://ghcr.io/v2/containerd/busybox/manifests/{digest}"
+    assert session.head.call_args.args[0] == control_url
+    if available:
+        assert session.get.call_args.kwargs["headers"]["Range"] == "bytes=0-0"
 
 
 @pytest.mark.asyncio

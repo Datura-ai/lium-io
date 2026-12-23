@@ -60,9 +60,19 @@ REGISTRY_PULL_CONTROLS = {
     REGISTRY_PULL_IMAGE: DOCKER_HUB_CONTROL_URL,
     GHCR_PULL_IMAGE: GHCR_CONTROL_URL,
 }
+# token URL, service, and the image's linux/amd64 layer: both registries redirect a layer to another host, which can be
+# down while the manifest still answers
 _PUBLIC_REGISTRIES = {
-    DOCKER_HUB_CONTROL_URL: ("https://auth.docker.io/token", "registry.docker.io"),
-    GHCR_CONTROL_URL: ("https://ghcr.io/token", "ghcr.io"),
+    DOCKER_HUB_CONTROL_URL: (
+        "https://auth.docker.io/token",
+        "registry.docker.io",
+        "sha256:4f55086f7dd096d48b0e49be066971a8ed996521c2e190aa21b2435a847198b4",
+    ),
+    GHCR_CONTROL_URL: (
+        "https://ghcr.io/token",
+        "ghcr.io",
+        "sha256:205dae5015e78dd8c4d302e3db4eb31576fac715b46d099fe09680ba28093a7a",
+    ),
 }
 _INDEX_ACCEPT = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 _HUB_CONTROL_TIMEOUT_SECONDS = 10
@@ -103,8 +113,6 @@ def registry_pull_script(image: str) -> str:
         'bounded 20 $d rmi -f "$img" >/dev/null 2>&1; exit 0'
     )
 
-
-REGISTRY_PULL_SCRIPT = registry_pull_script(REGISTRY_PULL_IMAGE)
 
 Outcome = Literal[
     "ok",
@@ -174,7 +182,7 @@ _IMAGE_STORE_BY_DRIVER = {"overlayfs": "containerd", "overlay2": "classic"}
 
 @dataclass(frozen=True)
 class PullReading:
-    """What one run of REGISTRY_PULL_SCRIPT said."""
+    """What one run of registry_pull_script said."""
 
     outcome: Outcome
     mirrors: list[str] | None = None
@@ -412,8 +420,8 @@ def _decode(raw: Any) -> str:
 
 
 async def probe_docker_hub(url: str = DOCKER_HUB_CONTROL_URL) -> DockerHubAnswer:
-    """Confirm the exact public index independently, within one total time budget."""
-    token_url, service = _PUBLIC_REGISTRIES[url]
+    """Confirm the exact public index and one of its layers independently, within one total time budget."""
+    token_url, service, layer = _PUBLIC_REGISTRIES[url]
     repository, digest = url.split("/v2/", 1)[1].split("/manifests/")
     params = {"service": service, "scope": f"repository:{repository}:pull"}
     try:
@@ -431,13 +439,19 @@ async def probe_docker_hub(url: str = DOCKER_HUB_CONTROL_URL) -> DockerHubAnswer
                     return DockerHubAnswer(False, f"manifest HTTP {response.status}")
                 if response.headers.get("Docker-Content-Digest") != digest:
                     return DockerHubAnswer(False, "unconfirmed manifest digest")
-                return DockerHubAnswer(True, "manifest HTTP 200")
+            # a HEAD is answered by the registry itself; only a GET is sent on to the host that has the layer
+            layer_url = f"{url.split('/manifests/')[0]}/blobs/{layer}"
+            layer_headers = {"Authorization": f"Bearer {token}", "Range": "bytes=0-0"}
+            async with session.get(layer_url, headers=layer_headers) as response:
+                if response.status not in (200, 206):
+                    return DockerHubAnswer(False, f"layer HTTP {response.status}")
+                return DockerHubAnswer(True, f"manifest HTTP 200, layer HTTP {response.status}")
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
         return DockerHubAnswer(False, type(exc).__name__)
 
 
 class RegistryPullCheck:
-    """Fail an idle node that cannot pull a Docker Hub image through its own registry path (REGISTRY_PULL_FAILED).
+    """Fail an idle node that cannot pull from Docker Hub or ghcr.io through its own registry path (REGISTRY_PULL_FAILED).
 
     The ticket-0361 node failed 16 rents in 24 h, every one of them a template image the node did not
     have cached: its dockerd pulls through the registry mirror docker.m.daocloud.io, whose DNS lookup times
@@ -454,8 +468,8 @@ class RegistryPullCheck:
     reading stands. A node fails once REGISTRY_PULL_FAILURES_BEFORE_VERDICT measured pulls of the same image in a row
     failed (timeout, DNS error, unreachable, manifest unknown): REGISTRY_PULL_FAILED, score 0.
 
-    A failed pull counts only if the validator independently confirms the pinned manifest digest
-    (cached for HUB_CONTROL_TTL_SECONDS; a cached answer counts only if read after the pull began); else it is REGISTRY_PULL_NO_VERDICT_HUB_DOWN, neither counting nor
+    A failed pull counts only if the validator independently confirms the pinned manifest digest and downloads a byte of
+    its layer (cached for HUB_CONTROL_TTL_SECONDS; a cached answer counts only if read after the pull began); else it is REGISTRY_PULL_NO_VERDICT_HUB_DOWN, neither counting nor
     resetting the streak. An outage the validator cannot see (Docker Hub's CDN in one region, a mirror many
     providers share) is not guarded here.
     """
