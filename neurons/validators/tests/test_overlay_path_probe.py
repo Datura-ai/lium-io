@@ -6,16 +6,19 @@ from types import SimpleNamespace
 import pytest
 from services import overlay_path_probe
 from services.const import LIUM_INFRA_CONTAINER_PREFIXES
+from services.docker_service import DockerService
 from services.overlay_path_probe import OverlayPath
+from services.redis_service import create_started_at_key
 
 from tests.test_roce_link_probe_rounds import roce_host
 
 
 class FakeSSH:
-    def __init__(self, client_output: str = "", server_exit_status: int = 0):
+    def __init__(self, client_output: str = "", server_exit_status: int = 0, port_state: str = "free"):
         self.commands: list[str] = []
         self.client_output = client_output
         self.server_exit_status = server_exit_status
+        self.port_state = port_state
 
     async def __aenter__(self):
         return self
@@ -26,7 +29,7 @@ class FakeSSH:
     async def run(self, command, check, timeout):
         self.commands.append(command)
         if "/proc/1/net/udp" in command:
-            return SimpleNamespace(stdout="free\n", stderr="", exit_status=0)
+            return SimpleNamespace(stdout=f"{self.port_state}\n", stderr="", exit_status=0)
         if " run --rm -d " in command:
             return SimpleNamespace(stdout="id\n", stderr="", exit_status=self.server_exit_status)
         if " run --rm " in command:
@@ -34,11 +37,45 @@ class FakeSSH:
         return SimpleNamespace(stdout="", stderr="", exit_status=0)
 
 
-def _probe(monkeypatch, server: FakeSSH, client: FakeSSH) -> OverlayPath:
+class FakeCreateLock:
+    def __init__(self, redis: "FakeRedis", executor_id: str):
+        self.redis = redis
+        self.executor_id = executor_id
+
+    async def acquire(self, blocking: bool) -> bool:
+        assert not blocking
+        if self.executor_id in self.redis.locked:
+            return False
+        self.redis.locked.add(self.executor_id)
+        return True
+
+    async def release(self) -> None:
+        self.redis.locked.remove(self.executor_id)
+
+
+class FakeRedis:
+    def __init__(self, renting: str = "", just_rented: str = "", locked: str = ""):
+        self.renting = renting
+        self.just_rented = just_rented
+        self.locked = {locked} - {""}
+
+    def executor_create_lock(self, executor_id: str, ttl_seconds: float) -> FakeCreateLock:
+        return FakeCreateLock(self, executor_id)
+
+    async def renting_in_progress(self, miner_hotkey: str, executor_id: str) -> bool:
+        return executor_id == self.renting
+
+    async def get(self, key: str) -> bytes | None:
+        return b"1.0" if key == create_started_at_key("miner", self.just_rented) else None
+
+
+def _probe(monkeypatch, server: FakeSSH, client: FakeSSH, redis: FakeRedis | None = None) -> OverlayPath:
     connections = {"a": server, "b": client}
     monkeypatch.setattr(overlay_path_probe, "_connected", lambda info, pkey: connections[info.uuid])
     return asyncio.run(
-        overlay_path_probe._probe_pair(roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2"), "10.0.1.1", None)
+        overlay_path_probe._probe_pair(
+            roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2"), "10.0.1.1", None, redis or FakeRedis(), "miner"
+        )
     )
 
 
@@ -55,15 +92,143 @@ def test_a_server_container_that_did_not_start_says_nothing_of_the_path(monkeypa
     assert path.replies is None
 
 
-def test_both_containers_end_by_themselves_and_none_takes_the_overlay_port(monkeypatch):
+def test_both_containers_publish_the_overlay_port_and_end_by_themselves(monkeypatch):
     server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
 
     _probe(monkeypatch, server, client)
 
-    assert server.commands[-1] == overlay_path_probe._REMOVE_CONTAINER
+    assert server.commands[-1] == overlay_path_probe.REMOVE_CONTAINER
     for ssh in (server, client):
         [run] = [command for command in ssh.commands if " run --rm " in command]
-        assert "--entrypoint timeout" in run and "51820" not in run
+        assert "--entrypoint timeout" in run and "-p 51820:51820/udp" in run
+
+
+def _container_starts(ssh: FakeSSH) -> int:
+    return sum(" run --rm " in command for command in ssh.commands)
+
+
+@pytest.mark.parametrize("busy_side", ["server", "client"])
+def test_a_held_overlay_port_is_left_alone(monkeypatch, busy_side):
+    server = FakeSSH(port_state="busy" if busy_side == "server" else "free")
+    client = FakeSSH(port_state="busy" if busy_side == "client" else "free")
+
+    path = _probe(monkeypatch, server, client)
+
+    assert path.replies is None
+    assert _container_starts(server) == _container_starts(client) == 0
+
+
+@pytest.mark.parametrize("taken_by", ["renting", "just_rented", "locked"])
+@pytest.mark.parametrize("host, server_starts", [("a", 0), ("b", 1)])
+def test_no_container_starts_on_a_host_that_a_renter_took(monkeypatch, taken_by, host, server_starts):
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+
+    path = _probe(monkeypatch, server, client, FakeRedis(**{taken_by: host}))
+
+    assert path.replies is None
+    assert _container_starts(server) == server_starts and _container_starts(client) == 0
+    if server_starts:
+        assert server.commands[-1] == overlay_path_probe.REMOVE_CONTAINER
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_container_starts_only_under_the_create_lock_of_its_host(monkeypatch, fails):
+    redis = FakeRedis()
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+    held_at_start: list[set[str]] = []
+    for ssh in (server, client):
+        run = ssh.run
+
+        async def watched(command, check, timeout, run=run):
+            if " run --rm " in command:
+                held_at_start.append(set(redis.locked))
+                if fails:
+                    raise OSError("connection lost")
+            return await run(command, check, timeout)
+
+        ssh.run = watched
+
+    if fails:
+        with pytest.raises(OSError):
+            _probe(monkeypatch, server, client, redis)
+    else:
+        _probe(monkeypatch, server, client, redis)
+
+    assert held_at_start == ([{"a"}] if fails else [{"a"}, {"b"}])
+    assert redis.locked == set()
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_rent_removes_the_probe_before_it_checks_the_port():
+    ssh = SimpleNamespace(commands=[])
+
+    async def run(command):
+        ssh.commands.append(command)
+        return SimpleNamespace(stdout="")
+
+    ssh.run = run
+
+    await DockerService._assert_cluster_overlay_port_free(ssh, {})
+
+    [command] = ssh.commands
+    assert command.index("docker rm -f lium_roce_probe_overlay") < command.index("docker ps")
+
+
+def test_a_rent_waits_until_a_removal_in_progress_ends(tmp_path):
+    """Docker refuses a second `rm` of a container that is being removed, and the port is still held then."""
+    calls = tmp_path / "calls"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$1" >> {calls}\n[ "$1" = rm ] && exit 1\n[ $(grep -c container {calls}) -lt 3 ]\n'
+    )
+    docker.chmod(0o755)
+
+    subprocess.run(
+        ["/bin/sh", "-c", overlay_path_probe.REMOVE_CONTAINER_AND_WAIT],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, check=True, timeout=10,
+    )
+
+    assert calls.read_text().split() == ["rm", "container"] * 3
+
+
+@pytest.mark.parametrize("slow_call", ["renting_in_progress", "release"])
+def test_a_slow_redis_neither_outlives_the_lock_nor_holds_the_sweep(monkeypatch, slow_call):
+    monkeypatch.setattr(overlay_path_probe, "REDIS_TIMEOUT_SECONDS", 0.01)
+
+    async def hang(*_):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(FakeRedis if slow_call == "renting_in_progress" else FakeCreateLock, slow_call, hang)
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+    began = time.monotonic()
+
+    if slow_call == "release":
+        assert _probe(monkeypatch, server, client).replies == 5
+    else:
+        with pytest.raises(TimeoutError):
+            _probe(monkeypatch, server, client)
+        assert _container_starts(server) == 0
+
+    assert time.monotonic() - began < 5
+
+
+def test_a_start_that_hangs_on_opening_its_channel_ends_with_the_lock_held(monkeypatch):
+    monkeypatch.setattr(overlay_path_probe, "COMMAND_TIMEOUT_SECONDS", 0.05)
+    redis, server = FakeRedis(), FakeSSH()
+    run = server.run
+
+    async def hang_on_start(command, check, timeout):
+        if " run --rm " in command:
+            await asyncio.sleep(60)
+        return await run(command, check, timeout)
+
+    server.run = hang_on_start
+    began = time.monotonic()
+
+    with pytest.raises(TimeoutError):
+        _probe(monkeypatch, server, FakeSSH(), redis)
+
+    assert time.monotonic() - began < 5 and redis.locked == set()
 
 
 def test_the_container_name_is_excused_by_the_provider_load_gate():
@@ -84,22 +249,44 @@ def test_the_overlay_port_state_comes_from_the_local_address(tmp_path, local_add
     assert completed.stdout.strip() == state
 
 
-@pytest.mark.asyncio
-async def test_each_host_meets_two_peers_and_the_specs_stay_unchanged(monkeypatch):
-    hosts = [roce_host(f"h{index}", f"10.0.1.{index + 1}") for index in range(6)]
+def _measured(hosts: list, gigabits_per_second: float | None) -> list:
+    for host in hosts:
+        host.spec["roce_link_measurements"] = [
+            {"peer_executor_uuid": peer.executor_info.uuid, "gigabits_per_second": gigabits_per_second}
+            for peer in hosts
+            if peer is not host
+        ]
+    return hosts
+
+
+async def _probed_by_a_sweep(monkeypatch, hosts: list) -> list[str]:
     probed: list[str] = []
 
-    async def probe(server, client, server_address, pkey):
+    async def probe(server, client, *_):
         probed.extend([server.executor_info.uuid, client.executor_info.uuid])
         raise OSError("unreachable")
 
     monkeypatch.setattr(overlay_path_probe, "_probe_pair", probe)
     monkeypatch.setattr(overlay_path_probe.asyncssh, "import_private_key", lambda key: None)
+    await overlay_path_probe.probe_and_log(hosts, "key", {}, time.monotonic(), FakeRedis(), "miner")
+    return sorted(probed)
 
-    await overlay_path_probe.probe_and_log(hosts, "key", {}, time.monotonic())
 
-    assert sorted(probed) == sorted([host.executor_info.uuid for host in hosts] * 2)
-    assert all(set(host.spec) == {"infiniband_ports"} for host in hosts)
+@pytest.mark.asyncio
+async def test_each_host_meets_two_peers_and_the_specs_stay_unchanged(monkeypatch):
+    hosts = _measured([roce_host(f"h{index}", f"10.0.1.{index + 1}") for index in range(6)], 97.8)
+
+    probed = await _probed_by_a_sweep(monkeypatch, hosts)
+
+    assert probed == sorted([host.executor_info.uuid for host in hosts] * 2)
+    assert all(set(host.spec) == {"infiniband_ports", "roce_link_measurements"} for host in hosts)
+
+
+@pytest.mark.asyncio
+async def test_a_pair_with_no_measured_rdma_link_is_not_probed(monkeypatch):
+    hosts = [roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2")]
+
+    assert await _probed_by_a_sweep(monkeypatch, _measured(hosts, None)) == []
 
 
 @pytest.mark.asyncio
@@ -108,4 +295,4 @@ async def test_no_probe_when_the_cycle_has_no_time_left(monkeypatch):
     monkeypatch.setattr(overlay_path_probe, "budget_left_for_probe", lambda started: 5.0)
     monkeypatch.setattr(overlay_path_probe, "_probe_every_round", lambda *_: pytest.fail("probed"))
 
-    await overlay_path_probe.probe_and_log(hosts, "key", {}, 0.0)
+    await overlay_path_probe.probe_and_log(hosts, "key", {}, 0.0, FakeRedis(), "miner")

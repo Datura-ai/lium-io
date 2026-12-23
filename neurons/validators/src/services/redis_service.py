@@ -806,7 +806,9 @@ class RedisService:
             )
             raise
 
-    def executor_create_lock(self, executor_id: str) -> aioredis.lock.Lock:
+    def executor_create_lock(
+        self, executor_id: str, ttl_seconds: float = EXECUTOR_CREATE_LOCK_TIMEOUT
+    ) -> aioredis.lock.Lock:
         """The per-executor create lock (DAH-3436, review); see EXECUTOR_CREATE_LOCK_TIMEOUT.
 
         Not taken here: a renter's create takes it through `executor_create_exclusion`, the rental probe
@@ -815,7 +817,7 @@ class RedisService:
         return aioredis.lock.Lock(
             self.redis,
             _executor_create_lock_key(executor_id),
-            timeout=EXECUTOR_CREATE_LOCK_TIMEOUT,
+            timeout=ttl_seconds,
             blocking_timeout=EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT,
         )
 
