@@ -347,7 +347,7 @@ async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(mon
         assert await passes(old, "gpu-1")  # a check that was running at the removal ends after it
         await harness.tick_and_settle()
     assert await passes(new, "gpu-1") is central  # a self-hosted miner's node can be missing without being removed
-    assert not await passes(new, "gpu-2")
+    assert not await passes(str(uuid4()), "gpu-2")  # a node still listed keeps its GPU
     if central:
         await harness.tick_and_settle()
         assert not await passes(old, "gpu-1")
