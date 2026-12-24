@@ -468,7 +468,8 @@ async def test_the_node_check_keeps_the_mark_of_a_pod_the_validator_had_stopped(
 
 @pytest.mark.parametrize("left", [True, False])
 def test_the_start_lock_says_when_a_recreate_was_cut_off_and_is_not_kept_then(tmp_path, left):
-    hold = docker_service._pod_start_fence_hold_command("pod-1").replace("/run/lock/", f"{tmp_path}/")
+    hold = docker_service._pod_start_fence_hold_command("pod-1")
+    hold = hold.replace("/proc/1/root/run/lock/", f"{tmp_path}/")
     hold = hold.replace(pod_layer_keep.SWAP_JOURNALS_DIR, str(tmp_path))
     if left:
         (tmp_path / "pod-1.json").write_text("{}")
