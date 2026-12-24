@@ -5768,6 +5768,7 @@ async def test_clean_stale_vloopback_volumes_skips_mounted_and_backend_known(
                     "volume_orphan vloopback:latest\n"
                     "volume_mounted vloopback\n"
                     "volume_backend_known vloopback:latest\n"
+                    "volume_starting vloopback:latest\n"
                     "hc_probe vloopback:latest\n"
                     "custom_loopback vloopback:latest\n"
                     "volume_local local\n"
@@ -5783,6 +5784,7 @@ async def test_clean_stale_vloopback_volumes_skips_mounted_and_backend_known(
         ssh_client=ssh_client,
         default_extra={},
         skip_volume_names={"volume_backend_known"},
+        other_pods_starting=lambda: {"starting"},
     )
 
     # Assert
@@ -5791,6 +5793,7 @@ async def test_clean_stale_vloopback_volumes_skips_mounted_and_backend_known(
     assert "volume_orphan" in volume_command
     assert "volume_mounted" not in volume_command
     assert "volume_backend_known" not in volume_command
+    assert "volume_starting" not in volume_command
     assert "hc_probe" not in volume_command
     assert "custom_loopback" not in volume_command
     assert "volume_local" not in volume_command
@@ -14103,8 +14106,18 @@ def _flatten_on_disk(avail_bytes, image_bytes):
     ],
 )
 async def test_the_flatten_keeps_every_granted_allowance_free(
-    docker_service, storage_gb, volume_gb, disk_share, avail_gb, writable_layers, beside_other_create, outcome
+    docker_service,
+    monkeypatch,
+    storage_gb,
+    volume_gb,
+    disk_share,
+    avail_gb,
+    writable_layers,
+    beside_other_create,
+    outcome,
 ):
+    # the sibling create outlasts the wait
+    monkeypatch.setattr(docker_service_module, "EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT", 0)
     client = _SysboxFailingRentalClient({"sglang"})
     flatten = _flatten_on_disk(avail_gb * _GIB, 24 * _GIB)
     create = _create_with_flatten(
@@ -14127,6 +14140,29 @@ async def test_the_flatten_keeps_every_granted_allowance_free(
             await create
         flatten.assert_not_awaited()
     assert client.events == ["run sglang"]
+
+
+@pytest.mark.asyncio
+async def test_the_flatten_waits_for_another_create_on_the_node(docker_service, monkeypatch):
+    monkeypatch.setattr(docker_service_module.asyncio, "sleep", AsyncMock())
+    client = _SysboxFailingRentalClient({"sglang"})
+    flatten = AsyncMock(return_value="lium-flattened:abc")
+    still_sizing = Mock(side_effect=[True, True, False])
+    assert await _create_with_flatten(docker_service, client, flatten, beside_other_create=still_sizing) == "cid"
+    flatten.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_delete_ends_the_flattens_wait_for_another_create(docker_service, monkeypatch):
+    monkeypatch.setattr(docker_service_module.asyncio, "sleep", AsyncMock())
+    client = _SysboxFailingRentalClient({"sglang"})
+    flatten = AsyncMock()
+    cancelled = AsyncMock(side_effect=docker_service_module._CreateCancelledByDelete("deleted"))
+    with pytest.raises(docker_service_module._CreateCancelledByDelete):
+        await _create_with_flatten(
+            docker_service, client, flatten, before_retry=cancelled, beside_other_create=lambda: True
+        )
+    flatten.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -14329,14 +14365,17 @@ async def test_custom_build_reserves_the_copy_without_reporting_a_shared_image_s
     assert facts.layers is None and facts.size_bytes is None
 
 
-def test_others_running_counts_only_the_other_customer_creates_on_the_executor():
+def test_two_flattening_creates_on_one_node_go_in_turn():
     registry = docker_service_module._CustomerCreateRegistry()
     own, other = (Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL) for _ in range(2))
     with registry.track(own):
-        assert not registry.others_running(own)
+        assert not registry.flatten_must_wait(own)
         with registry.track(other):
-            assert registry.others_running(own)
-        assert not registry.others_running(own)
+            assert registry.flatten_must_wait(own)  # the other one may still take disk
+            assert registry.flatten_must_wait(other)
+            assert not registry.flatten_must_wait(own)  # the other one waits for this one
+        assert not registry.flatten_must_wait(own)
+    assert not registry._flatten_order
 
 
 def test_flatten_keeps_free_a_full_nodes_layer_and_sparse_volume_and_a_split_pods_layer():

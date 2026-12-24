@@ -217,6 +217,7 @@ from services.nvidia_devices import (
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
 from services.overlay_path_probe import REMOVE_CONTAINER_AND_WAIT as REMOVE_OVERLAY_PROBE
 from services.redis_service import (
+    EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT,
     GPU_CLOCKS_PENDING_KIND,
     GPU_RESET_PENDING_KIND,
     HALF_STARTED_STOP_INDEX_PREFIX,
@@ -3262,8 +3263,8 @@ class _InflightCreateRegistry:
         """A create of the pod runs on some registration and no delete has cancelled it."""
         return any(not create.cancelled_by_delete for create in self._matching(pod_id, None))
 
-    def another_pod_starts_on(self, pod_id: str, executor: ExecutorKey) -> bool:
-        return any(pod != pod_id and node == executor for pod, node in self._creates)
+    def other_pods_starting_on(self, pod_id: str, executor: ExecutorKey) -> set[str]:
+        return {pod for pod, node in self._creates if pod != pod_id and node == executor}
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
@@ -3369,6 +3370,8 @@ class _CustomerCreateRegistry:
         # a customer request that failed before create_container (the miner left the executor out) touched
         # no host: it ends as no create, so a filler that started before it is not refused
         self._customer_create_reached_create_container: dict[int, bool] = {}
+        # per executor, the customer creates that asked to flatten their image, in that order
+        self._flatten_order: dict[tuple[str, str], list[int]] = {}
         self._lock = threading.Lock()
 
     @contextlib.contextmanager
@@ -3396,8 +3399,11 @@ class _CustomerCreateRegistry:
                 self._running_by_executor[executor] -= 1
                 if self._customer_create_reached_create_container.pop(id(payload)):
                     self._ended_by_executor[executor] += 1
+                if id(payload) in self._flatten_order.get(executor, ()):
+                    self._flatten_order[executor].remove(id(payload))
                 if self._running_by_executor[executor] <= 0:
                     del self._running_by_executor[executor]
+                    self._flatten_order.pop(executor, None)
 
     def reached_create_container(self, payload: ContainerCreateRequest) -> None:
         with self._lock:
@@ -3408,11 +3414,17 @@ class _CustomerCreateRegistry:
         with self._lock:
             return (miner_hotkey, executor_id) in self._running_by_executor
 
-    def others_running(self, payload: ContainerCreateRequest) -> bool:
-        """Another customer create than `payload`'s runs on its executor now."""
+    def flatten_must_wait(self, payload: ContainerCreateRequest) -> bool:
+        """Another customer create runs on `payload`'s executor now and did not ask this after it: two that both
+        flatten go in turn instead of waiting for each other."""
+        executor = (payload.miner_hotkey, payload.executor_id)
         with self._lock:
-            running = self._running_by_executor[(payload.miner_hotkey, payload.executor_id)]
-            return running - (id(payload) in self._customer_create_reached_create_container) > 0
+            order = self._flatten_order.setdefault(executor, [])
+            if id(payload) not in order:
+                order.append(id(payload))
+            asked_later = len(order) - 1 - order.index(id(payload))
+            others = self._running_by_executor[executor] - (id(payload) in self._customer_create_reached_create_container)
+            return others > asked_later
 
     def ran_since_filler_started(self, filler: ContainerCreateRequest) -> bool:
         # a customer create on the filler's executor running now or ended since the filler's track();
@@ -5297,8 +5309,8 @@ class DockerService:
         image is copied into one layer on the node, keeping free the disk the pod's limits already
         granted (`flatten_reserved_bytes`), and the run is retried once after `before_flatten_retry`
         (the delete-cancellation check, which raises when the pod was deleted meanwhile). The copy also
-        keeps free what the node's other containers may still write into their writable layers, and is
-        refused while `flatten_beside_other_create` says another create on the node is still sizing.
+        keeps free what the node's other containers may still write into their writable layers, and
+        waits while `flatten_beside_other_create` says another create on the node is still sizing.
 
         Returns the container's ID, or None when the client gave none. A ContainerCreateRefused of
         the spec's `before_create` or `before_start` (checked on every attempt) is raised as is.
@@ -5434,6 +5446,7 @@ class DockerService:
                         log_tag=log_tag,
                         container_name=container_name,
                         beside_other_create=flatten_beside_other_create,
+                        abort_if_deleted=before_flatten_retry,
                     )
                     if before_flatten_retry is not None:
                         await before_flatten_retry()
@@ -5556,10 +5569,12 @@ class DockerService:
         log_tag: str,
         container_name: str = "",
         beside_other_create: Callable[[], bool] | None = None,
+        abort_if_deleted: Callable[[], Awaitable[None]] | None = None,
     ) -> str | None:
         """The one-layer copy's tag, or None when the flatten failed (the create then fails with
         Sysbox's error). Raises ImageFlattenNoDisk when the node has no room for the copy beside this
-        pod's and its neighbours' unwritten grants, or another create on the node has not taken its own yet."""
+        pod's and its neighbours' unwritten grants, or another create on the node has not taken its own
+        after EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT."""
         await self.stream_log(
             "This image has too many layers for this node's storage driver; "
             "preparing a single-layer copy (a large image takes several minutes)",
@@ -5568,11 +5583,19 @@ class DockerService:
         )
         started = time.monotonic()
         try:
-            # read before the check: a create that marks the node sized after it makes the flatten refuse
-            sized_mark = str((await ssh_client.run(flatten_sized_mark_command(), check=True, timeout=120)).stdout or "")
-            if beside_other_create is not None and beside_other_create():
+            while True:
+                # read before the check: a create that marks the node sized after it makes the flatten refuse
+                sized_mark = str(
+                    (await ssh_client.run(flatten_sized_mark_command(), check=True, timeout=120)).stdout or ""
+                )
+                if beside_other_create is None or not beside_other_create():
+                    break
                 # its grant is not on the node yet, so the copy cannot keep it free
-                raise ImageFlattenNoDisk(FLATTEN_NO_DISK_RENTER_SENTENCE)
+                if time.monotonic() - started >= EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT:
+                    raise ImageFlattenNoDisk(FLATTEN_NO_DISK_RENTER_SENTENCE)
+                await asyncio.sleep(5)
+                if abort_if_deleted is not None:
+                    await abort_if_deleted()
             layers = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
             reserved_bytes += _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
             flat_image = await flatten_image_on_host(
@@ -5585,6 +5608,8 @@ class DockerService:
             else:
                 logger.warning(_m("SYSBOX_FLATTEN_REFUSED", extra=get_extra_info({**default_extra, "image": image})))
             await self.stream_log(exc.renter_sentence, "error", log_tag)
+            raise
+        except _CreateCancelledByDelete:
             raise
         except Exception as exc:
             logger.warning(
@@ -7860,10 +7885,12 @@ class DockerService:
         skip_volume_names: list[str] | set[str] | None = None,
         host_probe: PrerunHostProbe | None = None,
         filler_volumes_only: bool = False,
+        other_pods_starting: Callable[[], set[str]] | None = None,
     ) -> list[str]:
         """Remove vloopback `volume_*` volumes no container mounts (minus ``skip_volume_names``).
 
         ``filler_volumes_only`` limits it to volumes a filler create labelled (FILLER_VOLUME_LABELS).
+        ``other_pods_starting`` is read after the listings: such a pod's new volume is unmounted until its `docker run`.
 
         Returns the volumes it asked docker to remove (empty when nothing was stale or the listing
         failed). DAH-3257: ``host_probe`` supplies the volume and mounted-volume listings; the
@@ -7932,6 +7959,8 @@ class DockerService:
                 mounted_volumes = {
                     name.strip() for name in (mounted_result.stdout or "").splitlines() if name.strip()
                 }
+            if other_pods_starting is not None:
+                skip_set |= {f"volume_{pod_id}" for pod_id in other_pods_starting()}
             stale_volumes = sorted(vloopback_volumes - mounted_volumes - skip_set)
             if not stale_volumes:
                 return []
@@ -13547,6 +13576,9 @@ class DockerService:
                     skip_volume_names=protected_volume_names,
                     host_probe=docker_listing_probe,
                     filler_volumes_only=payload.workload_kind == WorkloadKind.FILLER,
+                    other_pods_starting=lambda: inflight_creates.other_pods_starting_on(
+                        payload.pod_id, executor_key(payload)
+                    ),
                 )
                 if removed_vloopback_volumes:
                     docker_listing_probe = None
@@ -14195,7 +14227,7 @@ class DockerService:
                             before_flatten_retry=lambda: self._abort_if_cancelled_by_delete(
                                 ssh_client, payload, default_extra, settle_early_probes
                             ),
-                            flatten_beside_other_create=lambda: customer_creates.others_running(payload),
+                            flatten_beside_other_create=lambda: customer_creates.flatten_must_wait(payload),
                         )
                     edit_swap.replacement_id = container_id
                     # the run waited for dockerd's outcome, which a delete may have overtaken: the handler
@@ -17895,7 +17927,7 @@ class DockerService:
                 # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
                 # An image pulled by digest never has a tag, and a create on this node that found it present has no
                 # container on it yet: kept while one runs, or its start fails with "No such image".
-                if image_id and not inflight_creates.another_pod_starts_on(payload.pod_id, executor_key(payload)):
+                if image_id and not inflight_creates.other_pods_starting_on(payload.pod_id, executor_key(payload)):
                     with _best_effort_delete_step(log, "remove_untagged_pod_image"):
                         await run_logged_rental_docker_sdk_operation(
                             operation="remove_untagged_image",
