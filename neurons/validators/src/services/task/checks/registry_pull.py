@@ -445,6 +445,9 @@ async def probe_docker_hub(url: str = DOCKER_HUB_CONTROL_URL) -> DockerHubAnswer
             async with session.get(layer_url, headers=layer_headers) as response:
                 if response.status not in (200, 206):
                     return DockerHubAnswer(False, f"layer HTTP {response.status}")
+                # one byte, not the body: a host that ignores Range sends the whole layer
+                if not await response.content.read(1):
+                    return DockerHubAnswer(False, "empty layer")
                 return DockerHubAnswer(True, f"manifest HTTP 200, layer HTTP {response.status}")
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
         return DockerHubAnswer(False, type(exc).__name__)

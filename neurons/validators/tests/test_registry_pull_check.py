@@ -232,20 +232,22 @@ async def test_resets_fail_the_node_only_twice_in_a_row_and_only_while_the_valid
 @pytest.mark.asyncio
 @pytest.mark.parametrize("image", [module.REGISTRY_PULL_IMAGE, module.GHCR_PULL_IMAGE], ids=["docker-hub", "ghcr"])
 @pytest.mark.parametrize(
-    "status,correct_digest,layer",
+    "status,correct_digest,layer,body",
     [
-        (404, True, 206),
-        (401, True, 206),
-        (503, True, 206),
-        (200, False, 206),
-        (200, True, TimeoutError()),  # the host that has the layers is down, the manifest API works
-        (200, True, 503),
-        (200, True, 206),  # both answer: the fault is the node's
-        (200, True, 200),  # as above, from a host that ignores Range
+        (404, True, 206, b"\x1f"),
+        (401, True, 206, b"\x1f"),
+        (503, True, 206, b"\x1f"),
+        (200, False, 206, b"\x1f"),
+        (200, True, TimeoutError(), None),  # the host that has the layers is down, the manifest API works
+        (200, True, 503, b"error"),
+        (200, True, 206, None),  # that host sends the headers and then stalls
+        (200, True, 206, b""),
+        (200, True, 206, b"\x1f"),  # both answer: the fault is the node's
+        (200, True, 200, b"\x1f"),  # as above, from a host that ignores Range
     ],
 )
 async def test_a_failure_counts_only_if_the_validator_reads_the_manifest_and_a_layer(
-    context_factory, image, status, correct_digest, layer
+    context_factory, image, status, correct_digest, layer, body
 ):
     from unittest.mock import AsyncMock, MagicMock
 
@@ -263,7 +265,8 @@ async def test_a_failure_counts_only_if_the_validator_reads_the_manifest_and_a_l
     if isinstance(layer, Exception):
         layer_answer.__aenter__.side_effect = layer
     else:
-        layer_answer.__aenter__.return_value = SimpleNamespace(status=layer)
+        read = AsyncMock(return_value=body) if body is not None else AsyncMock(side_effect=lambda n: asyncio.sleep(60))
+        layer_answer.__aenter__.return_value = SimpleNamespace(status=layer, content=SimpleNamespace(read=read))
     session.get.side_effect = lambda url, **_: {token_url: token_answer, layer_url: layer_answer}[url]
     session.head.return_value.__aenter__.return_value = SimpleNamespace(
         status=status, headers={"Docker-Content-Digest": digest if correct_digest else "sha256:other"}
@@ -276,6 +279,7 @@ async def test_a_failure_counts_only_if_the_validator_reads_the_manifest_and_a_l
         patch.object(module, "time", clock),
         patch.object(module, "trusted_session") as factory,
         patch.object(module, "_HUB_CONTROL_LOCK", asyncio.Lock()),
+        patch.object(module, "_HUB_CONTROL_TIMEOUT_SECONDS", 10 if body is not None else 0.05),
         patch.object(module, "scheduled_pull_offset_seconds", lambda uuid: clock.now % (6 * 3600)),
         patch.object(module, "_is_rented", lambda ctx: False),
     ):
@@ -285,7 +289,7 @@ async def test_a_failure_counts_only_if_the_validator_reads_the_manifest_and_a_l
         second = await check.run(ctx)
 
     assert first.passed
-    available = status == 200 and correct_digest and layer in (200, 206)
+    available = status == 200 and correct_digest and layer in (200, 206) and bool(body)
     assert second.passed is (not available)
     assert second.event.what_we_saw["failures_in_a_row"] == (2 if available else 0)
     assert session.head.call_args.args[0] == control_url
