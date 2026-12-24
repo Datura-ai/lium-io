@@ -306,7 +306,7 @@ def test_the_downloads_start_under_the_create_locks_and_a_node_whose_lock_is_hel
     assert "c:go" not in events and redis.locked == {"c"}
 
 
-def test_only_a_rental_is_logged_as_rented(monkeypatch):
+def test_every_node_left_out_is_logged_with_its_reason(monkeypatch):
     logged: list[dict] = []
     _fake_nodes(monkeypatch)
     monkeypatch.setattr(shared_uplink_probe, "get_extra_info", lambda extra: extra)
@@ -318,8 +318,27 @@ def test_only_a_rental_is_logged_as_rented(monkeypatch):
 
     [line] = logged
     errors = {node["executor_uuid"]: node["error"] for node in line["nodes"]}
-    assert errors == {"a": None, "b": None, "c": "create lock held", "e": "rented"}
+    assert errors == {
+        "a": None,
+        "b": None,
+        "c": "create lock held",
+        "d": "rented",
+        "e": "rented",
+        "f": "another create or GPU operation runs",
+    }
     assert (line["nodes_measured"], line["nodes_rented"]) == (2, 2)
+
+
+def test_a_group_with_one_free_node_is_logged_with_the_reasons(monkeypatch):
+    logged: list[dict] = []
+    events = _fake_nodes(monkeypatch)
+    monkeypatch.setattr(shared_uplink_probe, "get_extra_info", lambda extra: extra)
+    monkeypatch.setattr(shared_uplink_probe, "_m", lambda message, extra: logged.append(extra))
+
+    _probe(monkeypatch, [_node("a", "192.0.2.1"), _node("b", "192.0.2.2")], FakeRedis({"b": 1}))
+
+    [line] = logged
+    assert events == [] and "{'b': 'rented'}" in line["error"]
 
 
 def _run_script(tmp_path, wget: str, stdin: str, lose_session_after: float | None = None) -> str:

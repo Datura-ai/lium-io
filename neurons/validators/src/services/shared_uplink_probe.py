@@ -126,6 +126,10 @@ async def _wait_until_ready(process: asyncssh.SSHClientProcess, ready: asyncio.F
             ready.set_result(is_ready)  # before the close, which a dead node can hold
 
 
+def _alone_mbps(result: JobResult) -> float | None:
+    return ((result.spec or {}).get("network") or {}).get("ema_verifyx_download_speed")
+
+
 async def _measure_node(
     result: JobResult,
     pkey: asyncssh.SSHKey,
@@ -133,7 +137,7 @@ async def _measure_node(
     refused: asyncio.Future[dict[str, str]],
 ) -> NodeDownload:
     """`ready` is set once the node waits for `refused` or has failed, so one bad node never holds the others."""
-    alone_mbps = ((result.spec or {}).get("network") or {}).get("ema_verifyx_download_speed")
+    alone_mbps = _alone_mbps(result)
     command = download_speed_command(sysbox=False, script=_SCRIPT, stdin=True)
     mbps, error = None, None
     try:
@@ -175,6 +179,10 @@ async def measure_together(
         async with admit([node for node, is_ready in zip(nodes, are_ready, strict=True) if is_ready]) as reasons:
             refused.set_result(reasons)
     return [download.result() for download in downloads]
+
+
+def _reasons(downloads: list[NodeDownload]) -> dict[str, str | None]:
+    return {download.executor_uuid: download.error for download in downloads}
 
 
 @contextlib.asynccontextmanager
@@ -222,8 +230,13 @@ async def _measure_every_due_uplink(
                 return
             taken = await taken_of(nodes)
             free = [node for node in nodes if node.executor_info.uuid not in taken]
+            left_out = [
+                NodeDownload(str(node.executor_info.uuid), _alone_mbps(node), None, taken[node.executor_info.uuid])
+                for node in nodes
+                if node.executor_info.uuid in taken
+            ]
             if len(free) < 2:
-                return
+                raise RuntimeError(f"fewer than two free nodes: {_reasons(left_out)}")
             has_started = False
 
             @contextlib.asynccontextmanager
@@ -243,12 +256,12 @@ async def _measure_every_due_uplink(
                     yield refused
 
             try:
-                downloads = await measure_together(free, pkey, admit)
+                downloads = await measure_together(free, pkey, admit) + left_out
             finally:
                 if not has_started:
                     await redis_service.delete(interval_key)
             if not has_started:
-                raise RuntimeError(f"fewer than two nodes ready and free: {[d.error for d in downloads]}")
+                raise RuntimeError(f"fewer than two nodes ready and free: {_reasons(downloads)}")
         speeds = [d.together_mbps for d in downloads if d.together_mbps is not None]
         logger.info(
             _m(
@@ -261,7 +274,7 @@ async def _measure_every_due_uplink(
                         "nodes_rented": sum(
                             r.is_rented and uplink_of(r.executor_info.address) == uplink for r in results
                         )
-                        + [*taken.values(), *(d.error for d in downloads)].count(RENTED),
+                        + sum(d.error == RENTED for d in downloads),
                         "total_mbps": round(sum(speeds), 1),
                         "floor_mbps": MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS,
                         "nodes_under_floor": sum(speed < MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS for speed in speeds),
