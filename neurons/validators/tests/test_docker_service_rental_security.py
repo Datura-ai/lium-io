@@ -842,7 +842,7 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
 
 
 @pytest.mark.asyncio
-async def test_edit_create_still_starts_with_a_warning_when_the_volume_does_not_mount(
+async def test_an_edit_whose_volume_does_not_mount_fails_and_tells_the_renter(
     docker_service,
     executor_info,
     keypair,
@@ -866,8 +866,10 @@ async def test_edit_create_still_starts_with_a_warning_when_the_volume_does_not_
         private_key="encrypted-private-key",
     )
 
-    assert not isinstance(result, FailedContainerRequest)
-    assert ContainerWarningCode.ExternalVolumeFailed in (result.warnings or [])
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "external_volume_creation"
+    assert result.msg == "The attached Volume could not be mounted on this node; reboot the pod to try again"
+    assert not docker_service.rental_docker_client_factory.client.run_specs
 
 
 @pytest.mark.asyncio

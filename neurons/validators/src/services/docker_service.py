@@ -1987,7 +1987,7 @@ def registry_failure_class(exc: BaseException) -> str:
 
 
 class RequestedCapabilityUnavailable(RuntimeError):
-    """A fresh create refused itself because this node cannot give what the rental asked for (a Volume that
+    """A create or edit refused itself because this node cannot give what the rental asked for (a Volume that
     did not mount, sysbox that cannot own the Volume, an image the registry did not confirm this rent can read).
     ``renter_sentence`` is the wire `msg`, like ContainerKilledDuringBootstrap's: it names the cause and carries
     no host detail. ``diagnosis`` (one sanitized word) rides in the exception text, which becomes `detail`, and in
@@ -13930,9 +13930,10 @@ class DockerService:
                             "The attached Volume could not be mounted on this node; rent again or another node"
                         )
                     else:
-                        warnings.append(ContainerWarningCode.ExternalVolumeFailed)
-                        profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION_FAILED, prev_timestamp))
-                        await self.stream_log("S3 volume setup failed", "error", log_tag)
+                        # a pod that came up without it wrote the renter's /mnt files to its own disk, unnoticed
+                        raise RequestedCapabilityUnavailable(
+                            "The attached Volume could not be mounted on this node; reboot the pod to try again"
+                        )
 
                 # DAH-5301: a reboot re-creates the pod; while its old container is parked and stopped,
                 # reset a pod GPU that hung. Best-effort: the reboot goes on as before whatever happens.
