@@ -81,7 +81,7 @@ def _operation_payload(
         "volume_path": "/root",
         "requested_path": requested_path,
     }
-    if mode == "encrypted_running":
+    if mode != "plain_volume":
         workspace["container_name"] = "rental-pod"
     if bootstrap is not None:
         workspace["bootstrap"] = bootstrap
@@ -1787,7 +1787,7 @@ def test_encrypted_backup_preflight_lets_an_absent_path_through(
         return real_run([sys.executable, *command[start + 1 :]], capture_output=True, text=True)
 
     monkeypatch.setattr("storage.workspace.subprocess.run", run_locally)
-    validate = lambda: WorkspaceResolver(docker_binary="docker")._validate_encrypted_path(  # noqa: E731
+    validate = lambda: WorkspaceResolver(docker_binary="docker")._validate_running_path(  # noqa: E731
         image="executor:test",
         pid=1,
         visible_root=PurePosixPath(str(tmp_path)),
@@ -1824,7 +1824,7 @@ def test_encrypted_path_check_reports_the_real_failure(
         lambda command, **kwargs: SimpleNamespace(returncode=returncode, stdout="", stderr=stderr),
     )
     with pytest.raises(WorkspaceResolutionError) as raised:
-        WorkspaceResolver(docker_binary="docker")._validate_encrypted_path(
+        WorkspaceResolver(docker_binary="docker")._validate_running_path(
             image="executor:test",
             pid=123,
             visible_root=PurePosixPath("/proc/123/root"),
@@ -2135,34 +2135,125 @@ def test_partial_restore_counts_files_left_on_the_pod() -> None:
     assert final["processed_files"] == 398
 
 
-def test_real_restic_finds_the_parent_when_the_backup_path_changes(
+def test_real_restic_finds_each_folders_own_parent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, restic_binary: str
 ) -> None:
-    """An encrypted pod's /proc/<pid>/root path changes on restart: the second backup must still find its parent."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    for index in range(20):
-        (workspace / f"file{index}").write_text(str(index))
-    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(_operation_payload()), LocalWorkspace(workspace))
+    """DAH-8883: a pod may back up several folders into its one repository; each must find its own last snapshot."""
     commands = []
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(_operation_payload()), LocalWorkspace(tmp_path))
     monkeypatch.setattr(runner, "_stream", lambda command, **kwargs: commands.append(command) or (0, {"snapshot_id": SNAPSHOT_ID}))
     runner._backup()
     env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD": "test"}
     subprocess.run([restic_binary, "init"], env=env, check=True, capture_output=True)
 
     summaries = []
-    for name in ("before-restart", "after-restart"):
+    for name in ("root", "data", "root", "data"):
         path = tmp_path / name
-        path.symlink_to(workspace)
-        # restic reads the backup path from PWD, as the shell's cd leaves it
+        if not path.exists():
+            path.mkdir()
+            for index in range(20):
+                (path / f"{name}{index}").write_text(name)
         result = subprocess.run(
             [restic_binary, *commands[0]], cwd=path, env={**env, "PWD": str(path)}, check=True, capture_output=True, text=True
         )
         summaries.append(next(m for m in map(json.loads, result.stdout.splitlines()) if m.get("message_type") == "summary"))
 
-    assert summaries[0]["files_new"] == 20
-    assert (summaries[1]["files_new"], summaries[1]["files_unmodified"]) == (0, 20)
+    assert [summary["files_unmodified"] for summary in summaries] == [0, 0, 20, 20]
 
+
+def test_a_folder_outside_the_volume_is_reached_through_the_running_pod_without_privileged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """DAH-8883: a plain pod (no gocryptfs, the host's user namespace) backs up a folder of its container layer."""
+    payload = _operation_payload(mode="container", requested_path="/data")
+    operation = StorageOperationSpec.from_mapping(payload)
+    (tmp_path / "4321").mkdir()
+    (tmp_path / "4321" / "cgroup").write_text(f"0::/docker/{CONTAINER_ID}\n")
+    inspection = json.dumps([{"Id": CONTAINER_ID, "State": {"Running": True, "Pid": 4321}, "Mounts": []}])
+    commands: list[list[str]] = []
+
+    def run_docker(command: list[str], **kwargs: object) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout=inspection if command[1] == "inspect" else "", stderr="")
+
+    monkeypatch.setattr("storage.workspace.subprocess.run", run_docker)
+    workspace = WorkspaceResolver(
+        docker_binary="docker", proc_root=tmp_path, environ={"LIUM_STORAGE_HELPER_IMAGE": "executor:test"}
+    ).resolve(operation)
+
+    assert workspace.path == PurePosixPath("/data")
+    preflight = next(command for command in commands if command[1] == "run")
+    assert preflight[preflight.index("--entrypoint") + 1] == "python3"
+    assert preflight[-3:] == [str(tmp_path / "4321" / "root"), "data", "check-backup"]
+    helper, _ = _launched_helper(monkeypatch, ResticStorageRunner(operation, workspace), json.dumps(payload))
+    for command in (preflight, helper):
+        assert command[command.index("--pid") + 1] == "host"
+        assert "--privileged" not in command
+        assert [command[i + 1] for i, part in enumerate(command) if part == "--cap-add"] == ["SYS_ADMIN", "SYS_PTRACE"]
+
+
+@pytest.mark.parametrize(("mode", "one_file_system"), [("container", True), ("plain_volume", False)])
+def test_only_a_backup_outside_the_volume_stays_on_one_file_system(
+    monkeypatch: pytest.MonkeyPatch, mode: str, one_file_system: bool
+) -> None:
+    payload = _operation_payload(mode=mode, requested_path="/" if mode == "container" else "/root")
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), NamespaceWorkspace(4321, PurePosixPath("/")))
+    commands = []
+    monkeypatch.setattr(runner, "_stream", lambda command, **kwargs: commands.append(command) or (0, {"snapshot_id": SNAPSHOT_ID}))
+
+    runner._backup()
+
+    assert ("--one-file-system" in commands[0]) is one_file_system
+
+
+@pytest.mark.parametrize("path", ["/proc", "/proc/1/root", "/sys", "/dev/shm", "/lium-cipher"])
+def test_a_system_folder_is_refused(path: str) -> None:
+    with pytest.raises(OperationSpecError, match="system folder"):
+        StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path=path))
+
+
+def test_a_folder_outside_the_volume_needs_the_container() -> None:
+    payload = _operation_payload(mode="container", requested_path="/data")
+    del payload["workspace"]["container_name"]  # type: ignore[attr-defined]
+    with pytest.raises(OperationSpecError, match="container_name is required for container"):
+        StorageOperationSpec.from_mapping(payload)
+
+
+# Runs as root of a user namespace: starts a pod that shares it, as a pod without Sysbox shares the host's, and runs
+# the launcher with Python in restic's place, which prints whether the two host capabilities are still in reach.
+SAME_USER_DRIVER = r"""
+import subprocess, sys
+launcher, ca = sys.argv[1:]
+pod = subprocess.Popen(
+    ["unshare", "--mount", "--net", "--pid", "--fork", "--kill-child", "--mount-proc", "/bin/sh", "-c", "echo ready; sleep 600"],
+    stdout=subprocess.PIPE, text=True,
+)
+try:
+    assert pod.stdout.readline().strip() == "ready"
+    (pid,) = open(f"/proc/{pod.pid}/task/{pod.pid}/children").read().split()
+    probe = "import ctypes; libc = ctypes.CDLL(None); print([libc.prctl(23, c, 0, 0, 0) for c in (19, 21)])"
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", launcher, pid, "/", "/", sys.executable, ca, "-S", "-c", probe], capture_output=True, text=True
+    )
+finally:
+    pod.kill()
+print(result.stdout + result.stderr)
+"""
+
+
+def test_real_launcher_enters_a_pod_of_its_own_user_namespace_and_drops_the_host_rights(tmp_path: Path) -> None:
+    outer = ["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "--mount-proc"]
+    if not shutil.which("unshare") or subprocess.run([*outer, "true"], capture_output=True).returncode != 0:
+        pytest.skip("unprivileged user namespaces are not available")
+    ca = tmp_path / "ca.crt"
+    ca.write_text("unused")
+    launcher = Path(storage_runner.__file__).parent / "storage" / "rental_exec.py"
+
+    driver = subprocess.run(
+        [*outer, sys.executable, "-c", SAME_USER_DRIVER, str(launcher), str(ca)], capture_output=True, text=True, timeout=60
+    )
+
+    assert driver.stdout.strip() == "[0, 0]", driver.stdout + driver.stderr
 
 
 IMAGE = "sha256:" + "c" * 64

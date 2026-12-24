@@ -13,6 +13,14 @@ from storage.models import StorageAction, StorageOperationSpec, WorkspaceMode
 from storage.safe_path import NOT_A_DIRECTORY_EXIT, NOT_EMPTY_EXIT, SYMLINK_EXIT, safe_enter_command
 
 
+ENCRYPTED_HELPER_ACCESS = ("--pid", "host", "--privileged", "--security-opt", "label=disable")
+# DAH-8883: enough to join a running pod, with Docker's default device rules (a plain pod shares the host's user namespace)
+CONTAINER_HELPER_ACCESS = (
+    "--pid", "host", "--cap-add", "SYS_ADMIN", "--cap-add", "SYS_PTRACE", "--security-opt", "no-new-privileges",
+    "--security-opt", "apparmor=unconfined", "--security-opt", "label=disable",
+)
+
+
 class WorkspaceResolutionError(RuntimeError):
     pass
 
@@ -39,6 +47,7 @@ class DockerUserNamespaceWorkspace:
     pid: int
     path: PurePosixPath  # as the rental sees it (DAH-6447): restic runs inside the rental's own root
     read_only: bool
+    access: tuple[str, ...] = ENCRYPTED_HELPER_ACCESS
 
     @property
     def helper_root(self) -> PurePosixPath:
@@ -53,7 +62,7 @@ class DockerUserNamespaceWorkspace:
 
 @dataclass(frozen=True)
 class NamespaceWorkspace:
-    """Inside the helper: an encrypted workspace, reached by running commands under nsenter -t pid -U."""
+    """Inside the helper: a workspace of a running pod, reached by joining the pod's namespaces."""
 
     pid: int
     path: PurePosixPath
@@ -82,7 +91,7 @@ class WorkspaceResolver:
     def resolve(self, operation: StorageOperationSpec) -> ResolvedWorkspace:
         if operation.workspace.mode is WorkspaceMode.PLAIN_VOLUME:
             return self._resolve_plain_volume(operation)
-        return self._resolve_encrypted_running(operation)
+        return self._resolve_running(operation)
 
     def _resolve_plain_volume(self, operation: StorageOperationSpec) -> DockerVolumeWorkspace:
         workspace = DockerVolumeWorkspace(
@@ -99,24 +108,23 @@ class WorkspaceResolver:
             self._require_empty_plain_restore_target(workspace)
         return workspace
 
-    def _resolve_encrypted_running(self, operation: StorageOperationSpec) -> DockerUserNamespaceWorkspace:
+    def _resolve_running(self, operation: StorageOperationSpec) -> DockerUserNamespaceWorkspace:
         container_name = operation.workspace.container_name
         if not container_name:
-            raise WorkspaceResolutionError("encrypted workspace is missing container_name")
+            raise WorkspaceResolutionError("workspace is missing container_name")
+        outside_volume = operation.workspace.mode is WorkspaceMode.CONTAINER
 
         identity, inspection = self._inspect_running_container(container_name)
-        self._verify_cipher_volume_mount(inspection, operation.workspace.volume_name)
         self._verify_container_cgroup(identity)
-        self._verify_gocryptfs_mount(identity.pid, operation.workspace.volume_path)
-
-        requested_path = _path_within_volume(
-            operation.workspace.requested_path,
-            operation.workspace.volume_path,
-        )
+        requested_path = operation.workspace.requested_path
+        if not outside_volume:
+            self._verify_cipher_volume_mount(inspection, operation.workspace.volume_name)
+            self._verify_gocryptfs_mount(identity.pid, operation.workspace.volume_path)
+            requested_path = _path_within_volume(requested_path, operation.workspace.volume_path)
         visible_root = PurePosixPath(str(self._proc_root)) / str(identity.pid) / "root"
         visible_path = visible_root / requested_path.relative_to("/")
         image = self._helper_image()
-        self._validate_encrypted_path(
+        self._validate_running_path(
             image=image,
             pid=identity.pid,
             visible_root=visible_root,
@@ -124,11 +132,12 @@ class WorkspaceResolver:
             requested_path=requested_path,
             action=operation.action,
             overwrite_fresh_target=operation.workspace.bootstrap,
+            outside_volume=outside_volume,
         )
 
         confirmed_identity, _ = self._inspect_running_container(container_name)
         if confirmed_identity != identity:
-            raise WorkspaceResolutionError("rental container changed while resolving encrypted workspace")
+            raise WorkspaceResolutionError("rental container changed while resolving its workspace")
         return DockerUserNamespaceWorkspace(
             image=image,
             container_name=container_name,
@@ -136,6 +145,7 @@ class WorkspaceResolver:
             pid=identity.pid,
             path=requested_path,
             read_only=operation.action is StorageAction.BACKUP,
+            access=CONTAINER_HELPER_ACCESS if outside_volume else ENCRYPTED_HELPER_ACCESS,
         )
 
     def _helper_image(self) -> str:
@@ -177,7 +187,7 @@ class WorkspaceResolver:
         error = f"restore target must be new or empty: {workspace.path}"
         _raise_check_failure(result, (NOT_A_DIRECTORY_EXIT, NOT_EMPTY_EXIT, SYMLINK_EXIT), error, "restore", workspace.path)
 
-    def _validate_encrypted_path(
+    def _validate_running_path(
         self,
         *,
         image: str,
@@ -187,6 +197,7 @@ class WorkspaceResolver:
         requested_path: PurePosixPath,
         action: StorageAction,
         overwrite_fresh_target: bool = False,
+        outside_volume: bool = False,
     ) -> None:
         # DAH-2002: an absent path passes (backup: EMPTY no-op; restore: created). The path is walked from the
         # renter's root without following symlinks, so a renter symlink cannot point the check outside the rental.
@@ -198,6 +209,9 @@ class WorkspaceResolver:
         else:
             mode, error = "check-restore-empty", f"restore target must be new or empty: {requested_path}"
 
+        walk = safe_enter_command(visible_root, visible_path, mode, [])
+        if not outside_volume:  # only the pod's user namespace may read its gocryptfs mount
+            walk = ["/usr/bin/nsenter", "-t", str(pid), "-U", "--", *walk]
         result = subprocess.run(
             [
                 self._docker_binary,
@@ -205,24 +219,16 @@ class WorkspaceResolver:
                 "--rm",
                 "--log-driver",
                 "none",
-                "--pid",
-                "host",
-                "--privileged",
-                "--security-opt",
-                "label=disable",
+                *(CONTAINER_HELPER_ACCESS if outside_volume else ENCRYPTED_HELPER_ACCESS),
                 "--read-only",
                 "--network",
                 "none",
                 "--tmpfs",
                 "/tmp:rw,nosuid,nodev,size=67108864",
                 "--entrypoint",
-                "/usr/bin/nsenter",
+                walk[0],
                 image,
-                "-t",
-                str(pid),
-                "-U",
-                "--",
-                *safe_enter_command(visible_root, visible_path, mode, []),
+                *walk[1:],
             ],
             capture_output=True,
             text=True,

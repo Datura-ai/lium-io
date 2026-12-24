@@ -414,6 +414,22 @@ def test_restic_backup_spec_carries_the_exclude_patterns():
     assert spec["workspace"]["exclude_patterns"] == [".cache", ".ssh"]
 
 
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize(("path", "outside"), [("/data", True), ("/", True), ("/rootfs", True), ("/root/a", False), ("", False)])
+def test_a_folder_outside_the_volume_is_backed_up_and_restored_through_the_container(path, outside, encrypted):
+    """DAH-8883: the validator chooses how a folder is reached; folders in the volume keep their old way."""
+    backup, restore = _backup_payload(), _restore_payload()
+    backup.source_volume_path = restore.target_volume_path = "/root"
+    backup.backup_path = restore.restore_path = path
+    backup.volume_encrypted = restore.volume_encrypted = encrypted
+    backup.repository_password = restore.repository_password = "repository-password"
+
+    for spec in (StorageDispatch._restic_backup_operation_spec(backup), StorageDispatch._restic_restore_operation_spec(restore)):
+        inside = "encrypted_running" if encrypted else "plain_volume"
+        assert spec["workspace"]["mode"] == ("container" if outside else inside)
+        assert spec["workspace"]["requested_path"] == (path or "/root")
+
+
 def _walk_json(value, path=""):
     if isinstance(value, dict):
         for key, item in value.items():
