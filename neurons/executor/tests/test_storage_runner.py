@@ -2220,7 +2220,7 @@ def test_a_folder_outside_the_volume_needs_the_container() -> None:
 
 
 # Runs as root of a user namespace: starts a pod that shares it, as a pod without Sysbox shares the host's, and runs
-# the launcher with Python in restic's place, which prints whether the two host capabilities are still in reach.
+# the launcher with a shell in restic's place, which prints whether the two host capabilities are still in reach.
 SAME_USER_DRIVER = r"""
 import subprocess, sys
 launcher, ca = sys.argv[1:]
@@ -2233,7 +2233,8 @@ try:
     (pid,) = open(f"/proc/{pod.pid}/task/{pod.pid}/children").read().split()
     probe = "import ctypes; libc = ctypes.CDLL(None); print([libc.prctl(23, c, 0, 0, 0) for c in (19, 21)])"
     result = subprocess.run(
-        [sys.executable, "-I", "-S", launcher, pid, "/", "/", sys.executable, ca, "-S", "-c", probe], capture_output=True, text=True
+        [sys.executable, "-I", "-S", launcher, pid, "/", "/", "/bin/sh", ca, "-c", 'exec "$0" -S -c "$1"', sys.executable, probe],
+        capture_output=True, text=True,
     )
 finally:
     pod.kill()
