@@ -9061,15 +9061,28 @@ async def test_resolve_volume_sizing_low_free_space_below_min_raises(docker_serv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sibling_volume_after_the_early_probe", [False, True])
 async def test_create_container_fresh_sizing_uses_effective_values(
     docker_service,
     monkeypatch,
+    sibling_volume_after_the_early_probe,
 ):
     """disk_share set: effective fresh values (not payload echoes) must flow into
     create_local_volume, the docker run --storage-opt flag, and ContainerCreated."""
     # Arrange: df_avail=900GB, existing vloopback=300GB, share=0.5 -> pool 1180GB,
     # the volume takes 590GB (request cap 700GB does not bind; DAH-6187) -> volume 590, storage 295.
+    df = f"Filesystem 1-blocks Used Available Capacity Mounted on\r/dev/vda1 1000 500 {900 * _SIZING_GB} 80% /hostfs"
+    probes = []
+
     def ssh_run(command, **kwargs):
+        if r"VOLS\t" in command and sibling_volume_after_the_early_probe:
+            probes.append(command)
+            lines = ["ROOT\t/var/lib/docker", "VOLS\t0", "PLUGIN\ttrue"]
+            if "df -P -B1 /hostfs" in command:
+                lines.append(f"DF\t{df}")
+            if len(probes) > 1:
+                lines.append("VOL\tvolume_other\tvloopback")
+            return _make_ssh_command_result(stdout="\n".join(lines) + "\n")
         if "docker info" in command and "flock" not in command:
             return _make_ssh_command_result(stdout="/var/lib/docker\n")
         if "df -P -B1 /hostfs" in command:  # also the measure under the flatten lock

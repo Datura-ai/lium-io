@@ -12900,7 +12900,11 @@ class DockerService:
                         after_host_limits_read(
                             lambda: _with_own_duration(
                                 self.probe_volume_host(
-                                    connected_ssh_client, with_df=measures_host, log_extra=default_extra
+                                    connected_ssh_client,
+                                    # a split pod is sized after the wait for the node: without df here, the sizing
+                                    # lists the volumes then, with the one a sibling created meanwhile
+                                    with_df=measures_host and payload.disk_share >= 1.0,
+                                    log_extra=default_extra,
                                 ),
                                 ProfilerStepName.VOLUME_HOST_PROBE_PARALLEL,
                             )
