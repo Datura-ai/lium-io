@@ -134,8 +134,9 @@ async def _in_docker_thread(func: Callable, /, *args, **kwargs):
 
 
 async def _in_own_thread(func: Callable, /, *args, **kwargs):
-    # a kept-layer recreate waits up to an hour per step for the helper on the node: 32 of them would hold every
-    # thread of the pool above, and every other Docker call would queue behind them
+    # a kept-layer recreate waits up to an hour per step for the helper on the node, and its undo half an hour for the
+    # old container's start: 32 of them would hold every thread of the pool above, and every other Docker call would
+    # queue behind them
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="docker-kept-layer")
     try:
         return await asyncio.get_running_loop().run_in_executor(executor, partial(func, *args, **kwargs))
@@ -219,6 +220,10 @@ class RentalDockerTransportError(RentalDockerOperationError):
     """A Docker SDK call failed on a dropped SSH transport and its one retry did not recover it."""
 
 
+class RentalDockerStartTimedOut(RentalDockerOperationError):
+    """Docker gave no answer to a start within the time the caller allows: our limit, not a dropped connection."""
+
+
 class RentalDockerTransportNotReopened(RentalDockerTransportError):
     """A Docker SDK call's SSH transport dropped and a new SSH connection to the node failed: the node stopped
     answering, as at the connect step, whatever the call was doing."""
@@ -248,6 +253,11 @@ def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
         for arg in getattr(current, "args", ()):
             if isinstance(arg, BaseException):
                 stack.append(arg)
+
+
+def is_rental_docker_start_timeout(exc: BaseException) -> bool:
+    """True when our own limit ended a start, also when the cleanup after it failed with another error."""
+    return any(isinstance(item, RentalDockerStartTimedOut) for item in _iter_exception_chain(exc))
 
 
 def is_rental_docker_transport_error(exc: BaseException) -> bool:
@@ -919,29 +929,35 @@ class RentalDockerSdkClient:
         network_id: str | None = None,
         timeout: int | None = None,
     ) -> None:
-        # starting a running container answers 304, so a second start after a drop is safe
+        # starting a running container answers 304, so a second start after a drop is safe; ``timeout`` is for both
         if network:
             await _in_docker_thread(
                 self._move_stopped_container_to_network_sync, container_name, network, network_id
             )
+        if timeout is None:
+            attempt = partial(self._call_api, container_name, operation_label="start", api_method=self._api_client.start)
+        else:
+            attempt = partial(self._start_within, container_name, timeout, time.monotonic() + timeout)
         try:
-            await self._retry_once_on_transport_drop(
-                operation="start",
-                attempt=lambda: self._call_api(
-                    container_name,
-                    operation_label="start",
-                    api_method=partial(self._start_sync, timeout=timeout),
-                ),
-            )
+            await self._retry_once_on_transport_drop(operation="start", attempt=attempt)
         except RentalDockerOperationError:
             if network and network != RENTAL_NETWORK_NAME:
                 # the bridge removed between the move and the start: the same refusal, the host's
                 await _in_docker_thread(self._guarded_pod_network_sync, network, network_id)
             raise
 
-    def _start_sync(self, container_name: str, *, timeout: int | None) -> None:
-        with self._request_timeout(timeout):
-            self._api_client.start(container_name)
+    async def _start_within(self, container_name: str, timeout: int, ends_at: float) -> None:
+        def start() -> None:
+            with self._request_timeout(max(1, round(ends_at - time.monotonic()))):
+                self._api_client.start(container_name)
+
+        try:
+            return await self._call_api(operation_label="start", api_method=start, in_thread=_in_own_thread)
+        except RentalDockerOperationError as exc:
+            if not any(isinstance(item, requests.exceptions.ReadTimeout) for item in _iter_exception_chain(exc)):
+                raise
+        # outside the handler: with the read timeout in its chain it would count as a drop and be retried
+        raise RentalDockerStartTimedOut(f"Docker did not answer the start within {timeout} s")
 
     async def stop(self, *, container_name: str, stop_grace_seconds: int | None = None) -> None:
         # stop_grace_seconds is the SIGTERM grace window: dockerd waits this many seconds for
@@ -1226,9 +1242,11 @@ class RentalDockerSdkClient:
         if close is not None:
             await _in_docker_thread(close)
 
-    async def _call_api(self, *args, operation_label: str, api_method, **kwargs) -> None:
+    async def _call_api(
+        self, *args, operation_label: str, api_method, in_thread=_in_docker_thread, **kwargs
+    ) -> None:
         try:
-            await _in_docker_thread(api_method, *args, **kwargs)
+            await in_thread(api_method, *args, **kwargs)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message(f"Docker SDK {operation_label} failed", exc)

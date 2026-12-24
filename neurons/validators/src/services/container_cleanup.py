@@ -506,7 +506,7 @@ class ContainerCleanup:
                 pod_id = _bound_pod_id_label(stripped_name, label)
                 if stripped_name in rented_containers or (pod_id and pod_id in live_ids):
                     continue
-                if stripped_name.partition("_")[2] in unfinished_swaps:
+                if unparked_name(stripped_name).partition("_")[2] in unfinished_swaps:
                     continue
                 legacy = not pod_id and LEGACY_LIUM_CONTAINER_NAME.match(stripped_name) is not None
                 health_check = LIUM_HEALTH_CHECK_CONTAINER_NAME.match(stripped_name) is not None

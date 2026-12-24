@@ -336,9 +336,17 @@ async def test_a_stopped_pod_refused_before_the_park_is_the_hosts_only_without_i
     assert done.svc.hold_node_until_probe_passes.called == lost
 
 
+def _error_of_the_cleanup_after(timeout):
+    # what the undo sees when our limit ended the start and the stop after it failed too
+    error = rental_docker_sdk.RentalDockerOperationError("Docker SDK stop failed")
+    error.__context__ = timeout
+    return error
+
+
 @pytest.mark.parametrize("start_error, ours", [
     (RuntimeError("docker start: no such device"), False),
     (docker_service.RentalEgressGuardRefused("refused"), True),
+    (_error_of_the_cleanup_after(rental_docker_sdk.RentalDockerStartTimedOut("no answer within 1800 s")), True),
 ])
 @pytest.mark.asyncio
 async def test_a_refused_pod_docker_cannot_start_again_is_the_hosts(recreate, start_error, ours):
@@ -604,12 +612,13 @@ async def test_an_edit_finishes_what_a_cut_off_recreate_left_before_it_parks(mon
     assert finish.await_args.args[1] == "pod-1"
 
 
+@pytest.mark.parametrize("suffix", ["", "__prev", "__stopped"])
 @pytest.mark.parametrize("unfinished", [False, True])
 @pytest.mark.asyncio
-async def test_a_sweep_removes_the_container_it_saw_and_none_of_an_unfinished_recreate(unfinished):
+async def test_a_sweep_removes_the_container_it_saw_and_none_of_an_unfinished_recreate(unfinished, suffix):
     # the name can have gone to the replacement, with the pod's files, since the sweep listed it
     pod_id, seen_id = str(uuid4()), "a" * 12
-    listing = json.dumps([f"pod_{pod_id}", pod_id, "2026-01-01 00:00:00 +0000 UTC", seen_id])
+    listing = json.dumps([f"pod_{pod_id}{suffix}", pod_id, "2026-01-01 00:00:00 +0000 UTC", seen_id])
     ssh = Mock(run=AsyncMock(side_effect=lambda command, **_: _ssh_result(stdout=f"{int(time.time())}\n{listing}")))
 
     await ContainerCleanup().cleanup(
