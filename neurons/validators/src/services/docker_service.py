@@ -752,6 +752,8 @@ _STUCK_FILLER_RELIST_SECONDS = 3
 # DAH-5019: a filler's rm takes 1-2 s, but on some hosts its killed processes take 12-60 s to exit (GPU teardown)
 # and dockerd waits for that; the customer needs only that they are exiting, so the settle step reads it this soon
 _FILLER_ONLY_RM_TIMEOUT_SECONDS = 5
+# DAH-6249: removing a 1 TB run volume took under 1 s in prod (23 Dec); a hung dockerd must not hold the create
+_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS = 10
 # failure_step of a customer create whose filler (our own container) is still alive after the kill:
 # not `container_cleanup`, which the backend counts against the provider's node
 FILLER_REMOVAL_STUCK_STEP = "filler_removal_stuck"
@@ -1013,6 +1015,10 @@ def _remove_and_list_containers_command(targets: list[str], volume_names: list[s
 
 # `docker ps -a` as parse_container_listing reads it: the names, and name -> full ID
 ContainerListing = tuple[tuple[str, ...], dict[str, str]]
+
+
+def _killed_filler_volumes_rm_command(volume_names: list[str]) -> str:
+    return f"timeout {_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS} {DockerCommand.volume_remove(*volume_names)}"
 
 
 def _docker_rm_command(targets: list[str]) -> str:
@@ -8266,6 +8272,41 @@ class DockerService:
             )
             return True  # the removal may have run before the failure
 
+    async def _remove_killed_filler_run_volumes(
+        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict, killed_fillers: list[str]
+    ) -> None:
+        """DAH-6249: the machine scrape lists a filler's run volume as free disk, so the renter orders it, but the
+        volume outlives the killed filler until the backend's own delete, ~25 s after this create sized the pod.
+
+        A separate command after the containers' rm, so a filler slow to exit still settles in
+        _FILLER_ONLY_RM_TIMEOUT_SECONDS. Best-effort: dockerd refuses a volume still mounted, and the
+        backend's delete removes it later."""
+        if not killed_fillers:
+            return
+        run_volumes = [f"volume_{name.removeprefix(FILLER_CONTAINER_PREFIX)}" for name in killed_fillers]
+        try:
+            # the host ends a hung rm itself: a channel left open would block a one-session sshd (MaxSessions=1)
+            async with asyncio.timeout(_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS + _OWN_SSH_CONNECTION_MARGIN_SEC):
+                result = await ssh_client.run(_killed_filler_volumes_rm_command(run_volumes), check=False)
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Killed fillers' run volumes could not be removed; the backend's delete removes them",
+                    extra=get_extra_info({
+                        **default_extra, "volumes": run_volumes, "error_type": exc.__class__.__name__, "error": str(exc),
+                    }),
+                )
+            )
+            return
+        logger.info(
+            _m(
+                "Killed fillers' run volume removal finished before the pod is sized",
+                extra=get_extra_info({
+                    **default_extra, "volumes": run_volumes, "removed_volumes": (result.stdout or "").split(),
+                }),
+            )
+        )
+
     async def _rental_disk_fit(
         self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest
     ) -> RentalDiskFit:
@@ -13535,6 +13576,13 @@ class DockerService:
                     docker_listing_probe = docker_listing_probe.without_containers(
                         removed_containers,
                         [f"volume_{name.removeprefix(FILLER_CONTAINER_PREFIX)}" for name in removed_containers],
+                    )
+
+                if payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL and payload.volume_limit_gb and not local_volume:
+                    await self._remove_killed_filler_run_volumes(
+                        ssh_client,
+                        default_extra,
+                        [name for name in removed_containers if name.startswith(FILLER_CONTAINER_PREFIX)],
                     )
 
                 # A filler sweeps filler volumes only: a customer's fresh volume is unmounted until its
