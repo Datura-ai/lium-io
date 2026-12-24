@@ -480,6 +480,9 @@ class ContainerCreateRequest(ContainerBaseRequest):
     # the backend's measured RAM reserve for this host in KiB (its own use over the last week plus a margin); the
     # pod limit leaves it free, as the listing does. None from an older backend: max(8 GiB, 10%) of host RAM.
     host_ram_reserve_kib: int | None = None
+    # True on a recreate the platform started itself: the replacement gets the writable layer of the pod's current
+    # container (services/pod_layer_keep.py) or the recreate is refused. None from an older backend.
+    keep_container_layer: bool | None = None
 
 
 class ExecutorRentFinishedRequest(ContainerBaseRequest):
@@ -680,6 +683,8 @@ class ContainerWarningCode(enum.Enum):
     HungGpuNotResetNvlinkShared = "HungGpuNotResetNvlinkShared"
     HungGpuNotResetInUse = "HungGpuNotResetInUse"
     HungGpuNotResetUnsupported = "HungGpuNotResetUnsupported"
+    # a create with `keep_container_layer` found no container of the pod on the node: it started from the image
+    ContainerLayerGone = "ContainerLayerGone"
 
 
 class VolumeEncryptionStatus(str, enum.Enum):

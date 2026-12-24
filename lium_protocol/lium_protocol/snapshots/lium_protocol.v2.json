@@ -143,6 +143,18 @@
           "default": null,
           "title": "Forwarded At"
         },
+        "keeps_container_layer": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keeps Container Layer"
+        },
         "message_type": {
           "$ref": "#/$defs/ValidatorMessageType",
           "default": "AuthenticateRequest"
@@ -908,6 +920,18 @@
           ],
           "default": null,
           "title": "Is Sysbox"
+        },
+        "keep_container_layer": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keep Container Layer"
         },
         "local_volume": {
           "anyOf": [
@@ -1910,7 +1934,8 @@
         "HungGpuNotResetMig",
         "HungGpuNotResetNvlinkShared",
         "HungGpuNotResetInUse",
-        "HungGpuNotResetUnsupported"
+        "HungGpuNotResetUnsupported",
+        "ContainerLayerGone"
       ],
       "title": "ContainerWarningCode",
       "type": "string"

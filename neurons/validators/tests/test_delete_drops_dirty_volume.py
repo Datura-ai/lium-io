@@ -89,6 +89,8 @@ def _wire_delete(docker_service, monkeypatch, ssh_answers) -> list:
     answers = iter(ssh_answers) if isinstance(ssh_answers, list) else None
 
     async def run(command, **kwargs):
+        if command.startswith("if [ -e "):  # no unfinished kept-layer recreate (test_pod_layer_keep.py)
+            return _make_ssh_command_result()
         order.append(("ssh", command))
         if callable(ssh_answers):
             return await ssh_answers(command)

@@ -34,6 +34,8 @@ from services.const import (
     RENTAL_CONTAINER_PREFIXES,
     is_cache_volume,
 )
+from services.pod_layer_keep import SWAP_JOURNALS_DIR
+from services.storage_operations import WRAPPER_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,8 @@ POD_VOLUME_NAME_PATTERN = re.compile(r"^volume_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]
 ORPHAN_VOLUME_LOOKUPS_PER_PASS = 50
 # Wall-clock budget for those lookups, well inside the executor task timeout; the rest wait a pass.
 ORPHAN_VOLUME_LOOKUP_BUDGET_SECONDS = 30
+# A stopped storage helper is kept this long after it finished: its exit status is still read.
+FINISHED_HELPER_KEEP = timedelta(days=1)
 
 
 # DAH-2805: how long an abandoned download temporary may sit before the sweep removes it. The window
@@ -290,13 +294,20 @@ def _bound_pod_id_label(container_name: str, label: str) -> str:
 CAPABILITY_CHECK_NAME = re.compile(r"^lium_capability_check_[0-9]+_[0-9a-f]{6}$")
 FULL_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 LIST_CREATED_CONTAINERS = "/usr/bin/docker ps -a --no-trunc --filter status=created --format '{{.ID}} {{.Names}}'"
+# by the name helper_container_name gives as well: a renter's image can carry the label, and its container is not ours
+FINISHED_HELPER_FILTERS = (
+    f"--filter label={WRAPPER_LABEL} --filter 'name=^/?lium-storage-[0-9a-f]{{8}}-[0-9a-f]{{3}}$' --filter status=exited"
+)
+LIST_FINISHED_HELPERS = f"/usr/bin/docker ps -aq {FINISHED_HELPER_FILTERS}"
 LIST_VOLUME_NAMES = '/usr/bin/docker volume ls --format "{{.Name}}"'
 LIST_RUNNING_FILLERS = f'/usr/bin/docker ps --filter "name={FILLER_CONTAINER_PREFIX}" --format "{{{{.Names}}}}"'
 # one JSON array per container: a label with a newline cannot forge a second record
-RENTAL_LISTING_FORMAT = f'[{{{{json .Names}}}},{{{{json (.Label "{LIUM_POD_ID_LABEL}")}}}},{{{{json .CreatedAt}}}}]'
+RENTAL_LISTING_FORMAT = f'[{{{{json .Names}}}},{{{{json (.Label "{LIUM_POD_ID_LABEL}")}}}},{{{{json .CreatedAt}}}},{{{{json .ID}}}}]'
 RENTAL_LISTING = "date +%s && " + DockerCommand.ps_filter(
     *(f"{prefix}*" for prefix in RENTAL_CONTAINER_PREFIXES), output_format=RENTAL_LISTING_FORMAT
 )
+# one line per recreate that left its journal on the node (services/pod_layer_keep.py)
+LIST_LAYER_SWAPS = f"for f in {SWAP_JOURNALS_DIR}/*.json; do if [ -e \"$f\" ]; then echo \"$f\"; fi; done"
 FREE_DISK_UNDER_DOCKER_ROOT = (
     "root=$(/usr/bin/docker info --format '{{.DockerRootDir}}') && "
     '{ [ -n "$root" ] || root=/var/lib/docker; } && ' + df_command('"$root"')
@@ -326,6 +337,11 @@ _SNAPSHOT_SECTIONS = {
     "FILLER": (
         LIST_RUNNING_FILLERS,
         f"/usr/bin/docker ps --filter name={FILLER_CONTAINER_PREFIX} --format 'FILLER\\t{{{{.Names}}}}'",
+    ),
+    "SWAP": (LIST_LAYER_SWAPS, LIST_LAYER_SWAPS.replace("echo ", "printf 'SWAP\\t%s\\n' ")),
+    "HELPER": (
+        LIST_FINISHED_HELPERS,
+        f"/usr/bin/docker ps -a {FINISHED_HELPER_FILTERS} --format 'HELPER\\t{{{{.ID}}}}'",
     ),
 }
 HOST_SNAPSHOT = "printf 'NOW\\t%s\\n' \"$(date +%s)\"; " + "; ".join(
@@ -437,6 +453,7 @@ class ContainerCleanup:
         on_removed: Callable[[str], Awaitable[None]] | None = None,
         lium_pod_inactive: Callable[[str], Awaitable[bool]] | None = None,
         lium_pod_elsewhere: Callable[[str], bool] | None = None,
+        unfinished_swaps: frozenset[str] = frozenset(),
     ) -> tuple[int, list[str], list[str]]:
         """Remove Lium's containers whose pod is no longer live and that are older than threshold.
 
@@ -454,6 +471,8 @@ class ContainerCleanup:
 
         ``reserve_removal(container_name)`` is asked before removing a labelled filler_ container
         past the grace; False defers it to a later cycle (the caller's per-cycle lookup budget is spent).
+
+        ``unfinished_swaps``: the pods whose kept-layer recreate has not ended; only its helper removes their containers.
 
         ``on_removed(container_name)`` is awaited right after each successful removal, so a caller that
         times out mid-sweep still knows what is gone.
@@ -495,9 +514,11 @@ class ContainerCleanup:
             extra["rented_container_count"] = len(rented_containers)
 
             # Check each container
-            for stripped_name, label, age_minutes in all_containers:
+            for stripped_name, label, age_minutes, container_id in all_containers:
                 pod_id = _bound_pod_id_label(stripped_name, label)
                 if stripped_name in rented_containers or (pod_id and pod_id in live_ids):
+                    continue
+                if unparked_name(stripped_name).partition("_")[2] in unfinished_swaps:
                     continue
                 legacy = not pod_id and LEGACY_LIUM_CONTAINER_NAME.match(stripped_name) is not None
                 health_check = LIUM_HEALTH_CHECK_CONTAINER_NAME.match(stripped_name) is not None
@@ -556,7 +577,7 @@ class ContainerCleanup:
                         continue
 
                     if await self._remove_container(
-                        ssh_client, stripped_name, on_removed, keep_volume=keep_volume
+                        ssh_client, stripped_name, container_id, on_removed, keep_volume=keep_volume
                     ):
                         removed_names.append(stripped_name)
                         logger.info(
@@ -777,6 +798,9 @@ class ContainerCleanup:
         try:
             if rented_list_unknown_reason(rented_data) is not None:
                 return 0
+            if not self.dry_run:
+                # a backup still running at the pod's delete ends later, and its stopped helper keeps the volume in use
+                await self._remove_finished_helpers(ssh_client)
             dangling: Optional[list[str]] = await self._get_dangling_volumes(ssh_client)
             listed_names: set[str] = listed_container_names(rented_data)
             kept_volumes: set[str] = retained_volume_pod_ids(rented_data)
@@ -844,18 +868,34 @@ class ContainerCleanup:
     async def _volume_ages(self, ssh_client: asyncssh.SSHClientConnection, names: list[str]) -> dict[str, timedelta]:
         # time since each volume was created, by the host's clock; a volume it cannot date is left out
         quoted = " ".join(shlex.quote(name) for name in names)
-        result = await ssh_client.run(
-            f"date +%s; /usr/bin/docker volume inspect --format '{{{{.Name}}}} {{{{.CreatedAt}}}}' {quoted}"
+        return await self._ages(
+            ssh_client, f"/usr/bin/docker volume inspect --format '{{{{.Name}}}} {{{{.CreatedAt}}}}' {quoted}"
         )
+
+    async def _remove_finished_helpers(self, ssh_client: asyncssh.SSHClientConnection) -> None:
+        listed = await ssh_client.run(LIST_FINISHED_HELPERS)
+        ids = [i for i in (listed.stdout or "").split() if re.fullmatch(r"[0-9a-f]{12,64}", i)]
+        if listed.exit_status != 0 or not ids:
+            return
+        # by finish time: a long restore that has just failed must still report its exit status
+        ages = await self._ages(
+            ssh_client, f"/usr/bin/docker inspect --format '{{{{.Id}}}} {{{{.State.FinishedAt}}}}' {' '.join(ids)}"
+        )
+        if old := [i for i, age in ages.items() if age > FINISHED_HELPER_KEEP and FULL_CONTAINER_ID.fullmatch(i)]:
+            await ssh_client.run(f"/usr/bin/docker rm {' '.join(old)} >/dev/null 2>&1 || true")
+
+    async def _ages(self, ssh_client: asyncssh.SSHClientConnection, inspect: str) -> dict[str, timedelta]:
+        # `inspect` prints "<name> <time>" lines
+        result = await ssh_client.run(f"date +%s; {inspect}")
         lines = (result.stdout or "").splitlines()
         if not lines or not lines[0].strip().isdigit():
             return {}
         now = datetime.fromtimestamp(int(lines[0].strip()), UTC)
         ages: dict[str, timedelta] = {}
         for line in lines[1:]:
-            name, _, created = line.strip().partition(" ")
+            name, _, since = line.strip().partition(" ")
             try:
-                ages[name] = now - datetime.fromisoformat(created.strip())
+                ages[name] = now - datetime.fromisoformat(since.strip())
             except ValueError:
                 continue
         return ages
@@ -1067,7 +1107,7 @@ class ContainerCleanup:
             )
             return False
 
-    async def _get_all_rental_containers(self, ssh_client) -> list[tuple[str, str, Optional[float]]]:
+    async def _get_all_rental_containers(self, ssh_client) -> list[tuple[str, str, Optional[float], str]]:
         """Get all containers with rental-related prefixes, with their age in minutes.
 
         Iterates RENTAL_CONTAINER_PREFIXES (services/const.py) so any short-lived
@@ -1083,15 +1123,15 @@ class ContainerCleanup:
             result = await ssh_client.run(RENTAL_LISTING)
             lines = (result.stdout or "").splitlines()
             now = int(lines[0]) if lines and lines[0].strip().isdigit() else None
-            # (name, pod id label or "", age); the name filter is a substring regex that lists "podman" too
+            # (name, pod id label or "", age, container id); the name filter is a substring regex that lists "podman" too
             containers = []
             for line in lines[1:]:
                 try:
-                    name, pod_id, created_at = json.loads(line)
+                    name, pod_id, created_at, container_id = json.loads(line)
                 except (ValueError, TypeError):
                     continue
-                if isinstance(name, str) and isinstance(pod_id, str) and name:
-                    containers.append((name, pod_id.strip(), _age_minutes(now, created_at)))
+                if isinstance(name, str) and isinstance(pod_id, str) and isinstance(container_id, str) and name and container_id:
+                    containers.append((name, pod_id.strip(), _age_minutes(now, created_at), container_id))
             return containers
         except Exception as e:
             logger.warning(
@@ -1109,10 +1149,12 @@ class ContainerCleanup:
         self,
         ssh_client,
         container_name: str,
+        container_id: str,
         on_removed: Callable[[str], Awaitable[None]] | None = None,
         keep_volume: bool = False,
     ) -> bool:
-        """Remove a container and its associated resources.
+        """Remove a container and its associated resources, by the id the sweep decided on: a recreate can have given
+        the name to another container since (DAH-8672).
 
         True once the container itself is gone. The pod volume removal after it is best-effort:
         an error there is logged and does not turn a removed container into an unremovable one —
@@ -1121,7 +1163,7 @@ class ContainerCleanup:
         """
         try:
             # Remove stale containers together with anonymous Docker volumes.
-            result = await ssh_client.run(DockerCommand.remove_with_volumes(container_name))
+            result = await ssh_client.run(DockerCommand.remove_with_volumes(container_id))
             if result.exit_status != 0:
                 # DAH-2991: dockerd could not kill the container (ticket-0287: "tried to kill
                 # container, but did not receive an exit event", 4 backend deletes failed the same
@@ -1134,11 +1176,11 @@ class ContainerCleanup:
                         extra={"container_name": container_name, "error": error},
                     )
                 )
-                killed = await ssh_client.run(DockerCommand.kill_container_processes(container_name))
+                killed = await ssh_client.run(DockerCommand.kill_container_processes(container_id))
                 # processes that outlived the kill keep it unremovable: an rm now would hide them, still running
                 left = DockerCommand.processes_left(getattr(killed, "stdout", "") or "")
                 if not left:
-                    result = await ssh_client.run(DockerCommand.remove_with_volumes(container_name))
+                    result = await ssh_client.run(DockerCommand.remove_with_volumes(container_id))
                 if left or result.exit_status != 0:
                     logger.error(
                         _m(

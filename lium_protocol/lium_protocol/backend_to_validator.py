@@ -194,6 +194,10 @@ class ContainerCreateRequest(ContainerRequest):
     # the backend's measured RAM reserve for this host in KiB; the validator's pod limit leaves it free, as the
     # listing does. None from an older backend: the validator keeps max(8 GiB, 10%) of host RAM.
     host_ram_reserve_kib: int | None = None
+    # True on a recreate the platform started itself (not the renter's own reboot or edit): the replacement gets the
+    # writable layer of the pod's current container, or the recreate is refused and the pod stays as it was. Sent only
+    # to a validator that said `keeps_container_layer` at login: an older one ignores the field and starts the pod empty.
+    keep_container_layer: bool | None = None
 
 
 @BACKEND_MESSAGES.register
