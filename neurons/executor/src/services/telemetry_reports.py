@@ -21,8 +21,6 @@ from core.config import settings
 logger = get_logger(__name__)
 
 LIUMD = "/usr/local/bin/liumd"
-# first rollout step; the validator knows the same key, so it can tell which hosts should report
-REPORTING_HOSTS_PERCENT = 10
 REPORT_INTERVAL_SECONDS = 30
 MAX_BACKOFF_SECONDS = 600
 REFUSED_STATUSES = (401, 404)
@@ -38,10 +36,6 @@ def report_origin(api_url: str) -> str:
 def read_host_number() -> int:
     host_key = load_ssh_public_key(Path(settings.SSH_HOST_KEY_PATH).read_bytes())
     return int(key_id(host_key), 16)
-
-
-def is_reporting_host(host_number: int) -> bool:
-    return host_number % 100 < REPORTING_HOSTS_PERCENT
 
 
 def seconds_until_host_send_time(host_number: int, now: float) -> float:
@@ -84,14 +78,11 @@ async def run_telemetry_reports() -> None:
     except (OSError, ValueError, UnsupportedAlgorithm) as error:
         logger.error(f"Telemetry reports are off: the host key is unreadable ({error})")
         return
-    if not is_reporting_host(host_number):
-        return
     origin = report_origin(settings.COMPUTE_REST_API_URL)
     refused_in_a_row = 0
     last_outcome = None
     await asyncio.sleep(seconds_until_host_send_time(host_number, time.time()))
     while True:
-        started = time.monotonic()
         try:
             status = await send_report(origin)
             refused_in_a_row = refused_in_a_row + 1 if status in REFUSED_STATUSES else 0
@@ -101,4 +92,6 @@ async def run_telemetry_reports() -> None:
         if outcome != last_outcome:
             logger.info(f"Telemetry report {outcome}")
             last_outcome = outcome
-        await asyncio.sleep(max(0, report_interval(refused_in_a_row) - (time.monotonic() - started)))
+        # counted from the host's send time, not from this report, or every pass adds its own delay
+        back_off = report_interval(refused_in_a_row) - REPORT_INTERVAL_SECONDS
+        await asyncio.sleep(back_off + seconds_until_host_send_time(host_number, time.time()))

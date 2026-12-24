@@ -1362,6 +1362,19 @@ def test_stdin_exec_spec_builders_keep_values_out_of_argv():
 
 
 @pytest.mark.asyncio
+async def test_a_start_waits_for_docker_as_long_as_it_is_told():
+    api_client = FakeApiClient()
+    seen = []
+    api_client.start = lambda container: seen.append((container, api_client.timeout))
+
+    client = RentalDockerSdkClient(api_client)
+    await client.start(container_name="pod", timeout=1800)
+    await client.start(container_name="pod")
+
+    assert seen == [("pod", 1800), ("pod", 60)]
+
+
+@pytest.mark.asyncio
 async def test_delete_helpers_call_sdk_volume_apis():
     api_client = FakeApiClient()
     client = RentalDockerSdkClient(api_client)

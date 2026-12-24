@@ -84,7 +84,8 @@ DOCKER_PS_COMMAND = (
 )
 # The one error that leaves a scan whole: a /proc entry that went away mid-scan. Any other line (a missing stat,
 # "find: 'stat': No such file or directory", included) leaves it not whole
-VANISHED_PROC_ONLY = "! grep -qv \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" \"$d/e\""
+_OTHER_SCAN_ERRORS = "-v \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" \"$d/e\""
+VANISHED_PROC_ONLY = f"! grep -q {_OTHER_SCAN_ERRORS}"
 # reads "<pid> <fd>" lines and prints the pid of each that really opened the device: a descriptor opened O_PATH
 # (octal 010000000 in its fdinfo flags) only names the node, the driver never saw an open. An unreadable fdinfo counts
 # as a holder (fail closed)
@@ -106,7 +107,7 @@ GPU_HOLDER_PIDS_SCRIPT = (
     "LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c '%t %f %n' {} + >\"$d/o\" 2>\"$d/e\"; r=$?; "
     "awk -v m=\"$m\" 'index(m, \" \" $1 \" \") && $2 ~ /^2...$/ { n = $3; "
     f"{_AWK_PID_FD} }}' \"$d/o\" | {OPENED_NOT_O_PATH} | sort -u; "
-    f"[ \"$r\" = 0 ] || {{ [ -s \"$d/e\" ] && {VANISHED_PROC_ONLY}; }} || exit 3 )"
+    f"[ \"$r\" = 0 ] || {{ [ -s \"$d/e\" ] && {VANISHED_PROC_ONLY}; }} || {{ grep -m 1 {_OTHER_SCAN_ERRORS} >&2; exit 3; }} )"
 )
 # the process names still holding a /dev/nvidia* node (host PID view): what blocked a refused `nvidia-smi -r`. Only
 # readlink on /proc, which never touches the file's filesystem, so it cannot block the unit before its restore; text
@@ -600,6 +601,7 @@ async def plan_host_holders(
     # its stops and its starts. They stop first and start last (they may need the listed ones)
     scan = await _run(runner, HOST_GPU_HOLDER_UNITS_COMMAND, timeout=_HOLDER_SCAN_TIMEOUT_SECONDS)
     if scan.exit_code == 3:
+        logger.warning("GPU reset refused, the host's GPU holders were not read: %s", (scan.stderr or "").strip())
         raise GpuResetRefused(
             GpuResetErrorCode.ResetNotSupported,
             "could not read which host processes hold the GPUs; nothing was stopped",
