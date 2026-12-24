@@ -39,7 +39,7 @@ def _created_at(age_min: float) -> str:
 class Host:
     """The executor: answers the snapshot from its sections and records every other command."""
 
-    def __init__(self, rental=(), dangling=(), created=(), vol=(), filler=(), rc=None, free_gb=500):
+    def __init__(self, rental=(), dangling=(), created=(), vol=(), filler=(), helper=(), rc=None, free_gb=500):
         self.sections = {
             "RENTAL": [json.dumps([*row, row[0]]) for row in rental],
             "DANGLING": list(dangling),
@@ -47,6 +47,7 @@ class Host:
             "VOL": list(vol),
             "FILLER": list(filler),
             "SWAP": [],
+            "HELPER": list(helper),
         }
         self.rc = rc or {}
         self.free_gb = free_gb

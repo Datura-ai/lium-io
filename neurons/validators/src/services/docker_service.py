@@ -764,6 +764,8 @@ _STUCK_FILLER_RELIST_SECONDS = 3
 # DAH-5019: a filler's rm takes 1-2 s, but on some hosts its killed processes take 12-60 s to exit (GPU teardown)
 # and dockerd waits for that; the customer needs only that they are exiting, so the settle step reads it this soon
 _FILLER_ONLY_RM_TIMEOUT_SECONDS = 5
+# DAH-6249: removing a 1 TB run volume took under 1 s in prod (23 Dec); a hung dockerd must not hold the create
+_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS = 10
 # failure_step of a customer create whose filler (our own container) is still alive after the kill:
 # not `container_cleanup`, which the backend counts against the provider's node
 FILLER_REMOVAL_STUCK_STEP = "filler_removal_stuck"
@@ -1025,6 +1027,11 @@ def _remove_and_list_containers_command(targets: list[str], volume_names: list[s
 
 # `docker ps -a` as parse_container_listing reads it: the names, and name -> full ID
 ContainerListing = tuple[tuple[str, ...], dict[str, str]]
+
+
+def _killed_filler_volumes_rm_command(volume_names: list[str]) -> str:
+    volumes = " ".join(shlex.quote(name) for name in volume_names)
+    return f"timeout -k 2 {_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS} /usr/bin/docker volume rm {volumes}"
 
 
 def _docker_rm_command(targets: list[str]) -> str:
@@ -8061,6 +8068,8 @@ class DockerService:
                 extra=get_extra_info({**default_extra, "container_names": list(exiting), "gone": listing is not None}),
             )
         )
+        if listing is not None:
+            exiting.clear()  # the create can wait twice (DAH-6249); the second wait has nothing left to wait for
 
     @staticmethod
     async def _rm_containers(
@@ -8518,6 +8527,68 @@ class DockerService:
                 exc_info=True,
             )
             return True  # the removal may have run before the failure
+
+    async def _free_killed_filler_run_volumes(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        payload: ContainerCreateRequest,
+        default_extra: dict,
+        killed_fillers: list[str],
+    ) -> None:
+        """DAH-6249: the machine scrape lists a filler's run volume as free disk, so the renter orders it, but the
+        volume outlives the killed filler until the backend's own delete, ~25 s after this create sized the pod.
+
+        A separate command after the containers' rm, so a filler slow to exit still settles in
+        _FILLER_ONLY_RM_TIMEOUT_SECONDS. Such a filler still mounts its volume (18 of 74 short pods, 10-24 Dec):
+        only a pod short of disk waits for it, within the deadline its kill already had. Best-effort: the
+        backend's delete removes what is left."""
+        if not killed_fillers:
+            return
+        run_volumes = [f"volume_{name.removeprefix(FILLER_CONTAINER_PREFIX)}" for name in killed_fillers]
+        try:
+            if not await self._remove_run_volumes_and_check_in_use(ssh_client, default_extra, run_volumes):
+                return
+            docker_root_dir = await self.get_docker_root_dir(ssh_client)
+            free_gb = await self._get_fs_available_bytes(ssh_client, docker_root_dir) / _FRESH_SIZING_GB_BYTES
+            # the two amounts resolve_volume_sizing keeps free beside the volume
+            s3_cache_disk_gb = s3fs_cache_disk.CACHE_DISK_GB if payload.external_volume_info else 0
+            if free_gb >= payload.volume_limit_gb + _FRESH_SIZING_HEADROOM_GB + s3_cache_disk_gb:
+                return
+            await self._wait_for_exiting_fillers_gone(ssh_client, default_extra)
+            # dockerd can drop the container from its listing before it releases the volume (DAH-3467)
+            for attempt in range(REMOVE_CONFIRM_VOLUME_ATTEMPTS):
+                if attempt:
+                    await asyncio.sleep(REMOVE_CONFIRM_VOLUME_RETRY_SECONDS)
+                if not await self._remove_run_volumes_and_check_in_use(ssh_client, default_extra, run_volumes):
+                    return
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Killed fillers' run volumes could not be removed; the backend's delete removes them",
+                    extra=get_extra_info({
+                        **default_extra, "volumes": run_volumes, "error_type": exc.__class__.__name__, "error": str(exc),
+                    }),
+                )
+            )
+
+    async def _remove_run_volumes_and_check_in_use(
+        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict, run_volumes: list[str]
+    ) -> bool:
+        """Remove the volumes; True when dockerd refused one because a container still mounts it."""
+        # the host ends a hung rm itself: a channel left open would block a one-session sshd (MaxSessions=1)
+        async with asyncio.timeout(_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS + _OWN_SSH_CONNECTION_MARGIN_SEC):
+            result = await ssh_client.run(_killed_filler_volumes_rm_command(run_volumes), check=False)
+        stay_in_use = _DOCKER_VOLUME_IN_USE_PHRASE in (result.stderr or "").lower()
+        logger.info(
+            _m(
+                "Killed fillers' run volume removal finished before the pod is sized",
+                extra=get_extra_info({
+                    **default_extra, "volumes": run_volumes,
+                    "removed_volumes": (result.stdout or "").split(), "stay_in_use": stay_in_use,
+                }),
+            )
+        )
+        return stay_in_use
 
     async def _rental_disk_fit(
         self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest
@@ -10456,6 +10527,13 @@ class DockerService:
         mount_options: str = "allow_other,umask=0000"
         if sysbox_subuid_base is not None:
             mount_options = f"allow_other,umask=0000,uid={sysbox_subuid_base},gid={sysbox_subuid_base}"
+        if volume_info.endpoint:
+            # an S3-compatible store (Hippius) instead of AWS. s3fs calls the signing region `endpoint`. The last two
+            # make large files several times faster there (1 GiB from a US pod: 32 to 90-130 MB/s cold read)
+            mount_options += f",url={volume_info.endpoint},use_path_request_style,sigv4"
+            if volume_info.region:
+                mount_options += f",endpoint={volume_info.region}"
+            mount_options += ",parallel_count=32,multipart_size=64"
 
         # an unread CPU, a timed-out read included, gets the x86 build, so an x86 rental never fails on this read
         try:
@@ -13844,6 +13922,14 @@ class DockerService:
                     docker_listing_probe = docker_listing_probe.without_containers(
                         removed_containers,
                         [f"volume_{name.removeprefix(FILLER_CONTAINER_PREFIX)}" for name in removed_containers],
+                    )
+
+                if payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL and payload.volume_limit_gb and not local_volume:
+                    await self._free_killed_filler_run_volumes(
+                        ssh_client,
+                        payload,
+                        default_extra,
+                        [name for name in removed_containers if name.startswith(FILLER_CONTAINER_PREFIX)],
                     )
 
                 # A filler sweeps filler volumes only: a customer's fresh volume is unmounted until its

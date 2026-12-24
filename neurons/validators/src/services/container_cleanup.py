@@ -35,6 +35,7 @@ from services.const import (
     is_cache_volume,
 )
 from services.pod_layer_keep import SWAP_JOURNALS_DIR
+from services.storage_operations import WRAPPER_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,8 @@ POD_VOLUME_NAME_PATTERN = re.compile(r"^volume_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]
 ORPHAN_VOLUME_LOOKUPS_PER_PASS = 50
 # Wall-clock budget for those lookups, well inside the executor task timeout; the rest wait a pass.
 ORPHAN_VOLUME_LOOKUP_BUDGET_SECONDS = 30
+# A stopped storage helper is kept this long after it finished: its exit status is still read.
+FINISHED_HELPER_KEEP = timedelta(days=1)
 
 
 # DAH-2805: how long an abandoned download temporary may sit before the sweep removes it. The window
@@ -291,6 +294,11 @@ def _bound_pod_id_label(container_name: str, label: str) -> str:
 CAPABILITY_CHECK_NAME = re.compile(r"^lium_capability_check_[0-9]+_[0-9a-f]{6}$")
 FULL_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 LIST_CREATED_CONTAINERS = "/usr/bin/docker ps -a --no-trunc --filter status=created --format '{{.ID}} {{.Names}}'"
+# by the name helper_container_name gives as well: a renter's image can carry the label, and its container is not ours
+FINISHED_HELPER_FILTERS = (
+    f"--filter label={WRAPPER_LABEL} --filter 'name=^/?lium-storage-[0-9a-f]{{8}}-[0-9a-f]{{3}}$' --filter status=exited"
+)
+LIST_FINISHED_HELPERS = f"/usr/bin/docker ps -aq {FINISHED_HELPER_FILTERS}"
 LIST_VOLUME_NAMES = '/usr/bin/docker volume ls --format "{{.Name}}"'
 LIST_RUNNING_FILLERS = f'/usr/bin/docker ps --filter "name={FILLER_CONTAINER_PREFIX}" --format "{{{{.Names}}}}"'
 # one JSON array per container: a label with a newline cannot forge a second record
@@ -331,6 +339,10 @@ _SNAPSHOT_SECTIONS = {
         f"/usr/bin/docker ps --filter name={FILLER_CONTAINER_PREFIX} --format 'FILLER\\t{{{{.Names}}}}'",
     ),
     "SWAP": (LIST_LAYER_SWAPS, LIST_LAYER_SWAPS.replace("echo ", "printf 'SWAP\\t%s\\n' ")),
+    "HELPER": (
+        LIST_FINISHED_HELPERS,
+        f"/usr/bin/docker ps -a {FINISHED_HELPER_FILTERS} --format 'HELPER\\t{{{{.ID}}}}'",
+    ),
 }
 HOST_SNAPSHOT = "printf 'NOW\\t%s\\n' \"$(date +%s)\"; " + "; ".join(
     f"{listing}; printf '{tag}_RC\\t%s\\n' \"$?\"" for tag, (_, listing) in _SNAPSHOT_SECTIONS.items()
@@ -786,6 +798,9 @@ class ContainerCleanup:
         try:
             if rented_list_unknown_reason(rented_data) is not None:
                 return 0
+            if not self.dry_run:
+                # a backup still running at the pod's delete ends later, and its stopped helper keeps the volume in use
+                await self._remove_finished_helpers(ssh_client)
             dangling: Optional[list[str]] = await self._get_dangling_volumes(ssh_client)
             listed_names: set[str] = listed_container_names(rented_data)
             kept_volumes: set[str] = retained_volume_pod_ids(rented_data)
@@ -853,18 +868,34 @@ class ContainerCleanup:
     async def _volume_ages(self, ssh_client: asyncssh.SSHClientConnection, names: list[str]) -> dict[str, timedelta]:
         # time since each volume was created, by the host's clock; a volume it cannot date is left out
         quoted = " ".join(shlex.quote(name) for name in names)
-        result = await ssh_client.run(
-            f"date +%s; /usr/bin/docker volume inspect --format '{{{{.Name}}}} {{{{.CreatedAt}}}}' {quoted}"
+        return await self._ages(
+            ssh_client, f"/usr/bin/docker volume inspect --format '{{{{.Name}}}} {{{{.CreatedAt}}}}' {quoted}"
         )
+
+    async def _remove_finished_helpers(self, ssh_client: asyncssh.SSHClientConnection) -> None:
+        listed = await ssh_client.run(LIST_FINISHED_HELPERS)
+        ids = [i for i in (listed.stdout or "").split() if re.fullmatch(r"[0-9a-f]{12,64}", i)]
+        if listed.exit_status != 0 or not ids:
+            return
+        # by finish time: a long restore that has just failed must still report its exit status
+        ages = await self._ages(
+            ssh_client, f"/usr/bin/docker inspect --format '{{{{.Id}}}} {{{{.State.FinishedAt}}}}' {' '.join(ids)}"
+        )
+        if old := [i for i, age in ages.items() if age > FINISHED_HELPER_KEEP and FULL_CONTAINER_ID.fullmatch(i)]:
+            await ssh_client.run(f"/usr/bin/docker rm {' '.join(old)} >/dev/null 2>&1 || true")
+
+    async def _ages(self, ssh_client: asyncssh.SSHClientConnection, inspect: str) -> dict[str, timedelta]:
+        # `inspect` prints "<name> <time>" lines
+        result = await ssh_client.run(f"date +%s; {inspect}")
         lines = (result.stdout or "").splitlines()
         if not lines or not lines[0].strip().isdigit():
             return {}
         now = datetime.fromtimestamp(int(lines[0].strip()), UTC)
         ages: dict[str, timedelta] = {}
         for line in lines[1:]:
-            name, _, created = line.strip().partition(" ")
+            name, _, since = line.strip().partition(" ")
             try:
-                ages[name] = now - datetime.fromisoformat(created.strip())
+                ages[name] = now - datetime.fromisoformat(since.strip())
             except ValueError:
                 continue
         return ages
