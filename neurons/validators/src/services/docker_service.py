@@ -24,6 +24,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, TypeVar
 from uuid import UUID, uuid4
+from weakref import WeakValueDictionary
 
 import asyncssh
 import bittensor
@@ -383,6 +384,7 @@ CONTAINER_STOP_GRACE_SECONDS = 30
 # container is inspected by name for up to REMOVE_CONFIRM_TIMEOUT_SECONDS; only a 404 counts as gone.
 REMOVE_CONFIRM_TIMEOUT_SECONDS = 60.0
 REMOVE_CONFIRM_POLL_SECONDS = 5.0
+FLATTEN_OTHER_CREATE_POLL_SECONDS = 5
 # one inspect over the same Docker-over-SSH client; shorter than the SDK's own 60 s read timeout
 REMOVE_CONFIRM_INSPECT_TIMEOUT_SECONDS = 15.0
 # dockerd's State.Status while it tears the container down (kill is bounded to ~20 s inside dockerd
@@ -3179,6 +3181,12 @@ class _InflightCreateRegistry:
         )
         # per registration, one list per open `watch_starts`: each create that registers there appends to all
         self._start_watches: dict[tuple[str, ExecutorKey], list[list[bool]]] = {}
+        self._volume_sizing_locks: WeakValueDictionary[ExecutorKey, asyncio.Lock] = WeakValueDictionary()
+
+    def volume_sizing_lock(self, executor: ExecutorKey) -> asyncio.Lock:
+        """Held from a create's disk measure until its volume exists: a volume still being preallocated is missing
+        from the listing and only partly in df, so a pod sized beside it would get the wrong size."""
+        return self._volume_sizing_locks.setdefault(executor, asyncio.Lock())
 
     @contextlib.contextmanager
     def watch_starts(self, pod_id: str, executor: ExecutorKey) -> Iterator[list[bool]]:
@@ -5593,7 +5601,7 @@ class DockerService:
                 # its grant is not on the node yet, so the copy cannot keep it free
                 if time.monotonic() - started >= EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT:
                     raise ImageFlattenNoDisk(FLATTEN_NO_DISK_RENTER_SENTENCE)
-                await asyncio.sleep(5)
+                await asyncio.sleep(FLATTEN_OTHER_CREATE_POLL_SECONDS)
                 if abort_if_deleted is not None:
                     await abort_if_deleted()
             layers = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
@@ -13771,13 +13779,18 @@ class DockerService:
                     volume_probe: VolumeHostProbe | None = None
                     locked_df_avail_bytes: int | None = None
                     locked_df_error: Exception | None = None
+                    current_step = "flatten_wait"
+                    volume_sizing_turn = AsyncExitStack()
+                    connections.push_async_exit(volume_sizing_turn)  # a failure below ends the turn too
+                    await volume_sizing_turn.enter_async_context(
+                        inflight_creates.volume_sizing_lock(executor_key(payload))
+                    )
                     if measures_host:
                         # a copy (its pod maybe deleted meanwhile) takes disk this sizing would otherwise
                         # grant: size on df measured under the flatten lock, never on a probe that may
                         # predate the copy; after the early probe's channel closed (MaxSessions=1)
                         if early_volume_probe is not None and not early_volume_probe.cancelled():
                             await early_volume_probe
-                        current_step = "flatten_wait"
                         try:
                             locked_df_avail_bytes = await wait_for_node_flatten(ssh_client)
                         except FlattenMeasureFailed as exc:
@@ -13876,6 +13889,7 @@ class DockerService:
                     if local_volume_driver is None:
                         effective_volume_limit_gb = None
                     created_local_volume = True
+                    await volume_sizing_turn.aclose()
 
                     # DAH-1524: profile local volume sizing + creation on its own;
                     # otherwise this SSH-bound time hides inside the broad
