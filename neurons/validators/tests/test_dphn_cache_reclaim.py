@@ -169,16 +169,17 @@ async def test_an_empty_snapshot_or_a_kept_verdict_removes_no_volume(cleanup):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finished_hours_ago, removed", [(25, 1), (1, 0)])
 async def test_a_stopped_backup_helper_keeps_an_ended_pods_volume_only_for_a_day(cleanup, finished_hours_ago, removed):
+    helper = "abc123def456" + "0" * 52
     finished = datetime.fromtimestamp(NOW - finished_hours_ago * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
     class HelperHoldsVolume(VolumeHostSsh):
         async def run(self, command: str, *args, **kwargs):
             stdout = None
             if command == LIST_FINISHED_HELPERS:
-                stdout = "abc123\n"
-            elif "State.FinishedAt" in command and "abc123" in command:
-                stdout = f"{NOW}\nabc123full {finished}\n"
-            elif "docker rm abc123full" in command:
+                stdout = f"{helper[:12]}\n$(reboot)\n"
+            elif "State.FinishedAt" in command and helper[:12] in command:
+                stdout = f"{NOW}\n{helper} {finished}\n$(reboot) {finished}\n"
+            elif f"docker rm {helper} " in command:
                 self._dangling = [f"volume_{POD}"]
                 stdout = ""
             if stdout is None:
@@ -191,6 +192,7 @@ async def test_a_stopped_backup_helper_keeps_an_ended_pods_volume_only_for_a_day
     is_orphan = AsyncMock(return_value=True)
     assert await cleanup.remove_orphan_rental_volumes(ssh_client, _snapshot([LIVE]), "exec-1", is_orphan) == removed
     assert any("docker rm" in command for command in ssh_client.commands) == bool(removed)
+    assert not any("reboot" in command for command in ssh_client.commands)
 
 
 def test_only_a_storage_helpers_own_name_is_listed_as_a_finished_helper():

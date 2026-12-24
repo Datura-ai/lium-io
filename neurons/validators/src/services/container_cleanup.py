@@ -865,14 +865,14 @@ class ContainerCleanup:
 
     async def _remove_finished_helpers(self, ssh_client: asyncssh.SSHClientConnection) -> None:
         listed = await ssh_client.run(LIST_FINISHED_HELPERS)
-        ids = (listed.stdout or "").split()
+        ids = [i for i in (listed.stdout or "").split() if re.fullmatch(r"[0-9a-f]{12,64}", i)]
         if listed.exit_status != 0 or not ids:
             return
         # by finish time: a long restore that has just failed must still report its exit status
         ages = await self._ages(
             ssh_client, f"/usr/bin/docker inspect --format '{{{{.Id}}}} {{{{.State.FinishedAt}}}}' {' '.join(ids)}"
         )
-        if old := [helper for helper, age in ages.items() if age > FINISHED_HELPER_KEEP]:
+        if old := [i for i, age in ages.items() if age > FINISHED_HELPER_KEEP and FULL_CONTAINER_ID.fullmatch(i)]:
             await ssh_client.run(f"/usr/bin/docker rm {' '.join(old)} >/dev/null 2>&1 || true")
 
     async def _ages(self, ssh_client: asyncssh.SSHClientConnection, inspect: str) -> dict[str, timedelta]:
