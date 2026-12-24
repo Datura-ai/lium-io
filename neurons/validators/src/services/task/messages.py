@@ -1509,14 +1509,15 @@ class HostIpForwardMessages:
 
 class SystemDiskMessages:
     FAILED = MessageTemplate(
-        event="The host's system disk failed (recorded only)",
+        event="The host's system disk failed",
         reason="SYSTEM_DISK_FAILED",
-        severity="warning",
-        category="policy",
-        impact="Proceed without penalty; recorded only",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; node hidden, takes no new rentals and scores 0 while idle (a running rental is kept)",
         remediation=(
             "Reading the host's own files gave an I/O error, or the kernel turned the system disk read-only. A reboot "
-            "does not repair it. Check `dmesg` for the disk and replace it."
+            "does not repair it. Check `dmesg` for the disk, replace the disk, then contact Lium support to reopen the "
+            "node."
         ),
     )
     NOT_READ = MessageTemplate(
