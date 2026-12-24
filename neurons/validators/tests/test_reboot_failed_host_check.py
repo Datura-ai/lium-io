@@ -2,8 +2,8 @@
 
 A rented pod in REBOOT_FAILED whose container is not running gets POD_NOT_RUNNING, which the backend
 skips for a pod under a platform operation, so a host that can no longer start a container stayed
-active and billed. With the flag on, the host is asked to start the executor's own image with
-`nvidia-smi -L`; a refusal clears the verified job without the POD_NOT_RUNNING reason.
+active and billed. The host is asked to start the executor's own image with
+`nvidia-smi -L`; with the flag on, a refusal clears the verified job without the POD_NOT_RUNNING reason.
 """
 
 from datetime import UTC, datetime
@@ -172,13 +172,15 @@ async def test_an_image_id_that_is_not_a_digest_skips_the_check(context_factory)
 
 
 @pytest.mark.asyncio
-async def test_the_flag_off_runs_no_host_check(context_factory):
+async def test_the_flag_off_only_logs_the_hosts_answer(context_factory, caplog):
     runner = FakeRunner(gpu_run=_result(125, stderr=NVIDIA_HOOK_ERROR))
 
-    result = await _run(_context(context_factory, runner), enabled=False)
+    with caplog.at_level("INFO"):
+        result = await _run(_context(context_factory, runner), enabled=False)
 
     assert result.event.reason_code == Msg.POD_NOT_RUNNING.reason
-    assert runner.commands == []
+    assert len(runner.commands) == 2
+    assert "REBOOT_FAILED_HOST_CHECK" in caplog.text
 
 
 @pytest.mark.asyncio

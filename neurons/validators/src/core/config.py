@@ -564,7 +564,8 @@ class Settings(BaseSettings):
     # the validator asks the host to start a throwaway GPU container (the executor's own image,
     # `nvidia-smi -L`). If the Docker daemon or the NVIDIA runtime refuses, the host is at fault and the
     # verified job is cleared, so the backend marks the executor inactive and billing stops. A transport
-    # error or timeout decides nothing. Off by default: the pod keeps the plain POD_NOT_RUNNING verdict.
+    # error or timeout decides nothing. Off (the default): the host's answer is only logged as
+    # REBOOT_FAILED_HOST_CHECK and the pod keeps the plain POD_NOT_RUNNING verdict.
     REBOOT_FAILED_HOST_CHECK_ENABLED: bool = Field(
         env="REBOOT_FAILED_HOST_CHECK_ENABLED", default=False
     )

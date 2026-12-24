@@ -830,7 +830,7 @@ class TenantEnforcementCheck:
             )
 
         host_fault = await _host_gpu_container_failure(ctx, pod_status)
-        if host_fault is not None:
+        if host_fault is not None and settings.REBOOT_FAILED_HOST_CHECK_ENABLED:
             return _DownedPodOutcome(
                 failure=self._reboot_failed_host_fault_result(
                     ctx, container_name, pod_id, host_fault, extra
@@ -1012,13 +1012,13 @@ async def _host_gpu_container_failure(
 
     The container runs the executor's own image, already on the host, with `nvidia-smi -L`: nothing the
     renter wrote is in it, so a refusal is the Docker daemon's or the NVIDIA runtime's. None when the
-    check is off, the pod is not REBOOT_FAILED, the rental is another miner's, the image is unknown,
+    pod is not REBOOT_FAILED, the rental is another miner's, the image is unknown,
     the host started the container, or the transport gave no exit status. Only on a node with this
     one pod: the verdict resets the whole node, and on a split box it would stop billing a healthy
     neighbour pod too. A negative exit code (asyncssh's -1 when a signal killed the `docker` client)
     says nothing about the host.
     """
-    if not settings.REBOOT_FAILED_HOST_CHECK_ENABLED or pod_status != REBOOT_FAILED_POD_STATUS:
+    if pod_status != REBOOT_FAILED_POD_STATUS:
         return None
     rented_data = ctx.state.rented_data
     rented_executor = rented_data.executors.get(ctx.executor.uuid) if rented_data else None
@@ -1046,8 +1046,21 @@ async def _host_gpu_container_failure(
     gpu_container_run = await ctx.runner.run(
         "/usr/bin/docker run --rm --network none --gpus all -e NVIDIA_DRIVER_CAPABILITIES=utility "
         f"--entrypoint nvidia-smi {image_id} -L",
-        timeout=_HOST_GPU_CONTAINER_TIMEOUT_SECONDS,
+        timeout=min(_HOST_GPU_CONTAINER_TIMEOUT_SECONDS, max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)),
         retryable=False,
+    )
+    logger.info(
+        _m(
+            "REBOOT_FAILED_HOST_CHECK",
+            extra=get_extra_info({
+                **ctx.default_extra,
+                "pod_id": rented_executor.pods[0].pod_id,
+                "exit_code": gpu_container_run.exit_code,
+                "error_type": gpu_container_run.error_type,
+                "stderr_tail": gpu_container_run.stderr[-_HOST_OUTPUT_TAIL_CHARS:],
+                "enforced": settings.REBOOT_FAILED_HOST_CHECK_ENABLED,
+            }),
+        )
     )
     if gpu_container_run.error_type or gpu_container_run.exit_code <= 0:
         return None
