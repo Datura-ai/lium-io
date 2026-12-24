@@ -67,7 +67,7 @@ class FakeSSH(FakeProcess):
 
 @contextlib.asynccontextmanager
 async def _all(ready):
-    yield {node.executor_info.uuid for node in ready}
+    yield {}
 
 
 class FakeLock:
@@ -91,7 +91,7 @@ class FakeRedis:
 
     def __init__(self, rented_at_read: dict[str, int] | None = None, set=None, locked: str = ""):
         self.rented_at_read, self.reads, self.keys = rented_at_read or {}, defaultdict(int), []
-        self.locked = {*locked}
+        self.locked, self.filler_create_on = {*locked}, ""
         if set:
             self.set = set
 
@@ -102,9 +102,9 @@ class FakeRedis:
         if key in self.keys:
             self.keys.remove(key)
 
-    async def renting_in_progress(self, miner_hotkey, executor_id):
+    async def get_pending_pods(self, miner_hotkey, executor_id):
         self.reads[executor_id] += 1
-        return False
+        return [{"pod_id": "filler"}] if executor_id == self.filler_create_on else []
 
     async def get(self, key):
         if key in self.keys:
@@ -304,6 +304,22 @@ def test_the_downloads_start_under_the_create_locks_and_a_node_whose_lock_is_hel
 
     assert {(True, "a"), (True, "b")} <= set(held_at_start)
     assert "c:go" not in events and redis.locked == {"c"}
+
+
+def test_only_a_rental_is_logged_as_rented(monkeypatch):
+    logged: list[dict] = []
+    _fake_nodes(monkeypatch)
+    monkeypatch.setattr(shared_uplink_probe, "get_extra_info", lambda extra: extra)
+    monkeypatch.setattr(shared_uplink_probe, "_m", lambda message, extra: logged.append(extra))
+    redis = FakeRedis({"d": 1, "e": 2}, locked="c")
+    redis.filler_create_on = "f"
+
+    _probe(monkeypatch, [_node(uuid, "192.0.2.1", port) for port, uuid in enumerate("abcdef")], redis)
+
+    [line] = logged
+    errors = {node["executor_uuid"]: node["error"] for node in line["nodes"]}
+    assert errors == {"a": None, "b": None, "c": "create lock held", "e": "rented"}
+    assert (line["nodes_measured"], line["nodes_rented"]) == (2, 2)
 
 
 def _run_script(tmp_path, wget: str, stdin: str, lose_session_after: float | None = None) -> str:

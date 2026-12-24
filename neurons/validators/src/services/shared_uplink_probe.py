@@ -16,8 +16,8 @@ from ipaddress import IPv4Address, ip_network
 import asyncssh
 
 from core.utils import _m, get_extra_info
-from services.overlay_path_probe import REDIS_TIMEOUT_SECONDS, _taken_by_a_renter
-from services.redis_service import RedisService
+from services.overlay_path_probe import REDIS_TIMEOUT_SECONDS
+from services.redis_service import PENDING_RENTER_CREATE, RedisService, create_started_at_key
 from services.roce_link_probe import _connected, budget_left_for_probe
 from services.task.checks.container_download_speed import ENDPOINTS, download_speed_command
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
@@ -40,6 +40,7 @@ UPLINK_SECONDS = NODE_TIMEOUT_SECONDS + CLOSE_TIMEOUT_SECONDS
 READY = "lium_uplink_ready"
 MARKER = "lium_uplink"
 _ERROR_CHARS = 200
+RENTED = "rented"
 
 # busybox sh; a lost SSH session closes stdin, which ends the container at any point. As PID 1 the shell needs the trap.
 _SCRIPT = (
@@ -129,9 +130,9 @@ async def _measure_node(
     result: JobResult,
     pkey: asyncssh.SSHKey,
     ready: asyncio.Future[bool],
-    admitted: asyncio.Future[set[str]],
+    refused: asyncio.Future[dict[str, str]],
 ) -> NodeDownload:
-    """`ready` is set once the node waits for `admitted` or has failed, so one bad node never holds the others."""
+    """`ready` is set once the node waits for `refused` or has failed, so one bad node never holds the others."""
     alone_mbps = ((result.spec or {}).get("network") or {}).get("ema_verifyx_download_speed")
     command = download_speed_command(sysbox=False, script=_SCRIPT, stdin=True)
     mbps, error = None, None
@@ -142,9 +143,8 @@ async def _measure_node(
                     if await _wait_until_ready(process, ready):
                         ready_timeout.reschedule(None)
                         # shield: this node's timeout must not cancel the future the others wait for
-                        names = await asyncio.shield(admitted)
-                        if result.executor_info.uuid not in names:
-                            reason = "rented" if names else "not started"
+                        reason = (await asyncio.shield(refused)).get(result.executor_info.uuid)
+                        if reason:
                             return NodeDownload(str(result.executor_info.uuid), alone_mbps, None, reason)
                         process.stdin.write("go\n")
                     completed = await process.wait()
@@ -160,20 +160,20 @@ async def _measure_node(
 
 
 async def measure_together(
-    nodes: list[JobResult], pkey: asyncssh.SSHKey, admit: Callable[[list[JobResult]], AbstractAsyncContextManager[set[str]]]
+    nodes: list[JobResult], pkey: asyncssh.SSHKey, admit: Callable[[list[JobResult]], AbstractAsyncContextManager[dict[str, str]]]
 ) -> list[NodeDownload]:
-    """`admit` gets the nodes that are ready and names the ones that download."""
+    """`admit` gets the nodes that are ready and answers why one of them does not download."""
     loop = asyncio.get_running_loop()
-    admitted = loop.create_future()
+    refused = loop.create_future()
     ready = [loop.create_future() for _ in nodes]
     async with asyncio.TaskGroup() as group:
         downloads = [
-            group.create_task(_measure_node(node, pkey, node_ready, admitted))
+            group.create_task(_measure_node(node, pkey, node_ready, refused))
             for node, node_ready in zip(nodes, ready, strict=True)
         ]
         are_ready = [await node_ready for node_ready in ready]
-        async with admit([node for node, is_ready in zip(nodes, are_ready, strict=True) if is_ready]) as names:
-            admitted.set_result(names)
+        async with admit([node for node, is_ready in zip(nodes, are_ready, strict=True) if is_ready]) as reasons:
+            refused.set_result(reasons)
     return [download.result() for download in downloads]
 
 
@@ -201,11 +201,17 @@ async def _measure_every_due_uplink(
 ) -> None:
     limit = asyncio.Semaphore(CONCURRENT_UPLINKS)
 
-    async def free_of(nodes: list[JobResult]) -> list[JobResult]:
-        taken = await asyncio.gather(
-            *(_taken_by_a_renter(redis_service, miner_hotkey, node.executor_info.uuid) for node in nodes)
-        )
-        return [node for node, is_taken in zip(nodes, taken, strict=True) if not is_taken]
+    async def reason_taken(node: JobResult) -> str | None:
+        uuid = node.executor_info.uuid
+        pending = await redis_service.get_pending_pods(miner_hotkey, uuid)
+        started = await redis_service.get(create_started_at_key(miner_hotkey, uuid))
+        if started is not None or any(pod.get(PENDING_RENTER_CREATE) for pod in pending):
+            return RENTED
+        return "another create or GPU operation runs" if pending else None
+
+    async def taken_of(nodes: list[JobResult]) -> dict[str, str]:
+        reasons = await asyncio.gather(*(reason_taken(node) for node in nodes))
+        return {node.executor_info.uuid: reason for node, reason in zip(nodes, reasons, strict=True) if reason}
 
     async def measure(uplink: str, nodes: list[JobResult]) -> None:
         async with limit:
@@ -214,28 +220,34 @@ async def _measure_every_due_uplink(
             interval_key = f"shared_uplink_download:{miner_hotkey}:{uplink}"
             if await redis_service.get(interval_key) is not None:
                 return
-            free = await free_of(nodes)
+            taken = await taken_of(nodes)
+            free = [node for node in nodes if node.executor_info.uuid not in taken]
             if len(free) < 2:
                 return
-            admitted: set[str] = set()
+            has_started = False
 
             @contextlib.asynccontextmanager
-            async def admit(ready: list[JobResult]) -> AsyncIterator[set[str]]:
+            async def admit(ready: list[JobResult]) -> AsyncIterator[dict[str, str]]:
+                nonlocal has_started
+                refused = {node.executor_info.uuid: "create lock held" for node in ready}
                 async with _creates_held_off(redis_service, ready) as held:
+                    for node in held:
+                        del refused[node.executor_info.uuid]
                     async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
                         await redis_service.set(interval_key, "1", ex=INTERVAL_SECONDS)
                         # last, so that nothing is awaited between this read and the start
-                        still_free = await free_of(held)
-                    if len(still_free) > 1:
-                        admitted.update(node.executor_info.uuid for node in still_free)
-                    yield admitted
+                        refused |= await taken_of(held)
+                    has_started = len(ready) - len(refused) > 1
+                    if not has_started:
+                        refused = {node.executor_info.uuid: "no second node" for node in ready} | refused
+                    yield refused
 
             try:
                 downloads = await measure_together(free, pkey, admit)
             finally:
-                if not admitted:
+                if not has_started:
                     await redis_service.delete(interval_key)
-            if not admitted:
+            if not has_started:
                 raise RuntimeError(f"fewer than two nodes ready and free: {[d.error for d in downloads]}")
         speeds = [d.together_mbps for d in downloads if d.together_mbps is not None]
         logger.info(
@@ -249,7 +261,7 @@ async def _measure_every_due_uplink(
                         "nodes_rented": sum(
                             r.is_rented and uplink_of(r.executor_info.address) == uplink for r in results
                         )
-                        + len(nodes) - len(free) + sum(d.error == "rented" for d in downloads),
+                        + [*taken.values(), *(d.error for d in downloads)].count(RENTED),
                         "total_mbps": round(sum(speeds), 1),
                         "floor_mbps": MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS,
                         "nodes_under_floor": sum(speed < MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS for speed in speeds),
