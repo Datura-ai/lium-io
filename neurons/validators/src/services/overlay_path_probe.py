@@ -293,5 +293,5 @@ async def probe_and_log(
         )
     except Exception as error:
         logger.warning(_m("Overlay path probe stopped", extra=get_extra_info({**log_extra, "error": repr(error)})))
-    if cut_off := _drop_links_without_an_overlay(results, paths):
+    if paths and (cut_off := _drop_links_without_an_overlay(results, paths)):
         logger.warning(_m("Hosts without a cluster overlay", extra=get_extra_info({**log_extra, "executors": cut_off})))
