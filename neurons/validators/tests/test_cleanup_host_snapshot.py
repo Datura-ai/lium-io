@@ -226,5 +226,5 @@ def test_the_snapshot_runs_under_sh_and_reports_each_section_with_its_status(tmp
     rental = next(a for a in answers.values() if a.stdout.startswith(tuple("0123456789")))
     assert rental.stdout.splitlines()[1] == "row"
     assert int(rental.stdout.splitlines()[0]) > 0  # the host clock
-    assert len(answers) == 6
+    assert len(answers) == 7
     assert "\\t" in (tmp_path / "docker.log").read_text()  # docker gets the tab escape, not a raw tab
