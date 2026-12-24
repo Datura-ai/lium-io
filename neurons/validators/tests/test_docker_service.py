@@ -13569,7 +13569,14 @@ def _state(**overrides) -> ContainerStateSnapshot:
 
 
 async def _create_failing_at_add_public_keys(
-    docker_service, monkeypatch, *, state, exec_error, failure_step="add_public_keys", container_missing=False
+    docker_service,
+    monkeypatch,
+    *,
+    state,
+    exec_error,
+    failure_step="add_public_keys",
+    container_missing=False,
+    workload_kind=WorkloadKind.FILLER,
 ):
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(
@@ -13581,6 +13588,7 @@ async def _create_failing_at_add_public_keys(
     monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup)
     payload = _filler_create_payload()
     payload.docker_image = _CUDA_IMAGE
+    payload.workload_kind = workload_kind
 
     result = await docker_service.create_container(
         payload=payload,
@@ -13665,8 +13673,8 @@ def _failure_error_field(result: FailedContainerRequest) -> str:
 async def test_a_key_injection_that_fails_on_an_exiting_image_names_the_image(
     docker_service, monkeypatch, state, expected_backend_marker
 ):
-    delays = docker_service_module.FILLER_LOG_TAIL_REREAD_DELAYS_S
-    monkeypatch.setattr(docker_service_module, "FILLER_LOG_TAIL_REREAD_DELAYS_S", (0,) * len(delays))
+    delays = docker_service_module.EXIT_LOG_TAIL_REREAD_DELAYS_S
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,) * len(delays))
 
     result = await _create_failing_at_add_public_keys(
         docker_service, monkeypatch, state=state, exec_error=_EXEC_KILLED_BY_EXIT
@@ -13699,7 +13707,29 @@ async def test_a_filler_that_exits_at_start_sends_its_log_tail_as_its_own_detail
 
     detail_fields = json.loads(result.detail.split(" >>> ", 1)[1])
     assert detail_fields["container_logs_tail"] == "error: missing --pool"
+    assert result.build_log_tail is None
     assert "missing --pool" not in detail_fields["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_renters_container_output_travels_in_build_log_tail_alone(docker_service, monkeypatch, caplog) -> None:
+    """DAH-8874: the output can hold the renter's secrets: not in the detail, the headline, the repr or a log line."""
+    docker_service.rental_docker_client_factory.client.container_log_tail = AsyncMock(
+        return_value="Traceback\nKeyError: 'renter output'\n"
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = await _create_failing_at_add_public_keys(
+            docker_service,
+            monkeypatch,
+            state=_state(status="exited", running=False, exit_code=1),
+            exec_error=_EXEC_KILLED_BY_EXIT,
+            workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        )
+
+    assert result.build_log_tail == "Traceback\nKeyError: 'renter output'"
+    logged = [f"{record.getMessage()} {getattr(record.msg, 'extra', '')}" for record in caplog.records]
+    assert not [text for text in [result.msg, result.detail, str(result), *logged] if "renter output" in text]
 
 
 @pytest.mark.asyncio
@@ -13721,7 +13751,7 @@ async def test_a_restarting_filler_whose_first_log_read_is_empty_is_read_again_b
     # other tasks in the loop sleep through the same stub (CI saw their 15 s waits): give the re-reads
     # delays nothing else uses and count only those
     reread_delays = (0.101, 0.102, 0.103)
-    monkeypatch.setattr("services.docker_service.FILLER_LOG_TAIL_REREAD_DELAYS_S", reread_delays)
+    monkeypatch.setattr("services.docker_service.EXIT_LOG_TAIL_REREAD_DELAYS_S", reread_delays)
 
     result = await _create_failing_at_add_public_keys(
         docker_service,

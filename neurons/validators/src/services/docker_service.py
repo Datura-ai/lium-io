@@ -2071,8 +2071,8 @@ class VolumeSetupExecFailed(RuntimeError):
 
 
 # DAH-5037: a default job's own last output rides as `container_logs_tail` in the failure detail, so a
-# provider whose image exits at start sees why; the backend's GPU-fault check skips that field. Filler
-# (default-job) containers only: a renter's container output is never read.
+# provider whose image exits at start sees why; the backend's GPU-fault check skips that field.
+# DAH-8874: a renter's can hold their secrets, so it rides in `build_log_tail` alone, never in the detail or a log.
 CONTAINER_LOG_TAIL_LINES = 20
 CONTAINER_LOG_TAIL_MAX_CHARS = 1500
 # shorter env values ('1', 'yes') are not secrets, and masking them would garble every number in the log
@@ -2112,41 +2112,35 @@ async def _container_log_tail_or_empty(
     return tail.strip()[-CONTAINER_LOG_TAIL_MAX_CHARS:]
 
 
-async def _attach_filler_log_tail(
+async def _attach_exit_log_tail(
     explained_failure: Exception,
     docker_client: RentalDockerSdkClient,
     *,
     container_name: str,
-    workload_kind: WorkloadKind,
     environment: dict[str, str] | None,
     log_extra: dict,
 ) -> None:
-    if isinstance(explained_failure, ImageExitedDuringKeyInjection) and workload_kind == WorkloadKind.FILLER:
+    if isinstance(explained_failure, ImageExitedDuringKeyInjection):
         explained_failure.log_tail = await _container_log_tail_or_empty(
             docker_client, container_name=container_name, environment=environment, log_extra=log_extra
         )
 
 
 # a restarting image's output can land seconds after the first read: re-read a bounded few seconds before cleanup
-FILLER_LOG_TAIL_REREAD_DELAYS_S = (1, 2, 2)
+EXIT_LOG_TAIL_REREAD_DELAYS_S = (1, 2, 2)
 
 
-async def _reread_empty_filler_log_tail(
+async def _reread_empty_exit_log_tail(
     explained_failure: Exception,
     docker_client: RentalDockerSdkClient,
     *,
     container_name: str,
-    workload_kind: WorkloadKind,
     environment: dict[str, str] | None,
     log_extra: dict,
 ) -> None:
-    if not (
-        isinstance(explained_failure, ImageExitedDuringKeyInjection)
-        and not explained_failure.log_tail
-        and workload_kind == WorkloadKind.FILLER
-    ):
+    if not isinstance(explained_failure, ImageExitedDuringKeyInjection) or explained_failure.log_tail:
         return
-    for delay_s in FILLER_LOG_TAIL_REREAD_DELAYS_S:
+    for delay_s in EXIT_LOG_TAIL_REREAD_DELAYS_S:
         await asyncio.sleep(delay_s)
         explained_failure.log_tail = await _container_log_tail_or_empty(
             docker_client, container_name=container_name, environment=environment, log_extra=log_extra
@@ -14536,11 +14530,10 @@ class DockerService:
                                 raise
                             if isinstance(explained, ImageExitedDuringKeyInjection):
                                 current_step = "add_public_keys"
-                            await _attach_filler_log_tail(
+                            await _attach_exit_log_tail(
                                 explained,
                                 docker_client,
                                 container_name=container_name,
-                                workload_kind=payload.workload_kind,
                                 environment=custom_options.environment,
                                 log_extra=default_extra,
                             )
@@ -14630,11 +14623,10 @@ class DockerService:
                         )
                         if explained is keys_exc:
                             raise
-                        await _attach_filler_log_tail(
+                        await _attach_exit_log_tail(
                             explained,
                             docker_client,
                             container_name=container_name,
-                            workload_kind=payload.workload_kind,
                             environment=custom_options.environment,
                             log_extra=default_extra,
                         )
@@ -14824,11 +14816,10 @@ class DockerService:
                 except Exception as post_run_exc:
                     if vulkan_icd is not None:
                         await vulkan_icd  # best effort, never raises: let its exec end before cleanup removes the pod
-                    await _reread_empty_filler_log_tail(
+                    await _reread_empty_exit_log_tail(
                         post_run_exc,
                         docker_client,
                         container_name=container_id or container_name,
-                        workload_kind=payload.workload_kind,
                         environment=custom_options.environment if custom_options else None,
                         log_extra=default_extra,
                     )
@@ -15009,6 +15000,7 @@ class DockerService:
             # DAH-5037: its own field, never in `error`, which the backend's GPU-fault check reads
             last_exc = _last_attempt_exception(e)
             log_tail = last_exc.log_tail if isinstance(last_exc, ImageExitedDuringKeyInjection) else ""
+            is_filler = payload.workload_kind == WorkloadKind.FILLER
             log_text = _m(
                 "Failed create_container",
                 extra=get_extra_info({
@@ -15017,7 +15009,7 @@ class DockerService:
                     "error": "; ".join(_exception_texts(e)),
                     "failure_step": current_step,
                     **({"error_class": error_class} if error_class else {}),
-                    **({"container_logs_tail": log_tail} if log_tail else {}),
+                    **({"container_logs_tail": log_tail} if log_tail and is_filler else {}),
                     # the registry's one-word answer as its own key, so the backend reads it without parsing `error`
                     **(
                         {"registry_diagnosis": last_exc.diagnosis}
@@ -15149,8 +15141,10 @@ class DockerService:
                     }
                     else None
                 ),
-                # Renter-safe on its own: the output of the renter's Dockerfile, no executor host data.
-                build_log_tail=e.log_tail if isinstance(e, CustomBuildFailed) else None,
+                # Renter-safe on its own: the output of the renter's Dockerfile or container, no executor host data.
+                build_log_tail=(
+                    e.log_tail if isinstance(e, CustomBuildFailed) else None if is_filler else log_tail or None
+                ),
                 # The Docker daemon's reason for a volume failure; the dead-transport hint alone for
                 # any other step it surfaces at (docker_run on a template switch); else None.
                 step_detail=failure_step_detail(e, current_step),

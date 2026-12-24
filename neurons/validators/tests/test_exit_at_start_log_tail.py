@@ -1,12 +1,11 @@
-"""DAH-5037: a default-job (filler) container that exits at start carries its last log lines."""
+"""DAH-5037, DAH-8874: a container that exits at start carries its last log lines."""
 
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from payload_models.payloads import WorkloadKind
 from services.docker_service import (
     ImageExitedDuringKeyInjection,
-    _attach_filler_log_tail,
+    _attach_exit_log_tail,
     _explain_add_public_keys_failure,
 )
 from services.rental_docker_sdk import ContainerStateSnapshot, RentalDockerSdkClient
@@ -23,21 +22,19 @@ def _client(log_tail: str | None = None, log_error: Exception | None = None) -> 
     return client
 
 
-async def _explain(
-    client: Mock, workload_kind: WorkloadKind, environment: dict[str, str] | None = None
-) -> Exception:
+async def _explain(client: Mock, environment: dict[str, str] | None = None) -> Exception:
     explained = await _explain_add_public_keys_failure(
         client, container_name="c1", image="jetskipool/jetski-miner:latest", cause=RuntimeError("exec failed"), log_extra={}
     )
-    await _attach_filler_log_tail(
-        explained, client, container_name="c1", workload_kind=workload_kind, environment=environment, log_extra={}
+    await _attach_exit_log_tail(
+        explained, client, container_name="c1", environment=environment, log_extra={}
     )
     return explained
 
 
 @pytest.mark.asyncio
-async def test_filler_exit_at_start_carries_the_log_tail_outside_the_error() -> None:
-    explained = await _explain(_client(log_tail="error: missing --pool\n"), WorkloadKind.FILLER)
+async def test_exit_at_start_carries_the_log_tail_outside_the_error() -> None:
+    explained = await _explain(_client(log_tail="error: missing --pool\n"))
 
     assert isinstance(explained, ImageExitedDuringKeyInjection)
     assert "exited right after start (exit_code=1)" in str(explained)
@@ -47,12 +44,11 @@ async def test_filler_exit_at_start_carries_the_log_tail_outside_the_error() -> 
 
 
 @pytest.mark.asyncio
-async def test_filler_log_tail_redacts_the_job_environment() -> None:
+async def test_log_tail_redacts_the_job_environment() -> None:
     client = _client(log_tail="key=sk-secret-123 pool=stratum://p:1 empty= gpus=1 of 1\n")
 
     explained = await _explain(
         client,
-        WorkloadKind.FILLER,
         environment={"DOLPHIN_API_KEY": "sk-secret-123", "POOL": "stratum://p:1", "E": "", "N": "1"},
     )
 
@@ -60,19 +56,8 @@ async def test_filler_log_tail_redacts_the_job_environment() -> None:
 
 
 @pytest.mark.asyncio
-async def test_customer_rental_exit_at_start_never_reads_the_log() -> None:
-    client = _client(log_tail="renter secret output")
-
-    explained = await _explain(client, WorkloadKind.CUSTOMER_RENTAL)
-
-    assert isinstance(explained, ImageExitedDuringKeyInjection)
-    assert explained.log_tail == ""
-    client.container_log_tail.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_unreadable_log_keeps_the_exit_message() -> None:
-    explained = await _explain(_client(log_error=RuntimeError("logs 500")), WorkloadKind.FILLER)
+    explained = await _explain(_client(log_error=RuntimeError("logs 500")))
 
     assert isinstance(explained, ImageExitedDuringKeyInjection)
     assert explained.log_tail == ""
@@ -90,21 +75,21 @@ async def test_sdk_log_tail_asks_docker_for_both_streams_and_decodes_bad_bytes()
 
 
 @pytest.mark.asyncio
-async def test_filler_log_tail_redacts_the_kept_lines_of_a_multiline_secret() -> None:
+async def test_log_tail_redacts_the_kept_lines_of_a_multiline_secret() -> None:
     # docker cut the tail inside the value: only its last lines are left, so the whole value never matches
     client = _client(log_tail="key-line-2\nkey-line-3\nexit 1\n")
 
     explained = await _explain(
-        client, WorkloadKind.FILLER, environment={"SSH_KEY": "key-line-1\nkey-line-2\nkey-line-3"}
+        client, environment={"SSH_KEY": "key-line-1\nkey-line-2\nkey-line-3"}
     )
 
     assert explained.log_tail == "***\n***\nexit 1"
 
 
 @pytest.mark.asyncio
-async def test_filler_log_tail_redacts_an_indented_secret_line_at_the_start_of_the_tail() -> None:
+async def test_log_tail_redacts_an_indented_secret_line_at_the_start_of_the_tail() -> None:
     client = _client(log_tail="  indented-secret\nexit 1\n")
 
-    explained = await _explain(client, WorkloadKind.FILLER, environment={"CONFIG": "a: 1\n  indented-secret"})
+    explained = await _explain(client, environment={"CONFIG": "a: 1\n  indented-secret"})
 
     assert explained.log_tail == "***\nexit 1"

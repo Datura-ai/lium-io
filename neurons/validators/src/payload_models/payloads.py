@@ -932,7 +932,8 @@ class FailedContainerRequest(ContainerBaseResponse):
     volume_encryption_status: VolumeEncryptionStatus | None = None
     # DAH-2211 follow-up: for a custom-Dockerfile build that failed, the last lines the build printed
     # (docker_build), the timeout (build_timeout) or a fixed one-line reason for build_export and the
-    # setup steps (never their stderr). Renter-safe: the renter's own Dockerfile output, never executor
+    # setup steps (never their stderr); at add_public_keys (DAH-8874) the last lines a renter's container printed
+    # before it exited, its environment values masked. Renter-safe: the renter's own output, never executor
     # host data. None for every other failure and from old validators.
     build_log_tail: str | None = Field(default=None, repr=False)
     # DAH-3505: the Docker daemon's bounded reason for a failed volume step, a fixed sentence saying whether a
