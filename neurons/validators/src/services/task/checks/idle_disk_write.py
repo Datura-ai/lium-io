@@ -88,7 +88,7 @@ class IdleDiskWriteCheck:
     and the rental probe, so it never takes their time): unless the disks under the docker root already move
     RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S, a throwaway container writes RentedThroughputCheck's DISK_PROBE_BYTES with
     fsync into its writable layer. Logs IDLE_DISK_WRITE with the MB/s, the card, the provider and a shadow verdict
-    (fail under RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). Always passes: IDLE_DISK_WRITE_ENFORCE_ENABLED is read by nothing.
+    (fail under RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). Always passes.
     A second container then writes O_DIRECT for SUSTAINED_SECONDS, past the drive's own write cache, and logs
     IDLE_DISK_WRITE_SUSTAINED: no verdict, not sent to the backend.
     A node running a filler counts as busy from IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S (sectors read plus written): a
