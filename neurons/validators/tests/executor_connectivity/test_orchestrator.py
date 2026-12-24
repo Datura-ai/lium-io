@@ -534,7 +534,7 @@ async def test_orchestrator_a_failing_claims_store_never_fails_the_check(sample_
 @pytest.mark.asyncio
 async def test_a_container_list_that_never_answers_reads_as_unknown(monkeypatch):
     # prod 23 Dec 2026: one node's Docker never answered, and its miner's nodes lost the RoCE probe in every cycle
-    monkeypatch.setattr(orchestrator_module, "CONTAINER_LIST_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(orchestrator_module, "CONTAINER_LIST_CALL_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(orchestrator_module, "CONTAINER_LIST_SSH_GRACE_SECONDS", 0)
 
     class SilentSSH:
@@ -545,23 +545,19 @@ async def test_a_container_list_that_never_answers_reads_as_unknown(monkeypatch)
         assert await orchestrator_module.ports_held_by_containers(SilentSSH()) is None
 
 
-@pytest.mark.asyncio
-async def test_the_node_itself_ends_a_container_list_that_hangs(monkeypatch):
-    monkeypatch.setattr(orchestrator_module, "CONTAINER_LIST_TIMEOUT_SECONDS", 1)
-    monkeypatch.setattr(DockerCommand, "host_port_bindings", lambda: "ids=$(echo a) && { sleep 20; echo $ids; }")
-    commands: list[str] = []
+@pytest.mark.parametrize("hung_call", ["ps", "inspect"])
+def test_the_node_itself_ends_a_container_list_that_hangs(tmp_path, hung_call):
+    docker = tmp_path / "docker"
+    docker.write_text(f'#!/bin/sh\n[ "$1" != {hung_call} ] || exec sleep 20\necho a\n')
+    docker.chmod(0o755)
+    command = DockerCommand.host_port_bindings(1).replace("/usr/bin/docker", str(docker))
 
-    class RecordingSSH:
-        async def run(self, command):
-            commands.append(command)
-            raise OSError
-
-    await orchestrator_module.ports_held_by_containers(RecordingSSH())
+    # a docker left alive keeps the output open, and this read then lasts the full 20 s
     started = time.monotonic()
-    completed = subprocess.run(["bash", "-c", commands[0]], capture_output=True, text=True)
+    completed = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
 
-    # 137 or -9: `timeout` sent SIGKILL; 124: the Rust coreutils of newer Ubuntu
-    assert completed.returncode in (124, 137, -9) and completed.stdout == ""
+    # 137: GNU `timeout` sent SIGKILL; 124: the Rust coreutils of newer Ubuntu
+    assert completed.returncode in (124, 137) and completed.stdout == ""
     assert time.monotonic() - started < 10
 
 
