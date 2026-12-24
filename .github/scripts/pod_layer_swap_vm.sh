@@ -1,10 +1,11 @@
 #!/bin/bash
 # Runs pod_layer_swap_gate.py in a throwaway KVM machine with its own kernel, Docker, Sysbox and disk, because the gate
-# cuts the power. Usage: pod_layer_swap_vm.sh <ubuntu: jammy|noble> <docker version> <store: xfs|ext4|containerd> <part> [cases]
-#   xfs = overlay2 with disk limits (XFS pquota), ext4 = overlay2 without, containerd = Docker's containerd image store
+# cuts the power. Usage:
+# pod_layer_swap_vm.sh <ubuntu: jammy|noble> <kernel: 6.8|7.0> <docker version> <sysbox version> <store> <part> [cases]
+#   store: xfs = overlay2 with disk limits (XFS pquota), ext4 = overlay2 without, containerd = Docker's containerd image store
 #   part: cases or power_cut of the gate, or validator = e2e/tests/recreate against this machine (cases: pytest -k)
 set -euo pipefail
-ubuntu=$1 docker=$2 store=$3
+ubuntu=$1 kernel=$2 docker=$3 sysbox=$4 store=$5 part=$6
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d); cd "$work"
 
@@ -28,22 +29,26 @@ vm() { ssh "${options[@]}" -p 2222 root@127.0.0.1 "$@"; }
 wait_up() { for _ in $(seq 120); do vm true 2>/dev/null && return; sleep 2; done; echo "the machine did not come up"; exit 1; }
 wait_up
 vm cloud-init status --wait >/dev/null || true
-if [ "$ubuntu" = jammy ]; then  # its first kernel is 5.15; the fleet's oldest is 6.8
-    vm 'apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y linux-image-virtual-hwe-22.04 >/dev/null'
+release=$(vm . /etc/os-release '&&' echo '$VERSION_ID')
+if ! vm uname -r | grep "^$kernel\."; then  # the later kernel of the same Ubuntu
+    vm "apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y linux-image-virtual-hwe-$release >/dev/null"
     vm reboot || true
     sleep 10; wait_up
-    vm uname -r | grep '^6\.'
+    vm uname -r | grep "^$kernel\."
 fi
 
 scp -q "${options[@]}" -P 2222 "$repo/neurons/executor/nvidia_docker_sysbox_setup.sh" \
     "$repo/neurons/validators/src/miner_jobs/pod_layer_swap.py" "$repo/.github/scripts/pod_layer_swap_gate.py" root@127.0.0.1:
-vm bash -s -- "$ubuntu" "$docker" "$store" <<'SETUP'
+vm bash -s -- "$ubuntu" "$docker" "$store" "$sysbox" <<'SETUP'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-sysbox=$(sed -n 's/^SYSBOX_VERSION="\(.*\)"/\1/p' nvidia_docker_sysbox_setup.sh)
 curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $1 stable" > /etc/apt/sources.list.d/docker.list
-curl -fsSL -o sysbox.deb "https://github.com/nestybox/sysbox/releases/download/v$sysbox/sysbox-ce_$sysbox.linux_amd64.deb"
+case $4 in
+    0.6.*) sysbox=https://downloads.nestybox.com/sysbox/releases/v$4/sysbox-ce_$4-0.linux_amd64.deb ;;
+    *) sysbox=https://github.com/nestybox/sysbox/releases/download/v$4/sysbox-ce_$4.linux_amd64.deb ;;
+esac
+curl -fsSL -o sysbox.deb "$sysbox"
 mkfs.xfs -q /dev/vdb; mkdir -p /data /etc/docker; mount -o pquota /dev/vdb /data
 echo '/dev/vdb /data xfs pquota 0 0' >> /etc/fstab
 case $3 in
@@ -69,12 +74,12 @@ for _ in 1 2; do  # no pod starts before sysbox-fs listens
 done
 exit 1
 SETUP
-if [ "$4" = cases ]; then vm python3 pod_layer_swap_gate.py run; exit; fi
-if [ "$4" = validator ]; then
+if [ "$part" = cases ]; then vm python3 pod_layer_swap_gate.py run; exit; fi
+if [ "$part" = validator ]; then
     git -C "$repo" archive HEAD e2e datura lium_protocol neurons | vm 'mkdir repo && tar x -C repo'
     rc=0
     # E2E_GPU=1 is "the executor uses the host's own Docker"; the hook gives the pods no GPU
-    vm "PART='${5:-}' bash -s" <<'RUN' || rc=$?
+    vm "PART='${7:-}' bash -s" <<'RUN' || rc=$?
 apt-get -qq install -y make docker-compose-plugin >/dev/null
 install -m 755 repo/e2e/dind/nvidia-container-runtime-hook /usr/bin/ && systemctl restart docker
 export PART

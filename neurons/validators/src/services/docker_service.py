@@ -4133,9 +4133,10 @@ def _encrypted_mount_probe(container_id: str, plaintext_path: str) -> str:
 
 
 def _pod_start_fence_lock(pod_id: str) -> str:
-    """The host-side lock file every start/remount of the pod holds shared and its pending stop's fence takes
-    exclusively: exclusion on the host itself, so it holds whether or not either side reached Redis."""
-    return shlex.quote(f"/run/lock/lium-pod-start.{pod_id}")
+    """The host-side lock file every start/remount of the pod holds shared and its pending stop's fence and the layer
+    helper (miner_jobs/pod_layer_swap.py) take exclusively: exclusion on the host itself, so it holds whether or not
+    either side reached Redis, and between two executor containers on one host."""
+    return shlex.quote(f"/proc/1/root/run/lock/lium-pod-start.{pod_id}")
 
 
 def _pod_start_fence_hold_command(pod_id: str) -> str:

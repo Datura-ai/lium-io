@@ -15533,7 +15533,7 @@ def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true"):
     docker.write_text(_FAKE_DOCKER.format(state=state, pid=os.getpid()))  # this process: no /lium-cipher mount (2)
     docker.chmod(0o755)
     command = docker_service_module._fenced_stop_command("pod-id", "cid", started_at, "/workspace", expected_mount)
-    command = command.replace("/usr/bin/docker", str(docker)).replace("/run/lock/", f"{tmp_path.parent}/")
+    command = command.replace("/usr/bin/docker", str(docker)).replace("/proc/1/root/run/lock/", f"{tmp_path.parent}/")
     exit_code = subprocess.run(["sh", "-c", command], timeout=30).returncode
     calls = (state / "calls").read_text().splitlines() if (state / "calls").exists() else []
     return exit_code, calls, (state / "paused").read_text().strip(), (state / "running").read_text().strip()
@@ -15560,7 +15560,8 @@ def test_the_fenced_stop_kills_only_the_same_paused_run_and_otherwise_leaves_it_
 def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_lock_did(tmp_path):
     # (c)/(d): the start could not take the Redis lock (or its lease lapsed) and went ahead; it still holds the pod's
     # host start lock from before its `docker start` to its remount, so the fence stops nothing until it is done
-    hold = docker_service_module._pod_start_fence_hold_command("pod-id").replace("/run/lock/", f"{tmp_path}/")
+    hold = docker_service_module._pod_start_fence_hold_command("pod-id")
+    hold = hold.replace("/proc/1/root/run/lock/", f"{tmp_path}/")
     holder = subprocess.Popen(["sh", "-c", hold], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "held"

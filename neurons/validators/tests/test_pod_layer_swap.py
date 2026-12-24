@@ -1,11 +1,15 @@
 """miner_jobs/pod_layer_swap.py on plain directories with a fake Docker; the pod-layer-swap workflow proves it on real ones."""
+import fcntl
 import json
 import os
+import shlex
+import shutil
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 from miner_jobs import pod_layer_swap as swap
+from services import docker_service
 
 
 @pytest.fixture
@@ -205,6 +209,81 @@ def test_a_replacement_docker_forgot_in_a_power_cut_leaves_nothing_behind(host):
     swap.LayerSwap("pod-id").recover()
     assert_pod(host, "aaaa")
     assert not host.b.exists() and not os.path.lexists(host.b.parent / "l/LINKbbbb")
+
+
+@pytest.mark.parametrize("until", ("create", "exchange", "start"))
+def test_an_old_container_docker_no_longer_knows_leaves_the_pod_to_the_replacement(host, until):
+    go(host, until)
+    if until == "start":
+        shutil.rmtree(host.a)  # docker rm; in the other cases a power cut lost Docker's record of it
+    del host.containers["aaaa"]
+    assert swap.LayerSwap("pod-id").recover() == {"pod": "bbbb"}
+    assert not host.containers["bbbb"]["State"]["Running"] and not host.a.exists()
+    assert_pod(host, "bbbb")
+
+
+def test_a_committed_replacement_docker_no_longer_knows_gives_the_pod_back(host, monkeypatch):
+    job = go(host, "start")
+    monkeypatch.setattr(job, "_finish", lambda: 1 / 0)
+    job.commit()
+    del host.containers["bbbb"]
+    assert swap.LayerSwap("pod-id").recover() == {"pod": "aaaa"}
+    assert_pod(host, "aaaa")
+    assert not host.b.exists()
+
+
+@pytest.mark.parametrize("committed", (False, True))
+def test_files_removed_with_their_container_leave_no_empty_pod(host, monkeypatch, committed):
+    job = go(host, "start")
+    if committed:
+        monkeypatch.setattr(job, "_finish", lambda: 1 / 0)
+        job.commit()
+    swap.docker("DELETE", "/containers/bbbb")
+    assert swap.LayerSwap("pod-id").recover() == {"pod": None}  # the caller starts the pod fresh
+    assert not host.containers and not host.a.exists() and not host.journal.exists()
+
+
+def test_files_that_no_container_has_stay_on_the_disk(host):
+    go(host, "exchange")
+    host.containers.clear()
+    with pytest.raises(swap.Refused, match="no_container_for_files"):
+        swap.LayerSwap("pod-id").recover()
+    assert host.journal.exists() and (host.b / "diff/file").exists()
+
+
+@pytest.mark.parametrize("until", ("park", "exchange"))
+def test_an_undo_whose_owner_repair_is_refused_keeps_the_journal(host, monkeypatch, until):
+    go(host, until)
+    on_host = swap.on_host
+
+    def refuses(command, *args, **kw):
+        if command == "python3":
+            return SimpleNamespace(returncode=1, stdout="owners from several slices", stderr="")
+        return on_host(command, *args, **kw)
+
+    with monkeypatch.context() as m, pytest.raises(swap.Refused, match="owners_not_repaired"):
+        m.setattr(swap, "on_host", refuses)
+        swap.LayerSwap("pod-id").recover()
+    assert host.journal.exists() and "aaaa" in host.containers
+    assert swap.LayerSwap("pod-id").recover() == {"pod": "aaaa"}
+    assert_pod(host, "aaaa")
+
+
+def test_the_lock_is_the_hosts_and_the_same_as_a_starts(host, monkeypatch, tmp_path, capsys):
+    path = shlex.split(docker_service._pod_start_fence_lock("pod-id"))[0]
+    assert path == f"{swap.LOCKS}pod-id" == "/proc/1/root/run/lock/lium-pod-start.pod-id"
+    monkeypatch.setattr(swap, "LOCKS", f"{tmp_path}/lock.")
+    monkeypatch.setattr(swap, "lock", None)
+    monkeypatch.setattr(swap.sys, "stdin", [])
+    go(host, "exchange")
+    with open(f"{tmp_path}/lock.pod-id", "a") as other:  # a start, or the helper of another executor container
+        fcntl.flock(other, fcntl.LOCK_SH)
+        swap.main("pod-id", "0", "recover", "")
+        assert json.loads(capsys.readouterr().out)["reason"] == "locked"
+        assert (host.b / "diff/file").exists() and host.journal.exists()
+    swap.main("pod-id", "0", "recover", "")
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "pod": "aaaa"}
+    assert_pod(host, "aaaa")
 
 
 def test_files_at_neither_path_change_nothing(host):
