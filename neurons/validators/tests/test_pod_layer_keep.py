@@ -168,6 +168,7 @@ def recreate(monkeypatch):
             pod=f"pod_{payload.pod_id}",
             executor_id=payload.executor_id,
             restart_on_record=restart_on_record(),
+            commands=ssh.commands,
         )
 
     return go
@@ -229,6 +230,15 @@ async def test_a_failed_step_puts_the_pod_back_and_starts_it(recreate, step, aft
     # the start only once the session, and the pod's start lock with it, is closed
     assert helper.events == ["open", *SWAP[: SWAP.index(step) + 1], "undo", "close", f"start {done.pod}"]
     assert done.svc.hold_node_until_probe_passes.called == (code != FailedContainerErrorCodes.PodDownNotHostFault)
+
+
+@pytest.mark.asyncio
+async def test_the_gpus_are_read_from_the_container_the_undo_left_as_the_pod(recreate):
+    helper = Helper(answers={"start": [{"reason": "in_use_by_sysbox"}]})
+    done = await recreate(helper)
+
+    # the old container may be gone, and the replacement the pod under the same name
+    assert [c.rsplit(" ", 1)[1] for c in done.commands if "DeviceRequests" in c] == [done.pod]
 
 
 @pytest.mark.parametrize("start_error", [None, RuntimeError("no answer")])

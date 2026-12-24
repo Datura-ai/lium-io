@@ -3308,7 +3308,8 @@ class _KeepLayerSwap(_EditSwap):
                 await self._forget(self._own_swap_key)
             await self.layer.close()  # its start lock would refuse the start below
             if stopped_by_us:
-                self.parked_id = self.parked_id or self.recovered_id
+                # by name: the undo keeps the replacement as the pod when somebody removed the old container
+                self.parked_id = self.container_name
                 await self._start_restored(start=not await self._parked_gpus_missing_from_node())
                 if self.undo_error is None:
                     await self._forget(self._restart_key)
