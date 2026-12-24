@@ -655,7 +655,7 @@ async def test_customer_create_keeps_the_listings_but_not_the_volume_facts_after
 
 
 _FILLER_X_REMOVAL = _remove_and_list_containers_command(["filler_x"], [])
-_VOLUME_X_REMOVAL = "timeout 10 /usr/bin/docker volume rm volume_x 2>/dev/null || true"
+_VOLUME_X_REMOVAL = "timeout -k 2 10 /usr/bin/docker volume rm volume_x 2>/dev/null || true"
 _POD_OLD_REMOVAL = _remove_and_list_containers_command(["pod_old"], ["volume_old"])
 
 
@@ -760,6 +760,36 @@ async def test_a_killed_fillers_run_volume_is_removed_before_the_pod_volume_is_s
 
     assert type(result).__name__ == "ContainerCreated", getattr(result, "msg", "")
     assert events == ["filler removed", "volume removal", "sized"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exiting", "free_gb", "steps"),
+    [
+        (True, 100, ["volume rm", "filler gone", "volume rm"]),
+        (True, 133, ["volume rm"]),  # 123 GB ordered + 10 GB headroom fit beside the volume: no wait
+        (False, 100, ["volume rm"]),
+    ],
+)
+async def test_only_a_pod_short_of_disk_waits_for_a_filler_slow_to_exit(svc_fixture, monkeypatch, exiting, free_gb, steps):
+    """DAH-6249: a killed filler still exiting mounts its run volume, so the first rm is refused."""
+    svc = svc_fixture
+    done: list[str] = []
+
+    async def step(name: str) -> None:
+        done.append(name)
+
+    monkeypatch.setattr(svc, "_remove_filler_run_volumes", lambda *_args: step("volume rm"))
+    monkeypatch.setattr(svc, "_wait_for_exiting_fillers_gone", lambda *_args: step("filler gone"))
+    monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free_gb * ds_module._FRESH_SIZING_GB_BYTES))
+    token = ds_module._exiting_fillers_of_create.set({"filler_x": 1.0} if exiting else {})
+    try:
+        await svc._free_killed_filler_run_volumes(AsyncMock(), _deploy_payload(volume_limit_gb=123), {}, ["filler_x"])
+    finally:
+        ds_module._exiting_fillers_of_create.reset(token)
+
+    assert done == steps
 
 
 def _removal_commands(ssh_client) -> list[str]:

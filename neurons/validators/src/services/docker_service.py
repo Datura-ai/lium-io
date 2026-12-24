@@ -1018,7 +1018,7 @@ ContainerListing = tuple[tuple[str, ...], dict[str, str]]
 
 
 def _killed_filler_volumes_rm_command(volume_names: list[str]) -> str:
-    return f"timeout {_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS} {DockerCommand.volume_remove(*volume_names)}"
+    return f"timeout -k 2 {_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS} {DockerCommand.volume_remove(*volume_names)}"
 
 
 def _docker_rm_command(targets: list[str]) -> str:
@@ -8272,22 +8272,33 @@ class DockerService:
             )
             return True  # the removal may have run before the failure
 
-    async def _remove_killed_filler_run_volumes(
-        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict, killed_fillers: list[str]
+    async def _free_killed_filler_run_volumes(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        payload: ContainerCreateRequest,
+        default_extra: dict,
+        killed_fillers: list[str],
     ) -> None:
         """DAH-6249: the machine scrape lists a filler's run volume as free disk, so the renter orders it, but the
         volume outlives the killed filler until the backend's own delete, ~25 s after this create sized the pod.
 
         A separate command after the containers' rm, so a filler slow to exit still settles in
-        _FILLER_ONLY_RM_TIMEOUT_SECONDS. Best-effort: dockerd refuses a volume still mounted, and the
-        backend's delete removes it later."""
+        _FILLER_ONLY_RM_TIMEOUT_SECONDS. Such a filler still mounts its volume (18 of 74 short pods, 10-24 Dec):
+        only a pod short of disk waits for it, within the deadline its kill already had. Best-effort: the
+        backend's delete removes what is left."""
         if not killed_fillers:
             return
         run_volumes = [f"volume_{name.removeprefix(FILLER_CONTAINER_PREFIX)}" for name in killed_fillers]
         try:
-            # the host ends a hung rm itself: a channel left open would block a one-session sshd (MaxSessions=1)
-            async with asyncio.timeout(_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS + _OWN_SSH_CONNECTION_MARGIN_SEC):
-                result = await ssh_client.run(_killed_filler_volumes_rm_command(run_volumes), check=False)
+            await self._remove_filler_run_volumes(ssh_client, default_extra, run_volumes)
+            if not _exiting_fillers_of_create.get():
+                return
+            docker_root_dir = await self.get_docker_root_dir(ssh_client)
+            free_gb = await self._get_fs_available_bytes(ssh_client, docker_root_dir) / _FRESH_SIZING_GB_BYTES
+            if free_gb >= payload.volume_limit_gb + _FRESH_SIZING_HEADROOM_GB:
+                return
+            await self._wait_for_exiting_fillers_gone(ssh_client, default_extra)
+            await self._remove_filler_run_volumes(ssh_client, default_extra, run_volumes)
         except Exception as exc:
             logger.warning(
                 _m(
@@ -8297,7 +8308,13 @@ class DockerService:
                     }),
                 )
             )
-            return
+
+    async def _remove_filler_run_volumes(
+        self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict, run_volumes: list[str]
+    ) -> None:
+        # the host ends a hung rm itself: a channel left open would block a one-session sshd (MaxSessions=1)
+        async with asyncio.timeout(_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS + _OWN_SSH_CONNECTION_MARGIN_SEC):
+            result = await ssh_client.run(_killed_filler_volumes_rm_command(run_volumes), check=False)
         logger.info(
             _m(
                 "Killed fillers' run volume removal finished before the pod is sized",
@@ -13579,8 +13596,9 @@ class DockerService:
                     )
 
                 if payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL and payload.volume_limit_gb and not local_volume:
-                    await self._remove_killed_filler_run_volumes(
+                    await self._free_killed_filler_run_volumes(
                         ssh_client,
+                        payload,
                         default_extra,
                         [name for name in removed_containers if name.startswith(FILLER_CONTAINER_PREFIX)],
                     )
