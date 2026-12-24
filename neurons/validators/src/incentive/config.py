@@ -159,6 +159,9 @@ RENTAL_PRICES_PER_HOUR["NVIDIA RTX PRO 5000 Blackwell"] = 0.47
 RENTAL_PRICES_PER_HOUR["NVIDIA RTX PRO 6000 Blackwell Server Edition"] = 0.70
 RENTAL_PRICES_PER_HOUR["NVIDIA RTX PRO 6000 Blackwell Workstation Edition"] = 0.70
 RENTAL_PRICES_PER_HOUR["NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"] = 0.70
+# RTX 3090 idle rate = 0.13 for every node size (Rustam, 24 Dec 2026): 0.16 was the median rent price, so an idle
+# node earned as much as a rented one. Validator-only pin, as above.
+RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 3090"] = 0.13
 
 
 # Maximum unrented GPUs per `(base_model, gpu_count_bucket)` before cap dilution.
@@ -290,7 +293,8 @@ MAX_UNRENTED_GPUS_BY_TYPE["RTX 4080 SUPER 32GB"] = {1: 10, 8: 64}
 MAX_UNRENTED_GPUS_BY_TYPE["RTX 4090 D 48GB"] = {1: 10, 8: 64}
 MAX_UNRENTED_GPUS_BY_TYPE["RTX 3080 20GB"] = {1: 10, 8: 64}
 MAX_UNRENTED_GPUS_BY_TYPE["RTX 2080 Ti 22GB"] = {1: 10, 8: 64}
-MAX_UNRENTED_GPUS_BY_TYPE["GB10"] = {1: 10, 8: 64}  # DAH-5863: the default tier (DAH-5070)
+# GB10 = 5 single cards and 2 full chassis (Rustam, 24 Dec 2026): idle pay follows renter demand.
+MAX_UNRENTED_GPUS_BY_TYPE["GB10"] = {1: 5, 8: 16}
 # Per-(gpu_model, gpu_count) hourly prices in USD.
 # Keys are full NVIDIA GPU names; values are dicts of {count_str: price_or_default}.
 # Use DEFAULT_PRICE sentinel to fall back to rental_prices_per_hour.

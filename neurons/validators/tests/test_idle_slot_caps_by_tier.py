@@ -212,6 +212,8 @@ RTX_PRO_6000_SERVER = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
 RTX_PRO_6000_WORKSTATION = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
 RTX_PRO_6000_MAX_Q = "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"
 RTX_PRO_5000 = "NVIDIA RTX PRO 5000 Blackwell"
+RTX_3090 = "NVIDIA GeForce RTX 3090"
+GB10 = "NVIDIA GB10"
 GB300 = "NVIDIA GB300"
 GB200 = "NVIDIA GB200"
 
@@ -300,6 +302,30 @@ def test_idle_rtx_5090_node_is_rated_at_forty_cents(gpu_count: int):
     _run_with_production_config(jobs)
 
     assert jobs["miner"][0].hourly_rate == pytest.approx(0.40)
+
+
+@pytest.mark.parametrize("gpu_count", [1, 8])
+def test_idle_rtx_3090_node_is_rated_at_thirteen_cents(gpu_count: int):
+    """An idle RTX 3090 node of each size is rated at $0.13 per GPU-hour (Rustam, 24 Dec 2026)."""
+    assert IncentiveConfig().rental_prices_per_hour[RTX_3090] == 0.13
+    jobs = {"miner": [_make_pcc_job("rtx-3090", RTX_3090, gpu_count)]}
+
+    _run_with_production_config(jobs)
+
+    assert jobs["miner"][0].hourly_rate == pytest.approx(0.13)
+    assert jobs["miner"][0].effective_rate == pytest.approx(0.13)
+
+
+def test_ten_idle_gb10_nodes_share_the_pay_of_five():
+    """GB10 pays five single cards and two full 8-card chassis (Rustam, 24 Dec 2026)."""
+    assert IncentiveConfig().max_unrented_gpus["GB10"] == {1: 5, 8: 16}
+    jobs = {f"miner_{i}": [_make_pcc_job(f"gb10-{i}", GB10, 1)] for i in range(10)}
+
+    _run_with_production_config(jobs)
+
+    for miner_jobs in jobs.values():
+        assert miner_jobs[0].hourly_rate == pytest.approx(0.20)
+        assert miner_jobs[0].effective_rate == pytest.approx(0.10)
 
 
 @pytest.mark.parametrize("base_model", ["H100", "RTX PRO 6000"])
