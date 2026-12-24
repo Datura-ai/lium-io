@@ -1,0 +1,145 @@
+"""DAH-5729: NodeAccountCheck over real SSH handshakes with two machines on two loopback addresses.
+
+Machine A holds the host key the portal recorded when the account registered the node; machine B (another
+account's) holds its own. Host keys come from the executor's real ssh_host_keys.sh, and machine A serves the key of
+its executor container after the container was recreated. The validator's SSH session is a real asyncssh connection.
+"""
+
+import subprocess
+from pathlib import Path
+
+import asyncssh
+import pytest
+from datura.requests.miner_requests import ExecutorSSHInfo
+from services.task.checks.node_account import NodeAccountCheck
+
+from tests.helpers import make_context
+
+pytestmark = pytest.mark.asyncio
+
+IP_A, IP_B = "127.0.0.1", "127.0.0.2"
+BINDING_PART = "executor.validate.node_account.account_binding"
+
+
+def refused_idle(part):
+    """A free node's refusal: the reset names the part that failed, the one a later pass must prove to lift a hold."""
+    return {
+        "node_account_passed": False,
+        "clear_verified_job_info": True,
+        "clear_verified_job_unrented_only": True,
+        "clear_verified_job_evidence": {"check_id": part},
+    }
+
+
+HOST_KEYS_SCRIPT = Path(__file__).resolve().parents[2] / "executor" / "ssh_host_keys.sh"
+
+
+class _OpenServer(asyncssh.SSHServer):
+    def begin_auth(self, username):
+        return False  # no auth needed: the test only needs the key exchange
+
+
+def _executor_container_start(container: Path, volume: Path, key_type: str = "ed25519") -> asyncssh.SSHKey:
+    """The executor container's start (run.sh runs ssh_host_keys.sh); the host key of `key_type` its sshd serves."""
+    env = {"PATH": "/usr/bin:/bin", "SSH_ROOT": str(container), "SSH_HOST_KEYS_DIR": str(volume)}
+    subprocess.run(["sh", str(HOST_KEYS_SCRIPT)], env=env, check=True, capture_output=True)
+    return asyncssh.read_private_key(container / f"etc/ssh/ssh_host_{key_type}_key")
+
+
+def _ctx(address: str, ssh, expected_ssh_host_key: str | None):
+    executor = ExecutorSSHInfo(
+        uuid="node-1", address=address, port=8001, ssh_username="root", ssh_port=22,
+        python_path="/usr/bin/python3", root_dir="/root", expected_ssh_host_key=expected_ssh_host_key,
+    )
+    return make_context(executor=executor, ssh=ssh)
+
+
+def _public(key: asyncssh.SSHKey) -> str:
+    return key.export_public_key("openssh").decode().strip()
+
+
+async def _check_against(key: asyncssh.SSHKey, recorded: str):
+    """NodeAccountCheck over a real handshake with a server that presents only `key`."""
+    server = await asyncssh.listen(IP_A, 0, server_host_keys=[key], server_factory=_OpenServer)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        async with asyncssh.connect(IP_A, port, known_hosts=None, username="root") as conn:
+            return await NodeAccountCheck().run(_ctx("node.example.com", conn, recorded))
+    finally:
+        server.close()
+
+
+KEY_TYPES = ["ed25519", "ecdsa", "rsa"]
+
+
+@pytest.fixture
+def recorded_machine(tmp_path):
+    """The node's host keys by type, and the portal's record of them: sorted `<type> <base64>` lines."""
+    _executor_container_start(tmp_path / "container", tmp_path / "volume")
+    keys = {t: asyncssh.read_private_key(tmp_path / "volume" / f"ssh_host_{t}_key") for t in KEY_TYPES}
+    return keys, "\n".join(sorted(_public(k) for k in keys.values()))
+
+
+async def test_unrecorded_host_key_fails(recorded_machine, tmp_path):
+    _, recorded = recorded_machine
+    other = _executor_container_start(tmp_path / "other-container", tmp_path / "other-volume")
+    result = await _check_against(other, recorded)
+    assert not result.passed
+    assert result.event.reason_code == "NODE_ACCOUNT_MISMATCH"
+
+
+# DAH-6539: an IP node behind a relay forwarding to another account's machine
+POOL, CLAIM = "5Pool", "claim-of-this-account"
+
+
+class _HostFiles:
+    """The validator's SSH runner on a machine whose /etc/liumd files read `stdout` (fixed command only)."""
+
+    def __init__(self, stdout: str, success: bool = True, error_type: str | None = None):
+        self.stdout, self.success, self.error_type, self.commands = stdout, success, error_type, []
+
+    async def run(self, cmd, *, timeout=60, check=False, retryable=True, stdin_text=None):  # noqa: ASYNC109
+        from datetime import UTC, datetime
+
+        from services.task.runner import SSHCommandResult
+
+        self.commands.append(cmd)
+        now = datetime.now(UTC)
+        return SSHCommandResult(
+            command=cmd, command_id="c", exit_code=0 if self.success else -1 if self.error_type else 1,
+            stdout=self.stdout, stderr="", duration_ms=1, started_at=now, finished_at=now, success=self.success,
+            error_type=self.error_type,
+        )
+
+
+def _relay_ctx(runner, hotkeys=("5Account", POOL), claim=CLAIM, address="203.0.113.7"):
+    executor = ExecutorSSHInfo(
+        uuid="node-1", address=address, port=8001, ssh_username="root", ssh_port=22, python_path="/usr/bin/python3",
+        root_dir="/root", expected_node_hotkeys=list(hotkeys) if hotkeys else None, expected_account_claim=claim,
+    )
+    return make_context(executor=executor, runner=runner, miner_hotkey=POOL)  # the validator reaches it via the pool hotkey
+
+
+@pytest.mark.parametrize(
+    "files, reason",
+    [
+        ("hotkey=5Victim\nclaim=\n", "NODE_ACCOUNT_MISMATCH"),  # another provider's own-key machine
+        (f"hotkey={POOL}\nclaim=claim-of-another-account\n", "NODE_ACCOUNT_MISMATCH"),  # another account's pool node
+        (f"hotkey={POOL}\nclaim={CLAIM}\n", "NODE_ACCOUNT_SKIPPED"),  # its own pool node
+        ("hotkey=5Account\nclaim=\n", "NODE_ACCOUNT_SKIPPED"),  # its own own-key node
+        (f"hotkey={POOL}\nclaim=\n", "NODE_ACCOUNT_SKIPPED"),  # a pool node from before the claim file: no evidence
+        ("hotkey=\nclaim=\n", "NODE_ACCOUNT_SKIPPED"),  # an executor without the host files: no evidence
+    ],
+)
+async def test_ip_node_is_refused_on_a_machine_set_up_for_another_account(files, reason):
+    runner = _HostFiles(files)
+    result = await NodeAccountCheck().run(_relay_ctx(runner))
+    assert result.event.reason_code == reason
+    assert result.passed is (reason != "NODE_ACCOUNT_MISMATCH")
+    if not result.passed:
+        assert result.updates == refused_idle(BINDING_PART)
+        assert "hostname" not in result.event.remediation
+    assert runner.commands == [
+        "printf 'hotkey=%s\\nclaim=%s\\n' \"$(cat /etc/liumd/miner_hotkey 2>/dev/null)\" "
+        "\"$(cat /etc/liumd/account_claim 2>/dev/null)\""
+    ]

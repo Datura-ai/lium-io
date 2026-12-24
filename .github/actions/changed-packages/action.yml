@@ -18,7 +18,7 @@ description: >-
   all four. lium_protocol/ (the validator↔backend wire package) selects protocol and
   validators (neurons/validators/tests/test_protocol_compat.py replays its recordings through
   the validator's models). Every other path — the root pyproject.toml and pdm.lock (dev tooling
-  only), scripts/, contrib/, watchtower/, tests/ (an empty package) — selects nothing. A fifth
+  only), scripts/, contrib/, tests/ (an empty package) — selects nothing. watchtower/ selects validators, whose job runs its tests. A fifth
   output, e2e, is true when any package is or when e2e/ itself changed: the e2e stack builds
   every neuron, so it runs whenever one of them could have changed and skips (green, via
   tests-ok) on a PR that touches none. A file under a neuron's own tests/ directory does not select
@@ -55,8 +55,9 @@ runs:
           const PACKAGES = { validators: 'neurons/validators/', executor: 'neurons/executor/', miners: 'neurons/miners/', protocol: 'lium_protocol/' };
           // a change to any of these selects every package
           const SHARED = ['datura/', '.github/'];
-          // a change to the wire package also runs the validator's compatibility test against it
-          const ALSO = { validators: ['lium_protocol/'] };
+          // a change to the wire package also runs the validator's compatibility test against it;
+          // the validators job runs the watchtower tests
+          const ALSO = { validators: ['lium_protocol/', 'watchtower/'] };
           const isDoc = f => /\.md$|(^|\/)\.gitignore$|^docs\//.test(f);
           const touches = (files, pkg, prefix) =>
             files.some(f => f.startsWith(prefix)) || files.some(f => SHARED.some(s => f.startsWith(s)))

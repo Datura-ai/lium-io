@@ -128,6 +128,9 @@ jobs:
           TDX_VERIFIER_URL: http://localhost:8000/verify
         run: pdm run pytest tests/ -v --tb=short --strict-markers -n 4 --dist loadfile
 
+      - name: Run watchtower tests
+        run: pdm run python -m pytest -c /dev/null --rootdir ../../watchtower ../../watchtower/tests -v --tb=short
+
   executor:
     name: Executor Tests
     needs: route

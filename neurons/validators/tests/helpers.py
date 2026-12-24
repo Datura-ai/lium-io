@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import ast
+import asyncio
 from contextlib import asynccontextmanager
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import redis.exceptions
@@ -36,6 +41,35 @@ def scoring_rates(
         miner_pool_ratio=miner_pool_ratio,
         referral_weights=referral_weights or {},
     )
+
+
+def _definition_name(node: ast.stmt) -> str:
+    if isinstance(node, ast.FunctionDef | ast.ClassDef):
+        return node.name
+    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id
+    return ""
+
+
+@lru_cache(maxsize=2)
+def _parse_scrape_source(source: str) -> ast.Module:
+    return ast.parse(source)
+
+
+def build_scrape_namespace(
+    source_path: Path, helper_names: set[str], seed_namespace: dict[str, Any]
+) -> dict[str, Any]:
+    # the named top-level definitions of a standalone script, executed in a namespace of their own
+    tree = _parse_scrape_source(source_path.read_text())
+    kept_definitions = [node for node in tree.body if _definition_name(node) in helper_names]
+    assert {_definition_name(node) for node in kept_definitions} == helper_names, (
+        f"{source_path.name} no longer defines all of {sorted(helper_names)} at module level"
+    )
+
+    namespace = dict(seed_namespace)
+    kept_module = ast.Module(body=kept_definitions, type_ignores=[])
+    exec(compile(kept_module, source_path.stem, "exec"), namespace)
+    return namespace
 
 
 # Every Fernet token is base64url of a 0x80 version byte, so all of them start with "gAAAAA" —
@@ -394,3 +428,22 @@ def assert_rental_price_incentive_log_full_content(full_log_text: str) -> None:
         RENTAL_PRICE_INCENTIVE_LOG_MESSAGE in full_log_text
     ), f"Expected rental price incentive message not found in full_log_text"
     assert_log_contains_keys(full_log_text, RENTAL_PRICE_INCENTIVE_EXTRA_KEYS)
+
+
+def shared_pod_start_stop_lock(locks: dict[str, asyncio.Lock]):
+    """RedisService.pod_start_stop_lock for a Mock Redis service: one lock per slot across every DockerService given
+    this function, as the validator and the connector share Redis."""
+
+    @asynccontextmanager
+    async def pod_start_stop_lock(slot: str):
+        async with locks.setdefault(slot, asyncio.Lock()):
+            yield True
+
+    return pod_start_stop_lock
+
+
+@asynccontextmanager
+async def no_host_start_lock(*args):
+    """DockerService._hold_pod_start_host_lock for doubles that model no host shell: the host lock is tested on its
+    own with a real shell (test_docker_service: the fenced stop and its hold command)."""
+    yield
