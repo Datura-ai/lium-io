@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Minimal-G5 ratchet: executor uuid -> the host keys ("<type> <base64>", one per line) its last verified quote came
 # with. An executor in it that omits its quote is a bypass attempt (fail-closed), not a bare-metal node.
 TDX_ATTESTED_HOST_KEYS = "tdx_attested_host_keys"
-# executor uuids that attested before host keys were kept; only read
+# executor uuids that attested, also from before host keys were kept
 TDX_ATTESTED_EXECUTOR_SET = "tdx_attested_executors"
 
 
@@ -607,11 +607,15 @@ class AttestationService:
 
         return attestation_digest, tee_type
 
-    async def _record_attested_executor(self, executor: ExecutorSSHInfo) -> None:
-        """Ratchet: remember that this executor is a CVM (minimal-G5), and the host keys it was attested with."""
+    async def _record_attested_executor(self, executor: ExecutorSSHInfo, teardown: bool = False) -> None:
+        """Ratchet: remember that this executor is a CVM (minimal-G5), and the host keys it was attested with.
+        A teardown accepts any TCB status, so it leaves the kept host keys as they are."""
         if self.redis_service is None:
             return
         try:
+            await self.redis_service.sadd(TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid))
+            if teardown:
+                return
             await self.redis_service.hset(
                 TDX_ATTESTED_HOST_KEYS, str(executor.uuid), "\n".join(sorted(_host_key_bodies(executor.ssh_host_key)))
             )
@@ -754,8 +758,7 @@ class AttestationService:
         gpu_attestation_passed: bool | None = None
         if should_verify:
             attestation_digest, tee_type = await self._verify_tdx(executor, nonce=nonce, enforce_tcb=not teardown)
-            if not teardown:
-                await self._record_attested_executor(executor)
+            await self._record_attested_executor(executor, teardown=teardown)
 
             # only beside a verified TDX digest, so a GPU verdict never stands in for a missing one
             if attestation_digest is not None:

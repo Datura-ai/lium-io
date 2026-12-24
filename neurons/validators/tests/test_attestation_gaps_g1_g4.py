@@ -737,8 +737,9 @@ async def test_g5_the_host_key_is_kept_from_a_full_verification_only(service, mo
     monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
     service.redis_service = FakeRedis()
 
-    # Act / Assert — a teardown leaves the record as it is
+    # Act / Assert — a teardown records the node, not its host key
     await service.prepare_host_policy(_make_executor(), teardown=True)
+    assert await service.redis_service.is_elem_exists_in_set(TDX_ATTESTED_EXECUTOR_SET, "test-executor")
     assert await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") is None
 
     # Act / Assert
