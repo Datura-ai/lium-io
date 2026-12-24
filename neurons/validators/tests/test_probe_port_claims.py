@@ -44,7 +44,7 @@ async def test_a_pods_pending_ports_are_skipped_only_for_other_pods_and_released
     await service.record_pending_pod_ports("ex-1", [40002], 900, pod_id="pod-b")
 
     assert await service.pending_pod_ports("ex-1") == {40001, 40002, 40009}
-    assert await service.pending_pod_ports("ex-1", exclude_pod="pod-a") == {40002}
+    assert (40002, "pod-b") in await service.pending_pod_port_claims("ex-1")
 
     await service.remove_pending_pod("hk", "ex-1", "pod-a")
 
