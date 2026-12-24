@@ -58,7 +58,6 @@ from services.docker_service import (
     _should_encrypt_local_volume,
     rental_volume_is_sparse,
 )
-from services.host_memory_guard import EMPTY_GPU_PAGE_POOL, GPU_PAGE_POOL_EMPTIED
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerNameTakenOnRetry,
@@ -2684,22 +2683,17 @@ def _patch_delete_container_connect(docker_service, monkeypatch, retry_ssh_mock)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gb10", [True, False])
-async def test_create_customer_rental_starts_inspector_collector(docker_service, monkeypatch, gb10):
+async def test_create_customer_rental_starts_inspector_collector(docker_service, monkeypatch):
     ssh_client = _patch_create_container_happy_path(docker_service, monkeypatch)
     lifecycle_spy = AsyncMock()
     monkeypatch.setattr(docker_service, "_run_inspector_collector_lifecycle", lifecycle_spy)
-    memory_guard_spy = AsyncMock(return_value={"set": [GPU_PAGE_POOL_EMPTIED] if gb10 else [], "failed": []})
+    memory_guard_spy = AsyncMock(return_value={"set": [], "failed": []})
     monkeypatch.setattr("services.docker_service.apply_host_memory_guard", memory_guard_spy)
     guard_calls_at_docker_run: list[int] = []
-    pool_emptied_at_docker_run: list[bool] = []
     real_docker_run = docker_service._run_rental_docker_create_with_port_retry
-    ssh_client.create_process = Mock(side_effect=ssh_client.create_process)
 
     async def docker_run(**kwargs):
         guard_calls_at_docker_run.append(memory_guard_spy.await_count)
-        commands = [call.args[0] for call in ssh_client.create_process.call_args_list]
-        pool_emptied_at_docker_run.append(EMPTY_GPU_PAGE_POOL in commands)
         return await real_docker_run(**kwargs)
 
     monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", docker_run)
@@ -2750,8 +2744,6 @@ async def test_create_customer_rental_starts_inspector_collector(docker_service,
 
     # the host memory guard is on the host before docker run starts the pod, on the create's session
     assert guard_calls_at_docker_run == [1]
-    # a GB10's driver pool is emptied again after the fillers went, so the pod's GPU memory counts against its limit
-    assert pool_emptied_at_docker_run == [gb10]
     assert memory_guard_spy.await_args.args[0] is ssh_client
     # the reply does not wait for the collector or the session close: both come after the return
     lifecycle_spy.assert_not_awaited()
@@ -14997,6 +14989,45 @@ async def test_a_pod_never_starts_on_a_bridge_without_the_egress_drop(docker_ser
         assert not [
             c for c in docker_service.redis_service.set.await_args_list if RENTAL_PROBE_FAILED_PREFIX in str(c.args[:1])
         ]
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_session", [True, False])
+@pytest.mark.parametrize("answer", ["", "gpu_page_pool_set emptied", "gpu_page_pool_failed write_denied", OSError("lost")])
+async def test_every_pod_start_empties_the_gpu_page_pool_first(docker_service, monkeypatch, caplog, own_session, answer):
+    # a create and an edit's undo lend their session, a start of an existing pod opens its own: all pass this guard
+    events = []
+
+    async def guard(ssh, attempts=None, required_network_id=None):
+        events.append("rules")
+        return {}, None
+
+    async def run(ssh, command, timeout, input=None):
+        events.append(command)
+        if isinstance(answer, Exception):
+            raise answer
+        return _make_ssh_command_result(stdout=answer)
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        yield Mock()
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
+    monkeypatch.setattr(docker_service_module, "_run_closing_channel_on_timeout", run)
+
+    network_id = await docker_service._guard_pod_network_before_start(
+        docker_client=Mock(ensure_network=AsyncMock(return_value="guarded-id")),
+        ssh_client=None if own_session else Mock(),
+        connect=connect if own_session else None,
+        network=rental_network_for("pod_a"),
+        default_extra={},
+    )
+
+    assert network_id == "guarded-id"  # a failed emptying never refuses the start
+    assert events == ["rules", docker_service_module.EMPTY_GPU_PAGE_POOL]
+    logged = "GPU_PAGE_POOL_NOT_EMPTIED" in caplog.text
+    assert logged is (isinstance(answer, Exception) or "failed" in answer)
 
 
 @pytest.mark.real_egress_guard

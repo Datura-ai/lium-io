@@ -16,7 +16,6 @@ import pytest
 from services.host_memory_guard import (
     EMPTY_GPU_PAGE_POOL,
     EXECUTOR_MEMORY_MIN_MIB,
-    GPU_PAGE_POOL_EMPTIED,
     MIB,
     UNIT_MEMORY_MIN_MIB,
     _host_memory_min_script,
@@ -61,7 +60,7 @@ def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, model, p
 
     out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout
 
-    assert (GPU_PAGE_POOL_EMPTIED in parse_guard_output(out)["set"]) is emptied
+    assert ("gpu_page_pool emptied" in parse_guard_output(out)["set"]) is emptied
     assert (drop_caches.exists() and drop_caches.read_text() == "2\n") is emptied
     assert host_memory_guard_script().startswith(EMPTY_GPU_PAGE_POOL)
 

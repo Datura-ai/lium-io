@@ -36,9 +36,6 @@ TIMEOUT_SECONDS = 30
 MIB = 1024 * 1024
 # GB10: the GPU allocates host RAM. The driver (615+) charges a fresh page to the pod's memory limit, but not one it
 # reuses from its own pool of freed pages, so a pod could take the host's reserve too. drop_caches=2 frees that pool.
-# shortcut: a pod Docker restarts by itself can reuse pages freed by its last run; only the driver option
-# NVreg_EnableSystemMemoryPools=0 (needs a driver reload) ends that. Driver 580 charges nothing at all.
-GPU_PAGE_POOL_EMPTIED = "gpu_page_pool emptied"
 EMPTY_GPU_PAGE_POOL = (
     # the host's own view: the NVIDIA container toolkit may cover the executor's /proc/driver/nvidia
     "if grep -qs 'GB10' /proc/1/root/proc/driver/nvidia/gpus/*/information && "
