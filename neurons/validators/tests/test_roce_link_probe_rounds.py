@@ -165,3 +165,17 @@ def test_each_side_runs_the_probe_built_for_its_cpu(monkeypatch, server_arch, cl
     for command, arch in zip(runs, (server_arch, client_arch)):
         tag = "0.0.2-arm64" if arch == "aarch64" else "0.0.1"
         assert f" daturaai/lium-rdma-probe:{tag} " in command
+
+
+def test_a_pair_both_hosts_already_carry_is_not_measured_again():
+    a, b, c = (roce_host(uuid, f"10.0.1.{index + 1}") for index, uuid in enumerate("abc"))
+    measurement = {"gigabits_per_second": 9.0, "peer_address": "", "measured_at": ""}
+    a.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "b"}]
+    b.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "a"}]
+    # one side only: the other host's result was replaced after the measurement, so measure again
+    c.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "a"}]
+
+    rounds = roce_link_probe._rounds_not_measured_yet([a, b, c])
+
+    assert {uuids_of(pair) for one_round in rounds for pair in one_round} == {frozenset("ac"), frozenset("bc")}
+    assert all(rounds)

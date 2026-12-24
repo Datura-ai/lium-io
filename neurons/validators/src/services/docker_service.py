@@ -142,6 +142,7 @@ from services.gpu_power_limit import (
     POWER_LIMIT_SET_CONCURRENCY,
     GpuPowerCapResult,
     GpuPowerRestoreStateError,
+    _query_power_state,
     apply_filler_gpu_power_limits,
     clear_filler_pod_applied_caps,
     raise_low_power_limits_to_default,
@@ -427,6 +428,8 @@ IMAGE_JUPYTER_DOCKER_PORT = 8888
 # mochoa/s3fs-volume-plugin carries s3fs 1.86, whose retried requests go out unsigned, so S3 refuses a renter's read
 # after a network blip and it fails with an I/O error
 S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
+# the same build for ARM nodes (GB10): the x86 one installs there but never starts
+S3FS_PLUGIN_IMAGE_ARM64 = f"{S3FS_PLUGIN_IMAGE}-arm64"
 S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 
@@ -455,9 +458,9 @@ def _published_ports(
     )
 
 
-def _s3fs_plugin_is_current(reference: str) -> bool:
+def _s3fs_plugin_is_current(reference: str, plugin_image: str) -> bool:
     # `docker plugin create` records the name without the registry, a pull with it
-    return reference.removeprefix("docker.io/") == S3FS_PLUGIN_IMAGE
+    return reference.removeprefix("docker.io/") == plugin_image
 
 
 def _s3fs_plugin_alias(volume_name: str) -> str:
@@ -3935,9 +3938,10 @@ def _encrypted_mount_probe(container_id: str, plaintext_path: str) -> str:
 
 
 def _pod_start_fence_lock(pod_id: str) -> str:
-    """The host-side lock file every start/remount of the pod holds shared and its pending stop's fence takes
-    exclusively: exclusion on the host itself, so it holds whether or not either side reached Redis."""
-    return shlex.quote(f"/run/lock/lium-pod-start.{pod_id}")
+    """The host-side lock file every start/remount of the pod holds shared and its pending stop's fence and the layer
+    helper (miner_jobs/pod_layer_swap.py) take exclusively: exclusion on the host itself, so it holds whether or not
+    either side reached Redis, and between two executor containers on one host."""
+    return shlex.quote(f"/proc/1/root/run/lock/lium-pod-start.{pod_id}")
 
 
 def _pod_start_fence_hold_command(pod_id: str) -> str:
@@ -4788,6 +4792,32 @@ def _build_model_cache_passthrough_script(
             lines.append(f'chown "$_user" {shlex.quote(destination)} 2>/dev/null || true')
         lines.append(f"link_cache {shlex.quote(target)} {shlex.quote(destination)}")
     return "\n".join(lines) + "\n"
+
+
+# Runs in the executor container (privileged, host PID namespace): binds its /dev/fuse over the file of that name in the
+# mount namespace of the pod with PID argv[1]. 428 open_tree and 429 move_mount carry the same number on every arch.
+_PUT_FUSE_DEVICE_CODE = """
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def ok(result):
+    if result < 0:
+        sys.exit(os.strerror(ctypes.get_errno()))
+    return result
+tree = ok(libc.syscall(428, -100, b"/dev/fuse", 1 | os.O_CLOEXEC))
+ok(libc.setns(os.open(f"/proc/{sys.argv[1]}/ns/mnt", os.O_RDONLY), 0x20000))
+ok(libc.syscall(429, tree, b"", -100, b"/dev/fuse", 4))
+"""
+
+
+def _put_fuse_device_command(container_name: str) -> str:
+    """Gives a running pod its /dev/fuse back: Sysbox 0.7.2 drops every `--device` of a container at its second start
+    (sysbox-mgr's setupDevices answers a restart with an empty list), so its encrypted volume cannot be mounted."""
+    container = shlex.quote(container_name)
+    return (
+        f"/usr/bin/docker exec -u 0 {container} sh -c ': >> /dev/fuse' && "
+        f"python3 -I -S -c {shlex.quote(_PUT_FUSE_DEVICE_CODE)} "
+        f"\"$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {container})\""
+    )
 
 
 # exit status of the volume setup exec -> the step that failed and its log message; any other
@@ -6446,18 +6476,31 @@ class DockerService:
         logger.info(f"executor {executor_id}: skipping {len(available_ports) - len(free)} ports a port check holds")
         return free
 
+    async def _closed_pods_holding_ports(self, executor_id: str, pod_id: str, offered: set[int]) -> set[str]:
+        """The other pods that claim an offered port although their rental is closed: a rent that ends a Spot pod sends
+        no delete for it, and this create removes its container before `docker run`. Called before the executor lock:
+        the backend takes 2 s to answer at p99."""
+        try:
+            claims = await self.redis_service.pending_pod_port_claims(executor_id)
+        except Exception:
+            return set()  # the read under the lock logs it
+        names = sorted({f"{POD_CONTAINER_PREFIX}{pod}" for port, pod in claims if pod not in ("", pod_id) and port in offered})
+        closed = await self._pods_with_closed_rental(names, {"executor_uuid": executor_id})
+        return {name.removeprefix(POD_CONTAINER_PREFIX) for name in closed}
+
     async def _skip_sibling_pending_ports(
-        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict
+        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict, closed_pods: set[str]
     ) -> dict:
         """The backend's free ports less those this validator gave another pod's create on the node that has not ended.
         The backend lists a pod's ports as busy only once its create reports, so two creates on one node read the same
         offer; SSH takes the highest free port and the rest the lowest, so both would get the same host ports. Not
         skipped when too few are left: those ports are held, and using them fails the bind."""
         try:
-            pending = await self.redis_service.pending_pod_ports(executor_id, exclude_pod=pod_id)
+            claims = await self.redis_service.pending_pod_port_claims(executor_id)
         except Exception as e:
             logger.warning(f"pending pod ports unknown for executor {executor_id}: {str(e)[:100]}")
             return available_ports
+        pending = {port for port, pod in claims if pod != pod_id and pod not in closed_pods}
         own = {mapping["external_port"] for mapping in pod_mapping.values()}
         free = {port: mapping for port, mapping in available_ports.items() if port not in pending or port in own}
         if len(free) < len(available_ports):
@@ -6488,6 +6531,8 @@ class DockerService:
     ) -> tuple[list[tuple[int, int, int]], tuple[int, int] | None]:
         UUID(executor_id)  # validates the id format, raises ValueError otherwise
 
+        offered = {port.external_port for port in available_ports_raw or []}
+        closed_pods = await self._closed_pods_holding_ports(executor_id, str(pod_id), offered)
         try:
             # Use distributed lock to prevent race conditions when allocating ports
             async with self.redis_service.acquire_executor_lock(executor_id):
@@ -6507,7 +6552,7 @@ class DockerService:
                 # them fails to bind it ("port is already allocated"). The backend's list does not know them.
                 available_ports = await self._skip_probe_held_ports(executor_id, available_ports, required_port_count)
                 available_ports = await self._skip_sibling_pending_ports(
-                    executor_id, str(pod_id), available_ports, pod_mapping
+                    executor_id, str(pod_id), available_ports, pod_mapping, closed_pods
                 )
                 if not pod_mapping and len(available_ports) < required_port_count:
                     logger.warning(
@@ -9032,6 +9077,29 @@ class DockerService:
         for outcome in (setup_result, user_inspect_result):
             if isinstance(outcome, BaseException):
                 raise outcome
+        if setup_result.exit_status == 91 and "fuse device not found" in (setup_result.stderr or ""):
+            put = None
+            try:
+                put = await _run_with_host_timeout(
+                    ssh_client, _put_fuse_device_command(container_name), _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                pass  # reported below as this step, not as a bare timeout
+            if put is None or put.exit_status != 0:
+                # 124 and 137: the host's own `timeout` ended it and printed nothing
+                timed_out = put is None or put.exit_status in (124, 137)
+                outcome = "did not finish in time" if timed_out else f"failed: {(put.stderr or '')[-500:].strip()}"
+                # with the mount's own result: its output is the diagnostic of the pod
+                await fail_step(
+                    "restore_fuse_device", f"Pod had no /dev/fuse, putting it back {outcome}", setup_result
+                )
+            logger.warning(
+                _m(
+                    "Pod had no /dev/fuse, put it back",
+                    extra=get_extra_info({**log_extra, "container_name": container_name, "pod_id": pod_id}),
+                )
+            )
+            setup_result = await run_setup()
         if setup_result.exit_status != 0:
             script_reported_failure = _VOLUME_SETUP_EXEC_FAILURES.get(setup_result.exit_status)
             step, message = script_reported_failure or _VOLUME_SETUP_UPLOAD_FAILURE
@@ -10171,7 +10239,17 @@ class DockerService:
         if sysbox_subuid_base is not None:
             mount_options = f"allow_other,umask=0000,uid={sysbox_subuid_base},gid={sysbox_subuid_base}"
 
-        stale = await self._remove_s3fs_plugin_of_another_build(ssh_client, plugin_alias, volume_info.name)
+        # an unread CPU, a timed-out read included, gets the x86 build, so an x86 rental never fails on this read
+        try:
+            uname = await _run_with_host_timeout(ssh_client, "uname -m", _LOOPBACK_PLUGIN_UNAME_TIMEOUT_SECONDS)
+            is_arm = (uname.stdout or "").strip() in ("aarch64", "arm64")
+        except TimeoutError:
+            is_arm = False
+        plugin_image = S3FS_PLUGIN_IMAGE_ARM64 if is_arm else S3FS_PLUGIN_IMAGE
+
+        stale = await self._remove_s3fs_plugin_of_another_build(
+            ssh_client, plugin_alias, volume_info.name, plugin_image
+        )
         if stale is not None:
             logger.warning(_m(f"s3fs_volume failed. {stale}", extra=get_extra_info({**log_extra})))
             return False, stale
@@ -10180,6 +10258,7 @@ class DockerService:
             await self._install_s3fs_plugin_instance(
                 ssh_client=ssh_client,
                 plugin_alias=plugin_alias,
+                plugin_image=plugin_image,
                 volume_info=volume_info,
                 mount_options=mount_options,
                 log_extra=log_extra,
@@ -10225,13 +10304,14 @@ class DockerService:
         self,
         ssh_client: asyncssh.SSHClientConnection,
         plugin_alias: str,
+        plugin_image: str,
         volume_info: ExternalVolumeInfo,
         mount_options: str,
         log_extra: dict,
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
         install_command: str = (
-            f"/usr/bin/docker plugin install {S3FS_PLUGIN_IMAGE} "
+            f"/usr/bin/docker plugin install {plugin_image} "
             f"--alias {plugin_alias} --grant-all-permissions --disable"
         )
         # the install pulls the plugin from Docker Hub every time; one TLS timeout there failed the whole rental
@@ -10261,15 +10341,16 @@ class DockerService:
         ssh_client: asyncssh.SSHClientConnection,
         plugin_alias: str,
         volume_name: str,
+        plugin_image: str,
     ) -> str | None:
-        """Remove this volume's plugin instance when it is of another build (the old s3fs 1.86 one), which the install
-        would only reconfigure ("already exists") and leave serving the rental. None when nothing of another build is
-        left; else why it stays, and the rental fails rather than run on it."""
+        """Remove this volume's plugin instance when it is of another build (the old s3fs 1.86 one, or the x86 one on
+        an ARM node), which the install would only reconfigure ("already exists") and leave serving the rental. None
+        when nothing of another build is left; else why it stays, and the rental fails rather than run on it."""
         installed = await ssh_client.run(
             f"/usr/bin/docker plugin inspect --format '{{{{.PluginReference}}}}' {plugin_alias}"
         )
         reference = (installed.stdout or "").strip() if installed.exit_status == 0 else ""
-        if not reference or _s3fs_plugin_is_current(reference):
+        if not reference or _s3fs_plugin_is_current(reference, plugin_image):
             return None
         # a container that references the volume, running or stopped (an edit/reboot parks the pod's one), keeps the
         # instance in use: disabling it would leave that pod without its Volume, so the old build serves it until no
@@ -13141,6 +13222,15 @@ class DockerService:
                         )
                     )
                     connections.push_async_callback(settle_filler_removal_at_ssh_connect)
+
+                if early_host_probe is not None and removes_every_filler and not image_present:
+                    current_step = "prerun_host_probe"
+                    early_probe, _ = await early_host_probe
+                    if early_probe is not None and early_probe.power_state_stdout is None:
+                        # nvidia-smi failed in the probe: ask once more, so a dead GPU fails before the pull
+                        await settle_early_probes()
+                        current_step = "gpu_power_restore"
+                        await _query_power_state(ssh_client)
 
                 skip_login = not has_credentials or image_present
                 if skip_login:

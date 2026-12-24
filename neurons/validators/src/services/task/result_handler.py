@@ -13,6 +13,7 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason, ValidationEvent
+from services.efa_link_probe import SPEC_KEY as EFA_LINK_SPEC_KEY
 from services.gpu_spec_table import (
     classify_gpu_model,
     list_sxm_on_pcie_adapter_as_pcie,
@@ -23,6 +24,7 @@ from services.redis_service import (
     INSPECTOR_EVENT_CHANNEL,
     RedisService,
 )
+from services.roce_link_probe import SPEC_KEY as ROCE_LINK_SPEC_KEY
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -293,7 +295,12 @@ class ResultHandler:
         # via MACHINE_SPEC_CHANNEL → executor.specs)
         specs = _canonicalize_published_gpu_names(
             {
-                **(context.state.specs or {}),
+                # only the validator's own link probes may write link measurements
+                **{
+                    key: value
+                    for key, value in (context.state.specs or {}).items()
+                    if key not in (ROCE_LINK_SPEC_KEY, EFA_LINK_SPEC_KEY)
+                },
                 "tdx_attestation_passed": context.tdx_attestation_passed,
                 # the raw Spot list: FLEX pay does not change the tier the backend stores and shows
                 "is_spot": bool(rented_data and executor_info.uuid in rented_data.spot_executor_ids),

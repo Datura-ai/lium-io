@@ -1,18 +1,24 @@
 name: "CD: s3fs volume plugin"
 
 # Builds neurons/validators/s3fs_volume_plugin and pushes it as the Docker plugin
-# daturaai/compute-subnet-validator:s3fs-volume-plugin, the plugin the validator installs for every Volume
-# (S3FS_PLUGIN_IMAGE). A tag of the validator repository, because the lium-io-publish OIDC ruleset already covers
-# it. Published from main when its inputs change. The published mochoa/s3fs-volume-plugin carries s3fs 1.86, whose
-# retries go out unsigned, so a rental's reads fail after a network blip (s3fs_volume_plugin/Dockerfile).
+# daturaai/compute-subnet-validator:s3fs-volume-plugin (ARM nodes: s3fs-volume-plugin-arm64; a plugin tag holds one
+# CPU's build), the plugin the validator installs for every Volume (S3FS_PLUGIN_IMAGE). Tags of the validator
+# repository, because the lium-io-publish OIDC ruleset already covers it. Published from main when its inputs change;
+# a change of this file alone publishes nothing, because every push replaces the x86 plugin that new rentals pull.
+# The published mochoa/s3fs-volume-plugin carries s3fs 1.86, whose retries go out unsigned, so a rental's reads fail
+# after a network blip (s3fs_volume_plugin/Dockerfile).
 
 on:
   workflow_dispatch:
+    inputs:
+      arm_only:
+        description: Publish only the ARM plugin, leave the x86 one as it is
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
       - neurons/validators/s3fs_volume_plugin/**
-      - .github/workflows/s3fs_volume_plugin.yml
 
 permissions:
   contents: read
@@ -23,14 +29,18 @@ concurrency:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.arm_only && '["ubuntu-24.04-arm"]' || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
+    runs-on: ${{ matrix.runner }}
     environment: dockerhub-push
     timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
     env:
-      PLUGIN: daturaai/compute-subnet-validator:s3fs-volume-plugin
+      PLUGIN: daturaai/compute-subnet-validator:s3fs-volume-plugin${{ matrix.runner == 'ubuntu-24.04-arm' && '-arm64' || '' }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
