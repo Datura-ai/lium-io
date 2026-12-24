@@ -50,6 +50,9 @@ class FakeSSH(FakeProcess):
     async def create_process(self, command):
         return self
 
+    def is_closed(self):
+        return False
+
     async def __aenter__(self):
         return self
 
@@ -192,18 +195,27 @@ def test_an_uplink_is_measured_once_per_interval_and_logged(monkeypatch):
     json.dumps(line)
 
 
-def _run_script(tmp_path, wget: str, stdin: str) -> str:
+def _run_script(tmp_path, wget: str, stdin: str, lose_session_after: float | None = None) -> str:
     stub = tmp_path / "wget"
     stub.write_text(f"#!/bin/sh\n{wget}\n")
     stub.chmod(0o755)
-    return subprocess.run(
+    script = subprocess.Popen(
         ["sh", "-c", shared_uplink_probe._SCRIPT.replace("/tmp/", f"{tmp_path}/")],
-        input=stdin,
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
         text=True,
-        timeout=DOWNLOAD_SECONDS + 5,
         env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
-    ).stdout
+    )
+    script.stdin.write(stdin)
+    script.stdin.flush()
+    if lose_session_after is None:
+        script.wait(timeout=DOWNLOAD_SECONDS + 5)
+    else:
+        time.sleep(lose_session_after)
+        script.stdin.close()
+        script.wait(timeout=2)
+        script.stdin = None
+    return script.communicate(timeout=DOWNLOAD_SECONDS + 5)[0]
 
 
 def test_the_script_adds_up_its_streams(tmp_path):
@@ -223,4 +235,23 @@ def test_the_script_reports_why_nothing_came(tmp_path):
 
 
 def test_the_script_downloads_nothing_when_the_session_is_lost(tmp_path):
-    assert _run_script(tmp_path, "head -c 1000000 /dev/zero", "").splitlines() == [READY]
+    lines = _run_script(tmp_path, "head -c 1000000 /dev/zero", "", lose_session_after=0)
+
+    assert lines.splitlines() == [READY]
+
+
+def test_the_script_ends_when_the_session_is_lost_during_the_download(tmp_path):
+    lines = _run_script(tmp_path, "sleep 5", "go\n", lose_session_after=0.5)
+
+    assert lines.splitlines() == [READY]
+
+
+def test_a_lost_session_gets_time_to_stop_its_container_before_the_return(monkeypatch):
+    _fake_nodes(monkeypatch)
+    monkeypatch.setattr(FakeSSH, "is_closed", lambda self: True)
+    monkeypatch.setattr(shared_uplink_probe, "STOP_SECONDS", 0.3)
+
+    began = time.monotonic()
+    asyncio.run(shared_uplink_probe.measure_together([_node("a", "192.0.2.1")], None))
+
+    assert time.monotonic() - began >= 0.3

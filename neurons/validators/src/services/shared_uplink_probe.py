@@ -32,18 +32,22 @@ READY_TIMEOUT_SECONDS = 30
 NODE_TIMEOUT_SECONDS = READY_TIMEOUT_SECONDS + DOWNLOAD_SECONDS + 10
 # sshd answers a channel close once the container has ended; a dead node never answers
 CLOSE_TIMEOUT_SECONDS = DOWNLOAD_SECONDS + 3
+# a container whose session is lost ends itself within this
+STOP_SECONDS = 2
 UPLINK_SECONDS = NODE_TIMEOUT_SECONDS + CLOSE_TIMEOUT_SECONDS
 READY = "lium_uplink_ready"
 MARKER = "lium_uplink"
 _ERROR_CHARS = 200
 
-# busybox sh; a lost SSH session closes stdin, which ends the wait in `read`
+# busybox sh; a lost SSH session closes stdin, which ends the container at any point. As PID 1 the shell needs the trap.
 _SCRIPT = (
     "up() { cut -d' ' -f1 /proc/uptime; }; "
-    f"echo {READY}; read go || exit 0; s=$(up); "
+    f"echo {READY}; read go || exit 0; "
+    "exec 3<&0; trap 'exit 1' TERM; { read _ <&3; kill $$; } & "
+    "s=$(up); p=; "
     f"for i in $(seq {STREAMS}); do "
     f"timeout {DOWNLOAD_SECONDS} wget -q -O - {shlex.quote(dict(ENDPOINTS)['hf'])} 2>/tmp/e$i "
-    f"| head -c {STREAM_CAP_BYTES} | wc -c >/tmp/n$i & done; wait; e=$(up); "
+    f"| head -c {STREAM_CAP_BYTES} | wc -c >/tmp/n$i & p=\"$p $!\"; done; wait $p; e=$(up); "
     f"echo \"{MARKER} $(cat /tmp/n* | awk '{{s+=$1}} END {{print s+0}}') $s $e "
     f"$(cat /tmp/e* | head -c {_ERROR_CHARS} | tr '\\n' ' ')\""
 )
@@ -102,6 +106,8 @@ async def _started(ssh: asyncssh.SSHClientConnection, command: str) -> AsyncIter
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS):
                 await process.wait_closed()
+                if ssh.is_closed():
+                    await asyncio.sleep(STOP_SECONDS)
 
 
 async def _wait_until_ready(process: asyncssh.SSHClientProcess, settled: asyncio.Event) -> bool:
