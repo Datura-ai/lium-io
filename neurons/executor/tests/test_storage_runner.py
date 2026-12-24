@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from storage import restic
 from storage.models import (
     OperationResultQuality,
     OperationSpecError,
@@ -17,7 +18,7 @@ from storage.restic import (
     ResticOperationError,
     ResticStorageRunner,
 )
-from storage.safe_path import SYMLINK_EXIT
+from storage.safe_path import SAFE_ENTER_SCRIPT, SYMLINK_EXIT
 from storage.workspace import (
     LocalWorkspace,
     WorkspaceResolutionError,
@@ -474,3 +475,47 @@ def test_restore_completes_partial_only_for_vanished_files(
     result = runner._restore()
     assert result.status == "COMPLETED"
     assert result.result_quality is OperationResultQuality.PARTIAL
+
+
+@pytest.mark.parametrize("action", ["backup", "restore"])
+def test_plain_restic_in_the_helper_sees_no_proc_and_no_spec(action: str) -> None:
+    """DAH-7914: the pod can swap a directory of the volume for a symlink while restic walks it. restic's environment
+    (/proc/self/environ) holds the repository credentials, so it runs where tmpfs covers /proc and the spec directory."""
+    runner = ResticStorageRunner(
+        StorageOperationSpec.from_mapping(_operation_payload(action=action)), LocalWorkspace(Path("/workspace/data"))
+    )
+
+    if action == "backup":
+        command, _ = runner._execution_command(["backup", "--json", "."], working_directory=True)
+    else:
+        command, _ = runner._restore_execution_command(SNAPSHOT_ID)
+
+    script = command.index(SAFE_ENTER_SCRIPT)
+    hide = command.index(restic._HIDE_HELPER_SECRETS)
+    assert script < hide < command.index(runner._restic_binary)  # entered first, hidden, then restic
+    assert command[hide - 4 : hide] == ["/usr/local/bin/python3", "-I", "-S", "-c"]
+    assert command[hide + 1].split(":") == ["/proc", restic.HELPER_SPEC_DIR]
+    assert command[hide + 2] == runner._restic_binary
+
+
+def test_the_hidden_view_has_no_secret_behind_a_swapped_symlink(tmp_path: Path) -> None:
+    """The hiding step run for real, in a user namespace standing in for the helper's mount rights: a volume directory
+    swapped for a link to /proc/self, or the spec directory itself, leads to an empty tmpfs."""
+    if subprocess.run(["unshare", "-Ur", "true"], capture_output=True).returncode != 0:
+        pytest.skip("needs unprivileged user namespaces (the helper itself has CAP_SYS_ADMIN)")
+    volume, spec = tmp_path / "volume", tmp_path / "spec"
+    volume.mkdir()
+    spec.mkdir()
+    (spec / "spec.json").write_text("spec-secret")
+    (volume / "data").symlink_to("/proc/self")  # the directory restic was about to enter, swapped
+    reader = ["/bin/sh", "-c", f"cat data/environ {spec}/spec.json; exit 0"]
+    hidden = [sys.executable, "-I", "-S", "-c", restic._HIDE_HELPER_SECRETS, f"/proc:{spec}", *reader]
+
+    shown = subprocess.run(reader, cwd=volume, env={"RESTIC_PASSWORD": "env-secret"}, capture_output=True)
+    done = subprocess.run(
+        ["unshare", "-Ur", *hidden], cwd=volume, env={"RESTIC_PASSWORD": "env-secret"}, capture_output=True
+    )
+
+    assert b"env-secret" in shown.stdout and b"spec-secret" in shown.stdout  # the race, unhidden
+    assert done.stderr.count(b"No such file") == 2, done.stderr
+    assert b"secret" not in done.stdout

@@ -1,5 +1,5 @@
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import neurons.validators.src.services.task.checks.rented_machine as rented_machine_module
 import pytest
@@ -11,6 +11,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
 from neurons.validators.src.services.task.messages import (
     TenantEnforcementMessages as Msg,
 )
+from neurons.validators.src.services.task.pipeline import Context
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
     RentedExecutorsResponse,
@@ -413,3 +414,51 @@ async def test_a_sibling_known_by_id_never_has_keys_read_or_written_in_another_c
     await rented_machine_module._every_listed_pod_stale(ctx, ctx.state.rented_data.executors["executor-123"].pods, 0, set())
 
     assert not [command for command in ssh.commands_called if "authorized_keys" in command]
+
+
+def build_recovery_context(
+    context_factory,
+    ssh: DummySSHClient,
+    docker: AsyncMock,
+    *,
+    private_key: str | None = "ssh-key",
+    backend: DummyBackendClient | None = None,
+    redis: Mock | None = None,
+) -> Context:
+    rented_data = build_rented_data(
+        "executor-123",
+        {"containers": [{"name": "pod_pod-1", "pod_id": "pod-1"}], "owner_flag": False},
+    )
+    services = build_services(
+        score_calculator=DummyScoreCalculator(actual_score=1.0, job_score=1.0, warning=""),
+        container_cleanup=MockContainerCleanup(),
+        backend=backend if backend is not None else DummyBackendClient(active=True),
+        pod_recovery=docker,
+        **({"redis": redis} if redis is not None else {}),
+    )
+    return context_factory(
+        services=services,
+        config=build_context_config(),
+        state=build_state(
+            gpu_processes=[],
+            gpu_details=[],
+            gpu_model="NVIDIA RTX 4090",
+            rented_data=rented_data,
+        ),
+        ssh=ssh,
+        executor_ssh_private_key=private_key,
+        collateral_deposited=True,
+        is_rental_succeed=True,
+        contract_version="v1.0.0",
+    )
+
+
+def _recovery_redis(lock, marks: dict[str, str]) -> Mock:
+    return Mock(
+        backend_create_inflight=AsyncMock(return_value=False),
+        renting_in_progress=AsyncMock(return_value=False),
+        executor_create_lock=Mock(return_value=lock),
+        get=AsyncMock(side_effect=lambda key: marks.get(key)),
+        set=AsyncMock(side_effect=lambda key, value, ex=None: marks.__setitem__(key, value)),
+        delete=AsyncMock(side_effect=lambda key: marks.pop(key, None)),
+    )

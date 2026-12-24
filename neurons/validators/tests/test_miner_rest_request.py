@@ -5,6 +5,7 @@ Outside test_node_host.py the conftest lets loopback stand in for a public node,
 
 import aiohttp
 import pytest
+from aiohttp import web
 from clients.miner_rest import MinerRestClient
 from services.node_host import NodeHostError
 
@@ -24,3 +25,36 @@ async def test_a_non_public_axon_is_refused_with_nothing_sent(monkeypatch, host)
     monkeypatch.setattr(aiohttp, "ClientSession", no_session)
     with pytest.raises(NodeHostError):
         await _request(f"http://{host}:8080/executors")
+
+
+async def _serve(handler):
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    return runner, site._server.sockets[0].getsockname()[1]
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_is_not_followed():
+    reached = []
+
+    async def target(request):
+        reached.append(request.path)
+        return web.json_response({})
+
+    target_runner, target_port = await _serve(target)
+
+    async def redirecting(request):
+        return web.json_response({}, status=307, headers={"Location": f"http://127.0.0.1:{target_port}/x"})
+
+    runner, port = await _serve(redirecting)
+    try:
+        status, _ = await _request(f"http://127.0.0.1:{port}/executors")
+    finally:
+        await runner.cleanup()
+        await target_runner.cleanup()
+    assert status == 307
+    assert reached == []

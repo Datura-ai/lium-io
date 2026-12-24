@@ -51,6 +51,7 @@ distribution = true
 pythonpath = ["src", "tests"]
 testpaths = ["tests"]
 markers = [
+    "real_pod_ssh_check: run the real pod SSH answer check",
     "real_egress_guard: run the real pre-start egress guard",
     "real_first_rules_read: run the create's real first rules read",
 ]

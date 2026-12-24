@@ -214,3 +214,74 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
         assert events[0] == ("apply", "miner-hk")
     if "read" in [e[0] for e in events]:
         assert events[1] == ("read", True)  # read under the host lock
+
+
+ABSENT_NETWORK = "Error response from daemon: network lium-rentals not found"
+
+
+def _ssh(
+    network=f"{NET_ID} <no value>",
+    helper_rc=0,
+    inspect_rc=0,
+    legacy="",
+    network_stderr=None,
+    pods_rc=0,
+    pods_stderr="",
+    names="",
+    ps_rc=0,
+    legacy_nets=f"{LEGACY_NET_ID} bridge docker0",
+    legacy_nets_rc=0,
+    legacy_nets_stderr="",
+    labelled="",
+    labelled_rc=0,
+    helper_stdout="",
+):
+    calls: list[str] = []
+    if network_stderr is None:
+        network_stderr = ABSENT_NETWORK if inspect_rc else ""
+
+    async def run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        if _is_generation_read(cmd):
+            return SimpleNamespace(exit_status=0, stdout="0\n", stderr="")
+        if "network ls" in cmd:
+            return SimpleNamespace(exit_status=labelled_rc, stdout=labelled, stderr="daemon error" if labelled_rc else "")
+        if "docker ps" in cmd:
+            return SimpleNamespace(exit_status=ps_rc, stdout=names, stderr="Cannot connect to the Docker daemon" if ps_rc else "")
+        if "network inspect" in cmd and ".Driver" in cmd:
+            return SimpleNamespace(exit_status=legacy_nets_rc, stdout=legacy_nets, stderr=legacy_nets_stderr)
+        if "network inspect" in cmd:
+            return SimpleNamespace(exit_status=inspect_rc, stdout=network, stderr=network_stderr)
+        if "docker inspect" in cmd:
+            return SimpleNamespace(exit_status=pods_rc, stdout=legacy, stderr=pods_stderr)
+        # a list is one exit per helper run; its last value repeats
+        rc = (helper_rc.pop(0) if len(helper_rc) > 1 else helper_rc[0]) if isinstance(helper_rc, list) else helper_rc
+        out = helper_stdout
+        if isinstance(out, list):
+            out = out.pop(0) if len(out) > 1 else out[0]
+        return SimpleNamespace(exit_status=rc, stdout=out, stderr="DOCKER-USER chain not found" if rc else "")
+
+    return SimpleNamespace(run=run, calls=calls)
+
+
+def _is_generation_read(cmd: str) -> bool:
+    return rental_egress_guard.HOST_GENERATION in cmd and "G=$(cat" not in cmd
+
+
+def _capable(monkeypatch, capabilities=(rental_egress.RENTAL_EGRESS_CAPABILITY,)):
+    async def advertised(ctx):
+        return set(capabilities)
+
+    monkeypatch.setattr(rental_egress_guard, "advertised_capabilities", advertised)
+
+
+def _reported(result):
+    from services.task.availability import availability_errors
+
+    return [e.reason_code for e in availability_errors([result.event])]
+
+
+def _missing_codes():
+    from services.task.availability import AvailabilityErrorCode
+
+    return [AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING]
