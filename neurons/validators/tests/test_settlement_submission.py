@@ -1035,6 +1035,23 @@ async def test_window_read_outage_only_allows_default_live_mode(monkeypatch, mod
 
 
 @pytest.mark.asyncio
+async def test_live_weights_sent_while_redis_was_down_are_never_credited_to_the_kept_window(monkeypatch):
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    monkeypatch.setattr("core.config.settings.SETTLEMENT_MODE", "off")
+    store = {UNLANDED_WINDOW_KEY: json.dumps([342, 123456])}
+    calls = []
+    validator = _restart_with_window(store, calls, landed=123816)  # the block of the first live submission below
+    validator.redis_service.get.side_effect = redis.exceptions.ConnectionError("redis down")
+    await validator.set_weights_if_due()
+    validator.subtensor_client.set_weights.assert_awaited_once()
+
+    validator.redis_service.get.side_effect = store.get
+    await validator.set_weights_if_due()
+    assert not any(call[0] == "report" for call in calls)
+    assert json.loads(store[UNLANDED_WINDOW_KEY]) == [342, None]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cached", [False, True])
 async def test_off_cannot_ignore_malformed_or_cached_window(monkeypatch, cached):
     monkeypatch.setattr("core.config.settings.DRY_RUN", False)

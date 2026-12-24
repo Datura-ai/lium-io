@@ -48,6 +48,8 @@ class SettlementService:
         self._latest_inclusion_block = 0
         # inclusions not acknowledged yet, also held here: a Redis down at both keeps must not lose one
         self._unlanded_window: tuple[int, int | None] | None = None
+        # live weights went out while the kept window could not be read: LastUpdate no longer tells if it landed
+        self._live_sent_window_unread = False
         self._unacknowledged_inclusions: dict[str, int] = {}
 
     async def report_cycle_scores(
@@ -444,6 +446,7 @@ class SettlementService:
         except Exception as exc:
             if allow_unavailable and isinstance(exc, (OSError, redis.exceptions.RedisError)):
                 self.log.warning("[settlement] saved window unavailable, continuing live weights in off mode", error=str(exc))
+                self._live_sent_window_unread = True
                 return True
             self.log.error("[settlement] cannot read the saved window", error=str(exc))
             return False
@@ -453,7 +456,13 @@ class SettlementService:
                 if not isinstance(kept, list) or len(kept) != 2:
                     raise ValueError("invalid saved window")
                 index, before = kept
-                self._unlanded_window = (int(index), int(before) if before is not None else None)
+                window = (int(index), int(before) if before is not None else None)
+                if self._live_sent_window_unread:
+                    window = (window[0], None)
+                    if not await self._keep_unlanded_window(window):
+                        return allow_unavailable
+                self._unlanded_window = window
+            self._live_sent_window_unread = False
         except Exception as exc:
             self.log.error("[settlement] cannot read the saved window", error=str(exc))
             return False
