@@ -57,7 +57,7 @@ def idle_context(services):
 def port_context(count=MIN_PORT_COUNT):
     ctx = idle_context(services=build_services(
         redis=DummyRedis(), backend=DummyBackendService(),
-        connectivity=DummyConnectivityService(success=True, verified_port_count=count),
+        connectivity=DummyConnectivityService(success=True, sysbox_runtime=True, verified_port_count=count),
     ))
     # declares the ports the dummy probe answers on (8000 up) and the pod and filler ports below
     return ctx.model_copy(update={"executor": ctx.executor.model_copy(update={"port_range": "8000-40099"})})
@@ -579,6 +579,24 @@ async def test_idle_pass_short_of_the_port_floor_is_not_saved():
 
     assert live.passed
     assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_pass_without_sysbox_is_measured_again_the_next_cycle():
+    # node ad2382f9: one slow image download was reported as a missing Sysbox for two hours
+    store = SnapshotStore()
+    runner = CheckRunner(store)
+    ctx = port_context()
+    ctx.services.connectivity.sysbox_runtime = False
+
+    missed = await runner.run(PortConnectivityCheck(), ctx)
+
+    assert missed.passed
+    assert not store.snapshots
+
+    ctx.services.connectivity.sysbox_runtime = True
+    await runner.run(PortConnectivityCheck(), ctx)
+    assert stored_snapshot(store).measurement.sysbox_runtime is True
 
 
 @pytest.mark.asyncio

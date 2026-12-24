@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import re
 
-from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY, diagnose_docker_run_error
+from services.executor_connectivity.dind_probe import (
+    DIND_IMAGE_PULL_UNFINISHED,
+    DIND_SSHD_NOT_READY,
+    diagnose_docker_run_error,
+)
 from services.executor_connectivity.models import DIND_INNER_DOCKERD_CODES
 
 from core.config import settings
@@ -151,6 +155,9 @@ class SysboxRequiredCheck:
             elif cause.code == DIND_SSHD_NOT_READY.code:
                 # DAH-5844: the container never answered at all, so the notice must not say sysbox is missing
                 template = Msg.DIND_PROBE_UNREACHABLE
+                remediation += f" {template.remediation}"
+            elif cause.code == DIND_IMAGE_PULL_UNFINISHED:
+                template = Msg.DIND_IMAGE_PULL_UNFINISHED
                 remediation += f" {template.remediation}"
         elif scrape_error:
             remediation = f"The node's sysbox GPU test failed: {scrape_error} {template.remediation}"

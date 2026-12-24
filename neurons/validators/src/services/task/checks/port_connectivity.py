@@ -169,9 +169,11 @@ class PortsMeasurement(Measurement):
 
     @classmethod
     def of_clean_pass(cls, state: ContextState, held_pairs: list[tuple[int, int]]) -> PortsMeasurement | None:
-        # a pass that left a fault, a grace marker or no verified port measured nothing a later cycle may publish
+        # a pass that left a fault, a grace marker or no verified port measured nothing a later cycle may publish;
+        # without Sysbox an unrented node fails, so a saved miss would repeat that failure for the whole window
         if (
             not state.verified_port_pairs
+            or not state.sysbox_runtime
             or state.dind_probe_error
             or state.host_runtime_fault
             or state.external_probe_blocked
