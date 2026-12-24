@@ -1535,10 +1535,11 @@ def failed_create_error_code(
     on the host, or Docker refusing to move the stopped pod onto it, at the start or at the undo): ExecutorUnreachable,
     the host's. Down after the undo's own guard was refused or read the rules back missing, the one refusal the
     validator can prove is its own: PodDownNotHostFault, not billed and not the host's, whatever the replacement failed
-    on, a vanished replacement included (F-26)."""
+    on, a vanished replacement included (F-26). Down after an edit whose Volume did not mount: the same code, since
+    the old container needs that Volume too."""
     if pod_left_down and (isinstance(last_exc, (RentalEgressGuardRefused, *_BRIDGE_LOST)) or undo_bridge_lost):
         return FailedContainerErrorCodes.ExecutorUnreachable
-    if pod_left_down and undo_guard_refused:
+    if pod_left_down and (undo_guard_refused or isinstance(last_exc, _EditVolumeNotMounted)):
         return FailedContainerErrorCodes.PodDownNotHostFault
     # rules read back missing: no host fault was proven, so the undo's own refusal above decides first
     if pod_left_down and isinstance(last_exc, _RentalEgressRulesMissing):
@@ -1997,6 +1998,11 @@ class RequestedCapabilityUnavailable(RuntimeError):
         self.renter_sentence = renter_sentence
         self.diagnosis = diagnosis
         super().__init__(f"{renter_sentence} (registry: {diagnosis})" if diagnosis else renter_sentence)
+
+
+class _EditVolumeNotMounted(RequestedCapabilityUnavailable):
+    """An edit or reboot whose attached Volume did not mount. The pod's old container may need that Volume too, so
+    the pod can stay down although nothing about it is the renter's doing."""
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -2943,10 +2949,11 @@ class _EditSwap:
             # after the parked container is gone or renamed back, never before
             await self._record_parked(False)
             # read only where it decides the reply's code: a guard refusal (the replacement's or the undo's) or the pod's
-            # bridge lost before its start are the failures that can leave the pod down
+            # bridge lost before its start, or a Volume that did not mount, are the failures that can leave the pod down
             ours_may_leave_it_down = (
                 isinstance(
-                    _last_attempt_exception(exc), (RentalEgressGuardRefused, _RentalEgressRulesMissing, *_BRIDGE_LOST)
+                    _last_attempt_exception(exc),
+                    (RentalEgressGuardRefused, _RentalEgressRulesMissing, _EditVolumeNotMounted, *_BRIDGE_LOST),
                 )
                 or self.undo_guard_refused
                 or self.undo_bridge_lost is not None
@@ -10353,12 +10360,14 @@ class DockerService:
         try:
             if external_volume_name:
                 # The plugin goes only once the volume is gone, as in delete_container: a volume still in use
-                # keeps its mount. The rm raises here (so the plugin stays) unless the volume no longer exists.
+                # keeps its mount. This raises (so the plugin stays) while a container, running or stopped, references
+                # the volume or the list is unreadable, and unless the volume is gone afterwards.
                 quoted = shlex.quote(external_volume_name)
                 await retry_ssh_command(
                     ssh_client,
-                    f"/usr/bin/docker volume rm {quoted} 2>/dev/null"
-                    f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1",
+                    f"held=$(/usr/bin/docker ps -aq --filter volume={quoted}) && [ -z \"$held\" ] &&"
+                    f" {{ /usr/bin/docker volume rm {quoted} 2>/dev/null"
+                    f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1; }}",
                     "drop_refused_create_volumes",
                     max_attempts=1,
                 )
@@ -12934,6 +12943,23 @@ class DockerService:
                 if local_volume:
                     start_lock_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
                     connections.push_async_callback(start_lock_ssh.aclose)
+                if local_volume and external_volume_info:
+
+                    async def remove_volume_no_container_uses() -> None:
+                        # after the undo below. The backend detaches a Volume whose first attach failed, so the pod's own
+                        # delete no longer removes it with its plugin, keys and 20 GB cache disk. A container of a pod
+                        # that already had the Volume still references it, running or stopped, and keeps it
+                        if edit_swap is None or edit_swap.replacement_is_up:
+                            return
+                        if inflight_creates.is_only_create(payload.pod_id):
+                            await self._remove_host_volumes_of_refused_create(
+                                ssh_client,
+                                default_extra,
+                                local_volume=None,
+                                external_volume_name=external_volume_info.name,
+                            )
+
+                    connections.push_async_callback(remove_volume_no_container_uses)
                 # DAH-2740: undoes a failed edit while this SSH session is still open
                 edit_swap = await connections.enter_async_context(
                     _EditSwap(
@@ -13880,7 +13906,7 @@ class DockerService:
                         async def remove_volumes_unless_pod_is_up() -> None:
                             # whatever step fails from here on: a failed rental's delete never reaches this node, so
                             # nothing later removes the Volume, its plugin and the plugin's 20 GB cache disk. An edit
-                            # keeps its pod, whose own delete removes them.
+                            # has its own cleanup, after its undo.
                             if edit_swap.replacement_is_up or not inflight_creates.is_only_create(payload.pod_id):
                                 return
                             await self._remove_host_volumes_of_refused_create(
@@ -13931,7 +13957,7 @@ class DockerService:
                         )
                     else:
                         # a pod that came up without it wrote the renter's /mnt files to its own disk, unnoticed
-                        raise RequestedCapabilityUnavailable(
+                        raise _EditVolumeNotMounted(
                             "The attached Volume could not be mounted on this node; reboot the pod to try again"
                         )
 

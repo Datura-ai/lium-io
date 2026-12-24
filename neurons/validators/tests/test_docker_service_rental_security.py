@@ -810,19 +810,27 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failing_step, local_volume, volume_removed",
+    "failing_step, local_volume, still_used, volume_removed",
     [
-        ("gpu_flags", None, True),  # between the attach and the container start
-        ("docker_run", None, True),
-        ("docker_run", "volume_existing", False),  # an edit keeps its pod and the pod's Volume
-        (None, None, False),
+        ("gpu_flags", None, False, True),  # between the attach and the container start
+        ("docker_run", None, False, True),
+        ("docker_run", "volume_existing", True, False),  # the pod's old container has the Volume: it keeps it
+        ("docker_run", "volume_existing", False, True),  # the pod's first attach of a Volume, undone
+        (None, None, False, False),
     ],
 )
 async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
-    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, volume_removed
+    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, still_used, volume_removed
 ):
     # a leftover plugin keeps its 20 GB cache disk on the provider's node until a reboot
-    ssh_client = RecordingSSHClient()
+    class NodeSSHClient(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            answer = await super().run(command, *args, **kwargs)
+            if "--filter volume=celium-volume-safe" in command and still_used:
+                answer.exit_status = 1  # the shell's own test for "no container holds it" fails
+            return answer
+
+    ssh_client = NodeSSHClient()
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
     monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
     monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
@@ -837,8 +845,9 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
     result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert getattr(result, "failure_step", None) == failing_step
-    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
-        assert any(command in c for c in ssh_client.commands) is volume_removed
+    assert any("docker plugin rm s3fs-celium-volume-safe" in c for c in ssh_client.commands) is volume_removed
+    if volume_removed:
+        assert any("docker volume rm celium-volume-safe" in c for c in ssh_client.commands)
 
 
 @pytest.mark.asyncio

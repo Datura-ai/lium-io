@@ -451,6 +451,9 @@ async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(sv
         # an edit that failed on anything, whose undo read the rules back missing: the undo's guard refusal as above
         (True, "ordinary", "readback", "down", "PodDownNotHostFault"),
         (True, "ordinary", "readback", "running", "UnknownError"),
+        # the attached Volume did not mount, and the old container needs it too: a stopped pod is not billed
+        (True, "volume", True, "down", "PodDownNotHostFault"),
+        (True, "volume", False, "running", "UnknownError"),
     ],
     ids=[
         "absent_guard",
@@ -476,6 +479,8 @@ async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(sv
         "readback_refused_undo_guard_refused_down",
         "ordinary_undo_readback_missing_down",
         "ordinary_undo_readback_missing_running",
+        "volume_not_mounted_down",
+        "volume_not_mounted_restored",
     ],
 )
 @pytest.mark.asyncio
@@ -506,6 +511,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
         "bridge": RentalPodBridgeGone("Docker network lium-rentals-pod_x is gone since its egress drop was applied"),
         "drop": RentalDockerTransportDropped("ssh channel closed"),
         "readback": _RentalEgressRulesMissing("rules missing"),
+        "volume": docker_service._EditVolumeNotMounted("The attached Volume could not be mounted on this node"),
     }.get(error, RuntimeError("gocryptfs: EPERM"))
     monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=exc))
 
