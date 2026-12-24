@@ -560,8 +560,8 @@ async def test_the_node_itself_ends_a_container_list_that_hangs(monkeypatch):
     started = time.monotonic()
     completed = subprocess.run(["bash", "-c", commands[0]], capture_output=True, text=True)
 
-    # 137 or -9: `timeout` sent SIGKILL
-    assert completed.returncode in (137, -9) and completed.stdout == ""
+    # 137 or -9: `timeout` sent SIGKILL; 124: the Rust coreutils of newer Ubuntu
+    assert completed.returncode in (124, 137, -9) and completed.stdout == ""
     assert time.monotonic() - started < 10
 
 
@@ -609,3 +609,16 @@ async def test_the_node_itself_ends_a_removal_that_hangs(monkeypatch, tmp_path, 
     await asyncio.sleep(2)  # a removal still running would finish in this time
     assert not finished.exists()
     assert "removal" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove", [_remove_with_port_check, _remove_with_dind_probe])
+@pytest.mark.parametrize("exit_status, is_reported", [(124, True), (137, True), (-1, True), (0, False), (1, False)])
+async def test_a_removal_the_node_ended_is_reported(caplog, remove, exit_status, is_reported):
+    class NodeSSH:
+        async def run(self, command):
+            return SimpleNamespace(exit_status=exit_status)
+
+    await remove(NodeSSH(), "port_test_1")
+
+    assert ("removal" in caplog.text) is is_reported

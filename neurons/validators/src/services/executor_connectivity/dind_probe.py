@@ -214,8 +214,8 @@ async def remove_probe_container(ssh_client: SSHClientConnection, name: str) -> 
         result = await ssh_client.run(
             f"timeout -s KILL {REMOVE_TIMEOUT_SECONDS} {DockerCommand.remove_with_volumes(name)}"
         )
-    # `timeout` sent SIGKILL: 137 from a shell, -1 from asyncssh
-    if result.exit_status in (137, -1):
+    # `timeout` sent SIGKILL: 137 from a shell, -1 from asyncssh, 124 from the Rust coreutils of newer Ubuntu
+    if result.exit_status in (124, 137, -1):
         raise TimeoutError(f"docker rm did not end within {REMOVE_TIMEOUT_SECONDS} s")
 
 
