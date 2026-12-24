@@ -93,7 +93,6 @@ from payload_models.payloads import (
 from datura.requests.miner_requests import ExecutorSSHInfo
 from test_dah2740_edit_park_then_swap import _edit_payload, _run as _run_edit, _ssh_recording
 from test_deploy_optimizations import _patch_happy
-from test_rented_machine_check import DummySSHClient, TenantEnforcementCheck, _recovery_redis, build_recovery_context
 from fakeredis import FakeServer
 from fakeredis.aioredis import FakeRedis
 import redis.asyncio as aioredis
@@ -12523,32 +12522,6 @@ def test_gocryptfs_mount_keeps_the_page_cache_on_open():
     assert "-kernel_cache" in script
 
 
-def test_a_failed_gocryptfs_mount_keeps_its_exit_code_and_adds_what_the_container_sees_of_fuse(tmp_path):
-    # Arrange
-    stub = tmp_path / "gocryptfs"
-    stub.write_text("#!/bin/sh\necho 'fusermount3: fuse device not found' >&2\nexit 5\n")
-    stub.chmod(0o755)
-    script = _build_gocryptfs_setup_and_mount_script(
-        str(tmp_path), pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
-    )
-    mount_step = "set -e\n" + script[script.index("if ! awk") :]
-
-    # Act
-    completed = subprocess.run(
-        ["sh", "-c", mount_step],
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    # Assert
-    assert completed.returncode == 5
-    assert "fuse device not found" in completed.stderr
-    assert "/dev/fuse" in completed.stderr
-    assert "/proc/misc" in completed.stderr
-
-
 def test_gocryptfs_setup_script_creates_the_plain_model_cache_dir():
     script = _build_gocryptfs_setup_and_mount_script(
         "/workspace", pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
@@ -14454,37 +14427,6 @@ async def test_edit_keeps_the_existing_local_volume_on_the_plugin_that_owns_it(m
         assert [volume.source for volume in run_spec.volumes] == [payload.local_volume]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("created", [True, False])
-async def test_a_recreated_pod_that_exits_by_itself_is_not_reported_stopped_by_the_validator(
-    docker_service, monkeypatch, context_factory, created
-):
-    # DAH-8642: the stop's mark is about the container the create replaces. A failed create puts that one back, so the
-    # mark stays
-    payload = _edit_payload()
-    marks = {f"stopped_by_recovery:{payload.pod_id}": "stopped"}
-    docker_service.redis_service.delete = AsyncMock(side_effect=lambda key: marks.pop(key, None))
-    _patch_happy(docker_service, monkeypatch, _ssh_recording())
-    monkeypatch.setattr(docker_service, "_bring_up_existing_container", AsyncMock())
-    monkeypatch.setattr(docker_service, "check_container_running", AsyncMock(return_value=created))
-
-    result = await _run_edit(docker_service, payload)
-    assert isinstance(result, ContainerCreated if created else FailedContainerRequest)
-
-    # the container exits before the next check, which reads what the create left of the mark
-    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
-    redis = _recovery_redis(lock, {key.replace(payload.pod_id, "pod-1"): mark for key, mark in marks.items()})
-    recovery = AsyncMock()
-    recovery.recover_parked_pod_container.return_value = False
-    recovery.recover_pod_after_stale_vloopback_mount.return_value = False
-    ctx = build_recovery_context(context_factory, DummySSHClient(pod_running=False), recovery, redis=redis)
-    report = await TenantEnforcementCheck().run(ctx)
-
-    assert [pod.container_state.value for pod in report.updates["state"].pod_states] == ["exited"]
-    named = {} if created else {"pod-1": ["RENTED_POD_STOPPED_BY_VALIDATOR"]}
-    assert (report.updates["state"].rented_pod_faults or {}) == named
-
-
 def test_no_usable_loopback_plugin_error_preserves_the_disabled_classification():
     # the stats classifier files any error with "plugin vloopback" + "disabled" as
     # volume.plugin_disabled; the message names the plugin the rent used
@@ -14682,7 +14624,7 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
     store.redis = FakeRedis()
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
-    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20008)]
 
     first_id = uuid4()
@@ -14731,7 +14673,7 @@ async def test_a_create_that_removes_the_fillers_takes_a_fresh_fillers_ports(
     store.redis = FakeRedis()
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
-    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20010)]
 
     async def create(kind, removes_fillers):
@@ -14754,7 +14696,76 @@ async def test_a_create_that_removes_the_fillers_takes_a_fresh_fillers_ports(
     assert (await create(WorkloadKind.CUSTOMER_RENTAL, True))[1] == set()
 
     await store.release_pending_pod_ports(test_executor_id, str(filler_id))
-    assert await store.pending_pod_ports(test_executor_id, exclude_fillers=True) == renter_ports
+    assert await store.pending_pod_ports(test_executor_id) == renter_ports
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", [True, False])
+async def test_a_create_gets_the_ports_of_a_pod_whose_rental_is_closed(
+    docker_service, test_executor_id, test_miner_hotkey, ended
+):
+    """Prod 22 Dec 2026: a rent ended a Spot pod created 86 s earlier; the Spot pod's claim on all 10 ports still
+    stood, so the rent failed with "No port mappings found" and both renters lost the node."""
+    from fakeredis.aioredis import FakeRedis
+
+    from services.redis_service import RedisService
+
+    store = RedisService.__new__(RedisService)
+    store.redis = FakeRedis()
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
+    lock = docker_service.redis_service.acquire_executor_lock.return_value
+
+    async def rental_active(pod_id):
+        # the backend can take seconds, and another create waits 10 s for the lock
+        assert lock.__aenter__.await_count == lock.__aexit__.await_count
+        return SimpleNamespace(allows_container_cleanup=lambda: ended)
+
+    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=AsyncMock(side_effect=rental_active))
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20010)]
+    spot_id = uuid4()
+
+    spot, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, spot_id, None, 20, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+    secure, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, 20, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+
+    assert len(spot) == 10
+    assert len(secure) == (10 if ended else 0)
+    docker_service.backend_client.get_pod_rental_active.assert_awaited_once_with(str(spot_id))
+
+
+@pytest.mark.asyncio
+async def test_a_slow_rental_answer_keeps_only_its_own_pods_ports(
+    docker_service, test_executor_id, test_miner_hotkey, monkeypatch
+):
+    """Review of #2918: one answer past the deadline must not discard the rental already confirmed closed."""
+    from services import docker_service as ds_module
+
+    monkeypatch.setattr(ds_module, "_POD_RENTAL_ACTIVE_TIMEOUT_SECONDS", 0.05)
+    closed_id, slow_id = str(uuid4()), str(uuid4())
+
+    async def rental_active(pod_id):
+        if pod_id == slow_id:
+            await asyncio.sleep(30)
+        return SimpleNamespace(allows_container_cleanup=lambda: True)
+
+    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=rental_active)
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = AsyncMock()
+    docker_service.redis_service.pending_pod_port_claims = AsyncMock(
+        return_value=[(20000, closed_id, False), (20001, slow_id, False)]
+    )
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20003)]
+
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, 1, True, available_ports_raw=offer, pod_mapping_raw=[]
+    )
+
+    assert {mapping[2] for mapping in result} == {20000, 20002}
 
 
 @pytest.mark.asyncio
@@ -14767,7 +14778,7 @@ async def test_a_reboot_keeps_its_own_pending_ports(docker_service, test_executo
     store.redis = FakeRedis()
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
-    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
     pod_id = uuid4()
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20004)]
 
@@ -15573,7 +15584,7 @@ def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true"):
     docker.write_text(_FAKE_DOCKER.format(state=state, pid=os.getpid()))  # this process: no /lium-cipher mount (2)
     docker.chmod(0o755)
     command = docker_service_module._fenced_stop_command("pod-id", "cid", started_at, "/workspace", expected_mount)
-    command = command.replace("/usr/bin/docker", str(docker)).replace("/run/lock/", f"{tmp_path.parent}/")
+    command = command.replace("/usr/bin/docker", str(docker)).replace("/proc/1/root/run/lock/", f"{tmp_path.parent}/")
     exit_code = subprocess.run(["sh", "-c", command], timeout=30).returncode
     calls = (state / "calls").read_text().splitlines() if (state / "calls").exists() else []
     return exit_code, calls, (state / "paused").read_text().strip(), (state / "running").read_text().strip()
@@ -15600,7 +15611,8 @@ def test_the_fenced_stop_kills_only_the_same_paused_run_and_otherwise_leaves_it_
 def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_lock_did(tmp_path):
     # (c)/(d): the start could not take the Redis lock (or its lease lapsed) and went ahead; it still holds the pod's
     # host start lock from before its `docker start` to its remount, so the fence stops nothing until it is done
-    hold = docker_service_module._pod_start_fence_hold_command("pod-id").replace("/run/lock/", f"{tmp_path}/")
+    hold = docker_service_module._pod_start_fence_hold_command("pod-id")
+    hold = hold.replace("/proc/1/root/run/lock/", f"{tmp_path}/")
     holder = subprocess.Popen(["sh", "-c", hold], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "held"

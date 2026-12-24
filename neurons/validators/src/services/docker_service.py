@@ -142,6 +142,7 @@ from services.gpu_power_limit import (
     POWER_LIMIT_SET_CONCURRENCY,
     GpuPowerCapResult,
     GpuPowerRestoreStateError,
+    _query_power_state,
     apply_filler_gpu_power_limits,
     clear_filler_pod_applied_caps,
     raise_low_power_limits_to_default,
@@ -3938,9 +3939,10 @@ def _encrypted_mount_probe(container_id: str, plaintext_path: str) -> str:
 
 
 def _pod_start_fence_lock(pod_id: str) -> str:
-    """The host-side lock file every start/remount of the pod holds shared and its pending stop's fence takes
-    exclusively: exclusion on the host itself, so it holds whether or not either side reached Redis."""
-    return shlex.quote(f"/run/lock/lium-pod-start.{pod_id}")
+    """The host-side lock file every start/remount of the pod holds shared and its pending stop's fence and the layer
+    helper (miner_jobs/pod_layer_swap.py) take exclusively: exclusion on the host itself, so it holds whether or not
+    either side reached Redis, and between two executor containers on one host."""
+    return shlex.quote(f"/proc/1/root/run/lock/lium-pod-start.{pod_id}")
 
 
 def _pod_start_fence_hold_command(pod_id: str) -> str:
@@ -4631,8 +4633,6 @@ def _build_gocryptfs_setup_and_mount_script(
     # -kernel_cache: without it every open() of a file drops its page cache, and on kernel 6.8 two such opens racing
     # a backup read of the same file spun forever in invalidate_inode_pages2 and hung the host (DAH-5363). Only this
     # mount writes the ciphertext, so the kept cache cannot go stale.
-    # A failed mount adds what the container sees of fuse to its error: "fuse device not found" (DAH-8642) is the same
-    # text for a container without /dev/fuse and for a kernel without the module.
     plaintext = shlex.quote(plaintext_path)
     cache_root = shlex.quote(_MODEL_CACHE_ROOT)
     passfile = shlex.quote(passfile_path)
@@ -4664,12 +4664,7 @@ if [ ! -f {_LIUM_CIPHER_MOUNT}/gocryptfs.conf ]; then
 {_shell_branch_when_gocryptfs_config_missing(allow_init)}
 fi
 if ! {mount_check}; then
-  gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty || {{
-    _rc=$?
-    ls -ln /dev/fuse >&2 || true
-    grep fuse /proc/misc /proc/filesystems >&2 || echo "no fuse in /proc/misc or /proc/filesystems" >&2
-    exit "$_rc"
-  }}
+  gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty
 fi
 """ + (f"mkdir -p {cache_root} 2>/dev/null || true\n" if create_model_cache else "")
 
@@ -6456,8 +6451,33 @@ class DockerService:
         logger.info(f"executor {executor_id}: skipping {len(available_ports) - len(free)} ports a port check holds")
         return free
 
+    async def _closed_pods_holding_ports(self, executor_id: str, pod_id: str, offered: set[int]) -> set[str]:
+        """The other pods that claim an offered port although their rental is closed: a rent that ends a Spot pod sends
+        no delete for it, and this create removes its container before `docker run`. Called before the executor lock:
+        the backend takes 2 s to answer at p99."""
+        try:
+            claims = await self.redis_service.pending_pod_port_claims(executor_id)
+        except Exception:
+            return set()  # the read under the lock logs it
+        # the backend has no rental for a filler
+        names = sorted(
+            {
+                f"{POD_CONTAINER_PREFIX}{pod}"
+                for port, pod, filler in claims
+                if pod not in ("", pod_id) and port in offered and not filler
+            }
+        )
+        closed = await self._pods_with_closed_rental(names, {"executor_uuid": executor_id})
+        return {name.removeprefix(POD_CONTAINER_PREFIX) for name in closed}
+
     async def _skip_sibling_pending_ports(
-        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict, removes_fillers: bool
+        self,
+        executor_id: str,
+        pod_id: str,
+        available_ports: dict,
+        pod_mapping: dict,
+        closed_pods: set[str],
+        removes_fillers: bool,
     ) -> dict:
         """The backend's free ports less those this validator gave another pod's create on the node that has not ended.
         The backend lists a pod's ports as busy only once its create reports, so two creates on one node read the same
@@ -6465,12 +6485,15 @@ class DockerService:
         skipped when too few are left: those ports are held, and using them fails the bind. A filler's ports are free
         to a create that removes the fillers before its `docker run`."""
         try:
-            pending = await self.redis_service.pending_pod_ports(
-                executor_id, exclude_pod=pod_id, exclude_fillers=removes_fillers
-            )
+            claims = await self.redis_service.pending_pod_port_claims(executor_id)
         except Exception as e:
             logger.warning(f"pending pod ports unknown for executor {executor_id}: {str(e)[:100]}")
             return available_ports
+        pending = {
+            port
+            for port, pod, filler in claims
+            if pod != pod_id and pod not in closed_pods and not (filler and removes_fillers)
+        }
         own = {mapping["external_port"] for mapping in pod_mapping.values()}
         free = {port: mapping for port, mapping in available_ports.items() if port not in pending or port in own}
         if len(free) < len(available_ports):
@@ -6504,6 +6527,8 @@ class DockerService:
     ) -> tuple[list[tuple[int, int, int]], tuple[int, int] | None]:
         UUID(executor_id)  # validates the id format, raises ValueError otherwise
 
+        offered = {port.external_port for port in available_ports_raw or []}
+        closed_pods = await self._closed_pods_holding_ports(executor_id, str(pod_id), offered)
         try:
             # Use distributed lock to prevent race conditions when allocating ports
             async with self.redis_service.acquire_executor_lock(executor_id):
@@ -6523,7 +6548,7 @@ class DockerService:
                 # them fails to bind it ("port is already allocated"). The backend's list does not know them.
                 available_ports = await self._skip_probe_held_ports(executor_id, available_ports, required_port_count)
                 available_ports = await self._skip_sibling_pending_ports(
-                    executor_id, str(pod_id), available_ports, pod_mapping, removes_fillers
+                    executor_id, str(pod_id), available_ports, pod_mapping, closed_pods, removes_fillers
                 )
                 if not pod_mapping and len(available_ports) < required_port_count:
                     logger.warning(
@@ -13174,6 +13199,15 @@ class DockerService:
                     )
                     connections.push_async_callback(settle_filler_removal_at_ssh_connect)
 
+                if early_host_probe is not None and removes_every_filler and not image_present:
+                    current_step = "prerun_host_probe"
+                    early_probe, _ = await early_host_probe
+                    if early_probe is not None and early_probe.power_state_stdout is None:
+                        # nvidia-smi failed in the probe: ask once more, so a dead GPU fails before the pull
+                        await settle_early_probes()
+                        current_step = "gpu_power_restore"
+                        await _query_power_state(ssh_client)
+
                 skip_login = not has_credentials or image_present
                 if skip_login:
                     if has_credentials:
@@ -14839,9 +14873,6 @@ class DockerService:
                     image_layers=image_facts.layers,
                     image_size_bytes=image_facts.size_bytes,
                 )
-                # the mark is about the container this one replaced (DAH-8642); no earlier: a create that fails puts that
-                # one back, still stopped by us
-                await self._clear_stopped_by_recovery(payload.pod_id)
                 # Last, so nothing can fail after it: the pod is usable, the reply goes now, and
                 # the steps after it take over this create's sessions and close them.
                 edit_swap.replacement_is_up = True

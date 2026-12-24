@@ -50,6 +50,7 @@ def test_reason_enum_pins_the_stable_code_contract():
         "port_check_deferred_remainder",
         "insufficient_ram_for_vram",
         "filler_low_output",
+        "rented_score_zeroed",
     }
 
 
