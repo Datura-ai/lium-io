@@ -2302,9 +2302,11 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
         "device_requests": _device_requests(spec.device_requests),
         "nano_cpus": spec.cpu_count * 1_000_000_000 if spec.cpu_count else None,
         "mem_limit": f"{spec.memory_gb}g" if spec.memory_gb else None,
-        # Docker refuses --memory-swap without --memory
+        # Docker refuses --memory-swap without --memory. The byte on top: at exactly 0 swap, runc and sysbox-runc leave
+        # MemorySwapMax off the systemd unit, so a daemon-reload on the host lifts the limit
+        # (opencontainers/cgroups#74); 1 byte is kept on the unit and the kernel rounds it down to 0.
         "memswap_limit": (
-            f"{spec.memory_swap_gb}g" if spec.memory_gb and spec.memory_swap_gb else None
+            spec.memory_swap_gb * 1024**3 + 1 if spec.memory_gb and spec.memory_swap_gb else None
         ),
         "oom_score_adj": spec.oom_score_adj,
         "pids_limit": spec.pids_limit if spec.pids_limit else None,
