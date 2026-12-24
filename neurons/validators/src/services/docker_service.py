@@ -232,6 +232,7 @@ from services.redis_service import (
     RECENT_FILLER_TTL_SECONDS,
     RENTAL_PROBE_FAILED_PREFIX,
     RENTAL_PROBE_OK_PREFIX,
+    RENTAL_PROBE_PODS_PREFIX,
     SSHD_BOOTSTRAP_FAILED_TTL_SECONDS,
     SSHD_VERIFY_FAILED_MARKER,
     STOPPED_BY_RECOVERY_PREFIX,
@@ -7335,10 +7336,17 @@ class DockerService:
 
     async def _pods_with_closed_rental(self, names: list[str], default_extra: dict) -> set[str]:
         """The ``names`` whose rental the backend confirms closed, plus names that are not `pod_<uuid>` (the
-        backend names every pod it creates after the pod's uuid, so such a name is no newer create's pod).
+        backend names every pod it creates after the pod's uuid, so such a name is no newer create's pod) and
+        this validator's own rental probe pods, which the backend does not know.
         No backend client, no answer, an error or a timeout keeps the pod: a removal cannot be undone.
         At most MAX_UNLISTED_POD_LOOKUPS pods are asked about per sweep; the rest are kept unchecked."""
         lookups = skipped = 0
+        try:
+            recorded = await self.redis_service.hgetall(f"{RENTAL_PROBE_PODS_PREFIX}{default_extra['executor_uuid']}")
+            probe_pods = {pod.decode() if isinstance(pod, bytes) else pod for pod in recorded}
+        except Exception as exc:
+            probe_pods = set()
+            logger.warning(_m("Rental probe pods could not be read", extra=get_extra_info({**default_extra, "error_type": exc.__class__.__name__})))
 
         # one deadline for the whole sweep, so a long list never multiplies a stalled backend's wait on the create
         deadline = asyncio.get_running_loop().time() + _POD_RENTAL_ACTIVE_TIMEOUT_SECONDS
@@ -7349,6 +7357,8 @@ class DockerService:
             try:
                 UUID(pod_id)
             except ValueError:
+                return True
+            if pod_id in probe_pods:
                 return True
             # past the deadline no read starts: an expired timeout only cancels on the next loop turn, after the request began
             if self.backend_client is None or asyncio.get_running_loop().time() >= deadline:
