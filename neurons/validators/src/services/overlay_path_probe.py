@@ -26,11 +26,11 @@ from services.const import PROBE_CONTAINER_NAME
 from services.redis_service import RedisService, create_started_at_key
 from services.roce_link_probe import (
     PROBE_CONCURRENT_PAIRS,
-    PROBE_IMAGE,
     PROBE_MINIMUM_BUDGET_SECONDS,
     SPEC_KEY as ROCE_MEASUREMENTS_KEY,
     _connected,
     budget_left_for_probe,
+    probe_image_of,
     roce_fabric_host_of,
     rounds_to_measure,
 )
@@ -44,12 +44,14 @@ OVERLAY_PROBE_CONTAINER_NAME = f"{PROBE_CONTAINER_NAME}_overlay"
 # not fit the cycle.
 OVERLAY_PROBE_ROUNDS = 3
 DATAGRAMS = 5
-CONTAINER_LIFETIME_SECONDS = 15
+CLIENT_LIFETIME_SECONDS = 15
 COMMAND_TIMEOUT_SECONDS = 20
 # The longest a renter's create waits if the lock is never released.
 CREATE_LOCK_TTL_SECONDS = COMMAND_TIMEOUT_SECONDS + 15
 # A slow Redis must not delay the start past the lock's TTL, nor hold a cancelled sweep.
 REDIS_TIMEOUT_SECONDS = 5
+# The client starts after two Redis calls and one command: a server that ends before it makes a good pair look silent.
+SERVER_LIFETIME_SECONDS = COMMAND_TIMEOUT_SECONDS + 2 * REDIS_TIMEOUT_SECONDS + 5
 
 _ECHO_SERVER = f"""
 import socket
@@ -98,17 +100,20 @@ class OverlayPath(BaseModel):
     error: str
 
 
-ProbedPair = tuple[str, str, OverlayPath]  # the server's and the client's executor uuid
+class ProbedPair(BaseModel):
+    server_uuid: str
+    client_uuid: str
+    path: OverlayPath
 
 
-def _container_command(options: str, script: str, *arguments: str) -> str:
+def _container_command(probe_image: str, lifetime_seconds: int, options: str, script: str, *arguments: str) -> str:
     # `--pull never`: the RoCE probe has just used this image, and a pull here would eat the cycle.
     return shlex.join(
         [
             *("docker", "run", "--rm", *options.split(), "--pull", "never"),
             *("--name", OVERLAY_PROBE_CONTAINER_NAME),
             *("-p", f"{WIREGUARD_LISTEN_PORT}:{WIREGUARD_LISTEN_PORT}/udp"),
-            *("--entrypoint", "timeout", PROBE_IMAGE, str(CONTAINER_LIFETIME_SECONDS)),
+            *("--entrypoint", "timeout", probe_image, str(lifetime_seconds)),
             *("python3", "-c", script, *arguments),
         ]
     )
@@ -179,7 +184,11 @@ async def _probe_pair(
         if "busy" in (server_port, client_port):
             return path
         started = await _start(
-            server_ssh, server.executor_info.uuid, _container_command("-d", _ECHO_SERVER), redis_service, miner_hotkey
+            server_ssh,
+            server.executor_info.uuid,
+            _container_command(probe_image_of(server), SERVER_LIFETIME_SECONDS, "-d", _ECHO_SERVER),
+            redis_service,
+            miner_hotkey,
         )
         if started is None:
             return path
@@ -188,7 +197,7 @@ async def _probe_pair(
         completed = await _start(
             client_ssh,
             client.executor_info.uuid,
-            _container_command("", _ECHO_CLIENT, server_address),
+            _container_command(probe_image_of(client), CLIENT_LIFETIME_SECONDS, "", _ECHO_CLIENT, server_address),
             redis_service,
             miner_hotkey,
         )
@@ -231,22 +240,34 @@ async def _probe_and_log_pair(
     }
     try:
         path = await _probe_pair(server, client, server_host.roce_address, pkey, redis_service, miner_hotkey)
+        taken = False
+        if path.replies == 0 or "busy" in (path.server_overlay_port, path.client_overlay_port):
+            # A renter who came after the cycle began holds the port, and their create removes the echo server.
+            async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+                taken = await _taken_by_a_renter(
+                    redis_service, miner_hotkey, server.executor_info.uuid
+                ) or await _taken_by_a_renter(redis_service, miner_hotkey, client.executor_info.uuid)
     except Exception as error:
         logger.warning(_m("Overlay path probe failed", extra=get_extra_info({**pair_extra, "error": str(error)})))
         return
-    paths.append((server.executor_info.uuid, client.executor_info.uuid, path))
-    logger.info(_m("Overlay path probed", extra=get_extra_info({**pair_extra, **path.model_dump()})))
+    if not taken:
+        paths.append(
+            ProbedPair(server_uuid=server.executor_info.uuid, client_uuid=client.executor_info.uuid, path=path)
+        )
+    logger.info(
+        _m("Overlay path probed", extra=get_extra_info({**pair_extra, **path.model_dump(), "taken_by_a_renter": taken}))
+    )
 
 
 def _drop_links_without_an_overlay(results: list[JobResult], paths: list[ProbedPair]) -> list[str]:
     """No measured link for a pair without a reply, nor for any pair of a host whose overlay port is held or that got no
     reply from two peers and one from none. Returns those hosts. A probe that did not run changes nothing."""
-    silent_pairs = [{server, client} for server, client, path in paths if path.replies == 0]
-    answered = {host for server, client, path in paths if path.replies for host in (server, client)}
+    silent_pairs = [{pair.server_uuid, pair.client_uuid} for pair in paths if pair.path.replies == 0]
+    answered = {host for pair in paths if pair.path.replies for host in (pair.server_uuid, pair.client_uuid)}
     silent_peers = Counter(host for pair in silent_pairs for host in pair)
     cut_off = {host for host, peers in silent_peers.items() if peers > 1 and host not in answered}
-    cut_off |= {server for server, _, path in paths if path.server_overlay_port == "busy"}
-    cut_off |= {client for _, client, path in paths if path.client_overlay_port == "busy"}
+    cut_off |= {pair.server_uuid for pair in paths if pair.path.server_overlay_port == "busy"}
+    cut_off |= {pair.client_uuid for pair in paths if pair.path.client_overlay_port == "busy"}
     for result in results:
         for link in (result.spec or {}).get(ROCE_MEASUREMENTS_KEY) or []:
             pair = {result.executor_info.uuid, link.get("peer_executor_uuid")}

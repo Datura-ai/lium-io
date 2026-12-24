@@ -65,6 +65,13 @@ def test_every_pair_of_a_segment_is_scheduled_once_and_no_host_twice_in_one_roun
     assert len(rounds) == 11
 
 
+def test_a_host_with_several_rails_is_dialled_at_the_address_a_rent_dials():
+    host = roce_host("a", "10.0.1.9")
+    host.spec["infiniband_ports"] += roce_host("a", "10.0.1.10").spec["infiniband_ports"]
+
+    assert roce_link_probe.roce_fabric_host_of(host).roce_address == "10.0.1.10"  # the lowest as text
+
+
 def test_a_small_segment_is_in_the_first_round_next_to_a_large_one():
     rounds = roce_link_probe.rounds_to_measure(twelve_host_segment_and_a_two_host_segment())
 
@@ -141,8 +148,8 @@ async def test_no_more_pairs_run_at_once_than_the_limit(monkeypatch):
 @pytest.mark.parametrize(
     ("command", "queue_pairs", "address"),
     [
-        (roce_link_probe._server_command(4), "4", ""),
-        (roce_link_probe._client_command("192.0.2.2", 1), "1", " 192.0.2.2"),
+        (roce_link_probe._server_command("probe-image", 4), "4", ""),
+        (roce_link_probe._client_command("probe-image", "192.0.2.2", 1), "1", " 192.0.2.2"),
     ],
     ids=["server", "client"],
 )
@@ -234,13 +241,46 @@ def test_a_new_server_waits_until_docker_has_removed_the_ended_one(tmp_path):
     docker.chmod(0o700)
 
     subprocess.run(
-        ["sh", "-c", roce_link_probe._server_command(1)],
+        ["sh", "-c", roce_link_probe._server_command("probe-image", 1)],
         cwd=tmp_path,
         env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
         check=True,
     )
 
     assert (tmp_path / "calls").read_text().split() == ["rm", "inspect", "inspect", "inspect", "run"]
+
+
+@pytest.mark.parametrize(
+    ("server_arch", "client_arch"),
+    [("aarch64", "aarch64"), ("x86_64", "x86_64"), (None, None), ("aarch64", "x86_64"), ("x86_64", "aarch64")],
+)
+def test_each_side_runs_the_probe_built_for_its_cpu(monkeypatch, server_arch, client_arch):
+    # prod 21-23 Dec 2026: all 785 runs on GB10 failed with "no matching manifest for linux/arm64/v8"
+    server, client = roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2")
+    server.spec["machine_arch"], client.spec["machine_arch"] = server_arch, client_arch
+    commands: list[str] = []
+
+    class RecordingSSH:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def run(self, command, check, timeout):
+            commands.append(command)
+            return SimpleNamespace(stdout="", stderr="", exit_status=0)
+
+    monkeypatch.setattr(roce_link_probe, "_connected", lambda info, pkey: RecordingSSH())
+    monkeypatch.setattr(roce_link_probe.asyncssh, "import_private_key", lambda key: None)
+
+    asyncio.run(roce_link_probe._measure_pair(server, client, "key", {}))
+
+    runs = [command for command in commands if "docker run" in command]
+    assert len(runs) == 4  # four queue pairs, then one
+    for command, arch in zip(runs, (server_arch, client_arch) * 2):
+        tag = "0.0.2-arm64" if arch == "aarch64" else "0.0.1"
+        assert f" daturaai/lium-rdma-probe:{tag} " in command
 
 
 def test_a_pair_both_hosts_already_carry_is_not_measured_again():

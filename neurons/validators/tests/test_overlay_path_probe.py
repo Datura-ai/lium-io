@@ -103,6 +103,20 @@ def test_both_containers_publish_the_overlay_port_and_end_by_themselves(monkeypa
         assert "--entrypoint timeout" in run and "-p 51820:51820/udp" in run
 
 
+def test_an_arm_pair_runs_the_image_the_link_probe_pulled_there(monkeypatch):
+    hosts = {uuid: roce_host(uuid, address) for uuid, address in (("a", "10.0.1.1"), ("b", "10.0.1.2"))}
+    connections = {"a": FakeSSH(), "b": FakeSSH(client_output="replies=5\n")}
+    for host in hosts.values():
+        host.spec["machine_arch"] = "aarch64"
+    monkeypatch.setattr(overlay_path_probe, "_connected", lambda info, pkey: connections[info.uuid])
+
+    asyncio.run(overlay_path_probe._probe_pair(hosts["a"], hosts["b"], "10.0.1.1", None, FakeRedis(), "miner"))
+
+    for ssh in connections.values():
+        [run] = [command for command in ssh.commands if " run --rm " in command]
+        assert " daturaai/lium-rdma-probe:0.0.2-arm64 " in run
+
+
 def _container_starts(ssh: FakeSSH) -> int:
     return sum(" run --rm " in command for command in ssh.commands)
 
@@ -269,7 +283,7 @@ def _measured(hosts: list, gigabits_per_second: float | None) -> list:
     return hosts
 
 
-async def _swept(monkeypatch, hosts: list, path_of=None) -> list[str]:
+async def _swept(monkeypatch, hosts: list, path_of=None, redis: FakeRedis | None = None) -> list[str]:
     """The hosts of every probed pair; `path_of(server, client)` is what the pair shows, by default no answer at all."""
     probed: list[str] = []
 
@@ -282,7 +296,7 @@ async def _swept(monkeypatch, hosts: list, path_of=None) -> list[str]:
 
     monkeypatch.setattr(overlay_path_probe, "_probe_pair", probe)
     monkeypatch.setattr(overlay_path_probe.asyncssh, "import_private_key", lambda key: None)
-    await overlay_path_probe.probe_and_log(hosts, "key", {}, time.monotonic(), FakeRedis(), "miner")
+    await overlay_path_probe.probe_and_log(hosts, "key", {}, time.monotonic(), redis or FakeRedis(), "miner")
     return sorted(probed)
 
 
@@ -328,6 +342,27 @@ async def test_a_host_without_an_overlay_loses_every_link_and_its_peers_keep_the
 
     names = [host.executor_info.uuid for host in hosts if host.executor_info.uuid != "h2"]
     assert _measured_pairs(hosts) == {f"{a}-{b}" for a in names for b in names if a < b}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken_by", ["renting", "just_rented"])
+@pytest.mark.parametrize("path", [{"replies": 0}, {"replies": None, "server_overlay_port": "busy"}])
+async def test_a_host_a_renter_took_during_the_cycle_costs_no_link(monkeypatch, taken_by, path):
+    hosts = _segment(2)
+
+    await _swept(monkeypatch, hosts, lambda *_: path, FakeRedis(**{taken_by: "h0"}))
+
+    assert _measured_pairs(hosts) == {"h0-h1"}
+
+
+def test_the_echo_server_outlives_the_slowest_client_start(monkeypatch):
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+
+    _probe(monkeypatch, server, client)
+
+    [run] = [command for command in server.commands if " run --rm -d " in command]
+    lifetime = int(run.split("--entrypoint timeout ")[1].split()[1])
+    assert lifetime > overlay_path_probe.COMMAND_TIMEOUT_SECONDS + 2 * overlay_path_probe.REDIS_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio

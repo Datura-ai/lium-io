@@ -43,6 +43,8 @@ from services.task.models import JobResult
 logger = logging.getLogger(__name__)
 
 PROBE_IMAGE = "daturaai/lium-rdma-probe:0.0.1"
+# ARM hosts (GB10): a tag of its own, the x86 one has no ARM build.
+PROBE_IMAGE_ARM64 = "daturaai/lium-rdma-probe:0.0.2-arm64"
 # Both sides open this for the out-of-band handshake; the data path is card to card and never
 # touches it. Well above the ephemeral range so it cannot collide with a renter's published port.
 PROBE_HANDSHAKE_PORT = 18515
@@ -162,7 +164,8 @@ def roce_fabric_host_of(result: JobResult) -> RoceFabricHost | None:
     }
     if len(segments) != 1:
         return None
-    return RoceFabricHost(roce_address=str(addresses[0]), segment=segments.pop())
+    # The lowest as text: a cluster rent dials that one, so both probes test the address a renter gets.
+    return RoceFabricHost(roce_address=min(str(address) for address in addresses), segment=segments.pop())
 
 
 def rounds_to_measure(results: list[JobResult]) -> list[list[tuple[JobResult, JobResult]]]:
@@ -284,7 +287,11 @@ def attach_measurement(
     result.spec[spec_key] = kept + [measurement.model_dump(mode="json")]
 
 
-# The entrypoint of image 0.0.1 takes no queue pair count, so this script picks the rail and GID the same way.
+def probe_image_of(host: JobResult) -> str:
+    return PROBE_IMAGE_ARM64 if (host.spec or {}).get("machine_arch") == "aarch64" else PROBE_IMAGE
+
+
+# The images' own entrypoint takes no queue pair count, so this script picks the rail and GID the same way.
 # $1 is the queue pair count. The rest is the server address on the client and empty on the server.
 _BANDWIDTH_SCRIPT = f"""
 set -euo pipefail
@@ -303,7 +310,7 @@ exec ib_write_bw -d "${{rail%%:*}}" -i "${{rail##*:}}" -x "$gid_index" -p {PROBE
 """
 
 
-def _server_command(queue_pairs: int) -> str:
+def _server_command(probe_image: str, queue_pairs: int) -> str:
     # `timeout` in front of the probe, because the server waits for a client forever and the
     # cleanup below can be cancelled with the sweep. A container that outlives its measurement
     # holds a card a renter is about to take, so it ends itself even if nobody comes back for it.
@@ -312,27 +319,32 @@ def _server_command(queue_pairs: int) -> str:
         # A server that has just ended is removed by Docker itself, and its name is taken until then.
         f"for _ in $(seq 25); do docker inspect {PROBE_CONTAINER_NAME} >/dev/null 2>&1 || break; sleep 0.2; done; "
         f"docker run --rm -d --name {PROBE_CONTAINER_NAME} --network host --device /dev/infiniband "
-        f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {PROBE_IMAGE} {PROBE_TIMEOUT_SECONDS} "
+        f"{RDMA_DOCKER_FLAGS} --entrypoint timeout {probe_image} {PROBE_TIMEOUT_SECONDS} "
         f"bash -c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {queue_pairs}"
     )
 
 
-def _client_command(server_roce_address: str, queue_pairs: int) -> str:
+def _client_command(probe_image: str, server_roce_address: str, queue_pairs: int) -> str:
     return (
         f"docker run --rm --network host --device /dev/infiniband {RDMA_DOCKER_FLAGS} "
-        f"--entrypoint bash {PROBE_IMAGE} "
+        f"--entrypoint bash {probe_image} "
         f"-c {shlex.quote(_BANDWIDTH_SCRIPT)} probe {queue_pairs} {shlex.quote(server_roce_address)}"
     )
 
 
-async def _measured_with_one_queue_pair(
-    server_ssh: asyncssh.SSHClientConnection, client_ssh: asyncssh.SSHClientConnection, server_roce_address: str
+async def _run_pair(
+    server_ssh: asyncssh.SSHClientConnection,
+    client_ssh: asyncssh.SSHClientConnection,
+    server: JobResult,
+    client: JobResult,
+    server_roce_address: str,
+    queue_pairs: int,
 ) -> asyncssh.SSHCompletedProcess:
-    # The first server ended with its client.
-    await server_ssh.run(_server_command(FALLBACK_QUEUE_PAIRS), check=False, timeout=PROBE_TIMEOUT_SECONDS)
-    return await client_ssh.run(
-        _client_command(server_roce_address, FALLBACK_QUEUE_PAIRS), check=False, timeout=PROBE_TIMEOUT_SECONDS
-    )
+    """One run needs a server of its own: a server ends with its client."""
+    server_command = _server_command(probe_image_of(server), queue_pairs)
+    client_command = _client_command(probe_image_of(client), server_roce_address, queue_pairs)
+    await server_ssh.run(server_command, check=False, timeout=PROBE_TIMEOUT_SECONDS)
+    return await client_ssh.run(client_command, check=False, timeout=PROBE_TIMEOUT_SECONDS)
 
 
 async def _measure_pair(
@@ -357,13 +369,10 @@ async def _measure_pair(
     }
     pkey = asyncssh.import_private_key(decrypted_private_key)
     async with _connected(server.executor_info, pkey) as server_ssh:
-        await server_ssh.run(_server_command(PROBE_QUEUE_PAIRS), check=False, timeout=PROBE_TIMEOUT_SECONDS)
         try:
             async with _connected(client.executor_info, pkey) as client_ssh:
-                completed = await client_ssh.run(
-                    _client_command(server_host.roce_address, PROBE_QUEUE_PAIRS),
-                    check=False,
-                    timeout=PROBE_TIMEOUT_SECONDS,
+                completed = await _run_pair(
+                    server_ssh, client_ssh, server, client, server_host.roce_address, PROBE_QUEUE_PAIRS
                 )
                 if measured_gigabits_per_second(str(completed.stdout or "")) is None and not link_carried_nothing(
                     str(completed.stderr or "")
@@ -374,8 +383,8 @@ async def _measure_pair(
                             extra=get_extra_info({**pair_log_extra, "stderr": str(completed.stderr or "")[:500]}),
                         ),
                     )
-                    completed = await _measured_with_one_queue_pair(
-                        server_ssh, client_ssh, server_host.roce_address
+                    completed = await _run_pair(
+                        server_ssh, client_ssh, server, client, server_host.roce_address, FALLBACK_QUEUE_PAIRS
                     )
         finally:
             # The server holds a card until it is stopped, and a probe must never outlive its own
