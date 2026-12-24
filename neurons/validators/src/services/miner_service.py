@@ -686,7 +686,7 @@ class MinerService:
                 await probe_and_log_overlay_path(
                     results, decrypted_key, default_extra, job_started_at, self.redis_service, payload.miner_hotkey
                 )
-                # DAH-6266: log only, what the nodes behind one uplink download at the same time.
+                # DAH-6266: log only.
                 await probe_and_log_shared_uplink(
                     results, decrypted_key, default_extra, job_started_at, self.redis_service, payload.miner_hotkey
                 )

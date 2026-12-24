@@ -1,10 +1,4 @@
-"""DAH-6266: what do the nodes behind one uplink download when they all download at once? Log only.
-
-The speed tests read one node at a time, so nodes that share an uplink each pass the floor alone (103-370 Mbps)
-and got about 40 Mbps each when a filler started on all of them. At the end of a miner's cycle job, while the key is
-still installed, this starts the same download on every unrented node behind one /24 at the same moment.
-Nothing is written into the specs or read by a score.
-"""
+"""Log the download speed of a miner's nodes that share an uplink. No score reads it (DAH-6266)."""
 
 from __future__ import annotations
 
@@ -31,12 +25,9 @@ logger = logging.getLogger(__name__)
 
 INTERVAL_SECONDS = 24 * 3600
 CONCURRENT_UPLINKS = 8
-# Several streams, so that one slow TCP flow is not taken for a slow node. A node stops at 512 MiB, about 350 Mbps
-# over the window: well above the floor, and the most one measurement costs a provider's traffic.
 STREAMS = 4
 STREAM_CAP_BYTES = 128 * 1024 * 1024
 DOWNLOAD_SECONDS = 12
-# Connect, and start the container; a node that needs longer is left out and the others start without it.
 READY_TIMEOUT_SECONDS = 30
 NODE_TIMEOUT_SECONDS = READY_TIMEOUT_SECONDS + DOWNLOAD_SECONDS + 10
 # sshd answers a channel close once the container has ended; a dead node never answers
@@ -46,8 +37,7 @@ READY = "lium_uplink_ready"
 MARKER = "lium_uplink"
 _ERROR_CHARS = 200
 
-# busybox sh. The container waits on stdin, so the start does not depend on the node's clock; a lost SSH session
-# closes stdin and ends it.
+# busybox sh; a lost SSH session closes stdin, which ends the wait in `read`
 _SCRIPT = (
     "up() { cut -d' ' -f1 /proc/uptime; }; "
     f"echo {READY}; read go || exit 0; s=$(up); "
@@ -62,7 +52,6 @@ _SCRIPT = (
 @dataclass(frozen=True)
 class NodeDownload:
     executor_uuid: str
-    # the VerifyX average, read while the node downloads on its own schedule
     alone_mbps: float | None
     # None: not measured, `error` says why
     together_mbps: float | None
@@ -77,7 +66,6 @@ def uplink_of(address: str) -> str:
 
 
 def shared_uplinks(results: list[JobResult]) -> dict[str, list[JobResult]]:
-    """The unrented nodes of each uplink that has at least two, the largest group first."""
     groups: dict[str, dict[tuple[str, int], JobResult]] = defaultdict(dict)
     for result in results:
         node = result.executor_info
@@ -174,7 +162,6 @@ async def _measure_every_due_uplink(
 
     async def measure(uplink: str, nodes: list[JobResult]) -> None:
         async with limit:
-            # an uplink that does not fit into this cycle stays due for the next one
             if deadline - time.monotonic() < UPLINK_SECONDS:
                 return
             if not await redis_service.set(
@@ -226,7 +213,7 @@ async def probe_and_log(
     redis_service: RedisService,
     miner_hotkey: str,
 ) -> None:
-    """Measure the due uplinks in the time the link sweeps left. An error never reaches the miner's job."""
+    """An error never reaches the miner's job."""
     try:
         budget_seconds = budget_left_for_probe(job_started_at)
         if budget_seconds < UPLINK_SECONDS or not shared_uplinks(results):
