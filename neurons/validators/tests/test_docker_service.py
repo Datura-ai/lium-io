@@ -23,7 +23,7 @@ import pytest
 import pytest_asyncio
 from tenacity import Future, RetryError
 
-from core.docker_utils import DockerCommand
+from core.docker_utils import DockerCommand, df_command
 import services.docker_service as docker_service_module
 from ssh_channel_double import create_process_answering_through
 from services.attestation_service import AttestationError
@@ -32,6 +32,7 @@ from services.image_flatten import (
     IMAGE_VOLUME_PATH_RENTER_SENTENCE,
     ImageFlattenNoDisk,
     ImageFlattenRefused,
+    containerd_config_command,
 )
 import services.image_flatten as image_flatten_module
 from services.container_cleanup import FREE_DISK_UNDER_DOCKER_ROOT
@@ -61,6 +62,7 @@ from services.docker_service import (
 )
 from services.rental_docker_sdk import (
     ContainerExecResult,
+    ContainerImage,
     ContainerNameTakenOnRetry,
     ContainerRunSpec,
     ContainerStateSnapshot,
@@ -333,8 +335,8 @@ class _FakeRentalDockerClient:
     async def container_image_id(self, *, container: str) -> str:
         return "sha256:pod-image"
 
-    async def container_image(self, *, container: str) -> tuple[str, str]:
-        return "sha256:pod-image", self.image_name
+    async def container_image(self, *, container: str) -> ContainerImage:
+        return ContainerImage(image_id="sha256:pod-image", image_name=self.image_name)
 
     async def remove_image_if_untagged(self, *, image_id: str) -> bool:
         self.removed_pod_images += 1
@@ -1892,29 +1894,51 @@ async def test_delete_container_image_removal_failure_still_deleted(
     )
 
 
+DIGEST_IMAGE = "ghcr.io/org/app@sha256:abc"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("image_name", "free_gb", "removed"),
+    ("image_name", "docker_disk", "containerd_config", "containerd_disk", "removed"),
     [
-        ("ghcr.io/org/app@sha256:abc", 101, 0),
-        ("ghcr.io/org/app@sha256:abc", 99, 1),
-        ("ghcr.io/org/app@sha256:abc", None, 1),  # the disk cannot be read
-        ("daturaai/pytorch:latest", 101, 1),
+        # a disk is (free GB, used %); no containerd config: the images are on Docker's own disk
+        (DIGEST_IMAGE, (101, 90), None, None, 0),
+        (DIGEST_IMAGE, (99, 50), None, None, 1),
+        (DIGEST_IMAGE, (900, 91), None, None, 1),
+        (DIGEST_IMAGE, None, None, None, 1),  # the disk cannot be read
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (101, 90), 0),
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (99, 50), 1),
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 91), 1),
+        (DIGEST_IMAGE, (900, 50), 'imports = ["/etc/containerd/conf.d/*.toml"]', None, 1),  # its root is unknown
+        ("daturaai/pytorch:latest", (900, 50), None, None, 1),
     ],
 )
 async def test_delete_container_keeps_a_digest_image_only_while_the_disk_has_room(
-    docker_service, monkeypatch, image_name, free_gb, removed
+    docker_service, monkeypatch, image_name, docker_disk, containerd_config, containerd_disk, removed
 ):
     client = docker_service.rental_docker_client_factory.client
     client.image_name = image_name
     volumes_gone_at_df = []
 
     async def run(command, *args, **kwargs):
-        if command != FREE_DISK_UNDER_DOCKER_ROOT:
+        if command == "/usr/bin/docker info --format '{{json .DriverStatus}}'":
+            store = "io.containerd.snapshotter.v1" if containerd_config else "extfs"
+            return _make_ssh_command_result(stdout=f'[["driver-type","{store}"]]')
+        if command == containerd_config_command():
+            return _make_ssh_command_result(stdout=containerd_config)
+        if command == FREE_DISK_UNDER_DOCKER_ROOT:
+            volumes_gone_at_df.append(len(client.removed_volumes))
+            disk = docker_disk
+        elif command == df_command("/data/containerd"):
+            disk = containerd_disk
+        else:
             return _make_ssh_command_result()
-        volumes_gone_at_df.append(len(client.removed_volumes))
-        df = f"Filesystem 1B-blocks Used Available Capacity Mounted\n/dev/sda 1 1 {(free_gb or 0) * 1024**3} 1% /hostfs"
-        return _make_ssh_command_result(stdout=df if free_gb else "")
+        if disk is None:
+            return _make_ssh_command_result()
+        free, used = disk[0] * 1024**3, disk[1] * 10**11
+        return _make_ssh_command_result(
+            stdout=f"Filesystem 1B-blocks Used Available Capacity Mounted\n/dev/sda {10**13} {used} {free} 1% /hostfs"
+        )
 
     monkeypatch.setattr(
         "services.docker_service.asyncssh.connect",

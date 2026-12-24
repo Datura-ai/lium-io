@@ -121,6 +121,7 @@ from services.const import (
     FILLER_CONTAINER_PREFIX,
     GPU_WEDGE_SWEEP_SETTLE_SECONDS,
     MAX_POD_PORT_MAPPINGS,
+    MAX_DISK_UTILIZATION_PERCENT,
     MIN_POD_PORT_COUNT,
     POD_CONTAINER_PREFIX,
     POD_PORTS_PENDING_TTL_SECONDS,
@@ -200,6 +201,7 @@ from services.image_flatten import (
     flatten_image_on_host,
     flatten_lease_release_command,
     flatten_sized_mark_command,
+    read_containerd_root,
     wait_for_node_flatten,
 )
 from services.loopback_plugin_setup import (
@@ -1095,11 +1097,21 @@ def _parse_remove_and_list_containers(stdout: str) -> RemoveAndListContainersOut
     )
 
 
-async def _docker_disk_is_low(ssh_client: asyncssh.SSHClientConnection) -> bool:
-    """Docker's disk has less free than the rental listing asks for; a disk that cannot be read counts as low."""
+async def _image_disk_is_low(ssh_client: asyncssh.SSHClientConnection) -> bool:
+    """A disk Docker keeps images on has less free than the rental listing asks for, or is fuller than the idle
+    node's disk check allows; a disk that cannot be read counts as low."""
+    run = partial(ssh_client.run, check=True, timeout=30)
     try:
-        result = await ssh_client.run(FREE_DISK_UNDER_DOCKER_ROOT, timeout=30)
-        return parse_df_available_bytes(result.stdout or "") < DPHN_CACHE_LISTING_FLOOR_GB * 1024**3
+        disks = [await run(FREE_DISK_UNDER_DOCKER_ROOT)]
+        if "io.containerd.snapshotter" in (await run("/usr/bin/docker info --format '{{json .DriverStatus}}'")).stdout:
+            # the containerd image store keeps images under containerd's root, which can be another disk
+            disks.append(await run(df_command(shlex.quote(await read_containerd_root(ssh_client)))))
+        for disk in disks:
+            free = parse_df_available_bytes(disk.stdout)
+            total, used = (int(column) for column in disk.stdout.strip().splitlines()[1].split()[1:3])
+            if free < DPHN_CACHE_LISTING_FLOOR_GB * 1024**3 or used * 100 > MAX_DISK_UTILIZATION_PERCENT * total:
+                return True
+        return False
     except Exception:
         return True
 
@@ -17943,7 +17955,7 @@ class DockerService:
                 # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
                 # An image rented by digest never has a tag: it stays for the next pod while the disk has room, read
                 # after the volumes are gone. The node's own prune runs only while no pod is on it.
-                if image_id and ("@" not in image_name or await _docker_disk_is_low(ssh_client)):
+                if image_id and ("@" not in image_name or await _image_disk_is_low(ssh_client)):
                     with _best_effort_delete_step(log, "remove_untagged_pod_image"):
                         await run_logged_rental_docker_sdk_operation(
                             operation="remove_untagged_image",

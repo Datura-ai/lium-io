@@ -471,6 +471,17 @@ def containerd_root(config: str | None) -> str | None:
     return root
 
 
+async def read_containerd_root(ssh_client: asyncssh.SSHClientConnection) -> str:
+    """containerd's root on a node whose Docker uses the containerd image store; raises when it cannot be told."""
+    read = await ssh_client.run(containerd_config_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
+    if read.exit_status not in (0, _CONTAINERD_NO_CONFIG_EXIT):
+        raise RuntimeError(f"containerd config unreadable (exit {read.exit_status})")
+    root = containerd_root(str(read.stdout) if read.exit_status == 0 else None)
+    if root is None:
+        raise RuntimeError("containerd root not determinable from its config")
+    return root
+
+
 def containerd_daemons_command() -> str:
     """Prints the arguments of every process named containerd on the node, one process per line."""
     each = 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue; ' \
