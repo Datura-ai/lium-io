@@ -192,6 +192,9 @@ RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 3090"] = 0.13
 #
 # RTX PRO 5000 = 5 single cards (DAH-7567) and 4 full chassis (Rustam, 15 Dec 2026): idle pay follows renter demand.
 #
+# GTX 1660 SUPER and GTX 1660 Ti = 10 single cards and 2 full chassis (Rustam, 24 Dec 2026): idle pay follows
+# renter demand.
+#
 # GB300 and GB200 = 1 single card and 1 full chassis (Rustam, 7 Dec 2026): see their idle rate above.
 #
 # The 1× cap also dilutes the free GPUs of partially rented split 8× nodes: their free
@@ -270,8 +273,8 @@ MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
     "RTX 2070 SUPER": {1: 10, 8: 64},
     "RTX 2060 SUPER": {1: 10, 8: 64},
     "RTX 2060": {1: 10, 8: 64},
-    "GTX 1660 Ti": {1: 10, 8: 64},
-    "GTX 1660 SUPER": {1: 10, 8: 64},
+    "GTX 1660 Ti": {1: 10, 8: 16},
+    "GTX 1660 SUPER": {1: 10, 8: 16},
     "GTX 1660": {1: 10, 8: 64},
     "Tesla P100": {1: 10, 8: 64},
     "Tesla P40": {1: 10, 8: 64},

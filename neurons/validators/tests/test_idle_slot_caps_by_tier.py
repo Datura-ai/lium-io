@@ -328,6 +328,13 @@ def test_ten_idle_gb10_nodes_share_the_pay_of_five():
         assert miner_jobs[0].effective_rate == pytest.approx(0.10)
 
 
+@pytest.mark.parametrize("base_model", ["GTX 1660 SUPER", "GTX 1660 Ti"])
+def test_gtx_1660_super_and_ti_idle_caps_are_ten_single_cards_and_two_chassis(base_model: str):
+    """The 8-card bucket pays two full chassis (Rustam, 24 Dec 2026); the single-card bucket keeps the default."""
+    assert MAX_UNRENTED_GPUS_BY_TYPE[base_model] == {1: 10, 8: 16}
+    assert IncentiveConfig().max_unrented_gpus[base_model] == {1: 10, 8: 16}
+
+
 @pytest.mark.parametrize("base_model", ["H100", "RTX PRO 6000"])
 def test_h100_and_rtx_pro_6000_idle_caps_are_halved(base_model: str):
     """Five single cards and four full 8-card chassis (Rustam, 7 Dec 2026)."""
