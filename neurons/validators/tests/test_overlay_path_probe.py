@@ -118,6 +118,16 @@ def test_a_held_overlay_port_is_left_alone(monkeypatch, busy_side):
     assert _container_starts(server) == _container_starts(client) == 0
 
 
+def test_our_own_container_of_a_failed_round_does_not_hold_the_port(monkeypatch):
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+
+    _probe(monkeypatch, server, client)
+
+    for ssh in (server, client):
+        first = ssh.commands[0]
+        assert first.index(overlay_path_probe.REMOVE_CONTAINER_AND_WAIT) < first.index("/proc/1/net/udp")
+
+
 @pytest.mark.parametrize("taken_by", ["renting", "just_rented", "locked"])
 @pytest.mark.parametrize("host, server_starts", [("a", 0), ("b", 1)])
 def test_no_container_starts_on_a_host_that_a_renter_took(monkeypatch, taken_by, host, server_starts):

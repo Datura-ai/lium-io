@@ -120,7 +120,9 @@ def replies_of(client_output: str) -> int | None:
 
 
 async def _overlay_port_state(ssh: asyncssh.SSHClientConnection) -> str:
-    completed = await ssh.run(_OVERLAY_PORT_STATE, check=False, timeout=COMMAND_TIMEOUT_SECONDS)
+    # A round that raised can leave our own container on the port: not the host's fault.
+    command = f"{REMOVE_CONTAINER_AND_WAIT}; {_OVERLAY_PORT_STATE}"
+    completed = await ssh.run(command, check=False, timeout=COMMAND_TIMEOUT_SECONDS)
     return str(completed.stdout or "").strip() or "unknown"
 
 
