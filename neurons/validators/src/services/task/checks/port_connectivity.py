@@ -176,7 +176,9 @@ class PortsMeasurement(Measurement):
             or state.host_runtime_fault
             or state.external_probe_blocked
             or state.port_probe_connection_lost
+            or not state.sysbox_runtime
             or state.sysbox_daemon_down
+            or scrape_measured_sysbox_down(state.specs)
             or "port_verify_first_miss" in state.specs
         ):
             return None

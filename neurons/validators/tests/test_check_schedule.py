@@ -27,7 +27,7 @@ from neurons.validators.src.services.task.checks.port_count import PortCountChec
 from neurons.validators.src.services.task.checks.verifyx import VerifyXCheck
 from neurons.validators.src.services.task.invalidation import InvalidationReason
 from neurons.validators.src.services.task.messages import CheckScheduleMessages
-from neurons.validators.src.services.task.pipeline import ParallelStage, Pipeline
+from neurons.validators.src.services.task.pipeline import Context, ParallelStage, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from core.config import settings
@@ -54,10 +54,10 @@ def idle_context(services):
     return ctx.model_copy(update={"state": state})
 
 
-def port_context(count=MIN_PORT_COUNT):
+def port_context(count: int = MIN_PORT_COUNT) -> Context:
     ctx = idle_context(services=build_services(
         redis=DummyRedis(), backend=DummyBackendService(),
-        connectivity=DummyConnectivityService(success=True, verified_port_count=count),
+        connectivity=DummyConnectivityService(success=True, verified_port_count=count, sysbox_runtime=True),
     ))
     # declares the ports the dummy probe answers on (8000 up) and the pod and filler ports below
     return ctx.model_copy(update={"executor": ctx.executor.model_copy(update={"port_range": "8000-40099"})})
@@ -664,21 +664,73 @@ async def test_ports_run_live_while_the_scrape_sees_sysbox_down(context, caplog)
     await run_check_in_new_cycle(runner, PortConnectivityCheck(), sysbox_down)
 
     assert decisions(caplog)[-1]["reason"] == InvalidationReason.SYSBOX_DOWN
+    assert not runner.store.snapshots
 
 
-def first_pass_of(ctx):
+def first_pass_of(ctx: Context) -> Context:
     return ctx.model_copy(update={"config": replace(ctx.config, first_pass=True)})
 
 
 @pytest.mark.asyncio
-async def test_first_pass_runs_live_and_drops_the_measurement_an_earlier_cycle_saved(monkeypatch):
+async def test_express_publishes_the_measurement_an_earlier_cycle_saved(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
     store = SnapshotStore()
     ctx = port_context()
     await run_pipeline(ports(store), ctx)
+    saved_by_the_wave = stored_snapshot(store)
     ctx.services.connectivity.called_with = None
 
-    await run_pipeline(ports(store), first_pass_of(ctx))
+    passed, _, final = await run_pipeline(ports(store), first_pass_of(ctx))
 
-    assert ctx.services.connectivity.called_with is not None
-    assert store.snapshots == {}
+    assert passed
+    assert ctx.services.connectivity.called_with is None
+    assert final.port_count == MIN_PORT_COUNT
+    assert stored_snapshot(store) == saved_by_the_wave
+
+
+@pytest.mark.asyncio
+async def test_the_wave_publishes_the_measurement_express_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), first_pass_of(ctx))
+    ctx.services.connectivity.called_with = None
+
+    passed, _, _ = await run_pipeline(ports(store), ctx)
+
+    assert passed
+    assert ctx.services.connectivity.called_with is None
+
+
+@pytest.mark.asyncio
+async def test_first_pass_gpu_measurement_is_not_saved() -> None:
+    store = SnapshotStore()
+    ctx = first_pass_of(capability_context(gpu_count=1))
+
+    gpu_check = await CheckRunner(store).run(CapabilityCheck(), ctx)
+
+    assert gpu_check.passed
+    assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_first_pass_verifyx_measurement_is_not_saved() -> None:
+    store = SnapshotStore()
+    ctx = first_pass_of(verifyx_context_with_saved_speed())
+
+    network_check = await CheckRunner(store).run(VerifyXCheck(), ctx)
+
+    assert network_check.passed
+    assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_verified_ports_are_not_saved_when_sysbox_is_unavailable() -> None:
+    store = SnapshotStore()
+    ctx = port_context()
+    ctx.services.connectivity.sysbox_runtime = False
+
+    port_check = await CheckRunner(store).run(PortConnectivityCheck(), ctx)
+
+    assert port_check.passed
+    assert not store.snapshots
