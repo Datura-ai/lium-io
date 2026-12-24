@@ -27,6 +27,7 @@ from neurons.validators.src.services.task.checks import post_rental_gpu_recheck 
 from neurons.validators.src.services.task.checks.capability import judge_gpu_model
 from neurons.validators.src.services.task.checks.gpu_memory_health import GpuMemoryHealthCheck
 from neurons.validators.src.services.task.checks.gpu_model_truth import work_proof_failed
+from neurons.validators.src.services.task.messages import GpuFaultProbeMessages as Probe
 from neurons.validators.src.services.task.messages import PostRentalGpuRecheckMessages as Msg
 from neurons.validators.src.services.task.pipeline import ParallelStage
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
@@ -45,6 +46,7 @@ LOAD_DONE = {"load_seconds": module.GPU_LOSS_LOAD_SECONDS}
 @pytest.fixture(autouse=True)
 def _enforced(monkeypatch):
     monkeypatch.setattr(module.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    monkeypatch.setattr(module.settings, "GPU_LOSS_LOAD_ENFORCE_ENABLED", True)
 
 
 class FakeValidation:
@@ -608,6 +610,32 @@ async def test_a_node_back_from_a_gpu_loss_lists_only_after_the_whole_load(conte
     assert [r.passed for r in results] == [False, False, False, True]
     assert results[0].event.reason_code == "GPU_LOST"
     assert results[0].event.what_we_saw["load_test"] == "passed 8 of 30 minutes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load", ["ok", "fault"])
+async def test_with_the_load_not_enforced_the_node_lists_at_once_and_the_load_is_only_logged(
+    context_factory, monkeypatch, load
+):
+    monkeypatch.setattr(module.settings, "GPU_LOSS_LOAD_ENFORCE_ENABLED", False)
+
+    class Runner(FakeRunner):
+        async def run(self, cmd, **kwargs):
+            self.stdout = _loaded(load if "--heat-seconds" in cmd else "ok")
+            return await super().run(cmd, **kwargs)
+
+    runner = Runner()
+    ctx = _idle_ctx(context_factory, runner, FakeValidation(_all_cards("", "")), marker=LOSS_MARKER)
+
+    with patch.object(module, "task_seconds_left", return_value=755.0):  # room for 500 s of load
+        result = await PostRentalGpuRecheckCheck().run(ctx)
+
+    assert result.passed and result.event.reason_code == Msg.PASSED.reason and not result.extra_events
+    assert KEY not in ctx.services.redis.store
+    assert ["--heat-seconds 500" in call["cmd"] for call in runner.calls] == [False, True]
+    measured = result.event.what_we_saw["load_measured"]
+    assert measured["seconds"] == 500
+    assert measured["reason"] == (Probe.PROBE_OK if load == "ok" else Probe.PROBE_FAILED).reason
 
 
 @pytest.mark.asyncio

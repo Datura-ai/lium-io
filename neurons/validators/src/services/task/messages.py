@@ -597,7 +597,7 @@ class GpuLossHoldMessages:
         reason="GPU_LOST_CLEAN_AGAIN",
         severity="info",
         category="env",
-        impact="Proceed; the node is listed once every card has passed 30 minutes of load",
+        impact="Proceed; the node is listed if every card passes the load test in this check",
     )
     PENDING = MessageTemplate(
         event="A GPU may have dropped out; judged again next cycle",
@@ -654,7 +654,7 @@ class PostRentalGpuRecheckMessages:
         reason="GPU_LOST",
         severity="error",
         category=AVAILABILITY_CATEGORY,
-        impact="Not listed until every card has passed 30 minutes of load, a few minutes on each check",
+        impact="Not listed until every card has passed the load test; it runs again on the next check",
         remediation="Nothing to do while every GPU stays visible; the test runs again on the next check.",
     )
     PASSED = MessageTemplate(

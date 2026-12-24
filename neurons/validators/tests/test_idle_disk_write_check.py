@@ -381,9 +381,10 @@ async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_the_short
     assert res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(2982, rel=0.01)
 
 
-async def test_a_disk_that_is_slow_only_past_its_cache_hides_the_node_on_the_second_reading():
+@pytest.mark.parametrize("enforce", [True, False])
+async def test_a_disk_that_is_slow_only_past_its_cache_hides_the_node_on_the_second_reading(enforce):
     slow_tail = f"lium_disk_sustained bytes={4 * GIB} start=10 end=40 rc=124 mid=25 mid_bytes={4 * GIB - 300_000_000}\n"
-    with flags() as clock:
+    with flags(enforce=enforce) as clock:
         ctx, runner, _ = make_ctx(clock, IDLE, write(2982), slow_tail, rented_data=NO_RENTS)
         first = await IdleDiskWriteCheck().run(ctx)
         clock.now += module.SLOW_RETRY_SECONDS
@@ -393,8 +394,8 @@ async def test_a_disk_that_is_slow_only_past_its_cache_hides_the_node_on_the_sec
         runner.answers = [IDLE, write(2982), SUSTAINED]
         third = await IdleDiskWriteCheck().run(ctx)
     assert sustained_writes(runner) == 3
-    assert [r.event.is_availability_error for r in (first, second, third)] == [False, True, False]
-    assert second.updates["state"].specs[module.SPECS_KEY] == pytest.approx(20)
+    assert [r.event.is_availability_error for r in (first, second, third)] == [False, enforce, False]
+    assert second.updates["state"].specs[module.SPECS_KEY] == pytest.approx(20 if enforce else 2982, rel=0.01)
 
 
 async def test_a_sustained_write_that_fails_keeps_the_short_reading():

@@ -99,8 +99,9 @@ class IdleDiskWriteCheck:
     and the rental probe, so it never takes their time): unless the disks under the docker root already move
     RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S, a throwaway container writes RentedThroughputCheck's DISK_PROBE_BYTES with
     fsync into its writable layer. Logs IDLE_DISK_WRITE with the MB/s, the card, the provider and a verdict (fail under
-    RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). A slow node is measured every SLOW_RETRY_SECONDS; from its second slow reading
-    in a row the backend takes it off the market until one passes. Its score and a running filler are untouched.
+    RENTED_THROUGHPUT_DISK_MIN_MB_PER_S). A slow node is measured every SLOW_RETRY_SECONDS; with
+    IDLE_DISK_WRITE_ENFORCE_ENABLED, from its second slow reading in a row the backend takes it off the market
+    until one passes. Its score and a running filler are untouched.
     A second container then writes O_DIRECT for SUSTAINED_SECONDS, past the drive's own write cache, and logs
     IDLE_DISK_WRITE_SUSTAINED. Under the same limit it replaces the short reading and counts as slow.
     A node running a filler counts as busy from IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S (sectors read plus written): a
@@ -176,7 +177,9 @@ class IdleDiskWriteCheck:
             tail = await self._sustained_write(ctx, started_at)
             if verdict == "pass" and tail is not None and tail < settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S:
                 verdict = "fail"
-                what["reading"] = DiskReading(tail, time.time(), slow_before + 1)
+                # not enforced: the backend picks default jobs by the MB/s it gets, so it still gets the short reading
+                sent = tail if settings.IDLE_DISK_WRITE_ENFORCE_ENABLED else disk.mb_per_s
+                what["reading"] = DiskReading(sent, time.time(), slow_before + 1)
                 await _store_reading(ctx, what["reading"])
         return f"measured: {verdict or 'no verdict'}"
 
