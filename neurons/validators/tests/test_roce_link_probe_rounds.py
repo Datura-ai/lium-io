@@ -241,3 +241,17 @@ def test_a_new_server_waits_until_docker_has_removed_the_ended_one(tmp_path):
     )
 
     assert (tmp_path / "calls").read_text().split() == ["rm", "inspect", "inspect", "inspect", "run"]
+
+
+def test_a_pair_both_hosts_already_carry_is_not_measured_again():
+    a, b, c = (roce_host(uuid, f"10.0.1.{index + 1}") for index, uuid in enumerate("abc"))
+    measurement = {"gigabits_per_second": 9.0, "peer_address": "", "measured_at": ""}
+    a.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "b"}]
+    b.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "a"}]
+    # one side only: the other host's result was replaced after the measurement, so measure again
+    c.spec["roce_link_measurements"] = [{**measurement, "peer_executor_uuid": "a"}]
+
+    rounds = roce_link_probe._rounds_not_measured_yet([a, b, c])
+
+    assert {uuids_of(pair) for one_round in rounds for pair in one_round} == {frozenset("ac"), frozenset("bc")}
+    assert all(rounds)

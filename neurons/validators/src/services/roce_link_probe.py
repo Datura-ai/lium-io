@@ -25,7 +25,7 @@ import re
 import shlex
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv6Address, ip_network
@@ -198,6 +198,26 @@ def rounds_to_measure(results: list[JobResult]) -> list[list[tuple[JobResult, Jo
                 rounds.append([])
             rounds[index].extend(segment_round)
     return rounds
+
+
+def _rounds_not_measured_yet(results: list[JobResult]) -> list[list[tuple[JobResult, JobResult]]]:
+    unmeasured_rounds = [
+        [
+            (server, client)
+            for server, client in pairs
+            if not (_names_peer(server, client) and _names_peer(client, server))
+        ]
+        for pairs in rounds_to_measure(results)
+    ]
+    return [pairs for pairs in unmeasured_rounds if pairs]
+
+
+def _names_peer(result: JobResult, peer: JobResult) -> bool:
+    # The result handler drops entries a host reports, so an entry here is this job's early sweep.
+    return any(
+        entry.get("peer_executor_uuid") == peer.executor_info.uuid
+        for entry in (result.spec or {}).get(SPEC_KEY) or []
+    )
 
 
 def _rounds_of_disjoint_pairs(hosts: list[JobResult]) -> list[list[tuple[JobResult, JobResult]]]:
@@ -422,7 +442,7 @@ async def measure_and_attach(
     # Nothing in here may reach the caller: an exception in the probe would abort the miner's whole
     # job and score it zero for the cycle, which is a far worse outcome than an unmeasured pair.
     try:
-        rounds = rounds_to_measure(results)
+        rounds = _rounds_not_measured_yet(results)
         if not rounds:
             return
 
@@ -464,6 +484,48 @@ async def measure_and_attach(
         logger.warning(
             _m("RoCE link probe failed", extra=get_extra_info({**log_extra, "error": str(error)})),
         )
+
+
+async def gather_with_early_sweep(
+    tasks: list[asyncio.Task], decrypted_private_key: str, log_extra: dict, job_started_at: float
+) -> list[JobResult | BaseException | None]:
+    """`asyncio.gather(*tasks, return_exceptions=True)` that sweeps the hosts already done while a
+    few slow tasks still run.
+
+    Waiting for every task let a few slow hosts of a large miner leave the end-of-job sweep a
+    fraction of its budget. So once only the sweep's full budget is left, the finished hosts are
+    measured; the other tasks keep running, and the end-of-job sweep takes only the pairs still
+    unmeasured. Awaited in place: a cancel of the job stops the sweep and the tasks together.
+    """
+    gathered = asyncio.gather(*tasks, return_exceptions=True)
+    sweep_at: float = (
+        job_started_at
+        + settings.JOB_TIME_OUT
+        - CYCLE_JOB_WAIT_SECONDS
+        - PROBE_TAIL_MARGIN_SECONDS
+        - PROBE_BUDGET_SECONDS
+    )
+    try:
+        await asyncio.wait([gathered], timeout=max(0.0, sweep_at - time.monotonic()))
+        if not gathered.done():
+            finished: list[JobResult] = [
+                task.result()
+                for task in tasks
+                if task.done()
+                and not task.cancelled()
+                and task.exception() is None
+                and isinstance(task.result(), JobResult)
+            ]
+            await measure_and_attach(
+                finished, decrypted_private_key, {**log_extra, "sweep": "early"}, job_started_at
+            )
+        return await gathered
+    except BaseException:
+        gathered.cancel()
+        # as a plain gather: the caller frees the nodes next, so every task must end its cleanup first
+        with suppress(asyncio.CancelledError):
+            await gathered
+        raise
 
 
 async def _measure_every_round(
