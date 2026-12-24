@@ -790,7 +790,14 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     keypair,
     monkeypatch,
 ):
-    ssh_client = RecordingSSHClient(stdout="sysbox:231072:65536")
+    class NodeSSHClient(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            answer = await super().run(command, *args, **kwargs)
+            if "--filter volume=" in command:
+                answer.stdout = ""  # no container uses the Volume
+            return answer
+
+    ssh_client = NodeSSHClient(stdout="sysbox:231072:65536")
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
     monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(False, "mount error")))
     plugin_spy = AsyncMock()
