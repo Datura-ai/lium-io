@@ -65,6 +65,11 @@ apt-get -qq install -y jq rsync fuse3 "docker-ce=5:$2-*" "docker-ce-cli=5:$2-*" 
 # Sysbox looks for a pod's folder here only and drops the pod's inner Docker data when it is missing (DAH-8784)
 [ -e /var/lib/docker/containers ] || { mkdir -p /var/lib/docker; ln -s "$root/containers" /var/lib/docker/containers; }
 bash nvidia_docker_sysbox_setup.sh --install-layer-reset
+for service in sysbox-fs sysbox-mgr; do  # as our installer does: Sysbox gives up on a slow boot otherwise
+    mkdir -p /etc/systemd/system/$service.service.d
+    printf '%s\n' "[Service]" "TimeoutStartSec=90" "Restart=on-failure" "RestartSec=5" > /etc/systemd/system/$service.service.d/lium-restart.conf
+done
+systemctl daemon-reload
 sysbox-runc --version | head -3
 for _ in 1 2; do  # no pod starts before sysbox-fs listens
     timeout 60 bash -c 'until [ -S /run/sysbox/sysfs.sock ]; do sleep 1; done' && exit
@@ -77,4 +82,5 @@ if [ "$part" = cases ]; then vm python3 pod_layer_swap_gate.py run; exit; fi
 vm python3 pod_layer_swap_gate.py arm || true  # the connection dies with the machine
 wait_up
 vm systemctl is-system-running --wait || true
+vm 'timeout 180 bash -c "until [ -S /run/sysbox/sysfs.sock ]; do sleep 1; done" || { journalctl --no-pager -b -u sysbox-fs -u sysbox-mgr | tail -n 40; exit 1; }'
 vm python3 pod_layer_swap_gate.py check
