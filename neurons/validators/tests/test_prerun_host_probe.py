@@ -655,7 +655,7 @@ async def test_customer_create_keeps_the_listings_but_not_the_volume_facts_after
 
 
 _FILLER_X_REMOVAL = _remove_and_list_containers_command(["filler_x"], [])
-_VOLUME_X_REMOVAL = "timeout -k 2 10 /usr/bin/docker volume rm volume_x 2>/dev/null || true"
+_VOLUME_X_REMOVAL = "timeout -k 2 10 /usr/bin/docker volume rm volume_x"
 _POD_OLD_REMOVAL = _remove_and_list_containers_command(["pod_old"], ["volume_old"])
 
 
@@ -764,32 +764,73 @@ async def test_a_killed_fillers_run_volume_is_removed_before_the_pod_volume_is_s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("exiting", "free_gb", "steps"),
+    ("free_gb", "with_s3_volume", "volume_in_use_answers", "steps"),
     [
-        (True, 100, ["volume rm", "filler gone", "volume rm"]),
-        (True, 133, ["volume rm"]),  # 123 GB ordered + 10 GB headroom fit beside the volume: no wait
-        (False, 100, ["volume rm"]),
+        (100, False, [True, False], ["volume rm", "filler gone", "volume rm"]),
+        # dockerd still holds the volume just after the container left the listing
+        (100, False, [True, True, False], ["volume rm", "filler gone", "volume rm", "volume rm"]),
+        (133, False, [True], ["volume rm"]),  # 123 GB ordered + 10 GB headroom fit: no wait
+        (133, True, [True, False], ["volume rm", "filler gone", "volume rm"]),  # its S3 cache disk does not
+        (100, False, [False], ["volume rm"]),  # removed, or already gone: nothing to wait for
     ],
 )
-async def test_only_a_pod_short_of_disk_waits_for_a_filler_slow_to_exit(svc_fixture, monkeypatch, exiting, free_gb, steps):
+async def test_only_a_pod_short_of_disk_waits_for_a_filler_slow_to_exit(
+    svc_fixture, monkeypatch, free_gb, with_s3_volume, volume_in_use_answers, steps
+):
     """DAH-6249: a killed filler still exiting mounts its run volume, so the first rm is refused."""
     svc = svc_fixture
     done: list[str] = []
+    answers = iter(volume_in_use_answers)
 
-    async def step(name: str) -> None:
-        done.append(name)
+    async def remove_volumes(*_args) -> bool:
+        done.append("volume rm")
+        return next(answers)
 
-    monkeypatch.setattr(svc, "_remove_filler_run_volumes", lambda *_args: step("volume rm"))
-    monkeypatch.setattr(svc, "_wait_for_exiting_fillers_gone", lambda *_args: step("filler gone"))
+    async def wait_for_filler(*_args) -> None:
+        done.append("filler gone")
+
+    monkeypatch.setattr(ds_module, "REMOVE_CONFIRM_VOLUME_RETRY_SECONDS", 0)
+    monkeypatch.setattr(svc, "_remove_run_volumes_and_check_in_use", remove_volumes)
+    monkeypatch.setattr(svc, "_wait_for_exiting_fillers_gone", wait_for_filler)
     monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
     monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free_gb * ds_module._FRESH_SIZING_GB_BYTES))
-    token = ds_module._exiting_fillers_of_create.set({"filler_x": 1.0} if exiting else {})
+    payload = Mock(volume_limit_gb=123, external_volume_info=Mock() if with_s3_volume else None)
+
+    await svc._free_killed_filler_run_volumes(AsyncMock(), payload, {}, ["filler_x"])
+
+    assert done == steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stderr", "in_use"),
+    [
+        ("", False),
+        ("Error response from daemon: get volume_x: no such volume", False),
+        ("Error response from daemon: remove volume_x: volume is in use - [ab12]", True),
+    ],
+)
+async def test_only_a_mounted_run_volume_counts_as_in_use(svc_fixture, stderr, in_use):
+    ssh_client = AsyncMock()
+    ssh_client.run.return_value = Mock(stdout="", stderr=stderr, exit_status=1 if stderr else 0)
+
+    assert await svc_fixture._remove_run_volumes_and_check_in_use(ssh_client, {}, ["volume_x"]) is in_use
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("gone", "listings"), [(True, 1), (False, 2)])
+async def test_a_second_wait_for_fillers_already_gone_returns_at_once(svc_fixture, monkeypatch, gone, listings):
+    svc = svc_fixture
+    listing_once_gone = AsyncMock(return_value=((), {}) if gone else None)
+    monkeypatch.setattr(svc, "_listing_once_gone", listing_once_gone)
+    token = ds_module._exiting_fillers_of_create.set({"filler_x": 1.0})
     try:
-        await svc._free_killed_filler_run_volumes(AsyncMock(), _deploy_payload(volume_limit_gb=123), {}, ["filler_x"])
+        await svc._wait_for_exiting_fillers_gone(AsyncMock(), {})
+        await svc._wait_for_exiting_fillers_gone(AsyncMock(), {})
     finally:
         ds_module._exiting_fillers_of_create.reset(token)
 
-    assert done == steps
+    assert listing_once_gone.await_count == listings
 
 
 def _removal_commands(ssh_client) -> list[str]:

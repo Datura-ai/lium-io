@@ -1018,7 +1018,8 @@ ContainerListing = tuple[tuple[str, ...], dict[str, str]]
 
 
 def _killed_filler_volumes_rm_command(volume_names: list[str]) -> str:
-    return f"timeout -k 2 {_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS} {DockerCommand.volume_remove(*volume_names)}"
+    volumes = " ".join(shlex.quote(name) for name in volume_names)
+    return f"timeout -k 2 {_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS} /usr/bin/docker volume rm {volumes}"
 
 
 def _docker_rm_command(targets: list[str]) -> str:
@@ -7814,6 +7815,8 @@ class DockerService:
                 extra=get_extra_info({**default_extra, "container_names": list(exiting), "gone": listing is not None}),
             )
         )
+        if listing is not None:
+            exiting.clear()  # the create can wait twice (DAH-6249); the second wait has nothing left to wait for
 
     @staticmethod
     async def _rm_containers(
@@ -8290,15 +8293,21 @@ class DockerService:
             return
         run_volumes = [f"volume_{name.removeprefix(FILLER_CONTAINER_PREFIX)}" for name in killed_fillers]
         try:
-            await self._remove_filler_run_volumes(ssh_client, default_extra, run_volumes)
-            if not _exiting_fillers_of_create.get():
+            if not await self._remove_run_volumes_and_check_in_use(ssh_client, default_extra, run_volumes):
                 return
             docker_root_dir = await self.get_docker_root_dir(ssh_client)
             free_gb = await self._get_fs_available_bytes(ssh_client, docker_root_dir) / _FRESH_SIZING_GB_BYTES
-            if free_gb >= payload.volume_limit_gb + _FRESH_SIZING_HEADROOM_GB:
+            # the two amounts resolve_volume_sizing keeps free beside the volume
+            s3_cache_disk_gb = s3fs_cache_disk.CACHE_DISK_GB if payload.external_volume_info else 0
+            if free_gb >= payload.volume_limit_gb + _FRESH_SIZING_HEADROOM_GB + s3_cache_disk_gb:
                 return
             await self._wait_for_exiting_fillers_gone(ssh_client, default_extra)
-            await self._remove_filler_run_volumes(ssh_client, default_extra, run_volumes)
+            # dockerd can drop the container from its listing before it releases the volume (DAH-3467)
+            for attempt in range(REMOVE_CONFIRM_VOLUME_ATTEMPTS):
+                if attempt:
+                    await asyncio.sleep(REMOVE_CONFIRM_VOLUME_RETRY_SECONDS)
+                if not await self._remove_run_volumes_and_check_in_use(ssh_client, default_extra, run_volumes):
+                    return
         except Exception as exc:
             logger.warning(
                 _m(
@@ -8309,20 +8318,24 @@ class DockerService:
                 )
             )
 
-    async def _remove_filler_run_volumes(
+    async def _remove_run_volumes_and_check_in_use(
         self, ssh_client: asyncssh.SSHClientConnection, default_extra: dict, run_volumes: list[str]
-    ) -> None:
+    ) -> bool:
+        """Remove the volumes; True when dockerd refused one because a container still mounts it."""
         # the host ends a hung rm itself: a channel left open would block a one-session sshd (MaxSessions=1)
         async with asyncio.timeout(_KILLED_FILLER_VOLUME_RM_TIMEOUT_SECONDS + _OWN_SSH_CONNECTION_MARGIN_SEC):
             result = await ssh_client.run(_killed_filler_volumes_rm_command(run_volumes), check=False)
+        stay_in_use = _DOCKER_VOLUME_IN_USE_PHRASE in (result.stderr or "").lower()
         logger.info(
             _m(
                 "Killed fillers' run volume removal finished before the pod is sized",
                 extra=get_extra_info({
-                    **default_extra, "volumes": run_volumes, "removed_volumes": (result.stdout or "").split(),
+                    **default_extra, "volumes": run_volumes,
+                    "removed_volumes": (result.stdout or "").split(), "stay_in_use": stay_in_use,
                 }),
             )
         )
+        return stay_in_use
 
     async def _rental_disk_fit(
         self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest
