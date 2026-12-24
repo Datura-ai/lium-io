@@ -148,6 +148,8 @@ def recreate(monkeypatch):
             helper.on_record_at_start = restart_on_record()
             helper.start_timeout = kwargs["start_timeout"]
             await asyncio.sleep(start_takes)
+            if callable(start_error):
+                start_error()
             if start_error:
                 raise start_error
 
@@ -336,17 +338,17 @@ async def test_a_stopped_pod_refused_before_the_park_is_the_hosts_only_without_i
     assert done.svc.hold_node_until_probe_passes.called == lost
 
 
-def _error_of_the_cleanup_after(timeout):
-    # what the undo sees when our limit ended the start and the stop after it failed too
-    error = rental_docker_sdk.RentalDockerOperationError("Docker SDK stop failed")
-    error.__context__ = timeout
-    return error
+def _the_stop_after_our_limit_fails_too():
+    try:
+        raise rental_docker_sdk.RentalDockerStartTimedOut("no answer within 1800 s")
+    except rental_docker_sdk.RentalDockerStartTimedOut:
+        raise rental_docker_sdk.RentalDockerOperationError("Docker SDK stop failed")
 
 
 @pytest.mark.parametrize("start_error, ours", [
     (RuntimeError("docker start: no such device"), False),
     (docker_service.RentalEgressGuardRefused("refused"), True),
-    (_error_of_the_cleanup_after(rental_docker_sdk.RentalDockerStartTimedOut("no answer within 1800 s")), True),
+    (_the_stop_after_our_limit_fails_too, True),
 ])
 @pytest.mark.asyncio
 async def test_a_refused_pod_docker_cannot_start_again_is_the_hosts(recreate, start_error, ours):
