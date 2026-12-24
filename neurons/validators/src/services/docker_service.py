@@ -10359,19 +10359,22 @@ class DockerService:
         the external volume with its plugin instance. Best effort; the refusal goes out anyway."""
         try:
             if external_volume_name:
-                # The plugin goes only once the volume is gone, as in delete_container: a volume still in use
-                # keeps its mount. This raises (so the plugin stays) while a container, running or stopped, references
-                # the volume or the list is unreadable, and unless the volume is gone afterwards.
                 quoted = shlex.quote(external_volume_name)
-                await retry_ssh_command(
-                    ssh_client,
-                    f"held=$(/usr/bin/docker ps -aq --filter volume={quoted}) && [ -z \"$held\" ] &&"
-                    f" {{ /usr/bin/docker volume rm {quoted} 2>/dev/null"
-                    f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1; }}",
-                    "drop_refused_create_volumes",
-                    max_attempts=1,
-                )
-                await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
+                holders = await ssh_client.run(f"/usr/bin/docker ps -aq --filter volume={quoted}")
+                if holders.exit_status != 0:
+                    raise RuntimeError(f"which containers use the volume is not readable: {(holders.stderr or '').strip()}")
+                # a container that references the volume, running or stopped, keeps it and its plugin
+                if not (holders.stdout or "").strip():
+                    # The plugin goes only once the volume is gone, as in delete_container: a volume still in use
+                    # keeps its mount. The rm raises here (so the plugin stays) unless the volume no longer exists.
+                    await retry_ssh_command(
+                        ssh_client,
+                        f"/usr/bin/docker volume rm {quoted} 2>/dev/null"
+                        f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1",
+                        "drop_refused_create_volumes",
+                        max_attempts=1,
+                    )
+                    await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
             if local_volume:
                 await remove_finished_helpers_mounting(ssh_client, local_volume)
                 await retry_ssh_command(

@@ -827,7 +827,7 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
         async def run(self, command, *args, **kwargs):
             answer = await super().run(command, *args, **kwargs)
             if "--filter volume=celium-volume-safe" in command and still_used:
-                answer.exit_status = 1  # the shell's own test for "no container holds it" fails
+                answer.stdout = "c0ffee\n"
             return answer
 
     ssh_client = NodeSSHClient()
@@ -1800,12 +1800,32 @@ async def test_a_refused_create_drops_the_s3fs_plugin_only_once_its_volume_is_go
     docker_service, rm_exit, plugin_removed
 ):
     # A volume still in use (rm fails) keeps its plugin, so a pod mounting it keeps its mount (jam_bot, lio#1579).
-    ssh_client = RecordingSSHClient(exit_status=rm_exit)
+    class NodeSSHClient(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            answer = await super().run(command, *args, **kwargs)
+            answer.exit_status = rm_exit if "docker volume rm" in command else 0
+            return answer
+
+    ssh_client = NodeSSHClient()
 
     await docker_service._remove_host_volumes_of_refused_create(ssh_client, {}, None, "celium-volume-safe")
 
     assert any("docker volume rm celium-volume-safe" in c for c in ssh_client.commands)
     assert any("docker plugin rm s3fs-celium-volume-safe" in c for c in ssh_client.commands) is plugin_removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stdout, exit_status, warned", [("c0ffee\n", 0, False), ("", 1, True)])
+async def test_a_volume_a_container_uses_stays_and_only_an_unreadable_list_warns(
+    docker_service, caplog, stdout, exit_status, warned
+):
+    ssh_client = RecordingSSHClient(stdout=stdout, exit_status=exit_status)
+
+    with caplog.at_level(logging.WARNING, logger="services.docker_service"):
+        await docker_service._remove_host_volumes_of_refused_create(ssh_client, {}, None, "celium-volume-safe")
+
+    assert not any("docker volume rm" in c or "docker plugin" in c for c in ssh_client.commands)
+    assert ("Failed to remove the volumes of a refused create" in caplog.text) is warned
 
 
 def test_create_request_str_leaves_out_renter_supplied_values():
