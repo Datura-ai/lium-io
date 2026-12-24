@@ -48,7 +48,12 @@ from core.utils import _m, get_extra_info
 from ..messages import LiumdVerifyMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .capability import _allcards_skip_reason, allcards_enforced, get_filler_only_container
+from .capability import (
+    _allcards_skip_reason,
+    _probe_gave_no_answer,
+    allcards_enforced,
+    get_filler_only_container,
+)
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .task_time import task_seconds_left
 
@@ -347,8 +352,10 @@ class LiumdVerifyCheck:
                     cards_elapsed_s=cards_elapsed_s,
                     combined=card_answer is None,
                 )
-                # Never defer a missing, malformed or failed primary proof.
-                if timed_out_cards is not None and matmul_result is not None and matmul_result.success:
+                # Never defer a wrong primary proof.
+                if timed_out_cards is not None and matmul_result is not None and (
+                    matmul_result.success or _probe_gave_no_answer(matmul_result)
+                ):
                     matmul_result = ctx.services.validation.all_cards_failure(timed_out_cards)
             if verifyx_step is not None and verifyx_challenge is not None:
                 verifyx_response = self._consume_verifyx(

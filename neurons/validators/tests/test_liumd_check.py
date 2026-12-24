@@ -10,7 +10,7 @@ import services.task.checks.liumd_verify as liumd
 from core.config import settings
 from services.executor_api_client import LiumdAnswer, LiumdUnavailable, StepEvidence
 from services.liumd_exec_client import LiumdRefusal
-from services.matrix_validation_service import AllCardsPlan, ValidationService, _not_probed
+from services.matrix_validation_service import AllCardsPlan, ValidationResult, ValidationService, _not_probed
 from services.task.checks import capability
 from services.task.checks.liumd_verify import LiumdVerifyCheck
 
@@ -503,6 +503,36 @@ async def test_cards_timeout_preserves_primary_and_reports_unanswered_cards(monk
         assert (await capability.judge_all_cards(ctx, specs, local, None)).outcome == "failed"
     else:
         assert local.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary_answered", [False, True], ids=["no answer", "wrong answer"])
+async def test_a_failed_primary_after_a_cards_timeout_keeps_the_cards_only_without_an_answer(
+    monkeypatch, primary_answered
+):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip)
+    validation = _matmul_validation(_two_cards())
+    service = object.__new__(ValidationService)
+    validation.judge_all_cards = service.judge_all_cards
+    validation.all_cards_failure = service.all_cards_failure
+    primary = ValidationResult(
+        success=False,
+        returned_uuid="another" if primary_answered else "",
+        error_message=capability.UUID_MISMATCH_ERROR_PREFIX,
+    )
+    validation.judge_primary.return_value = primary
+    client = _StubClient([_cards_timeout, _primary_answer])
+    check = LiumdVerifyCheck(lambda *_: client, mode="enforce")
+
+    result = await check.run(_context(validation=validation, redis=FakeRedis()))
+
+    local = result.updates["state"].liumd_matmul
+    if primary_answered:
+        assert local is primary
+    else:
+        assert local.all_cards.unanswered_cards == [0, 1]
 
 
 @pytest.mark.asyncio
