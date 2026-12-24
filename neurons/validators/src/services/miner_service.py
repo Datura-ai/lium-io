@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Container
+from collections.abc import Container, Coroutine
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -89,6 +89,24 @@ CYCLE_DONE = "cycle-done"
 POD_GPUS_GONE_RERUN_DELAY_SECONDS = 60
 # A rerun starts only with at least this much of the miner's job budget left.
 POD_GPUS_GONE_RERUN_MIN_SECONDS = 240
+# with the slowest key submit (30 s) and the node's limit this still ends PROBE_TAIL_MARGIN_SECONDS before the job's
+CANCELLED_CHECK_GRACE_SECONDS = 10
+
+
+async def _run_node_check(check: Coroutine, timeout: float):
+    """asyncio.wait_for, except that a check past its limit gets CANCELLED_CHECK_GRACE_SECONDS to clean up:
+    wait_for waits for as long as the cleanup takes, and one dead SSH session then cost every node of the miner
+    its result."""
+    task = asyncio.create_task(check)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=CANCELLED_CHECK_GRACE_SECONDS)
+    if not done:
+        raise TimeoutError
+    return task.result()
 
 
 def _pod_left_on_old_gpus(result) -> bool:
@@ -633,7 +651,7 @@ class MinerService:
                     # each node check's own start dates its published result; the filler re-check inside the run keeps
                     # the answer time, the newest moment the node's address is known
                     check_started_at = datetime.now(UTC)
-                    result = await asyncio.wait_for(
+                    result = await _run_node_check(
                         self.task_service.create_task(
                             miner_info=payload,
                             executor_info=executor_info,
