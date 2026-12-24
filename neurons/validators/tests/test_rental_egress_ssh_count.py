@@ -1,8 +1,11 @@
 """Per-pod SSH counting rules (LIUM-SSH-COUNT): reconciled with the egress apply, never flushed, never failing it."""
 
 import os
+import shutil
 import subprocess
+import sys
 
+import pytest
 from datura import rental_egress
 from datura.rental_egress import COUNT_CHAIN, COUNT_FAILED, link_local_cleanup_script, link_local_drop_script
 
@@ -132,3 +135,73 @@ def test_cleanup_removes_the_counting_chain_and_its_jump(tmp_path):
 
     assert not (state / COUNT_CHAIN).exists()
     assert f"-j {COUNT_CHAIN}" not in _rules(state, "DOCKER-USER")
+
+
+# A pod's namespace behind an interface named like its bridge, forwarded to a sink, with the kernel's own iptables.
+# argv: the count step. Prints, per phase: packets sent, packets the sink's side got, new count, over-limit count.
+_KERNEL = r"""
+import re, subprocess, sys, time
+sh = lambda c: subprocess.run(c, shell=True, check=True, capture_output=True, text=True).stdout
+pod = subprocess.Popen(["unshare", "-n", "sleep", "120"])
+time.sleep(0.5)
+IN = f"nsenter -t {pod.pid} -n "
+sh(f"ip link add br-aaaaaaaaaaaa type veth peer name eth0 netns {pod.pid}; ip addr add 10.99.0.1/24 dev br-aaaaaaaaaaaa; "
+   "ip link set br-aaaaaaaaaaaa up; ip link add sink type dummy; ip addr add 10.98.0.1/24 dev sink; ip link set sink up; "
+   "ip neigh add 10.98.0.9 lladdr 02:00:00:00:00:09 dev sink; sysctl -qw net.ipv4.ip_forward=1; "
+   "iptables -N DOCKER-USER; iptables -A DOCKER-USER -d 169.254.0.0/16 -j DROP; iptables -I FORWARD -j DOCKER-USER; "
+   "iptables -A FORWARD -o sink")
+sh(IN + "sh -c 'ip addr add 10.99.0.2/24 dev eth0; ip link set eth0 up; ip route add default via 10.99.0.1'")
+apply = lambda: sh("IPT='iptables -w'; " + sys.argv[1])
+SEND = '''
+import socket, sys, time
+first, n, rate = map(int, sys.argv[1:])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+t = time.monotonic()
+for i in range(n):
+    s.sendto(b"x", ("10.98.0.9", first + i))
+    if rate and i % 10 == 9: time.sleep(max(0, t + (i + 1) / rate - time.monotonic()))
+    elif not rate and i % 100 == 99: time.sleep(0.002)
+'''
+def counts():
+    chain = [l.split() for l in sh("iptables -vxnL LIUM-SSH-COUNT").splitlines() if "ctstate" in l]
+    sink = [l.split() for l in sh("iptables -vxnL FORWARD").splitlines() if " sink " in l]
+    return int(sink[0][0]), *(int(l[0]) for l in chain)
+def send(first, n, rate):
+    subprocess.run([*IN.split(), sys.executable, "-c", SEND, str(first), str(n), str(rate)], check=True)
+    print("sent", n, *counts())
+try:
+    assert not apply().strip()
+    send(1000, 500, 250)      # below the limit
+    send(2000, 9000, 0)       # a burst below 10,000
+    assert not apply().strip()
+    print("sent", 0, *counts())  # an apply keeps the counters
+    send(20000, 40000, 0)     # empties the bucket
+    before = counts()[2]; t = time.monotonic()
+    send(1000, 0, 0)
+    send(61000, 3000, 1000)   # three seconds at 1,000 a second
+    print("steady", counts()[2] - before, round(time.monotonic() - t, 2))
+finally:
+    pod.kill()
+"""
+
+
+@pytest.mark.skipif(
+    not shutil.which("iptables") or not shutil.which("sudo") or subprocess.run(["sudo", "-n", "true"]).returncode,
+    reason="needs root and iptables",
+)
+def test_the_kernel_counts_only_the_excess_and_drops_nothing():
+    done = subprocess.run(
+        ["sudo", "-n", "unshare", "-n", sys.executable, "-c", _KERNEL, rental_egress.ssh_count_step([A])],
+        capture_output=True, text=True, timeout=110,
+    )
+    assert done.returncode == 0, done.stderr
+    lines = [line.split() for line in done.stdout.splitlines()]
+    steps = [tuple(map(int, line[1:])) for line in lines if line[0] == "sent"]
+
+    sent = 0
+    for n, passed, new, _ in steps:
+        sent += n
+        assert passed == new == sent  # every connection got through and was counted once
+    assert [over for *_, over in steps[:3]] == [0, 0, 0]
+    steady, seconds = next((int(line[1]), float(line[2])) for line in lines if line[0] == "steady")
+    assert abs(steady - (3000 - 300 * seconds)) < 300
