@@ -111,24 +111,26 @@ async def _started(ssh: asyncssh.SSHClientConnection, command: str) -> AsyncIter
                     await asyncio.sleep(STOP_SECONDS)
 
 
-async def _wait_until_ready(process: asyncssh.SSHClientProcess, settled: asyncio.Event) -> bool:
+async def _wait_until_ready(process: asyncssh.SSHClientProcess, ready: asyncio.Future[bool]) -> bool:
+    is_ready = False
     try:
         async for line in process.stdout:
             if line.strip() == READY:
-                return True
-        return False
+                is_ready = True
+                break
+        return is_ready
     finally:
-        settled.set()  # before the close, which a dead node can hold
+        if not ready.done():  # a cancelled probe has cancelled it
+            ready.set_result(is_ready)  # before the close, which a dead node can hold
 
 
 async def _measure_node(
     result: JobResult,
     pkey: asyncssh.SSHKey,
-    settled: asyncio.Event,
-    start: asyncio.Event,
-    taken: Callable[[JobResult], Awaitable[bool]],
+    ready: asyncio.Future[bool],
+    admitted: asyncio.Future[set[str]],
 ) -> NodeDownload:
-    """`settled` is set once the node waits for `start` or has failed, so one bad node never holds the others."""
+    """`ready` is set once the node waits for `admitted` or has failed, so one bad node never holds the others."""
     alone_mbps = ((result.spec or {}).get("network") or {}).get("ema_verifyx_download_speed")
     command = download_speed_command(sysbox=False, script=_SCRIPT, stdin=True)
     mbps, error = None, None
@@ -136,11 +138,13 @@ async def _measure_node(
         async with asyncio.timeout(NODE_TIMEOUT_SECONDS):
             async with asyncio.timeout(READY_TIMEOUT_SECONDS) as ready_timeout:
                 async with _connected(result.executor_info, pkey) as ssh, _started(ssh, command) as process:
-                    if await _wait_until_ready(process, settled):
+                    if await _wait_until_ready(process, ready):
                         ready_timeout.reschedule(None)
-                        await start.wait()
-                        if await taken(result):
-                            return NodeDownload(str(result.executor_info.uuid), alone_mbps, None, "rented")
+                        # shield: this node's timeout must not cancel the future the others wait for
+                        names = await asyncio.shield(admitted)
+                        if result.executor_info.uuid not in names:
+                            reason = "rented" if names else "not started"
+                            return NodeDownload(str(result.executor_info.uuid), alone_mbps, None, reason)
                         process.stdin.write("go\n")
                     completed = await process.wait()
         mbps, error = parse_download(str(completed.stdout or ""))
@@ -149,23 +153,25 @@ async def _measure_node(
     except Exception as failure:  # noqa: BLE001 — an unmeasured node is a row with its reason
         error = repr(failure)[:_ERROR_CHARS]
     finally:
-        settled.set()
+        if not ready.done():
+            ready.set_result(False)
     return NodeDownload(str(result.executor_info.uuid), alone_mbps, mbps, error)
 
 
 async def measure_together(
-    nodes: list[JobResult], pkey: asyncssh.SSHKey, taken: Callable[[JobResult], Awaitable[bool]]
+    nodes: list[JobResult], pkey: asyncssh.SSHKey, admit: Callable[[list[JobResult]], Awaitable[set[str]]]
 ) -> list[NodeDownload]:
-    start = asyncio.Event()
-    settled = [asyncio.Event() for _ in nodes]
+    """`admit` gets the nodes that are ready and names the ones that download."""
+    loop = asyncio.get_running_loop()
+    admitted = loop.create_future()
+    ready = [loop.create_future() for _ in nodes]
     async with asyncio.TaskGroup() as group:
         downloads = [
-            group.create_task(_measure_node(node, pkey, event, start, taken))
-            for node, event in zip(nodes, settled, strict=True)
+            group.create_task(_measure_node(node, pkey, node_ready, admitted))
+            for node, node_ready in zip(nodes, ready, strict=True)
         ]
-        for event in settled:
-            await event.wait()
-        start.set()
+        are_ready = [await node_ready for node_ready in ready]
+        admitted.set_result(await admit([node for node, is_ready in zip(nodes, are_ready, strict=True) if is_ready]))
     return [download.result() for download in downloads]
 
 
@@ -175,21 +181,34 @@ async def _measure_every_due_uplink(
 ) -> None:
     limit = asyncio.Semaphore(CONCURRENT_UPLINKS)
 
-    async def taken(result: JobResult) -> bool:
-        return await _taken_by_a_renter(redis_service, miner_hotkey, result.executor_info.uuid)
+    async def free_of(nodes: list[JobResult]) -> list[JobResult]:
+        taken = await asyncio.gather(
+            *(_taken_by_a_renter(redis_service, miner_hotkey, node.executor_info.uuid) for node in nodes)
+        )
+        return [node for node, is_taken in zip(nodes, taken, strict=True) if not is_taken]
 
     async def measure(uplink: str, nodes: list[JobResult]) -> None:
         async with limit:
             if deadline - time.monotonic() < UPLINK_SECONDS:
                 return
-            free = [node for node in nodes if not await taken(node)]
+            interval_key = f"shared_uplink_download:{miner_hotkey}:{uplink}"
+            if await redis_service.get(interval_key) is not None:
+                return
+            free = await free_of(nodes)
             if len(free) < 2:
                 return
-            if not await redis_service.set(
-                f"shared_uplink_download:{miner_hotkey}:{uplink}", "1", ex=INTERVAL_SECONDS, nx=True
-            ):
-                return
-            downloads = await measure_together(free, pkey, taken)
+            admitted: set[str] = set()
+
+            async def admit(ready: list[JobResult]) -> set[str]:
+                still_free = await free_of(ready)
+                if len(still_free) > 1:
+                    await redis_service.set(interval_key, "1", ex=INTERVAL_SECONDS)
+                    admitted.update(node.executor_info.uuid for node in still_free)
+                return admitted
+
+            downloads = await measure_together(free, pkey, admit)
+            if not admitted:
+                raise RuntimeError(f"fewer than two nodes ready and free: {[d.error for d in downloads]}")
         speeds = [d.together_mbps for d in downloads if d.together_mbps is not None]
         logger.info(
             _m(
