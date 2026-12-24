@@ -36,7 +36,8 @@ swap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(swap)
 swap.repair_program = REPAIR
 
-IMAGE, FLAT, EXECUTOR = "gate-image", "gate-flat", "gate_executor"
+IMAGE, FLAT = "gate-image", "gate-flat"
+EXECUTOR, OTHER_EXECUTOR = "gate_executor", "gate_other_executor"
 STATE = Path("/root/pod_layer_swap_gate.json")
 BOOT = "/proc/sys/kernel/random/boot_id"
 SIZE_MB = 512
@@ -84,9 +85,9 @@ def has_quota():
 class Session:
     """What the validator does over SSH into the executor's container: one process, one JSON line each way."""
 
-    def __init__(self, pod, wait=5, first="recover"):
+    def __init__(self, pod, wait=5, first="recover", executor=EXECUTOR):
         self.process = subprocess.Popen(
-            ["docker", "exec", "-i", EXECUTOR, "python3", "-I", str(PROGRAM), pod.id, str(wait), first, REPAIR],
+            ["docker", "exec", "-i", executor, "python3", "-I", str(PROGRAM), pod.id, str(wait), first, REPAIR],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.first = self.answer()
 
@@ -478,6 +479,29 @@ def case_connection_lost():
     pod.delete()
 
 
+def case_container_removed():
+    """Somebody removes one of the two containers in the middle of a recreate."""
+    pod = Pod().up()
+    s = pod.session()
+    pod.go(s)
+    s.close()
+    new = pod.info()["Id"]
+    docker("rm", "-f", pod.old)
+    s = pod.session()
+    assert s.first["pod"] == new, s.first  # it has the files
+    s.close()
+    docker("start", pod.name)
+    pod.check()
+
+    s = pod.session()
+    pod.go(s)
+    s.close()
+    docker("rm", "-f", pod.name)  # and the files with it: the empty old one must not become the pod
+    s = pod.session()
+    assert s.first["pod"] is None and not pod.containers(), s.first
+    s.close()
+
+
 def case_five_in_a_row():
     pod = Pod().up()
     for _ in range(5):
@@ -515,9 +539,10 @@ def case_refusals():
     """Each leaves the pod as it was."""
     pod = Pod().up()
 
-    # another process holds the pod's lock
+    # another process holds the pod's lock, also one in another executor container of the host
     s = pod.session()
-    assert Session(pod, wait=1).first["reason"] == "locked"
+    for executor in (EXECUTOR, OTHER_EXECUTOR):
+        assert Session(pod, wait=1, executor=executor).first["reason"] == "locked"
 
     # the replacement would run under another runtime
     arguments = pod.arguments(Runtime="runc")
@@ -729,9 +754,10 @@ def check():
 def build():
     if not docker("images", "-q", IMAGE):
         sh("docker", "build", "-q", "-t", IMAGE, "-", input=DOCKERFILE)
-        docker("run", "-d", "--name", EXECUTOR, "--restart=always", "--privileged", "--pid=host",
-               "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", f"{PROGRAM.parent}:{PROGRAM.parent}:ro",
-               "python:3.11-slim", "sleep", "infinity")
+        for executor in (EXECUTOR, OTHER_EXECUTOR):
+            docker("run", "-d", "--name", executor, "--restart=always", "--privileged", "--pid=host",
+                   "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", f"{PROGRAM.parent}:{PROGRAM.parent}:ro",
+                   "python:3.11-slim", "sleep", "infinity")
 
 
 def run(names):

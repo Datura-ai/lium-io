@@ -2,7 +2,8 @@ name: pod-layer-swap
 
 # DAH-8672: a recreated pod keeps its files because its layer directory changes places with the new container's. This
 # runs that program on real machines (one KVM guest per job): both storage drivers, with and without disk limits, the
-# oldest and the newest Docker of the fleet, the validator killed and the power cut at every step.
+# oldest and the newest Docker of the fleet, its kernels and Sysbox versions, the validator killed and the power cut at
+# every step.
 on:
   workflow_dispatch:
 
@@ -19,7 +20,13 @@ jobs:
       fail-fast: false
       matrix:
         store: [xfs, ext4, containerd]
-        system: ['noble 29.10.2', 'jammy 26.1.0']
+        system:  # Ubuntu, kernel, Docker, Sysbox
+          - noble 6.8 29.10.2 0.7.2
+          - jammy 6.8 26.1.0 0.7.2
+          - noble 7.0 29.10.2 0.7.2
+          - noble 6.8 29.10.2 0.7.1
+          - noble 7.0 29.10.2 0.7.1
+          - noble 6.8 29.4.3 0.6.6
         part: [cases, power_cut]
     runs-on: ubuntu-24.04
     timeout-minutes: 60

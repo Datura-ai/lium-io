@@ -10,7 +10,8 @@ sshd, checks the pod) -> commit. On any failure the caller sends undo, or delete
 When the caller's connection ends, the step under way still ends first, and only then the pod's lock is free.
 
 Recovery, the first step of every process, needs two facts: the decision in the journal, and the path that holds A's
-original directory (its inode). PREPARED is undone, COMMITTED makes B the pod, DELETING removes both.
+original directory (its inode). PREPARED is undone, COMMITTED makes B the pod, DELETING removes both. When Docker no
+longer knows one of the two, the other is the pod.
 
 It runs in the executor's container, which every executor release replaces: files are reached through /proc/1/root and
 the host's own programs run in the host's mount namespace. Arguments: pod id, seconds to wait for the lock, recover or
@@ -35,13 +36,15 @@ OWNER_REPAIR_UNFINISHED = HOST + "/var/lib/lium-sysbox-layer-reset/pending.jsonl
 TOKEN_LABEL = "io.lium.create-token"
 DOCKER_SOCKET = "/var/run/docker.sock"
 CONTAINERD = "/run/containerd/containerd.sock"
-LOCKS = "/run/lock/lium-pod-start."  # every start and remount of the pod holds this one shared
+# on the host, as the journal: two executor containers must not both have it. Every start and remount holds it shared
+LOCKS = HOST + "/run/lock/lium-pod-start."
 DOCKER_TIMEOUT = 120
 FILES_TIMEOUT = 1800  # Sysbox writes the owner of each file at every stop and start: minutes on a slow disk
 FREE_READS = 3
 PATH_MAX = 4096
 SYSBOX_KERNEL = (5, 19)
 START_NEEDS = 1 << 20  # Docker makes directories in the layer at each start and cannot with a used-up disk limit
+LOST = "the renter's layer is at neither path; nothing was changed"
 lock = None
 repair_program = ""
 
@@ -373,7 +376,7 @@ class LayerSwap:
         return {"container": b["id"]}
 
     def holder(self):
-        """'a' or 'b': whose path has the renter's directory. Anything else is not guessed at."""
+        """'a' or 'b': whose path has the renter's directory. None: neither."""
         for side in ("a", "b"):
             layer = self.journal[side]
             try:
@@ -381,7 +384,7 @@ class LayerSwap:
                     return side
             except FileNotFoundError:
                 pass
-        raise RuntimeError("the renter's layer is at neither path; nothing was changed")
+        return None
 
     def write_links(self):
         """overlay2's link and lower name the directory they are in, so they stay with the path, not with the files."""
@@ -406,7 +409,10 @@ class LayerSwap:
                     fsync(f"{directory}/{name}")
                 fsync(directory)
                 fsync(os.path.dirname(directory))
-        if self.holder() == "a":
+        side = self.holder()
+        if side is None:
+            raise RuntimeError(LOST)
+        if side == "a":
             swap_directories(a["dir"], b["dir"])
         self.write_links()
         rename(b["id"], self.journal["name"])
@@ -431,8 +437,10 @@ class LayerSwap:
             return {"left": f"{type(e).__name__}: {e}"[:300]}
 
     def _finish(self):
+        a = self.journal["a"]
         restart_policy(self.journal["b"]["id"], self.journal["restart"])  # fails, before A goes, if Docker lost B
-        remove(self.journal["a"]["id"])
+        if not remove(a["id"]):
+            drop_layer(a)
         self.forget()
 
     def _replacements(self):
@@ -447,7 +455,8 @@ class LayerSwap:
         while True:
             for container in self._replacements():
                 remove(container)
-            if b or not self.journal["creating"]:
+            if b or not self.journal["creating"] or not inspect(a["id"]):
+                # shortcut: with A gone nothing tells of a create still under way; its B would be left, never started
                 break
             try:
                 rename(a["id"], self.staging)
@@ -462,27 +471,38 @@ class LayerSwap:
 
     def undo(self):
         """Any failure before the commit: A gets its files, its name and its restart policy back, also when it cannot
-        start. The caller then starts it. Safe to run again; if a step fails, nothing is removed and the journal stays."""
+        start. The caller then starts the container in the answer. Safe to run again; if a step fails, nothing is removed
+        and the journal stays."""
         if not self.journal:
             return {"pod": None}
         if self.journal["decision"] != "PREPARED":
             raise Refused("decided", self.journal["decision"])
+        return self._put_back()
+
+    def _put_back(self):
         a, b = self.journal["a"], self.journal["b"]
+        old, new = inspect(a["id"]), b and inspect(b["id"])
         side = self.holder()
+        if side is None:
+            if old and not (b and not new and os.stat(a["dir"]).st_ino == b["ino"]):
+                raise RuntimeError(LOST)
+            return self.delete()  # somebody removed the container that had the files, and Docker the files with it
+        if not old and not new:
+            raise Refused("no_container_for_files", self.journal[side]["dir"])
         for container in self._replacements():
             stop(container)  # waits for a start of it that is still under way
-        info = inspect(a["id"])
-        if running(info) and info["Name"] != "/" + self.journal["name"]:
+        if old and running(old) and old["Name"] != "/" + self.journal["name"]:
             stop(a["id"])  # a park was cut off: its stop may be under way and would end the pod after the caller's start
-        if side == "b" or not running(inspect(a["id"])):
-            try:
-                wait_free(*filter(None, (a, b)))
-                if self.journal["sysbox"]:
-                    repair_owners(self.journal[side])
-            except Refused:
-                if side == "b":  # a layer never leaves a path before it is free and repaired
-                    raise
-        if b and inspect(b["id"]):
+        if side == "b" or not old or not running(inspect(a["id"])):
+            wait_free(*filter(None, (a, b)))
+            if self.journal["sysbox"]:
+                repair_owners(self.journal[side])
+        if not old:
+            self.exchange()
+            self.save(decision="COMMITTED")
+            self._finish()
+            return {"pod": b["id"]}
+        if new:
             rename(b["id"], self.staging)
         if side == "b":
             swap_directories(a["dir"], b["dir"])
@@ -511,10 +531,10 @@ class LayerSwap:
             return {"pod": None}
         if self.journal["decision"] == "DELETING":
             return self.delete()
-        if self.journal["decision"] == "PREPARED":
-            return self.undo()
+        if self.journal["decision"] == "PREPARED" or not inspect(self.journal["b"]["id"]):
+            return self._put_back()
         if self.holder() != "b":
-            raise RuntimeError("committed, but the files are at the old container; nothing was changed")
+            raise RuntimeError("committed, but the files are not at the new container; nothing was changed")
         pod = self.journal["b"]["id"]
         self._finish()
         return {"pod": pod}
