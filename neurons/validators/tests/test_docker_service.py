@@ -33,6 +33,8 @@ from services.image_flatten import (
     ImageFlattenNoDisk,
     ImageFlattenRefused,
     containerd_config_command,
+    containerd_daemons_command,
+    containerd_plugins_command,
 )
 import services.image_flatten as image_flatten_module
 from services.container_cleanup import FREE_DISK_UNDER_DOCKER_ROOT
@@ -1899,22 +1901,27 @@ DIGEST_IMAGE = "ghcr.io/org/app@sha256:abc"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("image_name", "docker_disk", "containerd_config", "containerd_disk", "removed"),
+    ("image_name", "docker_disk", "containerd_config", "containerd_disk", "removed", "containerd_args", "running_root"),
     [
         # a disk is (free GB, used %); no containerd config: the images are on Docker's own disk
-        (DIGEST_IMAGE, (101, 90), None, None, 0),
-        (DIGEST_IMAGE, (99, 50), None, None, 1),
-        (DIGEST_IMAGE, (900, 91), None, None, 1),
-        (DIGEST_IMAGE, None, None, None, 1),  # the disk cannot be read
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (101, 90), 0),
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (99, 50), 1),
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 91), 1),
-        (DIGEST_IMAGE, (900, 50), 'imports = ["/etc/containerd/conf.d/*.toml"]', None, 1),  # its root is unknown
-        ("daturaai/pytorch:latest", (900, 50), None, None, 1),
+        (DIGEST_IMAGE, (101, 90), None, None, 0, "", "/data/containerd"),
+        (DIGEST_IMAGE, (99, 50), None, None, 1, "", "/data/containerd"),
+        (DIGEST_IMAGE, (900, 91), None, None, 1, "", "/data/containerd"),
+        (DIGEST_IMAGE, None, None, None, 1, "", "/data/containerd"),  # the disk cannot be read
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (101, 90), 0, "", "/data/containerd"),
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (99, 50), 1, "", "/data/containerd"),
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 91), 1, "", "/data/containerd"),
+        (DIGEST_IMAGE, (900, 50), 'imports = ["/etc/containerd/conf.d/*.toml"]', None, 1, "", "/data/containerd"),  # its root is unknown
+        ("daturaai/pytorch:latest", (900, 50), None, None, 1, "", "/data/containerd"),
+        # containerd runs on another root than its config file names
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 50), 1, " --root /mnt/b", "/data/containerd"),
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 50), 1, " --config /b.toml", "/data/containerd"),
+        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 50), 1, "", "/var/lib/containerd"),
     ],
 )
 async def test_delete_container_keeps_a_digest_image_only_while_the_disk_has_room(
-    docker_service, monkeypatch, image_name, docker_disk, containerd_config, containerd_disk, removed
+    docker_service, monkeypatch, image_name, docker_disk, containerd_config, containerd_disk, removed,
+    containerd_args, running_root,
 ):
     client = docker_service.rental_docker_client_factory.client
     client.image_name = image_name
@@ -1926,6 +1933,13 @@ async def test_delete_container_keeps_a_digest_image_only_while_the_disk_has_roo
             return _make_ssh_command_result(stdout=f'[["driver-type","{store}"]]')
         if command == containerd_config_command():
             return _make_ssh_command_result(stdout=containerd_config)
+        if command == containerd_daemons_command():
+            return _make_ssh_command_result(stdout=f"/usr/bin/containerd{containerd_args}\n")
+        if command == containerd_plugins_command("/run/containerd/containerd.sock"):
+            return _make_ssh_command_result(stdout="".join(
+                f"Type: {kind}\nID: {name}\nExports:\n  root {running_root}/{kind}.{name}\n"
+                for kind, name in (("io.containerd.snapshotter.v1", "overlayfs"), ("io.containerd.content.v1", "content"))
+            ))
         if command == FREE_DISK_UNDER_DOCKER_ROOT:
             volumes_gone_at_df.append(len(client.removed_volumes))
             disk = docker_disk

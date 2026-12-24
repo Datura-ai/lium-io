@@ -471,17 +471,6 @@ def containerd_root(config: str | None) -> str | None:
     return root
 
 
-async def read_containerd_root(ssh_client: asyncssh.SSHClientConnection) -> str:
-    """containerd's root on a node whose Docker uses the containerd image store; raises when it cannot be told."""
-    read = await ssh_client.run(containerd_config_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
-    if read.exit_status not in (0, _CONTAINERD_NO_CONFIG_EXIT):
-        raise RuntimeError(f"containerd config unreadable (exit {read.exit_status})")
-    root = containerd_root(str(read.stdout) if read.exit_status == 0 else None)
-    if root is None:
-        raise RuntimeError("containerd root not determinable from its config")
-    return root
-
-
 def containerd_daemons_command() -> str:
     """Prints the arguments of every process named containerd on the node, one process per line."""
     each = 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = containerd ] || continue; ' \
@@ -630,26 +619,36 @@ async def image_disk_bytes(
     return sizes.pop() if len(sizes) == 1 and None not in sizes else None
 
 
-async def containerd_store_refusal(ssh_client: asyncssh.SSHClientConnection) -> str | None:
-    """None on Docker's containerd image store with containerd's root on the filesystem of Docker's data root; else
-    which of those could not be confirmed. Refused whenever either cannot be determined, so a flatten never measures
-    the wrong disk (`image_disk_bytes` reads what the image holds on it)."""
+async def read_containerd_root(ssh_client: asyncssh.SSHClientConnection) -> str:
+    """The root the running containerd keeps images under, on Docker's containerd image store; raises RuntimeError
+    when it cannot be told."""
     daemons = await ssh_client.run(containerd_daemons_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
     if daemons.exit_status != 0 or not containerd_daemon_reads_etc_config(str(daemons.stdout)):
-        return "not exactly one containerd reading /etc/containerd/config.toml"
+        raise RuntimeError("not exactly one containerd reading /etc/containerd/config.toml")
     read = await ssh_client.run(containerd_config_command(), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS)
     if read.exit_status not in (0, _CONTAINERD_NO_CONFIG_EXIT):
-        return f"containerd config unreadable (exit {read.exit_status})"
+        raise RuntimeError(f"containerd config unreadable (exit {read.exit_status})")
     config = str(read.stdout) if read.exit_status == 0 else None
     root, address = containerd_root(config), containerd_address(config)
     if root is None or address is None:
-        return "containerd root or socket not determinable from its config"
+        raise RuntimeError("containerd root or socket not determinable from its config")
     # a config rewritten since the daemon started names a root it does not use
     plugins = await ssh_client.run(
         containerd_plugins_command(address), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
     )
     if plugins.exit_status != 0 or not containerd_runs_on_root(str(plugins.stdout), root):
-        return f"running containerd plugins not under {root} (exit {plugins.exit_status})"
+        raise RuntimeError(f"running containerd plugins not under {root} (exit {plugins.exit_status})")
+    return root
+
+
+async def containerd_store_refusal(ssh_client: asyncssh.SSHClientConnection) -> str | None:
+    """None on Docker's containerd image store with containerd's root on the filesystem of Docker's data root; else
+    which of those could not be confirmed. Refused whenever either cannot be determined, so a flatten never measures
+    the wrong disk (`image_disk_bytes` reads what the image holds on it)."""
+    try:
+        root = await read_containerd_root(ssh_client)
+    except RuntimeError as exc:
+        return str(exc)
     same = await ssh_client.run(
         same_filesystem_as_data_root_command(root), check=False, timeout=_DOCKER_READ_TIMEOUT_SECONDS
     )
