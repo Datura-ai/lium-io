@@ -1,4 +1,4 @@
-"""Log the download speed of a miner's nodes that share an uplink. No score reads it (DAH-6266)."""
+"""Log the download speed of a miner's nodes that share an uplink."""
 
 from __future__ import annotations
 
