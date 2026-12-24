@@ -359,10 +359,10 @@ async def test_a_failed_create_record_write_is_retried_until_it_lands(monkeypatc
     else:
         real_remove = redis_service.remove_inflight_backend_create
 
-        async def remove_once_broken(pod_id: str, create_id: str = "") -> None:
+        async def remove_once_broken(pod_id: str, create_id: str = "", lead=None) -> None:
             if failures:
                 raise failures.pop()
-            await real_remove(pod_id, create_id)
+            await real_remove(pod_id, create_id, lead)
 
         redis_service.remove_inflight_backend_create = remove_once_broken
     client = _client(redis_service)
@@ -417,10 +417,10 @@ async def test_a_restart_report_retires_only_its_own_create_record(monkeypatch, 
     real_remove = redis_service.remove_inflight_backend_create
     failures = [ConnectionError("redis blip")] if removal_fails else []
 
-    async def remove_once_broken(pod_id: str, create_id: str = "") -> None:
+    async def remove_once_broken(pod_id: str, create_id: str = "", lead=None) -> None:
         if failures:
             raise failures.pop()
-        await real_remove(pod_id, create_id)
+        await real_remove(pod_id, create_id, lead)
 
     redis_service.remove_inflight_backend_create = remove_once_broken
     client = _client(redis_service)
@@ -2501,6 +2501,65 @@ async def test_restart_settlement_stops_if_lead_changes_before_exec(step):
     [other] = (await service.inflight_backend_creates())["other"]
     assert other.resumes == 0
     assert "other" not in client.resume_by_pod_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_lead", ["successor", None])
+@pytest.mark.parametrize("lost_after_check", [0, 1, 2, 3])
+async def test_a_sweep_that_lost_the_lead_removes_nothing_of_the_new_leader(new_lead, lost_after_check):
+    """0: lost before the sweep; else right after the check of the mark's, the saved report's or the ports' removal."""
+    service = _redis_service()
+    client = _client(service)
+    client._hand_back_lead = MagicMock()
+    await service.add_inflight_backend_create("other", "miner-hk", "exec-1", WorkloadKind.FILLER, "create:cmd")
+
+    async def hand_over():
+        await service.redis.delete(CONNECTOR_LEAD_LOCK_KEY)
+        if new_lead:
+            await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, new_lead)
+        await service.add_pending_pod("miner-hk", "exec-1", "other")
+        await service.record_pending_pod_ports("exec-1", [20003], 900, pod_id="other")
+        await service.add_unacked_container_created("other", "fresh")
+
+    check, checks = service._watch_connector_lead, 0
+
+    async def check_then_hand_over(*args):
+        nonlocal checks
+        await check(*args)
+        checks += 1
+        if checks == lost_after_check:
+            await hand_over()
+
+    service._watch_connector_lead = check_then_hand_over
+    if not lost_after_check:
+        await hand_over()
+    with pytest.raises(redis_service_module.ConnectorLeadLost):
+        await client.fail_creates_cut_off_by_restart_until_done()
+
+    client._hand_back_lead.assert_called_once()
+    assert await service.renting_in_progress("miner-hk", "exec-1", "other")
+    assert await service.pending_pod_ports("exec-1") == {20003}
+    assert await service.unacked_container_created() == {"other": "fresh"}
+    [record] = (await service.inflight_backend_creates())["other"]
+    assert record.resumes == 0 and client.resumed_creates_report is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leads", [True, False])
+async def test_a_sweep_retires_an_ended_creates_record_only_while_it_leads(leads):
+    service = _redis_service()
+    await service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER, "create:cmd")
+    await service.hset("rented_machines_prefix", "1.2.3.4:22", json.dumps({
+        "miner_hotkey": "miner-hk", "executor_id": "exec-1", "containers": [{"name": "pod_pod-1", "pod_id": "pod-1"}],
+    }))
+    sweep = _client(service).fail_creates_cut_off_by_restart()
+    if leads:
+        await sweep
+    else:
+        await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, "successor")
+        with pytest.raises(redis_service_module.ConnectorLeadLost):
+            await sweep
+    assert bool(await service.inflight_backend_creates()) is not leads
 
 
 @pytest.mark.asyncio

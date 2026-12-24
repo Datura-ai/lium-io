@@ -284,7 +284,7 @@ class FakeRedis:
         for field in fields:
             self.hashes.get(key, {}).pop(field, None)
 
-    async def _update_pending_pods(self, miner_hotkey: str, executor_id: str, change, also=None, *, receipt=None):
+    async def _update_pending_pods(self, miner_hotkey: str, executor_id: str, change, also=None, *, receipt=None, lead=None):
         """`RedisService._update_pending_pods`: read, change and write with no await between, so atomic here;
         `also()` first, so a batch that fails applies none of it"""
         assert receipt is None, "receipt transactions require the Redis-backed fixture"

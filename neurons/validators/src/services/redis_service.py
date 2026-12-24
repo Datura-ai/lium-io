@@ -6,7 +6,7 @@ import re
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Callable, Iterable, Literal, NamedTuple
+from typing import Awaitable, Callable, Iterable, Literal, NamedTuple
 
 import redis.asyncio as aioredis
 import redis.exceptions
@@ -1237,11 +1237,18 @@ class RedisService:
         await self.redis.zremrangebyscore(key, "-inf", now)
         return [_parse_pending_port_member(m) for m in await self.redis.zrangebyscore(key, now, "+inf")]
 
-    async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
+    async def release_pending_pod_ports(
+        self, executor_id: str, pod_id: str, lead: tuple[str, bytes | str] | None = None
+    ) -> None:
         """Release ports from a failed create."""
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
-        mine = [m for m in await self.redis.zrange(key, 0, -1) if _parse_pending_port_member(m)[1] == pod_id]
-        if mine:
+
+        async def claimed() -> list:
+            return [m for m in await self.redis.zrange(key, 0, -1) if _parse_pending_port_member(m)[1] == pod_id]
+
+        if lead is not None:
+            await self._remove_under_lead(lead, "zrem", key, claimed)
+        elif mine := await claimed():
             await self.redis.zrem(key, *mine)
 
     @staticmethod
@@ -1811,10 +1818,12 @@ class RedisService:
         *,
         created: bool = False,
         request_id: str | None = None,
+        lead: tuple[str, bytes | str] | None = None,
     ):
         """Every pending mark of the pod, or only its marks of `kind` when given. command_id given (a rent-finished
         bound to one dispatch): only that dispatch's flag and saved report go, and ones that carry no id (written
-        before ids); a reboot's own create keeps its flag and report"""
+        before ids); a reboot's own create keeps its flag and report. `lead` given (the startup sweep): each write
+        holds only while that connector still leads, else ConnectorLeadLost"""
 
         def other_dispatch(item_command_id: str) -> bool:
             return bool(command_id and item_command_id and item_command_id != command_id)
@@ -1831,13 +1840,13 @@ class RedisService:
 
         await self._update_pending_pods(
             miner_hotkey, executor_id, lambda pending_pods: [item for item in pending_pods if keep(item)],
-            receipt=(pod_id, command_id) if created and kind is None else None,
+            receipt=(pod_id, command_id) if created and kind is None else None, lead=lead,
         )
         # Receipts already retired the saved result atomically above. Successful
         # allocations keep their ports until expiry for offers queued before the receipt.
         if kind is None and not created:
-            await self._remove_unacked_container_created_unless(pod_id, other_dispatch)
-            await self.release_pending_pod_ports(executor_id, pod_id)
+            await self._remove_unacked_container_created_unless(pod_id, other_dispatch, lead)
+            await self.release_pending_pod_ports(executor_id, pod_id, lead)
 
     async def accept_create_dispatch(
         self, pod_id: str, command_id: str, accepted_ns: int, create: InflightBackendCreate | None = None,
@@ -1877,6 +1886,27 @@ class RedisService:
         encode = self.redis.get_encoder().encode
         if not token or current is None or encode(current) != encode(token):
             raise ConnectorLeadLost(key)
+
+    async def _remove_under_lead(
+        self, lead: tuple[str, bytes | str], command: str, key: str, members: Callable[[], Awaitable[list]]
+    ) -> None:
+        """Removes what `members` reads from `key` in one transaction with the lead check: after a handoff it can be
+        the new leader's."""
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await self._watch_connector_lead(pipe, *lead)
+                    await pipe.watch(key)
+                    found = await members()
+                    pipe.multi()
+                    if found:
+                        getattr(pipe, command)(key, *found)
+                    else:
+                        pipe.ping()  # the lead is checked at EXEC on an empty read too
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
 
     async def _update_pending_pods(
         self,
@@ -1943,11 +1973,24 @@ class RedisService:
                 except redis.exceptions.WatchError:
                     continue
 
-    async def _remove_unacked_container_created_unless(self, pod_id: str, keep: Callable[[str], bool]) -> None:
+    async def _remove_unacked_container_created_unless(
+        self, pod_id: str, keep: Callable[[str], bool], lead: tuple[str, bytes | str] | None = None
+    ) -> None:
         """keep: called with the saved report's command_id. The delete compares the whole saved report, so one a
         newer dispatch saved after the read is never the one deleted."""
-        saved = await self.hget(UNACKED_CONTAINER_CREATED_KEY, pod_id)
-        if saved is None or keep(_saved_command_id(saved)):
+
+        async def removable() -> str | bytes | None:
+            saved = await self.hget(UNACKED_CONTAINER_CREATED_KEY, pod_id)
+            return None if saved is None or keep(_saved_command_id(saved)) else saved
+
+        if lead is not None:
+
+            async def field() -> list[str]:
+                return [pod_id] if await removable() is not None else []
+
+            await self._remove_under_lead(lead, "hdel", UNACKED_CONTAINER_CREATED_KEY, field)
+            return
+        if (saved := await removable()) is None:
             return
         await self.remove_unacked_container_created(pod_id, saved)
 
@@ -2240,9 +2283,19 @@ class RedisService:
                 except redis.exceptions.WatchError:
                     continue
 
-    async def remove_inflight_backend_create(self, pod_id: str, create_id: str = "") -> None:
+    async def remove_inflight_backend_create(
+        self, pod_id: str, create_id: str = "", lead: tuple[str, bytes | str] | None = None
+    ) -> None:
         """Remove one execution's record; the pod's other executions keep theirs."""
-        await self.hdel(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create_id))
+        field = _inflight_create_field(pod_id, create_id)
+        if lead is None:
+            await self.hdel(INFLIGHT_BACKEND_CREATES_KEY, field)
+            return
+
+        async def record() -> list[str]:
+            return [field]
+
+        await self._remove_under_lead(lead, "hdel", INFLIGHT_BACKEND_CREATES_KEY, record)
 
     async def add_unacked_container_created(self, pod_id: str, message_json: str) -> None:
         await self.hset(UNACKED_CONTAINER_CREATED_KEY, pod_id, message_json)

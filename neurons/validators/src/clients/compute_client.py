@@ -1883,11 +1883,14 @@ class ComputeClient:
             pod_id, functools.partial(self.container_service.redis_service.remove_inflight_backend_create, pod_id, create_id)
         )
 
-    async def _retire_backend_create_record(self, pod_id: str, create_id: str) -> None:
+    async def _retire_backend_create_record(
+        self, pod_id: str, create_id: str, lead: tuple[str, bytes | str] | None = None
+    ) -> None:
         # only that create's own record, so a late removal never erases a newer create's; a failed
         # removal is retried in the background once Redis answers
         remove = functools.partial(
-            self.container_service.redis_service.remove_inflight_backend_create, pod_id, create_id
+            self.container_service.redis_service.remove_inflight_backend_create, pod_id, create_id,
+            lead=lead,
         )
         if not await self._write_backend_create_record(pod_id, remove):
             self._retire_create_in_background(pod_id, remove)
@@ -1913,6 +1916,8 @@ class ComputeClient:
         try:
             await write()
             return True
+        except ConnectorLeadLost:
+            raise
         except Exception as exc:
             self._log_backend_create_tracking_error(pod_id, exc)
             return False
@@ -1921,8 +1926,9 @@ class ComputeClient:
         # a Redis error never holds up the create, but the record must land and then go: besides the
         # restart report, the rented-pod recovery reads it to stay off a pod whose create still runs
         # after its pending mark and create lock expired, and a leftover one would veto it for good
-        while not await self._write_backend_create_record(pod_id, write):
-            await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+        with suppress(ConnectorLeadLost):  # the record is the new leader's now
+            while not await self._write_backend_create_record(pod_id, write):
+                await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
 
     def _log_backend_create_tracking_error(self, pod_id: str, exc: Exception) -> None:
         logger.error(
@@ -2099,6 +2105,8 @@ class ComputeClient:
         resumed MAX_CREATE_RESUMES times is reported failed, which frees the node. Every one's flag is cleared.
         Reports are queued only once the whole sweep succeeded, so a retried sweep never sends one twice."""
         redis_service = self.container_service.redis_service
+        # every write below needs it: after a handoff the marks, ports and records can be the new leader's
+        lead = (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token)
         creates = await redis_service.inflight_backend_creates()
         unacked = await redis_service.unacked_container_created() if creates else {}
         rented = await redis_service.rented_pod_executors() if creates else {}
@@ -2116,7 +2124,7 @@ class ComputeClient:
                 current = await redis_service.current_create_dispatch(pod_id)
                 for item in pod_creates[:]:
                     if item.reboot_command and item.reboot_command != current:
-                        await self._retire_backend_create_record(pod_id, item.create_id)
+                        await self._retire_backend_create_record(pod_id, item.create_id, lead)
                         pod_creates.remove(item)
                 if not pod_creates:
                     continue
@@ -2134,7 +2142,7 @@ class ComputeClient:
                     ):
                         await redis_service.restore_reboot_pending(
                             create.miner_hotkey, create.executor_id, pod_id, command_id, unacked[pod_id],
-                            (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token),
+                            lead,
                         )
             if pod_id in unacked and await self._replayable_success(pod_id, unacked[pod_id], command_id or None):
                 # DAH-5380: it was created, only the report is unanswered; the reconnect replays it ahead of the
@@ -2142,7 +2150,7 @@ class ComputeClient:
                 # pending mark again if the backend has not acknowledged the success.
                 for stale in pod_creates:
                     if not command_id or stale.reboot_command != command_id:
-                        await self._retire_backend_create_record(pod_id, stale.create_id)
+                        await self._retire_backend_create_record(pod_id, stale.create_id, lead)
                 continue
             if not command_id and (
                 # Only a known mismatch proves a cached rental is on the old node.
@@ -2157,25 +2165,25 @@ class ComputeClient:
                 # DAH-5437: a create that ended but whose record removal failed; its container runs (or may, past
                 # the longest create), and a re-run would replace it by name
                 for stale in pod_creates:
-                    await self._retire_backend_create_record(pod_id, stale.create_id)
+                    await self._retire_backend_create_record(pod_id, stale.create_id, lead)
                 continue
             # the validator wipes these flags on its own start; this covers a connector that restarted alone
             if not command_id:
-                await redis_service.remove_pending_pod(create.miner_hotkey, create.executor_id, pod_id)
+                await redis_service.remove_pending_pod(create.miner_hotkey, create.executor_id, pod_id, lead=lead)
             for cut_off in pod_creates:  # whichever of the pod's cut-off creates held it
                 await redis_service.release_cut_off_create_lock(
-                    cut_off.executor_id, pod_id, cut_off.create_id, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+                    cut_off.executor_id, pod_id, cut_off.create_id, *lead
                 )
             if not command_id and create.resumes < MAX_CREATE_RESUMES:
                 for other in pod_creates:
                     if other.create_id != create.create_id:
-                        await self._retire_backend_create_record(pod_id, other.create_id)
+                        await self._retire_backend_create_record(pod_id, other.create_id, lead)
                 to_resume.append((pod_id, create))
                 continue
             if command_id:
                 for other in pod_creates:
                     if other.create_id != create.create_id:
-                        await self._retire_backend_create_record(pod_id, other.create_id)
+                        await self._retire_backend_create_record(pod_id, other.create_id, lead)
                 cached = await redis_service.get_backend_command(command_id)
                 if cached and cached.responses:
                     try:
@@ -2226,16 +2234,14 @@ class ComputeClient:
             if create.reboot_command and isinstance(report, FailedContainerRequest):
                 await redis_service.clear_failed_reboot_marker(
                     create.miner_hotkey, create.executor_id, report.pod_id, create.reboot_command,
-                    CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token,
+                    *lead,
                 )
         # A failed reboot cleanup can hand the sweep to another connector.
         # Only count resumes after that cleanup succeeds.
         for pod_id, create in to_resume:
             # the count survives another restart before the backend's re-send arrives; the re-sent create
             # takes over this record (its create id), so the pod keeps one
-            if not await redis_service.resume_backend_create(
-                pod_id, create, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
-            ):
+            if not await redis_service.resume_backend_create(pod_id, create, *lead):
                 continue
             resumed.append(pod_id)
             self.resume_by_pod_id[pod_id] = (create.resumes + 1, create.create_id)
