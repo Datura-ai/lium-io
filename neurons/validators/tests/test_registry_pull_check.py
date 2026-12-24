@@ -265,7 +265,12 @@ async def test_a_failure_counts_only_if_the_validator_reads_the_manifest_and_a_l
     if isinstance(layer, Exception):
         layer_answer.__aenter__.side_effect = layer
     else:
-        read = AsyncMock(return_value=body) if body is not None else AsyncMock(side_effect=lambda n: asyncio.sleep(60))
+
+        async def read(n):
+            if body is None:
+                await asyncio.sleep(60)
+            return body
+
         layer_answer.__aenter__.return_value = SimpleNamespace(status=layer, content=SimpleNamespace(read=read))
     session.get.side_effect = lambda url, **_: {token_url: token_answer, layer_url: layer_answer}[url]
     session.head.return_value.__aenter__.return_value = SimpleNamespace(
