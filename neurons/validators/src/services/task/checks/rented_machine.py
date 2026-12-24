@@ -960,6 +960,8 @@ class TenantEnforcementCheck:
                     "reason_code": event.reason_code,
                     "check_id": self.check_id,
                     "pod_id": pod_id,
+                    # the backend applies the reset only while no other customer pod is on the node
+                    "rented_pod_ids": [pod_id],
                     "container_name": container_name,
                     "host_gpu_container": host_fault.model_dump(),
                 },
@@ -969,6 +971,7 @@ class TenantEnforcementCheck:
 
 REBOOT_FAILED_POD_STATUS = "REBOOT_FAILED"
 _HOST_GPU_CONTAINER_TIMEOUT_SECONDS = 60
+_HOST_GPU_CONTAINER_LABEL = "io.lium.validator.probe=reboot-failed-host"
 _HOST_OUTPUT_TAIL_CHARS = 256
 _IMAGE_ID_RX = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -1033,7 +1036,7 @@ async def _host_gpu_container_failure(
         return None
     executor_inspect = await ctx.runner.run(
         f"/usr/bin/docker inspect --format '{{{{.Image}}}}' {shlex.quote(executor_container_id)}",
-        timeout=_HOST_GPU_CONTAINER_TIMEOUT_SECONDS,
+        timeout=_host_gpu_container_timeout(ctx),
         retryable=False,
     )
     image_id = executor_inspect.stdout.strip()
@@ -1044,9 +1047,12 @@ async def _host_gpu_container_failure(
     ):
         return None
     gpu_container_run = await ctx.runner.run(
-        "/usr/bin/docker run --rm --network none --gpus all -e NVIDIA_DRIVER_CAPABILITIES=utility "
-        f"--entrypoint nvidia-smi {image_id} -L",
-        timeout=min(_HOST_GPU_CONTAINER_TIMEOUT_SECONDS, max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)),
+        # a run that timed out leaves its container on the host
+        f"/usr/bin/docker ps -aq --filter label={_HOST_GPU_CONTAINER_LABEL}"
+        " | xargs -r /usr/bin/docker rm -f >/dev/null 2>&1; "
+        f"/usr/bin/docker run --rm --label {_HOST_GPU_CONTAINER_LABEL} --network none --gpus all "
+        f"-e NVIDIA_DRIVER_CAPABILITIES=utility --entrypoint nvidia-smi {image_id} -L",
+        timeout=_host_gpu_container_timeout(ctx),
         retryable=False,
     )
     logger.info(
@@ -1058,6 +1064,7 @@ async def _host_gpu_container_failure(
                 "exit_code": gpu_container_run.exit_code,
                 "error_type": gpu_container_run.error_type,
                 "stderr_tail": gpu_container_run.stderr[-_HOST_OUTPUT_TAIL_CHARS:],
+                "stdout_tail": gpu_container_run.stdout[-_HOST_OUTPUT_TAIL_CHARS:],
                 "enforced": settings.REBOOT_FAILED_HOST_CHECK_ENABLED,
             }),
         )
@@ -1069,6 +1076,10 @@ async def _host_gpu_container_failure(
         stderr_tail=gpu_container_run.stderr[-_HOST_OUTPUT_TAIL_CHARS:],
         stdout_tail=gpu_container_run.stdout[-_HOST_OUTPUT_TAIL_CHARS:],
     )
+
+
+def _host_gpu_container_timeout(ctx: Context) -> float:
+    return min(_HOST_GPU_CONTAINER_TIMEOUT_SECONDS, max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS))
 
 
 def _container_state_from_diagnostics(diagnostics: dict[str, object]) -> ContainerState:

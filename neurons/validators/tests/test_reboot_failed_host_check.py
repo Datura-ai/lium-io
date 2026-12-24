@@ -127,6 +127,7 @@ async def test_a_host_that_cannot_start_a_gpu_container_after_a_failed_reboot_is
     evidence = result.updates["clear_verified_job_evidence"]
     assert evidence["reason_code"] == "REBOOT_FAILED_HOST_FAULT"
     assert evidence["pod_id"] == "pod-1"
+    assert evidence["rented_pod_ids"] == ["pod-1"]
     assert evidence["host_gpu_container"]["exit_code"] == 125
     assert "nvidia-container-cli" in evidence["host_gpu_container"]["stderr_tail"]
 
@@ -139,6 +140,9 @@ async def test_the_host_check_runs_the_executors_own_image_with_gpus(context_fac
 
     assert CONTAINER_ID in runner.commands[0]
     assert "--gpus all" in runner.commands[1]
+    label = rented_machine._HOST_GPU_CONTAINER_LABEL
+    assert runner.commands[1].startswith(f"/usr/bin/docker ps -aq --filter label={label} | xargs -r")
+    assert f"docker run --rm --label {label} " in runner.commands[1]
     assert f"--entrypoint nvidia-smi {IMAGE_ID} -L" in runner.commands[1]
 
 
