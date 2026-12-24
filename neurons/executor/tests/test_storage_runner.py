@@ -2231,9 +2231,8 @@ pod = subprocess.Popen(
 try:
     assert pod.stdout.readline().strip() == "ready"
     (pid,) = open(f"/proc/{pod.pid}/task/{pod.pid}/children").read().split()
-    probe = "import ctypes; libc = ctypes.CDLL(None); print([libc.prctl(23, c, 0, 0, 0) for c in (19, 21)])"
     result = subprocess.run(
-        [sys.executable, "-I", "-S", launcher, pid, "/", "/", "/bin/sh", ca, "-c", 'exec "$0" -S -c "$1"', sys.executable, probe],
+        [sys.executable, "-I", "-S", launcher, pid, "/", "/", "/bin/sh", ca, "-c", "grep CapBnd /proc/self/status"],
         capture_output=True, text=True,
     )
 finally:
@@ -2254,7 +2253,8 @@ def test_real_launcher_enters_a_pod_of_its_own_user_namespace_and_drops_the_host
         [*outer, sys.executable, "-c", SAME_USER_DRIVER, str(launcher), str(ca)], capture_output=True, text=True, timeout=60
     )
 
-    assert driver.stdout.strip() == "[0, 0]", driver.stdout + driver.stderr
+    assert driver.stdout.startswith("CapBnd:"), driver.stdout + driver.stderr
+    assert int(driver.stdout.split()[1], 16) & (1 << 19 | 1 << 21) == 0  # CAP_SYS_PTRACE, CAP_SYS_ADMIN
 
 
 IMAGE = "sha256:" + "c" * 64
