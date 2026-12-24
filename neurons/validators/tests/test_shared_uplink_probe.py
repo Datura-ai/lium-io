@@ -3,9 +3,11 @@ import json
 import os
 import subprocess
 import time
+from collections import defaultdict
 from types import SimpleNamespace
 
 from services import shared_uplink_probe
+from services.redis_service import create_started_at_key
 from services.shared_uplink_probe import DOWNLOAD_SECONDS, READY, STREAMS, parse_download, shared_uplinks
 
 from tests.test_roce_link_probe_rounds import roce_host
@@ -60,6 +62,35 @@ class FakeSSH(FakeProcess):
         return None
 
 
+async def _free(_node) -> bool:
+    return False
+
+
+class FakeRedis:
+    """`rented_at_read`: node -> the read of its rental marks from which it shows as rented."""
+
+    def __init__(self, rented_at_read: dict[str, int] | None = None, set=None):
+        self.rented_at_read, self.reads, self.keys = rented_at_read or {}, defaultdict(int), []
+        if set:
+            self.set = set
+
+    async def renting_in_progress(self, miner_hotkey, executor_id):
+        self.reads[executor_id] += 1
+        return False
+
+    async def get(self, key):
+        for name, read in self.rented_at_read.items():
+            if key == create_started_at_key("miner", name) and self.reads[name] >= read:
+                return b"1.0"
+        return None
+
+    async def set(self, key, *_, **__):
+        if key in self.keys:
+            return False
+        self.keys.append(key)
+        return True
+
+
 def _fake_nodes(monkeypatch, failing: str = "") -> list[str]:
     events: list[str] = []
     monkeypatch.setattr(
@@ -94,7 +125,7 @@ def test_no_download_starts_before_every_node_is_ready_and_a_failed_node_holds_n
     events = _fake_nodes(monkeypatch, failing="c")
 
     downloads = asyncio.run(
-        shared_uplink_probe.measure_together([_node(uuid, "192.0.2.1") for uuid in "abc"], None)
+        shared_uplink_probe.measure_together([_node(uuid, "192.0.2.1") for uuid in "abc"], None, _free)
     )
 
     assert max(events.index("a:ready"), events.index("b:ready")) < min(events.index("a:go"), events.index("b:go"))
@@ -111,11 +142,11 @@ def _two_uplinks():
     return [_node(uuid, address) for uuid, address in zip("abcd", ("192.0.2.1", "192.0.2.2", "203.0.113.1", "203.0.113.2"))]
 
 
-def _probe(monkeypatch, results, redis_set, budget: float = 100) -> None:
+def _probe(monkeypatch, results, redis, budget: float = 100) -> None:
     monkeypatch.setattr(shared_uplink_probe.asyncssh, "import_private_key", lambda key: None)
     monkeypatch.setattr(shared_uplink_probe, "budget_left_for_probe", lambda job_started_at: budget)
     asyncio.run(
-        shared_uplink_probe.probe_and_log(results, "key", {}, 0, SimpleNamespace(set=redis_set), "miner")
+        shared_uplink_probe.probe_and_log(results, "key", {}, 0, redis, "miner")
     )
 
 
@@ -128,7 +159,7 @@ def test_a_redis_error_on_one_uplink_leaves_the_other_to_finish_before_the_retur
             raise ConnectionError("redis")
         return True
 
-    _probe(monkeypatch, _two_uplinks(), redis_set)
+    _probe(monkeypatch, _two_uplinks(), FakeRedis(set=redis_set))
 
     assert {"a:go", "b:go", "a:closed", "b:closed"} <= set(events)
     assert not any(event.startswith(("c", "d")) for event in events)
@@ -141,11 +172,8 @@ def test_a_probe_out_of_budget_returns_only_after_every_session_has_closed(monke
     async def never_ends(self):
         await asyncio.sleep(60)
 
-    async def redis_set(*_, **__):
-        return True
-
     monkeypatch.setattr(FakeProcess, "wait", never_ends)
-    _probe(monkeypatch, _two_uplinks(), redis_set, budget=0.1)
+    _probe(monkeypatch, _two_uplinks(), FakeRedis(), budget=0.1)
 
     assert {event for event in events if event.endswith(":closed")} == {f"{name}:closed" for name in "abcd"}
 
@@ -160,7 +188,7 @@ def test_a_dead_node_holds_neither_the_start_nor_the_return(monkeypatch):
     monkeypatch.setattr(FakeProcess, "wait_closed", never_answers)
     monkeypatch.setattr(shared_uplink_probe, "NODE_TIMEOUT_SECONDS", 0.4)
 
-    downloads = asyncio.run(shared_uplink_probe.measure_together(_two_uplinks(), None))
+    downloads = asyncio.run(shared_uplink_probe.measure_together(_two_uplinks(), None, _free))
 
     assert "a:go" in events
     assert [d.together_mbps for d in downloads] == [40.0, 40.0, None, 40.0]
@@ -172,19 +200,11 @@ def test_an_uplink_is_measured_once_per_interval_and_logged(monkeypatch):
     monkeypatch.setattr(shared_uplink_probe.asyncssh, "import_private_key", lambda key: None)
     monkeypatch.setattr(shared_uplink_probe, "get_extra_info", lambda extra: extra)
     monkeypatch.setattr(shared_uplink_probe, "_m", lambda message, extra: logged.append({"message": message, **extra}))
-    keys: set[str] = set()
-
-    class FakeRedis:
-        async def set(self, key, value, ex, nx):
-            if key in keys:
-                return False
-            keys.add(key)
-            return True
-
+    redis = FakeRedis()
     results = [_node("a", "192.0.2.1", 22), _node("b", "192.0.2.1", 23), _node("r", "192.0.2.7", is_rented=True)]
     for _ in range(2):
         asyncio.run(
-            shared_uplink_probe.probe_and_log(results, "key", {}, time.monotonic(), FakeRedis(), "miner")
+            shared_uplink_probe.probe_and_log(results, "key", {}, time.monotonic(), redis, "miner")
         )
 
     assert events.count("a:go") == events.count("b:go") == 1
@@ -193,6 +213,25 @@ def test_an_uplink_is_measured_once_per_interval_and_logged(monkeypatch):
     assert (line["nodes_measured"], line["nodes_rented"], line["nodes_under_floor"]) == (2, 1, 2)
     assert line["total_mbps"] == 80.0
     json.dumps(line)
+
+
+def test_a_node_rented_since_the_cycle_started_downloads_nothing(monkeypatch):
+    events = _fake_nodes(monkeypatch)
+    results = [_node(uuid, "192.0.2.1", port) for port, uuid in enumerate("abcd")]
+
+    # c before its group starts, d while the group gets ready
+    _probe(monkeypatch, results, FakeRedis({"c": 1, "d": 2}))
+
+    assert {event for event in events if event.endswith(":go")} == {"a:go", "b:go"}
+    assert not any(event.startswith("c") for event in events) and "d:closed" in events
+
+
+def test_an_uplink_left_with_one_free_node_is_measured_in_a_later_cycle(monkeypatch):
+    events, redis = _fake_nodes(monkeypatch), FakeRedis({"b": 1})
+
+    _probe(monkeypatch, [_node("a", "192.0.2.1"), _node("b", "192.0.2.2")], redis)
+
+    assert events == [] and redis.keys == []
 
 
 def _run_script(tmp_path, wget: str, stdin: str, lose_session_after: float | None = None) -> str:
@@ -252,6 +291,6 @@ def test_a_lost_session_gets_time_to_stop_its_container_before_the_return(monkey
     monkeypatch.setattr(shared_uplink_probe, "STOP_SECONDS", 0.3)
 
     began = time.monotonic()
-    asyncio.run(shared_uplink_probe.measure_together([_node("a", "192.0.2.1")], None))
+    asyncio.run(shared_uplink_probe.measure_together([_node("a", "192.0.2.1")], None, _free))
 
     assert time.monotonic() - began >= 0.3
