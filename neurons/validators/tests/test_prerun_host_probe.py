@@ -1183,6 +1183,20 @@ async def test_a_gpu_the_probe_could_not_read_is_asked_again_before_the_pull(svc
 
 
 @pytest.mark.asyncio
+async def test_a_probe_that_keeps_the_session_before_a_pull_fails_at_the_probe_step(svc_fixture, monkeypatch):
+    svc = svc_fixture
+    _wire_early_probes(svc, monkeypatch, image_present=False)
+    svc.probe_prerun_host.side_effect = SshSessionMayStillBeTakenError("close not confirmed")
+    live_read = AsyncMock()
+    monkeypatch.setattr(ds_module, "_query_power_state", live_read)
+
+    result = await _run_create_container(svc, _deploy_payload())
+
+    assert result.failure_step == "prerun_host_probe"
+    live_read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_host_read_miss_fails_at_its_own_step(svc_fixture, monkeypatch):
     """Review on lium-platform#3256: the backend counts a host read miss as the node's only under the step name this
     validator uses once the reads no longer share the session with the early probes."""

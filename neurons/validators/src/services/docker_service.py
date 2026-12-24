@@ -13166,11 +13166,12 @@ class DockerService:
                     connections.push_async_callback(settle_filler_removal_at_ssh_connect)
 
                 if early_host_probe is not None and probe_with_power and not image_present:
+                    current_step = "prerun_host_probe"
                     early_probe, _ = await early_host_probe
                     if early_probe is not None and early_probe.power_state_stdout is None:
                         # nvidia-smi failed in the probe: ask once more, so a dead GPU fails before the pull
-                        current_step = "gpu_power_restore"
                         await settle_early_probes()
+                        current_step = "gpu_power_restore"
                         await _query_power_state(ssh_client)
 
                 skip_login = not has_credentials or image_present
