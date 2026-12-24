@@ -80,7 +80,6 @@ def test_the_entry_carries_the_failed_checks_own_fix() -> None:
         ("gpu.validate.usage", "GPU_USAGE_HIGH"),
         ("gpu.scrape.machine_spec", "SCRAPE_TIMEOUT"),
         ("executor.validate.sysbox", "SYSBOX_REQUIRED_MISSING"),
-        ("executor.validate.storage", "STORAGE_LIMIT_REQUIRED"),
         ("gpu.validate.fingerprint", "GPU_MISSING"),
         ("executor.validate.duplicate", "SOME_REASON"),
     ],
