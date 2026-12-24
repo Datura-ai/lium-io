@@ -1460,13 +1460,18 @@ class _PodBridgeHold:
     deadline: float | None = None
 
 
-async def _empty_gpu_page_pool(ssh, default_extra: dict) -> None:
+async def _empty_gpu_page_pool(ssh, own_session: bool, guard_ends: float, default_extra: dict) -> None:
     """Right before a pod starts on a GB10: see EMPTY_GPU_PAGE_POOL. Best-effort: a failure is logged, the start goes on."""
+    # the helper takes up to three times its timeout: a quarter of the time left ends before the guard's deadline
+    seconds = min(GPU_PAGE_POOL_SECONDS, max(0.0, guard_ends - asyncio.get_running_loop().time()) / 4)
     try:
-        done = await _run_closing_channel_on_timeout(ssh, EMPTY_GPU_PAGE_POOL, GPU_PAGE_POOL_SECONDS)
+        done = await _run_closing_channel_on_timeout(ssh, EMPTY_GPU_PAGE_POOL, seconds)
         failed = parse_guard_output(done.stdout or "")["failed"]
-    except SshSessionMayStillBeTakenError:
-        raise
+    except SshSessionMayStillBeTakenError as exc:
+        if not own_session:
+            raise  # the caller's next commands need this connection's only session
+        ssh.abort()
+        failed = [repr(exc)[:300]]
     except Exception as exc:  # noqa: BLE001
         failed = [repr(exc)[:300]]
     if failed:
@@ -5244,7 +5249,7 @@ class DockerService:
         async def _ready(ssh) -> tuple[str, str | None]:
             ensured, failed = await _ensure_and_apply(ssh)
             if not failed:
-                await _empty_gpu_page_pool(ssh, default_extra)
+                await _empty_gpu_page_pool(ssh, own is not None, guard_ends, default_extra)
             return ensured, failed
 
         own = hold.connect if hold is not None and hold.connect is not None else connect
