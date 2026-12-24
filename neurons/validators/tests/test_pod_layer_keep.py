@@ -296,6 +296,18 @@ async def test_a_pod_an_earlier_recreate_left_parked_is_started_when_this_one_is
     assert helper.events == ["open", "prepare", "close", f"start {done.pod}"]
 
 
+@pytest.mark.parametrize("found_journal, refused", [(True, "prepare"), (False, "start")])
+@pytest.mark.asyncio
+async def test_a_pod_down_for_a_lost_gpu_is_the_hosts(recreate, monkeypatch, found_journal, refused):
+    monkeypatch.setattr(docker_service._KeepLayerSwap, "_parked_gpus_missing_from_node", AsyncMock(return_value=True))
+    helper = Helper(found_journal=found_journal, answers={refused: [{"reason": "no_space"}]})
+    done = await recreate(helper, "down")
+
+    assert f"start {done.pod}" not in helper.events
+    assert done.result.error_code == FailedContainerErrorCodes.UnknownError
+    assert done.svc.hold_node_until_probe_passes.called
+
+
 @pytest.mark.asyncio
 async def test_a_start_docker_has_not_ended_is_left_to_the_node_check(recreate):
     helper = Helper(answers={"start": [{"reason": "still_starting"}]})

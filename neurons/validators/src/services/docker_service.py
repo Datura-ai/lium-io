@@ -2559,6 +2559,7 @@ class _EditSwap:
         # the undo's own guard, or its move onto the pod's bridge, refused to start the parked original: the pod may be
         # down whatever the edit failed on
         self.undo_guard_refused = False
+        self.gpus_gone = False  # the undo did not start the pod: a GPU of it is no longer on the node
         # the undo's bridge-lost refusal (the host's), kept to hold the node on it
         self.undo_bridge_lost: BaseException | None = None
         # a kept-layer undo did not end, so the pod's files may not be back yet: never the host's fault (DAH-8672)
@@ -3129,6 +3130,7 @@ class _EditSwap:
         """Bring the pod's container up again once it has its name back."""
         if not start:
             # a kept one stays stopped under its kept name, out of every sweep
+            self.gpus_gone = True
             self.undo_error = "not started: the pod's GPUs are no longer on the node"
             logger.warning(
                 _m(
@@ -15240,9 +15242,13 @@ class DockerService:
                 last_exc,
                 container_vanished=container_vanished,
                 filler_refused=isinstance(e, _FillerRefusedForCustomerCreate),
-                # a pod left down by keeping its files, or by an undo that did not end, is ours (DAH-8672)
+                # a pod left down by keeping its files, or by an undo that did not end, is ours, a lost GPU is not (DAH-8672)
                 undo_guard_refused=edit_swap is not None
-                and (isinstance(last_exc, LayerNotKept) or edit_swap.undo_guard_refused or edit_swap.put_back_failed),
+                and (
+                    (isinstance(last_exc, LayerNotKept) and not edit_swap.gpus_gone)
+                    or edit_swap.undo_guard_refused
+                    or edit_swap.put_back_failed
+                ),
                 undo_bridge_lost=edit_swap is not None and edit_swap.undo_bridge_lost is not None,
                 pod_left_down=edit_swap is None or edit_swap.pod_state_after_undo == "down",
             )
