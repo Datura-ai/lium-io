@@ -2559,7 +2559,8 @@ class _EditSwap:
         # the undo's own guard, or its move onto the pod's bridge, refused to start the parked original: the pod may be
         # down whatever the edit failed on
         self.undo_guard_refused = False
-        self.gpus_gone = False  # the undo did not start the pod: a GPU of it is no longer on the node
+        # the pod is down for the host's reason, whatever the edit failed on: a GPU of it is gone, or its start failed
+        self.host_left_it_down = False
         # the undo's bridge-lost refusal (the host's), kept to hold the node on it
         self.undo_bridge_lost: BaseException | None = None
         # a kept-layer undo did not end, so the pod's files may not be back yet: never the host's fault (DAH-8672)
@@ -3130,7 +3131,7 @@ class _EditSwap:
         """Bring the pod's container up again once it has its name back."""
         if not start:
             # a kept one stays stopped under its kept name, out of every sweep
-            self.gpus_gone = True
+            self.host_left_it_down = True
             self.undo_error = "not started: the pod's GPUs are no longer on the node"
             logger.warning(
                 _m(
@@ -3154,6 +3155,7 @@ class _EditSwap:
             started = await self._run(f"/usr/bin/docker start {shlex.quote(self.container_name)}")
             if started.exit_status != 0:
                 error = f"docker start: {(started.stderr or '').strip()}"
+        self.host_left_it_down = error is not None and not self.undo_guard_refused
         self._report_undo(error)
 
     def _report_undo(self, error: str | None) -> None:
@@ -3181,18 +3183,20 @@ class _KeepLayerSwap(_EditSwap):
         self.create_token = uuid4().hex
         # what the session's first step put back after an earlier recreate: stopped, so it is started if this one fails
         self.recovered_id: str | None = None
+        self.nothing_unfinished = False  # the first step ended: no earlier recreate holds the pod's files
         self.disk_limit_gb: float | None = None
 
     async def find(self) -> str | None:
         """The image of the pod's container, or None when the node has no container of the pod."""
         self.recovered_id = await self._unless_deleted(self.layer.open())
+        self.nothing_unfinished = True
         return await self._prepare()
 
     async def _prepare(self) -> str | None:
         found = await self._unless_deleted(
             self.layer.ask(
                 "prepare",
-                names=[self.container_name, *(f"{self.container_name}{suffix}" for suffix in PARKED_SUFFIXES)],
+                names=self._pod_names,
                 kept_prefix=_kept_container_prefix(self.container_name),
                 token=self.create_token,
             )
@@ -3263,6 +3267,16 @@ class _KeepLayerSwap(_EditSwap):
                 raise
             await self.layer.open()  # a new helper's first step is the undo
 
+    @property
+    def _pod_names(self) -> list[str]:
+        return [self.container_name, *(f"{self.container_name}{suffix}" for suffix in PARKED_SUFFIXES)]
+
+    async def _container_on_node(self) -> str:
+        filters = " ".join(f"--filter name=^{shlex.quote(name)}$" for name in self._pod_names)
+        kept = f"--filter name=^{shlex.quote(_kept_container_prefix(self.container_name))}"
+        listed = await self._run(f"/usr/bin/docker ps -aq --no-trunc {filters} {kept}")
+        return (listed.stdout or "").partition("\n")[0].strip()
+
     async def _is_there(self, container: str) -> bool:
         found = await self._run(f"/usr/bin/docker inspect -f '{{{{.Id}}}}' {shlex.quote(container)}")
         return found.exit_status == 0 and (found.stdout or "").strip() == container
@@ -3316,6 +3330,10 @@ class _KeepLayerSwap(_EditSwap):
                 await self._start_restored(start=not await self._parked_gpus_missing_from_node())
                 if self.undo_error is None:
                     await self._forget(self._restart_key)
+            elif self.nothing_unfinished and isinstance(cause, LayerNotKept):
+                # refused before the park: a pod that was down already, for a lost GPU, is the host's too
+                self.parked_id = self.parked_id or await self._container_on_node()
+                self.host_left_it_down = await self._parked_gpus_missing_from_node()
         except Exception as undo_exc:  # noqa: BLE001 — logged; the create's own result stands
             logger.error(
                 _m(
@@ -15242,10 +15260,11 @@ class DockerService:
                 last_exc,
                 container_vanished=container_vanished,
                 filler_refused=isinstance(e, _FillerRefusedForCustomerCreate),
-                # a pod left down by keeping its files, or by an undo that did not end, is ours, a lost GPU is not (DAH-8672)
+                # a pod left down by keeping its files, or by an undo that did not end, is ours; a lost GPU or a start
+                # that fails with the files back is not (DAH-8672)
                 undo_guard_refused=edit_swap is not None
                 and (
-                    (isinstance(last_exc, LayerNotKept) and not edit_swap.gpus_gone)
+                    (isinstance(last_exc, LayerNotKept) and not edit_swap.host_left_it_down)
                     or edit_swap.undo_guard_refused
                     or edit_swap.put_back_failed
                 ),

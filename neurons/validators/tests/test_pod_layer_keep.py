@@ -22,6 +22,7 @@ from payload_models.payloads import (
 from services import docker_service, pod_layer_keep, rental_docker_sdk
 from services.container_cleanup import ContainerCleanup
 from services.docker_service import DockerService, _CreateCancelledByDelete
+from services.nvidia_devices import COUNTED_HOST_GPU_LIST_CMD
 from services.pod_layer_keep import LayerNotKept, finish_layer_swap
 from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL, RentalDockerSdkClient
 from test_container_cleanup import _real_rented_data
@@ -101,18 +102,30 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, redis_set=None, volume_driver=None, **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, redis_set=None, volume_driver=None, stopped_pod_gpus=None, **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
         payload = _payload(**{**defaults, **payload})
         ssh = _ssh_recording(after_undo=after_undo)
         answer = ssh.run.side_effect
-        ssh.run.side_effect = lambda cmd, *args, **kwargs: (
-            _ssh_result(stdout=on_node, exit_status=0 if on_node else 1)
-            if cmd == f"/usr/bin/docker inspect -f '{{{{.Id}}}}' {NEW}"
-            else answer(cmd, *args, **kwargs)
-        )
+
+        def run(cmd, *args, **kwargs):
+            if cmd == f"/usr/bin/docker inspect -f '{{{{.Id}}}}' {NEW}":
+                return _ssh_result(stdout=on_node, exit_status=0 if on_node else 1)
+            if stopped_pod_gpus is not None:
+                requested, node_gpus = stopped_pod_gpus
+                if cmd.startswith("/usr/bin/docker ps -aq --no-trunc"):
+                    return _ssh_result(stdout="the-stopped-pod\n")
+                if "DeviceRequests" in cmd:
+                    ssh.commands.append(cmd)
+                    return _ssh_result(stdout=json.dumps([{"Capabilities": [["gpu"]], "DeviceIDs": requested}]))
+                if cmd == COUNTED_HOST_GPU_LIST_CMD:
+                    rows = [f"{uuid}, {minor}" for minor, uuid in enumerate(node_gpus or [])]
+                    return _ssh_result(stdout="\n".join([str(len(rows)), *rows]), exit_status=0 if rows else 1)
+            return answer(cmd, *args, **kwargs)
+
+        ssh.run.side_effect = run
         run_with_retries = svc._run_rental_docker_create_with_port_retry
         _patch_happy(svc, monkeypatch, ssh)
         monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", run_with_retries)
@@ -296,7 +309,7 @@ async def test_a_pod_an_earlier_recreate_left_parked_is_started_when_this_one_is
     assert helper.events == ["open", "prepare", "close", f"start {done.pod}"]
 
 
-@pytest.mark.parametrize("found_journal, refused", [(True, "prepare"), (False, "start")])
+@pytest.mark.parametrize("found_journal, refused", [(True, "prepare"), (False, "prepare"), (False, "start")])
 @pytest.mark.asyncio
 async def test_a_pod_down_for_a_lost_gpu_is_the_hosts(recreate, monkeypatch, found_journal, refused):
     monkeypatch.setattr(docker_service._KeepLayerSwap, "_parked_gpus_missing_from_node", AsyncMock(return_value=True))
@@ -306,6 +319,32 @@ async def test_a_pod_down_for_a_lost_gpu_is_the_hosts(recreate, monkeypatch, fou
     assert f"start {done.pod}" not in helper.events
     assert done.result.error_code == FailedContainerErrorCodes.UnknownError
     assert done.svc.hold_node_until_probe_passes.called
+
+
+@pytest.mark.parametrize("node_gpus", [["GPU-old"], ["GPU-other"], None])
+@pytest.mark.asyncio
+async def test_a_stopped_pod_refused_before_the_park_is_the_hosts_only_without_its_gpu(recreate, node_gpus):
+    helper = Helper(answers={"prepare": [{"reason": "no_space"}]})
+    done = await recreate(helper, "down", stopped_pod_gpus=(["GPU-old"], node_gpus))
+
+    assert [c.rsplit(" ", 1)[1] for c in done.commands if "DeviceRequests" in c] == ["the-stopped-pod"]
+    lost = node_gpus == ["GPU-other"]
+    assert (done.result.error_code == FailedContainerErrorCodes.PodDownNotHostFault) != lost
+    assert done.svc.hold_node_until_probe_passes.called == lost
+
+
+@pytest.mark.parametrize("start_error, ours", [
+    (RuntimeError("docker start: no such device"), False),
+    (docker_service.RentalEgressGuardRefused("refused"), True),
+])
+@pytest.mark.asyncio
+async def test_a_refused_pod_docker_cannot_start_again_is_the_hosts(recreate, start_error, ours):
+    helper = Helper(answers={"exchange": [{"reason": "in_use_by_sysbox"}]})
+    done = await recreate(helper, "down", start_error=start_error)
+
+    assert f"start {done.pod}" in helper.events
+    assert (done.result.error_code == FailedContainerErrorCodes.PodDownNotHostFault) == ours
+    assert done.svc.hold_node_until_probe_passes.called != ours
 
 
 @pytest.mark.asyncio
