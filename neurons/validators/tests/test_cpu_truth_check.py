@@ -4,6 +4,7 @@ RED→GREEN: before the check existed, nothing compared the advertised CPU(s) co
 kernel-present population, so a host advertising 176 cores over 44 real ones passed unnoticed. The
 mismatch test fails closed; an inability to measure never fails.
 """
+from __future__ import annotations
 
 from types import SimpleNamespace
 
@@ -31,6 +32,12 @@ def _state(advertised):
     return build_state(specs={"cpu": {"count": advertised}})
 
 
+# ---------------------------- _count_cpu_list (pure) ----------------------------
+
+
+# ---------------------------- behavior ----------------------------
+
+
 @pytest.mark.asyncio
 async def test_mismatch_fails(context_factory):
     # advertised 176 over a 44-core present population — the spoof signature.
@@ -45,3 +52,15 @@ async def test_mismatch_fails(context_factory):
     # flag calculate_scores gates on — see test_mismatch_zeroes_the_final_score.
     assert result.updates["cpu_truth_passed"] is False
     assert "clear_verified_job_info" not in result.updates
+
+
+@pytest.mark.asyncio
+async def test_offlined_cores_not_a_spoof(context_factory):
+    # honest host with cores offlined: present (== lscpu CPU(s)) equals advertised.
+    ctx = context_factory(state=_state(128), ssh=_fake_ssh(present="0-127"))
+    result = await CpuTruthCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.CPU_OK.reason
+
+

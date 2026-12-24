@@ -7,6 +7,9 @@ before dockerd can start any container. app/pre_launch_script.sh runs after dock
 drop must still be there, no docker network may have IPv6, and forwarding must be off again. Either script stops
 the boot when it cannot. Runs the real scripts with stub tools on PATH; addresses are documentation-range ones.
 """
+
+import importlib.util
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -19,6 +22,8 @@ PRE_LAUNCH = APP / "pre_launch_script.sh"
 GATEWAY = "192.0.2.1"
 ROUTE = f"default via {GATEWAY} dev eth0 proto dhcp src 192.0.2.15 metric 100"
 DROP = f"-d {GATEWAY}/32 -m conntrack --ctstate NEW -j DROP"
+SET_V6_OFF = "sysctl -w net.ipv6.conf.all.forwarding=0"
+RESTART = "systemctl restart docker"
 
 
 def _stub(bin_dir: Path, name: str, body: str) -> None:
@@ -81,6 +86,58 @@ def test_init_puts_the_drop_in_place_before_docker_starts(tmp_path):
     assert v6.read_text() == "0"
 
 
+def test_pre_launch_checks_the_drop_and_ipv6_after_the_docker_restart(tmp_path):
+    result, calls, v6 = _run(tmp_path, PRE_LAUNCH)
+    assert result.returncode == 0, result.stderr
+    after = calls[calls.index(RESTART) :]
+    assert f"iptables -C DOCKER-USER {DROP}" in after
+    assert SET_V6_OFF in after
+    assert v6.read_text() == "0"
+
+
+# A VM boot as dstack runs it: dstack-prepare.service (init_script) is ordered before docker.service, and dockerd
+# brings back an unless-stopped rental of the previous boot as it starts, before app-compose.service runs
+# pre_launch_script. The rental notes what is already in place when it starts.
+BOOT = f"""
+: > rental
+bash "{INIT}" || exit 10
+grep -qxF "iptables -I DOCKER-USER {DROP}" "$CALLS" && echo drop >> rental
+[ "$(cat v6_forwarding)" = 0 ] && echo ipv6-off >> rental
+echo "rental started" >> "$CALLS"
+bash "{PRE_LAUNCH}"
+"""
+
+
+def test_reboot_with_a_running_rental_has_the_drop_before_the_rental_starts(tmp_path):
+    result, calls, _ = _run(tmp_path, BOOT)
+    assert (tmp_path / "rental").read_text().split() == ["drop", "ipv6-off"]
+    assert calls.index(f"iptables -I DOCKER-USER {DROP}") < calls.index("rental started")
+    assert result.returncode == 0, result.stderr
+
+
+def _load_compose_hash():
+    # as test_tdx_compose_hash_whitelist: scripts/ is not a package
+    spec = importlib.util.spec_from_file_location(
+        "compose_hash", APP.parent / "scripts" / "compose_hash.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_measured_app_config_runs_init_script_as_dstacks_init_script():
+    # dstack runs app-compose.json's init_script in dstack-prepare.service, before docker.service
+    app_compose = json.loads(_load_compose_hash().measured_app_compose())
+    assert app_compose["init_script"] == INIT.read_text(encoding="utf-8")
+    assert "iptables -I DOCKER-USER -d " in app_compose["init_script"]
+
+
+def test_boot_stops_when_any_docker_network_has_ipv6(tmp_path):
+    result, _, _ = _run(tmp_path, PRE_LAUNCH, docker_v6="true")
+    assert result.returncode != 0
+    assert "docker network with IPv6" in result.stderr
+
+
 FAULTS = [{"iptables_fails": True}, {"route": ""}, {"v6_write_sticks": False}]
 
 
@@ -88,3 +145,10 @@ FAULTS = [{"iptables_fails": True}, {"route": ""}, {"v6_write_sticks": False}]
 def test_boot_stops_when_the_host_cannot_be_kept_off(tmp_path, script, fault):
     result, _, _ = _run(tmp_path, script, **fault)
     assert result.returncode != 0
+
+
+@pytest.mark.parametrize("script", [INIT, PRE_LAUNCH])
+def test_boot_without_an_ipv6_stack_goes_on(tmp_path, script):
+    result, calls, _ = _run(tmp_path, script, v6_forwarding=None)
+    assert result.returncode == 0, result.stderr
+    assert not [c for c in calls if c.startswith("sysctl -w")]

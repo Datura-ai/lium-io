@@ -24,6 +24,38 @@ def _info(**fields) -> ExecutorSSHInfo:
 @pytest.mark.parametrize(
     "fields",
     [
+        # the shapes the node fleet answers with
+        {},
+        {"python_path": "/usr/bin/python3", "root_dir": "/app"},
+        {"port_range": "40400-40500"},
+        {"port_range": "20300, 20311"},
+        {"port_range": "30000,30001,30002"},
+        {"port_range": ""},
+        {"port_range": None, "port_mappings": None},
+        {"port_mappings": "[[30000,40001],[30001,40002]]"},
+        {"port_mappings": "[[60006, 60006]]"},
+        {"port_mappings": ""},
+        # older executors send a port as a digit string
+        {"port_mappings": '[[22, "30001"]]'},
+        {"ssh_host_key": KEY},
+        {"ssh_host_key": f"{KEY} root@node-host_1"},
+        {"ssh_host_key": None},
+        {"ssh_username": "exec-user"},
+        # the validator's own rows for a node that gave no answer
+        {"ssh_username": "", "python_path": "", "root_dir": ""},
+        # the validator reads a malformed range itself and tells the provider
+        {"port_range": "40000:65535"},
+        {"ssh_host_key": f"  {KEY}  "},
+        {"ssh_host_key": "   "},
+    ],
+)
+def test_the_fields_nodes_answer_with_pass(fields):
+    _info(**fields)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
         {"ssh_username": "-oProxyCommand=x"},
         {"ssh_username": "root x"},
         {"python_path": "/bin/true; id"},
@@ -54,6 +86,21 @@ def _info(**fields) -> ExecutorSSHInfo:
 def test_a_field_outside_its_format_is_refused(fields):
     with pytest.raises(pydantic.ValidationError):
         _info(**fields)
+
+
+def test_the_validator_leaves_out_a_node_answered_with_such_a_field_and_keeps_its_siblings():
+    # the validator parses the miner's answer with the same model, so a miner that skips the check gains nothing;
+    # one node out of format does not cost the healthy nodes of the same answer their checks
+    node = _info().model_dump(mode="json")
+    bad = {**node, "uuid": "bad", "python_path": "/bin/true; id"}
+    deep = {**node, "uuid": "deep", "port_mappings": "[" * 1100 + "]" * 1100}
+    answer = AcceptSSHKeyRequest.model_validate(
+        {"executors": [node, bad, deep], "known_executor_ids": ["node", "bad", "deep"]}
+    )
+    assert [e.uuid for e in answer.executors] == ["node"]
+    assert answer.known_executor_ids == ["node", "bad", "deep"]
+    with pytest.raises(pydantic.ValidationError):
+        AcceptSSHKeyRequest.model_validate({"executors": "not a list"})
 
 
 def test_one_machine_listed_under_two_spellings_of_its_id_is_scored_once():

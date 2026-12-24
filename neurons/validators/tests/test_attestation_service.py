@@ -2,28 +2,20 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
-
 import asyncssh  # noqa: E402
 import pytest
-from core.config import settings  # noqa: E402
 from datura.requests.miner_requests import ExecutorSSHInfo  # noqa: E402
-from neurons.validators.src.services.attestation_service import (  # noqa: E402
-    AttestationError,
-    AttestationService,
-)
+from neurons.validators.src.services.attestation_service import AttestationError, AttestationService  # noqa: E402
+from core.config import settings  # noqa: E402
+
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR / ".." / ".." / ".."
 VALIDATOR_SRC = REPO_ROOT / "neurons" / "validators" / "src"
-
-
 if str(VALIDATOR_SRC) not in sys.path:
     sys.path.insert(0, str(VALIDATOR_SRC))
-
-
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
-
 
 FIXTURE_PATH = THIS_DIR / "fixtures" / "tdx_quote.json"
 VERIFIER_RESPONSE_PATH = THIS_DIR / "fixtures" / "verifier_response.json"
@@ -142,3 +134,12 @@ async def test_a_reported_host_key_that_builds_no_policy_is_refused_for_rentals_
         await AttestationService().prepare_host_policy(
             _executor_reporting(f"{_other_key()}\nx"), check_registered_key=check_registered_key
         )
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_reports_no_host_key_gets_an_empty_policy(monkeypatch):
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", None)
+
+    host_policy = await AttestationService().prepare_host_policy(_executor_reporting(None), check_registered_key=False)
+
+    assert host_policy.known_hosts is None

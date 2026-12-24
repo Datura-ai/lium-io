@@ -11,27 +11,36 @@ Covers:
 - G1 topology guard: GPU evidence is emitted only in-CVM with the feature flag on;
   host-mode never emits; a missing NVIDIA stack degrades to a logged None.
 """
+
+import asyncio
+import socket as socketlib
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
 from bittensor_wallet import Keypair
-
-# conftest.py already inserted src/ into sys.path and set required env vars.
-from core.config import settings
+import pytest
 from datura.requests import validator_requests
-from datura.requests.validator_requests import (
-    fresh_upload_nonce,
-    ssh_pubkey_signing_blob,
-)
+from datura.requests.validator_requests import fresh_upload_nonce, ssh_pubkey_removal_blob, ssh_pubkey_signing_blob
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from middlewares.miner import MinerMiddleware
+
+# conftest.py already inserted src/ into sys.path and set required env vars.
+from core.config import settings
 from routes.apis import apis_router
+from services.gpu_attestation_service import GPUAttestationService
 from services.miner_service import MinerService
+from services.tdx_service import TDXQuoteService
 
 _SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdStYghocJM65d3WyCC6wtbXYeqq4wUyfjS3e6wskzJ user@host"
+_NONCE = "ab" * 32
+
+
+# ---------------------------------------------------------------------------
+# Fixtures (same shape as test_upload_ssh_key_auth.py)
+# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="module")
@@ -84,6 +93,59 @@ def _build_payload(miner_kp, validator_kp, nonce=None, signed_nonce="__same__") 
     return payload
 
 
+# ---------------------------------------------------------------------------
+# G3 — signature surface
+# ---------------------------------------------------------------------------
+
+
+def test_swapped_nonce_rejected(client, miner_keypair, validator_keypair):
+    # Arrange — valid signature over one nonce, a different nonce in the payload
+    payload = _build_payload(
+        miner_keypair, validator_keypair, nonce="cd" * 32, signed_nonce=_NONCE
+    )
+
+    # Act / Assert — covers the plan's nonce-swap-with-valid-signature case
+    assert client.post("/upload_ssh_key", json=payload).status_code == 401
+
+
+def test_stripped_nonce_rejected(client, miner_keypair, validator_keypair):
+    # Arrange — validator signed public_key ‖ nonce but the nonce was removed
+    payload = _build_payload(
+        miner_keypair, validator_keypair, nonce=None, signed_nonce=_NONCE
+    )
+
+    # Act / Assert — downgrade-to-legacy verification must fail
+    assert client.post("/upload_ssh_key", json=payload).status_code == 401
+
+
+def test_nonce_without_covering_signature_rejected(client, miner_keypair, validator_keypair):
+    # Arrange — nonce in payload but the signature only covers the public key
+    payload = _build_payload(
+        miner_keypair, validator_keypair, nonce=_NONCE, signed_nonce=None
+    )
+
+    # Act / Assert
+    assert client.post("/upload_ssh_key", json=payload).status_code == 401
+
+
+def test_require_nonce_enforcement_upload_only(
+    client, miner_keypair, validator_keypair, monkeypatch
+):
+    # Arrange — enforcement phase: uploads without a nonce are rejected
+    monkeypatch.setattr(settings, "REQUIRE_ATTESTATION_NONCE", True)
+    no_nonce = _build_payload(miner_keypair, validator_keypair, nonce=None)
+    undated = _build_payload(miner_keypair, validator_keypair, nonce=_NONCE)
+    with_nonce = _build_payload(miner_keypair, validator_keypair, nonce=fresh_upload_nonce())
+
+    # Act / Assert
+    assert client.post("/upload_ssh_key", json=no_nonce).status_code == 401
+    assert client.post("/upload_ssh_key", json=undated).status_code == 401
+    assert client.post("/upload_ssh_key", json=with_nonce).status_code == 200
+    # Removals never carry a nonce (they sign ssh_pubkey_removal_blob) and must keep working during enforcement.
+    removal = {**no_nonce, "validator_signature": "0x" + validator_keypair.sign(ssh_pubkey_removal_blob(_SSH_KEY)).hex()}
+    assert client.post("/remove_ssh_key", json=removal).status_code == 200
+
+
 @pytest.mark.parametrize("age, status", [(0, 200), (590, 200), (-590, 200), (610, 401), (-610, 401)])
 def test_dated_nonce_freshness(client, miner_keypair, validator_keypair, age, status, monkeypatch):
     # I-78: a captured upload signature over a dated nonce is refused once outside the window
@@ -93,3 +155,42 @@ def test_dated_nonce_freshness(client, miner_keypair, validator_keypair, age, st
         m.setattr(validator_requests, "time", SimpleNamespace(time=lambda: minted_at))
         payload = _build_payload(miner_keypair, validator_keypair, nonce=fresh_upload_nonce())
     assert client.post("/upload_ssh_key", json=payload).status_code == status
+
+
+# ---------------------------------------------------------------------------
+# G3 — TDX quote nonce binding
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path_kind, serves_quotes", [("socket", True), ("directory", False), ("missing", False)])
+def test_tdx_quote_served_only_on_the_dstack_socket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path_kind: str, serves_quotes: bool
+) -> None:
+    # Arrange — bare metal: Docker creates a missing bind-mount source as a directory.
+    # Relative path: macOS tmp dirs exceed the AF_UNIX path limit.
+    monkeypatch.chdir(tmp_path)
+    path = Path("dstack.sock")
+    if path_kind == "socket":
+        with socketlib.socket(socketlib.AF_UNIX) as dstack_socket:
+            dstack_socket.bind(str(path))
+    elif path_kind == "directory":
+        path.mkdir()
+    monkeypatch.setattr(settings, "DSTACK_SOCKET_PATH", str(path))
+
+    # Act / Assert
+    assert TDXQuoteService().enabled is serves_quotes
+
+
+# ---------------------------------------------------------------------------
+# G1 — GPU evidence emission topology guard
+# ---------------------------------------------------------------------------
+
+
+
+
+def test_gpu_evidence_only_in_cvm(monkeypatch, tmp_path):
+    # Arrange — no flag: bare metal (no dstack socket) never emits CC evidence
+    monkeypatch.setattr(settings, "DSTACK_SOCKET_PATH", str(tmp_path / "missing.sock"))
+
+    # Act / Assert
+    assert asyncio.run(GPUAttestationService().collect("ab" * 32)) is None

@@ -5,17 +5,21 @@ real ones print (`RESULT_JSON: …`, a cipher line) after an optional sleep, so 
 deadline are measured for real. Fake docker/ports: the mocked docker client returns a container
 publishing one host port of the renting range.
 """
+
+from __future__ import annotations
+
+import asyncio
 import secrets
 import sys
 import textwrap
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import services.local_verify_service as lvs
 from bittensor_wallet import Keypair
-from core.config import settings
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from middlewares.miner import MinerMiddleware
@@ -25,14 +29,17 @@ from payloads.verify import (
     VerifySteps,
     VerifyXStep,
 )
-from routes import apis as apis_module
 from routes.apis import apis_router
 from services.local_verify_service import (
     NonceCache,
     canonical_intent_message,
 )
 
+from core.config import settings
+from routes import apis as apis_module
+
 EXECUTOR_UUID = "exec-0001"
+
 
 FAKE_MATMUL = textwrap.dedent(
     """
@@ -133,6 +140,15 @@ def _signed(body: VerifyIntentBody, keypair) -> dict:
     return wire
 
 
+# --- the service: fake GPU, fake docker -------------------------------------------------------
+
+
+# --- intent hygiene -----------------------------------------------------------------------------
+
+
+# --- the route: auth, flag, replay -----------------------------------------------------------
+
+
 def _app(validator_keypair, monkeypatch) -> FastAPI:
     monkeypatch.setattr(
         "dependencies.auth.VALIDATOR_HOTKEYS_SS58", {"current": validator_keypair.ss58_address}
@@ -171,6 +187,26 @@ def client(validator_keypair, monkeypatch, fake_scripts, fake_docker):
     return TestClient(_from_peer(_app(validator_keypair, monkeypatch), "127.0.0.1"))
 
 
+def test_a_network_peer_is_403_before_the_body_is_read_and_burns_nothing(
+    validator_keypair, monkeypatch, fake_scripts, fake_docker
+):
+    """The result is unsigned, so it must travel inside the validator's pinned SSH channel: the
+    miner's port-forward (a network peer, here the docker gateway) is refused, a valid intent
+    included, and its nonce stays unclaimed for the tunnel to use."""
+    app = _app(validator_keypair, monkeypatch)
+    from_network = TestClient(_from_peer(app, "172.18.0.1"))
+    intent = _signed(_body(steps=VerifySteps(inspector=True)), validator_keypair)
+    refused = from_network.post("/verify", json=intent)
+    assert refused.status_code == 403 and "loopback" in refused.text
+    assert from_network.post("/verify", data=b"not even json").status_code == 403
+    # The QEMU slirp gateway a CVM sees every outside connection from, and the IPv6 forms.
+    assert TestClient(_from_peer(app, "10.0.2.2")).post("/verify", json=intent).status_code == 403
+    assert TestClient(_from_peer(app, "::ffff:10.0.2.2")).post("/verify", json=intent).status_code == 403
+    assert TestClient(_from_peer(app, "testclient")).post("/verify", json=intent).status_code == 403
+    # IPv6 loopback is the tunnel too; the nonce is still unclaimed after every refusal above.
+    assert TestClient(_from_peer(app, "::1")).post("/verify", json=intent).status_code == 200
+
+
 def test_wrong_key_or_tampered_field_is_401(client, validator_keypair):
     stranger = Keypair.create_from_uri("//Stranger")
     assert client.post("/verify", json=_signed(_body(), stranger)).status_code == 401
@@ -201,3 +237,38 @@ def test_an_intent_for_another_miners_executor_is_401_and_not_burnt(client, vali
     foreign = _signed(body.model_copy(update={"miner_hotkey": other_miner}), validator_keypair)
     assert client.post("/verify", json=foreign).status_code == 401
     assert client.post("/verify", json=_signed(body, validator_keypair)).status_code == 200
+
+
+def test_an_intent_for_the_pool_hotkey_runs(client, validator_keypair, monkeypatch):
+    """DAH-5296: a provider moved to Lium-held payouts is reached by the validator as the Lium
+    pool hotkey; its executor runs that intent too, and still refuses a stranger's."""
+    pool = Keypair.create_from_uri("//Pool").ss58_address
+    monkeypatch.setattr(settings, "LIUM_POOL_HOTKEY", pool)
+    steps = VerifySteps(inspector=True)
+    intent = _signed(_body(miner_hotkey=pool, steps=steps), validator_keypair)
+    assert client.post("/verify", json=intent).status_code == 200
+    stranger = Keypair.create_from_uri("//Stranger").ss58_address
+    refused = client.post("/verify", json=_signed(_body(miner_hotkey=stranger), validator_keypair))
+    assert refused.status_code == 401
+
+
+def test_replayed_nonce_is_refused(client, validator_keypair):
+    intent = _signed(_body(steps=VerifySteps(inspector=True)), validator_keypair)
+    assert client.post("/verify", json=intent).status_code == 200
+    replay = client.post("/verify", json=intent)
+    assert replay.status_code == 409 and "nonce" in replay.text
+
+
+
+
+def test_version_advertises_local_verify_and_its_port(client):
+    body = client.get("/version").json()
+
+    assert "local_verify/1" in body["capabilities"]
+    assert body["local_verify_port"] == settings.INTERNAL_PORT
+
+
+def test_a_script_runs_in_the_home_dir_like_an_ssh_session():
+    result = asyncio.run(lvs.run_script([sys.executable, "-c", "import os; print(os.getcwd())"], timeout=10))
+
+    assert result.stdout.strip() == str(Path.home())

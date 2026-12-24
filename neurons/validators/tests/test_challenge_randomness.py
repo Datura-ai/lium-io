@@ -2,7 +2,9 @@
 the Mersenne Twister whose state a node can recover from the seeds it is sent."""
 
 import random
+import secrets
 
+from services import file_encrypt_service, matrix_validation_service as mvs
 from services.matrix_validation_service import VerifierParams
 
 
@@ -19,3 +21,16 @@ def test_matmul_challenges_do_not_follow_the_seeded_global_generator():
     second = _params()
 
     assert (first.dim_n, first.dim_k, first.seed) != (second.dim_n, second.dim_k, second.seed)
+
+
+def test_matmul_seed_and_dimensions_stay_in_range():
+    params = _params()
+
+    assert 1 <= params.seed < 2**31
+    assert 1900 <= params.dim_n <= 2000
+    assert 2000000 <= params.dim_k <= 2586932
+
+
+def test_generators_are_the_os_source():
+    assert isinstance(mvs._rng, secrets.SystemRandom)
+    assert isinstance(file_encrypt_service._rng, secrets.SystemRandom)

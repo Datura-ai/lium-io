@@ -1,4 +1,6 @@
+
 from services.volume_keys import (
+    VolumeKeyDeriver,
     derive_volume_passphrase,
 )
 
@@ -13,3 +15,12 @@ def test_derive_volume_passphrase_is_stable_per_pod():
     assert a == b
     assert a != c
     assert " " not in a
+
+
+def test_material_derives_per_pod():
+    deriver = VolumeKeyDeriver(master_secret=_MASTER_32)
+    material = deriver.material("pod-1")
+    assert material.passphrase == derive_volume_passphrase(_MASTER_32, "pod-1")
+    assert material.key_id == "pod-1"
+
+
