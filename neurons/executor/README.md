@@ -219,7 +219,7 @@ sudo systemctl restart docker
 
 A rental with a disk limit gets its volume from the `vloopback` Docker volume plugin ([`ashald/docker-volume-loopback`](https://github.com/ashald/docker-volume-loopback)), mounted into the pod's Sysbox container. Once Sysbox runs a GPU container, `nvidia_docker_sysbox_setup.sh` does this itself, and re-running it on a working host changes nothing.
 
-If Docker cannot limit a container's disk (it needs overlay2 on xfs mounted with pquota, not the containerd image store), one renter can fill the disk and take the node down. The installer and `--check` then skip all three steps below, count it as a `FIX` and point to `sudo lium gpu-splitting setup --device <spare disk>` ([Docker Storage Setup](https://docs.lium.io/providers/nodes/docker-storage)).
+If Docker cannot limit a container's disk (it needs overlay2 on xfs mounted with pquota, not the containerd image store), one renter can fill the disk and take the node down. The installer and `--check` then skip all three steps below, count it as a `FIX` and point to `sudo "$HOME/.local/bin/lium" gpu-splitting setup --device <spare disk>` ([Docker Storage Setup](https://docs.lium.io/providers/nodes/docker-storage)).
 
 Otherwise the installer:
 
