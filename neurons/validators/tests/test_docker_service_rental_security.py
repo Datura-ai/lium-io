@@ -574,6 +574,26 @@ async def test_a_registry_answer_picks_the_renter_sentence(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("login", [None, "renter"])
+async def test_the_connectors_answer_is_enough_when_the_nodes_docker_gets_none(docker_service, executor_info, keypair, monkeypatch, login):
+    image = "ghcr.io/team/app:prod"
+    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
+    lookup = AsyncMock(return_value="sha256:current")
+    monkeypatch.setattr("services.docker_service.fetch_image_digest", lookup)
+    payload = _base_create_payload(docker_image=image, docker_username=login, docker_password=login)
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    docker_client.registry_check_error = TimeoutError()
+
+    await docker_service.create_container(
+        payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+    )
+
+    assert len(docker_client.run_specs) == 1
+    assert lookup.await_args.args[2] == ((login, login) if login else None)
+
+
+@pytest.mark.asyncio
 async def test_a_docker_session_drop_at_the_registry_check_is_the_hosts_failure_not_the_registrys(
     docker_service,
     executor_info,

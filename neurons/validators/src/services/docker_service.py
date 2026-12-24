@@ -136,7 +136,7 @@ from services.container_cleanup import (
 )
 from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
 from services.node_host import node_owner, node_ssh_connect
-from services.default_docker_image_digest_service import fetch_docker_hub_digest
+from services.default_docker_image_digest_service import OCI_OR_DOCKER_MANIFEST_ACCEPT, fetch_image_digest
 from services.gpu_power_limit import (
     NVIDIA_SMI_TIMEOUT_SECONDS,
     POWER_LIMIT_SET_CONCURRENCY,
@@ -2529,6 +2529,8 @@ class _EditSwap:
         self.left_to_delete = False
         # the wait after `docker kill` ended with Docker answering that the container still runs
         self.running_after_kill = False
+        # the host pid of the init the direct kill saw gone: while Docker still names it, its "running" is stale
+        self.dead_init_pid: str | None = None
         # the create's Docker SDK connection, independent of the SSH session: stops a renamed pod a dead SSH lost track of
         self.docker_client = docker_client
         self.container_name = container_name
@@ -2541,6 +2543,7 @@ class _EditSwap:
         # the parked container's own Docker ID: its removal after the reply can land after a later edit
         # of the pod parked another container under the same name, and removing by name would delete that one
         self.parked_id: str | None = None
+        self.park_restore_state: str | None = None
         self.default_extra = default_extra
         # How restore() brings the parked container back up. Set by the create path once it knows
         # the pod's volume path: a bare `docker start` drops the gocryptfs plaintext mount and the
@@ -2709,8 +2712,8 @@ class _EditSwap:
         self.parked_id = container_id
         stopped = await self._run(f"/usr/bin/docker stop -t 10 {shlex.quote(parked)}")
         if stopped.exit_status != 0 and not await self._killed_after_failed_stop(parked, stopped):
-            # The container cannot be stopped: give it its name back and fail the edit with the
-            # pod exactly as it was. This is the wedge that used to surface as RetryError[...]
+            self.park_restore_state = "unknown"
+            # Try to give the pod its name back. This is the wedge that used to surface as RetryError[...]
             # after a destructive `docker rm -fv`. If even the rename back fails, parked_name
             # stays set so __aexit__ tries the full restore once more. The kill can still land after
             # the wait, so rename back only while Docker still says it runs; a stopped or unreadable
@@ -2724,8 +2727,8 @@ class _EditSwap:
                 if renamed_back.exit_status == 0:
                     self.parked_name = None
             raise (_UnkillableParkedContainer if self.unkillable else Exception)(
-                "[park_current_container] the running container could not be stopped, the pod was left "
-                f"as it was: {(stopped.stderr or '').strip() or f'exit {stopped.exit_status}'}"
+                "[park_current_container] the running container could not be stopped: "
+                f"{(stopped.stderr or '').strip() or f'exit {stopped.exit_status}'}"
             )
         if not self.keep_parked and not await self._layer_safe_to_remove(
             container_id, upper_dir, already_kept=bool(recover_kept)
@@ -2879,6 +2882,8 @@ class _EditSwap:
         stopped, init_gone = await self._docker_reports_stopped(parked, deadline, probe)
         if init_gone:
             direct = re.sub(r"init=\w+", "init=gone", direct)
+        if dead_init := re.search(r"\bpid=(\d+) .*init=gone", direct or ""):
+            self.dead_init_pid = dead_init.group(1)
         # processes of the container that outlived the direct kill (or a kill that verified no id) fail the park,
         # whatever Docker reports of the container
         return direct, stopped and not DockerCommand.processes_left(direct)
@@ -2943,7 +2948,7 @@ class _EditSwap:
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         try:
-            return await self._finish(exc)
+            result = await self._finish(exc)
         finally:
             # after the parked container is gone or renamed back, never before
             await self._record_parked(False)
@@ -2958,6 +2963,37 @@ class _EditSwap:
             )
             if ours_may_leave_it_down and not self.replacement_is_up:
                 self.pod_state_after_undo = await self._observed_pod_state()
+
+        # Keep reporting off the critical path for cleanup and billing classification.
+        if self.park_restore_state and not self.left_to_delete:
+            self.park_restore_state = await self._park_restore_observation()
+        return result
+
+    async def _park_restore_observation(self) -> str:
+        """DAH-8371: report only the original container, separately from billing classification."""
+        if not self.parked_id:
+            return "unknown"
+        try:
+            command = (
+                "/usr/bin/docker inspect --type container -f '{{.Id}} {{.Name}} {{.State.Status}} {{.State.Pid}}' "
+                + shlex.quote(self.parked_id)
+            )
+            # Bound open, wait and close separately. The normal ten-second margin on
+            # each phase could outlast the delete's 30-second cancellation budget.
+            result = await _run_closing_channel_on_timeout(
+                self.ssh_client, _host_bounded_command(command, 2), timeout=2
+            )
+            identity, name, status, init_pid = (result.stdout or "").split()
+            if result.exit_status or identity != self.parked_id or name != f"/{self.container_name}":
+                return "unknown"
+            if status == "running":
+                return "unknown" if init_pid == self.dead_init_pid else "running"
+            if status in ("dead", "exited"):
+                return "down"
+        except Exception:
+            # A diagnostic read must never replace the original failure.
+            return "unknown"
+        return "unknown"
 
     async def _observed_pod_state(self) -> str:
         """What Docker reports for the pod after a failed edit, by its own name and its parked name: "running" when
@@ -11804,9 +11840,13 @@ class DockerService:
                     ),
                     exc_info=True,
                 )
-                if isinstance(exc, asyncssh.ConnectionLost):
+                # asyncssh reports output it cannot decode this way: the build did run
+                if isinstance(exc, asyncssh.ProtocolError) and "codec can't decode" in str(exc):
+                    return CustomBuildOutcome(False, "docker_build", "the build printed output that is not valid UTF-8")
+                if isinstance(exc, asyncssh.ConnectionLost | asyncssh.ProtocolError):
                     return CustomBuildOutcome(False, "build_ssh_lost", CUSTOM_BUILD_SSH_LOST_REASON)
-                return CustomBuildOutcome(False, "docker_build", "build command could not be run on the executor")
+                # the build never started, so the renter's Dockerfile is not the cause: docker_build would tell them so
+                return CustomBuildOutcome(False, "build_exec", "build command could not be run on the executor")
             if not ok:
                 # A build that printed "process timed out" and failed carries BUILD_FAILED_RC= too;
                 # only the streamer's bare sentinel is a timeout.
@@ -12895,13 +12935,17 @@ class DockerService:
             async with AsyncExitStack() as connections:
                 # DAH-3980: the registry digest a present image is checked against (DAH-3873), asked
                 # from here while the SSH connects; the host's daemon took ~2 s for the same answer
-                docker_hub_digest_lookup: asyncio.Task[str | None] | None = None
-                # with credentials the image is usually private: an anonymous lookup only gets a 401,
-                # and the daemon path below asks the registry with the rent's credentials
-                if not is_custom_build and not has_credentials:
-                    docker_hub_digest_lookup = asyncio.create_task(fetch_docker_hub_digest(payload.docker_image))
+                digest_lookup: asyncio.Task[str | None] | None = None
+                if not is_custom_build:
+                    digest_lookup = asyncio.create_task(
+                        fetch_image_digest(
+                            payload.docker_image,
+                            OCI_OR_DOCKER_MANIFEST_ACCEPT,
+                            (payload.docker_username, payload.docker_password) if has_credentials else None,
+                        )
+                    )
                     # a failed connect or an early return must not leave the lookup running
-                    connections.callback(docker_hub_digest_lookup.cancel)
+                    connections.callback(digest_lookup.cancel)
                 ssh_client, docker_client = await self._connect_ssh_and_docker(
                     connections,
                     connect_with_phase_timing(
@@ -13078,20 +13122,17 @@ class DockerService:
                     image_present = local_repo_digests is not None
                     # DAH-3873: a mutable tag (`:prod`) on the host can be an old build. Pull when the
                     # registry tag moved. The local image is used only on a registry answer for this
-                    # rent (anonymous from the connector, or with the rent's own credentials below): a
+                    # rent (from the connector, or from the host's daemon below): a
                     # copy another renter pulled must not reach a renter the registry would refuse.
                     # A digest reference needs that answer even when the host seems not to have it (or
                     # the inspect failed): the daemon can complete its pull from cached content without
                     # asking the registry. A tag pull always asks the registry for the tag.
                     if not image_present and "@" not in payload.docker_image:
-                        if docker_hub_digest_lookup is not None:
-                            docker_hub_digest_lookup.cancel()
-                    elif (
-                        docker_hub_digest_lookup is not None
-                        and (docker_hub_digest := await docker_hub_digest_lookup) is not None
-                    ):
+                        if digest_lookup is not None:
+                            digest_lookup.cancel()
+                    elif digest_lookup is not None and (connector_digest := await digest_lookup) is not None:
                         image_present = any(
-                            repo_digest.endswith(f"@{docker_hub_digest}")
+                            repo_digest.endswith(f"@{connector_digest}")
                             for repo_digest in local_repo_digests or ()
                         )
                         logger.info(
@@ -13099,7 +13140,7 @@ class DockerService:
                                 "Registry digest checked from the connector",
                                 extra=get_extra_info({
                                     **default_extra,
-                                    "registry_digest": docker_hub_digest,
+                                    "registry_digest": connector_digest,
                                     "local_image_current": image_present,
                                 }),
                             )
@@ -14887,6 +14928,11 @@ class DockerService:
                         else {}
                     ),
                     # a failed edit's undo that did not bring the pod back: the reason never reads as restored
+                    **(
+                        {"pod_state_after_undo": edit_swap.park_restore_state}
+                        if edit_swap is not None and edit_swap.park_restore_state
+                        else {}
+                    ),
                     **({"undo_error": edit_swap.undo_error} if edit_swap is not None and edit_swap.undo_error else {}),
                 }),
             )

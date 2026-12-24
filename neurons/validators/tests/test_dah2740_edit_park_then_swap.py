@@ -85,7 +85,7 @@ def _kept(payload) -> str:
     return f"kept_unmounted_{payload.pod_id}_{_PARKED_AT}"
 
 
-def _ssh_recording(*, container_present: bool = True, stop_exit: int = 0, rename_back_exit: int = 0, listed_with_ids: bool = True, kill_stops: bool = False, after_undo: str = "running"):
+def _ssh_recording(*, container_present: bool = True, stop_exit: int = 0, rename_back_exit: int = 0, listed_with_ids: bool = True, kill_stops: bool = False, after_undo: str = "running", restored_status: str = "running", restored_pid: str = "4242"):
     """An ssh mock that answers docker like a host with (or without) the pod's container, recording every command."""
     client = AsyncMock()
     client.image_exists_result = True
@@ -126,6 +126,9 @@ def _ssh_recording(*, container_present: bool = True, stop_exit: int = 0, rename
             return _ssh_result(exit_status=stop_exit, stderr="tried to kill container, but did not receive an exit event")
         if "docker inspect -f '{{.State.Running}}'" in cmd:
             return _ssh_result(stdout="false\n" if kill_stops else "true\n")
+        if "{{.Id}} {{.Name}} {{.State.Status}} {{.State.Pid}}" in cmd:  # DAH-8371: the original container, read after the undo
+            parked_id = shlex.split(cmd)[-1]
+            return _ssh_result(stdout=f"{parked_id} /{parked_id.removeprefix('id-')} {restored_status} {restored_pid}\n")
         if "docker inspect -f '{{.State.Status}}'" in cmd:
             return _ssh_result(stdout="running\n")
         if "docker rename" in cmd and cmd.split()[-2].endswith(EDIT_PARKED_SUFFIX) or cmd.startswith("/usr/bin/docker rename kept_unmounted_"):  # parked -> original name
@@ -912,15 +915,19 @@ async def test_a_container_that_requests_all_gpus_is_started_without_reading_the
 
 
 @pytest.mark.parametrize(
-    ("stop_exit", "listed_with_ids", "details", "renamed"),
-    [(1, True, ("could not be stopped", "did not receive an exit event"), True), (0, False, ("without its container ID",), False)],
-    ids=["unstoppable", "listed_without_its_id"],  # the removal after the reply could only go by name, which a later edit reuses
+    ("stop_exit", "listed_with_ids", "details", "renamed", "restored_status", "state"),
+    [
+        (1, True, ("could not be stopped", "did not receive an exit event"), True, "running", "running"),
+        (1, True, ("could not be stopped", "did not receive an exit event"), True, "exited", "down"),
+        (0, False, ("without its container ID",), False, "running", None),
+    ],
+    ids=["unstoppable", "unstoppable_then_exited", "listed_without_its_id"],  # the removal after the reply could only go by name, which a later edit reuses
 )
 @pytest.mark.asyncio
-async def test_an_unstoppable_container_fails_the_edit_before_anything_is_destroyed(svc, monkeypatch, stop_exit, listed_with_ids, details, renamed):
+async def test_an_unstoppable_container_fails_the_edit_before_anything_is_destroyed(svc, monkeypatch, stop_exit, listed_with_ids, details, renamed, restored_status, state):
     payload = _edit_payload()
     monkeypatch.setattr("services.docker_service._PARK_KILL_SETTLE_SECONDS", 0)
-    ssh = _ssh_recording(stop_exit=stop_exit, listed_with_ids=listed_with_ids)
+    ssh = _ssh_recording(stop_exit=stop_exit, listed_with_ids=listed_with_ids, restored_status=restored_status)
     _patch_happy(svc, monkeypatch, ssh)
     name, parked = _pod_name(payload), _kept(payload)
 
@@ -929,6 +936,9 @@ async def test_an_unstoppable_container_fails_the_edit_before_anything_is_destro
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "park_current_container"
     assert all(detail in result.detail for detail in details)
+    if stop_exit:
+        assert "the pod was left as it was" not in result.detail
+        assert f'"pod_state_after_undo": "{state}"' in result.detail
     assert _docker(ssh.commands, "rename") == [
         f"/usr/bin/docker rename {name} {parked}",
         f"/usr/bin/docker rename {parked} {name}",
@@ -1015,7 +1025,8 @@ async def test_only_an_init_that_outlives_sigkill_is_unkillable(
     monkeypatch.setattr("services.docker_service._PARK_KILL_SETTLE_SECONDS", 0)
     monkeypatch.setattr("services.docker_service._PARK_KILL_WAIT_SECONDS", 10)
     payload = _edit_payload()
-    ssh = _ssh_recording(stop_exit=1)
+    # once Docker reports the stop, the undo starts the container again with a new init
+    ssh = _ssh_recording(stop_exit=1, restored_pid="4242" if docker_catches_up_after is None else "5151")
     inner = ssh.run
     reads_after_direct_kill = []
 
@@ -1043,6 +1054,9 @@ async def test_only_an_init_that_outlives_sigkill_is_unkillable(
     else:
         assert isinstance(result, FailedContainerRequest)
         assert result.failure_step == step
+        # DAH-8371: Docker's "running" proves nothing while it still names the dead init
+        state = "unknown" if init == "gone" and docker_catches_up_after is None else "running"
+        assert f'"pod_state_after_undo": "{state}"' in result.detail
         svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
 
 
@@ -1170,6 +1184,8 @@ async def test_an_init_that_exits_after_the_first_reading_is_not_unkillable(svc,
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == step
+    state = "unknown" if init_exits_on_read else "running"
+    assert f'"pod_state_after_undo": "{state}"' in result.detail
     assert init_reads, "init was never re-read"
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
 
@@ -2101,6 +2117,11 @@ async def test_park_renames_back_only_when_a_last_read_says_it_still_runs(svc, m
     assert result.failure_step == "park_current_container"
     assert len(reads) == 2
     after_last_read = ssh.commands[after_last_read_at[0] :]
+    # The diagnostic read must follow the entire undo. It cannot drive another rename or start.
+    assert after_last_read[-1] == (
+        "/usr/bin/docker inspect --type container -f '{{.Id}} {{.Name}} {{.State.Status}} {{.State.Pid}}' " + f"id-{name}"
+    )
+    after_last_read = after_last_read[:-1]
     if park_renames_back:
         assert after_last_read == [f"/usr/bin/docker rename {parked} {name}"]
         svc._bring_up_existing_container.assert_not_awaited()
@@ -3429,3 +3450,26 @@ async def test_failed_edit_retries_only_its_replacement_before_rename(occupied, 
     assert [cmd for cmd in attempts if "docker rm" in cmd] == [removed, removed]
     assert bool(swap.undo_error) == occupied
     assert ("/usr/bin/docker start pod_abc" in attempts) == (not occupied)
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        ("original /pod running 5151", "running"),
+        ("original /pod running 4242", "unknown"),  # the init the direct kill saw gone
+        ("original /pod exited 0", "down"),
+        ("original /pod restarting 0", "unknown"),
+        ("other /pod running 5151", "unknown"),
+        ("original /parked running 5151", "unknown"),
+        ("", "unknown"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_park_restore_observation_requires_original_identity(answer, expected, monkeypatch):
+    swap = docker_service._EditSwap(_ssh_recording(), "pod", {}, redis=Mock(), executor_id="ex-1")
+    swap.parked_id = "original"
+    swap.dead_init_pid = "4242"
+    inspect = AsyncMock(return_value=SimpleNamespace(stdout=answer, exit_status=0))
+    monkeypatch.setattr(docker_service, "_run_closing_channel_on_timeout", inspect)
+    assert await swap._park_restore_observation() == expected
+    inspect.assert_awaited_once()
