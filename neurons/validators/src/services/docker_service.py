@@ -7341,6 +7341,17 @@ class DockerService:
             return stale_containers
         return []
 
+    async def _rental_probe_pods(self, names: list[str], default_extra: dict) -> set[str]:
+        if not names:
+            return set()
+        try:
+            recorded = await self.redis_service.hgetall(f"{RENTAL_PROBE_PODS_PREFIX}{default_extra['executor_uuid']}")
+        except Exception as exc:
+            extra = {**default_extra, "error_type": exc.__class__.__name__}
+            logger.warning(_m("Rental probe pods could not be read", extra=get_extra_info(extra)))
+            return set()
+        return {pod.decode() if isinstance(pod, bytes) else pod for pod in recorded}
+
     async def _pods_with_closed_rental(self, names: list[str], default_extra: dict) -> set[str]:
         """The ``names`` whose rental the backend confirms closed, plus names that are not `pod_<uuid>` (the
         backend names every pod it creates after the pod's uuid, so such a name is no newer create's pod) and
@@ -7348,13 +7359,7 @@ class DockerService:
         No backend client, no answer, an error or a timeout keeps the pod: a removal cannot be undone.
         At most MAX_UNLISTED_POD_LOOKUPS pods are asked about per sweep; the rest are kept unchecked."""
         lookups = skipped = 0
-        try:
-            recorded = await self.redis_service.hgetall(f"{RENTAL_PROBE_PODS_PREFIX}{default_extra['executor_uuid']}")
-            probe_pods = {pod.decode() if isinstance(pod, bytes) else pod for pod in recorded}
-        except Exception as exc:
-            probe_pods = set()
-            logger.warning(_m("Rental probe pods could not be read", extra=get_extra_info({**default_extra, "error_type": exc.__class__.__name__})))
-
+        probe_pods = await self._rental_probe_pods(names, default_extra)
         # one deadline for the whole sweep, so a long list never multiplies a stalled backend's wait on the create
         deadline = asyncio.get_running_loop().time() + _POD_RENTAL_ACTIVE_TIMEOUT_SECONDS
 

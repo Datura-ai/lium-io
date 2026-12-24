@@ -14781,7 +14781,7 @@ async def test_a_create_takes_the_ports_and_the_container_of_our_own_rental_prob
 ):
     """Prod 24 Dec 2026: the rental probe held all 4 ports of a node; the backend does not know its pod, so the
     renter's create that had waited for the probe failed with "No port mappings found"."""
-    from services.redis_service import RENTAL_PROBE_PODS_PREFIX
+    from services.redis_service import RENTAL_PROBE_PODS_PREFIX, _parse_pending_port_member
 
     probe_id, unknown_id = str(uuid4()), str(uuid4())
     docker_service.backend_client = SimpleNamespace(get_pod_rental_active=AsyncMock(return_value=None))
@@ -14789,7 +14789,10 @@ async def test_a_create_takes_the_ports_and_the_container_of_our_own_rental_prob
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = AsyncMock()
     docker_service.redis_service.pending_pod_port_claims = AsyncMock(
-        return_value=[(20000, probe_id), (20001, probe_id), (20002, unknown_id)]
+        return_value=[
+            _parse_pending_port_member(member)
+            for member in (f"20000:{probe_id}", f"20001:{probe_id}", f"20002:{unknown_id}")
+        ]
     )
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20003)]
 
