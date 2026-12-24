@@ -58,6 +58,7 @@ from services.docker_service import (
     _should_encrypt_local_volume,
     rental_volume_is_sparse,
 )
+from services.host_memory_guard import EMPTY_GPU_PAGE_POOL, GPU_PAGE_POOL_EMPTIED
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerNameTakenOnRetry,
@@ -2683,17 +2684,22 @@ def _patch_delete_container_connect(docker_service, monkeypatch, retry_ssh_mock)
 
 
 @pytest.mark.asyncio
-async def test_create_customer_rental_starts_inspector_collector(docker_service, monkeypatch):
+@pytest.mark.parametrize("gb10", [True, False])
+async def test_create_customer_rental_starts_inspector_collector(docker_service, monkeypatch, gb10):
     ssh_client = _patch_create_container_happy_path(docker_service, monkeypatch)
     lifecycle_spy = AsyncMock()
     monkeypatch.setattr(docker_service, "_run_inspector_collector_lifecycle", lifecycle_spy)
-    memory_guard_spy = AsyncMock(return_value={"set": [], "failed": []})
+    memory_guard_spy = AsyncMock(return_value={"set": [GPU_PAGE_POOL_EMPTIED] if gb10 else [], "failed": []})
     monkeypatch.setattr("services.docker_service.apply_host_memory_guard", memory_guard_spy)
     guard_calls_at_docker_run: list[int] = []
+    pool_emptied_at_docker_run: list[bool] = []
     real_docker_run = docker_service._run_rental_docker_create_with_port_retry
+    ssh_client.create_process = Mock(side_effect=ssh_client.create_process)
 
     async def docker_run(**kwargs):
         guard_calls_at_docker_run.append(memory_guard_spy.await_count)
+        commands = [call.args[0] for call in ssh_client.create_process.call_args_list]
+        pool_emptied_at_docker_run.append(EMPTY_GPU_PAGE_POOL in commands)
         return await real_docker_run(**kwargs)
 
     monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", docker_run)
@@ -2744,6 +2750,8 @@ async def test_create_customer_rental_starts_inspector_collector(docker_service,
 
     # the host memory guard is on the host before docker run starts the pod, on the create's session
     assert guard_calls_at_docker_run == [1]
+    # a GB10's driver pool is emptied again after the fillers went, so the pod's GPU memory counts against its limit
+    assert pool_emptied_at_docker_run == [gb10]
     assert memory_guard_spy.await_args.args[0] is ssh_client
     # the reply does not wait for the collector or the session close: both come after the return
     lifecycle_spy.assert_not_awaited()

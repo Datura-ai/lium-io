@@ -14,7 +14,9 @@ from types import SimpleNamespace
 import pytest
 
 from services.host_memory_guard import (
+    EMPTY_GPU_PAGE_POOL,
     EXECUTOR_MEMORY_MIN_MIB,
+    GPU_PAGE_POOL_EMPTIED,
     MIB,
     UNIT_MEMORY_MIN_MIB,
     _host_memory_min_script,
@@ -40,6 +42,28 @@ async def test_apply_never_raises_on_ssh_failure():
     result = await apply_host_memory_guard(SimpleNamespace(run=run))
 
     assert result["failed"] == ["ssh OSError('connection lost')"]
+
+
+@pytest.mark.parametrize(
+    "model, pools, emptied",
+    [("NVIDIA GB10", 529, True), ("NVIDIA GB10", 0, False), ("NVIDIA H100 PCIe", 529, False)],
+)
+def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, model, pools, emptied):
+    # GPU pages a GB10's driver reuses from its pool are not charged to the pod's memory limit
+    driver = tmp_path / "nvidia"
+    (driver / "gpus" / "000f:01:00.0").mkdir(parents=True)
+    (driver / "gpus" / "000f:01:00.0" / "information").write_text(f"Model: \t\t {model}\n")
+    (driver / "params").write_text(f"EnableMSI: 1\nEnableSystemMemoryPools: {pools}\n")
+    drop_caches = tmp_path / "drop_caches"
+    script = EMPTY_GPU_PAGE_POOL.replace("/proc/1/root/proc/driver/nvidia", str(driver)).replace(
+        "/proc/sys/vm/drop_caches", str(drop_caches)
+    )
+
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout
+
+    assert (GPU_PAGE_POOL_EMPTIED in parse_guard_output(out)["set"]) is emptied
+    assert (drop_caches.exists() and drop_caches.read_text() == "2\n") is emptied
+    assert host_memory_guard_script().startswith(EMPTY_GPU_PAGE_POOL)
 
 
 def _fake_bin(tmp_path, name, body):
