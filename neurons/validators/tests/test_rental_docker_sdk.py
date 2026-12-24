@@ -276,3 +276,14 @@ def test_a_retried_create_adopts_only_the_container_this_create_labelled(labels)
     with pytest.raises(rental_docker_sdk.ContainerNameHeldByOtherCreate, match="did not make it"):
         RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
     assert api.started == []
+
+
+@pytest.mark.asyncio
+async def test_registry_digest_without_credentials_asks_anonymously_never_with_the_clients_own():
+    # docker-py reads auth_config=None as "use the client's configured credentials"
+    api_client = FakeApiClient()
+    client = RentalDockerSdkClient(api_client)
+
+    assert await client.registry_digest(image="ghcr.io/org/app:prod") == "sha256:remote"
+
+    assert api_client.distribution_calls == [{"image": "ghcr.io/org/app:prod", "auth_config": {}}]
