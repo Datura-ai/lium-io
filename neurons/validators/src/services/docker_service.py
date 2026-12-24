@@ -127,6 +127,7 @@ from services.const import (
     PREFERRED_POD_PORTS,
 )
 from services.container_cleanup import (
+    FREE_DISK_UNDER_DOCKER_ROOT,
     NO_EXEC_FILLER_IMAGE_REPOSITORIES,
     REMOVE_CACHE_SWEEP_CONTAINER,
     evict_cache_volumes_oldest_first,
@@ -1092,6 +1093,15 @@ def _parse_remove_and_list_containers(stdout: str) -> RemoveAndListContainersOut
     return RemoveAndListContainersOutput(
         rm_exit_status, parse_container_listing(names) if ps_statuses == ["0"] else None
     )
+
+
+async def _docker_disk_is_low(ssh_client: asyncssh.SSHClientConnection) -> bool:
+    """Docker's disk has less free than the rental listing asks for; a disk that cannot be read counts as low."""
+    try:
+        result = await ssh_client.run(FREE_DISK_UNDER_DOCKER_ROOT, timeout=30)
+        return parse_df_available_bytes(result.stdout or "") < DPHN_CACHE_LISTING_FLOOR_GB * 1024**3
+    except Exception:
+        return True
 
 
 def _docker_root_dir_shell() -> str:
@@ -17786,13 +17796,10 @@ class DockerService:
                                 self.redis_service, cleared_cap_claims, log_extra=default_extra
                             )
 
-                # DAH-6314: the image this pod ran, removed after the pod if a re-pull left it untagged. An image
-                # rented by digest is untagged from the start and stays, or every next pod pulls it whole again.
-                image_id = ""
+                # DAH-6314: the image this pod ran, removed after the pod if a re-pull left it untagged
+                image_id = image_name = ""
                 with _best_effort_delete_step(log, "read_pod_image_id"):
-                    image_id = await docker_client.container_image_id(
-                        container=payload.container_name, skip_pinned=True
-                    )
+                    image_id, image_name = await docker_client.container_image(container=payload.container_name)
 
                 # a failed or skipped first wipe keeps the SDK stop: its fresh SSH dial may fail while the open
                 # Docker connection is healthy, and the own-connection wait would then skip the grace
@@ -17891,16 +17898,6 @@ class DockerService:
                         payload.miner_hotkey, payload.executor_id,
                     )
 
-                # DAH-6314: never a host-wide prune here: it collects the layers a renter's pull on this host is
-                # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
-                if image_id:
-                    with _best_effort_delete_step(log, "remove_untagged_pod_image"):
-                        await run_logged_rental_docker_sdk_operation(
-                            operation="remove_untagged_image",
-                            log_extra=default_extra,
-                            call=partial(docker_client.remove_image_if_untagged, image_id=image_id),
-                        )
-
                 # DAH-3467: after a removal confirmed by inspect, a volume dockerd still holds is
                 # retried before the step gives it up; every volume failure stays best-effort. A
                 # re-ask after DeletionInProgress finds the container absent, not confirmed by
@@ -17940,6 +17937,18 @@ class DockerService:
                         )
                         await self.remove_s3fs_volume_plugin(
                             ssh_client=ssh_client, volume_name=payload.external_volume
+                        )
+
+                # DAH-6314: never a host-wide prune here: it collects the layers a renter's pull on this host is
+                # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
+                # An image rented by digest never has a tag: it stays for the next pod while the disk has room, read
+                # after the volumes are gone. The node's own prune runs only while no pod is on it.
+                if image_id and ("@" not in image_name or await _docker_disk_is_low(ssh_client)):
+                    with _best_effort_delete_step(log, "remove_untagged_pod_image"):
+                        await run_logged_rental_docker_sdk_operation(
+                            operation="remove_untagged_image",
+                            log_extra=default_extra,
+                            call=partial(docker_client.remove_image_if_untagged, image_id=image_id),
                         )
 
                 # the delete completed (the volumes are gone or given up): the next delete for this

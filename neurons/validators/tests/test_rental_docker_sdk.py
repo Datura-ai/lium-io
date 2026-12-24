@@ -1397,15 +1397,12 @@ async def test_an_image_is_removed_by_id_only_once_no_tag_names_it(repo_tags, ex
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("image", "to_remove"), [("daturaai/pytorch:latest", "sha256:pod"), ("ghcr.io/org/app@sha256:abc", "")]
-)
-async def test_an_image_rented_by_digest_stays_for_the_next_pod(image, to_remove):
+async def test_container_image_gives_the_id_and_the_name_the_container_was_created_with():
     api_client = FakeApiClient()
-    api_client.container_states = [{"Image": "sha256:pod", "Config": {"Image": image}}]
+    api_client.container_states = [{"Image": "sha256:pod", "Config": {"Image": "ghcr.io/org/app@sha256:abc"}}]
     client = RentalDockerSdkClient(api_client)
 
-    assert await client.container_image_id(container="pod", skip_pinned=True) == to_remove
+    assert await client.container_image(container="pod") == ("sha256:pod", "ghcr.io/org/app@sha256:abc")
     assert await client.container_image_id(container="pod") == "sha256:pod"
 
 

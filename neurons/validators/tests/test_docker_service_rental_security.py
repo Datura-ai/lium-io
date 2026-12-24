@@ -202,8 +202,8 @@ class RecordingRentalDockerClient:
     ) -> str | None:
         return None
 
-    async def container_image_id(self, *, container: str, skip_pinned: bool = False) -> str:
-        return "sha256:pod-image"
+    async def container_image(self, *, container: str) -> tuple[str, str]:
+        return "sha256:pod-image", "daturaai/pytorch:latest"
 
     async def remove_image_if_untagged(self, *, image_id: str) -> bool:
         self.removed_untagged_images.append(image_id)
