@@ -112,6 +112,22 @@ def test_rental_creates_a_container_the_renter_can_ssh_into_then_deletes_it(serv
         lib.run(lib.ssh_run(lib.EXECUTOR_IP, external_ssh, "root", renter_priv, "true", timeout=15))
 
 
+def test_rental_on_an_executor_the_miner_does_not_own_is_refused(services):
+    from payload_models.payloads import FailedContainerErrorCodes, FailedContainerRequest
+
+    _, renter_pub = lib.ssh_keypair()
+    req = _create_request(str(uuid.uuid4()), renter_pub)
+    req.executor_id = str(uuid.uuid4())
+    t0 = time.monotonic()
+    resp = lib.run(services["ContainerService"].handle_container(req))
+    assert time.monotonic() - t0 < 120, "a refused rental must fail fast"
+    assert isinstance(resp, FailedContainerRequest), resp
+    lib.write_artifact("rental-refused.json", resp.model_dump(mode="json"))
+    # the miner does not list that id: "the miner no longer lists this executor", not an unreachable node
+    assert resp.error_code == FailedContainerErrorCodes.InvalidExecutorId, resp
+    assert resp.msg, resp
+
+
 # tests/recreate (run by hand) uses this one
 def _renter_can_ssh(created, renter_priv: str) -> None:
     rc, _ = lib.wait_for(
