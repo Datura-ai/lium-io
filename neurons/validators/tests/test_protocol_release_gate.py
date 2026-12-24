@@ -34,10 +34,11 @@ def test_the_unreleased_changes_file_lists_lium_protocols_fragments():
     """The image build sees only this directory, so unreleased_protocol_changes stands in for lium_protocol/changes."""
     changes = _PATH.parents[2] / "lium_protocol" / "changes"
     fragments = sorted(p.name for p in changes.glob("*.md")) if changes.is_dir() else []
-    listed = [line.split()[0] for line in gate.UNRELEASED.read_text().splitlines()]
-    assert listed == fragments, (
+    lines = [line.split() for line in gate.UNRELEASED.read_text().splitlines()]
+    assert [name for name, *_ in lines] == fragments, (
         f"set {gate.UNRELEASED.name} to the names under lium_protocol/changes/, one per line: {fragments}"
     )
+    assert all(marks in ([], [gate.VALIDATOR_FIRST]) for _, *marks in lines), f"the only mark is {gate.VALIDATOR_FIRST}"
 
 
 def test_a_wire_change_not_yet_released_waits_even_on_the_same_version():
