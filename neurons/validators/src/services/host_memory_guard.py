@@ -38,7 +38,7 @@ MIB = 1024 * 1024
 # reuses from its own pool of freed pages, so a pod could take the host's reserve too. drop_caches=2 frees that pool.
 EMPTY_GPU_PAGE_POOL = (
     # the host's own view: the NVIDIA container toolkit may cover the executor's /proc/driver/nvidia
-    "if grep -qs 'GB10' /proc/1/root/proc/driver/nvidia/gpus/*/information && "
+    "if [ \"$(uname -m)\" = aarch64 ] && grep -qs 'GB10' /proc/1/root/proc/driver/nvidia/gpus/*/information && "
     "grep -qs '^EnableSystemMemoryPools: [1-9]' /proc/1/root/proc/driver/nvidia/params; then "
     "{ echo 2 > /proc/sys/vm/drop_caches; } 2>/dev/null && echo gpu_page_pool_set emptied "
     "|| echo gpu_page_pool_failed write_denied; fi; "

@@ -44,10 +44,15 @@ async def test_apply_never_raises_on_ssh_failure():
 
 
 @pytest.mark.parametrize(
-    "model, pools, emptied",
-    [("NVIDIA GB10", 529, True), ("NVIDIA GB10", 0, False), ("NVIDIA H100 PCIe", 529, False)],
+    "machine, model, pools, emptied",
+    [
+        ("aarch64", "NVIDIA GB10", 529, True),
+        ("aarch64", "NVIDIA GB10", 0, False),
+        ("aarch64", "NVIDIA GH200 480GB", 529, False),
+        ("x86_64", "NVIDIA GB10", 529, False),  # the GPU files are not read there
+    ],
 )
-def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, model, pools, emptied):
+def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, machine, model, pools, emptied):
     # GPU pages a GB10's driver reuses from its pool are not charged to the pod's memory limit
     driver = tmp_path / "nvidia"
     (driver / "gpus" / "000f:01:00.0").mkdir(parents=True)
@@ -58,6 +63,7 @@ def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, model, p
         "/proc/sys/vm/drop_caches", str(drop_caches)
     )
 
+    script = f"uname() {{ echo {machine}; }}; {script}"
     out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout
 
     assert ("gpu_page_pool emptied" in parse_guard_output(out)["set"]) is emptied
