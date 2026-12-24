@@ -188,13 +188,14 @@ ONE_QUEUE_PAIR_ROW = " 65536      1000             23.13              23.12     
     [
         (failed_run(writes_finished=3000), 23.12, ["4", "1"]),
         (failed_run(writes_finished=0), None, ["4"]),
-        (failed_run(writes_finished=3000, status=10), None, ["4"]),
+        (failed_run(writes_finished=3000, status=10), 23.12, ["4", "1"]),
+        ("Unable to create QP.\n Couldn't create IB resources", 23.12, ["4", "1"]),
         ("Couldn't connect to 192.0.2.1:18515", None, ["4"]),
     ],
-    ids=["one bad cable", "nothing arrives", "another error", "no connection"],
+    ids=["one bad cable", "nothing arrives", "another error", "no queue pair", "no connection"],
 )
 @pytest.mark.asyncio
-async def test_a_pair_that_lost_only_some_queue_pairs_is_measured_with_one(
+async def test_a_pair_without_a_rate_on_a_live_link_is_measured_with_one_queue_pair(
     monkeypatch, first_run_errors, gigabits, queue_pairs_run
 ):
     commands: dict[str, list[str]] = {"server": [], "client": []}

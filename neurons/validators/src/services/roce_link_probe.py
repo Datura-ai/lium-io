@@ -234,14 +234,13 @@ def measured_gigabits_per_second(ib_write_bw_output: str) -> float | None:
     return float(match.group(1))
 
 
-def only_some_queue_pairs_arrived(ib_write_bw_errors: str) -> bool:
-    """Whether the link lost some queue pairs and carried others, as a bond with one bad cable does.
-
-    Status 12 is a write the peer never confirmed, and `ccnt` counts the finished writes. It is 0 on a pair that carries nothing, and a second run
-    there would only take time from the other pairs of the sweep.
-    """
+def link_carried_nothing(ib_write_bw_errors: str) -> bool:
+    """Whether a second run would only take time from the other pairs of the sweep: the client reached
+    no server, or the peer confirmed none of the writes (`ccnt` counts the finished ones)."""
+    if "Couldn't connect to" in ib_write_bw_errors:
+        return True
     match = _WRITES_FINISHED_BEFORE_THE_ERROR.search(ib_write_bw_errors)
-    return match is not None and int(match.group(1)) > 0
+    return match is not None and int(match.group(1)) == 0
 
 
 def attach_measurement(
@@ -324,8 +323,8 @@ async def _measure_pair(
 ) -> float | None:
     """Run the probe across one pair and return the bandwidth the client saw.
 
-    A bond with one bad cable fails the run on all queue pairs, and the pair would leave cluster
-    sale. It is then measured again with one queue pair, which stays on one cable.
+    A run on several queue pairs can fail where one queue pair works: a bond with one bad cable does.
+    The pair would leave cluster sale, so it is then measured again with one queue pair.
     """
     server_host = roce_fabric_host_of(server)
     if server_host is None:
@@ -346,10 +345,12 @@ async def _measure_pair(
                     check=False,
                     timeout=PROBE_TIMEOUT_SECONDS,
                 )
-                if only_some_queue_pairs_arrived(str(completed.stderr or "")):
+                if measured_gigabits_per_second(str(completed.stdout or "")) is None and not link_carried_nothing(
+                    str(completed.stderr or "")
+                ):
                     logger.warning(
                         _m(
-                            "RoCE pair lost some queue pairs, measuring it with one",
+                            "RoCE pair gave no rate with several queue pairs, measuring it with one",
                             extra=get_extra_info({**pair_log_extra, "stderr": str(completed.stderr or "")[:500]}),
                         ),
                     )
