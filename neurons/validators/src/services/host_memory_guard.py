@@ -207,7 +207,7 @@ def _host_memory_min_script() -> str:
 
 
 def host_memory_guard_script() -> str:
-    return f"{EMPTY_GPU_PAGE_POOL}{_host_memory_min_script()}; true"
+    return f"{_host_memory_min_script()}; true"
 
 
 def parse_guard_output(stdout: str) -> dict:

@@ -62,7 +62,6 @@ def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, model, p
 
     assert ("gpu_page_pool emptied" in parse_guard_output(out)["set"]) is emptied
     assert (drop_caches.exists() and drop_caches.read_text() == "2\n") is emptied
-    assert host_memory_guard_script().startswith(EMPTY_GPU_PAGE_POOL)
 
 
 def _fake_bin(tmp_path, name, body):
