@@ -112,6 +112,7 @@ from .checks import (
     SysboxRequiredCheck,
     SysboxRuntimeWrapperCheck,
     SysboxUpgradeCheck,
+    SystemDiskCheck,
     TdxHostCheck,
     TenantEnforcementCheck,
     UploadFilesCheck,
@@ -377,6 +378,7 @@ class PipelineFactory:
                 LoginUserCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: right after the scrape, before any fatal check: writes the needrestart guard on hosts set up
                 # before 16 Nov, idle and rented alike, so apt never restarts sysbox-fs under running pods
@@ -621,6 +623,7 @@ class PipelineFactory:
                 LoginUserCheck(),
                 StartGPUMonitorCheck(),
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: right after the scrape, before any fatal check: writes the needrestart guard on hosts set up
                 # before 16 Nov, idle and rented alike, so apt never restarts sysbox-fs under running pods
@@ -762,6 +765,7 @@ class PipelineFactory:
                 LoginUserCheck(),
                 # StartGPUMonitorCheck(),  # SKIP: Starts processes on executor
                 UploadFilesCheck(),
+                SystemDiskCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: same place as in build_checks(); under DRY_RUN it reports and writes nothing
                 NeedrestartGuardCheck(write=False),
