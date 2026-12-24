@@ -93,6 +93,7 @@ from payload_models.payloads import (
 from datura.requests.miner_requests import ExecutorSSHInfo
 from test_dah2740_edit_park_then_swap import _edit_payload, _run as _run_edit, _ssh_recording
 from test_deploy_optimizations import _patch_happy
+from test_rented_machine_check import DummySSHClient, TenantEnforcementCheck, _recovery_redis, build_recovery_context
 from fakeredis import FakeServer
 from fakeredis.aioredis import FakeRedis
 import redis.asyncio as aioredis
@@ -12522,6 +12523,32 @@ def test_gocryptfs_mount_keeps_the_page_cache_on_open():
     assert "-kernel_cache" in script
 
 
+def test_a_failed_gocryptfs_mount_keeps_its_exit_code_and_adds_what_the_container_sees_of_fuse(tmp_path):
+    # Arrange
+    stub = tmp_path / "gocryptfs"
+    stub.write_text("#!/bin/sh\necho 'fusermount3: fuse device not found' >&2\nexit 5\n")
+    stub.chmod(0o755)
+    script = _build_gocryptfs_setup_and_mount_script(
+        str(tmp_path), pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
+    )
+    mount_step = "set -e\n" + script[script.index("if ! awk") :]
+
+    # Act
+    completed = subprocess.run(
+        ["sh", "-c", mount_step],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    # Assert
+    assert completed.returncode == 5
+    assert "fuse device not found" in completed.stderr
+    assert "/dev/fuse" in completed.stderr
+    assert "/proc/misc" in completed.stderr
+
+
 def test_gocryptfs_setup_script_creates_the_plain_model_cache_dir():
     script = _build_gocryptfs_setup_and_mount_script(
         "/workspace", pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
@@ -14425,6 +14452,37 @@ async def test_edit_keeps_the_existing_local_volume_on_the_plugin_that_owns_it(m
     if not docker_run_fails:
         run_spec = svc._run_rental_docker_create_with_port_retry.await_args.kwargs["run_spec"]
         assert [volume.source for volume in run_spec.volumes] == [payload.local_volume]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created", [True, False])
+async def test_a_recreated_pod_that_exits_by_itself_is_not_reported_stopped_by_the_validator(
+    docker_service, monkeypatch, context_factory, created
+):
+    # DAH-8642: the stop's mark is about the container the create replaces. A failed create puts that one back, so the
+    # mark stays
+    payload = _edit_payload()
+    marks = {f"stopped_by_recovery:{payload.pod_id}": "stopped"}
+    docker_service.redis_service.delete = AsyncMock(side_effect=lambda key: marks.pop(key, None))
+    _patch_happy(docker_service, monkeypatch, _ssh_recording())
+    monkeypatch.setattr(docker_service, "_bring_up_existing_container", AsyncMock())
+    monkeypatch.setattr(docker_service, "check_container_running", AsyncMock(return_value=created))
+
+    result = await _run_edit(docker_service, payload)
+    assert isinstance(result, ContainerCreated if created else FailedContainerRequest)
+
+    # the container exits before the next check, which reads what the create left of the mark
+    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    redis = _recovery_redis(lock, {key.replace(payload.pod_id, "pod-1"): mark for key, mark in marks.items()})
+    recovery = AsyncMock()
+    recovery.recover_parked_pod_container.return_value = False
+    recovery.recover_pod_after_stale_vloopback_mount.return_value = False
+    ctx = build_recovery_context(context_factory, DummySSHClient(pod_running=False), recovery, redis=redis)
+    report = await TenantEnforcementCheck().run(ctx)
+
+    assert [pod.container_state.value for pod in report.updates["state"].pod_states] == ["exited"]
+    named = {} if created else {"pod-1": ["RENTED_POD_STOPPED_BY_VALIDATOR"]}
+    assert (report.updates["state"].rented_pod_faults or {}) == named
 
 
 def test_no_usable_loopback_plugin_error_preserves_the_disabled_classification():
