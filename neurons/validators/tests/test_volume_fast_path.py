@@ -638,7 +638,7 @@ async def test_create_container_probes_once_and_passes_it_on(svc, monkeypatch):
     await _run_create_container(svc, _create_payload())
 
     svc.probe_volume_host.assert_awaited_once()
-    assert svc.probe_volume_host.await_args.kwargs["with_df"] is True
+    assert svc.probe_volume_host.await_args.kwargs["with_df"] is False  # a split pod is sized after the flatten wait
     assert svc.resolve_volume_sizing.await_args.kwargs["host_probe"] is probe
     assert svc.create_local_volume.await_args.kwargs["host_probe"] is probe
 
