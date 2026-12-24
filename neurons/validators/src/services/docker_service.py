@@ -251,7 +251,14 @@ from services.rental_docker_observability import (
     run_logged_rental_docker_sdk_operation,
 )
 from services.executor_api_client import ExecutorApiClient, applies_rental_egress
-from services.pod_layer_keep import KeptLayer, LayerNotKept, LayerSession, finish_layer_swap, journal_check_command
+from services.pod_layer_keep import (
+    LAYER_START_TIMEOUT_SECONDS,
+    KeptLayer,
+    LayerNotKept,
+    LayerSession,
+    finish_layer_swap,
+    journal_check_command,
+)
 from services.rental_docker_sdk import (
     DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     FILLER_VOLUME_LABELS,
@@ -2563,7 +2570,8 @@ class _EditSwap:
         self.host_left_it_down = False
         # the undo's bridge-lost refusal (the host's), kept to hold the node on it
         self.undo_bridge_lost: BaseException | None = None
-        # a kept-layer undo did not end, so the pod's files may not be back yet: never the host's fault (DAH-8672)
+        # a kept-layer undo did not end: the pod's files may not be back yet, or our own limit cut its start off while
+        # Docker had reported no error. Never the host's fault (DAH-8672)
         self.put_back_failed = False
         # why the failed edit's undo did not bring the pod back, None when it did: the failure reason says so, never the park
         self.undo_error: str | None = None
@@ -3142,12 +3150,14 @@ class _EditSwap:
             return
         error: str | None = None
         if self.bring_up is not None:
+            limit = _RESTORE_BRING_UP_TIMEOUT_SECONDS + (LAYER_START_TIMEOUT_SECONDS if self.keeps_layer else 0)
             try:
-                async with asyncio.timeout(_RESTORE_BRING_UP_TIMEOUT_SECONDS) as budget:
+                async with asyncio.timeout(limit) as budget:
                     # its deadline goes in: the guard inside ends before it, so a stall there is the guard's refusal
                     await self.bring_up(self.container_name, True, budget.when())
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
+                self.put_back_failed = self.keeps_layer and budget.expired()
                 self.undo_guard_refused = isinstance(_last_attempt_exception(exc), _GUARD_REFUSALS)
                 if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
                     self.undo_bridge_lost = _last_attempt_exception(exc)
@@ -3155,7 +3165,7 @@ class _EditSwap:
             started = await self._run(f"/usr/bin/docker start {shlex.quote(self.container_name)}")
             if started.exit_status != 0:
                 error = f"docker start: {(started.stderr or '').strip()}"
-        self.host_left_it_down = error is not None and not self.undo_guard_refused
+        self.host_left_it_down = error is not None and not (self.undo_guard_refused or self.put_back_failed)
         self._report_undo(error)
 
     def _report_undo(self, error: str | None) -> None:
@@ -13330,6 +13340,7 @@ class DockerService:
                         start_lock_ssh=start_lock_ssh,
                         deadline=deadline,
                         executor_apply=executor_apply,
+                        start_timeout=LAYER_START_TIMEOUT_SECONDS if edit_swap.keeps_layer else None,
                     )
 
                 # No logout counterpart below: the SDK login is a POST /auth to the executor's
@@ -16368,6 +16379,7 @@ class DockerService:
         start_lock_ssh: Callable[[], Any] | None = None,
         deadline: float | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
+        start_timeout: int | None = None,
     ) -> None:
         """`docker start` plus :meth:`_restore_mount_and_sshd_after_start`, on clients the caller already
         holds — the undo of a failed edit (``_EditSwap.restore``), whose SSH session is open anyway. ``network``: the
@@ -16376,7 +16388,8 @@ class DockerService:
         own reads (what Docker reports for the pod) keep ``ssh_client``'s session. ``start_lock_ssh``: the connection the
         pod's host start lock is held over (one dialled now without it). ``deadline``: the undo's, which the guard ends
         before. ``executor_apply``: the edit's own, on an executor that writes its rules (DAH-6855), so the undo's guard
-        only reads them back, as the edit's create did."""
+        only reads them back, as the edit's create did. ``start_timeout``: Docker's time to answer the start, the
+        client's own without it."""
         network = network or rental_network_for(container_name)
         starts: list[asyncio.Future] = []
 
@@ -16392,6 +16405,7 @@ class DockerService:
                             container_name=container_id,
                             network=network,
                             network_id=network_id,
+                            timeout=start_timeout,
                         ),
                         container_name=container_name,
                     )

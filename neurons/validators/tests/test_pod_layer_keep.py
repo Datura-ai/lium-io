@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 from helpers import FakeRedis, no_host_start_lock, shared_pod_start_stop_lock
+from miner_jobs import pod_layer_swap
 from payload_models.payloads import (
     ContainerCreated,
     ContainerWarningCode,
@@ -102,7 +103,7 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, redis_set=None, volume_driver=None, stopped_pod_gpus=None, **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
@@ -145,6 +146,8 @@ def recreate(monkeypatch):
         async def bring_up(**kwargs):
             helper.events.append(f"start {kwargs['container_name']}")
             helper.on_record_at_start = restart_on_record()
+            helper.start_timeout = kwargs["start_timeout"]
+            await asyncio.sleep(start_takes)
             if start_error:
                 raise start_error
 
@@ -345,6 +348,26 @@ async def test_a_refused_pod_docker_cannot_start_again_is_the_hosts(recreate, st
     assert f"start {done.pod}" in helper.events
     assert (done.result.error_code == FailedContainerErrorCodes.PodDownNotHostFault) == ours
     assert done.svc.hold_node_until_probe_passes.called != ours
+
+
+@pytest.mark.parametrize("start_limit, after_undo", [(5, "running"), (0, "down")])
+@pytest.mark.asyncio
+async def test_a_refused_pods_start_gets_the_replacements_limit_and_its_end_is_not_the_hosts(
+    recreate, monkeypatch, start_limit, after_undo
+):
+    monkeypatch.setattr(docker_service, "_RESTORE_BRING_UP_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service, "LAYER_START_TIMEOUT_SECONDS", start_limit)
+    helper = Helper(answers={"exchange": [{"reason": "in_use_by_sysbox"}]})
+    done = await recreate(helper, after_undo, start_takes=0.3)
+
+    assert helper.start_timeout == start_limit
+    cut_off = start_limit == 0
+    assert (done.result.error_code == FailedContainerErrorCodes.PodDownNotHostFault) == cut_off
+    assert done.svc.hold_node_until_probe_passes.called != cut_off
+
+
+def test_both_starts_have_the_same_limit():
+    assert pod_layer_keep.LAYER_START_TIMEOUT_SECONDS == pod_layer_swap.FILES_TIMEOUT
 
 
 @pytest.mark.asyncio

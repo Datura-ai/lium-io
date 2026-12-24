@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 # the helper's own limit for a stop or a start is 30 min, then up to 30 min of waiting for Sysbox; it answers by then
 LAYER_STEP_TIMEOUT_SECONDS = 3700
+# the pod's own start after a failed recreate gets what the helper gives the replacement's (its FILES_TIMEOUT)
+LAYER_START_TIMEOUT_SECONDS = 1800
 # a start or remount of the pod holds the lock shared and is over by then
 LAYER_LOCK_WAIT_SECONDS = 60
 SWAP_JOURNALS_DIR = "/proc/1/root/var/lib/lium-pod-layer-swap"

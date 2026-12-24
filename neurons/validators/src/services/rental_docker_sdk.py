@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -911,7 +911,14 @@ class RentalDockerSdkClient:
         `host_networks` (the host's IPv4 routes) allows a /28 of its own when Docker's pools are used up."""
         return await _in_docker_thread(self._ensure_rental_network_sync, name, host_networks)
 
-    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
+    async def start(
+        self,
+        *,
+        container_name: str,
+        network: str | None = None,
+        network_id: str | None = None,
+        timeout: int | None = None,
+    ) -> None:
         # starting a running container answers 304, so a second start after a drop is safe
         if network:
             await _in_docker_thread(
@@ -923,7 +930,7 @@ class RentalDockerSdkClient:
                 attempt=lambda: self._call_api(
                     container_name,
                     operation_label="start",
-                    api_method=self._api_client.start,
+                    api_method=partial(self._start_sync, timeout=timeout),
                 ),
             )
         except RentalDockerOperationError:
@@ -931,6 +938,10 @@ class RentalDockerSdkClient:
                 # the bridge removed between the move and the start: the same refusal, the host's
                 await _in_docker_thread(self._guarded_pod_network_sync, network, network_id)
             raise
+
+    def _start_sync(self, container_name: str, *, timeout: int | None) -> None:
+        with self._request_timeout(timeout):
+            self._api_client.start(container_name)
 
     async def stop(self, *, container_name: str, stop_grace_seconds: int | None = None) -> None:
         # stop_grace_seconds is the SIGTERM grace window: dockerd waits this many seconds for
@@ -1652,6 +1663,16 @@ class RentalDockerSdkClient:
     ) -> None:
         if adopt_existing and self._adopt_volume_by_name_sync(volume_name, driver):
             return
+        with self._request_timeout(timeout):
+            self._api_client.create_volume(
+                name=volume_name,
+                driver=driver,
+                driver_opts=driver_opts,
+                labels=labels,
+            )
+
+    @contextmanager
+    def _request_timeout(self, timeout: int | None) -> Iterator[None]:
         original_timeout = getattr(self._api_client, "timeout", None)
         should_override_timeout = timeout is not None and hasattr(
             self._api_client,
@@ -1660,12 +1681,7 @@ class RentalDockerSdkClient:
         if should_override_timeout:
             self._api_client.timeout = None if timeout == 0 else timeout
         try:
-            self._api_client.create_volume(
-                name=volume_name,
-                driver=driver,
-                driver_opts=driver_opts,
-                labels=labels,
-            )
+            yield
         finally:
             if should_override_timeout:
                 self._api_client.timeout = original_timeout
