@@ -42,6 +42,7 @@ from services.redis_service import (
 from ..messages import PortCountMessages, TenantEnforcementMessages as Msg
 from ..messages import render_message
 from ..pipeline import Check, CheckResult, Context
+from ..runner import SSHCommandResult
 from . import port_connectivity
 from .gpu_fault_probe import forget_unknown_streak
 from .gpu_usage import _fillers_off_their_image
@@ -829,7 +830,8 @@ class TenantEnforcementCheck:
                 failure=None, ssh_pub_keys=ssh_pub_keys, container_state=ContainerState.RUNNING
             )
 
-        host_fault = await _host_gpu_container_failure(ctx, pod_status)
+        # a dry run starts nothing on the host
+        host_fault = await _host_gpu_container_failure(ctx, pod_status) if self.recover_stale_pods else None
         if host_fault is not None and settings.REBOOT_FAILED_HOST_CHECK_ENABLED:
             return _DownedPodOutcome(
                 failure=self._reboot_failed_host_fault_result(
@@ -971,7 +973,7 @@ class TenantEnforcementCheck:
 
 REBOOT_FAILED_POD_STATUS = "REBOOT_FAILED"
 _HOST_GPU_CONTAINER_TIMEOUT_SECONDS = 60
-_HOST_GPU_CONTAINER_LABEL = "io.lium.validator.probe=reboot-failed-host"
+_HOST_GPU_CONTAINER_LABEL = "io.lium.validator.reboot-failed-host-probe"
 _HOST_OUTPUT_TAIL_CHARS = 256
 _IMAGE_ID_RX = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -1045,36 +1047,44 @@ async def _host_gpu_container_failure(
         or executor_inspect.exit_code != 0
         or not _IMAGE_ID_RX.match(image_id)
     ):
+        _log_reboot_failed_host_check(ctx, "inspect", executor_inspect)
         return None
+    # one label per validator: another validator's probe can be running on this host now
+    label = f"{_HOST_GPU_CONTAINER_LABEL}={ctx.config.validator_keypair.ss58_address}"
     gpu_container_run = await ctx.runner.run(
         # a run that timed out leaves its container on the host
-        f"/usr/bin/docker ps -aq --filter label={_HOST_GPU_CONTAINER_LABEL}"
+        f"/usr/bin/docker ps -aq --filter label={label}"
         " | xargs -r /usr/bin/docker rm -f >/dev/null 2>&1; "
-        f"/usr/bin/docker run --rm --label {_HOST_GPU_CONTAINER_LABEL} --network none --gpus all "
+        f"/usr/bin/docker run --rm --label {label} --network none --gpus all "
         f"-e NVIDIA_DRIVER_CAPABILITIES=utility --entrypoint nvidia-smi {image_id} -L",
         timeout=_host_gpu_container_timeout(ctx),
         retryable=False,
     )
-    logger.info(
-        _m(
-            "REBOOT_FAILED_HOST_CHECK",
-            extra=get_extra_info({
-                **ctx.default_extra,
-                "pod_id": rented_executor.pods[0].pod_id,
-                "exit_code": gpu_container_run.exit_code,
-                "error_type": gpu_container_run.error_type,
-                "stderr_tail": gpu_container_run.stderr[-_HOST_OUTPUT_TAIL_CHARS:],
-                "stdout_tail": gpu_container_run.stdout[-_HOST_OUTPUT_TAIL_CHARS:],
-                "enforced": settings.REBOOT_FAILED_HOST_CHECK_ENABLED,
-            }),
-        )
-    )
+    _log_reboot_failed_host_check(ctx, "gpu_container", gpu_container_run)
     if gpu_container_run.error_type or gpu_container_run.exit_code <= 0:
         return None
     return HostGpuContainerFailure(
         exit_code=gpu_container_run.exit_code,
         stderr_tail=gpu_container_run.stderr[-_HOST_OUTPUT_TAIL_CHARS:],
         stdout_tail=gpu_container_run.stdout[-_HOST_OUTPUT_TAIL_CHARS:],
+    )
+
+
+def _log_reboot_failed_host_check(ctx: Context, step: str, answer: SSHCommandResult) -> None:
+    logger.info(
+        _m(
+            "REBOOT_FAILED_HOST_CHECK",
+            extra=get_extra_info({
+                **ctx.default_extra,
+                "pod_id": ctx.state.rented_data.executors[ctx.executor.uuid].pods[0].pod_id,
+                "step": step,
+                "exit_code": answer.exit_code,
+                "error_type": answer.error_type,
+                "stderr_tail": answer.stderr[-_HOST_OUTPUT_TAIL_CHARS:],
+                "stdout_tail": answer.stdout[-_HOST_OUTPUT_TAIL_CHARS:],
+                "enforced": settings.REBOOT_FAILED_HOST_CHECK_ENABLED,
+            }),
+        )
     )
 
 

@@ -7,6 +7,7 @@ active and billed. The host is asked to start the executor's own image with
 """
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -70,6 +71,7 @@ def _context(
     pod_status: str | None = "REBOOT_FAILED",
     owner: str = MINER,
     neighbours: int = 0,
+    validator: str = "validator-a",
 ):
     rented_data = RentedExecutorsResponse(
         executors={
@@ -95,7 +97,7 @@ def _context(
             backend=DummyBackendClient(active=True),
             pod_recovery=recovery,
         ),
-        config=build_context_config(),
+        config=build_context_config(validator_keypair=SimpleNamespace(ss58_address=validator)),
         state=build_state(
             specs={"docker": {"container_id": CONTAINER_ID}},
             gpu_processes=[],
@@ -109,9 +111,9 @@ def _context(
     )
 
 
-async def _run(ctx, *, enabled: bool = True):
+async def _run(ctx, *, enabled: bool = True, recover_stale_pods: bool = True):
     with patch.object(rented_machine.settings, "REBOOT_FAILED_HOST_CHECK_ENABLED", enabled):
-        return await TenantEnforcementCheck().run(ctx)
+        return await TenantEnforcementCheck(recover_stale_pods=recover_stale_pods).run(ctx)
 
 
 @pytest.mark.asyncio
@@ -140,10 +142,47 @@ async def test_the_host_check_runs_the_executors_own_image_with_gpus(context_fac
 
     assert CONTAINER_ID in runner.commands[0]
     assert "--gpus all" in runner.commands[1]
-    label = rented_machine._HOST_GPU_CONTAINER_LABEL
+    label = f"{rented_machine._HOST_GPU_CONTAINER_LABEL}=validator-a"
     assert runner.commands[1].startswith(f"/usr/bin/docker ps -aq --filter label={label} | xargs -r")
     assert f"docker run --rm --label {label} " in runner.commands[1]
     assert f"--entrypoint nvidia-smi {IMAGE_ID} -L" in runner.commands[1]
+
+
+@pytest.mark.asyncio
+async def test_the_leftover_cleanup_leaves_another_validators_probe_alone(context_factory):
+    runner = FakeRunner()
+
+    await _run(_context(context_factory, runner, validator="validator-b"))
+
+    assert "--filter label=" in runner.commands[1]
+    assert "=validator-b " in runner.commands[1]
+    assert "validator-a" not in runner.commands[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_a_dry_run_starts_nothing_on_the_host(context_factory, enabled):
+    runner = FakeRunner(gpu_run=_result(125, stderr=NVIDIA_HOOK_ERROR))
+
+    result = await _run(_context(context_factory, runner), enabled=enabled, recover_stale_pods=False)
+
+    assert result.event.reason_code == Msg.POD_NOT_RUNNING.reason
+    assert runner.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image", [_result(-1, error_type="timeout"), _result(1, stderr="Error: No such object")]
+)
+async def test_a_failed_inspect_is_logged_and_decides_nothing(context_factory, caplog, image):
+    runner = FakeRunner(image=image)
+
+    with caplog.at_level("INFO"):
+        result = await _run(_context(context_factory, runner))
+
+    assert result.event.reason_code == Msg.POD_NOT_RUNNING.reason
+    assert len(runner.commands) == 1
+    assert "REBOOT_FAILED_HOST_CHECK" in caplog.text
 
 
 @pytest.mark.asyncio
