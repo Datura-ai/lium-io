@@ -1172,14 +1172,15 @@ async def test_a_rental_volume_clamped_far_below_the_order_fails_the_create(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("clamped_gb", "sized_gb", "created"), [(None, 106, True), (120, 120, True), (120, 106, False)]
+    ("clamped_gb", "sized_gb", "created"),
+    [(None, 106, False), (120, 120, True), (120, 106, False), (None, 117, True), (None, 116, False), (None, None, True)],
 )
-async def test_the_ordered_share_is_checked_on_the_final_volume_size_only_after_a_clamp(
+async def test_a_customer_pod_sized_below_95_percent_of_its_order_is_refused_whatever_cut_it(
     svc_fixture, monkeypatch, clamped_gb, sized_gb, created
 ):
-    """DAH-5260: the 95% check runs on the size the volume is created with, and only when a cache removal failed (the
-    reclaim clamped the order). The fresh sizing alone often gives a rental under 95% with no cache on the
-    node: those are created as before (Rustam, 3 Nov)."""
+    """DAH-6249: the check runs on the size the volume is created with, against the renter's order, whether the cache
+    reclaim clamped it or the sizing alone cut it (pod 71831887, 23 Dec: 799 GB of 1122 GB, no error). 95% of 123 GB
+    is 116.85 GB; no size is a folder volume without a cap."""
     svc = svc_fixture
     _wire(svc, monkeypatch, _deploy_ssh_client(), probe_result=_probe())
 
@@ -1201,7 +1202,7 @@ async def test_the_ordered_share_is_checked_on_the_final_volume_size_only_after_
     else:
         assert type(result).__name__ == "FailedContainerRequest"
         assert result.failure_step == ds_module.RENTAL_DISK_SHORT_STEP
-        assert "106 GB sized of 123 GB ordered" in result.detail
+        assert f"{sized_gb} GB sized of 123 GB ordered" in result.detail
         svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
 
 

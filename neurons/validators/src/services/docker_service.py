@@ -13667,8 +13667,6 @@ class DockerService:
                         killed_fillers=[name for name in removed_containers if name.startswith(FILLER_CONTAINER_PREFIX)],
                     )
                 )
-                # the reclaim changes the order only when it clamps it: a cache removal failed or timed out
-                clamped_for_cache = bool(ordered_volume_gb) and payload.volume_limit_gb != ordered_volume_gb
                 cleanup_changed_host = bool(
                     removal_at_ssh_connect_lost_its_channel
                     or removed_containers
@@ -13876,11 +13874,11 @@ class DockerService:
                     )
                     effective_volume_limit_gb = sizing.volume_limit_gb
                     effective_storage_limit_gb = sizing.storage_limit_gb
-                    # only when a cache removal failed (the reclaim clamped the volume): checked on the final size,
-                    # within 5% of the order it is created, below it the create fails. The fresh sizing alone
-                    # often shrinks a customer volume below 95% with no cache on the node, as it always has.
+                    # DAH-6249: on the final size, whatever cut it (the reclaim's clamp, df, the pool, the flatten copy);
+                    # None is an uncapped folder volume, never a cut one
                     if (
-                        clamped_for_cache
+                        payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
+                        and ordered_volume_gb
                         and effective_volume_limit_gb is not None
                         and effective_volume_limit_gb < ordered_volume_gb * RENTAL_VOLUME_MIN_SHARE_OF_ORDER
                     ):
