@@ -8,14 +8,15 @@ import logging
 import shlex
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass
 from ipaddress import IPv4Address, ip_network
 
 import asyncssh
 
 from core.utils import _m, get_extra_info
-from services.overlay_path_probe import _taken_by_a_renter
+from services.overlay_path_probe import REDIS_TIMEOUT_SECONDS, _taken_by_a_renter
 from services.redis_service import RedisService
 from services.roce_link_probe import _connected, budget_left_for_probe
 from services.task.checks.container_download_speed import ENDPOINTS, download_speed_command
@@ -159,7 +160,7 @@ async def _measure_node(
 
 
 async def measure_together(
-    nodes: list[JobResult], pkey: asyncssh.SSHKey, admit: Callable[[list[JobResult]], Awaitable[set[str]]]
+    nodes: list[JobResult], pkey: asyncssh.SSHKey, admit: Callable[[list[JobResult]], AbstractAsyncContextManager[set[str]]]
 ) -> list[NodeDownload]:
     """`admit` gets the nodes that are ready and names the ones that download."""
     loop = asyncio.get_running_loop()
@@ -171,8 +172,27 @@ async def measure_together(
             for node, node_ready in zip(nodes, ready, strict=True)
         ]
         are_ready = [await node_ready for node_ready in ready]
-        admitted.set_result(await admit([node for node, is_ready in zip(nodes, are_ready, strict=True) if is_ready]))
+        async with admit([node for node, is_ready in zip(nodes, are_ready, strict=True) if is_ready]) as names:
+            admitted.set_result(names)
     return [download.result() for download in downloads]
+
+
+@contextlib.asynccontextmanager
+async def _creates_held_off(redis_service: RedisService, nodes: list[JobResult]) -> AsyncIterator[list[JobResult]]:
+    """The nodes whose create lock is held here: a renter's create sets its marks under that lock."""
+    locks = [
+        redis_service.executor_create_lock(node.executor_info.uuid, ttl_seconds=2 * REDIS_TIMEOUT_SECONDS)
+        for node in nodes
+    ]
+    try:
+        async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+            held = await asyncio.gather(*(lock.acquire(blocking=False) for lock in locks))
+        yield [node for node, is_held in zip(nodes, held, strict=True) if is_held]
+    finally:
+        with contextlib.suppress(TimeoutError):  # a lock ends at its TTL
+            async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+                # one that is not held here answers with an error
+                await asyncio.gather(*(lock.release() for lock in locks), return_exceptions=True)
 
 
 async def _measure_every_due_uplink(
@@ -199,14 +219,22 @@ async def _measure_every_due_uplink(
                 return
             admitted: set[str] = set()
 
-            async def admit(ready: list[JobResult]) -> set[str]:
-                still_free = await free_of(ready)
-                if len(still_free) > 1:
-                    await redis_service.set(interval_key, "1", ex=INTERVAL_SECONDS)
-                    admitted.update(node.executor_info.uuid for node in still_free)
-                return admitted
+            @contextlib.asynccontextmanager
+            async def admit(ready: list[JobResult]) -> AsyncIterator[set[str]]:
+                async with _creates_held_off(redis_service, ready) as held:
+                    async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+                        await redis_service.set(interval_key, "1", ex=INTERVAL_SECONDS)
+                        # last, so that nothing is awaited between this read and the start
+                        still_free = await free_of(held)
+                    if len(still_free) > 1:
+                        admitted.update(node.executor_info.uuid for node in still_free)
+                    yield admitted
 
-            downloads = await measure_together(free, pkey, admit)
+            try:
+                downloads = await measure_together(free, pkey, admit)
+            finally:
+                if not admitted:
+                    await redis_service.delete(interval_key)
             if not admitted:
                 raise RuntimeError(f"fewer than two nodes ready and free: {[d.error for d in downloads]}")
         speeds = [d.together_mbps for d in downloads if d.together_mbps is not None]

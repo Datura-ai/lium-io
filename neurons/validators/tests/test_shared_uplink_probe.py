@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
+from redis.exceptions import LockError
 from services import shared_uplink_probe
 from services.redis_service import create_started_at_key
 from services.shared_uplink_probe import DOWNLOAD_SECONDS, READY, STREAMS, parse_download, shared_uplinks
@@ -63,17 +65,42 @@ class FakeSSH(FakeProcess):
         return None
 
 
-async def _all(ready) -> set[str]:
-    return {node.executor_info.uuid for node in ready}
+@contextlib.asynccontextmanager
+async def _all(ready):
+    yield {node.executor_info.uuid for node in ready}
+
+
+class FakeLock:
+    def __init__(self, locked: set[str], name: str):
+        self.locked, self.name, self.is_mine = locked, name, False
+
+    async def acquire(self, blocking: bool) -> bool:
+        assert not blocking
+        self.is_mine = self.name not in self.locked
+        self.locked.add(self.name)
+        return self.is_mine
+
+    async def release(self) -> None:
+        if not self.is_mine:
+            raise LockError("not mine")
+        self.locked.remove(self.name)
 
 
 class FakeRedis:
     """`rented_at_read`: node -> the read of its rental marks from which it shows as rented."""
 
-    def __init__(self, rented_at_read: dict[str, int] | None = None, set=None):
+    def __init__(self, rented_at_read: dict[str, int] | None = None, set=None, locked: str = ""):
         self.rented_at_read, self.reads, self.keys = rented_at_read or {}, defaultdict(int), []
+        self.locked = {*locked}
         if set:
             self.set = set
+
+    def executor_create_lock(self, executor_id, ttl_seconds):
+        return FakeLock(self.locked, executor_id)
+
+    async def delete(self, key):
+        if key in self.keys:
+            self.keys.remove(key)
 
     async def renting_in_progress(self, miner_hotkey, executor_id):
         self.reads[executor_id] += 1
@@ -246,6 +273,37 @@ def test_one_node_left_downloads_nothing_and_keeps_the_interval_for_a_later_cycl
     events = _fake_nodes(monkeypatch)
     _probe(monkeypatch, results, redis)
     assert {"a:go", "b:go"} <= set(events) and len(redis.keys) == 1
+
+
+def test_a_node_rented_during_the_interval_write_downloads_nothing(monkeypatch):
+    events, redis = _fake_nodes(monkeypatch), FakeRedis()
+
+    async def rented_meanwhile(key, *_, **__):
+        redis.keys.append(key)
+        redis.rented_at_read = {"b": 0}
+
+    redis.set = rented_meanwhile
+    _probe(monkeypatch, [_node("a", "192.0.2.1"), _node("b", "192.0.2.2")], redis)
+
+    assert not any(event.endswith(":go") for event in events) and redis.keys == []
+
+
+def test_the_downloads_start_under_the_create_locks_and_a_node_whose_lock_is_held_is_left_out(monkeypatch):
+    redis = FakeRedis(locked="c")
+    events = _fake_nodes(monkeypatch)
+    held_at_start = []
+    release = FakeLock.release
+
+    async def release_after_the_start(lock):
+        await asyncio.sleep(0.01)
+        held_at_start.append(({"a:go", "b:go"} <= set(events), lock.name))
+        await release(lock)
+
+    monkeypatch.setattr(FakeLock, "release", release_after_the_start)
+    _probe(monkeypatch, [_node(uuid, "192.0.2.1", port) for port, uuid in enumerate("abc")], redis)
+
+    assert {(True, "a"), (True, "b")} <= set(held_at_start)
+    assert "c:go" not in events and redis.locked == {"c"}
 
 
 def _run_script(tmp_path, wget: str, stdin: str, lose_session_after: float | None = None) -> str:
