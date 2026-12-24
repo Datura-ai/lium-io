@@ -153,7 +153,9 @@ class RecordingRentalDockerClient:
             oom_killed=False,
         )
 
-    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
+    async def start(
+        self, *, container_name: str, network: str | None = None, network_id: str | None = None, timeout: int | None = None
+    ) -> None:
         self.started_containers.append(container_name)
 
     async def stop(self, *, container_name: str, stop_grace_seconds: int | None = None) -> None:
@@ -1284,18 +1286,26 @@ async def test_remove_s3fs_volume_plugin_ignores_unsafe_volume_name(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "sysbox_subuid_base,expected_options",
+    "sysbox_subuid_base,store,expected_options",
     [
         # Sysbox cannot ID-shift a FUSE mount, so s3fs must report the objects as
         # owned by the host uid sysbox maps container root to.
-        (231072, "allow_other,umask=0000,uid=231072,gid=231072"),
-        (None, "allow_other,umask=0000"),
+        (231072, {}, "allow_other,umask=0000,uid=231072,gid=231072"),
+        (None, {}, "allow_other,umask=0000"),
+        # a store other than AWS: without url= s3fs would look for the bucket on AWS
+        (
+            231072,
+            {"endpoint": "https://s3.hippius.com", "region": "decentralized"},
+            "allow_other,umask=0000,uid=231072,gid=231072,url=https://s3.hippius.com,use_path_request_style,sigv4,"
+            "endpoint=decentralized,parallel_count=32,multipart_size=64",
+        ),
     ],
 )
 async def test_create_s3fs_volume_mount_options(
     docker_service,
     monkeypatch,
     sysbox_subuid_base,
+    store,
     expected_options,
 ):
     ssh_client = RecordingSSHClient()
@@ -1307,6 +1317,7 @@ async def test_create_s3fs_volume_mount_options(
         plugin="s3fs",
         iam_user_access_key="access-key",
         iam_user_secret_key="secret-key",
+        **store,
     )
 
     await docker_service.create_s3fs_volume(

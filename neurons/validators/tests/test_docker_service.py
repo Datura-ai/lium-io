@@ -253,7 +253,9 @@ class _FakeRentalDockerClient:
             restart_count=0, error=None, oom_killed=False,
         )
 
-    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
+    async def start(
+        self, *, container_name: str, network: str | None = None, network_id: str | None = None, timeout: int | None = None
+    ) -> None:
         self.started_containers.append(container_name)
         self.start_networks.append(network)
         if self.start_error is not None:
@@ -10628,6 +10630,83 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mount_error", "put_exit", "commands_run", "raised"),
+    [
+        ("fusermount3: fuse device not found", 0, ["setup", "put", "setup"], contextlib.nullcontext()),
+        (
+            "fusermount3: fuse device not found",
+            1,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back failed: not permitted .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        (
+            "fusermount3: fuse device not found",
+            TimeoutError(),
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        (
+            "fusermount3: fuse device not found",
+            124,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        (
+            "fusermount3: fuse device not found",
+            137,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        ("Password incorrect.", 0, ["setup"], pytest.raises(RuntimeError, match="incorrect")),
+    ],
+    ids=["device_put_back", "host_has_none", "host_never_answers", "host_ends_it", "host_kills_it", "other_failure"],
+)
+async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
+    docker_service, caplog, monkeypatch, mount_error, put_exit, commands_run, raised
+):
+    caplog.set_level(logging.WARNING, logger="services.docker_service")
+    stream_log = AsyncMock()
+    monkeypatch.setattr(docker_service, "stream_log", stream_log)
+    commands = []
+
+    async def host(cmd, *args, **kwargs):
+        if kwargs.get("input") is not None:
+            commands.append("setup")
+            failed = commands.count("setup") == 1
+            return _make_ssh_command_result(exit_status=91 if failed else 0, stderr=mount_error if failed else "")
+        if "/dev/fuse" in cmd:
+            commands.append("put")
+            if isinstance(put_exit, TimeoutError):
+                raise put_exit
+            return _make_ssh_command_result(exit_status=put_exit, stderr="not permitted" if put_exit == 1 else "")
+        return _make_ssh_command_result(exit_status=0)
+
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=host)
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)
+
+    with patch.object(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!"), raised:
+        await docker_service.setup_encrypted_local_volume(
+            ssh_client=ssh_client,
+            container_name="pod_test",
+            plaintext_path="/root",
+            volume_name="volume_test",
+            pod_id="pod-id",
+            log_tag="test",
+            log_extra={},
+            allow_init=False,
+        )
+
+    assert commands == commands_run
+    # "put it back" only when it was; a failure names its step to the renter's log too
+    messages = [str(record.msg) for record in caplog.records]
+    assert ("Pod had no /dev/fuse, put it back" in messages) == (commands_run == ["setup", "put", "setup"])
+    streamed = [call.args[0] for call in stream_log.await_args_list]
+    assert ("Encrypted volume setup failed (restore_fuse_device)" in streamed) == (commands_run == ["setup", "put"])
+
+
+@pytest.mark.asyncio
 async def test_setup_encrypted_local_volume_sets_the_model_cache_only_when_asked(
     docker_service, monkeypatch
 ):
@@ -14944,7 +15023,7 @@ async def test_a_pod_never_starts_on_a_bridge_without_the_egress_drop(docker_ser
                 raise RentalPodBridgeGone("Docker network gone since its egress drop was applied")
             return "cid"
 
-        async def start(self, *, container_name, network=None, network_id=None):
+        async def start(self, *, container_name, network=None, network_id=None, timeout=None):
             events.append(("start", network, network_id))
             if outcome == "bridge_gone_after_the_guard":
                 raise RentalPodBridgeGone("Docker network gone since its egress drop was applied")
@@ -15329,7 +15408,7 @@ async def test_a_bridge_renewal_never_takes_the_session_the_guards_inventory_nee
             events.append("start")
             return "cid"
 
-        async def start(self, *, container_name, network=None, network_id=None):
+        async def start(self, *, container_name, network=None, network_id=None, timeout=None):
             events.append("start")
 
         async def container_identity(self, *, container_name):
