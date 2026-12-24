@@ -383,14 +383,7 @@ class TenantEnforcementCheck:
                 # and after it are not in a row. A stale-pod run goes on as idle (rented=False) and is probed: no reset.
                 forget_unknown_streak(ctx)
             return _with_pod_states(
-                result,
-                ctx,
-                rented_pods,
-                state_by_pod_id,
-                restarting_pod_ids,
-                deleting_states,
-                extra.get("pods_stopped_by_validator", ()),
-                start_run_by_pod_id,
+                result, ctx, rented_pods, state_by_pod_id, restarting_pod_ids, deleting_states, start_run_by_pod_id
             )
 
         # DAH-4709: inside the window every pod's state is still read for the backend, but a pod that is down
@@ -478,13 +471,13 @@ class TenantEnforcementCheck:
                             self._pod_not_running_failure(ctx, pod_container_name, pod_id, diagnostics, extra)
                         )
                     # stopped by this cycle's own restore: a second recovery now would eat the result's reserve,
-                    # so the next cycle restarts it (lio#1827 review F-17); a stop it could not confirm, or never
-                    # tried because the restore failed before it, is judged then as well, not counted as ours
-                    if stop_outcome == "stopped":
+                    # so the next cycle restarts it (lio#1827 review F-17); a stop it could not confirm is judged
+                    # then as well, not counted as ours
+                    if stop_outcome == "unknown":
+                        state_by_pod_id[pod_id] = ContainerState.UNKNOWN
+                    else:
                         state_by_pod_id[pod_id] = ContainerState.EXITED
                         extra.setdefault("pods_stopped_by_validator", []).append(pod_id)
-                    else:
-                        state_by_pod_id[pod_id] = ContainerState.UNKNOWN
                     ssh_pub_keys = []
                     continue
             if pod_running:
@@ -1086,7 +1079,6 @@ def _with_pod_states(
     state_by_pod_id: dict[str, ContainerState],
     restarting_pod_ids: set[str] = frozenset(),
     deleting_states: list[PodContainerState] = (),
-    stopped_pod_ids: list[str] = (),
     start_run_by_pod_id: dict[str, "StartCommandRun"] | None = None,
 ) -> CheckResult:
     # DAH-3338: every verdict of the check carries one state per rented pod into ctx.state, on top
@@ -1112,12 +1104,10 @@ def _with_pod_states(
     ]
     # a re-probe's state (DAH-3698) is carried, not the one the check started from
     state = replace(result.updates.get("state", ctx.state), pod_states=pod_states)
-    named = [(pod_id, RENTED_POD_RESTARTING) for pod_id in restarting_pod_ids]
-    named += [(pod_id, RENTED_POD_STOPPED_BY_VALIDATOR) for pod_id in stopped_pod_ids]
-    if named:
+    if restarting_pod_ids:
         faults = dict(state.rented_pod_faults or {})
-        for pod_id, code in named:
-            faults[pod_id] = sorted({*faults.get(pod_id, []), code})
+        for pod_id in restarting_pod_ids:
+            faults[pod_id] = sorted({*faults.get(pod_id, []), RENTED_POD_RESTARTING})
         state = replace(state, rented_pod_faults=faults)
     return result.model_copy(
         update={"updates": {**result.updates, "state": state}}
@@ -1736,9 +1726,6 @@ async def _reread_pod_identity(
 # The per-pod verdict for a rented container caught in a restart loop. Reported only: the check's verdict on the
 # node, penalties, scoring and billing do not read it.
 RENTED_POD_RESTARTING = "RENTED_POD_RESTARTING"
-# DAH-8642: this validator stopped the pod itself, its encrypted volume could not be mounted again. The node passes,
-# so this is what tells the backend from a container its renter let exit: it does not charge the pod while named here.
-RENTED_POD_STOPPED_BY_VALIDATOR = "RENTED_POD_STOPPED_BY_VALIDATOR"
 
 
 async def _check_pod_running_and_read_authorized_keys(

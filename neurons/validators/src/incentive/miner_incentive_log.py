@@ -42,12 +42,12 @@ WHAT THIS CATALOG HOLDS — every `MinerLogLine` the miner-facing log block
      spot node without a Lium filler, no filler revenue average for the GPU configuration,
      no room left in the incentive pool because the rental share is at the burn cap
    Rented — in the mining pool but scored 0: Sysbox could not be confirmed on a rented
-     node this cycle (the Sysbox portion zeroes its mining score)
+     node this cycle (the Sysbox portion zeroes its mining score); or a non-fatal check
+     zeroed it while the rental runs on, such as a slow network or disk (the run's score warning)
    Group C — a check failed this cycle: the failing check's reason code
      (`validation_failed`, context.reason_code), so a zero from a failed check is never
      reported without a reason. A run that passed every check and still scored 0 (the
-     score gate: CPU truth, an outdated image, a rented node's halt) is not a
-     failed check and gets no Group C reason
+     score gate: CPU truth, an outdated image) is not a failed check and gets no Group C reason
    Every reason that applies is recorded, in the order above: a node blocked by Discord
    still learns that its 8x gate blocks it too. The first entry is the one the
    old first-match evaluation reported.
@@ -136,6 +136,8 @@ class ZeroIncentiveReason(StrEnum):
     PORT_CHECK_DEFERRED_REMAINDER = "port_check_deferred_remainder"
     # Group A (appended): unrented, and the backend reports a problem on the node's filler entry (DAH-7419)
     FILLER_LOW_OUTPUT = "filler_low_output"
+    # Rented (appended): a non-fatal check zeroed the score while the rental runs on; context.detail has its values
+    RENTED_SCORE_ZEROED = "rented_score_zeroed"
 
 
 # The reason code a failed run carries when no check produced one (an exception in the pipeline).
@@ -729,6 +731,17 @@ class MinerLogLine(BaseModel):
                 "sysbox_runtime": result.sysbox_runtime,
                 "sysbox_multiplier": result.sysbox_multiplier,
             },
+        )
+
+    @staticmethod
+    def no_payout_because_rented_score_zeroed(result: JobResult, warning: str) -> MinerLogLine:
+        # the measured values change with every reading: kept out of the message, which the portal groups by
+        causes: list[str] = [cause.partition(" (")[0] for cause in warning.split(" | ")]
+        return MinerLogLine._no_payout(
+            result,
+            reason=ZeroIncentiveReason.RENTED_SCORE_ZEROED,
+            message=f"No subnet incentive while rented: {'; '.join(causes)}. Open the node in the portal for the fix.",
+            extra_fields={"detail": warning},
         )
 
     # ── Group C: the validation run did not pass ─────────────────────────────
