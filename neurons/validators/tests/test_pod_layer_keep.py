@@ -402,6 +402,17 @@ async def test_a_dry_run_leaves_a_cut_off_recreate_as_it_is():
     assert ssh.run.await_count == 1 and redis.mock_calls == []
 
 
+@pytest.mark.parametrize("answer", [ConnectionError("lost"), _ssh_result(exit_status=None)])
+@pytest.mark.asyncio
+async def test_unread_journals_are_not_the_same_as_none(answer):
+    # the caller removes no container in that cycle
+    from services.task.checks import stale_container_cleanup as check
+
+    ssh = Mock(run=AsyncMock(side_effect=[answer]))
+
+    assert await check._finish_layer_swaps(_check_context(Mock()), ssh, AsyncMock()) is None
+
+
 @pytest.mark.asyncio
 async def test_other_docker_calls_go_on_while_every_recreate_waits_for_its_helper():
     waiting = rental_docker_sdk._DOCKER_EXECUTOR_MAX_WORKERS

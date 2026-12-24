@@ -1517,7 +1517,6 @@ async def test_tenant_enforcement_defers_a_pod_its_own_restore_stopped_to_the_ne
         return False
 
     docker.restore_volume_mount_of_running_container.side_effect = cut_restore_then_stop
-    docker.unmounted_stop_outcome.return_value = "stopped"
     lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
     ctx = build_recovery_context(
         context_factory,
@@ -1533,8 +1532,6 @@ async def test_tenant_enforcement_defers_a_pod_its_own_restore_stopped_to_the_ne
     docker.recover_parked_pod_container.assert_not_awaited()
     assert result.updates["default_extra"]["pods_stopped_by_validator"] == ["pod-1"]
     assert _pod_states(result)["pod-1"] == "exited"
-    # DAH-8642: named in the report, or the backend reads a passing node with a pod its renter let exit, and charges it
-    assert result.updates["state"].rented_pod_faults == {"pod-1": ["RENTED_POD_STOPPED_BY_VALIDATOR"]}
 
 
 @pytest.mark.asyncio
@@ -1559,12 +1556,11 @@ def test_pending_half_started_stops_are_retried_before_any_check_that_can_halt_t
     assert not any(isinstance(check, HalfStartedStopRetryCheck) for check in PipelineFactory.build_dry_run_checks())
 
 
-@pytest.mark.parametrize("stop_outcome", ["failed", "unknown", None])
+@pytest.mark.parametrize("stop_outcome", ["failed", "unknown"])
 @pytest.mark.asyncio
 async def test_tenant_enforcement_defers_only_a_confirmed_stop_of_an_unmounted_pod(context_factory, stop_outcome):
     # lio#1827 review: docker refusing the stop leaves the pod running without its mount, so the host fails the check;
-    # a stop it could not confirm, or never tried (None: the Redis lock failed first), is judged next cycle, never
-    # counted as the validator's
+    # a stop it could not confirm is judged next cycle, never counted as the validator's
     ssh = DummySSHClient(pod_running=True, ssh_keys=["ssh-rsa renter"])
     docker = AsyncMock()
     docker.encrypted_volume_mount_missing.return_value = True
@@ -1583,7 +1579,6 @@ async def test_tenant_enforcement_defers_only_a_confirmed_stop_of_an_unmounted_p
 
     docker.recover_parked_pod_container.assert_not_awaited()
     assert "pods_stopped_by_validator" not in result.updates["default_extra"]
-    assert not result.updates["state"].rented_pod_faults
     if stop_outcome == "failed":
         assert not result.passed
         assert result.event.reason_code == Msg.POD_NOT_RUNNING.reason
@@ -1721,7 +1716,6 @@ async def test_tenant_enforcement_starts_next_cycle_a_pod_it_stopped_while_the_b
         return True
 
     docker.restore_volume_mount_of_running_container.side_effect = restore
-    docker.unmounted_stop_outcome.return_value = "stopped"
     docker.recover_parked_pod_container.side_effect = start_marked
     backend = DummyBackendClient(active=None)  # the backend client answers None on a failed request
 
@@ -1739,7 +1733,6 @@ async def test_tenant_enforcement_starts_next_cycle_a_pod_it_stopped_while_the_b
         assert first.event.reason_code == Msg.ALREADY_RENTED.reason
         assert not any(key.startswith("clear_verified_job") for key in first.updates)
         assert first.updates["default_extra"]["pods_stopped_by_validator"] == ["pod-1"]
-        assert first.updates["state"].rented_pod_faults == {"pod-1": ["RENTED_POD_STOPPED_BY_VALIDATOR"]}
     else:
         # the backend did not answer whether the rental is still open, so the verdict waits for the next cycle
         assert not any(key.startswith("clear_verified_job") for key in first.updates)

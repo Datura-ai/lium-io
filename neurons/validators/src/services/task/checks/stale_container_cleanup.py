@@ -237,10 +237,10 @@ class StaleContainerCleanupCheck:
             )
         # DAH-7109: the always-run reads below are answered from this one SSH call until a command changes the host
         ssh_client = await SnapshotSSH.take(ctx.ssh)
-        if first_sight:
+        unfinished_swaps = None if first_sight else await _finish_layer_swaps(ctx, ssh_client, lium_workload_ended)
+        if unfinished_swaps is None:
             removed_count, removed_names, unremovable_names = 0, [], []
         else:
-            unfinished_swaps = await _finish_layer_swaps(ctx, ssh_client, lium_workload_ended)
             (
                 removed_count,
                 removed_names,
@@ -365,17 +365,20 @@ class StaleContainerCleanupCheck:
             return True
 
 
-async def _finish_layer_swaps(ctx: Context, ssh_client, ended: Callable[[str], Awaitable[bool]]) -> frozenset[str]:
+async def _finish_layer_swaps(ctx: Context, ssh_client, ended: Callable[[str], Awaitable[bool]]) -> frozenset[str] | None:
     """A recreate that must keep the pod's files and was cut off (DAH-8672) leaves the pod parked: put it back, or end
     what it had already decided. The rented-pod check of this cycle then starts it. Of a rental that is over both
     containers go. The pods whose recreate has not ended are returned: it goes on on the node, and the next cycle looks
-    again."""
+    again. None when the journals could not be read: then no container may be removed in this cycle."""
     unfinished: set[str] = set()
     try:
-        journals = str((await ssh_client.run(LIST_LAYER_SWAPS)).stdout or "").splitlines()
+        listed = await ssh_client.run(LIST_LAYER_SWAPS)
+        if listed.exit_status != 0:
+            raise RuntimeError(f"exit {listed.exit_status}: {listed.stderr}")
+        journals = str(listed.stdout or "").splitlines()
     except Exception as e:  # noqa: BLE001 - the next cycle looks again
         logger.warning(_m("Interrupted layer swaps not read", extra={"executor_uuid": ctx.executor.uuid, "error": str(e)}))
-        return frozenset()
+        return None
     if ctx.services.container_cleanup.dry_run:  # only reports, like the sweep
         return frozenset(PurePosixPath(journal).stem for journal in journals)
     for journal in journals:

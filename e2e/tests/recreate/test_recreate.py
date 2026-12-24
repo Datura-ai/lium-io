@@ -24,6 +24,7 @@ from payload_models.payloads import (
     ContainerStartRequest,
     CustomOptions,
     FailedContainerRequest,
+    VolumeEncryptionStatus,
 )
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.container_cleanup import ContainerCleanup
@@ -95,6 +96,7 @@ class Pod:
 
     def took(self, created):
         assert isinstance(created, ContainerCreated), created
+        assert (created.volume_encryption_status == VolumeEncryptionStatus.ENABLED) == self.sysbox, created
         self.created = created
         lib.run(self.recorded())
 
@@ -212,7 +214,7 @@ def node_check(pod, rental_over=False):
                 executor=executor, miner_hotkey=lib.MINER_HOTKEY, executor_ssh_private_key=private_key, services=services,
                 ssh=ssh, default_extra={}, started_at_monotonic=time.monotonic(), deadline_monotonic=None,
             )
-            if await stale_container_cleanup._finish_layer_swaps(ctx, ssh, over):
+            if await stale_container_cleanup._finish_layer_swaps(ctx, ssh, over) != frozenset():
                 return False
             down = await ssh.run(f"docker inspect -f '{{{{.State.Running}}}}' {pod.name}")
             return rental_over or down.stdout.strip() == "true" or await rented_machine._recover_parked_pod_container(
