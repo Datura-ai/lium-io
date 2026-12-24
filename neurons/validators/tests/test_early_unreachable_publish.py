@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from core.miner_wave import MinerWave
+from core.wave_node_results import WaveNodeResults
 from core.wave_rollout import WaveRollout
 from services.machine_spec_publisher import MachineSpecPublisher
 from services.miner_service import MinerService
@@ -399,10 +400,11 @@ async def test_the_early_publish_runs_off_the_miner_jobs_path():
     cycle end stops one still running, since it publishes every node itself. The wave asks for held resets."""
     blocked = asyncio.Event()
 
-    async def publish(job):
+    async def publish(job, wave_results):
         await blocked.wait()
 
     job = _job([_result([SSH])])
+    wave_results = WaveNodeResults(BATCH, None, lambda node: None)
     miner_service = SimpleNamespace(
         request_job_to_miner=AsyncMock(return_value=job),
         publish_new_executors_at_pass=AsyncMock(),
@@ -411,10 +413,12 @@ async def test_the_early_publish_runs_off_the_miner_jobs_path():
 
     wave = MinerWave(miner_service, {})
 
-    assert await asyncio.wait_for(wave.request_wave_job(payload="p"), timeout=1) is job
-    miner_service.request_job_to_miner.assert_awaited_once_with(payload="p", hold_rollout_resets=True)
+    assert await asyncio.wait_for(wave.request_wave_job(wave_results, payload="p"), timeout=1) is job
+    miner_service.request_job_to_miner.assert_awaited_once_with(
+        payload="p", hold_rollout_resets=True, wave_results=wave_results
+    )
     [running] = wave.early_publishes
-    await wave.collect_results({}, BATCH)
+    await wave.collect_results({}, BATCH, wave_results)
     assert running.cancelled() and not wave.early_publishes
 
 

@@ -25,10 +25,12 @@ from payload_models.payloads import (
 
 from core.config import settings
 from core.log_message import StructuredLogger
+from core.wave_node_results import RecheckVerdicts, WaveNodeResults, is_roce_or_efa_host
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.attestation_service import AttestationService
 from services.default_docker_image_digest_service import fetch_executor_image_digest
 from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
+from services.node_check_locks import CheckOwner, NodeCheckLease, NodeCheckLocks, NodeOfMiner
 from services.node_host import (
     for_payload_miner,
 )
@@ -43,11 +45,16 @@ from services.roce_link_probe import (
 )
 from services.ssh_service import SSHService
 from services.task.checks.duplicate_executor import _gpu_uuids
-from services.task.checks.rental_probe import wait_for_teardowns_after_verdict
+from services.task.checks.rental_probe import (
+    running_teardown_of_node,
+    wait_for_teardown_of_node,
+    wait_for_teardowns_after_verdict,
+)
 from services.task.availability import (
     RunningOutageTally,
 )
 from services.task.messages import TenantEnforcementMessages
+from services.task.pipeline import RecheckYieldRequest, YieldedToRecheck
 from services.task_service import TaskService, JobResult
 from services.upload_nonce import upload_nonce_for_miner
 
@@ -75,13 +82,6 @@ JOB_LENGTH = 30
 # HTTP timeout constants for REST API calls
 REST_EXECUTOR_LIST_TIMEOUT = 5  # the miner's POST /executors is a DB read
 
-# DAH-2958: who is verifying an executor right now (values of MinerService.in_flight).
-CYCLE_LANE = "cycle"
-EXPRESS_LANE = "express"
-# The wave verified it this cycle and its result is not yet in the validated set (the cycle
-# seeds that set once, after scoring and publishing — minutes after the miner's wave returned).
-# Kept in in_flight so the express lane does not run the same node a second time meanwhile.
-CYCLE_DONE = "cycle-done"
 # DAH-6137: a rented node whose pod was left on its old GPUs fails the check; the backend
 # moves the pod to the new cards and recreates it within ~30 s, so the wave (or a provider's
 # express recheck) checks it once more after this wait (12 Nov: the express recheck could not run beside the wave's claim, and the node
@@ -121,11 +121,11 @@ class MinerService:
         self.spec_publisher = MachineSpecPublisher(redis_service)
         self.results = MinerResults(self.spec_publisher.express_passed)
         self.attestation_service = attestation_service
-        # DAH-2958: executor uuid -> CYCLE_LANE | EXPRESS_LANE while its pipeline is running, then
-        # CYCLE_DONE until the cycle's publish is recorded. The wave and the express lane run in
-        # this one process, so a plain dict is the whole coordination: each lane skips what the
-        # other holds.
-        self.in_flight: dict[str, str] = {}
+        self.locks = NodeCheckLocks()
+        self.recheck_verdicts = RecheckVerdicts(task_service.drop_held_resets_of_node)
+        # DAH-8886: nodes whose last check found them on a RoCE or EFA fabric; the express lane never lets a
+        # recheck of one run into the wave that measures its links
+        self.roce_or_efa_host_executor_ids: set[str] = set()
         # miner hotkey -> job_batch_id of the wave that has not received that miner's executor
         # list yet. The express lane publishes under the cycle's job_batch_id; it waits for the
         # wave's list of the node's miner, or the wave could verify and publish the node again
@@ -153,11 +153,11 @@ class MinerService:
         payload: MinerJobRequestPayload,
         executors: list[ExecutorSSHInfo],
         default_extra: dict,
+        wave_results: WaveNodeResults | None,
     ) -> list[ExecutorSSHInfo]:
         """The wave takes every executor the miner returned, minus those the express lane is
-        verifying or has queued, so a new node's hardware tests never run twice concurrently
-        (DAH-2958). The lane holds only executors registered after the first cycle since start
-        that no cycle has published yet, so a long-known executor's scoring is untouched.
+        verifying or has queued, so a node's hardware tests never run twice concurrently
+        (DAH-2958), and minus those a full recheck already gave this wave a verdict for (DAH-8886).
 
         An executor uuid the miner lists more than once is kept once (its first entry): each entry
         starts its own pipeline, and a repeat would be validated, and counted in its idle tier,
@@ -169,14 +169,20 @@ class MinerService:
         claimed: list[ExecutorSSHInfo] = []
         for executor in executors:
             if (
-                self.in_flight.get(executor.uuid) == EXPRESS_LANE
+                self.locks.owner_of(executor.uuid) is CheckOwner.RECHECK
                 or executor.uuid in self.express_queued
             ):
                 job_log.info(
                     "Executor left to the express lane this cycle", executor_uuid=executor.uuid
                 )
                 continue
-            self.in_flight[executor.uuid] = CYCLE_LANE
+            if wave_results is not None:
+                if wave_results.has_verdict(payload.miner_hotkey, executor.uuid):
+                    job_log.info("Executor has a recheck verdict for this cycle", executor_uuid=executor.uuid)
+                    continue
+                if self.locks.is_checked_by_wave_for_another_miner(executor.uuid, payload.miner_hotkey):
+                    # the duplicate pass needs both miners' rows of the node
+                    wave_results.keep_node_for_the_wave(executor.uuid)
             claimed.append(executor)
         return claimed
 
@@ -282,17 +288,94 @@ class MinerService:
             # never costs the miner its wave: the cycle still publishes the node
             rerun_log.error("Pod left on old GPUs: early publish failed", error=str(exc))
 
-    def _release_cycle_claims(self, executors: list[ExecutorSSHInfo]) -> None:
-        """The wave is done with these executors; they stay in in_flight as CYCLE_DONE until the
-        cycle has seeded the validated set (forget_cycle_done), so the lane keeps skipping them."""
-        for executor in executors:
-            if self.in_flight.get(executor.uuid) == CYCLE_LANE:
-                self.in_flight[executor.uuid] = CYCLE_DONE
+    def _remember_whether_roce_or_efa_host(self, checked: JobResult) -> None:
+        if not checked.spec:
+            return
+        executor_id = str(checked.executor_info.uuid).lower()
+        if is_roce_or_efa_host(checked):
+            self.roce_or_efa_host_executor_ids.add(executor_id)
+        else:
+            self.roce_or_efa_host_executor_ids.discard(executor_id)
 
-    def forget_cycle_done(self) -> None:
-        """Called by the cycle right after it recorded its published executors as validated."""
-        for executor_id in [e for e, lane in self.in_flight.items() if lane == CYCLE_DONE]:
-            del self.in_flight[executor_id]
+    def release_lease_once_probe_container_is_gone(self, lease: NodeCheckLease) -> None:
+        """The next check's rental probe must not start beside the container this check's passed probe is still removing."""
+        teardown = running_teardown_of_node(NodeOfMiner.of(lease.miner_hotkey, lease.executor_id))
+        if teardown is None:
+            self.locks.release(lease)
+        else:
+            # runs for a failed or cancelled teardown too
+            teardown.add_done_callback(lambda _ended_teardown: self.locks.release(lease))
+
+    def failed_recheck_the_open_waves_outage_rule_decides(
+        self, failed_recheck: JobResult, miner_hotkey: str
+    ) -> JobResult | None:
+        """DAH-8886: the open wave's copy of an availability failure a recheck found: it goes out by the wave's own
+        rule (publish_unreachable_early), which counts it and may hold it for the cycle's report. None between two
+        waves and for a verdict the wave did not take: nothing would publish it later."""
+        tally = self.outage_tally
+        wave_results = self.recheck_verdicts.wave_results
+        if (
+            tally is None
+            or wave_results is None
+            or wave_results.is_closed
+            or tally.job_batch_id != wave_results.job_batch_id
+            or not failed_recheck.availability_errors
+        ):
+            return None
+        return wave_results.accepted_result_of_run(miner_hotkey, failed_recheck)
+
+    def open_wave_decides_who_holds_the_gpus_of(self, passed_recheck: JobResult, miner_hotkey: str) -> bool:
+        # other cards than published, found while a wave is open: its duplicate pass must see them before any report
+        wave_results = self.recheck_verdicts.wave_results
+        if (
+            wave_results is None
+            or wave_results.is_closed
+            or wave_results.accepted_result_of_run(miner_hotkey, passed_recheck) is None
+            or not self._has_other_gpus_than_last_published(passed_recheck)
+        ):
+            return False
+        wave_results.keep_node_for_the_wave(passed_recheck.executor_info.uuid)
+        return True
+
+    def forget_early_unreachable_publish_of(self, passed_recheck: JobResult) -> None:
+        # the node passed since: the cycle-end outage restore must not put its earlier list back
+        if self.outage_tally is not None:
+            self.outage_tally.published_early.discard(str(passed_recheck.executor_info.uuid))
+
+    def _take_lease_for_check(
+        self,
+        executor_id: str,
+        miner_hotkey: str,
+        express_lease: NodeCheckLease | None,
+        wave_leases_kept_until_the_job_ends: dict[str, NodeCheckLease],
+    ) -> NodeCheckLease:
+        lease = (
+            express_lease
+            or wave_leases_kept_until_the_job_ends.get(executor_id)
+            or self.locks.take_for_wave(executor_id, miner_hotkey)
+        )
+        if lease is None:
+            # a recheck took the node after the wave listed it
+            raise YieldedToRecheck
+        return lease
+
+    def _yield_request_of_wave_check(self, lease: NodeCheckLease) -> RecheckYieldRequest | None:
+        if lease.owner is not CheckOwner.WAVE:
+            return None
+        published_gpu_uuids = self.spec_publisher.published_gpu_uuids.get(str(lease.executor_id).lower())
+        return RecheckYieldRequest(
+            lease.yield_requested, None if published_gpu_uuids is None else frozenset(published_gpu_uuids)
+        )
+
+    def _has_other_gpus_than_last_published(self, checked: JobResult) -> bool:
+        published_gpu_uuids = self.spec_publisher.published_gpu_uuids.get(str(checked.executor_info.uuid).lower())
+        return bool(published_gpu_uuids) and checked.is_successful and published_gpu_uuids != set(_gpu_uuids(checked))
+
+    def _record_node_checked_by_wave(self, checked: JobResult, wave_results: WaveNodeResults) -> None:
+        wave_results.record_node_checked_by_wave(checked)
+        if self._has_other_gpus_than_last_published(checked):
+            # the cycle's duplicate pass decides who holds the new cards
+            wave_results.keep_node_for_the_wave(checked.executor_info.uuid)
 
     async def publish_new_executors_at_pass(self, job: dict | None) -> None:
         """A wave result that passed, for an executor no cycle has published yet, is published as
@@ -341,6 +424,8 @@ class MinerService:
         first_pass: bool = False,
         job_timeout: float | None = None,
         hold_rollout_resets: bool = False,
+        wave_results: WaveNodeResults | None = None,
+        express_lease: NodeCheckLease | None = None,
     ):
         """See _route_job_to_miner. A wave request that ends before the miner's list arrived
         (unreachable, refused, timed out) settles its miners_awaiting_wave_list entry too."""
@@ -355,9 +440,11 @@ class MinerService:
                 first_pass=first_pass,
                 job_timeout=job_timeout,
                 hold_rollout_resets=hold_rollout_resets,
+                wave_results=wave_results,
+                express_lease=express_lease,
             )
             if executor_id is None:
-                await self.publish_gpu_set_changes(job)
+                await self.publish_gpu_set_changes(job, wave_results)
             return job
         finally:
             if executor_id is None:
@@ -374,6 +461,8 @@ class MinerService:
         first_pass: bool = False,
         job_timeout: float | None = None,
         hold_rollout_resets: bool = False,
+        wave_results: WaveNodeResults | None = None,
+        express_lease: NodeCheckLease | None = None,
     ):
         """Request job to miner over the miner's REST API.
 
@@ -385,6 +474,8 @@ class MinerService:
         job_timeout: the caller's own timeout around this call when shorter than JOB_TIME_OUT (an express recheck's
         deadline); the pod-left-on-old-GPUs rerun must finish inside it.
         hold_rollout_resets (DAH-6951): set by the cycle's wave only; handed to TaskService.create_task.
+        wave_results (DAH-8886): the wave's own, kept by its job to the end; None for an express run.
+        express_lease (DAH-8886): the lease the express lane took on its one node; the wave takes its own.
         """
         log.info("Routing request_job_to_miner to REST API", miner_hotkey=payload.miner_hotkey)
         return await self._request_job_to_miner(
@@ -397,9 +488,11 @@ class MinerService:
             first_pass=first_pass,
             job_timeout=job_timeout,
             hold_rollout_resets=hold_rollout_resets,
+            wave_results=wave_results,
+            express_lease=express_lease,
         )
 
-    async def publish_gpu_set_changes(self, job: dict | None) -> None:
+    async def publish_gpu_set_changes(self, job: dict | None, wave_results: WaveNodeResults | None = None) -> None:
         """Publish at once a passed node that lost a GPU UUID since the spec last published for it.
 
         The backend rents the GPU UUIDs of the spec it has, and the cycle publishes only once every
@@ -411,9 +504,14 @@ class MinerService:
         try:
             if not job or not job.get("miner_coldkey"):
                 return
-            results: list[JobResult] = job.get("results") or []
+            # DAH-8886: with each node's newest recheck verdict, so a card a rechecked node holds is seen too
+            results: list[JobResult] = (
+                wave_results.rows_counted_for_the_cycle(job["miner_hotkey"], job.get("results") or [])
+                if wave_results is not None
+                else job.get("results") or []
+            )
             changed = []
-            for result in results:
+            for result in self._rows_without_a_newer_recheck_verdict(job, wave_results):
                 published = self.spec_publisher.published_gpu_uuids.get(str(result.executor_info.uuid).lower())
                 current = set(_gpu_uuids(result))
                 if not (published and current and result.is_successful) or published <= current:
@@ -440,7 +538,14 @@ class MinerService:
             # never costs the miner its cycle result: the cycle still publishes the node
             log.error("Early publish of changed GPU UUIDs failed", error=str(exc), exc_info=True)
 
-    async def publish_unreachable_early(self, job: dict | None) -> None:
+    @staticmethod
+    def _rows_without_a_newer_recheck_verdict(job: dict, wave_results: WaveNodeResults | None) -> list[JobResult]:
+        wave_rows: list[JobResult] = job.get("results") or []
+        if wave_results is None:
+            return wave_rows
+        return wave_results.rows_without_a_newer_verdict(job["miner_hotkey"], wave_rows)
+
+    async def publish_unreachable_early(self, job: dict | None, wave_results: WaveNodeResults | None = None) -> None:
         """DAH-5635: publish an unrented node that failed with an availability error as soon as its
         miner answers, spec-only like publish_gpu_set_changes (scored_at None), so the backend hides
         it now and not after the slowest miner in the fleet (a node lost at 13:26 was hidden at 13:36
@@ -449,8 +554,10 @@ class MinerService:
         tally = self.outage_tally
         if not job or tally is None:
             return
+        verdicts = getattr(self, "recheck_verdicts", None)
+        active_wave = wave_results if wave_results is not None else (verdicts.wave_results if verdicts is not None else None)
         try:
-            early = tally.add(job.get("results") or [])
+            early = tally.add(self._rows_without_a_newer_recheck_verdict(job, active_wave))
             # DAH-6951: a run whose verified-job reset is still held waits for the cycle end, which decides the reset
             # first: a reset Redis refuses withholds the run, so it must not have hidden the node already
             held = {id(h.result) for h in self.task_service.held_resets.get(tally.job_batch_id, [])}
@@ -459,6 +566,8 @@ class MinerService:
                 return
             if await self._rollout_window_may_open(tally):
                 # DAH-6951: held for the cycle end, which publishes these only if the rollout withhold lets them stand
+                return
+            if active_wave is not None and active_wave.is_closed:
                 return
             # recorded before the publish: a node hidden by a partial publish must be re-listable too
             tally.published_early.update(str(result.executor_info.uuid) for result in early)
@@ -538,6 +647,8 @@ class MinerService:
         first_pass: bool = False,
         job_timeout: float | None = None,
         hold_rollout_resets: bool = False,
+        wave_results: WaveNodeResults | None = None,
+        express_lease: NodeCheckLease | None = None,
     ):
         """REST API version of request_job_to_miner."""
         # DAH-2667: what the RoCE probe subtracts from the cycle's own wait, so a job that already
@@ -623,39 +734,64 @@ class MinerService:
                         "Miner returned zero executors in AcceptSSHKeyRequest",
                     )
                 executors = (
-                    self._claim_for_cycle(payload, msg.executors, default_extra)
+                    self._claim_for_cycle(payload, msg.executors, default_extra, wave_results)
                     if executor_id is None
                     else self._only_requested(msg.executors, executor_id, default_extra)
                 )
                 # DAH-3019: one start report for the whole miner, as its executors are launched.
                 self.task_service.report_verification_started(payload, executors)
+                # a RoCE or EFA host until its links are measured, a pod left on old GPUs until its rerun
+                wave_leases_kept_until_the_job_ends: dict[str, NodeCheckLease] = {}
+
                 async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
                     # each node check's own start dates its published result; the filler re-check inside the run keeps
                     # the answer time, the newest moment the node's address is known
                     check_started_at = datetime.now(UTC)
-                    result = await asyncio.wait_for(
-                        self.task_service.create_task(
-                            miner_info=payload,
-                            executor_info=executor_info,
-                            keypair=my_key,
-                            private_key=private_key.decode("utf-8"),
-                            public_key=public_key.decode("utf-8"),
-                            encrypted_files=encrypted_files,
-                            rented_data=rented_data,
-                            default_docker_image_digests=default_docker_image_digests,
-                            executor_image_snapshot=executor_image_snapshot,
-                            attestation_nonce=attestation_nonce,
-                            first_pass=first_pass,
-                            hold_rollout_resets=hold_rollout_resets,
-                            # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
-                            deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
-                            check_started_at=answered_wall_at,
-                        ),
-                        timeout=timeout,
+                    lease = self._take_lease_for_check(
+                        executor_info.uuid, payload.miner_hotkey, express_lease, wave_leases_kept_until_the_job_ends
                     )
-                    if isinstance(result, JobResult):
-                        result.check_started_at = check_started_at
-                    return result
+                    is_wave_check = lease.owner is CheckOwner.WAVE
+                    keeps_lease_until_the_job_ends = False
+                    recheck_yield_request = self._yield_request_of_wave_check(lease)
+                    try:
+                        result = await asyncio.wait_for(
+                            self.task_service.create_task(
+                                miner_info=payload,
+                                executor_info=executor_info,
+                                keypair=my_key,
+                                private_key=private_key.decode("utf-8"),
+                                public_key=public_key.decode("utf-8"),
+                                encrypted_files=encrypted_files,
+                                rented_data=rented_data,
+                                default_docker_image_digests=default_docker_image_digests,
+                                executor_image_snapshot=executor_image_snapshot,
+                                attestation_nonce=attestation_nonce,
+                                first_pass=first_pass,
+                                hold_rollout_resets=hold_rollout_resets,
+                                # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
+                                deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
+                                check_started_at=answered_wall_at,
+                                recheck_yield_request=recheck_yield_request,
+                            ),
+                            timeout=timeout,
+                        )
+                        if isinstance(result, JobResult):
+                            result.check_started_at = check_started_at
+                            result.run_id = lease.run_id
+                            self._remember_whether_roce_or_efa_host(result)
+                            if is_wave_check:
+                                keeps_lease_until_the_job_ends = is_roce_or_efa_host(
+                                    result
+                                ) or _pod_left_on_old_gpus(result)
+                                if wave_results is not None:
+                                    self._record_node_checked_by_wave(result, wave_results)
+                        return result
+                    finally:
+                        if is_wave_check and keeps_lease_until_the_job_ends:
+                            wave_leases_kept_until_the_job_ends[executor_info.uuid] = lease
+                        elif is_wave_check:
+                            wave_leases_kept_until_the_job_ends.pop(executor_info.uuid, None)
+                            self.release_lease_once_probe_container_is_gone(lease)
 
                 decrypted_key = self.ssh_service.decrypt_payload(
                     my_key.ss58_address, private_key.decode("utf-8")
@@ -665,7 +801,7 @@ class MinerService:
                     raw_results = await gather_with_early_sweep(
                         tasks, decrypted_key, default_extra, job_started_at
                     )
-                    # the wave holds its claim (the express lane cannot run these nodes meanwhile); an express
+                    # the node's lease is kept over the wait (no recheck runs on it meanwhile); an express
                     # run (a provider's recheck) waits in place too, so its one result is the moved pod's
                     await self._rerun_pods_left_on_old_gpus(
                         payload,
@@ -677,32 +813,39 @@ class MinerService:
                         publish_early=executor_id is None,
                         job_timeout=job_timeout,
                     )
-                finally:
-                    self._release_cycle_claims(executors)
-                results = self.results.filter_task_results(executors, raw_results, default_extra)
-                self.results.append_miner_answer_rows(results, payload, rented_data, msg, executor_id, answered_at)
+                    results = self.results.filter_task_results(executors, raw_results, default_extra)
+                    self.results.append_miner_answer_rows(results, payload, rented_data, msg, executor_id, answered_at)
 
-                # DAH-2667: while the miner's key is still installed and its idle hosts are free,
-                # measure every RoCE pair. Best effort — an unmeasured pair is simply not sold as a
-                # cluster. DAH-8456: only the pairs the early sweep did not answer are left here.
-                await measure_and_attach(results, decrypted_key, default_extra, job_started_at)
-                # DAH-5932: EFA pairs the same way, in whatever budget the RoCE sweep left.
-                await measure_and_attach_efa(results, decrypted_key, default_extra, job_started_at)
-                # DAH-8578: log only, whether pods of these hosts can reach each other.
-                await probe_and_log_overlay_path(
-                    results, decrypted_key, default_extra, job_started_at, self.redis_service, payload.miner_hotkey
-                )
+                    # DAH-2667: while the miner's key is still installed and its idle hosts are free,
+                    # measure every RoCE pair. Best effort — an unmeasured pair is simply not sold as a
+                    # cluster. DAH-8456: only the pairs the early sweep did not answer are left here.
+                    await measure_and_attach(results, decrypted_key, default_extra, job_started_at)
+                    # DAH-5932: EFA pairs the same way, in whatever budget the RoCE sweep left.
+                    await measure_and_attach_efa(results, decrypted_key, default_extra, job_started_at)
+                    # DAH-8578: log only, whether pods of these hosts can reach each other.
+                    await probe_and_log_overlay_path(
+                        results, decrypted_key, default_extra, job_started_at, self.redis_service, payload.miner_hotkey
+                    )
+                finally:
+                    for kept_lease in wave_leases_kept_until_the_job_ends.values():
+                        self.release_lease_once_probe_container_is_gone(kept_lease)
 
                 job_log.info("Finished running tasks for executors", executors=len(results))
 
                 # Remove SSH key only if it was successfully accepted
                 if ssh_key_accepted:
                     # a passed rental probe tears its container down after the verdict, over this key
-                    await wait_for_teardowns_after_verdict(
-                        payload.miner_hotkey,
+                    seconds_left_for_teardowns: float = (
                         settings.JOB_TIME_OUT - CYCLE_JOB_WAIT_SECONDS - PROBE_TAIL_MARGIN_SECONDS
-                        - (time.monotonic() - job_started_at),
+                        - (time.monotonic() - job_started_at)
                     )
+                    if executor_id is None:
+                        await wait_for_teardowns_after_verdict(payload.miner_hotkey, seconds_left_for_teardowns)
+                    else:
+                        # DAH-8886: the miner's other teardowns are the wave's and end under its key
+                        await wait_for_teardown_of_node(
+                            NodeOfMiner.of(payload.miner_hotkey, executor_id), seconds_left_for_teardowns
+                        )
                     await self.rest.remove_ssh_key(
                         base_url=base_url,
                         my_key=my_key,

@@ -18,6 +18,7 @@ from uuid import uuid4
 import aiohttp
 import pytest
 
+from core.wave_node_results import RecordedVerdict, WaveNodeResults
 from datura.requests.miner_requests import AcceptSSHKeyRequest, ExecutorSSHInfo
 from payload_models.payloads import (
     storage_repository_spec,
@@ -472,6 +473,26 @@ async def test_a_node_back_under_a_new_gpu_uuid_is_published_before_the_cycle_en
     assert [(spec["executor_uuid"], spec["batch_total"]) for spec in published] == [(changed, None)]
     assert published[0]["specs"]["gpu"]["details"] == [{"uuid": "GPU-new"}]
     assert miner_service.spec_publisher.published_gpu_uuids[changed] == {"gpu-new"}  # one spelling per card (_gpu_uuids)
+
+@pytest.mark.asyncio
+async def test_a_changed_gpu_a_rechecked_node_of_the_miner_holds_waits_for_the_cycles_duplicate_pass(
+    mocker, miner_service
+) -> None:
+    mocker.patch("services.miner_service.settings.DRY_RUN", False)
+    changed, rechecked = str(uuid4()), str(uuid4())
+    await miner_service.spec_publisher.publish_machine_specs([_passed_result(changed, "GPU-old")], "hk", "ck")
+    recheck_pass = _passed_result(rechecked, "GPU-new")
+    recheck_pass.run_id = 1
+    wave_results = WaveNodeResults(recheck_pass.job_batch_id, None, lambda node: None)
+    wave_results.accept(RecordedVerdict(recheck_pass, "hk", "ck", 0.0))
+    miner_service.redis_service.publish.reset_mock()
+
+    await miner_service.publish_gpu_set_changes(
+        {"miner_hotkey": "hk", "miner_coldkey": "ck", "results": [_passed_result(changed, "GPU-new")]}, wave_results
+    )
+
+    miner_service.redis_service.publish.assert_not_awaited()
+
 
 
 @pytest.mark.asyncio

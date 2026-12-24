@@ -30,7 +30,7 @@ from services.file_encrypt_service import ScrapeBinaryBuild
 from services.inspector_validation_service import InspectorValidationService
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationResult, ValidationService
-from services.redis_service import RedisService
+from services.redis_service import RedisService, gpu_uuid_keys_of_spec
 from services.ssh_service import SSHService
 from services.verifyx_validation_service import VerifyXResponse, VerifyXValidationService
 
@@ -343,9 +343,22 @@ class CheckResult(BaseModel):
     channel_open_stalled: bool = False
 
 
+class YieldedToRecheck(Exception):
+    """DAH-8886: the wave's check of a node stopped between two steps, because its provider asked for a recheck."""
+
+
+@dataclass(frozen=True)
+class RecheckYieldRequest:
+    requested: asyncio.Event
+    # None: this process has published no passed spec of the node yet (a restart)
+    gpu_uuids_last_published_for_node: frozenset[str] | None
+
+
 class Context(BaseModel):
     model_config = {"frozen": True, "arbitrary_types_allowed": True}
     pipeline_id: str
+    # DAH-8886: set for the wave's check only
+    recheck_yield_request: RecheckYieldRequest | None = None
     # time.monotonic() at the executor task's start; a best-effort step budgets against
     # the executor task's timeout from here.
     started_at_monotonic: float = Field(default_factory=time.monotonic)
@@ -488,6 +501,25 @@ class Context(BaseModel):
     # G1 — NVIDIA CC GPU attestation outcome: True/False when verified, None when
     # not performed (non-CVM node, no evidence supplied, or NRAS undeterminable).
     gpu_attestation_passed: bool | None = None
+
+
+def should_yield_to_recheck(ctx: Context) -> bool:
+    """Whether the wave's check stops before its next step. Never for a node the wave must finish itself: rented,
+    on a RoCE or EFA fabric, or with other GPUs than last published (the cycle's duplicate pass decides those)."""
+    from .checks.banned_provider import has_live_rental  # the checks import this module
+
+    request = ctx.recheck_yield_request
+    scraped_specs = ctx.state.specs
+    if request is None or not request.requested.is_set() or not scraped_specs:
+        return False
+    scraped_gpu_uuids = frozenset(gpu_uuid_keys_of_spec(scraped_specs))
+    published_gpu_uuids = request.gpu_uuids_last_published_for_node
+    return (
+        not has_live_rental(ctx)
+        and not scraped_specs.get("infiniband_ports")
+        and bool(scraped_gpu_uuids)
+        and (published_gpu_uuids is None or scraped_gpu_uuids == published_gpu_uuids)
+    )
 
 
 class Check(Protocol):
@@ -1018,6 +1050,8 @@ class Pipeline:
                 ctx = ctx.model_copy(
                     update={"ssh": fresh, "runner": SSHCommandRunner(fresh, max_retries=1)}
                 )
+                if should_yield_to_recheck(ctx):
+                    raise YieldedToRecheck
                 ran, error = await self._attempt(step, ctx)
         if (
             error is None
@@ -1103,6 +1137,9 @@ class Pipeline:
         last_index = len(self.checks) - 1
 
         for index, step in enumerate(self.checks):
+            if should_yield_to_recheck(current_ctx):
+                # no completion step either: the recheck that follows runs them all on the same node
+                raise YieldedToRecheck
             parallel = isinstance(step, ParallelStage)
             step_started = time.perf_counter()
             try:

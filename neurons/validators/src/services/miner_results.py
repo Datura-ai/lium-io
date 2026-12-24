@@ -20,6 +20,7 @@ from services.task.availability import (
 )
 from services.task.result_handler import rental_pay_flags
 from services.task.models import JobResult
+from services.task.pipeline import YieldedToRecheck
 
 logger = logging.getLogger("services.miner_service")
 
@@ -80,6 +81,9 @@ class MinerResults:
         # exception/timeout/empty result instead of silently dropping it (DAH-2365)
         results: list[JobResult] = []
         for executor_info, result in zip(executors, raw_results):
+            if isinstance(result, YieldedToRecheck):
+                # DAH-8886: the recheck that follows gives this node its row
+                continue
             if result and not isinstance(result, BaseException):
                 results.append(result)
                 continue

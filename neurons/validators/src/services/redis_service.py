@@ -629,6 +629,12 @@ def gpu_uuid_key(gpu_uuid: str) -> str:
     return gpu_uuid.strip().lower()
 
 
+def gpu_uuid_keys_of_spec(spec: dict | None) -> list[str]:
+    # one spelling per card, so two spellings of one UUID are the same GPU
+    details = ((spec or {}).get("gpu") or {}).get("details") or []
+    return sorted({gpu_uuid_key(str(d["uuid"])) for d in details if isinstance(d, dict) and d.get("uuid")})
+
+
 def pin_spellings(prefix: str, gpu_uuid: str) -> list[str]:
     """A per-UUID pin's key (gpu_uuid_key), and the spellings a pin written before that may be under: the listed one
     and NVML's own (`GPU-` and lower-case hex), whatever spelling this node lists."""

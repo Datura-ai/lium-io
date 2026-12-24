@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from core.utils import _m, get_extra_info, get_logger
-from services.redis_service import DUPLICATED_MACHINE_SET, gpu_uuid_key
+from services.redis_service import DUPLICATED_MACHINE_SET, gpu_uuid_keys_of_spec
 
 from ..messages import DuplicateExecutorMessages as Msg, render_message
 from ..models import JobResult
@@ -92,9 +92,7 @@ def _ssh_endpoint(result: JobResult) -> str:
 
 
 def _gpu_uuids(result: JobResult) -> list[str]:
-    details = ((result.spec or {}).get("gpu") or {}).get("details") or []
-    # one spelling per card, so two spellings of one UUID are the same GPU
-    return sorted({gpu_uuid_key(str(d["uuid"])) for d in details if isinstance(d, dict) and d.get("uuid")})
+    return gpu_uuid_keys_of_spec(result.spec)
 
 
 def _reported_keys(result: JobResult) -> list[tuple[str, str]]:

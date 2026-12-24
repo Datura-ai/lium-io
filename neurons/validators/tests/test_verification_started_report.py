@@ -14,7 +14,7 @@ from clients.backend_client import VERIFICATION_STARTED_BATCH_MAX, BackendClient
 from datura.requests.miner_requests import AcceptSSHKeyRequest, ExecutorSSHInfo, RequestType
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.miner_service import CYCLE_DONE, EXPRESS_LANE, MinerService
+from services.miner_service import MinerService
 from services.task.service import TaskService
 
 from core.config import settings
@@ -344,7 +344,7 @@ async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_hol
     the cycle's report too — the lane's own run reports it."""
     order: list[str] = []
     service = _miner_service_recording(order)
-    service.in_flight = {"exec-b": EXPRESS_LANE}
+    lane_lease = service.locks.take_for_recheck("exec-b", "5Miner")
     service.rest.auth_headers = MagicMock(return_value={})
     service.rest.request = AsyncMock(
         return_value=(200, _accepted("exec-a", "exec-b", "exec-c").model_dump(mode="json"))
@@ -360,8 +360,10 @@ async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_hol
 
     assert order[0] == "report:5Miner:exec-a,exec-c"
     assert sorted(order[1:]) == ["create_task:exec-a", "create_task:exec-c"]
-    # the run completed: the wave released its two claims and left the lane's executor alone
-    assert service.in_flight == {"exec-a": CYCLE_DONE, "exec-b": EXPRESS_LANE, "exec-c": CYCLE_DONE}
+    # the run completed: the wave released its two leases and left the lane's alone
+    assert service.locks.owner_of("exec-a") is None and service.locks.owner_of("exec-c") is None
+    assert service.locks.take_for_recheck("exec-b", "5Miner") is None
+    service.locks.release(lane_lease)
 
 
 @pytest.mark.asyncio
@@ -384,8 +386,8 @@ async def test_an_express_lane_run_reports_its_one_executor(monkeypatch):
         )
 
     assert order == ["report:5Miner:exec-b", "create_task:exec-b"]
-    # a lane run claims nothing for the cycle, so the release leaves in_flight untouched
-    assert service.in_flight == {}
+    # the run ended, so its lease is gone
+    assert service.locks.owner_of("exec-b") is None
 
 
 @pytest.mark.asyncio

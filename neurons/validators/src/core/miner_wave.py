@@ -8,6 +8,7 @@ from payload_models.payloads import MinerJobRequestPayload
 from core.config import settings
 from core.express_lane import CycleInputs
 from core.log_message import StructuredLogger
+from core.wave_node_results import WaveNodeResults
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.executor_rollout import WithheldVerdict
 from services.miner_service import MinerService
@@ -23,6 +24,7 @@ class WaveStart:
     miners: list[bittensor.NeuronInfo]
     rented_executors: RentedExecutorsResponse
     inputs: CycleInputs
+    node_results: WaveNodeResults
     started_at: float
     cpu_started_at: float
 
@@ -69,13 +71,17 @@ class MinerWave:
                     rented_data=start.rented_executors,
                     default_docker_image_digests=start.inputs.default_image_digests,
                     executor_image_snapshot=start.inputs.executor_image_snapshot,
+                    wave_results=start.node_results,
                 )
             ): miner.hotkey
             for miner in start.miners
         }
 
-    async def collect_results(self, jobs: dict[asyncio.Task, str], job_batch_id: str) -> WaveResults:
-        # the miners' answers that came in before the cycle's wait ran out; the rest are cancelled
+    async def collect_results(
+        self, jobs: dict[asyncio.Task, str], job_batch_id: str, node_results: WaveNodeResults
+    ) -> WaveResults:
+        # the miners' answers that came in before the cycle's wait ran out, with each node's newest recheck verdict
+        # in place; the rest are cancelled
         wave = WaveResults(results_by_hotkey={}, coldkeys={}, timed_out_miners=0)
 
         # asyncio.wait rejects an empty set.
@@ -94,6 +100,9 @@ class MinerWave:
 
         # DAH-6951: no early publish may land after the cycle publishes its final results.
         await self.stop_early_publishes()
+        # DAH-8886: closed and merged with no await between, so no verdict is accepted and then left out
+        node_results.close()
+        node_results.merge_into(wave.results_by_hotkey, wave.coldkeys)
         return wave
 
     def _record_job_result(
@@ -116,13 +125,15 @@ class MinerWave:
         except Exception as exc:
             self.log.error("[sync] Error processing job result", job_batch_id=job_batch_id, error=str(exc))
 
-    async def request_wave_job(self, **kwargs) -> dict | None:
+    async def request_wave_job(self, wave_results: WaveNodeResults, **kwargs) -> dict | None:
         """One miner's wave request; its new executors that passed are listed now, and its unrented nodes that
         failed with an availability error are hidden now (DAH-5635), not at the cycle's end."""
-        job = await self.miner_service.request_job_to_miner(**kwargs, hold_rollout_resets=True)
+        job = await self.miner_service.request_job_to_miner(
+            **kwargs, hold_rollout_resets=True, wave_results=wave_results
+        )
         await self.miner_service.publish_new_executors_at_pass(job)
         # DAH-6951: off the job's path: its registry read must not hold the job's results past the cycle's wait
-        publish = asyncio.create_task(self.miner_service.publish_unreachable_early(job))
+        publish = asyncio.create_task(self.miner_service.publish_unreachable_early(job, wave_results))
         self.early_publishes.add(publish)
         publish.add_done_callback(self.early_publishes.discard)
         return job

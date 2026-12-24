@@ -1,0 +1,269 @@
+"""DAH-8886: the newest check of a node counts for the cycle, the wave's own or a recheck's."""
+
+import time
+
+import pytest
+from datura.requests.miner_requests import ExecutorSSHInfo
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
+from services.node_check_locks import NodeOfMiner
+from services.task.models import JobResult
+from services.task.service import HeldReset, TaskService
+
+from core.wave_node_results import VERDICT_BETWEEN_WAVES_MAX_AGE_SECONDS, RecheckVerdicts, WaveNodeResults
+
+BATCH = "2026-12-24 11:00:00"
+NEXT_BATCH = "2026-12-24 11:15:00"
+NODE = "0b0e6c0c-5f0e-4f5e-9d0a-2c1b7a3d4e5f"
+GPU = "GPU-4f1c2d3e-0a1b-4c5d-8e9f-001122334455"
+OTHER_GPU = "GPU-00000000-0000-4000-8000-000000000001"
+
+
+def _result(
+    *, passed: bool = True, run_id: int | None = None, rented: bool = False, batch: str = BATCH, gpu_uuid: str = GPU
+) -> JobResult:
+    return JobResult(
+        spec={"gpu": {"count": 1, "details": [{"uuid": gpu_uuid}]}},
+        executor_info=ExecutorSSHInfo(
+            uuid=NODE, address="10.0.0.5", port=8080, ssh_username="root", ssh_port=2200,
+            python_path="/usr/bin/python3", root_dir="/root/app",
+        ),
+        score=1.0 if passed else 0,
+        job_score=1.0 if passed else 0,
+        job_batch_id=batch,
+        log_status="info" if passed else "error",
+        log_text="x",
+        gpu_model="NVIDIA H100 80GB HBM3" if passed else None,
+        gpu_count=1 if passed else 0,
+        is_rented=rented,
+        run_id=run_id,
+    )
+
+
+def _recheck_verdicts() -> RecheckVerdicts:
+    return RecheckVerdicts(lambda job_batch_id, node: None)
+
+
+def _rows_counted_for_the_cycle(wave_results: WaveNodeResults, wave_rows: list[JobResult]) -> list[JobResult]:
+    results_by_hotkey: dict[str, list[JobResult]] = {"miner-a": wave_rows} if wave_rows else {}
+    wave_results.close()
+    wave_results.merge_into(results_by_hotkey, {})
+    return results_by_hotkey.get("miner-a", [])
+
+
+def test_a_recheck_that_ran_after_the_waves_check_replaces_the_waves_row() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    failed_wave_row = _result(passed=False, run_id=1)
+
+    verdicts.record(_result(run_id=2), "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [failed_wave_row])
+    assert counted.is_successful and counted.run_id == 2
+
+
+def test_a_wave_check_that_ran_after_the_recheck_keeps_its_row() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    verdicts.record(_result(passed=False, run_id=1), "miner-a", "coldkey-a")
+    later_wave_row = _result(run_id=2)
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [later_wave_row])
+
+    assert counted is later_wave_row
+
+
+def test_a_node_the_wave_left_to_its_recheck_gets_the_rechecks_row_under_the_waves_id() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(NEXT_BATCH, None)
+    recheck_result = _result(run_id=1, batch=BATCH)
+
+    verdicts.record(recheck_result, "miner-a", "coldkey-a")
+
+    results_by_hotkey: dict[str, list[JobResult]] = {}
+    coldkeys: dict[str, str | None] = {}
+    wave_results.close()
+    wave_results.merge_into(results_by_hotkey, coldkeys)
+    [counted] = results_by_hotkey["miner-a"]
+    assert counted.job_batch_id == NEXT_BATCH and recheck_result.job_batch_id == BATCH
+    assert coldkeys == {"miner-a": "coldkey-a"}
+
+
+def test_a_miner_answer_row_built_before_the_recheck_ended_gives_way_to_it() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    row_from_the_miners_answer = _result(passed=False)
+    recheck_result = _result(run_id=1)
+    recheck_result.observed_at = row_from_the_miners_answer.observed_at + 1
+
+    verdicts.record(recheck_result, "miner-a", "coldkey-a")
+
+    assert wave_results.rows_without_a_newer_verdict("miner-a", [row_from_the_miners_answer]) == []
+
+
+@pytest.mark.parametrize(
+    ("recheck_gpu_uuid", "idle_checks_counted"),
+    [(GPU, ["rental_probe", "verifyx"]), (OTHER_GPU, ["verifyx"])],
+    ids=["the-same-cards", "other-cards"],
+)
+def test_a_later_pass_keeps_the_idle_checks_an_earlier_pass_of_the_same_cards_proved(
+    recheck_gpu_uuid: str, idle_checks_counted: list[str]
+) -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    wave_row = _result(run_id=1)
+    wave_row.idle_checks_passed = ["rental_probe"]
+    recheck_result = _result(run_id=2, gpu_uuid=recheck_gpu_uuid)
+    recheck_result.idle_checks_passed = ["verifyx"]
+
+    verdicts.record(recheck_result, "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [wave_row])
+    assert counted.idle_checks_passed == idle_checks_counted
+
+
+def test_the_second_of_two_recheck_passes_keeps_the_idle_checks_of_the_first() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    first_pass = _result(run_id=1)
+    first_pass.idle_checks_passed = ["rental_probe"]
+
+    verdicts.record(first_pass, "miner-a", "coldkey-a")
+    verdicts.record(_result(run_id=2), "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [])
+    assert counted.run_id == 2 and counted.idle_checks_passed == ["rental_probe"]
+
+
+def test_a_passed_recheck_drops_the_reset_held_for_the_waves_failure_of_that_miners_node() -> None:
+    nodes_with_dropped_resets: list[tuple[str, NodeOfMiner]] = []
+    verdicts = RecheckVerdicts(lambda job_batch_id, node: nodes_with_dropped_resets.append((job_batch_id, node)))
+    verdicts.open_wave_results(BATCH, None)
+
+    verdicts.record(_result(passed=False, run_id=1), "miner-a", "coldkey-a")
+    verdicts.record(_result(run_id=2), "miner-a", "coldkey-a")
+
+    assert nodes_with_dropped_resets == [(BATCH, NodeOfMiner("miner-a", NODE))]
+
+
+def test_dropping_one_miners_held_resets_leaves_the_other_miners_reset_of_the_same_executor_id() -> None:
+    task_service = TaskService.__new__(TaskService)
+    other_miners_reset = HeldReset(NODE, {"miner_hotkey": "miner-b"})
+    task_service.held_resets = {BATCH: [HeldReset(NODE, {"miner_hotkey": "miner-a"}), other_miners_reset]}
+
+    task_service.drop_held_resets_of_node(BATCH, NodeOfMiner.of("miner-a", NODE))
+    task_service.drop_held_resets_of_node(NEXT_BATCH, NodeOfMiner.of("miner-a", NODE))
+
+    assert task_service.held_resets == {BATCH: [other_miners_reset]}
+
+
+def test_a_verdict_recorded_after_the_wave_closed_waits_for_the_next_wave() -> None:
+    verdicts = _recheck_verdicts()
+    closed_wave_results = verdicts.open_wave_results(BATCH, None)
+    closed_wave_results.close()
+
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+    next_wave_results = verdicts.open_wave_results(NEXT_BATCH, None)
+
+    assert not closed_wave_results.has_verdict("miner-a", NODE)
+    assert next_wave_results.has_verdict("miner-a", NODE)
+
+
+def test_an_older_run_the_open_wave_left_out_does_not_count_for_the_next_wave() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    verdicts.record(_result(passed=False, run_id=2), "miner-a", "coldkey-a")
+
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+    wave_results.close()
+    next_wave_results = verdicts.open_wave_results(NEXT_BATCH, None)
+
+    assert not next_wave_results.has_verdict("miner-a", NODE)
+
+
+def test_a_later_failure_between_two_waves_replaces_the_earlier_pass_and_the_wave_checks_the_node() -> None:
+    verdicts = _recheck_verdicts()
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+    verdicts.record(_result(passed=False, run_id=2), "miner-a", "coldkey-a")
+
+    next_wave_results = verdicts.open_wave_results(NEXT_BATCH, None)
+
+    assert not next_wave_results.has_verdict("miner-a", NODE)
+
+
+def _rented_list(**lists: list[str]) -> RentedExecutorsResponse:
+    return RentedExecutorsResponse(executors={}, **lists)
+
+
+def test_a_pass_between_two_waves_does_not_count_for_a_node_the_next_wave_finds_rented() -> None:
+    verdicts = _recheck_verdicts()
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+    rented_at_wave_start = RentedExecutorsResponse(executors={NODE: RentedExecutor.model_construct()})
+
+    next_wave_results = verdicts.open_wave_results(NEXT_BATCH, rented_at_wave_start)
+
+    assert not next_wave_results.has_verdict("miner-a", NODE)
+
+
+def test_a_recheck_that_ends_in_a_wave_that_found_the_node_rented_does_not_count_for_it() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(
+        NEXT_BATCH, RentedExecutorsResponse(executors={NODE: RentedExecutor.model_construct()})
+    )
+
+    verdicts.record(_result(run_id=1, batch=BATCH), "miner-a", "coldkey-a")
+
+    assert not wave_results.has_verdict("miner-a", NODE)
+
+
+def test_a_verdict_from_an_earlier_cycle_takes_maintenance_and_the_rental_pause_from_the_wave_it_counts_for() -> None:
+    verdicts = _recheck_verdicts()
+    recheck_result = _result(run_id=1, batch=BATCH)
+    recheck_result.is_new_rentals_paused = True
+    wave_results = verdicts.open_wave_results(NEXT_BATCH, _rented_list(maintenance_executor_ids=[NODE]))
+
+    verdicts.record(recheck_result, "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [])
+    assert (counted.is_in_maintenance, counted.is_new_rentals_paused) == (True, False)
+
+
+def test_a_verdict_from_an_earlier_cycle_takes_its_spot_tier_from_the_wave_it_counts_for() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(NEXT_BATCH, _rented_list(spot_executor_ids=[NODE]))
+
+    verdicts.record(_result(run_id=1, batch=BATCH), "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [])
+    assert counted.is_spot is True
+
+
+def test_a_verdict_of_the_waves_own_cycle_keeps_what_its_newer_read_of_the_rented_list_found() -> None:
+    verdicts = _recheck_verdicts()
+    recheck_result = _result(run_id=1, batch=BATCH)
+    recheck_result.is_new_rentals_paused = True
+    wave_results = verdicts.open_wave_results(BATCH, _rented_list())
+
+    verdicts.record(recheck_result, "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [])
+    assert counted.is_new_rentals_paused is True
+
+
+def test_a_pass_older_than_one_cycle_does_not_count_for_the_next_wave(monkeypatch: pytest.MonkeyPatch) -> None:
+    verdicts = _recheck_verdicts()
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+    more_than_one_cycle_later = time.monotonic() + VERDICT_BETWEEN_WAVES_MAX_AGE_SECONDS + 1
+    monkeypatch.setattr("core.wave_node_results.time.monotonic", lambda: more_than_one_cycle_later)
+
+    next_wave_results = verdicts.open_wave_results(NEXT_BATCH, None)
+
+    assert not next_wave_results.has_verdict("miner-a", NODE)
+
+
+def test_a_recheck_of_a_rented_node_never_replaces_the_waves_row() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+
+    verdicts.record(_result(run_id=1, rented=True), "miner-a", "coldkey-a")
+
+    assert not wave_results.has_verdict("miner-a", NODE)

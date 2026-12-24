@@ -19,6 +19,7 @@ from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExpectedImageSnapshot
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationService
+from services.node_check_locks import NodeOfMiner
 from services.redis_service import ReadChanged, RedisService
 from services.verifyx_validation_service import VerifyXValidationService
 
@@ -52,7 +53,7 @@ from .messages import (
     render_message,
 )
 from .models import VALIDATOR_REDIS_UNAVAILABLE, JobResult, ValidationEvent, build_msg
-from .pipeline import TRANSPORT_REASONS, Check, Context, PodRecoverer
+from .pipeline import TRANSPORT_REASONS, Check, Context, PodRecoverer, RecheckYieldRequest, YieldedToRecheck
 from .pipeline_factory import PipelineFactory
 from .result_handler import ResultHandler
 from .score_calculator import calculate_scores, zero_score_gate_failed
@@ -410,6 +411,16 @@ class TaskService:
         self._start_reports.add(task)
         task.add_done_callback(self._start_reports.discard)
 
+    def drop_held_resets_of_node(self, job_batch_id: str, node: NodeOfMiner) -> None:
+        """DAH-8886: a full recheck of the node passed after the failure these resets were held for."""
+        if job_batch_id not in self.held_resets:
+            return
+        self.held_resets[job_batch_id] = [
+            held
+            for held in self.held_resets[job_batch_id]
+            if NodeOfMiner.of(held.reset.get("miner_hotkey"), held.executor_id) != node
+        ]
+
     def take_held_resets(self, job_batch_id: str) -> list[HeldReset]:
         """The cycle's held resets, for its end to decide; from here on that cycle holds none (sent at once)."""
         if self.open_hold_batch == job_batch_id:
@@ -432,6 +443,7 @@ class TaskService:
         hold_rollout_resets: bool = False,
         deadline_monotonic: float | None = None,
         check_started_at: datetime | None = None,
+        recheck_yield_request: RecheckYieldRequest | None = None,
     ) -> JobResult:
         """New pipeline-based validation task implementation.
 
@@ -439,6 +451,8 @@ class TaskService:
         (the express lane, DAH-2958). The wave never sets it.
         `hold_rollout_resets` (DAH-6951): the cycle's wave asks for it (MinerWave.request_wave_job); a verified-job
         reset the rollout window may explain is kept in `held_resets` for the cycle end, not sent now.
+        `recheck_yield_request` (DAH-8886): the wave's own; a run that yields to a recheck raises YieldedToRecheck
+        with no result, no report and no reset.
         """
         task_started_at = time.monotonic()
         progress = TaskRunProgress()
@@ -480,6 +494,7 @@ class TaskService:
                     task_started_at=task_started_at,
                     deadline_monotonic=deadline_monotonic,
                     check_started_at=check_started_at,
+                    recheck_yield_request=recheck_yield_request,
                 )
                 checks = self.build_checks_for_run(first_pass, executor_info.uuid, rented_data)
                 pipeline = self.pipeline_factory.build_pipeline(checks, reconnect=reconnect_through(shell))
@@ -491,6 +506,8 @@ class TaskService:
                 await finish_pipeline_result(result, ok, events, last_context, checks, progress.host_policy, executor_info)
                 return result
 
+        except YieldedToRecheck:
+            raise
         except Exception as e:
             return self.build_error_result(e, progress, miner_info, executor_info)
 

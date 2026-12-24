@@ -93,6 +93,7 @@ async def _run_sync_with_jobs(
         default_docker_image_digests,
         executor_image_snapshot,
         hold_rollout_resets=False,
+        wave_results=None,
     ):
         hotkey = payload.miner_hotkey
         results = job_results_by_hotkey.get(hotkey, [])
@@ -1756,4 +1757,4 @@ async def test_cycle_claims_survive_a_failed_validation_marker_write(validator_w
     await validator.mark_executors_validated(["node"])
 
     validator.redis_service.mark_executors_validated.assert_awaited_once_with(["node"])
-    validator.miner_service.forget_cycle_done.assert_not_called()
+    validator.miner_service.recheck_verdicts.note_cycle_recorded_checked_nodes_as_validated.assert_not_called()

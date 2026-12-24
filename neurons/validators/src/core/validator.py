@@ -262,7 +262,7 @@ class Validator:
         """DAH-2958: the express lane runs once the first cycle since start has begun (None before).
         The lane skips everything registered before `fleet_known_since` (that cycle's start, the inputs
         carry it), so it only ever takes executors no cycle since start could have known; one the running
-        cycle does pick up is in `in_flight` under the cycle lane, which the lane skips. Waiting for that
+        cycle does pick up holds the wave's lease in `MinerService.locks`, which the lane skips. Waiting for that
         first cycle to finish instead kept new nodes out of the lane 8-14 minutes after every restart."""
         return self.cycle_inputs
 
@@ -433,12 +433,12 @@ class Validator:
         job_batch_id = start.inputs.job_batch_id
         job_block = start.inputs.job_block
         rollout_window = start.inputs.rollout_window
-        # every listed rented pod's SSH (any status), probed once while the miners work
-        pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(start.rented_executors, job_batch_id))
-        jobs = self.miner_wave.launch_jobs(start)
 
         try:
-            wave = await self.miner_wave.collect_results(jobs, job_batch_id)
+            # every listed rented pod's SSH (any status), probed once while the miners work
+            pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(start.rented_executors, job_batch_id))
+            jobs = self.miner_wave.launch_jobs(start)
+            wave = await self.miner_wave.collect_results(jobs, job_batch_id, start.node_results)
             reader_hash = None if settings.DRY_RUN else settings.TELEMETRY_READER_PASSWORD_HASH
             if reader_hash:
                 # Score carries replace list entries. Keep both sides of any shared-key conflict.
@@ -488,6 +488,8 @@ class Validator:
                 "[sync] Unexpected error", job_batch_id=job_batch_id, error=str(e), exc_info=True
             )
         finally:
+            # DAH-8886: before any await, so a cycle that raised early accepts no recheck verdict it will not count
+            start.node_results.close()
             # DAH-6951: a cycle that raised before its withhold decides its held resets here, with the window
             # it knew at start; nothing of this cycle is left for the next one. A no-op once the withhold ran.
             await self.rollout.send_held_verified_job_resets(job_batch_id, rollout_window, job_block)
@@ -575,10 +577,15 @@ class Validator:
                     ).items()
                 },
             ),
+            node_results=self.miner_service.recheck_verdicts.open_wave_results(job_batch_id, rented_executors or None),
             started_at=started_at,
             cpu_started_at=cpu_started_at,
         )
-        await self.open_wave(start, first_cycle)
+        try:
+            await self.open_wave(start, first_cycle)
+        except BaseException:
+            start.node_results.close()
+            raise
         return start
 
     async def fetch_default_image_digests_or_empty(self) -> dict[str, str]:
@@ -866,10 +873,10 @@ class Validator:
         # DAH-2958: everything published by a cycle is "validated" for the
         # express lane; only what the portal lists beyond this set is new.
         # Never lets a Redis blip end the cycle: the next cycle seeds again, and
-        # the wave's CYCLE_DONE claims keep the lane off those executors until then.
+        # the lane stays off the executors this wave checked (WaveNodeResults) until then.
         try:
             await self.redis_service.mark_executors_validated(published_executor_ids)
-            self.miner_service.forget_cycle_done()
+            self.miner_service.recheck_verdicts.note_cycle_recorded_checked_nodes_as_validated()
         except Exception as exc:
             self.log.error(
                 "[sync] Failed to record validated executors for the express lane", error=str(exc)
@@ -1006,7 +1013,7 @@ class Validator:
 
             if not settings.DRY_RUN:
                 # DAH-2958: ticks beside the cycle on this loop; coordination through
-                # MinerService.in_flight.
+                # MinerService.locks.
                 self.express_lane_task = asyncio.create_task(
                     self.express_lane.run(lambda: self.should_exit)
                 )

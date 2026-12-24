@@ -127,6 +127,7 @@ from .pipeline import (
     LoggerSink,
     Pipeline,
     PodRecoverer,
+    RecheckYieldRequest,
     StatusChangeTracker,
 )
 from .runner import SSHCommandRunner
@@ -234,6 +235,7 @@ class PipelineFactory:
         task_started_at: float | None = None,
         deadline_monotonic: float | None = None,
         check_started_at: datetime | None = None,
+        recheck_yield_request: RecheckYieldRequest | None = None,
     ) -> Context:
         """Build the base validation context with all configuration.
 
@@ -249,6 +251,7 @@ class PipelineFactory:
             task_started_at: time.monotonic() at the executor task's start, which its timeout counts from
             deadline_monotonic: an express recheck's own earlier deadline (time.monotonic()), or None
             check_started_at: when the miner's answer this check connects from arrived, or None
+            recheck_yield_request: the wave's check only (DAH-8886); None never yields to a recheck
             encrypted_files: Encrypted validation files
             tdx_attestation_passed: Whether TDX attestation passed
             gpu_attestation_passed: NVIDIA CC GPU attestation outcome (None = not performed)
@@ -290,6 +293,7 @@ class PipelineFactory:
             started_at_monotonic=task_started_at or time.monotonic(),
             deadline_monotonic=deadline_monotonic,
             check_started_at=check_started_at,
+            recheck_yield_request=recheck_yield_request,
             executor=executor_info,
             miner_hotkey=miner_info.miner_hotkey,
             miner_coldkey=miner_info.miner_coldkey,

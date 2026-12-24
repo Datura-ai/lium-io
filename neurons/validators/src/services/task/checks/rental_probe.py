@@ -32,6 +32,7 @@ from core.nvidia_driver import (
 )
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
+from services.node_check_locks import NodeOfMiner
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
 from services.redis_service import (
     RENTAL_PROBE_FAILED_PREFIX,
@@ -1943,6 +1944,9 @@ _TEARDOWN_TASK_PREFIX = "rental-probe-teardown:"
 # executor uuid -> the teardown of a probe that passed in a cycle with deferred proofs (True once the container is
 # removed); the deferred proofs wait on it (DAH-7730)
 _TEARDOWN_OF_EXECUTOR: dict[str, asyncio.Task[bool]] = {}
+# DAH-8886: the teardown still removing a passed probe's container; gone once it ends, so a done task never keeps
+# its context here
+_RUNNING_TEARDOWN_OF_NODE: dict[NodeOfMiner, asyncio.Task[bool]] = {}
 # probe pod id -> the task in this process that still owns its container (the probe's run, then a passed
 # probe's teardown); the stale sweep leaves a probe container alone while that task is live
 _PROBES_IN_FLIGHT: dict[str, asyncio.Task | None] = {}
@@ -1995,9 +1999,30 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
     _TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(_TEARDOWNS_AFTER_VERDICT.discard)
     _PROBES_IN_FLIGHT[outcome.pod_id] = task
+    node = NodeOfMiner.of(ctx.miner_hotkey, ctx.executor.uuid)
+    _RUNNING_TEARDOWN_OF_NODE[node] = task
+
+    def forget_ended_teardown(ended: asyncio.Task[bool]) -> None:
+        if _RUNNING_TEARDOWN_OF_NODE.get(node) is ended:
+            del _RUNNING_TEARDOWN_OF_NODE[node]
+
+    task.add_done_callback(forget_ended_teardown)
     if _cycle_skipped_a_work_proof(ctx):
         # read (and dropped) at once by run(): a done task holds its context, so nothing else is kept
         _TEARDOWN_OF_EXECUTOR[ctx.executor.uuid] = task
+
+
+def running_teardown_of_node(node: NodeOfMiner) -> asyncio.Task[bool] | None:
+    """The background removal of the node's passed probe container, while it still runs."""
+    return _RUNNING_TEARDOWN_OF_NODE.get(node)
+
+
+async def wait_for_teardown_of_node(node: NodeOfMiner, max_seconds: float) -> None:
+    """As wait_for_teardowns_after_verdict, for one node: an express run waits for its own node only, never for
+    the other nodes of its miner the wave is checking. The teardown is left running past max_seconds."""
+    teardown = running_teardown_of_node(node)
+    if teardown is not None and max_seconds > 0:
+        await asyncio.wait([teardown], timeout=min(_teardown_deadline_seconds(), max_seconds))
 
 
 async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float) -> None:
