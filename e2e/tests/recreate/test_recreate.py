@@ -205,7 +205,9 @@ def node_check(pod, rental_over=False):
             executor.address, port=executor.ssh_port, username=executor.ssh_username, known_hosts=None,
             client_keys=[asyncssh.import_private_key(private_key)],
         ) as ssh:
-            services = SimpleNamespace(redis=ioc["RedisService"], pod_recovery=ioc["DockerService"])
+            services = SimpleNamespace(
+                redis=ioc["RedisService"], pod_recovery=ioc["DockerService"], container_cleanup=ContainerCleanup()
+            )
             ctx = SimpleNamespace(
                 executor=executor, miner_hotkey=lib.MINER_HOTKEY, executor_ssh_private_key=private_key, services=services,
                 ssh=ssh, default_extra={}, started_at_monotonic=time.monotonic(), deadline_monotonic=None,
