@@ -4434,7 +4434,7 @@ def _clamp_rental_volume_to_free_disk(
         # resolve_volume_sizing's df_guard never sizes past df free less its headroom, whatever other pods' kept
         # volumes add above: without this a stuck cache leaves the rent short yet unclamped, and it goes through
         rental_gets_gb = min(rental_gets_gb, free_now_gb - _FRESH_SIZING_HEADROOM_GB)
-    # a clamp only lowers: an unchanged order reads as unclamped and skips the rental_disk_short check
+    # a clamp only lowers the order
     payload.volume_limit_gb = min(payload.volume_limit_gb, max(int(rental_gets_gb), 1))
 
 
@@ -8090,7 +8090,7 @@ class DockerService:
         cache mid-rental once those writes push the node under the floor (DAH-6187). Every
         removal is awaited before this returns; a sized rental that still does not fit (a removal failed or
         timed out) has its volume clamped to the disk actually free, so the pod volume is never sized on
-        disk that was not freed (create_container refuses a clamp far below the order). A
+        disk that was not freed (create_container refuses any size below 95% of the order). A
         re-create (`local_volume`) mounts a volume already on disk: only its container storage is new, and
         there is no volume to clamp. When df cannot be read the clamp is skipped too; the create then fails
         at the volume step instead of short-changing the renter.
