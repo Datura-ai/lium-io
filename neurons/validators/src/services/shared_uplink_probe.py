@@ -9,10 +9,12 @@ Nothing is written into the specs or read by a score.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import shlex
 import time
 from collections import defaultdict
+from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
 from ipaddress import IPv4Address, ip_network
 
@@ -37,6 +39,9 @@ DOWNLOAD_SECONDS = 12
 # Connect, and start the container; a node that needs longer is left out and the others start without it.
 READY_TIMEOUT_SECONDS = 30
 NODE_TIMEOUT_SECONDS = READY_TIMEOUT_SECONDS + DOWNLOAD_SECONDS + 10
+# sshd answers a channel close once the container has ended; a dead node never answers
+CLOSE_TIMEOUT_SECONDS = DOWNLOAD_SECONDS + 3
+UPLINK_SECONDS = NODE_TIMEOUT_SECONDS + CLOSE_TIMEOUT_SECONDS
 READY = "lium_uplink_ready"
 MARKER = "lium_uplink"
 _ERROR_CHARS = 200
@@ -98,11 +103,27 @@ def parse_download(stdout: str) -> tuple[float | None, str | None]:
     return None, "no reading"
 
 
-async def _wait_until_ready(process: asyncssh.SSHClientProcess) -> bool:
-    async for line in process.stdout:
-        if line.strip() == READY:
-            return True
-    return False
+@contextlib.asynccontextmanager
+async def _started(ssh: asyncssh.SSHClientConnection, command: str) -> AsyncIterator[asyncssh.SSHClientProcess]:
+    """The running command; on exit, also a cancelled one, it has ended or CLOSE_TIMEOUT_SECONDS have passed."""
+    process = await ssh.create_process(command)
+    try:
+        yield process
+    finally:
+        process.close()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(CLOSE_TIMEOUT_SECONDS):
+                await process.wait_closed()
+
+
+async def _wait_until_ready(process: asyncssh.SSHClientProcess, settled: asyncio.Event) -> bool:
+    try:
+        async for line in process.stdout:
+            if line.strip() == READY:
+                return True
+        return False
+    finally:
+        settled.set()  # before the close, which a dead node can hold
 
 
 async def _measure_node(
@@ -115,10 +136,9 @@ async def _measure_node(
     try:
         async with asyncio.timeout(NODE_TIMEOUT_SECONDS):
             async with asyncio.timeout(READY_TIMEOUT_SECONDS) as ready_timeout:
-                async with _connected(result.executor_info, pkey) as ssh, ssh.create_process(command) as process:
-                    if await _wait_until_ready(process):
+                async with _connected(result.executor_info, pkey) as ssh, _started(ssh, command) as process:
+                    if await _wait_until_ready(process, settled):
                         ready_timeout.reschedule(None)
-                        settled.set()
                         await start.wait()
                         process.stdin.write("go\n")
                     completed = await process.wait()
@@ -135,16 +155,15 @@ async def _measure_node(
 async def measure_together(nodes: list[JobResult], pkey: asyncssh.SSHKey) -> list[NodeDownload]:
     start = asyncio.Event()
     settled = [asyncio.Event() for _ in nodes]
-
-    async def start_when_all_settled() -> None:
-        await asyncio.gather(*(event.wait() for event in settled))
+    async with asyncio.TaskGroup() as group:
+        downloads = [
+            group.create_task(_measure_node(node, pkey, event, start))
+            for node, event in zip(nodes, settled, strict=True)
+        ]
+        for event in settled:
+            await event.wait()
         start.set()
-
-    *downloads, _ = await asyncio.gather(
-        *(_measure_node(node, pkey, event, start) for node, event in zip(nodes, settled, strict=True)),
-        start_when_all_settled(),
-    )
-    return downloads
+    return [download.result() for download in downloads]
 
 
 async def _measure_every_due_uplink(
@@ -156,7 +175,7 @@ async def _measure_every_due_uplink(
     async def measure(uplink: str, nodes: list[JobResult]) -> None:
         async with limit:
             # an uplink that does not fit into this cycle stays due for the next one
-            if deadline - time.monotonic() < NODE_TIMEOUT_SECONDS:
+            if deadline - time.monotonic() < UPLINK_SECONDS:
                 return
             if not await redis_service.set(
                 f"shared_uplink_download:{miner_hotkey}:{uplink}", "1", ex=INTERVAL_SECONDS, nx=True
@@ -184,7 +203,19 @@ async def _measure_every_due_uplink(
             )
         )
 
-    await asyncio.gather(*(measure(uplink, nodes) for uplink, nodes in shared_uplinks(results).items()))
+    async def measure_or_warn(uplink: str, nodes: list[JobResult]) -> None:
+        # a failure on one uplink leaves the others measuring
+        try:
+            await measure(uplink, nodes)
+        except Exception as error:
+            logger.warning(
+                _m("Shared uplink not measured", extra=get_extra_info({**log_extra, "uplink": uplink, "error": repr(error)}))
+            )
+
+    # a task group, unlike gather, returns only when every task has ended: the caller removes the SSH key next
+    async with asyncio.TaskGroup() as group:
+        for uplink, nodes in shared_uplinks(results).items():
+            group.create_task(measure_or_warn(uplink, nodes))
 
 
 async def probe_and_log(
@@ -198,7 +229,7 @@ async def probe_and_log(
     """Measure the due uplinks in the time the link sweeps left. An error never reaches the miner's job."""
     try:
         budget_seconds = budget_left_for_probe(job_started_at)
-        if budget_seconds < NODE_TIMEOUT_SECONDS or not shared_uplinks(results):
+        if budget_seconds < UPLINK_SECONDS or not shared_uplinks(results):
             return
         pkey = asyncssh.import_private_key(decrypted_private_key)
         await asyncio.wait_for(

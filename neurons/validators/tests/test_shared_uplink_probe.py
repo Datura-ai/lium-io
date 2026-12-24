@@ -38,16 +38,23 @@ class FakeProcess:
             return SimpleNamespace(stdout="", stderr="docker: no such image")
         return SimpleNamespace(stdout="lium_uplink 60000000 100.0 112.0 \n", stderr="")
 
+    def close(self):
+        self.events.append(f"{self.name}:close")
+
+    async def wait_closed(self):
+        await asyncio.sleep(0.05)
+        self.events.append(f"{self.name}:closed")
+
+
+class FakeSSH(FakeProcess):
+    async def create_process(self, command):
+        return self
+
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *_):
         return None
-
-
-class FakeSSH(FakeProcess):
-    def create_process(self, command):
-        return self
 
 
 def _fake_nodes(monkeypatch, failing: str = "") -> list[str]:
@@ -87,14 +94,73 @@ def test_no_download_starts_before_every_node_is_ready_and_a_failed_node_holds_n
         shared_uplink_probe.measure_together([_node(uuid, "192.0.2.1") for uuid in "abc"], None)
     )
 
-    assert set(events[:3]) == {"a:ready", "b:ready", "c:failed"}
-    assert set(events[3:]) == {"a:go", "b:go"}
+    assert max(events.index("a:ready"), events.index("b:ready")) < min(events.index("a:go"), events.index("b:go"))
+    assert "c:go" not in events
     assert [(d.executor_uuid, d.together_mbps, d.alone_mbps) for d in downloads] == [
         ("a", 40.0, 200.0),
         ("b", 40.0, 200.0),
         ("c", None, 200.0),
     ]
     assert downloads[2].error == "docker: no such image"
+
+
+def _two_uplinks():
+    return [_node(uuid, address) for uuid, address in zip("abcd", ("192.0.2.1", "192.0.2.2", "203.0.113.1", "203.0.113.2"))]
+
+
+def _probe(monkeypatch, results, redis_set, budget: float = 100) -> None:
+    monkeypatch.setattr(shared_uplink_probe.asyncssh, "import_private_key", lambda key: None)
+    monkeypatch.setattr(shared_uplink_probe, "budget_left_for_probe", lambda job_started_at: budget)
+    asyncio.run(
+        shared_uplink_probe.probe_and_log(results, "key", {}, 0, SimpleNamespace(set=redis_set), "miner")
+    )
+
+
+def test_a_redis_error_on_one_uplink_leaves_the_other_to_finish_before_the_return(monkeypatch):
+    events = _fake_nodes(monkeypatch)
+
+    async def redis_set(key, *_, **__):
+        if "203.0.113" in key:
+            await asyncio.sleep(0.02)  # the other uplink has started
+            raise ConnectionError("redis")
+        return True
+
+    _probe(monkeypatch, _two_uplinks(), redis_set)
+
+    assert {"a:go", "b:go", "a:closed", "b:closed"} <= set(events)
+    assert not any(event.startswith(("c", "d")) for event in events)
+
+
+def test_a_probe_out_of_budget_returns_only_after_every_session_has_closed(monkeypatch):
+    events = _fake_nodes(monkeypatch)
+    monkeypatch.setattr(shared_uplink_probe, "UPLINK_SECONDS", 0)
+
+    async def never_ends(self):
+        await asyncio.sleep(60)
+
+    async def redis_set(*_, **__):
+        return True
+
+    monkeypatch.setattr(FakeProcess, "wait", never_ends)
+    _probe(monkeypatch, _two_uplinks(), redis_set, budget=0.1)
+
+    assert {event for event in events if event.endswith(":closed")} == {f"{name}:closed" for name in "abcd"}
+
+
+def test_a_dead_node_holds_neither_the_start_nor_the_return(monkeypatch):
+    events = _fake_nodes(monkeypatch, failing="c")
+    monkeypatch.setattr(shared_uplink_probe, "CLOSE_TIMEOUT_SECONDS", 0.5)
+
+    async def never_answers(self):
+        await asyncio.sleep(0 if self.starts else 60)
+
+    monkeypatch.setattr(FakeProcess, "wait_closed", never_answers)
+    monkeypatch.setattr(shared_uplink_probe, "NODE_TIMEOUT_SECONDS", 0.4)
+
+    downloads = asyncio.run(shared_uplink_probe.measure_together(_two_uplinks(), None))
+
+    assert "a:go" in events
+    assert [d.together_mbps for d in downloads] == [40.0, 40.0, None, 40.0]
 
 
 def test_an_uplink_is_measured_once_per_interval_and_logged(monkeypatch):
