@@ -754,7 +754,8 @@ class AttestationService:
         gpu_attestation_passed: bool | None = None
         if should_verify:
             attestation_digest, tee_type = await self._verify_tdx(executor, nonce=nonce, enforce_tcb=not teardown)
-            await self._record_attested_executor(executor)
+            if not teardown:
+                await self._record_attested_executor(executor)
 
             # only beside a verified TDX digest, so a GPU verdict never stands in for a missing one
             if attestation_digest is not None:

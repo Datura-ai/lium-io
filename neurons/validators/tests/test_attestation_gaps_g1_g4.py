@@ -40,6 +40,7 @@ from datura.requests.validator_requests import ssh_pubkey_signing_blob  # noqa: 
 from core.config import settings  # noqa: E402
 from services.attestation_service import (  # noqa: E402
     TDX_ATTESTED_EXECUTOR_SET,
+    TDX_ATTESTED_HOST_KEYS,
     AttestationError,
     AttestationNonce,
     AttestationService,
@@ -726,6 +727,28 @@ async def test_g5_a_node_attested_before_host_keys_were_kept_is_refused_except_f
     # Act / Assert — nothing else goes ahead without a quote
     with pytest.raises(AttestationError, match="omitted its TDX quote"):
         await service.prepare_host_policy(quote_less)
+
+
+async def test_g5_the_host_key_is_kept_from_a_full_verification_only(service, monkeypatch):
+    # Arrange
+    async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
+        return "digest", "dstack/tdx"
+
+    monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
+    service.redis_service = FakeRedis()
+
+    # Act / Assert — a teardown leaves the record as it is
+    await service.prepare_host_policy(_make_executor(), teardown=True)
+    assert await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") is None
+
+    # Act / Assert
+    await service.prepare_host_policy(_make_executor())
+    kept = await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor")
+    assert kept == " ".join(HOST_KEY.split()[:2])
+
+    other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+    await service.prepare_host_policy(_make_executor(ssh_host_key=other), teardown=True, check_registered_key=False)
+    assert await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") == kept
 
 
 async def test_g5_ratcheted_executor_without_a_host_key_fails_closed_even_on_teardown(monkeypatch):
