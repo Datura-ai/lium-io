@@ -13165,7 +13165,7 @@ class DockerService:
                     )
                     connections.push_async_callback(settle_filler_removal_at_ssh_connect)
 
-                if early_host_probe is not None and probe_with_power and not image_present:
+                if early_host_probe is not None and removes_every_filler and not image_present:
                     current_step = "prerun_host_probe"
                     early_probe, _ = await early_host_probe
                     if early_probe is not None and early_probe.power_state_stdout is None:

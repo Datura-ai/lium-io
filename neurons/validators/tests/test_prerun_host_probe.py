@@ -1183,6 +1183,20 @@ async def test_a_gpu_the_probe_could_not_read_is_asked_again_before_the_pull(svc
 
 
 @pytest.mark.asyncio
+async def test_a_filler_create_goes_on_when_the_probe_could_not_read_the_gpu(svc_fixture, monkeypatch):
+    svc = svc_fixture
+    _wire_early_probes(svc, monkeypatch, image_present=False)
+    svc.probe_prerun_host.return_value = _probe(power_state_stdout=None)
+    live_read = AsyncMock(side_effect=RuntimeError("Unable to determine the device handle"))
+    monkeypatch.setattr(ds_module, "_query_power_state", live_read)
+
+    result = await _run_create_container(svc, _deploy_payload(workload_kind=WorkloadKind.FILLER))
+
+    assert type(result).__name__ == "ContainerCreated", getattr(result, "msg", "")
+    live_read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_probe_that_keeps_the_session_before_a_pull_fails_at_the_probe_step(svc_fixture, monkeypatch):
     svc = svc_fixture
     _wire_early_probes(svc, monkeypatch, image_present=False)
