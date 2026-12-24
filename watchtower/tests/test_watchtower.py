@@ -160,7 +160,7 @@ def test_fetch_verified_digest_returns_digest_on_success(mock_get, mock_verify):
     # Assert — verified digest is returned and the correct URL was used
     assert digest == "sha256:newdigest"
     mock_get.assert_called_once_with(
-        "http://test-endpoint.com/digest", headers={"User-Agent": "lium-watchtower/1.2.5"}, timeout=30
+        "http://test-endpoint.com/digest", headers={"User-Agent": "lium-watchtower/1.2.6"}, timeout=30
     )
     mock_verify.assert_called_once()
 
@@ -1657,6 +1657,17 @@ def test_trust_a_staging_build_follows_only_its_own_owner_key_and_never_reads_th
     assert trust.offer(_message(OWNER, NEW_VALIDATOR, 2)) is False
     assert trust.refresh_owner() is False and trust.owner == staging.ss58_address
     assert trust.offer(_message(staging, NEW_VALIDATOR, 2)) is True
+
+
+def test_trust_a_release_build_keeps_the_release_owner_and_never_reads_the_chain(tmp_path, monkeypatch):
+    read_owner = Mock()
+    _chain(monkeypatch, read_owner)
+    trust = ValidatorTrust(image_message=_image(tmp_path, _message(OWNER, OLD_VALIDATOR, 1)), read_chain=False)
+    trust.load()
+    assert trust.refresh_owner() is False and trust.owner == OWNER.ss58_address
+    read_owner.assert_not_called()
+    assert trust.offer(_message(NEW_OWNER, NEW_VALIDATOR, 2)) is False
+    assert trust.offer(_message(OWNER, NEW_VALIDATOR, 2)) is True
 
 
 def test_a_disabled_watchtower_stays_up_idle_and_never_checks():

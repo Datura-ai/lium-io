@@ -42,7 +42,9 @@ from services.gpu_power_limit import (
     apply_filler_gpu_power_limits,
     clear_filler_pod_applied_caps,
     detect_cap_revert,
+    reapply_filler_cap_after_reboot,
     restore_filler_pod_applied_caps,
+    restore_tracked_gpu_power_limits,
 )
 from services.task.checks import gpu_power_limit as check_module
 from services.task.checks.gpu_power_limit import GpuPowerLimitCheck
@@ -660,6 +662,45 @@ async def test_the_cap_stamps_this_boot_on_a_frozen_record() -> None:
     await apply_filler_gpu_power_limits(ssh, [GpuPowerLimit(gpu_uuid="GPU-a", watts=280)], redis, POD_ID, EXECUTOR_ID)
 
     assert GpuPowerRestoreRecord.model_validate_json(redis.store[_restore_key("GPU-a")]).boot_id == "boot-1"
+
+
+def _record_from_before_the_provider_raised_to_700(capped_to_watts: int | None = 490) -> str:
+    return _restore_record(watts=630, capped_to_watts=capped_to_watts).model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_a_reboot_at_a_higher_limit_replaces_the_saved_one() -> None:
+    # DAH-8736: a provider set 630 -> 700 W and rebooted under our job; the job's end put 630 W back each time
+    redis = FakeRedis({_restore_key("GPU-a"): _record_from_before_the_provider_raised_to_700()})
+    record = GpuPowerRestoreRecord.model_validate_json(redis.store[_restore_key("GPU-a")])
+
+    assert await reapply_filler_cap_after_reboot(fake_ssh(*_set_ok(490)), redis, record, 700, "boot-after", None)
+    ssh = fake_ssh(FakeRun(stdout="GPU-a, 490, 700, 100, 700\n"), *_set_ok(700))
+    assert await restore_tracked_gpu_power_limits(ssh, redis, ["GPU-a"]) == 1
+
+    assert any(" -pl 700" in call.args[0] for call in ssh.run.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_a_restore_never_lowers_a_limit_the_provider_raised() -> None:
+    redis = FakeRedis({_restore_key("GPU-a"): _record_from_before_the_provider_raised_to_700()})
+    ssh = fake_ssh(FakeRun(stdout="GPU-a, 700, 700, 100, 700\n"), *_set_ok(700))
+
+    assert await restore_tracked_gpu_power_limits(ssh, redis, ["GPU-a"]) == 1
+
+    assert not any(" -pl 630" in call.args[0] for call in ssh.run.call_args_list)
+    assert redis.store == {}
+
+
+@pytest.mark.parametrize(("live_watts", "saved_watts"), [(700, 700), (490, 630)])
+@pytest.mark.asyncio
+async def test_the_next_cap_takes_only_a_higher_limit_into_a_leftover_record(live_watts, saved_watts) -> None:
+    redis = FakeRedis({_restore_key("GPU-a"): _record_from_before_the_provider_raised_to_700(capped_to_watts=None)})
+    ssh = fake_ssh(FakeRun(stdout=f"GPU-a, {live_watts}, 700, 100, 700\n"), FakeRun(stdout="boot-1\n"), *_set_ok(490))
+
+    await apply_filler_gpu_power_limits(ssh, [GpuPowerLimit(gpu_uuid="GPU-a", watts=490)], redis, POD_ID, EXECUTOR_ID)
+
+    assert GpuPowerRestoreRecord.model_validate_json(redis.store[_restore_key("GPU-a")]).watts == saved_watts
 
 
 # ---------------------------- no incentive gate ----------------------------

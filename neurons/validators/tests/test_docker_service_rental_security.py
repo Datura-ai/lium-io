@@ -88,9 +88,13 @@ class RecordingSSHClient:
 
     async def create_process(self, command, *args, **kwargs):
         # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
-        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
+        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
+
+    def abort(self):
+        # the create's rental egress read ends its own connection this way, as on a real asyncssh connection
+        pass
 
 
 class RecordingRentalDockerClient:
@@ -707,6 +711,14 @@ def _s3fs_volume_info() -> ExternalVolumeInfo:
     )
 
 
+async def _create_as_the_job_runner(docker_service, payload, executor_info, keypair):
+    # the job runner registers every create; the failure cleanup reads that registry
+    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+        return await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+        )
+
+
 @pytest.mark.asyncio
 async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     docker_service,
@@ -725,12 +737,7 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_spy)
     payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
 
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "external_volume_sysbox_owner"
@@ -790,12 +797,7 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_spy)
     payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
 
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "external_volume_creation"
@@ -804,6 +806,39 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     # the plugin holding the Volume's keys does not outlive the refused create
     plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
     assert docker_service.rental_docker_client_factory.client.run_specs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing_step, local_volume, volume_removed",
+    [
+        ("gpu_flags", None, True),  # between the attach and the container start
+        ("docker_run", None, True),
+        ("docker_run", "volume_existing", False),  # an edit keeps its pod and the pod's Volume
+        (None, None, False),
+    ],
+)
+async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
+    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, volume_removed
+):
+    # a leftover plugin keeps its 20 GB cache disk on the provider's node until a reboot
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
+    monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
+    if failing_step == "gpu_flags":
+        monkeypatch.setattr(
+            "services.docker_service.build_gpu_docker_config_for_executor", AsyncMock(side_effect=RuntimeError("gpu"))
+        )
+    elif failing_step == "docker_run":
+        docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("mount refused")
+
+    payload = _base_create_payload(local_volume=local_volume, external_volume_info=_s3fs_volume_info())
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+
+    assert getattr(result, "failure_step", None) == failing_step
+    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
+        assert any(command in c for c in ssh_client.commands) is volume_removed
 
 
 @pytest.mark.asyncio
@@ -974,7 +1009,51 @@ class InstalledPluginSSHClient(RecordingSSHClient):
     ],
 )
 def test_only_our_plugin_build_counts_as_current(reference, current):
-    assert docker_service_module._s3fs_plugin_is_current(reference) is current
+    plugin_image = docker_service_module.S3FS_PLUGIN_IMAGE
+    assert docker_service_module._s3fs_plugin_is_current(reference, plugin_image) is current
+
+
+@pytest.mark.asyncio
+async def test_a_cpu_read_that_times_out_still_mounts_the_x86_plugin(docker_service, monkeypatch):
+    ssh_client = InstalledPluginSSHClient("")
+    monkeypatch.setattr(docker_service_module, "_run_with_host_timeout", AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True, message
+    installs = [command for command in ssh_client.commands if "plugin install" in command]
+    assert len(installs) == 1
+    assert f"plugin install {docker_service_module.S3FS_PLUGIN_IMAGE} " in installs[0]
+
+
+@pytest.mark.asyncio
+async def test_an_arm_node_gets_the_arm_plugin_and_loses_the_x86_one(docker_service, monkeypatch):
+    # prod 18-22 Dec 2026: the x86 plugin installed on GB10 nodes but never started, so no Volume could be mounted
+    ssh_client = InstalledPluginSSHClient(f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", stdout="aarch64\n")
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, message = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True, message
+    # the host ends the CPU read itself, so a stalled one cannot hold the rent
+    assert ssh_client.commands[0] == "timeout -k 5 10 sh -c 'uname -m'"
+    removal = ssh_client.commands.index("/usr/bin/docker plugin rm s3fs-celium-volume-safe")
+    installs = [i for i, command in enumerate(ssh_client.commands) if "plugin install" in command]
+    assert len(installs) == 1 and installs[0] > removal
+    assert f"plugin install {docker_service_module.S3FS_PLUGIN_IMAGE}-arm64 " in ssh_client.commands[installs[0]]
 
 
 @pytest.mark.asyncio
@@ -997,7 +1076,7 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
     )
 
     # no container references the volume; its handle goes first, then the instance it held in use
-    assert ssh_client.commands[1:6] == [
+    assert ssh_client.commands[2:7] == [
         "/usr/bin/docker ps -aq --filter volume=celium-volume-safe",
         "/usr/bin/docker plugin enable s3fs-celium-volume-safe",
         "/usr/bin/docker volume rm celium-volume-safe",
@@ -1115,6 +1194,25 @@ async def test_create_s3fs_volume_refuses_an_unsafe_volume_name(
 
 
 @pytest.mark.asyncio
+async def test_the_cache_disk_is_set_up_between_disable_and_enable(docker_service, monkeypatch):
+    # DAH-7320: disable drops the instance's mounts and enable takes the ones that are there
+    ssh_client = RecordingSSHClient()
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client, log_extra={}, volume_info=_s3fs_volume_info(), log_tag="tag", sysbox_subuid_base=None
+    )
+
+    alias = "s3fs-celium-volume-safe"
+    order = [f"docker plugin disable {alias} -f", "s3fs_cache_ready", f"docker plugin enable {alias}"]
+    positions = [next(i for i, c in enumerate(ssh_client.commands) if step in c) for step in order]
+    assert positions == sorted(positions)
+    # the cache options are the plugin's own (s3fs_volume_plugin/s3fs): in the mount options a Docker restart would
+    # bring the cache back on the node's disk
+    assert not any("use_cache" in command for command in ssh_client.commands)
+
+
+@pytest.mark.asyncio
 async def test_remove_s3fs_volume_plugin_removes_only_its_own_instance(
     docker_service,
 ):
@@ -1139,10 +1237,12 @@ def test_only_v2_is_installed_or_enabled_and_only_s3fs_instances_are_disabled_re
     assert set(targets) == {"{plugin_alias}"}
     installed_or_enabled = re.findall(r"""docker plugin (?:install|enable) ([^\s"']+)""", source)
     assert set(installed_or_enabled) == {
-        "{S3FS_PLUGIN_IMAGE}",
+        "{plugin_image}",
         "{plugin_alias}",
         "{LEGACY_S3FS_PLUGIN_ALIAS}",
     }
+    images = re.findall(r"\bplugin_image = (.+)", source)
+    assert images == ["S3FS_PLUGIN_IMAGE_ARM64 if is_arm else S3FS_PLUGIN_IMAGE"]
     assert set(re.findall(r"\bplugin_alias(?:: str)? = (\w+)", source)) == {"_s3fs_plugin_alias"}
 
 

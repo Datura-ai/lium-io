@@ -7,8 +7,10 @@ import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
 from services.attestation_service import AttestationService, HostPolicyResult
+from services.task.checks.node_account import NodeAccountCheck
 from services.task.models import JobResult, build_msg
 from services.task.service import TaskService
+from tests.test_node_account_check import _HostFiles, _relay_ctx
 
 HOST_KEY = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
 
@@ -83,6 +85,28 @@ async def test_a_cycle_without_a_pinned_host_key_is_not_verified() -> None:
     result = await _run(None)
 
     assert result.ssh_host_key_verified is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rented", [False, True])
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_pinned_key_keeps_the_account_verdict(rented, accepted, monkeypatch):
+    monkeypatch.setattr("services.task.checks.node_account.has_live_rental", lambda ctx: rented)
+    account = "5Account" if accepted else "5Other"
+    context = _relay_ctx(_HostFiles(f"hotkey={account}\nclaim=\n"))
+    verdict = await NodeAccountCheck().run(context)
+    pinned = asyncssh.import_known_hosts(f"[10.0.0.5]:2200 {HOST_KEY}\n")
+    service = _service(pinned)
+    pipeline = service.pipeline_factory.build_pipeline.return_value
+    pipeline.run.return_value = (
+        accepted or rented, [verdict.event], context.model_copy(update=verdict.updates),
+    )
+
+    result = await _run(pinned, service)
+
+    assert result.ssh_host_key_verified
+    assert result.node_account_passed is accepted
+    assert "node_account_passed" not in result.model_dump()
 
 
 @pytest.mark.asyncio

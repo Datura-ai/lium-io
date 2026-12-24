@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import sys
@@ -228,18 +229,28 @@ def host_docker_answers_on_stuck_filler_removal(request):
 @pytest.fixture(autouse=True)
 def pod_bridge_guarded_on_fake_hosts(request):
     """A pod starts only once its bridge has the host's egress drop (DAH-6737); fake hosts have no iptables.
-    test_docker_service.py covers the guard itself (marker real_egress_guard)."""
-    if request.node.get_closest_marker("real_egress_guard"):
-        # the host-side bridge reservation runs a host script; test_rental_egress_guard.py covers it
-        with patch("services.task.checks.rental_egress_guard.reserve_pod_bridge", AsyncMock()), patch(
-            "services.task.checks.rental_egress_guard.release_pod_bridge", AsyncMock()
-        ):
-            yield None
-        return
-    with patch(
-        "services.docker_service.DockerService._guard_pod_network_before_start", AsyncMock(return_value=None)
-    ) as guard:
-        yield guard
+    test_docker_service.py covers the guard itself (marker real_egress_guard). The create's first check writes an
+    older executor's rules over SSH and reads them back (an edit refuses an unread one); test_rental_egress_guard.py
+    covers that write and read (marker real_first_rules_read)."""
+    with patch("services.docker_service.apply_rules", AsyncMock(return_value=({}, None))), patch(
+        "services.docker_service.verify_rules",
+        AsyncMock(return_value=({"missing": [], "boot": []}, None)),
+    ) if not request.node.get_closest_marker("real_first_rules_read") else contextlib.nullcontext():
+        if request.node.get_closest_marker("real_egress_guard"):
+            # the host-side bridge reservation runs a host script; test_rental_egress_guard.py covers it
+            with patch("services.task.checks.rental_egress_guard.reserve_pod_bridge", AsyncMock()), patch(
+                "services.task.checks.rental_egress_guard.release_pod_bridge", AsyncMock()
+            ), patch(
+                # the read-back after a write (a test checking the read itself sets its own)
+                "services.task.checks.rental_egress_guard.read_back_rental_egress",
+                AsyncMock(return_value=({}, None)),
+            ):
+                yield None
+            return
+        with patch(
+            "services.docker_service.DockerService._guard_pod_network_before_start", AsyncMock(return_value=None)
+        ) as guard:
+            yield guard
 
 
 @pytest.fixture(autouse=True)

@@ -193,12 +193,20 @@ def rounds_to_measure(results: list[JobResult]) -> list[list[tuple[JobResult, Jo
         for index, segment_round in enumerate(segment_rounds):
             if index == len(rounds):
                 rounds.append([])
-            rounds[index].extend(
-                (server, client)
-                for server, client in segment_round
-                if not (_names_peer(server, client) and _names_peer(client, server))
-            )
-    return [pairs for pairs in rounds if pairs]
+            rounds[index].extend(segment_round)
+    return rounds
+
+
+def _rounds_not_measured_yet(results: list[JobResult]) -> list[list[tuple[JobResult, JobResult]]]:
+    unmeasured_rounds = [
+        [
+            (server, client)
+            for server, client in pairs
+            if not (_names_peer(server, client) and _names_peer(client, server))
+        ]
+        for pairs in rounds_to_measure(results)
+    ]
+    return [pairs for pairs in unmeasured_rounds if pairs]
 
 
 def _names_peer(result: JobResult, peer: JobResult) -> bool:
@@ -376,7 +384,7 @@ async def measure_and_attach(
     # Nothing in here may reach the caller: an exception in the probe would abort the miner's whole
     # job and score it zero for the cycle, which is a far worse outcome than an unmeasured pair.
     try:
-        rounds = rounds_to_measure(results)
+        rounds = _rounds_not_measured_yet(results)
         if not rounds:
             return
 

@@ -165,6 +165,7 @@ class Settings(BaseSettings):
     REDIS_PORT: int = Field(env="REDIS_PORT", default=6379)
     REDIS_USERNAME: str | None = Field(env="REDIS_USERNAME", default=None)
     REDIS_PASSWORD: str | None = Field(env="REDIS_PASSWORD", default=None)
+    TELEMETRY_READER_PASSWORD_HASH: str | None = None
     BACKEND_COMMAND_CLAIM_TTL_SECONDS: int = Field(default=60, gt=0)
     BACKEND_COMMAND_HEARTBEAT_SECONDS: float = Field(default=20, gt=0)
     BACKEND_COMMAND_ANSWER_TTL_SECONDS: int = Field(default=900, gt=0)
@@ -221,6 +222,11 @@ class Settings(BaseSettings):
     CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS: int = Field(
         env="CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS", default=30 * 60, ge=0
     )
+    # After the recommended image changes (new tag or new content), a node without it stays pending this long,
+    # even after a failed pull: the time to see a bad switch and roll it back before providers lose score.
+    CACHED_TEMPLATE_UPDATE_GRACE_SECONDS: int = Field(
+        env="CACHED_TEMPLATE_UPDATE_GRACE_SECONDS", default=3 * 3600, ge=0
+    )
 
     # Minimum NVIDIA driver requirement. Compared as a dotted version tuple against the
     # executor's reported gpu.driver (e.g. "580.95.05"). 580.65.06 is the r580 floor that
@@ -257,8 +263,9 @@ class Settings(BaseSettings):
     # All burn emission slots route to UID 47 (Datura payout key).
     NEW_BURNERS: list[int] = [47, 47, 47, 47, 47, 47, 47, 47, 47, 47]
     # Expected coldkeys for burner UIDs. Burn weights are withheld when coldkey mismatches.
+    # UID 47 moved to the payout multisig coldkey on 16 Dec 2026 (block 9,736,396).
     BURNER_COLDKEYS: dict[int, str] = {
-        47: "5G694c15wAu1LKi9rpSQqJjpBfg4K1oiBxEm5QSVdVZAfp9f",
+        47: "5CfwoHjFDid8srQyvUQa6AVXpFL3Z2gEVve54viz8FXoEfgD",
     }
 
     # Comma-separated miner hotkeys that earn no subnet incentive from this validator. Their
@@ -441,8 +448,9 @@ class Settings(BaseSettings):
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(
         env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default=""
     )
-    # Default to log because this changes provider hosts and must first pass a stand run on a live node.
-    # After that run, the security owner switches it to all in lium-io-deployment.
+    # log (default) = changes nothing, also reports a host that would refuse the filter; all = a BPF filter on the host refuses every TCP upper-layer protocol (tls, smc, espintcp)
+    # (gone after a reboot, put back on the next cycle); remove = take the filter off. The security owner switches it
+    # to all in lium-io-deployment after a run on a real host.
     HOST_KTLS_BLOCK: Literal["off", "log", "all", "remove"] = Field(
         env="HOST_KTLS_BLOCK", default="log"
     )
@@ -680,6 +688,8 @@ class Settings(BaseSettings):
     CONTAINER_UPLOAD_SPEED_MIN_MBPS: float = Field(
         env="CONTAINER_UPLOAD_SPEED_MIN_MBPS", default=10.0, gt=0
     )
+    # DAH-7387: host:port of a TCP discard sink far from most nodes; the pod's one long-RTT flow goes there (empty: none)
+    CONTAINER_LONG_RTT_SINK: str = Field(env="CONTAINER_LONG_RTT_SINK", default="")
     # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
     CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(
         env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True

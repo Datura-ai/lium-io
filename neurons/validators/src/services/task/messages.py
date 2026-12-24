@@ -581,6 +581,17 @@ class GpuLossHoldMessages:
         "`docker inspect <container>` on the host for the pods in pods_unread (see inspect_exit_status and "
         "inspect_stderr).",
     )
+    # the run's reason (a partial report), with the pod's GPU_LOST riding along: no pod is moved onto cards the GPU
+    # identity check refuses; judged again every cycle
+    CARDS_WITHHELD = MessageTemplate(
+        event="A rented pod's GPUs are gone and the node's new GPUs did not pass the identity check; the pod is not "
+        "moved onto them",
+        reason="GPU_LOST_CARDS_WITHHELD",
+        severity="warning",
+        category="env",
+        impact="This check scores 0 and nothing is re-anchored until the new GPUs pass the identity check",
+        remediation="Report the GPUs the host really has under their real UUIDs (see the GPU identity check's event).",
+    )
     CLEAN_AGAIN = MessageTemplate(
         event="Every GPU is listed again; each card is load-tested before the node is listed",
         reason="GPU_LOST_CLEAN_AGAIN",
@@ -890,7 +901,8 @@ class BannedGpuMessages:
 
 class BannedProviderMessages:
     PROVIDER_BANNED = MessageTemplate(
-        event="Provider banned for network abuse",
+        # every ban match lands here (hotkey, coldkey, node or one of its GPUs), whatever the ban was for
+        event="Provider or a GPU on this node is banned",
         reason="PROVIDER_BANNED",
         severity="warning",
         category="policy",
@@ -1976,11 +1988,12 @@ class TenantEnforcementMessages:
         reason="EXECUTOR_TRANSPORT_UNREACHABLE",
         severity="warning",
         category="transport",
-        impact="No verdict for this cycle - pod state unknown",
+        impact="The node could not be checked, so this cycle scores 0",
         remediation=(
-            "The validator's SSH session to the node dropped mid-check (`transport_error` names how), so this "
-            "cycle has no verdict and the next one retries. If it repeats, check that the node's SSH port answers "
-            "from outside and that the executor container is running."
+            "The validator's SSH session to the node dropped mid-check (`transport_error` names how). The next cycle "
+            "checks again. A drop in the port check or during an executor release is left out instead of scored 0. "
+            "If it repeats, check that the node's SSH port answers from outside and that the executor container is "
+            "running."
         ),
     )
     GPU_OUTSIDE_TENANT = MessageTemplate(
@@ -3660,18 +3673,17 @@ class CachedTemplateMessages:
         ),
     )
     UPDATE_PENDING = MessageTemplate(
-        event="Recommended default image changed and the executor has not had its pre-pull yet",
+        event="Recommended default image changed and the node does not hold it yet",
         reason="RECOMMENDED_IMAGE_UPDATE_PENDING",
         severity="info",
         category="runtime",
         impact=(
             "None this cycle — a node is not failed against a newly published recommended image "
-            "until its executor has been told about it and finished one pull attempt, or the "
-            "grace window ends"
+            "until the switch window ends"
         ),
         remediation=(
             "No action needed yet: the executor's pre-pull fetches the new image on its next "
-            "refresh. If the image is still missing or stale when the grace ends, this check "
+            "refresh. If the image is still missing or stale when the window ends, this check "
             "fails and quotes the executor's pull error when it reported one."
         ),
     )
@@ -4050,6 +4062,16 @@ class GpuAttestationIdentityMessages:
         category="policy",
         impact="Score set to 0 while the finding stands",
         remediation="Each GPU UUID must keep its model, memory size and serial; a node lists one GPU model.",
+    )
+    # Fails in every mode: the node keeps its anchored cards and does not verify on the new ones.
+    REANCHOR_REFUSED = MessageTemplate(
+        event="GPU set change refused: the new GPUs' identity is not verifiable",
+        reason="GPU_REANCHOR_REFUSED",
+        severity="warning",
+        category="policy",
+        impact="Score set to 0; the node is verified on its own GPUs again",
+        remediation="Report the GPUs the host really has under their real UUIDs. A GPU another node lists, or a card "
+        "already known under another UUID, is not accepted as this node's.",
     )
     # Expected on most hosts: NVML only attests Hopper/Blackwell cards in Confidential Computing mode.
     UNAVAILABLE = MessageTemplate(
