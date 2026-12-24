@@ -4993,6 +4993,32 @@ def _build_model_cache_passthrough_script(
     return "\n".join(lines) + "\n"
 
 
+# Runs in the executor container (privileged, host PID namespace): binds its /dev/fuse over the file of that name in the
+# mount namespace of the pod with PID argv[1]. 428 open_tree and 429 move_mount carry the same number on every arch.
+_PUT_FUSE_DEVICE_CODE = """
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def ok(result):
+    if result < 0:
+        sys.exit(os.strerror(ctypes.get_errno()))
+    return result
+tree = ok(libc.syscall(428, -100, b"/dev/fuse", 1 | os.O_CLOEXEC))
+ok(libc.setns(os.open(f"/proc/{sys.argv[1]}/ns/mnt", os.O_RDONLY), 0x20000))
+ok(libc.syscall(429, tree, b"", -100, b"/dev/fuse", 4))
+"""
+
+
+def _put_fuse_device_command(container_name: str) -> str:
+    """Gives a running pod its /dev/fuse back: Sysbox 0.7.2 drops every `--device` of a container at its second start
+    (sysbox-mgr's setupDevices answers a restart with an empty list), so its encrypted volume cannot be mounted."""
+    container = shlex.quote(container_name)
+    return (
+        f"/usr/bin/docker exec -u 0 {container} sh -c ': >> /dev/fuse' && "
+        f"python3 -I -S -c {shlex.quote(_PUT_FUSE_DEVICE_CODE)} "
+        f"\"$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {container})\""
+    )
+
+
 # exit status of the volume setup exec -> the step that failed and its log message; any other
 # status is `docker exec` itself failing, which used to surface at the upload
 _VOLUME_SETUP_EXEC_FAILURES: dict[int, tuple[str, str]] = {
@@ -9238,6 +9264,29 @@ class DockerService:
         for outcome in (setup_result, user_inspect_result):
             if isinstance(outcome, BaseException):
                 raise outcome
+        if setup_result.exit_status == 91 and "fuse device not found" in (setup_result.stderr or ""):
+            put = None
+            try:
+                put = await _run_with_host_timeout(
+                    ssh_client, _put_fuse_device_command(container_name), _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                pass  # reported below as this step, not as a bare timeout
+            if put is None or put.exit_status != 0:
+                # 124 and 137: the host's own `timeout` ended it and printed nothing
+                timed_out = put is None or put.exit_status in (124, 137)
+                outcome = "did not finish in time" if timed_out else f"failed: {(put.stderr or '')[-500:].strip()}"
+                # with the mount's own result: its output is the diagnostic of the pod
+                await fail_step(
+                    "restore_fuse_device", f"Pod had no /dev/fuse, putting it back {outcome}", setup_result
+                )
+            logger.warning(
+                _m(
+                    "Pod had no /dev/fuse, put it back",
+                    extra=get_extra_info({**log_extra, "container_name": container_name, "pod_id": pod_id}),
+                )
+            )
+            setup_result = await run_setup()
         if setup_result.exit_status != 0:
             script_reported_failure = _VOLUME_SETUP_EXEC_FAILURES.get(setup_result.exit_status)
             step, message = script_reported_failure or _VOLUME_SETUP_UPLOAD_FAILURE
