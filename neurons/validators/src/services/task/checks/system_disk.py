@@ -1,7 +1,7 @@
 """A node whose host's system disk fails is not listed.
 
 Docker's root is often on another disk, so DiskHealthCheck reads "ok" while the host's own files answer with I/O errors.
-Runs before the scrape, which fails on such a host and ends the cycle. A running rental is kept.
+Runs before the scrape, which fails on such a host and ends the cycle. An idle node scores 0; a running rental is kept and checked on.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import SystemDiskMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
+from .banned_provider import has_live_rental
 from .host_read import read_freeing_the_session
 
 READ_TIMEOUT_SECONDS = 15
@@ -50,4 +51,5 @@ class SystemDiskCheck:
         what.update(
             {"fault": fault, "reach_source": str(ReachSource.VALIDATOR), "reach_target": str(ReachTarget.NODE)}
         )
-        return CheckResult(passed=False, event=render_message(Msg.FAILED, ctx=ctx, check_id=self.check_id, what=what))
+        event = render_message(Msg.FAILED, ctx=ctx, check_id=self.check_id, what=what)
+        return CheckResult(passed=False, event=event, fatal=not has_live_rental(ctx))

@@ -34,7 +34,7 @@ def test_only_a_failed_disk_is_a_fault(answer, fault):
 async def test_a_failed_system_disk_hides_the_node_and_keeps_the_rental(rented):
     result = await SystemDiskCheck().run(_ctx(_ssh(0, "cat: x: Input/output error\n" + HEALTHY), rented=rented))
 
-    assert result.passed is False and result.fatal is None
+    assert result.passed is False and result.fatal is not rented
     assert result.event.reason_code == AvailabilityErrorCode.SYSTEM_DISK_FAILED
     assert result.event.is_availability_error
 

@@ -1513,7 +1513,7 @@ class SystemDiskMessages:
         reason="SYSTEM_DISK_FAILED",
         severity="error",
         category=AVAILABILITY_CATEGORY,
-        impact="Verification failed; node hidden and takes no new rentals (a running rental is kept)",
+        impact="Verification failed; node hidden, takes no new rentals and scores 0 while idle (a running rental is kept)",
         remediation=(
             "Reading the host's own files gave an I/O error, or the kernel turned the system disk read-only. A reboot "
             "does not repair it. Check `dmesg` for the disk, replace the disk, then contact Lium support to reopen the "
