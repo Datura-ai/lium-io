@@ -18,7 +18,7 @@ POD_UNKNOWN = "a renter's pod"
 async def renter_pod_created_since_cycle_start(ctx: Context, unread: str | None = None) -> str | None:
     """The pod of a renter's create on this node that the cycle-start rented list does not have, else None.
 
-    The same two marks the VerifyX cold retry stops on: a renter's pending-pod entry (a create running now), and the
+    Two marks: a renter's pending-pod entry (a create running now), and the
     node's create stamp written after this cycle started (a create that came and went between two reads). Neither is
     written for a filler, the validator's own rental probe or a GPU operation. `rented_data` is read once, at cycle
     start; a pod it already listed was judged by `TenantEnforcementCheck`, and the stamp is compared with that read's

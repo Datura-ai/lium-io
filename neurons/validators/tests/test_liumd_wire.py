@@ -5,18 +5,16 @@ from __future__ import annotations
 import json
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import bittensor
 import pytest
 import services.matrix_validation_service as mvs
-import services.verifyx_validation_service as vvs
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from datura.requests.miner_requests import ExecutorSSHInfo
 from datura.requests.validator_requests import MatmulStep
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.executor_api_client import (
     CAPABILITY,
     EXECUTOR_DEADLINE_MARGIN_SECONDS,
@@ -34,8 +32,6 @@ from services.executor_api_client import (
 )
 
 from core.config import settings
-from tests.helpers import build_context_config, build_services, build_state, make_context
-from tests.test_verifyx_cold_sample_retry import _run as _verifyx_then_cold_retry
 
 SPECS = {"gpu": {"count": 1, "details": [{"uuid": "GPU-1", "name": "H100", "capacity": 81559}]}}
 EXECUTOR_UUID = "executor-123"
@@ -203,7 +199,6 @@ def test_wire_contract_with_the_executor_side(keypair):
 @pytest.mark.asyncio
 async def test_a_version_answered_without_a_capability_list_is_an_answer_without_any(keypair, body):
     # stand checks 2544-03/04: an older image's 200 is a downgrade answer, so a remembered capability is dropped
-    from types import SimpleNamespace
 
     from services import executor_api_client
     from services.executor_api_client import applies_rental_egress
@@ -330,51 +325,6 @@ def test_pipeline_runs_liumd_before_both_consumers(monkeypatch):
     assert "LiumdVerifyCheck" not in [
         type(c).__name__ for c in PipelineFactory.build_dry_run_checks()
     ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("retry_download", "used", "transport"),
-    [(760.0, "retry", "ssh"), (30.0, "first", "liumd")],
-)
-async def test_transport_names_the_sample_the_cold_retry_kept(
-    monkeypatch, retry_download, used, transport
-):
-    """DAH-2959's cold-sample retry always runs over SSH. When it wins, the event's `transport`
-    must say so; a consumed local answer that lost to it is not what the event describes.
-    First pass, so the kept-first case ends in the DAH-3011 deferred-gate success event too."""
-    local_answer = vvs.VerifyXResponse(
-        data={
-            "success": True,
-            # clears the disk floor: the retry check judges the disk of the sample it keeps (DiskSpaceCheck)
-            "hard_disk": {"total": 1000, "utilization": 50.0, "free": 500 * 1024 * 1024},
-            "network": {"download_speed": 59.9, "upload_speed": 20.0},
-        }
-    )
-    ssh_answer = vvs.VerifyXResponse(
-        data={
-            "success": True,
-            # clears the disk floor: an adopted retry's disk is judged again (DiskSpaceCheck)
-            "hard_disk": {"total": 1000, "utilization": 50.0, "free": 500 * 1024 * 1024},
-            "network": {"download_speed": retry_download, "upload_speed": 1.0},
-        }
-    )
-    ssh = SimpleNamespace(validate_verifyx_and_process_job=AsyncMock(return_value=ssh_answer))
-    ctx = make_context(
-        services=build_services(verifyx=ssh),
-        config=build_context_config(first_pass=True),
-        state=build_state(
-            specs=SPECS,
-            rented_data=RentedExecutorsResponse(executors={}, banned_guids=[], network_ema={}),
-            liumd_verifyx=local_answer,
-        ),
-    )
-
-    result = await _verifyx_then_cold_retry(ctx)
-
-    ssh.validate_verifyx_and_process_job.assert_awaited_once()
-    assert result.event.what_we_saw["cold_sample_retry"]["used"] == used
-    assert result.event.what_we_saw["transport"] == transport
 
 
 # --- equivalence: one judge for both transports ------------------------------------------------
