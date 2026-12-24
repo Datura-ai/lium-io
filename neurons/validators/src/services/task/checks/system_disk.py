@@ -1,12 +1,16 @@
 """A node whose host's system disk fails is not listed.
 
 Docker's root is often on another disk, so DiskHealthCheck reads "ok" while the host's own files answer with I/O errors.
-Runs before the scrape, which fails on such a host and ends the cycle. An idle node scores 0; a running rental is kept and checked on.
+Runs before the scrape, which fails on such a host and ends the cycle. The run ends here with score 0. On a rented node the backend is
+told to turn it inactive; the pod runs on. The next clean check brings the node back.
 """
 
 from __future__ import annotations
 
+import re
+
 from ..availability import ReachSource, ReachTarget
+from ..host_disk import SYSTEM_DISK_DEVICES
 from ..messages import SystemDiskMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
@@ -14,8 +18,17 @@ from .banned_provider import has_live_rental
 from .host_read import read_freeing_the_session
 
 READ_TIMEOUT_SECONDS = 15
+# recorded only: how many I/O errors of the devices in $dv the kernel log holds
+COUNT_KERNEL_IO_ERRORS = (
+    '[ -n "$dv" ] && k=$(timeout 5 dmesg -k 2>/dev/null) && echo "kernel_io_errors=$(printf \'%s\\n\' "$k" '
+    "| grep -E '(I/O|medium) error' | grep -cwE \"$(echo $dv | tr ' ' '|')\")\""
+)
 # the error of reading a host file, then the host's mounts of /
-READ_COMMAND = "cat /proc/1/root/etc/hosts 2>&1 >/dev/null; grep ' / ' /proc/1/mounts"
+READ_COMMAND = (
+    "cat /proc/1/root/etc/hosts 2>&1 >/dev/null; grep ' / ' /proc/1/mounts; "
+    + SYSTEM_DISK_DEVICES
+    + COUNT_KERNEL_IO_ERRORS
+)
 
 
 def system_disk_fault(answer: str) -> str | None:
@@ -29,10 +42,15 @@ def system_disk_fault(answer: str) -> str | None:
     return None
 
 
+def kernel_io_errors(answer: str) -> int | None:
+    count = re.search(r"^kernel_io_errors=(\d+)$", answer, re.MULTILINE)
+    return int(count.group(1)) if count else None
+
+
 class SystemDiskCheck:
     check_id = "executor.validate.system_disk"
     replays_after_session_drop = True
-    fatal = False
+    fatal = True
 
     async def run(self, ctx: Context) -> CheckResult:
         what: dict = {"executor_uuid": ctx.executor.uuid}
@@ -45,11 +63,14 @@ class SystemDiskCheck:
             return CheckResult(
                 passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what)
             )
-        fault = system_disk_fault(str(result.stdout or ""))
+        answer = str(result.stdout or "")
+        what["kernel_io_errors"] = kernel_io_errors(answer)
+        fault = system_disk_fault(answer)
         if fault is None:
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
         what.update(
             {"fault": fault, "reach_source": str(ReachSource.VALIDATOR), "reach_target": str(ReachTarget.NODE)}
         )
         event = render_message(Msg.FAILED, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(passed=False, event=event, fatal=not has_live_rental(ctx))
+        updates = {"clear_verified_job_info": True, "clear_verified_job_evidence": {"fault": fault}}
+        return CheckResult(passed=False, event=event, updates=updates if has_live_rental(ctx) else {})
