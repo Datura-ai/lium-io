@@ -1152,6 +1152,7 @@ def _cleanup_check_ctx(removed: list[str], gpu_processes: list[dict], backend=No
         state=build_state(
             rented_data=_real_rented_data("another-node", [LIVE_POD]), gpu_processes=gpu_processes
         ),
+        ssh=AsyncMock(run=AsyncMock(return_value=MagicMock(exit_status=0, stdout=""))),
     )
 
 
@@ -1950,6 +1951,7 @@ async def test_the_cleanup_runs_once_and_its_removed_filler_stays_excluded_when_
         [name], [{"pid": 1, "container_name": name}], backend=_ended_here_backend(holder), redis=redis
     )
     ssh = MagicMock(spec=asyncssh.SSHClientConnection)
+    ssh.run.return_value = MagicMock(exit_status=0, stdout="")
     ssh.is_closed.return_value = False
     ctx = holder["ctx"] = ctx.model_copy(update={"ssh": ssh})
     hset = redis.hset
