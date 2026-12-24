@@ -9,6 +9,7 @@ node passed every one.
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,6 +37,15 @@ def test_defaults_bounded():
 
 
 # ------------------------------------------------------------------ the script under sh, docker stubbed
+
+
+def test_ghcr_pull_gets_45_seconds_and_docker_hub_30():
+    """A node that serves renters needed 28.7 s for the 2.6 MB ghcr.io image."""
+    for image, seconds in ((module.REGISTRY_PULL_IMAGE, 30), (module.GHCR_PULL_IMAGE, 45)):
+        script = module.registry_pull_script(image)
+        assert f"bounded {seconds} $d pull" in script
+        bounds = [int(bound) for bound in re.findall(r"bounded (\d+) \$d", script)]
+        assert sum(bound + 5 for bound in bounds) < module.REGISTRY_PULL_COMMAND_TIMEOUT_SECONDS
 
 
 # ------------------------------------------------------------------ the check
