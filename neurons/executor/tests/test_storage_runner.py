@@ -2206,7 +2206,7 @@ def test_only_a_backup_outside_the_volume_stays_on_one_file_system(
     assert ("--one-file-system" in commands[0]) is one_file_system
 
 
-@pytest.mark.parametrize("path", ["/proc", "/proc/1/root", "/sys", "/dev/shm", "/lium-cipher"])
+@pytest.mark.parametrize("path", ["/proc", "//proc", "/./proc//1/root", "/sys", "/dev/shm", "/lium-cipher"])
 def test_a_system_folder_is_refused(path: str) -> None:
     with pytest.raises(OperationSpecError, match="system folder"):
         StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path=path))

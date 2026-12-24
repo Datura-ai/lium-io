@@ -303,7 +303,8 @@ def _safe_identifier(value: str, key: str) -> str:
 
 
 def _absolute_path(value: str, key: str) -> PurePosixPath:
-    path = PurePosixPath(value)
+    # a leading "//" survives PurePosixPath and would not match a folder below "/"
+    path = PurePosixPath(re.sub("^/+", "/", value))
     if not path.is_absolute() or ".." in path.parts:
         raise OperationSpecError(f"{key} must be an absolute path without '..'")
     return path
