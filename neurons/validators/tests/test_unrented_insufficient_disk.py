@@ -5,15 +5,19 @@ MIN_DISK_TO_VRAM_RATE forfeits the unrented rental incentive while staying activ
 Always enforced (the flag was removed).
 """
 
+from pathlib import Path
+
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
+
 from incentive import rental_limits
 from incentive.config import IncentiveConfig
+from incentive.miner_incentive_log import MinerLogLine
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
-from services.task_service import JobResult
-
 from tests.helpers import scoring_rates
+from neurons.validators.tests.helpers import build_scrape_namespace
+from services.task_service import JobResult
 
 H200 = "NVIDIA H200"  # base model H200 is rental-eligible by default
 
@@ -73,6 +77,16 @@ def _make_job(
     )
 
 
+def test_insufficient_disk_detects_machine_short_on_disk():
+    # 8 x 141 GB = 1128 GB VRAM on a 500 GB disk
+    measured = rental_limits.insufficient_disk(_make_job())
+
+    # Assert
+    assert measured is not None
+    assert measured.vram_gb == 1128.0
+    assert measured.disk_gb == 500.0
+
+
 MALFORMED_SPECS: list[dict] = [
     {"gpu": {"details": [{"capacity": "141 GB"}]}, "hard_disk": {"total": 1}},  # unparsable number
     {"gpu": {"details": [{"capacity": {"total": 1}}]}, "hard_disk": {"total": 1}},  # nested object
@@ -103,3 +117,109 @@ def test_enforced_drops_rental_eligibility(monkeypatch):
     # Assert — excluded from the rental pool, no mining either (active but no incentive)
     assert result.eligible_for_rental_share is False
     assert result.mining_score == 0
+
+
+def test_a_node_whose_filler_run_volume_reads_as_free_disk_still_clears_the_gate():
+    # DAH-5192: the scrape reports the filler run volume as free disk. The gate reads TOTAL disk,
+    # which that move leaves alone, so the node stays on the side of the gate it was on.
+    # Arrange — 8 x 141 GB = 1128 GB VRAM needs 1692 GB; 2000 GB disk with a 1561 GB run volume
+    scrape_source = Path(__file__).resolve().parents[1] / "src" / "miner_jobs" / "machine_scrape.py"
+    release_filler_cache = build_scrape_namespace(scrape_source, {"release_filler_cache"}, {})[
+        "release_filler_cache"
+    ]
+    hard_disk = {
+        "hard_disk_total": 2000 * KB_PER_GB,
+        "hard_disk_used": 1800 * KB_PER_GB,
+        "hard_disk_free": 200 * KB_PER_GB,
+        "hard_disk_utilization": 90.0,
+        "filler_released_kb": 1561 * KB_PER_GB,
+    }
+
+    # Act
+    release_filler_cache(hard_disk)
+    spec = {
+        "gpu": {"details": [{"capacity": 141.0 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {"total": hard_disk["hard_disk_total"], "free": hard_disk["hard_disk_free"]},
+    }
+
+    # Assert
+    assert hard_disk["hard_disk_free"] == 1761 * KB_PER_GB
+    assert hard_disk["hard_disk_total"] == 2000 * KB_PER_GB
+    assert rental_limits.insufficient_disk(_make_job(spec=spec)) is None
+
+
+def test_an_unknown_containerd_root_fails_the_gate_closed():
+    # the scrape could not tell where Docker's containerd store keeps containers, so it reported no
+    # disk: that must not keep the incentive, or hiding the store's root would pass the gate
+    spec = {
+        "gpu": {"details": [{"capacity": 141 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {},
+        "hard_disk_scrape_error": "RuntimeError(\"containerd root unknown: '/gone' is not on the host\")",
+    }
+
+    measured = rental_limits.insufficient_disk(_make_job(spec=spec))
+
+    assert measured is not None
+    assert (measured.vram_gb, measured.disk_gb, measured.disk_unknown) == (1128.0, 0.0, True)
+    # the provider is told the disk could not be measured, not that it has 0 GB
+    line = MinerLogLine.no_payout_because_insufficient_disk_for_vram(_make_job(spec=spec), measured)
+    assert "0.0 GB of total disk" not in line.message
+    assert "could not be measured" in line.message
+    assert line.fields["total_disk_gb"] is None
+    assert line.fields["disk_unknown"] is True
+    # the marker's own reason reaches the provider, and installing ctr is not offered for a root off the host
+    assert "'/gone' is not on the host" in line.message
+    assert "Install containerd's ctr" not in line.message
+    # switching image stores hides the node's existing containers, so the line never suggests it
+    assert "containerd-snapshotter" not in line.message
+
+
+def test_a_missing_ctr_is_the_only_unknown_root_told_to_install_ctr():
+    spec = {
+        "gpu": {"details": [{"capacity": 141 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {},
+        "hard_disk_scrape_error": (
+            "containerd root unknown: no ctr on the host, so containerd's loaded root cannot be asked"
+        ),
+    }
+
+    measured = rental_limits.insufficient_disk(_make_job(spec=spec))
+    line = MinerLogLine.no_payout_because_insufficient_disk_for_vram(_make_job(spec=spec), measured)
+
+    assert measured.needs_ctr is True
+    assert "Install containerd's ctr CLI" in line.message
+    assert "no ctr on the host" in line.message
+
+
+def test_the_gate_log_does_not_count_an_unknown_root_as_disk_short(monkeypatch):
+    spec = {
+        "gpu": {"details": [{"capacity": 141 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {},
+        "hard_disk_scrape_error": "containerd root unknown: Docker reports no containerd address",
+    }
+    measured = rental_limits.insufficient_disk(_make_job(spec=spec))
+    logged = []
+    monkeypatch.setattr("incentive.rental_limits.logger.info", lambda message: logged.append(message))
+
+    rental_limits.log_insufficient_disk(_make_job(spec=spec), measured)
+
+    fields = logged[0].extra
+    assert fields["total_disk_gb"] is None
+    assert fields["disk_unknown"] is True
+
+
+def test_an_unknown_containerd_root_stays_closed_after_verifyx_fills_the_totals():
+    # VerifyX merges its own df totals under the scrape's ({**verifyx, **scraped}): the scrape
+    # omitted totals, so a big other filesystem lands in hard_disk. The unknown-root marker still wins
+    scraped_hard_disk: dict = {}
+    verifyx_hard_disk = {"total": 14 * 1024 * KB_PER_GB, "free": 13 * 1024 * KB_PER_GB}
+    spec = {
+        "gpu": {"details": [{"capacity": 141 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {**verifyx_hard_disk, **scraped_hard_disk},
+        "hard_disk_scrape_error": "RuntimeError(\"containerd root unknown: '/gone' is not on the host\")",
+    }
+
+    measured = rental_limits.insufficient_disk(_make_job(spec=spec))
+
+    assert measured is not None
+    assert (measured.disk_gb, measured.disk_unknown) == (0.0, True)

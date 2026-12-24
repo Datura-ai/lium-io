@@ -1,16 +1,16 @@
 """DAH-6531: the delete for the node a moved pod left removes, by the inspected ID, only the pod's container that the
 left placement's create made (labelled with the pod and its create command id)."""
+
 # ruff: noqa: F811 — the docker_service fixture is imported from test_docker_service
+from __future__ import annotations
 
 import shlex
 import subprocess
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, Mock
-from uuid import uuid4
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from core.config import settings
-from datura.requests.miner_requests import ExecutorSSHInfo
+from services.container_service import _bypasses_renting_in_progress
 from payload_models.payloads import (
     BaseServerRequest,
     ContainerDeleted,
@@ -18,98 +18,15 @@ from payload_models.payloads import (
     ContainerDeleteRequest,
     FailedContainerErrorCodes,
     FailedContainerRequest,
-    WorkloadKind,
 )
-from services.container_service import _bypasses_renting_in_progress
 from services.docker_service import _node_left_delete_command, inflight_creates
 
+from tests.test_delete_drops_dirty_volume import _delete, _delete_payload, _wire_delete
 from tests.test_docker_service import (  # noqa: F401
-    FAKE_SSH_HOST_KEY,
-    DummySSHConnectionManager,
     _make_ssh_command_result,
     docker_service,
     mock_dependencies,
-    ssh_client_answering_through_run,
 )
-from tests.test_storage_volume_lock import VolumeLockRedis
-
-
-def _executor_info(payload: ContainerDeleteRequest) -> ExecutorSSHInfo:
-    return ExecutorSSHInfo(
-        uuid=payload.executor_id,
-        address="127.0.0.1",
-        port=8080,
-        ssh_username="root",
-        ssh_port=2200,
-        python_path="/usr/bin/python",
-        root_dir="/root/app",
-        ssh_host_key=FAKE_SSH_HOST_KEY,
-    )
-
-
-
-
-
-
-
-
-def _delete_payload(
-    local_volume: str | None = "volume_dirty",
-    workload_kind: WorkloadKind = WorkloadKind.CUSTOMER_RENTAL,
-) -> ContainerDeleteRequest:
-    return ContainerDeleteRequest(
-        miner_hotkey="miner",
-        executor_id=str(uuid4()),
-        pod_id=str(uuid4()),
-        workload_kind=workload_kind,
-        container_name="pod_dirty",
-        local_volume=local_volume,
-    )
-
-
-
-
-def _wire_delete(docker_service, monkeypatch, ssh_answers) -> list:
-    """Returns one ordered log shared with the fake docker client, so the test sees the ssh
-    commands and the SDK calls in the order they ran. `ssh_answers` is a callable (command ->
-    result), a list consumed in order, or an exception every ssh command raises."""
-    client = docker_service.rental_docker_client_factory.client
-    order = client.container_call_order
-    answers = iter(ssh_answers) if isinstance(ssh_answers, list) else None
-
-    async def run(command, **kwargs):
-        order.append(("ssh", command))
-        if callable(ssh_answers):
-            return await ssh_answers(command)
-        if answers is None:
-            raise ssh_answers
-        return next(answers)
-
-    ssh_client = ssh_client_answering_through_run(AsyncMock(side_effect=run))
-    monkeypatch.setattr(
-        "services.docker_service.asyncssh.connect",
-        Mock(return_value=DummySSHConnectionManager(ssh_client)),
-    )
-    monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock())
-    monkeypatch.setattr(docker_service, "_prepare_known_hosts_policy", AsyncMock(return_value=None))
-    docker_service.ssh_service.decrypt_payload = Mock(return_value="private-key")
-    docker_service.redis_service.remove_rented_machine = AsyncMock()
-    lock_redis = VolumeLockRedis()
-    for call in ("add_volume_hold", "remove_volume_hold"):
-        setattr(docker_service.redis_service, call, getattr(lock_redis, call))
-    monkeypatch.setattr(settings, "POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", True)
-    return order
-
-
-async def _delete(docker_service, payload):
-    return await docker_service.delete_container(
-        payload=payload,
-        executor_info=_executor_info(payload),
-        keypair=Mock(ss58_address="validator-hotkey"),
-        private_key="encrypted",
-    )
-
-
 
 LEFT_PLACEMENT = "placement-left"
 
@@ -240,7 +157,7 @@ async def test_one_host_command_decides_and_no_sdk_call_is_made(docker_service, 
 
 @pytest.mark.asyncio
 async def test_the_node_left_is_dialled_through_the_checked_public_address(docker_service, monkeypatch):
-    pass
+    from tests.test_delete_drops_dirty_volume import _executor_info
 
     _wire_delete(docker_service, monkeypatch, _host_exits(0))
     monkeypatch.setattr("services.node_host.public_host_sock", dial := AsyncMock(return_value={}))
@@ -327,7 +244,7 @@ async def test_the_removal_never_touches_the_rented_machine_record_the_replaceme
     from fakeredis.aioredis import FakeRedis
     from services.redis_service import RedisService
 
-    pass
+    from tests.test_delete_drops_dirty_volume import _executor_info
 
     _wire_delete(docker_service, monkeypatch, _host_exits(0))
     redis = RedisService.__new__(RedisService)

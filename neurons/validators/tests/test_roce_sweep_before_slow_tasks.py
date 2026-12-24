@@ -5,76 +5,25 @@ are measured then; the sweep at the end of the job measures only the pairs still
 """
 
 import asyncio
-import tempfile
 from itertools import combinations
 from uuid import uuid4
 
 import pytest
-from fixtures.rest_miner_fixtures import executor_info as _executor_info
-from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
 from core.config import settings
-import services.file_encrypt_service as file_encrypt_service
 import services.miner_service as miner_service
 from services import roce_link_probe
 from services.task.models import JobResult
+from tests.test_rented_executor_not_listed import request, rest_service  # noqa: F401
 from tests.test_roce_link_probe_rounds import roce_host
-
-pytest_plugins = ["fixtures.rest_miner_fixtures"]
+from tests.test_express_lane import _job_result
 
 # Seconds from the job start to the moment only the sweep's own budget is left.
 EARLY_SWEEP_AFTER_SECONDS = 0.2
 SLOW_TASK_SECONDS = 0.6
 FAST = [str(uuid4()) for _ in range(3)]
 SLOW = str(uuid4())
-
-
-def _job_result(executor_id: str) -> JobResult:
-    return JobResult(
-        spec={"gpu": {"count": 1}},
-        executor_info=_executor_info(executor_id),
-        score=1.0,
-        job_score=1.0,
-        job_batch_id="batch",
-        log_status="info",
-        log_text="Validation task completed",
-        gpu_model="NVIDIA H100 80GB HBM3",
-        gpu_count=1,
-    )
-
-
-@pytest.fixture
-def miner_task_result():
-    return _job_result
-
-
-@pytest.fixture
-def rest_service(rest_miner_service, monkeypatch, tmp_path):
-    # the job names a job-files directory that must exist; keep it under pytest's tmp_path
-    monkeypatch.setattr(file_encrypt_service, "JOB_FILES_ROOT", tmp_path)
-    return rest_miner_service
-
-
-async def request(service, rented_data: RentedExecutorsResponse):
-    return await service.request_job_to_miner(
-        payload=MinerJobRequestPayload(
-            job_batch_id="batch",
-            miner_hotkey="5MinerHotkeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            miner_coldkey="5ColdkeyCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
-            miner_address="192.0.2.10",
-            miner_port=8091,
-        ),
-        encrypted_files=MinerJobEnryptedFiles(
-            encrypt_key="k",
-            all_keys={},
-            tmp_directory=tempfile.mkdtemp(prefix="cycle-", dir=file_encrypt_service.JOB_FILES_ROOT),
-            machine_scrape_file_name="scrape",
-            machine_scrape_source="",
-        ),
-        rented_data=rented_data,
-        default_docker_image_digests={},
-    )
 
 
 @pytest.fixture
@@ -90,7 +39,7 @@ def early_sweep_soon(monkeypatch):
 
 
 @pytest.fixture
-def real_sweep(rest_service, monkeypatch):
+def real_sweep(rest_service, monkeypatch):  # noqa: F811
     # the shared fixture stubs the sweep out
     monkeypatch.setattr(miner_service, "measure_and_attach", roce_link_probe.measure_and_attach)
     return rest_service
@@ -148,7 +97,7 @@ def peers_in_spec(out: dict) -> dict[str, list[str]]:
 
 @pytest.mark.asyncio
 async def test_finished_hosts_are_measured_with_the_full_budget_before_a_slow_task_ends(
-    rest_service, early_sweep_soon, probes, budgets
+    rest_service, early_sweep_soon, probes, budgets  # noqa: F811
 ):
     measured_when_slow_ended: list[frozenset[str]] = []
     rest_service.miner_returns(*FAST, SLOW)
@@ -166,7 +115,7 @@ async def test_finished_hosts_are_measured_with_the_full_budget_before_a_slow_ta
 
 
 @pytest.mark.asyncio
-async def test_a_fast_cycle_runs_one_sweep_as_before(rest_service, probes, budgets):
+async def test_a_fast_cycle_runs_one_sweep_as_before(rest_service, probes, budgets):  # noqa: F811
     rest_service.miner_returns(*FAST)
     runs(rest_service, slow_is_roce=False)
 
@@ -179,7 +128,7 @@ async def test_a_fast_cycle_runs_one_sweep_as_before(rest_service, probes, budge
 
 @pytest.mark.asyncio
 async def test_an_early_sweep_that_raises_costs_nothing_and_the_end_sweep_measures(
-    rest_service, early_sweep_soon, probes, monkeypatch
+    rest_service, early_sweep_soon, probes, monkeypatch  # noqa: F811
 ):
     real = roce_link_probe.rounds_to_measure
     calls: list[int] = []
@@ -204,7 +153,7 @@ async def test_an_early_sweep_that_raises_costs_nothing_and_the_end_sweep_measur
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_during_sweep", [True, False])
 async def test_a_cancelled_job_returns_only_after_every_probe_and_task_cleaned_up(
-    rest_service, real_sweep, early_sweep_soon, monkeypatch, cancel_during_sweep
+    rest_service, real_sweep, early_sweep_soon, monkeypatch, cancel_during_sweep  # noqa: F811
 ):
     running: set[str] = set()
     probe_started = asyncio.Event()
@@ -245,7 +194,7 @@ async def test_a_cancelled_job_returns_only_after_every_probe_and_task_cleaned_u
 
 @pytest.mark.asyncio
 async def test_a_roce_host_that_ends_late_is_measured_at_the_end_and_no_pair_twice(
-    rest_service, early_sweep_soon, probes
+    rest_service, early_sweep_soon, probes  # noqa: F811
 ):
     measured_when_slow_ended: list[frozenset[str]] = []
     rest_service.miner_returns(*FAST, SLOW)

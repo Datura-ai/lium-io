@@ -1,6 +1,6 @@
 """Tests for calculate_scores in score_calculator.py, focused on the EMA verifyx download
 speed threshold. Other score_calculator paths (rental, price) are exercised
-via integration in test_score_check.py.
+via integration in test_score_check.py and test_pipeline_default_scenarios.py.
 """
 import pytest
 

@@ -2,20 +2,149 @@
 The volume's files are unlinked on the host before the stop, so the kernel drops their unwritten
 pages at the last close instead of flushing them at the unmount (Kosta85's node, 8c7d58d6-2ac4-4d77-a9b0-d86f5559782b).
 """
+
+# ruff: noqa: F811 — the docker_service fixture is imported from test_docker_service
+from __future__ import annotations
+
+import asyncio
 import json
 import os
 import shlex
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
-from services.storage_operations import REMOTE_OPERATION_DIRECTORY
+from datura.requests.miner_requests import ExecutorSSHInfo
+from payload_models.payloads import (
+    ContainerDeleted,
+    ContainerDeleteRequest,
+    FailedContainerErrorCodes,
+    FailedContainerRequest,
+    WorkloadKind,
+)
+
+import services.docker_service as docker_service_module
+from services.storage_operations import REMOTE_OPERATION_DIRECTORY, StorageVolumeBeingWiped, storage_dispatch_holds_volume
+from tests.test_storage_volume_lock import VolumeLockRedis
+from core.config import settings
+from core.docker_utils import DockerCommand
 from services.docker_service import (
+    _OWN_SSH_CONNECTION_MARGIN_SEC,
+    _VOLUME_WIPE_TIMEOUT_SEC,
     _wipe_volume_cmd,
+)
+from tests.test_docker_service import (  # noqa: F401
+    FAKE_SSH_HOST_KEY,
+    DummySSHConnectionManager,
+    _make_ssh_command_result,
+    docker_service,
+    mock_dependencies,
+    ssh_client_answering_through_run,
 )
 
 WIPE_CMD = _wipe_volume_cmd("volume_dirty", "pod_dirty")
+TERM_WAIT_CMD = DockerCommand.terminate_and_wait("pod_dirty", 30)
+
+
+def _bounded(command: str, seconds: float) -> str:
+    return f"timeout -k 5 {seconds} sh -c {shlex.quote(command)}"
+
+
+def _delete_payload(
+    local_volume: str | None = "volume_dirty",
+    workload_kind: WorkloadKind = WorkloadKind.CUSTOMER_RENTAL,
+) -> ContainerDeleteRequest:
+    return ContainerDeleteRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=workload_kind,
+        container_name="pod_dirty",
+        local_volume=local_volume,
+    )
+
+
+def _executor_info(payload: ContainerDeleteRequest) -> ExecutorSSHInfo:
+    return ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+
+def _wire_delete(docker_service, monkeypatch, ssh_answers) -> list:
+    """Returns one ordered log shared with the fake docker client, so the test sees the ssh
+    commands and the SDK calls in the order they ran. `ssh_answers` is a callable (command ->
+    result), a list consumed in order, or an exception every ssh command raises."""
+    client = docker_service.rental_docker_client_factory.client
+    order = client.container_call_order
+    answers = iter(ssh_answers) if isinstance(ssh_answers, list) else None
+
+    async def run(command, **kwargs):
+        order.append(("ssh", command))
+        if callable(ssh_answers):
+            return await ssh_answers(command)
+        if answers is None:
+            raise ssh_answers
+        return next(answers)
+
+    ssh_client = ssh_client_answering_through_run(AsyncMock(side_effect=run))
+    monkeypatch.setattr(
+        "services.docker_service.asyncssh.connect",
+        Mock(return_value=DummySSHConnectionManager(ssh_client)),
+    )
+    monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock())
+    monkeypatch.setattr(docker_service, "_prepare_known_hosts_policy", AsyncMock(return_value=None))
+    docker_service.ssh_service.decrypt_payload = Mock(return_value="private-key")
+    docker_service.redis_service.remove_rented_machine = AsyncMock()
+    lock_redis = VolumeLockRedis()
+    for call in ("add_volume_hold", "remove_volume_hold"):
+        setattr(docker_service.redis_service, call, getattr(lock_redis, call))
+    monkeypatch.setattr(settings, "POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", True)
+    return order
+
+
+def _host_answers(wipe=None, wait=None):
+    # one answer per host command, by the command's purpose; the default host wipes and the
+    # container exits inside the grace
+    async def answer(command: str):
+        if "propagated-mount" in command:
+            return wipe or _make_ssh_command_result(stdout="wiped /x\n")
+        if "docker wait" in command:
+            if isinstance(wait, BaseException):
+                raise wait
+            return wait or _make_ssh_command_result(stdout="0\n")
+        return _make_ssh_command_result()
+
+    return answer
+
+
+async def _hang_the_wipe(command: str):
+    if "propagated-mount" in command:
+        await asyncio.Event().wait()
+    return await _host_answers()(command)
+
+
+async def _delete(docker_service, payload):
+    return await docker_service.delete_container(
+        payload=payload,
+        executor_info=_executor_info(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+
+# ---------------------------------------------------------------------------
+# the command, through a real shell and a docker stub
+# ---------------------------------------------------------------------------
 
 _DOCKER_ROOT = "/var/lib/docker"
 _PLUGIN_ID = "0123456789abcdef"
@@ -222,3 +351,373 @@ def test_wipe_reports_a_failed_rm_instead_of_a_success(tmp_path):
 
     assert completed.returncode != 0
     assert "wiped" not in completed.stdout
+
+
+# ---------------------------------------------------------------------------
+# the wipe in delete_container
+# ---------------------------------------------------------------------------
+
+_TERM_WAIT_SECONDS = 30 + _OWN_SSH_CONNECTION_MARGIN_SEC
+
+
+@pytest.mark.asyncio
+async def test_delete_wipes_then_terminates_and_removes_a_container_that_exits_in_the_grace(
+    docker_service, monkeypatch
+):
+    order = _wire_delete(docker_service, monkeypatch, _host_answers())
+    payload = _delete_payload()
+
+    result = await _delete(docker_service, payload)
+
+    assert isinstance(result, ContainerDeleted)
+    assert order[:3] == [
+        ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)),
+        ("ssh", _bounded(TERM_WAIT_CMD, _TERM_WAIT_SECONDS)),
+        ("remove", payload.container_name),
+    ]
+    # the image's STOPSIGNAL, as `docker stop` sends it; SIGTERM when the image sets none
+    assert "inspect --format '{{.Config.StopSignal}}'" in TERM_WAIT_CMD
+    assert 'kill --signal "${s:-SIGTERM}"' in TERM_WAIT_CMD
+    assert "timeout 30 /usr/bin/docker wait" in TERM_WAIT_CMD
+
+
+@pytest.mark.asyncio
+async def test_delete_wipes_again_before_the_kill_when_the_tenant_ignores_sigterm(
+    docker_service, monkeypatch
+):
+    # the CRITICAL of the review: what the tenant writes after the first wipe must not be flushed
+    # at the unmount either
+    still_running = _make_ssh_command_result(exit_status=124)
+    order = _wire_delete(docker_service, monkeypatch, _host_answers(wait=still_running))
+    dial = AsyncMock(return_value={})
+    monkeypatch.setattr("services.node_host.public_host_sock", dial)
+    payload = _delete_payload()
+
+    result = await _delete(docker_service, payload)
+
+    assert isinstance(result, ContainerDeleted)
+    assert order[:4] == [
+        ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)),
+        ("ssh", _bounded(TERM_WAIT_CMD, _TERM_WAIT_SECONDS)),
+        ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)),
+        ("remove", payload.container_name),
+    ]
+    # ssh_client plus one connection per wipe and one for the wait, each dialled afresh: a pinned
+    # socket is consumed by the connection it was dialled for
+    assert dial.await_count == 4
+
+
+@pytest.mark.parametrize(
+    "wait",
+    [
+        OSError("ssh transport closed"),
+        _make_ssh_command_result(exit_status=1, stderr="docker: API error"),
+    ],
+    ids=["ssh-raised", "docker-failed"],
+)
+@pytest.mark.asyncio
+async def test_delete_wipes_again_when_the_wait_itself_fails(docker_service, monkeypatch, wait):
+    # a wait that did not answer, or a `docker wait` that failed, does not prove the container
+    # exited, so the second wipe runs (harmless on a container already gone), and the forced removal
+    # keeps its own untouched connection for the kill
+    order = _wire_delete(docker_service, monkeypatch, _host_answers(wait=wait))
+    payload = _delete_payload()
+
+    result = await _delete(docker_service, payload)
+
+    assert isinstance(result, ContainerDeleted)
+    assert order[:4] == [
+        ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)),
+        ("ssh", _bounded(TERM_WAIT_CMD, _TERM_WAIT_SECONDS)),
+        ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)),
+        ("remove", payload.container_name),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delete_stops_a_filler_as_before(docker_service, monkeypatch):
+    # a filler's delete must answer inside the backend's 30 s, which the 15 s grace and the removal
+    # already fill: no wipe, `docker stop` as today
+    order = _wire_delete(docker_service, monkeypatch, [_make_ssh_command_result()])
+    payload = _delete_payload(workload_kind=WorkloadKind.FILLER)
+
+    result = await _delete(docker_service, payload)
+
+    assert isinstance(result, ContainerDeleted)
+    assert not any("propagated-mount" in command for kind, command in order if kind == "ssh")
+    assert order[:2] == [("stop", payload.container_name), ("remove", payload.container_name)]
+
+
+@pytest.mark.parametrize(
+    "local_volume, flag", [(None, True), ("volume_dirty", False)], ids=["no-volume", "flag-off"]
+)
+@pytest.mark.asyncio
+async def test_delete_stops_as_before_without_a_volume_or_with_the_flag_off(
+    docker_service, monkeypatch, local_volume, flag
+):
+    # an unsafe volume name never reaches the wipe either: delete_container refuses it first
+    order = _wire_delete(docker_service, monkeypatch, [_make_ssh_command_result()])
+    monkeypatch.setattr(settings, "POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", flag)
+    payload = _delete_payload(local_volume=local_volume)
+
+    result = await _delete(docker_service, payload)
+
+    assert isinstance(result, ContainerDeleted)
+    assert not any("propagated-mount" in command for kind, command in order if kind == "ssh")
+    assert order[:2] == [("stop", payload.container_name), ("remove", payload.container_name)]
+
+
+@pytest.mark.parametrize(
+    "ssh_answers",
+    [
+        _host_answers(wipe=_make_ssh_command_result(exit_status=6, stdout="volume in use by x")),
+        _host_answers(wipe=_make_ssh_command_result(exit_status=124)),
+        OSError("ssh transport closed"),
+        _hang_the_wipe,
+    ],
+    ids=["shared-volume", "host-timeout", "transport-error", "hang"],
+)
+@pytest.mark.asyncio
+async def test_delete_proceeds_as_before_when_the_wipe_fails(
+    docker_service, monkeypatch, ssh_answers
+):
+    # a wipe the host did not end in time is cut at its own deadline, on its own connection, so
+    # the stop and the forced removal never wait for it or find the session taken
+    monkeypatch.setattr(docker_service_module, "_VOLUME_WIPE_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr(docker_service_module, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0.05)
+    monkeypatch.setattr(docker_service_module, "_HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS", 0.05)
+    order = _wire_delete(docker_service, monkeypatch, ssh_answers)
+    payload = _delete_payload()
+
+    result = await asyncio.wait_for(_delete(docker_service, payload), timeout=5)
+
+    assert isinstance(result, ContainerDeleted)
+    # a failed first wipe falls back to the SDK stop with its grace, not the own-connection wait
+    assert order[:3] == [
+        ("ssh", _bounded(WIPE_CMD, 0.05)),
+        ("stop", payload.container_name),
+        ("remove", payload.container_name),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_the_pods_kept_edit_containers_before_its_volume(docker_service, monkeypatch):
+    # DAH-5773 review: a kept container still references the pod's volume, so `volume rm` failed as "in use"
+    # and the renter's layer and the volume stayed on the host after the rental ended
+    async def answer(command: str):
+        if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
+            # another pod's kept container is never touched, even if a listing carried it
+            # two copies: an edit whose parked layer was unreadable kept another one next to the earlier one
+            return _make_ssh_command_result(
+                stdout="kept_unmounted_dirty_1700 idkept\nkept_unmounted_dirty_1800 idkept2\nkept_unmounted_dirtyx_1 idother\n"
+            )
+        return await _host_answers()(command)
+
+    order = _wire_delete(docker_service, monkeypatch, answer)
+    client = docker_service.rental_docker_client_factory.client
+    real_remove_volume = client.remove_volume
+
+    async def remove_volume(*, volume_name, force=False):
+        order.append(("remove_volume", volume_name))
+        return await real_remove_volume(volume_name=volume_name, force=force)
+
+    monkeypatch.setattr(client, "remove_volume", remove_volume)
+
+    result = await _delete(docker_service, _delete_payload())
+
+    assert isinstance(result, ContainerDeleted)
+    rm_kept = [i for i, (kind, command) in enumerate(order) if kind == "ssh" and "docker rm -fv" in command]
+    removed = " ".join(order[i][1] for i in rm_kept)
+    assert "idkept " in f"{removed} " and "idkept2" in removed and "idother" not in removed
+    assert max(rm_kept) < order.index(("remove_volume", "volume_dirty"))
+
+
+@pytest.mark.asyncio
+async def test_delete_answers_in_progress_until_the_kept_edit_containers_are_removed(docker_service, monkeypatch):
+    # DAH-5773 review: nothing else removes a kept container, so a failed removal must not close the pod
+    # the first ask's rm fails before and after the direct kill
+    rm_exit = iter([1, 1, 0])
+
+    async def answer(command: str):
+        if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
+            return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
+        if "docker rm -fv" in command:
+            return _make_ssh_command_result(exit_status=next(rm_exit), stderr="device or resource busy")
+        return await _host_answers()(command)
+
+    order = _wire_delete(docker_service, monkeypatch, answer)
+    client = docker_service.rental_docker_client_factory.client
+    real_remove_volume = client.remove_volume
+
+    async def remove_volume(*, volume_name, force=False):
+        order.append(("remove_volume", volume_name))
+        return await real_remove_volume(volume_name=volume_name, force=force)
+
+    monkeypatch.setattr(client, "remove_volume", remove_volume)
+    payload = _delete_payload()
+
+    first = await _delete(docker_service, payload)
+
+    assert isinstance(first, FailedContainerRequest)
+    assert first.error_code == FailedContainerErrorCodes.DeletionInProgress
+    assert ("remove_volume", "volume_dirty") not in order
+
+    retried = await _delete(docker_service, payload)
+
+    assert isinstance(retried, ContainerDeleted)
+    assert ("remove_volume", "volume_dirty") in order
+
+
+# DAH-7077: the volume lock between a storage dispatch and the wipe
+@pytest.mark.asyncio
+async def test_delete_skips_the_wipe_while_a_backup_dispatch_holds_the_volume(docker_service, monkeypatch):
+    order = _wire_delete(docker_service, monkeypatch, _host_answers())
+    lock_redis = docker_service.redis_service.add_volume_hold.__self__
+    payload = _delete_payload()
+
+    async with storage_dispatch_holds_volume(lock_redis, payload.local_volume, uuid4()):
+        result = await _delete(docker_service, payload)
+
+    assert isinstance(result, ContainerDeleted)
+    assert not any(step == ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)) for step in order)
+    # a skipped wipe keeps the SDK stop with its grace, as a failed one does
+    assert order[:2] == [("stop", payload.container_name), ("remove", payload.container_name)]
+
+
+@pytest.mark.parametrize(
+    "ssh_answers, dispatch_refused",
+    [
+        (_host_answers(), True),
+        (_host_answers(wipe=_make_ssh_command_result(exit_status=7, stdout="volume has a storage operation")), False),
+    ],
+    ids=["wiped", "wipe-skipped-on-the-node"],
+)
+@pytest.mark.asyncio
+async def test_a_wipe_that_ran_keeps_the_volume_from_any_later_backup(
+    docker_service, monkeypatch, ssh_answers, dispatch_refused
+):
+    _wire_delete(docker_service, monkeypatch, ssh_answers)
+    lock_redis = docker_service.redis_service.add_volume_hold.__self__
+    payload = _delete_payload()
+
+    await _delete(docker_service, payload)
+
+    if dispatch_refused:
+        with pytest.raises(StorageVolumeBeingWiped):
+            async with storage_dispatch_holds_volume(lock_redis, payload.local_volume, uuid4()):
+                pass
+    else:
+        async with storage_dispatch_holds_volume(lock_redis, payload.local_volume, uuid4()):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lock_release_never_fails_the_delete(docker_service, monkeypatch):
+    # Pixel's review: Redis failing on the release of a skipped wipe must leave the normal stop path
+    order = _wire_delete(
+        docker_service,
+        monkeypatch,
+        _host_answers(wipe=_make_ssh_command_result(exit_status=7, stdout="volume has a storage operation")),
+    )
+
+    async def broken_delete(*args, **kwargs):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(docker_service.redis_service, "remove_volume_hold", broken_delete)
+    payload = _delete_payload()
+
+    result = await _delete(docker_service, payload)
+
+    assert isinstance(result, ContainerDeleted)
+    assert ("remove", payload.container_name) in order
+
+
+@pytest.mark.asyncio
+async def test_delete_kills_a_kept_container_whose_exit_event_was_lost_and_removes_it(docker_service, monkeypatch):
+    # DAH-7025 review: a delete that cut off the edit's direct kill finds the parked container wedged ("did not
+    # receive an exit event"); rm -f alone fails on every re-ask, so the delete kills it directly and removes it
+    killed = []
+
+    async def answer(command: str):
+        if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
+            return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
+        if 'echo "killed pid=' in command and "idkept" in command:
+            killed.append(command)
+            return _make_ssh_command_result(stdout="killed pid=7 shim=8 init=gone\n")
+        if "docker rm -fv" in command and not killed:
+            return _make_ssh_command_result(
+                exit_status=1, stderr="tried to kill container, but did not receive an exit event"
+            )
+        return await _host_answers()(command)
+
+    _wire_delete(docker_service, monkeypatch, answer)
+
+    result = await _delete(docker_service, _delete_payload())
+
+    assert isinstance(result, ContainerDeleted)
+    assert len(killed) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_answers_in_progress_when_the_rm_after_the_direct_kill_does_not_answer(docker_service, monkeypatch):
+    # DAH-7025 review: the first rm fails, the direct kill completes, the retry rm times out: the kept container is
+    # still there, so the delete must not close the pod
+    killed = []
+
+    async def answer(command: str):
+        if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
+            return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
+        if 'echo "killed pid=' in command and "idkept" in command:
+            killed.append(command)
+            return _make_ssh_command_result(stdout="killed pid=7 shim=8 init=gone\n")
+        if "docker rm -fv" in command:
+            if killed:
+                raise TimeoutError
+            return _make_ssh_command_result(exit_status=1, stderr="did not receive an exit event")
+        return await _host_answers()(command)
+
+    _wire_delete(docker_service, monkeypatch, answer)
+
+    result = await _delete(docker_service, _delete_payload())
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.error_code == FailedContainerErrorCodes.DeletionInProgress
+    assert len(killed) == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_never_removes_a_kept_container_whose_processes_outlived_the_direct_kill(docker_service, monkeypatch):
+    # processes left after the direct kill (others=failed): an rm now would confirm a delete while they still run
+    killed, removes = [], []
+
+    async def answer(command: str):
+        if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
+            return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
+        if 'echo "killed pid=' in command and "idkept" in command:
+            killed.append(command)
+            return _make_ssh_command_result(stdout="killed pid=7 shim=8 others=failed init=gone\n")
+        if "docker rm -fv" in command and "idkept" in command:
+            removes.append(command)
+            return _make_ssh_command_result(exit_status=1, stderr="did not receive an exit event")
+        return await _host_answers()(command)
+
+    _wire_delete(docker_service, monkeypatch, answer)
+
+    result = await _delete(docker_service, _delete_payload())
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.error_code == FailedContainerErrorCodes.DeletionInProgress
+    assert len(killed) == 1 and len(removes) == 1
+
+
+@pytest.mark.asyncio
+async def test_force_remove_never_removes_a_container_whose_processes_outlived_the_direct_kill(docker_service):
+    # dockerd could not kill it, the direct kill left processes (others=failed): no second rm may confirm the delete
+    remove = AsyncMock(side_effect=[Exception("could not kill container: tried to kill container, but did not receive an exit event"), object()])
+    docker_service._force_remove_container = remove
+    ssh = Mock(run=AsyncMock(return_value=_make_ssh_command_result(stdout="killed pid=7 shim=8 others=failed init=gone\n")))
+
+    with pytest.raises(Exception, match="outlived the direct kill"):
+        await docker_service._force_remove_or_kill(Mock(), _delete_payload(), ssh, Mock())
+
+    assert remove.await_count == 1 and ssh.run.await_count == 1

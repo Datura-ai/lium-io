@@ -5,15 +5,17 @@ An unrented executor whose container provably cannot apply a GPU power cap
 the unrented rental incentive while staying active. Enforcement is always on.
 """
 
+import logging
+
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
+
 from incentive import rental_limits
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
-from services.task_service import JobResult
-
 from tests.helpers import scoring_rates
+from services.task_service import JobResult
 
 H200 = "NVIDIA H200"  # base model H200 is rental-eligible by default
 
@@ -89,6 +91,23 @@ def test_unproven_probe_is_never_flagged(spec):
     assert rental_limits.power_cap_incapable(_make_job(spec=spec)) is None
 
 
+def test_breach_emits_the_measurement_log(caplog):
+    # these fields are a dashboard contract
+    incentive = _build_incentive()
+
+    with caplog.at_level(logging.INFO):
+        incentive.calculate_executor_score(_make_job())
+
+    breach = next(
+        r.msg for r in caplog.records
+        if hasattr(r.msg, "extra") and r.msg.extra.get("reason") == "cannot_apply_gpu_power_cap"
+    )
+    assert breach.extra["container_cap_eff"] == CAPS_WITHOUT_SYS_ADMIN
+    assert breach.extra["nvidiactl_owner_uid"] == 0
+    assert breach.extra["enforced"] is True
+    assert breach.extra["pool"] == "rental_excluded"
+
+
 def test_enforced_drops_rental_eligibility():
     # Arrange — incapable container
     incentive = _build_incentive()
@@ -99,3 +118,5 @@ def test_enforced_drops_rental_eligibility():
     # Assert — excluded from the rental pool, no mining either (active but no incentive)
     assert result.eligible_for_rental_share is False
     assert result.mining_score == 0
+
+

@@ -2,90 +2,18 @@
 SplitDiskCheck lists (`specs.split_disk`: none while the host is under the free-disk floor); same pattern as the
 per-split port rule (DAH-3698)."""
 
-from unittest.mock import Mock
-
 import pytest
-from datura.requests.miner_requests import ExecutorSSHInfo
-from incentive.config import IncentiveConfig
+from incentive import rental_limits
 from incentive.miner_incentive_log import ZeroIncentiveReason
-from incentive.policy import ScoringPolicy
-from incentive.rental_price import RentalPriceIncentive
-from services.task_service import JobResult
+from incentive.split_portions import expand_split_portions
+from services.task.checks.disk_space import SplitDiskCheck
+from tests.test_disk_space_check import _split_state
+from tests.test_split_remainder_port_floor import MINER_HOTKEY, _build_incentive, _make_job, _reason_codes, _score_split
 
-from tests.helpers import scoring_rates
-
-H200 = "NVIDIA H200"  # base model H200 is rental-eligible by default
-MINER_HOTKEY = "miner-hotkey-1"
-
-
-def _make_job(
-    *,
-    available_port_count: int | None = 2,
-    gpu_count: int = 8,
-    rented_gpu_count: int | None = 4,
-    is_rented: bool = True,
-    spec: dict | None = None,
-    min_count: int = 1,
-) -> JobResult:
-    if spec is None:
-        spec = {}
-        if available_port_count is not None:
-            spec["available_port_count"] = available_port_count
-    return JobResult(
-        spec=spec,
-        executor_info=ExecutorSSHInfo(
-            uuid="exec-split-ports",
-            address="10.0.0.1",
-            port=8080,
-            ssh_username="root",
-            ssh_port=22,
-            python_path="/usr/bin/python3",
-            root_dir="/tmp",
-        ),
-        score=1.0,
-        job_score=1.0,
-        job_batch_id="batch",
-        log_status="success",
-        log_text="ok",
-        gpu_model=H200,
-        gpu_count=gpu_count,
-        is_rented=is_rented,
-        rented_gpu_count=rented_gpu_count,
-        supports_gpu_splitting=True,
-        gpu_splitting_min_count=min_count,
-        collateral_deposited=True,
-        sysbox_runtime=True,
-    )
-
-
-def _build_incentive(job: JobResult) -> RentalPriceIncentive:
-    return RentalPriceIncentive(
-        IncentiveConfig(),
-        scoring_rates({H200: 0.3}),
-        {MINER_HOTKEY: [job]},
-        {H200: job.gpu_count},
-        policy=ScoringPolicy.current(),
-    )
-
-
-def _reason_codes(job: JobResult) -> list[str]:
-    return [reason.reason for reason in job.zero_incentive_reasons]
-
-
-def _score(job: JobResult, rental_share: float = 0.1) -> RentalPriceIncentive:
-    incentive = _build_incentive(job)
-    incentive._calculate_rental_share = Mock(return_value=rental_share)
-    incentive.calculate_mining_scores()
-    return incentive
-
-
-def _score_split(ports, *, gpu_count, rented, min_count=1, spec_extra=None):
-    job = _make_job(available_port_count=ports, gpu_count=gpu_count, rented_gpu_count=rented, min_count=min_count)
-    job.spec.update(spec_extra or {})
-    incentive = _score(job)
-    return job, incentive
+from core.config import settings
 
 DISK = ZeroIncentiveReason.DISK_LIMITED_REMAINDER.value
+PORT = ZeroIncentiveReason.PORT_LIMITED_REMAINDER.value
 
 
 def _sizing(listable: int, free_splits: int = 8) -> dict:
@@ -108,3 +36,38 @@ def test_remainder_is_paid_one_split_per_split_with_disk_room(listable, paid_gpu
         assert _reason_codes(job) == [DISK]
         assert job.zero_incentive_reasons[0].context["paid_split_count"] == listable
         assert job.zero_incentive_reasons[0].context["gpu_count"] == 8 - paid_gpus
+
+
+def test_no_sizing_keeps_the_idle_pay():
+    # an unsplit node or an older validator publishes no split_disk: no change
+    job, incentive = _score_split(8, gpu_count=9, rented=1)
+
+    assert incentive.unrented_count_by_bucket.get(("H200", 1)) == 8
+    assert DISK not in _reason_codes(job)
+
+
+def test_a_gpu_both_rules_leave_unpaid_is_counted_once():
+    # 7 free ports pay 7 splits, disk room for 5: 5 paid, 3 unpaid, and the merged row keeps 9 GPUs
+    job, incentive = _score_split(7, gpu_count=9, rented=1, spec_extra=_sizing(5))
+
+    assert incentive.unrented_count_by_bucket.get(("H200", 1)) == 5
+    assert job.gpu_count == 9
+    assert _reason_codes(job) == [PORT, DISK]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_gb, listed", [(settings.MIN_FREE_DISK_GB - 1, 0), (settings.MIN_FREE_DISK_GB, 7)])
+async def test_scoring_pays_exactly_the_gpus_the_listing_offers(context_factory, free_gb, listed):
+    # 8 GPUs in 2-GPU splits, 1 rented: 7 free = 3 splits + 1 leftover GPU, all or none listed
+    ctx = context_factory(state=_split_state(free_gb, pods=(1,)), rented=True)
+    sizing = (await SplitDiskCheck().run(ctx)).updates["state"].specs["split_disk"]
+
+    job = _make_job(available_port_count=8, gpu_count=8, rented_gpu_count=1, min_count=2)
+    job.spec["split_disk"] = sizing
+    incentive = _build_incentive(job)
+    expand_split_portions(incentive.job_results)
+    _, remainder = incentive.job_results[MINER_HOTKEY]
+    limited = rental_limits.disk_limited_remainder(remainder)
+
+    assert sizing["listable_gpu_count"] == listed
+    assert remainder.gpu_count - (limited.unpaid_gpu_count if limited else 0) == sizing["listable_gpu_count"]

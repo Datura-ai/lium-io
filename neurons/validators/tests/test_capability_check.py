@@ -1,9 +1,10 @@
 import pytest
-from neurons.validators.src.services.matrix_validation_service import ValidationResult
+
 from neurons.validators.src.services.task.checks.capability import (
     CapabilityCheck,
 )
 from neurons.validators.src.services.task.messages import CapabilityMessages as Msg
+from neurons.validators.src.services.matrix_validation_service import ValidationResult
 
 from tests.helpers import build_context_config, build_services, build_state
 
@@ -128,3 +129,5 @@ async def test_capability_check(
         assert validation_service.called_with is not None
         assert validation_service.called_with["machine_spec"] == specs
         assert validation_service.called_with["executor_info"] == ctx.executor
+
+

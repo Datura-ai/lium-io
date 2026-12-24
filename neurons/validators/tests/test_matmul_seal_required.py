@@ -6,31 +6,11 @@ A sealed answer, or a probe that never answered (out of memory), is judged as be
 
 import json
 import logging
-from unittest.mock import MagicMock
 
 from services import matrix_validation_service as mvs
-
-SPECS = {"gpu": {"count": 1, "details": [{"uuid": "GPU-1", "name": "H100", "capacity": 81559}]}}
-
-
-def matmul_service(monkeypatch, *, sealed: str | None = "challenge") -> mvs.ValidationService:
-    """A ValidationService over a fake libdmcompverify: the challenge cipher is `deadbeef`."""
-    wrapper = MagicMock(name="DMCompVerifyWrapper")
-    wrapper.DMCompVerify_new.return_value = "ptr"
-    wrapper.getCipherText.return_value = "deadbeef"
-    wrapper._has_sealed = True
-    last_uuid: list[str] = []
-    wrapper.generateChallenge.side_effect = lambda ptr, seed, info, uuid: last_uuid.append(uuid)
-
-    def unseal(ptr, blob):
-        if sealed is None:
-            return ""
-        proven = last_uuid[-1] if sealed == "challenge" else sealed
-        return json.dumps({"uuid": proven, "metrics": {"tflops": 42.0}})
-
-    wrapper.unsealResult.side_effect = unseal
-    monkeypatch.setattr(mvs, "DMCompVerifyWrapper", lambda *_a, **_kw: wrapper)
-    return mvs.ValidationService()
+from services.task.checks import capability
+from services.task.checks.capability import Msg
+from tests.test_liumd_wire import SPECS, matmul_service
 
 
 def _unsealed_stdout(uuid: str) -> str:
@@ -39,6 +19,12 @@ def _unsealed_stdout(uuid: str) -> str:
         + uuid
         + "\nRESULT_JSON: "
         + json.dumps({"uuid": uuid, "metrics": {"tflops": 9999.0}})
+    )
+
+
+def _sealed_stdout(uuid: str) -> str:
+    return "RESULT_JSON: " + json.dumps(
+        {"uuid": uuid, "metrics": {"tflops": 9999.0}, "sealed": "cafe"}
     )
 
 
@@ -59,3 +45,49 @@ def test_unsealed_answer_is_logged_and_fails(monkeypatch, caplog):
     assert result.success is False
     assert result.metrics is None
     assert len(_unsealed_logs(caplog)) == 1
+
+
+def test_sealed_answer_passes_and_logs_nothing(monkeypatch, caplog):
+    validation = matmul_service(monkeypatch)
+    challenge = validation.prepare_matmul_challenge(SPECS, {}, vram_budget_mb=8192)
+
+    with caplog.at_level(logging.WARNING, logger=mvs.logger.name):
+        result = validation.evaluate_matmul_output(challenge, stdout=_sealed_stdout("ignored"))
+    challenge.close()
+
+    assert result.success is True
+    assert result.metrics == {"tflops": 42.0}
+    assert _unsealed_logs(caplog) == []
+
+
+def test_out_of_memory_probe_keeps_the_busy_gpu_waiver(monkeypatch, caplog):
+    # a probe that never allocated prints no uuid and `sealed: null`; it is not a skipped seal
+    validation = matmul_service(monkeypatch)
+    challenge = validation.prepare_matmul_challenge(SPECS, {}, vram_budget_mb=8192)
+    stdout = "UUID:  None\nRESULT_JSON: " + json.dumps(
+        {"uuid": "None", "metrics": None, "sealed": None}
+    )
+
+    with caplog.at_level(logging.WARNING, logger=mvs.logger.name):
+        result = validation.evaluate_matmul_output(
+            challenge, stdout=stdout, stderr="cudaMalloc failed: out of memory"
+        )
+    challenge.close()
+
+    assert result.success is False
+    assert result.error_message.startswith(mvs.UUID_MISMATCH_ERROR_PREFIX)
+    assert capability._probe_gave_no_answer(result) is True
+    assert capability._failure_template(result) is Msg.VERIFY_FAILED_VRAM_UNAVAILABLE
+    assert _unsealed_logs(caplog) == []
+
+
+def test_unsealed_wrong_uuid_is_still_a_mismatch(monkeypatch):
+    validation = matmul_service(monkeypatch)
+    challenge = validation.prepare_matmul_challenge(SPECS, {}, vram_budget_mb=8192)
+
+    result = validation.evaluate_matmul_output(challenge, stdout=_unsealed_stdout("forged"))
+    challenge.close()
+
+    assert result.success is False
+    assert result.error_message.startswith(mvs.UUID_MISMATCH_ERROR_PREFIX)
+    assert capability._probe_gave_no_answer(result) is False

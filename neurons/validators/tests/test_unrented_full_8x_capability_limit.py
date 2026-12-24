@@ -6,18 +6,24 @@ enabled (min_gpu_count below the full node size), or a verified TDX quote
 forfeits the unrented rental incentive while staying active. Always enforced (the flag was removed).
 """
 
+
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
-from services.task_service import JobResult
-
 from tests.helpers import scoring_rates
 
+from services.task_service import JobResult
+
 H200 = "NVIDIA H200"
+B200 = "NVIDIA B200"
+B300 = "NVIDIA B300 SXM6 AC"
+H100 = "NVIDIA H100 80GB HBM3"
 
 # a scrape carrying no NCU observation at all: a machine not re-scraped since DAH-2182 shipped
 SCRAPE_WITHOUT_NCU: dict[str, str] = {}
+
+# what prepare_host_policy returns for a verified TDX quote: os_image_hash + compose_hash
 
 
 def _build_incentive() -> RentalPriceIncentive:
@@ -77,3 +83,13 @@ def test_enforced_drops_rental_eligibility(monkeypatch):
     # Assert — excluded from the rental pool, no mining either (active but no incentive)
     assert result.eligible_for_rental_share is False
     assert result.mining_score == 0
+
+
+def test_rented_full_8x_without_capabilities_untouched(monkeypatch):
+    # The gate governs only the unrented pool: a rented machine keeps normal scoring
+    # and is never told about the missing capabilities.
+    incentive = _build_incentive()
+
+    result = incentive.calculate_executor_score(_make_job(is_rented=True))
+
+    assert "flagship_without_ncu_or_split" not in "\n".join(result.incentive_logs)
