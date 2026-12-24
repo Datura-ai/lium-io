@@ -9076,7 +9076,9 @@ class DockerService:
             except TimeoutError:
                 pass  # reported below as this step, not as a bare timeout
             if put is None or put.exit_status != 0:
-                outcome = "did not finish in time" if put is None else f"failed: {(put.stderr or '')[-500:].strip()}"
+                # 124 and 137: the host's own `timeout` ended it and printed nothing
+                timed_out = put is None or put.exit_status in (124, 137)
+                outcome = "did not finish in time" if timed_out else f"failed: {(put.stderr or '')[-500:].strip()}"
                 # with the mount's own result: its output is the diagnostic of the pod
                 await fail_step(
                     "restore_fuse_device", f"Pod had no /dev/fuse, putting it back {outcome}", setup_result

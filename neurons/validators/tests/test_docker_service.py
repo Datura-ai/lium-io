@@ -10645,9 +10645,21 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
             ["setup", "put"],
             pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
         ),
+        (
+            "fusermount3: fuse device not found",
+            124,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
+        (
+            "fusermount3: fuse device not found",
+            137,
+            ["setup", "put"],
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+        ),
         ("Password incorrect.", 0, ["setup"], pytest.raises(RuntimeError, match="incorrect")),
     ],
-    ids=["device_put_back", "host_has_none", "host_never_answers", "other_failure"],
+    ids=["device_put_back", "host_has_none", "host_never_answers", "host_ends_it", "host_kills_it", "other_failure"],
 )
 async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
     docker_service, caplog, monkeypatch, mount_error, put_exit, commands_run, raised
@@ -10666,7 +10678,7 @@ async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
             commands.append("put")
             if isinstance(put_exit, TimeoutError):
                 raise put_exit
-            return _make_ssh_command_result(exit_status=put_exit, stderr="not permitted" if put_exit else "")
+            return _make_ssh_command_result(exit_status=put_exit, stderr="not permitted" if put_exit == 1 else "")
         return _make_ssh_command_result(exit_status=0)
 
     ssh_client = AsyncMock()
