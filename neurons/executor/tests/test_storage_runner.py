@@ -519,3 +519,16 @@ def test_the_hidden_view_has_no_secret_behind_a_swapped_symlink(tmp_path: Path) 
     assert b"env-secret" in shown.stdout and b"spec-secret" in shown.stdout  # the race, unhidden
     assert done.stderr.count(b"No such file") == 2, done.stderr
     assert b"secret" not in done.stdout
+
+
+def test_backup_passes_the_exclude_patterns_to_restic(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    payload = _operation_payload()
+    payload["workspace"]["exclude_patterns"] = [".cache", ".ssh"]
+    (tmp_path / "file").write_text("x")
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), LocalWorkspace(tmp_path))
+    commands = []
+    monkeypatch.setattr(runner, "_stream", lambda command, **kwargs: commands.append(command) or (0, {"snapshot_id": SNAPSHOT_ID}))
+
+    runner._backup()
+
+    assert commands[0][-3:] == ["--exclude=.cache", "--exclude=.ssh", "."]

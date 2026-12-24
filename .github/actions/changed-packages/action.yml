@@ -9,7 +9,7 @@ description: >-
   merged PR already ran its jobs, so main re-runs only the packages it changed (DAH-5201). Any other
   event (workflow_dispatch, a push whose before-commit is unknown) has no diff and selects every package. Documentation never selects a package: *.md and .gitignore files
   wherever they sit, and the root docs/ tree, are dropped from the file list before routing
-  (isDoc; files under lium_protocol/changes/ are not documentation), so a PR that only edits neurons/validators/README.md runs no tests and tests-ok still
+  (isDoc; files under lium_protocol/changes/ are not documentation: scripts/check_version.py reads them), so a PR that only edits neurons/validators/README.md runs no tests and tests-ok still
   reports green — the tests exercise code, and none of those files is code. (A docs/ directory
   inside a package, e.g. neurons/executor/dstacktee/docs/, is not dropped: it is part of that
   package.) Of the rest, only four prefixes select
@@ -25,7 +25,7 @@ description: >-
   tests-ok) on a PR that touches none. A file under a neuron's own tests/ directory does not select
   e2e, and neither do the files the stack never builds or runs: a neuron's tests/ directory, the
   vendored liumd/ binary (the image installs and runs it, but the shadow that uses it is off in e2e),
-  dstacktee/ (CVM apps), validators/external_prober/ (the deploy-side lambda),
+  dstacktee/ (CVM apps), watchtower/, validators/external_prober/ (the deploy-side lambda),
   validators/src/preflight/ (its own image), the compose and Dockerfile.runner deployment manifests,
   the docker_build.sh / docker_publish.sh pair, .env templates and the provider-host settings
   (sysbox .deb, daemon.json, config.toml, run_jupyter.sh).
@@ -123,6 +123,7 @@ runs:
           // a change that only touches one of these cannot be exercised by the stack, so it does not select e2e
           const STACK_IRRELEVANT = [
             /^neurons\/[^/]+\/tests\//,
+            /^watchtower\//,
             /^neurons\/executor\/liumd\//,
             /^neurons\/executor\/dstacktee\//,
             /^neurons\/validators\/external_prober\//,

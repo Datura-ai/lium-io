@@ -85,13 +85,10 @@ def update_snapshot(request: pytest.FixtureRequest) -> bool:
 
 
 @pytest.fixture(autouse=True)
-def _loopback_fakes_stand_in_for_public_nodes(request):
+def _loopback_fakes_stand_in_for_public_nodes():
     """Tests run their fake nodes on loopback or on the documentation ranges (TEST-NET-1/2/3), which the validator
     refuses as a node address in production (services/node_host.py `_check_literal`). Here those stand in for a
-    public node; every other non-public address is still refused. test_node_host.py tests the real rule."""
-    if request.module.__name__.endswith("test_node_host"):
-        yield
-        return
+    public node; every other non-public address is still refused."""
     import contextlib
     import importlib
     import ipaddress
@@ -149,8 +146,7 @@ def no_registry_lookup_for_executor_build():
 @pytest.fixture(autouse=True)
 def no_rental_start_record_on_fake_hosts():
     """A customer create records each GPU's power at rental start and fails when the host cannot report
-    it; the create tests' fake hosts answer no nvidia-smi. test_gpu_power_limit.py tests the record
-    through `neurons.validators.src.services.gpu_power_limit`, a module this patch does not touch."""
+    it; the create tests' fake hosts answer no nvidia-smi."""
     async def skip_rental_start_record(*args, **kwargs) -> None:
         return None
 
@@ -170,12 +166,8 @@ def pod_ssh_answers_on_create_path(request):
 
 
 @pytest.fixture(autouse=True)
-def host_docker_answers_on_stuck_filler_removal(request):
-    """A filler rm that times out asks the host's dockerd for its version; the fake hosts answer no `docker version`.
-    test_host_docker_liveness.py covers the read itself (marker real_docker_liveness)."""
-    if request.node.get_closest_marker("real_docker_liveness"):
-        yield None
-        return
+def host_docker_answers_on_stuck_filler_removal():
+    """A filler rm that times out asks the host's dockerd for its version; the fake hosts answer no `docker version`."""
     with patch(
         "services.docker_service.DockerService._require_host_docker_answers", AsyncMock(return_value=None)
     ) as check:
@@ -223,7 +215,7 @@ def first_owner_hotkeys_read_already_done():
 
 @pytest.fixture(autouse=True)
 def no_leftover_clock_locks_on_create_path():
-    """create_container resets leftover GPU clock locks (Redis + -rgc); test_gpu_clocks.py covers that step."""
+    """create_container resets leftover GPU clock locks (Redis + -rgc)."""
     async def no_leftover_locks(*args, **kwargs) -> list[str]:
         return []
 

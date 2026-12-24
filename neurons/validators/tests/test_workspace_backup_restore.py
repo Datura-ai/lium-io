@@ -8,6 +8,8 @@ import pytest
 
 MINER_JOBS_PATH = Path(__file__).resolve().parents[1] / "src" / "miner_jobs"
 sys.path.insert(0, str(MINER_JOBS_PATH))
+import backup_storage
+import restore_storage
 import workspace_mount as workspace_mount_module
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import (
@@ -15,6 +17,9 @@ from payload_models.payloads import (
     ExternalVolumeInfo,
     RestoreContainerRequest,
 )
+from services import docker_service as docker_service_module
+from services import executor_payload, node_host
+from services import storage_dispatch as storage_module
 from services.docker_service import DockerService
 from services.storage_dispatch import StorageDispatch
 from workspace_mount import (
@@ -23,10 +28,7 @@ from workspace_mount import (
     normalize_workspace_path,
 )
 
-from services import docker_service as docker_service_module
-from services import executor_payload
-from services import node_host
-from services import storage_dispatch as storage_module
+from tests.test_storage_volume_lock import VolumeLockRedis
 
 
 def test_unreadable_image_user_fails_the_restore_instead_of_skipping_chown(monkeypatch):
@@ -359,3 +361,53 @@ async def test_restic_backup_remounts_a_listed_but_dead_gocryptfs_mount(monkeypa
         stat_stderr="stat: cannot stat '/root': Transport endpoint is not connected\n",
     )
     assert setup.await_args.kwargs["allow_init"] is False
+
+
+def test_s3_keys_never_reach_docker_run_and_aws_reads_them_then_the_stream_on_stdin(tmp_path, monkeypatch):
+    # docker keeps `-e` values in the container's config on the host, so no key may be named there at all
+    for command in (backup_storage.docker_base_command(SimpleNamespace()), restore_storage.docker_base_command(SimpleNamespace()),
+                    workspace_mount_module.aws_command("s3", "cp", "-", "s3://b/k")):
+        env_flags = [command[i + 1] for i, item in enumerate(command) if item in ("-e", "--env", "--env-file")]
+        assert not any(e.startswith(("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")) for e in env_flags), command
+    # run the entrypoint script itself with a fake aws: keys come from stdin, the rest of stdin is the upload, untouched
+    fake = tmp_path / "aws"
+    fake.write_text('#!/bin/sh\nprintf "%s|%s|%s\\n" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$*"\ncat\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    command = workspace_mount_module.aws_command("s3", "cp", "-", "s3://b/k")
+    script = command[command.index("daturaai/aws-cli") + 1:]
+    stream = b"tar-bytes\n\x00\xffmore"
+    import subprocess
+    out = subprocess.run(["sh", *script], input=workspace_mount_module.aws_credentials() + stream, capture_output=True,
+                         env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, check=True).stdout
+    assert out == f"{ACCESS_KEY}|{SECRET_KEY}|s3 cp - s3://b/k\n".encode() + stream
+
+
+@pytest.mark.asyncio
+async def test_restic_backup_with_excludes_stops_on_an_executor_that_cannot_apply_them(monkeypatch):
+    ssh_client = AsyncMock()
+    monkeypatch.setattr(node_host.asyncssh, "connect", Mock(return_value=_FakeSshContext(ssh_client)))
+    monkeypatch.setattr(storage_module, "supports_workspace_field", AsyncMock(return_value=False))
+    start = AsyncMock()
+    monkeypatch.setattr(storage_module, "start_storage_operation", start)
+    payload = _backup_payload()
+    payload.backup_engine = "restic"
+    payload.backup_log_id = "11111111-1111-4111-8111-111111111111"
+    payload.exclude_patterns = [".ssh"]
+
+    with pytest.raises(RuntimeError, match="exclude_patterns"):
+        storage = StorageDispatch(VolumeLockRedis())
+        await storage.handle_backup_container_req(_executor_info(), payload, Mock(), _docker_service_with_pinned_hosts())
+    start.assert_not_awaited()
+
+
+def test_restic_backup_spec_carries_the_exclude_patterns():
+    payload = _backup_payload()
+    payload.backup_engine = "restic"
+    payload.repository_password = "repository-password"
+    payload.exclude_patterns = [".cache", ".ssh"]
+
+    spec = StorageDispatch._restic_backup_operation_spec(payload)
+
+    assert spec["workspace"]["exclude_patterns"] == [".cache", ".ssh"]

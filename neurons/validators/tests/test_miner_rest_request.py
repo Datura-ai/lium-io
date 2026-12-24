@@ -1,6 +1,6 @@
 """DAH-6782: MinerRestClient.request sends only to a public address and never follows a redirect.
 
-Outside test_node_host.py the conftest lets loopback stand in for a public node, so the local servers here are "public";
+The conftest lets loopback stand in for a public node, so the local servers here are "public";
 0.0.0.0 and a unique-local IPv6 address stay non-public."""
 
 import aiohttp

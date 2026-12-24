@@ -119,3 +119,47 @@ def _renter_can_ssh(created, renter_priv: str) -> None:
         timeout=120, interval=3, what="ssh into the rented container",
     )
     assert rc == 0
+
+
+def _release_and_delete(services, pod_id: str, created) -> None:
+    """What the platform does after recording the pod (clear the pending flag), then the delete."""
+    from payload_models.payloads import ContainerDeleted
+
+    lib.run(services["RedisService"].remove_pending_pod(lib.MINER_HOTKEY, lib.EXECUTOR_UUID, pod_id))
+    deleted = lib.run(services["ContainerService"].handle_container(_delete_request(pod_id, created.container_name, created.volume_name)))
+    assert isinstance(deleted, ContainerDeleted), deleted
+
+
+def _container_id(name: str) -> str:
+    rc, out = lib.executor_sh(f"docker ps -aq --no-trunc --filter 'name=^/{name}$'")
+    assert rc == 0, out
+    return out.strip()
+
+
+def _create_ok(services, pod_id: str, renter_pub: str):
+    from payload_models.payloads import ContainerCreated
+
+    created = lib.run(services["ContainerService"].handle_container(_create_request(pod_id, renter_pub)))
+    assert isinstance(created, ContainerCreated), created
+    return created
+
+
+def test_a_delayed_duplicate_create_is_refused_and_leaves_the_first_pod_alone(services):
+    """The platform re-sends a create whose ContainerCreated it has not recorded yet (the pending flag is still set):
+    the duplicate is refused with RentingInProgress and the pod the first create made keeps running, same container
+    (lium-io#1889: a re-sent create must never remove or replace the live attempt's container)."""
+    from payload_models.payloads import FailedContainerErrorCodes, FailedContainerRequest
+
+    renter_priv, renter_pub = lib.ssh_keypair()
+    pod_id = str(uuid.uuid4())
+    created = _create_ok(services, pod_id, renter_pub)
+    try:
+        first_id = _container_id(created.container_name)
+        assert first_id, "the created pod is not on the host"
+        dup = lib.run(services["ContainerService"].handle_container(_create_request(pod_id, renter_pub)))
+        lib.write_artifact("rental-duplicate.json", dup.model_dump(mode="json") if hasattr(dup, "model_dump") else str(dup))
+        assert isinstance(dup, FailedContainerRequest) and dup.error_code == FailedContainerErrorCodes.RentingInProgress, dup
+        assert _container_id(created.container_name) == first_id, "the duplicate create replaced the first pod's container"
+        _renter_can_ssh(created, renter_priv)
+    finally:
+        _release_and_delete(services, pod_id, created)

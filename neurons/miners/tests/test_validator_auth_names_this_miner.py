@@ -12,9 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import bittensor
 import pytest
-from datura.requests.validator_requests import (
-    AuthenticationPayload,
-)
+from datura.requests.validator_requests import AuthenticationPayload, SimpleValidatorRequest
 from fastapi import HTTPException
 
 import dependencies.auth as auth_module
@@ -100,6 +98,39 @@ async def test_rest_headers_naming_another_miner_are_refused_403(
 
     assert refused.value.status_code == 403
     assert refused.value.detail == "Authentication names another miner"
+
+
+@pytest.mark.parametrize("stranger_signs, registered, expected", [(True, True, 401), (False, False, 403)])
+async def test_rest_headers_of_a_stranger_or_an_unregistered_validator_are_refused(
+    rest, validator_keypair, miner_keypair, other_miner_keypair, stranger_signs, registered, expected
+):
+    validator_service, _ = rest()
+    validator_service.is_valid_validator.return_value = registered
+    signer = other_miner_keypair if stranger_signs else validator_keypair
+
+    with pytest.raises(HTTPException) as refused:
+        await auth_module.verify_validator_auth_from_headers(
+            **_headers(validator_keypair, miner_keypair.ss58_address, signer=signer),
+            validator_service=validator_service,
+        )
+
+    assert refused.value.status_code == expected
+
+
+@pytest.mark.parametrize("stranger_signs, registered, expected", [(True, True, 401), (False, False, 403)])
+async def test_the_executor_list_is_refused_to_a_stranger_or_an_unregistered_validator(
+    rest, validator_keypair, other_miner_keypair, stranger_signs, registered, expected
+):
+    validator_service, _ = rest()
+    validator_service.is_valid_validator.return_value = registered
+    signer = other_miner_keypair if stranger_signs else validator_keypair
+    hotkey = validator_keypair.ss58_address
+    request = SimpleValidatorRequest(validator_hotkey=hotkey, signature=f"0x{signer.sign(hotkey).hex()}")
+
+    with pytest.raises(HTTPException) as refused:
+        await auth_module.verify_simple_validator_signature(request, validator_service)
+
+    assert refused.value.status_code == expected
 
 
 @pytest.mark.parametrize("offset", [-60, 60])
