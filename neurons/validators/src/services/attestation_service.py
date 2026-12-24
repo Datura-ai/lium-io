@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 # Minimal-G5 ratchet: executor uuid -> the host keys ("<type> <base64>", one per line) its last verified quote came
 # with. An executor in it that omits its quote is a bypass attempt (fail-closed), not a bare-metal node.
 TDX_ATTESTED_HOST_KEYS = "tdx_attested_host_keys"
+# executor uuids that attested before host keys were kept; only read
+TDX_ATTESTED_EXECUTOR_SET = "tdx_attested_executors"
 
 
 def _host_key_bodies(openssh_lines: str | None) -> set[str]:
@@ -628,13 +630,18 @@ class AttestationService:
             return
         try:
             stored = await self.redis_service.hget(TDX_ATTESTED_HOST_KEYS, str(executor.uuid))
+            # with no key kept there is nothing to check a teardown against, so that goes ahead
+            ratcheted = stored or (
+                not teardown
+                and await self.redis_service.is_elem_exists_in_set(TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid))
+            )
         except Exception as exc:
             logger.warning(_m(
                 "Failed to check the attested-executor ratchet",
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
             return
-        if not stored:
+        if not ratcheted:
             return
         attested = _host_key_bodies(stored.decode() if isinstance(stored, bytes) else stored)
         reported = _host_key_bodies(executor.ssh_host_key)

@@ -39,6 +39,7 @@ from datura.requests.validator_requests import ssh_pubkey_signing_blob  # noqa: 
 
 from core.config import settings  # noqa: E402
 from services.attestation_service import (  # noqa: E402
+    TDX_ATTESTED_EXECUTOR_SET,
     AttestationError,
     AttestationNonce,
     AttestationService,
@@ -708,22 +709,21 @@ async def test_g5_quote_less_teardown_refuses_a_host_key_other_than_the_attested
         await service.prepare_host_policy(replaced, teardown=True, check_registered_key=False)
 
 
-async def test_g5_a_node_attested_before_host_keys_were_kept_is_held_from_its_next_verified_quote(monkeypatch):
+async def test_g5_a_node_attested_before_host_keys_were_kept_is_refused_except_for_teardown(monkeypatch):
     # Arrange — only the old uuid-only record exists
     monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
     import asyncssh
 
     monkeypatch.setattr(asyncssh, "import_known_hosts", lambda value: object())
     redis = FakeRedis()
-    await redis.sadd("tdx_attested_executors", "test-executor")
+    await redis.sadd(TDX_ATTESTED_EXECUTOR_SET, "test-executor")
     service = AttestationService(redis_service=redis)
     quote_less = _make_executor(tdx_quote=None)
 
-    # Act / Assert — its pods can be stopped and deleted, as before this release
+    # Act / Assert — its pods can be stopped and deleted
     assert (await service.prepare_host_policy(quote_less, teardown=True)).known_hosts is not None
 
-    # Act / Assert — a verified quote stores its key, and an omitted one is refused from then on
-    await service._record_attested_executor(_make_executor())
+    # Act / Assert — nothing else goes ahead without a quote
     with pytest.raises(AttestationError, match="omitted its TDX quote"):
         await service.prepare_host_policy(quote_less)
 
