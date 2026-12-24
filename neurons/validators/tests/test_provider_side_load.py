@@ -527,8 +527,27 @@ async def test_the_verdict_names_the_providers_processes(context_factory):
 
 
 @pytest.mark.asyncio
+async def test_what_a_renter_runs_in_docker_inside_the_pod_is_not_the_providers_load(context_factory):
+    # docker stats saw 1.58 cores of the pod, its processes hold 6; a foreign container gets no such excuse
+    total = provider_side_load_module._ALL_PROCESSES
+    seen = await _seen_with_processes(
+        context_factory, f"\n@@@\n6.00|c1|{total}\n6.00|c1|python\n4.50|f00df00df00d|{total}\n4.50|f00df00df00d|miner\n"
+    )
+
+    assert seen["lium_container_cores"] == 6.0
+    assert seen["provider_cpu_cores"] == 4.5  # 11 host - 0.5 dockerd - 6 the pod
+    assert [process["name"] for process in seen["top_provider_processes"]] == ["miner"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "processes", ["", "\n@@@\n", "\n@@@\nawk: error\nnan||x\ninf||x\n1e999||x\n-1||x\n2.0\n|||\n"]
+    "processes",
+    [
+        "",
+        "\n@@@\n",
+        "\n@@@\nawk: error\nnan||x\ninf||x\n1e999||x\n-1||x\n2.0\n|||\n",
+        *(f"\n@@@\n{cores}|c1|{provider_side_load_module._ALL_PROCESSES}\n" for cores in ("x", "nan", "inf", "-1")),
+    ],
 )
 async def test_an_unreadable_process_section_leaves_the_verdict_alone(context_factory, processes):
     seen = await _seen_with_processes(context_factory, processes)
@@ -548,6 +567,7 @@ def test_the_second_look_command_runs_in_a_plain_shell():
     assert "awk" not in result.stderr
     assert len(before.split()) == len(after.split()) == 4
     assert all(line.count("|") >= 2 for line in processes.strip().splitlines())
+    assert f"|{provider_side_load_module._ALL_PROCESSES}" in processes
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")

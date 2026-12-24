@@ -104,8 +104,13 @@ _PROCESS_SNAPSHOT = (
     r"""c=$0; sub(/^[0-9]+ \(/, "", c); sub(/\) [^)]*$/, "", c); print $1, v[20], v[12]+v[13], c} """
     r"""END{if(last!="") print "up", last}'; }"""
 )
+# `docker stats` reads a sysbox container's own `init.scope` cgroup only, so what a renter runs in Docker
+# inside the pod is missing from it. This line carries the sum of all processes of a container. Longer
+# than the 15 characters a process can name itself with, so no process can write it.
+_ALL_PROCESSES = "all processes of the container"
 # `cores|container id|name` of the busiest processes between the two snapshots, same-named ones of one
-# container added up. `self` is the executor's own container (our cgroup), no id the host itself.
+# container added up, and one _ALL_PROCESSES line per container. `self` is the executor's own container
+# (our cgroup), no id the host itself.
 # mawk has no {64}, so the id pattern is built by doubling. Only the validator knows which rows are
 # excused, so the node sends enough of every container: the five it reports and the two docker daemons.
 # `tr` keeps it ASCII: a name cut inside a UTF-8 character would fail the decode of the whole output.
@@ -118,9 +123,10 @@ _TOP_PROCESSES = (
     r"""$1=="up"{t[++n]=$2; next} !n{old[$1 " " $2]=$3; next} """
     r"""{d=$3-old[$1 " " $2]; if(d<=0) next; g=cgroup($1); if(g=="") next; """
     r"""c=(g==own) ? "self" : match(g, id) ? substr(g, RSTART, 12) : ""; """
-    r"""name=$0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", name); used[c "|" name]+=d} """
+    r"""name=$0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", name); used[c "|" name]+=d; """
+    f'used[c "|{_ALL_PROCESSES}"]+=d}} '
     r"""END{if(t[2]>t[1]) for(k in used) printf "%.2f|%s\n", used[k]/100/(t[2]-t[1]), k}' """
-    r"""| sort -rn | awk -F'|' '++sent[$2]<=7' | head -n 1000 | LC_ALL=C tr -c '\n -~' '?'"""
+    r"""| sort -rn | awk -F'|' '++sent[$2]<=8' | head -n 1000 | LC_ALL=C tr -c '\n -~' '?'"""
 )
 # The process snapshots sit outside the host samples, so they add nothing to the bracket.
 CPU_RESAMPLE_COMMAND = (
@@ -206,6 +212,28 @@ def provider_cores_outside_lium(
     return math.floor(round(provider_cores, 3) * 10) / 10
 
 
+def with_nested_docker(rows: list[ContainerRow], section: str) -> list[ContainerRow]:
+    """The rows, a pod or filler at the sum of its processes where that is above `docker stats`."""
+    percents: dict[str, float] = {}
+    for line in section.splitlines():
+        raw_cores, _, rest = line.partition("|")
+        container_id, _, name = rest.partition("|")
+        if name != _ALL_PROCESSES:
+            continue
+        try:
+            percent = float(raw_cores) * 100
+        except ValueError:
+            continue
+        if math.isfinite(percent):
+            percents[container_id] = percent
+    return [
+        replace(row, cpu_percent=max(row.measured_cpu_percent, percents.get(row.container_id[:12], 0.0)))
+        if carries_a_rental_prefix(row.name)
+        else row
+        for row in rows
+    ]
+
+
 def top_provider_processes(
     section: str,
     rows: list[ContainerRow],
@@ -233,7 +261,7 @@ def top_provider_processes(
             continue
         if container_id == "self":
             container_id = executor_id[:12] or "executor"
-        if not separator or container_id in excused_ids or name in excused_names:
+        if not separator or container_id in excused_ids or name in (*excused_names, _ALL_PROCESSES):
             continue
         if not 0 < cores < math.inf:
             continue
@@ -600,6 +628,7 @@ def parse_second_look(
                     container_id=short_id, name=name, cpu_percent=float(raw_percent.rstrip("%"))
                 )
             )
+        stats_rows = with_nested_docker(stats_rows, "".join(processes))
     except (TypeError, ValueError, OverflowError):
         return None
     window_seconds = total_delta / (_JIFFIES_PER_SECOND * kernel_cores)
