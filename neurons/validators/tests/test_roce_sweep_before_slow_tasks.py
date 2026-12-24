@@ -151,45 +151,45 @@ async def test_an_early_sweep_that_raises_costs_nothing_and_the_end_sweep_measur
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_job_leaves_no_probe_and_no_task_running(
-    rest_service, real_sweep, early_sweep_soon, monkeypatch  # noqa: F811
+@pytest.mark.parametrize("cancel_during_sweep", [True, False])
+async def test_a_cancelled_job_returns_only_after_every_probe_and_task_cleaned_up(
+    rest_service, real_sweep, early_sweep_soon, monkeypatch, cancel_during_sweep  # noqa: F811
 ):
-    probe_started = asyncio.Event()
     running: set[str] = set()
+    probe_started = asyncio.Event()
+    slow_started = asyncio.Event()
 
-    async def measure_forever(server: JobResult, client: JobResult, key: str, log_extra: dict) -> float:
-        running.add(server.executor_info.uuid)
-        probe_started.set()
+    async def run_until_cancelled(name: str, started: asyncio.Event) -> None:
+        running.add(name)
+        started.set()
         try:
             await asyncio.sleep(60)
         finally:
-            running.discard(server.executor_info.uuid)
-        return 9.0
+            await asyncio.sleep(0.05)
+            running.discard(name)
 
-    monkeypatch.setattr(roce_link_probe, "_measure_pair", measure_forever)
-    slow_cancelled = asyncio.Event()
+    async def measure_forever(server: JobResult, client: JobResult, key: str, log_extra: dict) -> float:
+        await run_until_cancelled(f"probe-{server.executor_info.uuid}", probe_started)
+        return 9.0
 
     async def create_task(miner_info, executor_info, **_) -> JobResult:
         uuid = executor_info.uuid
         if uuid != SLOW:
             return roce_host(uuid, f"10.0.1.{FAST.index(uuid) + 1}")
-        try:
-            await asyncio.sleep(60)
-        except asyncio.CancelledError:
-            slow_cancelled.set()
-            raise
+        await run_until_cancelled(SLOW, slow_started)
         return _job_result(uuid)
 
+    monkeypatch.setattr(roce_link_probe, "_measure_pair", measure_forever)
     rest_service.task_service.create_task.side_effect = create_task
     rest_service.miner_returns(*FAST, SLOW)
     job = asyncio.create_task(request(rest_service, RentedExecutorsResponse(executors={})))
+    await asyncio.wait_for((probe_started if cancel_during_sweep else slow_started).wait(), timeout=2)
+    assert SLOW in running
 
-    await asyncio.wait_for(probe_started.wait(), timeout=2)
     job.cancel()
     await job
 
     assert running == set()
-    assert slow_cancelled.is_set()
 
 
 @pytest.mark.asyncio

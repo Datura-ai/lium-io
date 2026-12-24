@@ -25,7 +25,7 @@ import re
 import shlex
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv6Address, ip_network
@@ -462,8 +462,12 @@ async def gather_with_early_sweep(
                 finished, decrypted_private_key, {**log_extra, "sweep": "early"}, job_started_at
             )
         return await gathered
-    finally:
+    except BaseException:
         gathered.cancel()
+        # as a plain gather: the caller frees the nodes next, so every task must end its cleanup first
+        with suppress(asyncio.CancelledError):
+            await gathered
+        raise
 
 
 async def _measure_every_round(
