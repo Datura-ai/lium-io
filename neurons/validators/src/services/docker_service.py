@@ -1472,7 +1472,7 @@ async def _empty_gpu_page_pool(ssh, own_session: bool, guard_ends: float, defaul
             raise  # the caller's next commands need this connection's only session
         ssh.abort()
         failed = [repr(exc)[:300]]
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 — best-effort: logged below, the pod start goes on
         failed = [repr(exc)[:300]]
     if failed:
         logger.warning(_m("GPU_PAGE_POOL_NOT_EMPTIED", extra=get_extra_info({**default_extra, "failed": failed})))
