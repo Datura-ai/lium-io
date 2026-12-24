@@ -165,7 +165,8 @@ class PortsMeasurement(Measurement):
     verified_port_pairs: tuple[tuple[int, int], ...]
     probed_port_count: int | None
     declared_port_count: int | None
-    sysbox_runtime: bool
+    # only a pass with Sysbox is saved; a miss an older build left in Redis fails to read back, so the check runs live
+    sysbox_runtime: Literal[True]
 
     @classmethod
     def of_clean_pass(cls, state: ContextState, held_pairs: list[tuple[int, int]]) -> PortsMeasurement | None:
@@ -186,7 +187,7 @@ class PortsMeasurement(Measurement):
             tuple(state.verified_port_pairs + held_pairs),
             state.probed_port_count,
             state.declared_port_count,
-            state.sysbox_runtime,
+            True,
         )
 
 

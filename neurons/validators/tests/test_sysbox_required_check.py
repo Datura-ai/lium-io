@@ -507,8 +507,11 @@ UNFINISHED_PULL_STDERR = (
 
 
 @pytest.mark.asyncio
-async def test_unfinished_image_download_gets_its_own_code_and_the_pull_command(context_factory):
-    ctx = context_factory(state=build_state(sysbox_runtime=False, dind_probe_error=_cause(UNFINISHED_PULL_STDERR)))
+@pytest.mark.parametrize("specs", [{}, {"sysbox_runtime_scrape_error": "Test command timed out."}])
+async def test_unfinished_image_download_gets_its_own_code_and_the_pull_command(context_factory, specs):
+    ctx = context_factory(
+        state=build_state(specs=specs, sysbox_runtime=False, dind_probe_error=_cause(UNFINISHED_PULL_STDERR))
+    )
 
     result = await SysboxRequiredCheck().run(ctx)
 
@@ -516,6 +519,24 @@ async def test_unfinished_image_download_gets_its_own_code_and_the_pull_command(
     assert result.event.reason_code == "DIND_IMAGE_PULL_UNFINISHED"
     assert "`docker pull daturaai/dind:0.0.3`" in result.event.remediation
     assert "Install the sysbox runtime" not in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_a_sysbox_failure_the_node_measured_itself_comes_before_the_unfinished_download(context_factory):
+    scrape_error = "Sysbox runtime does not support GPU access. unknown or invalid runtime name: sysbox-runc"
+    ctx = context_factory(
+        state=build_state(
+            specs={"sysbox_runtime_scrape_error": scrape_error},
+            sysbox_runtime=False,
+            dind_probe_error=_cause(UNFINISHED_PULL_STDERR),
+        )
+    )
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.event.reason_code == "SYSBOX_REQUIRED_MISSING"
+    assert scrape_error in result.event.remediation
+    assert "docker pull" not in result.event.remediation
 
 
 @pytest.mark.parametrize(

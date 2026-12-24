@@ -16,6 +16,7 @@ from ..messages import MessageTemplate, render_message
 from ..messages import SysboxRequiredMessages as Msg
 from ..models import ValidationEvent
 from ..pipeline import CheckResult, Context
+from .port_connectivity import SYSBOX_TEST_TIMED_OUT
 from .rental_owner import rental_of_this_node
 
 # DAH-3634: probe causes that get their own reason code instead of SYSBOX_REQUIRED_MISSING, keyed
@@ -126,6 +127,13 @@ class SysboxRequiredCheck:
         if scrape_error:
             what["sysbox_scrape_error"] = scrape_error
         cause = ctx.state.dind_probe_error
+        if (
+            cause is not None
+            and cause.code == DIND_IMAGE_PULL_UNFINISHED
+            and scrape_error
+            and scrape_error != SYSBOX_TEST_TIMED_OUT
+        ):
+            cause = None  # the node's own test did measure Sysbox, so its error is what the provider must fix
         template = Msg.SYSBOX_MISSING
         nvidia_template = _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE.get(cause.code) if cause else None
         # the node's own GPU test can be refused by the same hook: one matcher reads both errors
