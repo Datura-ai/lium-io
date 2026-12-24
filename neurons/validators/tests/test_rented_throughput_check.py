@@ -1651,3 +1651,79 @@ async def test_only_a_reading_this_check_judges_goes_into_the_fleet_window(answe
         await RentedThroughputCheck()._measure_and_judge(ctx)
         mine = [m for ms in fleet.fleet.values() for _, m in ms if json.loads(m)[0] == ctx.miner_hotkey]
         assert bool(mine) is recorded
+
+
+async def sent_mbps(ctx) -> float | None:
+    return await download_module.slow_download_mbps(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid)
+
+
+# DAH-7387: the node's last slow container download, for the listing
+async def test_an_unusable_reading_keeps_the_last_slow_download_and_a_fast_one_clears_it():
+    with flags() as clock, patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, runner = make_ctx(SLOW_NET, BUSY_NET, snaps() + disk(), GOOD)  # third: nothing fetched
+        for sent in (0.5, 0.5, 0.5, None):
+            await RentedThroughputCheck().run(ctx)
+            assert await sent_mbps(ctx) == sent
+            clock.now += 4 * 3600
+    assert len(runner.commands) == 4
+
+
+@pytest.mark.parametrize(
+    "answer, pods, sent",
+    [
+        (SLOW_NET, 1, 0.5),
+        (SLOW_NET, 2, None),  # the second pod's counters are not readable, so its traffic is unknown
+        (snaps(during_rx=40_000_000) + disk() + SLOW, 1, None),
+        (snaps(rx_bytes=2_000_000) + disk() + SLOW, 1, None),  # 8 Mbps before the probe
+        (NO_COUNTERS, 1, None),
+    ],
+    ids=["quiet", "second_pod_unreadable", "pod_traffic", "host_traffic", "no_host_counters"],
+)
+async def test_a_slow_rented_reading_counts_only_when_nothing_else_used_the_link(answer, pods, sent):
+    data = rented()
+    data.executors[EXECUTOR.uuid].pods += [
+        RentedPod(pod_id=f"p{i}", container_name=f"pod_p{i}") for i in range(2, pods + 1)
+    ]
+    with flags(), patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, runner = make_ctx(answer, rented_data=data)
+        await RentedThroughputCheck().run(ctx)
+        assert runner.commands and await sent_mbps(ctx) == sent
+
+
+async def test_a_download_too_slow_to_round_up_is_not_sent_as_zero():
+    with patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, _ = make_ctx()
+        key = download_module._download_key(ctx.miner_hotkey, ctx.executor.uuid)
+        download_module._UNSAVED_DOWNLOADS[key] = (0.02, 60.0)
+        assert await sent_mbps(ctx) == 0.1
+
+
+async def test_a_fast_reading_beside_traffic_clears_the_slow_download():
+    with flags() as clock, patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, _ = make_ctx(SLOW_NET, snaps(rx_bytes=100_000_000) + disk() + FAST)
+        await RentedThroughputCheck().run(ctx)
+        assert await sent_mbps(ctx) == 0.5
+        clock.now += 4 * 3600
+        await RentedThroughputCheck().run(ctx)
+        assert await sent_mbps(ctx) is None
+
+
+async def test_a_download_redis_refuses_to_save_is_sent_and_saved_later():
+    class ReadOnlyRedis(FakeRedis):
+        refuses = True
+
+        async def set(self, key, value, ex=None):
+            if self.refuses:
+                raise ConnectionError("READONLY")
+            await super().set(key, value, ex=ex)
+
+    with flags(), patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True), patch.dict(module._UNSAVED, clear=True):
+        redis = ReadOnlyRedis()
+        ctx, _ = make_ctx(SLOW_NET, redis=redis)
+        key = f"container_download:{ctx.miner_hotkey}:{EXECUTOR.uuid}"
+        redis.store[key] = "[12.0, 11.0]"
+        await RentedThroughputCheck().run(ctx)
+        assert [await sent_mbps(ctx), await sent_mbps(ctx)] == [0.5, 0.5]
+        redis.refuses = False
+        assert await sent_mbps(ctx) == 0.5
+        assert not download_module._UNSAVED_DOWNLOADS and json.loads(redis.store[key])[0] < 1

@@ -41,6 +41,7 @@ from .container_download_speed import (
     parse_download_speed,
     parse_path,
     path_seconds,
+    record_download,
 )
 from .rented_gpu_drop import POD_STATUS_RUNNING
 from .task_time import task_seconds_left
@@ -699,6 +700,15 @@ class RentedThroughputCheck:
         # a bridge fallback (rentals network not inspectable) did not measure the renter's path
         off_rentals = not endpoints or any(r.network != RENTAL_NETWORK_NAME for r in endpoints)
         net_unsure = net_busy or net_mbps is None or off_rentals
+        # DAH-7387: quiet = nothing else is known to have used the link, so a slow download is the link's own speed
+        record_download(
+            ctx,
+            [r for r in endpoints if r.network == RENTAL_NETWORK_NAME],
+            link_quiet=not (net_unsure or net_incomplete)
+            and net_mbps < DURING_NET_MBPS
+            and during_net is not None
+            and during_net < DURING_NET_MBPS,
+        )
 
         def net_load(during: tuple[Any, Any]) -> bool:
             return during[0] is not None and during[0] >= DURING_NET_MBPS

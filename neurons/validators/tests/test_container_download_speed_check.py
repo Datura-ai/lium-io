@@ -20,6 +20,7 @@ from services.task.checks.container_download_speed import (
     parse_download_speed,
 )
 from services.task.messages import ContainerDownloadSpeedMessages as Msg
+from services.task.result_handler import ResultHandler
 from services.task.runner import SSHCommandResult
 from tests.helpers import build_services, build_state, default_executor, make_context
 
@@ -878,3 +879,23 @@ async def test_the_fleet_control_counts_each_other_node_once_by_its_latest_readi
         ctx, _, _ = make_ctx(PYPI_ONLY_SLOW, redis=fleet)
         res = await ContainerDownloadSpeedCheck().run(ctx)
         assert res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+async def test_a_cycle_this_check_ends_still_sends_the_slow_download():
+    # DAH-7387: published where the cycle's specs leave, so the listing keeps the reading of a node this check fails
+    with flags() as clock, patch.dict(module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, _, _ = make_ctx(SLOW, SLOW)
+        check = ContainerDownloadSpeedCheck()
+        await check.run(ctx)
+        clock.now += 31 * 60
+        ended = await check.run(ctx)
+        result = await ResultHandler(ctx.services.redis, dry_run=True).handle_result(
+            context=ctx,
+            miner_info=SimpleNamespace(miner_hotkey=ctx.miner_hotkey, job_batch_id="b"),
+            executor_info=ctx.executor,
+            verified_job_info={},
+            log_text="x",
+            success=False,
+            validation_event=ended.event,
+        )
+    assert ended.passed is False and result.spec["container_download_mbps"] == 0.5
