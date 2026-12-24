@@ -1690,6 +1690,14 @@ async def test_a_slow_rented_reading_counts_only_when_nothing_else_used_the_link
         assert runner.commands and await sent_mbps(ctx) == sent
 
 
+async def test_a_download_too_slow_to_round_up_is_not_sent_as_zero():
+    with patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, _ = make_ctx()
+        key = download_module._download_key(ctx.miner_hotkey, ctx.executor.uuid)
+        download_module._UNSAVED_DOWNLOADS[key] = (0.02, 60.0)
+        assert await sent_mbps(ctx) == 0.1
+
+
 async def test_a_fast_reading_beside_traffic_clears_the_slow_download():
     with flags() as clock, patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
         ctx, _ = make_ctx(SLOW_NET, snaps(rx_bytes=100_000_000) + disk() + FAST)

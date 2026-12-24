@@ -428,7 +428,7 @@ async def slow_download_mbps(redis: Any, miner_hotkey: str, executor_uuid: str) 
         )
     if last is None or last[1] < SLOW_DOWNLOAD_SECONDS:
         return None
-    return round(last[0], 1)
+    return max(round(last[0], 1), 0.1)  # the backend reads 0 as unknown
 
 
 @dataclass
