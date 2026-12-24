@@ -625,6 +625,21 @@ class AttestationService:
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
 
+    async def _reports_other_host_key(self, executor: ExecutorSSHInfo) -> bool:
+        """Whether a host key is kept for this executor and it now reports one that is not kept."""
+        if self.redis_service is None:
+            return False
+        try:
+            stored = await self.redis_service.hget(TDX_ATTESTED_HOST_KEYS, str(executor.uuid))
+        except Exception as exc:
+            logger.warning(_m(
+                "Failed to read the attested host key",
+                extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
+            ))
+            return False
+        attested = _host_key_bodies(stored.decode() if isinstance(stored, bytes) else stored)
+        return bool(attested) and not _host_key_bodies(executor.ssh_host_key) <= attested
+
     async def _reject_omitted_quote_if_ratcheted(self, executor: ExecutorSSHInfo, teardown: bool = False) -> None:
         """Minimal-G5 fail-closed: a previously attested executor cannot silently
         drop its quote to skip verification (host-key-only bypass)."""
@@ -757,7 +772,9 @@ class AttestationService:
         attestation_digest, tee_type = None, None
         gpu_attestation_passed: bool | None = None
         if should_verify:
-            attestation_digest, tee_type = await self._verify_tdx(executor, nonce=nonce, enforce_tcb=not teardown)
+            # a teardown goes ahead on any TCB status, but only on the host key kept from a full verification
+            enforce_tcb = not teardown or await self._reports_other_host_key(executor)
+            attestation_digest, tee_type = await self._verify_tdx(executor, nonce=nonce, enforce_tcb=enforce_tcb)
             await self._record_attested_executor(executor, teardown=teardown)
 
             # only beside a verified TDX digest, so a GPU verdict never stands in for a missing one

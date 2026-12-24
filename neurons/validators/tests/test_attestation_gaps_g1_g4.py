@@ -752,6 +752,29 @@ async def test_g5_the_host_key_is_kept_from_a_full_verification_only(service, mo
     assert await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") == kept
 
 
+async def test_g5_a_teardown_skips_the_tcb_status_only_on_the_kept_host_key(service, monkeypatch):
+    # Arrange — a quote that verifies, with a TCB status that is not allowed
+    async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
+        if enforce_tcb:
+            raise AttestationError("TCB enforcement failed")
+        return "digest", "dstack/tdx"
+
+    monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
+    service.redis_service = FakeRedis()
+
+    # Act / Assert — no key kept yet
+    assert (await service.prepare_host_policy(_make_executor(), teardown=True)).known_hosts is not None
+
+    # Act / Assert — the kept key
+    await service._record_attested_executor(_make_executor())
+    assert (await service.prepare_host_policy(_make_executor(), teardown=True)).known_hosts is not None
+
+    # Act / Assert — another key
+    other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+    with pytest.raises(AttestationError, match="TCB enforcement failed"):
+        await service.prepare_host_policy(_make_executor(ssh_host_key=other), teardown=True, check_registered_key=False)
+
+
 async def test_g5_ratcheted_executor_without_a_host_key_fails_closed_even_on_teardown(monkeypatch):
     # Arrange
     monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
