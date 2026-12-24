@@ -6456,18 +6456,31 @@ class DockerService:
         logger.info(f"executor {executor_id}: skipping {len(available_ports) - len(free)} ports a port check holds")
         return free
 
+    async def _closed_pods_holding_ports(self, executor_id: str, pod_id: str, offered: set[int]) -> set[str]:
+        """The other pods that claim an offered port although their rental is closed: a rent that ends a Spot pod sends
+        no delete for it, and this create removes its container before `docker run`. Called before the executor lock:
+        the backend takes 2 s to answer at p99."""
+        try:
+            claims = await self.redis_service.pending_pod_port_claims(executor_id)
+        except Exception:
+            return set()  # the read under the lock logs it
+        names = sorted({f"{POD_CONTAINER_PREFIX}{pod}" for port, pod in claims if pod not in ("", pod_id) and port in offered})
+        closed = await self._pods_with_closed_rental(names, {"executor_uuid": executor_id})
+        return {name.removeprefix(POD_CONTAINER_PREFIX) for name in closed}
+
     async def _skip_sibling_pending_ports(
-        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict
+        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict, closed_pods: set[str]
     ) -> dict:
         """The backend's free ports less those this validator gave another pod's create on the node that has not ended.
         The backend lists a pod's ports as busy only once its create reports, so two creates on one node read the same
         offer; SSH takes the highest free port and the rest the lowest, so both would get the same host ports. Not
         skipped when too few are left: those ports are held, and using them fails the bind."""
         try:
-            pending = await self.redis_service.pending_pod_ports(executor_id, exclude_pod=pod_id)
+            claims = await self.redis_service.pending_pod_port_claims(executor_id)
         except Exception as e:
             logger.warning(f"pending pod ports unknown for executor {executor_id}: {str(e)[:100]}")
             return available_ports
+        pending = {port for port, pod in claims if pod != pod_id and pod not in closed_pods}
         own = {mapping["external_port"] for mapping in pod_mapping.values()}
         free = {port: mapping for port, mapping in available_ports.items() if port not in pending or port in own}
         if len(free) < len(available_ports):
@@ -6498,6 +6511,8 @@ class DockerService:
     ) -> tuple[list[tuple[int, int, int]], tuple[int, int] | None]:
         UUID(executor_id)  # validates the id format, raises ValueError otherwise
 
+        offered = {port.external_port for port in available_ports_raw or []}
+        closed_pods = await self._closed_pods_holding_ports(executor_id, str(pod_id), offered)
         try:
             # Use distributed lock to prevent race conditions when allocating ports
             async with self.redis_service.acquire_executor_lock(executor_id):
@@ -6517,7 +6532,7 @@ class DockerService:
                 # them fails to bind it ("port is already allocated"). The backend's list does not know them.
                 available_ports = await self._skip_probe_held_ports(executor_id, available_ports, required_port_count)
                 available_ports = await self._skip_sibling_pending_ports(
-                    executor_id, str(pod_id), available_ports, pod_mapping
+                    executor_id, str(pod_id), available_ports, pod_mapping, closed_pods
                 )
                 if not pod_mapping and len(available_ports) < required_port_count:
                     logger.warning(

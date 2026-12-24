@@ -14682,7 +14682,7 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
     store.redis = FakeRedis()
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
-    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20008)]
 
     first_id = uuid4()
@@ -14718,6 +14718,75 @@ async def test_two_creates_on_one_node_from_the_same_offer_never_share_a_host_po
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ended", [True, False])
+async def test_a_create_gets_the_ports_of_a_pod_whose_rental_is_closed(
+    docker_service, test_executor_id, test_miner_hotkey, ended
+):
+    """Prod 22 Dec 2026: a rent ended a Spot pod created 86 s earlier; the Spot pod's claim on all 10 ports still
+    stood, so the rent failed with "No port mappings found" and both renters lost the node."""
+    from fakeredis.aioredis import FakeRedis
+
+    from services.redis_service import RedisService
+
+    store = RedisService.__new__(RedisService)
+    store.redis = FakeRedis()
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
+    lock = docker_service.redis_service.acquire_executor_lock.return_value
+
+    async def rental_active(pod_id):
+        # the backend can take seconds, and another create waits 10 s for the lock
+        assert lock.__aenter__.await_count == lock.__aexit__.await_count
+        return SimpleNamespace(allows_container_cleanup=lambda: ended)
+
+    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=AsyncMock(side_effect=rental_active))
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20010)]
+    spot_id = uuid4()
+
+    spot, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, spot_id, None, 20, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+    secure, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, 20, available_ports_raw=list(offer), pod_mapping_raw=[]
+    )
+
+    assert len(spot) == 10
+    assert len(secure) == (10 if ended else 0)
+    docker_service.backend_client.get_pod_rental_active.assert_awaited_once_with(str(spot_id))
+
+
+@pytest.mark.asyncio
+async def test_a_slow_rental_answer_keeps_only_its_own_pods_ports(
+    docker_service, test_executor_id, test_miner_hotkey, monkeypatch
+):
+    """Review of #2918: one answer past the deadline must not discard the rental already confirmed closed."""
+    from services import docker_service as ds_module
+
+    monkeypatch.setattr(ds_module, "_POD_RENTAL_ACTIVE_TIMEOUT_SECONDS", 0.05)
+    closed_id, slow_id = str(uuid4()), str(uuid4())
+
+    async def rental_active(pod_id):
+        if pod_id == slow_id:
+            await asyncio.sleep(30)
+        return SimpleNamespace(allows_container_cleanup=lambda: True)
+
+    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=rental_active)
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = AsyncMock()
+    docker_service.redis_service.pending_pod_port_claims = AsyncMock(
+        return_value=[(20000, closed_id), (20001, slow_id)]
+    )
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20003)]
+
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, 1, True, available_ports_raw=offer, pod_mapping_raw=[]
+    )
+
+    assert {mapping[2] for mapping in result} == {20000, 20002}
+
+
+@pytest.mark.asyncio
 async def test_a_reboot_keeps_its_own_pending_ports(docker_service, test_executor_id, test_miner_hotkey):
     from fakeredis.aioredis import FakeRedis
 
@@ -14727,7 +14796,7 @@ async def test_a_reboot_keeps_its_own_pending_ports(docker_service, test_executo
     store.redis = FakeRedis()
     docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
     docker_service.redis_service.record_pending_pod_ports = store.record_pending_pod_ports
-    docker_service.redis_service.pending_pod_ports = store.pending_pod_ports
+    docker_service.redis_service.pending_pod_port_claims = store.pending_pod_port_claims
     pod_id = uuid4()
     offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20004)]
 

@@ -1135,12 +1135,15 @@ class RedisService:
         await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
         await self.redis.expire(key, ttl_seconds)
 
-    async def pending_pod_ports(self, executor_id: str, exclude_pod: str = "") -> set[int]:
+    async def pending_pod_ports(self, executor_id: str) -> set[int]:
+        return {port for port, _ in await self.pending_pod_port_claims(executor_id)}
+
+    async def pending_pod_port_claims(self, executor_id: str) -> list[tuple[int, str]]:
+        """(port, pod id) of every claim that has not expired."""
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         now = time.time()
         await self.redis.zremrangebyscore(key, "-inf", now)
-        members = map(_parse_pending_port_member, await self.redis.zrangebyscore(key, now, "+inf"))
-        return {port for port, pod in members if not (exclude_pod and pod == exclude_pod)}
+        return [_parse_pending_port_member(m) for m in await self.redis.zrangebyscore(key, now, "+inf")]
 
     async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
         """Release ports from a failed create."""
