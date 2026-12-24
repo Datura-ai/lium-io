@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import requests
 from docker.errors import APIError, NotFound
 from services.node_host import node_owner
 from services.rental_docker_sdk import (
@@ -23,6 +24,7 @@ from services.rental_docker_sdk import (
     RentalDockerOperationError,
     RentalDockerSdkClient,
     RentalDockerSdkClientFactory,
+    RentalDockerStartTimedOut,
     RentalDockerTransportNotReopened,
     is_rental_docker_transport_drop,
 )
@@ -126,6 +128,40 @@ def _run_spec(name: str = "pod_test") -> ContainerRunSpec:
 # ---------------------------------------------------------------------------
 # the class: which errors are a dropped transport
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# a start with its own time limit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_used_up_its_time_is_not_tried_again():
+    adapter = _FakeAdapter(reopen_error=OSError("no route to host"))
+    api = _FakeApiClient(adapter=adapter)
+    api.start_errors = [requests.exceptions.ReadTimeout("Read timed out. (read timeout=1800)")]
+
+    with pytest.raises(RentalDockerStartTimedOut):
+        await _client(api).start(container_name="pod_test", timeout=1800)
+    assert (api.calls, adapter.reopen_calls) == (["start"], 0)
+
+    # a dropped connection still gets its one retry
+    api = _FakeApiClient(adapter=_FakeAdapter())
+    api.start_errors = [EOFError()]
+    await _client(api).start(container_name="pod_test", timeout=1800)
+    assert (api.calls, api._custom_adapter.reopen_calls) == (["start", "start"], 1)
+
+
+@pytest.mark.asyncio
+async def test_a_start_with_a_long_limit_holds_no_thread_of_the_shared_pool():
+    api = _FakeApiClient()
+    threads = []
+    api.start = lambda name: threads.append(threading.current_thread().name)
+
+    await _client(api).start(container_name="pod_test", timeout=1800)
+    await _client(api).start(container_name="pod_test")
+
+    assert [name.rsplit("_", 1)[0] for name in threads] == ["docker-kept-layer", "docker-sdk"]
 
 
 # ---------------------------------------------------------------------------
