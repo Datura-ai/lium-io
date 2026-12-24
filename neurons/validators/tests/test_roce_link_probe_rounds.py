@@ -1,6 +1,7 @@
 import asyncio
 import time
 from itertools import combinations
+from types import SimpleNamespace
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -131,6 +132,39 @@ async def test_no_more_pairs_run_at_once_than_the_limit(monkeypatch):
 
     assert most_pairs_at_once == 3
     assert all(len(host.spec["roce_link_measurements"]) == 11 for host in hosts[:12])
+
+
+@pytest.mark.parametrize(
+    ("server_arch", "client_arch"),
+    [("aarch64", "aarch64"), ("x86_64", "x86_64"), (None, None), ("aarch64", "x86_64"), ("x86_64", "aarch64")],
+)
+def test_each_side_runs_the_probe_built_for_its_cpu(monkeypatch, server_arch, client_arch):
+    # prod 21-23 Dec 2026: all 785 runs on GB10 failed with "no matching manifest for linux/arm64/v8"
+    server, client = roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2")
+    server.spec["machine_arch"], client.spec["machine_arch"] = server_arch, client_arch
+    commands: list[str] = []
+
+    class RecordingSSH:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def run(self, command, check, timeout):
+            commands.append(command)
+            return SimpleNamespace(stdout="", stderr="", exit_status=0)
+
+    monkeypatch.setattr(roce_link_probe, "_connected", lambda info, pkey: RecordingSSH())
+    monkeypatch.setattr(roce_link_probe.asyncssh, "import_private_key", lambda key: None)
+
+    asyncio.run(roce_link_probe._measure_pair(server, client, "key", {}))
+
+    runs = [command for command in commands if "docker run" in command]
+    assert len(runs) == 2
+    for command, arch in zip(runs, (server_arch, client_arch)):
+        tag = "0.0.2-arm64" if arch == "aarch64" else "0.0.1"
+        assert f" daturaai/lium-rdma-probe:{tag} " in command
 
 
 def test_a_pair_both_hosts_already_carry_is_not_measured_again():
