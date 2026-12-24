@@ -463,6 +463,7 @@ class VerifyXCheck:
             updated_state = replace(ctx.state, specs=updated_specs)
 
             gate = download_gate(ema_download, prev_ema, first_pass=ctx.config.first_pass)
+            _log_partial_download(ctx, verifyx_network, prev_ema, gate)
             if gate == "unseeded":
                 # A malformed download reading on a never-measured host: there is no EMA to keep
                 # and none to gate on. The event says why; the next sample seeds it.
@@ -650,6 +651,34 @@ def download_gate(
     if first_pass and never_measured:
         return "deferred"
     return "too_slow"
+
+
+def _log_partial_download(ctx: Context, network: dict, prev_ema: NetworkEMA | None, gate: str) -> None:
+    """DAH-8879: the partial reading beside the ones in use. A log line only: nothing reads it back."""
+    partial = network.get("partial_download_speed")
+    if not _is_speed_reading(partial):
+        return
+    package = network.get("package_download_speed")
+    reading = max(partial, package) if _is_positive_number(package) else partial
+    prev = prev_ema.ema_verifyx_download_speed if prev_ema else None
+    logger.info(
+        _m(
+            "VerifyX partial download",
+            extra=get_extra_info(
+                {
+                    **ctx.default_extra,
+                    "partial_mbps": partial,
+                    "full_mbps": network.get("capacity_download_speed"),
+                    "package_mbps": package,
+                    "previous_ema_mbps": prev,
+                    "result": gate,
+                    "result_with_partial": download_gate(
+                        compute_ema(prev, reading), prev_ema, first_pass=ctx.config.first_pass
+                    ),
+                }
+            ),
+        )
+    )
 
 
 def upload_too_slow(

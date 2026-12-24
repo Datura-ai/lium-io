@@ -1249,6 +1249,9 @@ def _perform_verification_checks(payload: dict, *, record_tally: bool = True) ->
     network_stats, network_errors = _verify_network_test(
         challenge_data, response_data, record_tally=record_tally
     )
+    speedtest = response_data["network_execution"].get("speedtest") or {}
+    if "partial_download_mbps" in speedtest:
+        network_stats["partial_download_speed"] = speedtest["partial_download_mbps"]
     memory_stats, memory_errors = _verify_memory_test(challenge_data, response_data)
     storage_stats, storage_errors = _verify_storage_test(challenge_data, response_data)
     all_errors = network_errors + memory_errors + storage_errors
