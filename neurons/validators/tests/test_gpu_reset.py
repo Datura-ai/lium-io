@@ -1056,6 +1056,7 @@ def test_the_host_holder_scan_exits_3_when_a_live_holders_cgroup_cannot_be_read(
 def test_the_host_holder_scan_exits_3_when_an_open_file_cannot_be_read(tmp_path):
     done = _run_holder_units_scan(tmp_path, {4242: (f"0::/system.slice/{AGENT}", "195:0"), 4250: ("0::/", "denied")})
     assert done.returncode == 3
+    assert "Permission denied" in done.stderr  # the validator logs why nothing was reset
 
 
 def test_the_host_holder_scan_names_a_holder_in_a_user_session(tmp_path):

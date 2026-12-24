@@ -534,7 +534,7 @@ def test_check_asks_for_the_disk_limit_where_rentals_get_none(tmp_path, seed):
     )
     assert rc == 1 and fix == 1
     assert "FIX  Docker here cannot limit a container's disk" in out
-    assert "sudo lium gpu-splitting setup --device" in out
+    assert 'sudo "$HOME/.local/bin/lium" gpu-splitting setup --device' in out
     assert not [call for call in _docker_calls(tmp_path) if call.startswith(("volume ", "plugin "))]
 
 

@@ -89,6 +89,11 @@ FILLER_IMAGE_REPOSITORY_PREFIX = "filler_image_repository:"
 EDIT_PARKED_CONTAINER_PREFIX = "edit_parked_container:"
 EDIT_PARKED_CONTAINER_TTL_SECONDS = 30 * 60
 EDIT_PARKED_CONTAINER_AFTER_EDIT_SECONDS = 5 * 60
+# executor uuid:pod id -> this validator began a kept-layer recreate of the pod there (DAH-8672). Only with it does a
+# journal found on the node mean that our own recreate stopped the pod. Deleted when that recreate or the
+# node check ends it; else it expires
+KEPT_LAYER_SWAP_PREFIX = "kept_layer_swap:"
+KEPT_LAYER_SWAP_TTL_SECONDS = 7 * 24 * 3600
 # pod id -> set by the rented-pod recovery when it stops a pod or before it renames one back, cleared
 # once the pod is started again (no expiry: it is the only evidence the stop was ours): a stopped
 # pod_<id> it marked is its own to start next cycle, even when the rename's reply and its cleanup
@@ -1222,12 +1227,15 @@ class RedisService:
         await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
         await self.redis.expire(key, ttl_seconds)
 
-    async def pending_pod_ports(self, executor_id: str, exclude_pod: str = "") -> set[int]:
+    async def pending_pod_ports(self, executor_id: str) -> set[int]:
+        return {port for port, _ in await self.pending_pod_port_claims(executor_id)}
+
+    async def pending_pod_port_claims(self, executor_id: str) -> list[tuple[int, str]]:
+        """(port, pod id) of every claim that has not expired."""
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         now = time.time()
         await self.redis.zremrangebyscore(key, "-inf", now)
-        members = map(_parse_pending_port_member, await self.redis.zrangebyscore(key, now, "+inf"))
-        return {port for port, pod in members if not (exclude_pod and pod == exclude_pod)}
+        return [_parse_pending_port_member(m) for m in await self.redis.zrangebyscore(key, now, "+inf")]
 
     async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
         """Release ports from a failed create."""

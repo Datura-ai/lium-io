@@ -50,6 +50,8 @@ class AuthenticateRequest(BaseValidatorRequest):
     signature: str
     # this validator keeps a reset's answer until its receipt (lium_protocol AuthenticateRequest); unsigned
     answers_until_receipt: bool = False
+    # the backend sends ContainerCreateRequest.keep_container_layer only to a validator that says this
+    keeps_container_layer: bool = True
 
     def blob_for_signing(self):
         return self.payload.blob_for_signing()

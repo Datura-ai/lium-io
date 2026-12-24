@@ -389,11 +389,13 @@ class DockerCommand:
         return f"/usr/bin/docker ps -a {filters} --format {shlex.quote(output_format)}"
 
     @staticmethod
-    def host_port_bindings() -> str:
+    def host_port_bindings(call_timeout_seconds: int) -> str:
         """Build a command printing each container's name and published host ports, stopped containers included."""
+        # a limit per call: the `timeout` of Ubuntu 26.04 kills only its direct child, never a docker under a shell
+        docker = f"timeout -s KILL {call_timeout_seconds} /usr/bin/docker"
         # no pipe: a failed `docker ps` must exit non-zero, not read as a host without containers
         return (
-            'ids=$(/usr/bin/docker ps -aq) && { [ -z "$ids" ] || /usr/bin/docker inspect --format '
+            f'ids=$({docker} ps -aq) && {{ [ -z "$ids" ] || {docker} inspect --format '
             "'{{.Name}} {{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}} {{end}}{{end}}' $ids; }"
         )
 
