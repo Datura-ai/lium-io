@@ -1657,6 +1657,7 @@ async def test_sync_passes_active_hotkeys_to_set_weights(
     validator.subtensor_client.get_miners = AsyncMock(
         return_value=[create_neuron_info(uid=2, hotkey="live_miner")]
     )
+    validator.settlement.redis_service.get = AsyncMock(return_value=None)  # no saved settlement attempt
     validator.subtensor_client.should_set_weights = AsyncMock(return_value=True)
     validator.subtensor_client.set_weights = AsyncMock(return_value=(False, None))
 
