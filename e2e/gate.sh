@@ -14,7 +14,7 @@
 # lium-platform#186 (not merged) adds the platform side's gate.sh from the same origin; that version also caps the
 # whole run with a T_TOTAL budget and traps INT/TERM. Keep the two in step when both land.
 #
-# Env: SUITES (default: core = tests/cycle + tests/rental; any test-<name> Makefile target), T_BUILD T_UP T_SUITE
+# Env: SUITES (default: core = tests/protocol + tests/cycle + tests/rental; any test-<name> Makefile target), T_BUILD T_UP T_SUITE
 # T_MISC (timeout durations, defaults 25m 8m 20m 3m), KEEP_UP=1.
 set -uo pipefail
 cd "$(dirname "$0")"

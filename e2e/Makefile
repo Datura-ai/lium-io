@@ -90,10 +90,10 @@ endif
 
 test: test-core
 
-# the merge gate's two suites in one tester run
+# the merge gate's suites in one tester run
 test-core:
 	mkdir -p $(ARTIFACTS)
-	$(COMPOSE) --profile tools run --rm -T tester pytest tests/cycle tests/rental -v --junitxml=/e2e/artifacts/core-junit.xml
+	$(COMPOSE) --profile tools run --rm -T tester pytest tests/protocol tests/cycle tests/rental -v --junitxml=/e2e/artifacts/core-junit.xml
 
 # one suite by hand: tests/<name>
 test-%:

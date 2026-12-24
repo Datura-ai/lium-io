@@ -35,7 +35,7 @@ Needs Docker with compose v2 (`additional_contexts: … service:validator` → v
 
 ```sh
 cd e2e
-make e2e          # build, up (+seed), the two suites, down
+make e2e          # build, up (+seed), the three suites, down
 make e2e-full     # the merge gate exactly as CI runs it (gate.sh, below)
 make build up     # keep the stack for test-writing; `make test-cycle` etc.; `make logs`; `make down`
 E2E_GPU=1 make e2e-full   # on a GPU host: the executor uses this machine's dockerd + GPUs (docker-compose.gpu.yml)
@@ -44,7 +44,7 @@ E2E_GPU=1 make e2e-full   # on a GPU host: the executor uses this machine's dock
 `E2E_GPU` comes from the environment (`E2E_GPU=1 make …`, not a line in `stack.env`: a value there would override the
 caller's). On a GPU host the executor shares the host network, so its sshd cannot take :22 (a Lium pod's own sshd
 holds it); it listens on `E2E_EXECUTOR_SSH_PORT` (2222) the same way the CPU path does — the compose `command:`
-configures sshd's `Port` from `SSH_PORT`.
+configures sshd's `Port` from `SSH_PORT`, and `tests/protocol` checks the SSH banner on the advertised port every run.
 With host networking the executor's :8001 and sshd :2222 bind on every interface of the box, the hotkeys it trusts are
 the public test-vector keys from `stack.env` and the container holds the host's docker socket — run `E2E_GPU=1` only
 where those two ports are not reachable from outside (a Lium pod, a firewalled dev box), never on a provider's
@@ -91,6 +91,18 @@ posts `summary.md` as one sticky PR comment. Any other `tests/<name>/` runs by h
 
 ## What the suites prove
 
+**`tests/protocol`** — the wire contract, accepted for the right keys and refused for everything else:
+executor `/version`; the miner lists both seeded executors for the validator's signed `POST /executors` and refuses a
+stranger's signature under the validator's hotkey (401); the four REST headers (`AuthenticationPayload`) are
+accepted, the miner installs the key on the executor and the key opens it over SSH, `ssh-pubkey-remove` closes it
+again; a stranger's signature → 401, an unregistered validator → 403, a stale or future timestamp → 401, headers
+naming another miner → 403; on the executor, the miner+validator double signature is accepted
+(`/upload_ssh_key` → SSH coordinates → SSH works → `/remove_ssh_key`), a spoofed validator signature → 401, a spoofed
+miner signature → 401/403, a substituted public key (#744) → 400/401. The stack's executor enforces the miner binding
+(`REQUIRE_MINER_BOUND_SSH_KEY=true`, `executor/e2e.env`), so every suite proves the validator and the miner send it: a
+key bound to the pool hotkey (`E2E_POOL_HOTKEY`) is accepted, one bound to another miner, one without a binding and a
+binding a stranger signed → 403. A fresh dated nonce is accepted; a stale one, a stripped one and a swapped one → 401.
+
 **`tests/cycle`** — `MinerService.request_job_to_miner` (the REST path `lium mine` providers are on):
 the pyarmor+PyInstaller scrape build, key install through the miner, SSH, scrape upload + run, the check pipeline,
 a `JobResult` for OUR executor (not the synthetic `1111…` failure), with the deterministic verdict for the host — on
@@ -105,7 +117,8 @@ executor is in the miner's list too: only the live one may come back.
 `pod/Dockerfile` (ubuntu + openssh-server; `seed` loads it onto the executor's dockerd) with the renter's key,
 `ContainerCreated` with the port map; the renter's key opens the pod on the executor's address (what `lium exec`
 does); no `/dev/nvidia0` inside on a GPU-less host (with `E2E_GPU=1` the suite expects `nvidia-smi -L` to list GPUs — not yet observed);
-`ContainerDeleteRequest` → `ContainerDeleted` and the port is closed.
+`ContainerDeleteRequest` → `ContainerDeleted` and the port is closed. A create for an executor the miner does not own
+→ `FailedContainerRequest`, fast.
 
 ## Known verdicts the suite pins
 
