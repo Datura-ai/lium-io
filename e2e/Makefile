@@ -98,7 +98,7 @@ test-core:
 # one suite by hand: tests/<name>
 test-%:
 	mkdir -p $(ARTIFACTS)
-	$(COMPOSE) --profile tools run --rm -T tester pytest tests/$* -v --junitxml=/e2e/artifacts/$*-junit.xml
+	$(COMPOSE) --profile tools run --rm -T tester pytest tests/$* -v $(if $(PART),-k "$(PART)") --junitxml=/e2e/artifacts/$*-junit.xml
 
 logs:
 	mkdir -p $(ARTIFACTS)

@@ -7,11 +7,28 @@ dstack SDK's default path; bare-metal nodes and fillers get nothing.
 """
 
 import re
+from unittest.mock import Mock
 
 import pytest
+
 from services.cvm_quote_broker import (
     QUOTE_BROKER_ALLOWED_PATH_RE,
 )
+from services.docker_service import DockerService
+
+
+@pytest.fixture
+def docker_service() -> DockerService:
+    # _build_rental_container_run_spec is pure (no I/O), so mocked dependencies suffice.
+    return DockerService(
+        ssh_service=Mock(),
+        redis_service=Mock(),
+        attestation_service=Mock(),
+        rental_docker_client_factory=Mock(),
+    )
+
+
+# --- what the broker lets through -------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -31,3 +48,14 @@ from services.cvm_quote_broker import (
 )
 def test_allow_list_rejects_everything_else(path):
     assert re.match(QUOTE_BROKER_ALLOWED_PATH_RE, path) is None
+
+
+# --- the broker container ----------------------------------------------------------------------
+
+
+# --- ensure_quote_broker -----------------------------------------------------------------------
+
+
+# --- what the pod gets --------------------------------------------------------------------------
+
+

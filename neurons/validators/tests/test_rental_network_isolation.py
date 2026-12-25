@@ -10,11 +10,7 @@ cluster node alike; the CVM quote broker, which talks over unix sockets only, st
 from unittest.mock import Mock
 
 import pytest
-from payload_models.payloads import (
-    ClusterMembership,
-    ContainerCreateRequest,
-    CustomOptions,
-)
+from payload_models.payloads import ClusterMembership, ContainerCreateRequest, CustomOptions
 from services.docker_service import DockerService
 from services.rental_docker_sdk import GpuDockerConfig, rental_network_for
 
@@ -67,3 +63,5 @@ def test_a_rental_joins_the_isolated_network(docker_service, is_sysbox) -> None:
     # what the pod needs from docker0 it keeps on the new bridge: its published ports and NET_ADMIN
     assert [(port.container_port, port.host_port) for port in run_spec.ports] == [(22, 30022)]
     assert "NET_ADMIN" in run_spec.cap_add
+
+

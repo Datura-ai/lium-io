@@ -1,11 +1,8 @@
 import pytest
+
 from neurons.validators.src.services.redis_service import DUPLICATED_MACHINE_SET
-from neurons.validators.src.services.task.checks.duplicate_executor import (
-    DuplicateExecutorCheck,
-)
-from neurons.validators.src.services.task.messages import (
-    DuplicateExecutorMessages as Msg,
-)
+from neurons.validators.src.services.task.checks.duplicate_executor import DuplicateExecutorCheck
+from neurons.validators.src.services.task.messages import DuplicateExecutorMessages as Msg
 
 from tests.helpers import build_context_config, build_services, build_state
 
@@ -53,3 +50,5 @@ async def test_duplicate_enforce_mode_fails_and_clears(context_factory, monkeypa
     assert result.updates.get("clear_verified_job_info") is True
     # the check must read the same Redis key the writer (compute_client) populates
     assert redis_service.calls == [(DUPLICATED_MACHINE_SET, elem)]
+
+

@@ -1,8 +1,9 @@
 """A settings validation error at startup names the failing field and never repeats the input value."""
 
 import pytest
-from core.config import Settings
 from pydantic import ValidationError
+
+from core.config import Settings
 
 MARKER = "q7x-settings-marker-4f1c"
 

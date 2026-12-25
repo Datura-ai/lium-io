@@ -82,11 +82,9 @@ writes to its merge ref; a push to main writes main's, which every later PR read
 
 The same shape as the gate lium-platform#186 adds for the platform side (not merged; that version also caps the whole
 run with a `T_TOTAL` budget): build → up → the suites → logs → down, each under GNU `timeout`
-(`T_BUILD` 25m, `T_UP` 8m, `T_SUITE` 20m per suite, SIGKILL 30 s after SIGTERM), every suite run even after one
-fails, `artifacts/` holding `timings.txt`, `summary.md`, `<suite>-junit.xml`, `compose.log`, `compose-ps.txt`,
-`executor-docker-ps.txt` and the suites' JSON dumps on every exit the script takes itself (the per-step ceilings sum
-to more than the CI step's 55 minutes, so a build and two suites all at their ceiling would be killed from outside
-before the summary is written; the PR comment then says so). CI uploads the directory on every run and, on a PR run,
+(`T_BUILD` 25m, `T_UP` 8m, `T_SUITE` 20m, SIGKILL 30 s after SIGTERM). The three suites below run as one `core`
+step, so the 20 minutes cover all of them. `artifacts/` holds `timings.txt`, `summary.md`, `core-junit.xml`, `compose.log`, `compose-ps.txt`,
+`executor-docker-ps.txt` and the suites' JSON dumps on every exit the script takes itself. CI uploads the directory on every run and, on a PR run,
 posts `summary.md` as one sticky PR comment. Any other `tests/<name>/` runs by hand: `SUITES=<name> ./gate.sh`.
 
 ## What the suites prove
@@ -119,6 +117,9 @@ executor is in the miner's list too: only the live one may come back.
 does); no `/dev/nvidia0` inside on a GPU-less host (with `E2E_GPU=1` the suite expects `nvidia-smi -L` to list GPUs — not yet observed);
 `ContainerDeleteRequest` → `ContainerDeleted` and the port is closed. A create for an executor the miner does not own
 → `FailedContainerRequest`, fast.
+
+**`tests/recreate`** — a recreate that keeps the pod's container layer, with the validator killed at each step. Not in the
+default suites: it needs a machine with Sysbox, so `.github/workflows/pod-layer-swap.yml` runs it in KVM guests.
 
 ## Known verdicts the suite pins
 
