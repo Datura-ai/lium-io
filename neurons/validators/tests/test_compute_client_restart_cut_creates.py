@@ -1668,6 +1668,7 @@ async def test_a_late_success_of_an_older_dispatch_keeps_the_newer_ones_saved_re
         ("create:pod-1", "", True),  # a record with no create id: the bare token an older connector wrote
         ("create:pod-1:abc", "abc", True),
         ("create:pod-1:abc", "other", False),  # another create of the pod holds it
+        ("filler-create:pod-1:abc", "abc", True),
         ("create:pod-10", "", False),
         ("probe-token", "", False),
     ],
@@ -1680,6 +1681,44 @@ async def test_a_restart_releases_only_the_cut_off_creates_own_lock(holder: str,
     await redis_service.release_cut_off_create_lock("exec-1", "pod-1", create_id)
 
     assert (await redis_service.redis.get("lock:executor-create:exec-1") is None) == released
+
+
+@pytest.mark.parametrize(
+    ("holder", "is_filler"),
+    [
+        ("create:pod-1:abc", False),  # an earlier create of the same pod
+        ("filler-create:pod-2:abc", False),  # a filler this create must remove once it runs
+        ("probe-token", False),
+        ("create:pod-2:abc", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_create_waits_for_the_probe_a_filler_and_its_own_pod(holder: str, is_filler: bool) -> None:
+    redis_service = _fakeredis_service()
+    await redis_service.redis.set("lock:executor-create:exec-1", holder)
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.3):
+            await redis_service.executor_create_exclusion("exec-1", "pod-1", is_filler=is_filler).__aenter__()
+
+    assert await redis_service.redis.get("lock:executor-create:exec-1") == holder.encode()
+
+
+@pytest.mark.asyncio
+async def test_a_renters_create_takes_the_lock_over_from_another_renters() -> None:
+    redis_service = _fakeredis_service()
+    first = redis_service.executor_create_exclusion("exec-1", "pod-1")
+    assert await first.__aenter__()
+    second = redis_service.executor_create_exclusion("exec-1", "pod-2")
+
+    async with asyncio.timeout(0.5):  # the first one may be in a long image pull
+        assert await second.__aenter__()
+
+    # the first one's end leaves the lock to the second, which keeps fillers and the rental probe off the node
+    await first.__aexit__(None, None, None)
+    assert not await redis_service.executor_create_lock("exec-1").acquire(blocking=False)
+    await second.__aexit__(None, None, None)
+    assert await redis_service.executor_create_lock("exec-1").acquire(blocking=False)
 
 
 class _PipelineOnADownRedis:
