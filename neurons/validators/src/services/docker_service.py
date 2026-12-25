@@ -9430,6 +9430,7 @@ class DockerService:
         container_id: str | None = None,
         pod_id: str | None = None,
         keep_container: bool = False,
+        still_owned: Callable[[], bool] | None = None,
     ) -> bool:
         """Remove the failed container's artifacts; report whether it was already gone.
 
@@ -9463,14 +9464,9 @@ class DockerService:
                 )
 
             # the pod's volume is shared by name too: another live create of the pod may have restored into it (F-78)
-            if remove_volume and volume_name and (pod_id is None or inflight_creates.is_only_create(pod_id)):
-                volume = shlex.quote(volume_name)
-                # a failed bootstrap restore's exited helper still mounts the volume
-                await remove_finished_helpers_mounting(ssh_client, volume_name)
-                await retry_ssh_command(
-                    ssh_client,
-                    f"/usr/bin/docker volume rm {volume} 2>/dev/null || true",
-                    "cleanup_failed_container_creation",
+            if remove_volume:
+                await self._remove_host_volumes_of_refused_create(
+                    ssh_client, default_extra, local_volume=volume_name, external_volume_name=None, still_owned=still_owned
                 )
         except asyncio.CancelledError:
             raise
@@ -14496,6 +14492,8 @@ class DockerService:
                 docker_listing_probe: PrerunHostProbe | None = host_probe
 
                 created_local_volume = False
+                # Observe registrations from here through every cleanup, including short retries.
+                still_owned = connections.enter_context(inflight_creates.watch_shared_artifacts(payload.pod_id))
                 protected_volume_names = set(payload.active_volume_names or [])
                 if local_volume:
                     protected_volume_names.add(local_volume)
@@ -14940,22 +14938,18 @@ class DockerService:
                 if external_volume_info:
                     if is_fresh_create:
 
-                        volumes_still_owned = connections.enter_context(
-                            inflight_creates.watch_shared_artifacts(payload.pod_id)
-                        )
-
                         async def remove_volumes_unless_pod_is_up() -> None:
                             # whatever step fails from here on: a failed rental's delete never reaches this node, so
                             # nothing later removes the Volume, its plugin and the plugin's 20 GB cache disk. An edit
                             # keeps its pod, whose own delete removes them.
-                            if edit_swap.replacement_is_up or not volumes_still_owned():
+                            if edit_swap.replacement_is_up or not still_owned():
                                 return
                             await self._remove_host_volumes_of_refused_create(
                                 ssh_client,
                                 default_extra,
                                 local_volume=local_volume if created_local_volume else None,
                                 external_volume_name=external_volume_info.name,
-                                still_owned=volumes_still_owned,
+                                still_owned=still_owned,
                             )
 
                         connections.push_async_callback(remove_volumes_unless_pod_is_up)
@@ -15119,31 +15113,29 @@ class DockerService:
 
                 @contextlib.asynccontextmanager
                 async def preparing_workspace():
-                    # Observe registrations throughout preparation and cleanup, including short retries.
-                    with inflight_creates.watch_shared_artifacts(payload.pod_id) as still_owned:
-                        try:
-                            yield
-                        except Exception:
-                            # With an external Volume the exit stack already owns both removals.
-                            if is_fresh_create and not external_volume_info and still_owned():
-                                await self._remove_host_volumes_of_refused_create(
-                                    ssh_client,
-                                    default_extra,
-                                    local_volume=local_volume if created_local_volume else None,
-                                    external_volume_name=external_volume_name,
-                                    still_owned=still_owned,
-                                )
-                            if is_custom_build and still_owned():
-                                await self._cleanup_custom_build_artifacts(
-                                    ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra,
-                                    still_owned=still_owned,
-                                )
-                            if _is_filler_create_beside_customer_create(payload):
-                                await restore_filler_pod_gpu_power_limits(
-                                    ssh_client, self.redis_service, payload.pod_id, log_extra=default_extra
-                                )
-                                _refuse_filler_during_customer_create(payload)
-                            raise
+                    try:
+                        yield
+                    except Exception:
+                        # With an external Volume the exit stack already owns both removals.
+                        if is_fresh_create and not external_volume_info and still_owned():
+                            await self._remove_host_volumes_of_refused_create(
+                                ssh_client,
+                                default_extra,
+                                local_volume=local_volume if created_local_volume else None,
+                                external_volume_name=external_volume_name,
+                                still_owned=still_owned,
+                            )
+                        if is_custom_build and still_owned():
+                            await self._cleanup_custom_build_artifacts(
+                                ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra,
+                                still_owned=still_owned,
+                            )
+                        if _is_filler_create_beside_customer_create(payload):
+                            await restore_filler_pod_gpu_power_limits(
+                                ssh_client, self.redis_service, payload.pod_id, log_extra=default_extra
+                            )
+                            _refuse_filler_during_customer_create(payload)
+                        raise
 
                 async with preparing_workspace():
                     # a kept layer keeps its limit also when this request names none
@@ -15281,37 +15273,27 @@ class DockerService:
                         current_step = "gpu_clock_reset"
                         await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
 
-                workspace_shared = False
-
                 async def prepare_image_volumes() -> None:
                     # Docker mounts a volume subpath only once it exists; it then copies the image's files into it.
                     # Runs once the network guard has passed: a refused edit leaves the reused workspace unwritten.
-                    nonlocal current_step, workspace_shared
+                    nonlocal current_step
                     current_step = "image_volumes"
-                    with (
-                        inflight_creates.delete_waits(payload.pod_id, executor_key(payload)),
-                        inflight_creates.watch_shared_artifacts(payload.pod_id) as still_owned,
-                    ):
+                    with inflight_creates.delete_waits(payload.pod_id, executor_key(payload)):
                         # a delete during the guard did not wait: the volume may be gone, and a mount would remake it
                         await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
-                        try:
-                            if not use_encrypted_volume:
-                                # Reused volumes can be empty too. Let Docker copy only into an empty volume
-                                # before creating the subdirectories, without a separate emptiness check.
-                                await self._seed_fresh_workspace(
-                                    ssh_client,
-                                    local_volume,
-                                    local_volume_path,
-                                    run_spec.image,
-                                    image_volume_targets,
-                                    container_name,
-                                    default_extra,
-                                )
-                            await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
-                        except Exception:
-                            # another create of the pod ran meanwhile and may use this volume and build
-                            workspace_shared = not still_owned()
-                            raise
+                        if not use_encrypted_volume:
+                            # Reused volumes can be empty too. Let Docker copy only into an empty volume
+                            # before creating the subdirectories, without a separate emptiness check.
+                            await self._seed_fresh_workspace(
+                                ssh_client,
+                                local_volume,
+                                local_volume_path,
+                                run_spec.image,
+                                image_volume_targets,
+                                container_name,
+                                default_extra,
+                            )
+                        await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
                     current_step = "docker_run"
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
 
@@ -15472,20 +15454,22 @@ class DockerService:
                         default_extra=default_extra,
                         container_name=container_name,
                         volume_name=local_volume,
-                        remove_volume=created_local_volume and not workspace_shared,
+                        remove_volume=created_local_volume,
                         container_id=edit_swap.replacement_id,
                         pod_id=payload.pod_id,
                         # with a kept layer the undo removes it
                         keep_container=edit_swap.keeps_layer or keep_container,
+                        still_owned=still_owned,
                     )
                     container_vanished = container_created and container_missing
                     # DAH-2211: inline cleanup of custom-build artifacts on docker_run failure; named by pod, so
                     # left to another live create of the same pod (F-78)
-                    if is_custom_build and not workspace_shared and inflight_creates.is_only_create(payload.pod_id):
+                    if is_custom_build:
                         await self._cleanup_custom_build_artifacts(
                             ssh_client=ssh_client,
                             pod_id=payload.pod_id,
                             default_extra=default_extra,
+                            still_owned=still_owned,
                         )
                     if isinstance(
                         docker_run_error, (_FillerRefusedForCustomerCreate, _CreateCancelledByDelete)
@@ -15876,6 +15860,7 @@ class DockerService:
                         container_id=container_id,
                         pod_id=payload.pod_id,
                         keep_container=edit_swap.keeps_layer,
+                        still_owned=still_owned,
                     )
                     container_vanished = container_created and container_missing
                     # DAH-2211: inline cleanup of custom-build artifacts on post-run failure.
@@ -15884,6 +15869,7 @@ class DockerService:
                             ssh_client=ssh_client,
                             pod_id=payload.pod_id,
                             default_extra=default_extra,
+                            still_owned=still_owned,
                         )
                     if isinstance(post_run_exc, ContainerGoneBeforeExec):
                         # The container left between `docker run` and the end of the bootstrap.

@@ -752,7 +752,7 @@ async def test_only_a_sized_loopback_workspace_counts_as_capped(docker_service, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("helper", ["_seed_fresh_workspace", "_make_image_volume_dirs"])
-@pytest.mark.parametrize("retry", [None, "running", "finished"])
+@pytest.mark.parametrize("retry", [None, "running", "finished", "during cleanup"])
 async def test_workspace_setup_failure_only_reclaims_owned_volumes(
     docker_service, executor_info, keypair, monkeypatch, helper, retry,
 ):
@@ -764,12 +764,17 @@ async def test_workspace_setup_failure_only_reclaims_owned_volumes(
     payload = _base_create_payload()
     creates = docker_service_module.inflight_creates
     with creates.track(payload.pod_id, docker_service_module.executor_key(payload)), ExitStack() as stack:
+        async def start_retry(*args):
+            context = Context()
+            other = creates.track(payload.pod_id, ("other-miner", "other-executor"))
+            context.run(other.__enter__)
+            stack.callback(context.run, other.__exit__, None, None, None)
+
         async def fail(*args):
-            if retry:
-                context = Context()
-                other = creates.track(payload.pod_id, ("other-miner", "other-executor"))
-                context.run(other.__enter__)
-                stack.callback(context.run, other.__exit__, None, None, None)
+            if retry == "during cleanup":
+                monkeypatch.setattr(docker_service_module, "remove_finished_helpers_mounting", start_retry)
+            elif retry:
+                await start_retry()
                 if retry == "finished":
                     stack.close()
             raise RuntimeError("workspace setup failed")

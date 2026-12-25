@@ -7624,20 +7624,22 @@ async def test_failed_create_removes_the_pods_volume_only_when_no_other_create_i
     monkeypatch.setattr(
         docker_service, "capture_failed_container_diagnostics", AsyncMock(return_value=Mock(container_missing=False))
     )
-    ssh_commands = AsyncMock()
-    monkeypatch.setattr(docker_service_module, "retry_ssh_command", ssh_commands)
+    monkeypatch.setattr(docker_service_module, "retry_ssh_command", AsyncMock())
+    monkeypatch.setattr(docker_service_module, "remove_finished_helpers_mounting", AsyncMock())
+    ssh_commands = AsyncMock(return_value=Mock(exit_status=0))
+    monkeypatch.setattr(docker_service_module, "_run_with_host_timeout", ssh_commands)
     registry = docker_service_module.inflight_creates
     async with _another_create_live("test", live_creates == 2):
-        with registry.track("test", ("miner", "exec")):
+        with registry.track("test", ("miner", "exec")), registry.watch_shared_artifacts("test") as still_owned:
             await docker_service.cleanup_failed_container_creation(
                 ssh_client=AsyncMock(), default_extra={}, container_name="pod_test", volume_name="volume_test",
-                remove_volume=True, container_id="cid", pod_id="test",
+                remove_volume=True, container_id="cid", pod_id="test", still_owned=still_owned,
             )
     assert any("volume rm volume_test" in str(call) for call in ssh_commands.call_args_list) is removed
 
 
-def test_every_failed_create_cleanup_that_may_remove_a_volume_names_its_pod():
-    # F-78 (review): without pod_id the cleanup cannot see another live create of the pod and removes its volume
+def test_every_failed_create_cleanup_that_may_remove_a_volume_watches_its_owner():
+    # F-78 (review): without still_owned the cleanup cannot see another live create of the pod and removes its volume
     import ast
     import inspect
 
@@ -7647,7 +7649,7 @@ def test_every_failed_create_cleanup_that_may_remove_a_volume_names_its_pod():
         if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "cleanup_failed_container_creation"
     ]
     removing = [call for call in calls if any(k.arg == "remove_volume" for k in call.keywords)]
-    assert removing and all(any(k.arg == "pod_id" for k in call.keywords) for call in removing)
+    assert removing and all(any(k.arg == "still_owned" for k in call.keywords) for call in removing)
 
 
 @pytest.mark.asyncio
