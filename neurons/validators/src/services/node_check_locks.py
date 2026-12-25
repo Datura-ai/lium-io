@@ -87,6 +87,10 @@ class NodeCheckLocks:
             if lease.owner is CheckOwner.WAVE and lease.miner_hotkey == miner_hotkey:
                 lease.yield_requested.set()
 
+    def cancel_wave_yield(self, executor_id: str) -> None:
+        for lease in self._leases_by_executor.get(executor_id, []):
+            lease.yield_requested.clear()
+
     def release(self, lease: NodeCheckLease) -> None:
         # by identity: a late release of an ended run never frees the lease of a newer one
         lease.released.set()

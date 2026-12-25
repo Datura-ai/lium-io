@@ -44,6 +44,7 @@ from services.task_service import JobResult
 
 from core.config import settings
 from core.utils import _m, get_extra_info
+from core.wave_node_results import has_verdict_of_a_full_check
 
 logger = logging.getLogger(__name__)
 
@@ -489,7 +490,7 @@ class ExpressLane:
         for executor_id in [e for e in self._pending if e not in present and locks.owner_of(e) is None]:
             del self._pending[executor_id]
         for executor_id in [e for e in self._recheck_pending if e not in present and locks.owner_of(e) is None]:
-            self._tell_wave_no_recheck_of_node_will_run(self._recheck_pending.pop(executor_id))
+            self._tell_wave_recheck_of_node_ended(self._recheck_pending.pop(executor_id), recheck_did_not_run=True)
 
         # Oldest registration first; _launch applies the two caps that bound a registration flood.
         candidates.sort(key=lambda p: p.executor.created_at or p.first_seen_at)
@@ -598,7 +599,7 @@ class ExpressLane:
         for pending in rechecks_the_wave_may_wait_for:
             was_reached = not (pending.asked_wave_to_yield or pending.runs_again_at_once)
             if was_reached and locks.owner_of(pending.executor.id) is not CheckOwner.RECHECK:
-                self._tell_wave_no_recheck_of_node_will_run(pending)
+                self._tell_wave_recheck_of_node_ended(pending, recheck_did_not_run=True)
         # only here: an await inside the loop would let a new cycle remove the job files the runs above start on
         for pending in rechecks_a_later_wave_served:
             with suppress(Exception):
@@ -631,6 +632,9 @@ class ExpressLane:
         lease: NodeCheckLease,
     ) -> None:
         # no await here: the hold on the job files directory is taken before a new cycle can remove it
+        self.miner_service.recheck_verdicts.note_recheck_of_node_began(
+            NodeOfMiner.of(pending.miner_hotkey, pending.executor.id)
+        )
         if pending.requested:
             self._recheck_runs[pending.executor.id] += 1
         self._directories_in_use[inputs.encrypted_files.tmp_directory] += 1
@@ -638,10 +642,10 @@ class ExpressLane:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def _tell_wave_no_recheck_of_node_will_run(self, pending: _Pending) -> None:
-        # the wave waits before it closes for a node it left to a recheck
+    def _tell_wave_recheck_of_node_ended(self, pending: _Pending, recheck_did_not_run: bool = False) -> None:
+        # the wave waits before it closes for a node it left to a recheck, and checks one whose recheck did not run
         self.miner_service.recheck_verdicts.note_recheck_of_node_ended(
-            NodeOfMiner.of(pending.miner_hotkey, pending.executor.id)
+            NodeOfMiner.of(pending.miner_hotkey, pending.executor.id), recheck_did_not_run
         )
 
     def _current_wave_job_batch_id(self) -> str | None:
@@ -767,15 +771,18 @@ class ExpressLane:
         finally:
             # The budget's last run ended, whatever its outcome: so does the request. Before the
             # in-flight entry goes, so no tick starts a further run in between.
-            if pending.requested and self._recheck_runs.get(executor_id, 0) >= RECHECK_MAX_RUNS:
-                with suppress(Exception):
-                    await self._end_recheck(pending)
-            if not pending.runs_again_at_once:
-                self._tell_wave_no_recheck_of_node_will_run(pending)
-            self.miner_service.release_lease_once_probe_container_is_gone(lease)
-            self._directories_in_use[directory] -= 1
-            if self._directories_in_use[directory] <= 0:
-                del self._directories_in_use[directory]
+            try:
+                if pending.requested and self._recheck_runs.get(executor_id, 0) >= RECHECK_MAX_RUNS:
+                    with suppress(Exception):
+                        await self._end_recheck(pending)
+            finally:
+                # a cancel during the await above must not keep the node, the wave or the job files held
+                if not pending.runs_again_at_once:
+                    self._tell_wave_recheck_of_node_ended(pending)
+                self.miner_service.release_lease_once_probe_container_is_gone(lease)
+                self._directories_in_use[directory] -= 1
+                if self._directories_in_use[directory] <= 0:
+                    del self._directories_in_use[directory]
 
     async def _publish(
         self,
@@ -852,7 +859,7 @@ class ExpressLane:
                 )
             )
             return
-        if pending.is_recheck_of_validated_node and result.run_id is not None:
+        if pending.is_recheck_of_validated_node and result.run_id is not None and has_verdict_of_a_full_check(result):
             # DAH-8886: only a run with a verdict; one without (above) never replaces the wave's own check
             self.miner_service.recheck_verdicts.record(result, miner.hotkey, miner.coldkey)
             if passed and self.miner_service.open_wave_decides_who_holds_the_gpus_of(result, miner.hotkey):

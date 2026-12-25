@@ -352,6 +352,8 @@ class RecheckYieldRequest:
     requested: asyncio.Event
     # None: this process has published no passed spec of the node yet (a restart)
     gpu_uuids_last_published_for_node: frozenset[str] | None
+    # the wave must finish the node itself, e.g. it checks another miner's copy of it
+    node_is_kept_for_the_wave: Callable[[], bool]
 
 
 class Context(BaseModel):
@@ -515,7 +517,8 @@ def should_yield_to_recheck(ctx: Context) -> bool:
     scraped_gpu_uuids = frozenset(gpu_uuid_keys_of_spec(scraped_specs))
     published_gpu_uuids = request.gpu_uuids_last_published_for_node
     return (
-        not has_live_rental(ctx)
+        not request.node_is_kept_for_the_wave()
+        and not has_live_rental(ctx)
         and not scraped_specs.get("infiniband_ports")
         and bool(scraped_gpu_uuids)
         and (published_gpu_uuids is None or scraped_gpu_uuids == published_gpu_uuids)

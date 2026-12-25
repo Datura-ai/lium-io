@@ -187,12 +187,15 @@ class MinerService:
                 if wave_results is not None:
                     wave_results.keep_node_for_the_wave(executor.uuid)
             elif wave_results is not None:
-                if wave_results.has_verdict(payload.miner_hotkey, executor.uuid):
+                rechecked = wave_results.verdict_result_of_node(payload.miner_hotkey, executor.uuid)
+                # a verdict reached at another price than the miner lists now would pay and publish the old one
+                if rechecked is not None and rechecked.executor_info.price_per_gpu == executor.price_per_gpu:
                     job_log.info("Executor has a recheck verdict for this cycle", executor_uuid=executor.uuid)
                     continue
                 if self.locks.is_checked_by_wave_for_another_miner(executor.uuid, payload.miner_hotkey):
-                    # the duplicate pass needs both miners' rows of the node
+                    # the duplicate pass needs both miners' rows of the node, so neither check yields any more
                     wave_results.keep_node_for_the_wave(executor.uuid)
+                    self.locks.cancel_wave_yield(executor.uuid)
             claimed.append(executor)
         return claimed
 
@@ -404,12 +407,16 @@ class MinerService:
             raise YieldedToRecheck
         return lease
 
-    def _yield_request_of_wave_check(self, lease: NodeCheckLease) -> RecheckYieldRequest | None:
+    def _yield_request_of_wave_check(
+        self, lease: NodeCheckLease, wave_results: WaveNodeResults | None
+    ) -> RecheckYieldRequest | None:
         if lease.owner is not CheckOwner.WAVE:
             return None
         published_gpu_uuids = self.spec_publisher.published_gpu_uuids.get(str(lease.executor_id).lower())
         return RecheckYieldRequest(
-            lease.yield_requested, None if published_gpu_uuids is None else frozenset(published_gpu_uuids)
+            lease.yield_requested,
+            None if published_gpu_uuids is None else frozenset(published_gpu_uuids),
+            lambda: wave_results is not None and wave_results.keeps_node_for_the_wave(lease.executor_id),
         )
 
     def _has_other_gpus_than_last_published(self, checked: JobResult) -> bool:
@@ -792,6 +799,24 @@ class MinerService:
                 wave_leases_kept_until_the_job_ends: dict[str, NodeCheckLease] = {}
 
                 async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
+                    # the node's check; a node the wave yielded is checked again when its recheck will not run
+                    run_ends_at = time.monotonic() + timeout
+                    while True:
+                        try:
+                            return await check_node_once(executor_info, run_ends_at - time.monotonic())
+                        except YieldedToRecheck:
+                            if (
+                                executor_id is not None
+                                or wave_results is None
+                                or self.locks.recheck_lease_of(executor_info.uuid) is not None
+                                or await wave_results.recheck_of_yielded_node_begins(
+                                    NodeOfMiner.of(payload.miner_hotkey, executor_info.uuid),
+                                    run_ends_at - time.monotonic(),
+                                )
+                            ):
+                                raise
+
+                async def check_node_once(executor_info, timeout: float):
                     # each node check's own start dates its published result; the filler re-check inside the run keeps
                     # the answer time, the newest moment the node's address is known
                     check_started_at = datetime.now(UTC)
@@ -814,7 +839,7 @@ class MinerService:
                     timeout -= time.monotonic() - run_started_at
                     is_wave_check = lease.owner is CheckOwner.WAVE
                     keeps_lease_until_the_job_ends = False
-                    recheck_yield_request = self._yield_request_of_wave_check(lease)
+                    recheck_yield_request = self._yield_request_of_wave_check(lease, wave_results)
                     try:
                         result = await asyncio.wait_for(
                             self.task_service.create_task(

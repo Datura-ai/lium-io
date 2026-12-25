@@ -45,6 +45,7 @@ from services.miner_service import MinerService
 from services.node_check_locks import NodeCheckLocks, NodeOfMiner
 from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock
 from services.task.availability import RunningOutageTally
+from services.task.messages import PortCountMessages
 from services.task.models import JobResult
 
 pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]
@@ -1640,6 +1641,49 @@ async def test_the_wave_stops_waiting_for_a_yielded_node_whose_recheck_request_i
 
 
 @pytest.mark.asyncio
+async def test_the_waves_check_of_a_yielded_node_learns_that_the_lane_will_not_recheck_it(monkeypatch, wallet) -> None:
+    node = str(uuid4())
+    harness = _harness_with_a_requested_recheck_of_a_validated_node(monkeypatch, node)
+    await _request_recheck_of_validated_node(harness, node)
+    wave_results = harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
+    wave_lease = harness.miner_service.locks.take_for_wave(node, "miner-a")
+    await harness.tick_and_settle()
+    harness.miner_service.locks.release(wave_lease)
+    recheck_begins = asyncio.create_task(
+        wave_results.recheck_of_yielded_node_begins(NodeOfMiner.of("miner-a", node), max_seconds=60)
+    )
+    await asyncio.sleep(0)
+    harness.lane.backend_client.get_all_rented_executors.return_value = RentedExecutorsResponse(
+        executors={
+            node: RentedExecutor(
+                miner_hotkey="miner-a", executor_ip_address="192.0.2.20", executor_ip_port="8080", pods=[]
+            )
+        }
+    )
+
+    await harness.tick_and_settle()
+
+    assert await asyncio.wait_for(recheck_begins, timeout=1) is False
+
+
+@pytest.mark.asyncio
+async def test_a_recheck_cancelled_while_its_request_is_closed_still_frees_the_node(monkeypatch, wallet) -> None:
+    node = str(uuid4())
+    harness = _harness_with_a_requested_recheck_of_a_validated_node(monkeypatch, node)
+    await _request_recheck_of_validated_node(harness, node)
+    monkeypatch.setattr(express_lane, "RECHECK_MAX_RUNS", 1)
+    harness.job_for = lambda payload, executor_id: {"results": [_job_result(executor_id, score=0.0)]}
+    close_request = AsyncMock(side_effect=asyncio.CancelledError())
+    monkeypatch.setattr(harness.lane, "_end_recheck", close_request)
+
+    await harness.tick_and_settle()
+
+    assert close_request.await_count > 0
+    assert harness.miner_service.locks.owner_of(node) is None
+    assert not harness.lane._directories_in_use
+
+
+@pytest.mark.asyncio
 async def test_the_wave_stops_waiting_for_a_yielded_node_that_was_rented_before_its_recheck_began(
     monkeypatch, wallet
 ) -> None:
@@ -1732,6 +1776,26 @@ async def test_a_recheck_that_lost_its_session_never_replaces_the_waves_own_chec
         return {"results": [lost]}
 
     harness.job_for = lost_session_job
+
+    await harness.tick_and_settle()
+
+    assert wave_results.rows_counted_for_the_cycle("miner-a", [wave_pass]) == [wave_pass]
+
+
+@pytest.mark.asyncio
+async def test_a_recheck_that_withheld_its_verdict_never_replaces_the_waves_own_check(monkeypatch, wallet) -> None:
+    node = str(uuid4())
+    harness = _harness_with_a_requested_recheck_of_a_validated_node(monkeypatch, node)
+    await _request_recheck_of_validated_node(harness, node)
+    wave_results = harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
+    wave_pass = _job_result(node, job_batch_id=CYCLE_BATCH_ID)
+
+    def withheld_verdict_job(payload: MinerJobRequestPayload, executor_id: str) -> dict:
+        withheld = _job_result(executor_id, score=0.0, job_batch_id=payload.job_batch_id)
+        withheld.failure_reason_code = PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.reason
+        return {"results": [withheld]}
+
+    harness.job_for = withheld_verdict_job
 
     await harness.tick_and_settle()
 

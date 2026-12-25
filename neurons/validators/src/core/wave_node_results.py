@@ -3,6 +3,7 @@
 import asyncio
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
@@ -12,7 +13,12 @@ from services.redis_service import gpu_uuid_key
 from services.roce_link_probe import roce_fabric_host_of
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.executor_rollout import _carried_row
-from services.task.messages import CYCLE_END_READ_REASONS
+from services.task.messages import (
+    CYCLE_END_READ_REASONS,
+    GpuPowerLimitMessages,
+    MachineSpecMessages,
+    PortCountMessages,
+)
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
 
 from core.config import settings
@@ -26,10 +32,21 @@ def is_roce_or_efa_host(result: JobResult) -> bool:
     return roce_fabric_host_of(result) is not None or has_live_efa_port(result)
 
 
-def has_verdict_of_a_full_check(result: JobResult) -> bool:
-    return not result.session_lost_in_port_check and result.failure_reason_code not in (
+REASONS_OF_A_CHECK_WITHOUT_A_VERDICT = frozenset(
+    {
         *CYCLE_END_READ_REASONS,
         VALIDATOR_REDIS_UNAVAILABLE,
+        PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.reason,
+        GpuPowerLimitMessages.TIER_STATE_UNKNOWN.reason,
+        MachineSpecMessages.SCRAPE_GPU_RESET_IN_PROGRESS.reason,
+    }
+)
+
+
+def has_verdict_of_a_full_check(result: JobResult) -> bool:
+    return (
+        not result.session_lost_in_port_check
+        and result.failure_reason_code not in REASONS_OF_A_CHECK_WITHOUT_A_VERDICT
     )
 
 
@@ -83,6 +100,8 @@ class WaveNodeResults:
         self._nodes_yielded_to_a_running_recheck: set[NodeOfMiner] = set()
         self._no_yielded_node_is_being_rechecked = asyncio.Event()
         self._no_yielded_node_is_being_rechecked.set()
+        # resolved True once the recheck of a yielded node began, False when the lane will not run it
+        self._recheck_began_by_yielded_node: dict[NodeOfMiner, asyncio.Future[bool]] = {}
         self._cycle_recorded_checked_nodes_as_validated = False
         # rented, a RoCE or EFA host, other GPUs than published, listed by two miners: no recheck runs on these
         # while the wave is open
@@ -96,7 +115,7 @@ class WaveNodeResults:
         if (
             self.is_closed
             or self._is_rented_at_wave_start(verdict.result.executor_info.uuid)
-            or self._has_gpu_banned_at_wave_start(verdict.result)
+            or self._wave_must_check_node_itself(verdict)
             or (accepted is not None and accepted.result.run_id > verdict.result.run_id)
         ):
             return
@@ -114,11 +133,28 @@ class WaveNodeResults:
         rented = self._rented_at_wave_start
         return bool(rented) and str(executor_id).lower() in {str(rented_id).lower() for rented_id in rented.executors}
 
-    def _has_gpu_banned_at_wave_start(self, recheck_result: JobResult) -> bool:
-        # the wave's own check decides what a banned card costs the node
+    def _wave_must_check_node_itself(self, verdict: RecordedVerdict) -> bool:
+        # a ban on this wave's list, or a GPU splitting rule the recheck's earlier cycle did not have: the wave's
+        # own ban and port checks decide on them
         rented = self._rented_at_wave_start
-        return bool(rented) and not {gpu_uuid_key(guid) for guid in rented.banned_guids}.isdisjoint(
-            _gpu_uuids(recheck_result)
+        if not rented:
+            return False
+        recheck_result = verdict.result
+        executor_id = str(recheck_result.executor_info.uuid)
+        gpu_uuids = {*_gpu_uuids(recheck_result), *map(gpu_uuid_key, recheck_result.kernel_gpu_uuids_read or [])}
+        banned_gpu_uuids = {gpu_uuid_key(guid) for guid in (*rented.banned_guids, *rented.banned_provider_guids)}
+        return (
+            not gpu_uuids.isdisjoint(banned_gpu_uuids)
+            or rented.is_provider_banned(
+                miner_hotkey=verdict.miner_hotkey,
+                miner_coldkey=verdict.miner_coldkey,
+                gpu_uuids=sorted(gpu_uuids),
+                executor_uuid=executor_id,
+            )
+            or (
+                recheck_result.job_batch_id != self.job_batch_id
+                and rented.gpu_splitting_config.get(executor_id) != recheck_result.gpu_splitting_min_count
+            )
         )
 
     def _result_as_this_wave_pays_it(self, verdict: RecordedVerdict) -> JobResult:
@@ -126,20 +162,23 @@ class WaveNodeResults:
         rented = self._rented_at_wave_start
         if not rented or recheck_result.job_batch_id == self.job_batch_id:
             return recheck_result.model_copy(update={"job_batch_id": self.job_batch_id})
-        # a recheck started under an earlier cycle read its pay flags, ban, filler averages and GPU splitting from
-        # that cycle's list
-        gpu_splitting_min_count = rented.gpu_splitting_config.get(str(recheck_result.executor_info.uuid))
-        return _carried_row(
+        # a recheck started under an earlier cycle read its pay flags and filler averages from that cycle's list
+        paid_by_this_wave = _carried_row(
             recheck_result,
             recheck_result,
             rented,
             verdict.miner_hotkey,
             verdict.miner_coldkey,
             job_batch_id=self.job_batch_id,
-            gpu_splitting_min_count=gpu_splitting_min_count,
-            supports_gpu_splitting=bool((recheck_result.spec or {}).get("storage_limit_supported", False))
-            and gpu_splitting_min_count is not None,
         )
+        if paid_by_this_wave.spec is not None:
+            # the published spec names the tier too
+            paid_by_this_wave.spec["is_spot"] = paid_by_this_wave.is_spot
+        return paid_by_this_wave
+
+    def verdict_result_of_node(self, miner_hotkey: str, executor_id: str) -> JobResult | None:
+        accepted = self._recheck_verdicts.get(NodeOfMiner.of(miner_hotkey, executor_id))
+        return accepted.result if accepted is not None else None
 
     def accepted_result_of_run(self, miner_hotkey: str, recheck_result: JobResult) -> JobResult | None:
         accepted = self._recheck_verdicts.get(NodeOfMiner.of(miner_hotkey, recheck_result.executor_info.uuid))
@@ -168,18 +207,32 @@ class WaveNodeResults:
         self._nodes_yielded_to_a_running_recheck.add(node)
         self._no_yielded_node_is_being_rechecked.clear()
 
-    def note_recheck_of_node_ended(self, node: NodeOfMiner) -> None:
+    def note_recheck_of_node_began(self, node: NodeOfMiner) -> None:
+        self._tell_whether_recheck_of_yielded_node_began(node, True)
+
+    def note_recheck_of_node_ended(self, node: NodeOfMiner, recheck_did_not_run: bool = False) -> None:
         self._nodes_yielded_to_a_running_recheck.discard(node)
         if not self._nodes_yielded_to_a_running_recheck:
             self._no_yielded_node_is_being_rechecked.set()
+        self._tell_whether_recheck_of_yielded_node_began(node, not recheck_did_not_run)
+
+    def _tell_whether_recheck_of_yielded_node_began(self, node: NodeOfMiner, began: bool) -> None:
+        waiting_wave_check = self._recheck_began_by_yielded_node.pop(node, None)
+        if waiting_wave_check is not None and not waiting_wave_check.done():
+            waiting_wave_check.set_result(began)
+
+    async def recheck_of_yielded_node_begins(self, node: NodeOfMiner, max_seconds: float) -> bool:
+        # False: the lane will not run the recheck, so the wave checks the node after all
+        began = self._recheck_began_by_yielded_node.setdefault(node, asyncio.get_running_loop().create_future())
+        try:
+            return await asyncio.wait_for(asyncio.shield(began), max_seconds)
+        except TimeoutError:
+            return True
 
     async def wait_for_rechecks_of_yielded_nodes(self, max_seconds: float) -> None:
         # a node the wave gave up has no row until its recheck ends; closing before that costs it the cycle
-        if max_seconds <= 0:
-            return
-        waiting = asyncio.ensure_future(self._no_yielded_node_is_being_rechecked.wait())
-        await asyncio.wait([waiting], timeout=max_seconds)
-        waiting.cancel()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self._no_yielded_node_is_being_rechecked.wait(), timeout=max_seconds)
 
     def note_cycle_recorded_checked_nodes_as_validated(self) -> None:
         self._cycle_recorded_checked_nodes_as_validated = True
@@ -285,6 +338,10 @@ class RecheckVerdicts:
         if self.wave_results is not None:
             self.wave_results.note_cycle_recorded_checked_nodes_as_validated()
 
-    def note_recheck_of_node_ended(self, node: NodeOfMiner) -> None:
+    def note_recheck_of_node_began(self, node: NodeOfMiner) -> None:
         if self.wave_results is not None:
-            self.wave_results.note_recheck_of_node_ended(node)
+            self.wave_results.note_recheck_of_node_began(node)
+
+    def note_recheck_of_node_ended(self, node: NodeOfMiner, recheck_did_not_run: bool = False) -> None:
+        if self.wave_results is not None:
+            self.wave_results.note_recheck_of_node_ended(node, recheck_did_not_run)

@@ -51,11 +51,16 @@ class _StepDuringWhichTheRecheckIsRequested(_StepThatRecords):
 
 
 def _context_of_a_wave_check(
-    context_factory, scraped_specs: dict, published_gpu_uuids: frozenset[str] | None
+    context_factory,
+    scraped_specs: dict,
+    published_gpu_uuids: frozenset[str] | None,
+    node_is_kept_for_the_wave: bool = False,
 ) -> Context:
     return context_factory(
         state=build_state(specs=scraped_specs),
-        recheck_yield_request=RecheckYieldRequest(asyncio.Event(), published_gpu_uuids),
+        recheck_yield_request=RecheckYieldRequest(
+            asyncio.Event(), published_gpu_uuids, lambda: node_is_kept_for_the_wave
+        ),
     )
 
 
@@ -138,6 +143,31 @@ def miner_task_result(yielded_executor_ids: set[str]) -> Callable[[str], JobResu
 
 
 @pytest.mark.asyncio
+async def test_the_wave_finishes_its_check_of_a_node_it_keeps_for_itself(context_factory) -> None:
+    steps_run: list[str] = []
+    ctx = _context_of_a_wave_check(
+        context_factory,
+        SPECS_OF_AN_IDLE_NODE,
+        frozenset({gpu_uuid_key(PUBLISHED_GPU_UUID)}),
+        node_is_kept_for_the_wave=True,
+    )
+    pipeline = Pipeline(
+        [_StepDuringWhichTheRecheckIsRequested("first", steps_run), _StepThatRecords("second", steps_run)], _Sink()
+    )
+
+    await pipeline.run(ctx)
+
+    assert steps_run == ["first", "second"]
+
+
+async def _wave_job_whose_check_of_a_node_yielded(rest_miner_service, wave_results: WaveNodeResults) -> asyncio.Task:
+    wave_job = asyncio.create_task(_request(rest_miner_service, wave_results=wave_results))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    return wave_job
+
+
+@pytest.mark.asyncio
 async def test_a_node_whose_wave_check_yielded_has_no_row_and_is_free_for_the_recheck(
     rest_miner_service, yielded_executor_ids
 ):
@@ -145,12 +175,33 @@ async def test_a_node_whose_wave_check_yielded_has_no_row_and_is_free_for_the_re
     yielded_executor_ids.add(yielded)
     rest_miner_service.miner_returns(yielded, checked)
     wave_results = _wave_results()
+    wave_job = await _wave_job_whose_check_of_a_node_yielded(rest_miner_service, wave_results)
 
-    job = await _request(rest_miner_service, wave_results=wave_results)
+    recheck_lease = rest_miner_service.locks.take_for_recheck(yielded, "miner-a")
+    wave_results.note_recheck_of_node_began(NodeOfMiner.of("miner-a", yielded))
+    job = await asyncio.wait_for(wave_job, timeout=5)
 
+    assert recheck_lease is not None
     assert {row.executor_info.uuid for row in job["results"]} == {checked}
     assert not wave_results.was_checked_by_wave("miner-a", yielded)
-    assert rest_miner_service.locks.take_for_recheck(yielded, "miner-a") is not None
+
+
+@pytest.mark.asyncio
+async def test_the_wave_checks_a_node_it_yielded_after_all_when_the_recheck_does_not_run(
+    rest_miner_service, yielded_executor_ids
+) -> None:
+    yielded = str(uuid4())
+    yielded_executor_ids.add(yielded)
+    rest_miner_service.miner_returns(yielded)
+    wave_results = _wave_results()
+    wave_job = await _wave_job_whose_check_of_a_node_yielded(rest_miner_service, wave_results)
+    yielded_executor_ids.clear()
+
+    wave_results.note_recheck_of_node_ended(NodeOfMiner.of("miner-a", yielded), recheck_did_not_run=True)
+    job = await asyncio.wait_for(wave_job, timeout=5)
+
+    assert {row.executor_info.uuid for row in job["results"]} == {yielded}
+    assert wave_results.was_checked_by_wave("miner-a", yielded)
 
 
 @pytest.mark.asyncio
@@ -176,6 +227,35 @@ async def test_the_wave_does_not_check_a_node_a_recheck_already_gave_it_a_verdic
     job = await _request(rest_miner_service, wave_results=wave_results)
 
     assert {row.executor_info.uuid for row in job["results"]} == {unchecked}
+
+
+@pytest.mark.asyncio
+async def test_the_wave_checks_a_node_whose_recheck_verdict_was_reached_at_another_price(rest_miner_service) -> None:
+    rechecked = str(uuid4())
+    rest_miner_service.miner_returns(rechecked)
+    wave_results = _wave_results()
+    recheck_result = _job_result(rechecked)
+    recheck_result.run_id = 1
+    recheck_result.executor_info.price_per_gpu = 9.75
+    wave_results.accept(RecordedVerdict(recheck_result, "miner-a", "miner-coldkey", 0.0))
+
+    job = await _request(rest_miner_service, wave_results=wave_results)
+
+    assert {row.executor_info.uuid for row in job["results"]} == {rechecked}
+
+
+@pytest.mark.asyncio
+async def test_a_node_the_wave_checks_for_two_miners_is_no_longer_asked_to_yield(rest_miner_service) -> None:
+    node = str(uuid4())
+    rest_miner_service.miner_returns(node)
+    other_miners_wave_lease = rest_miner_service.locks.take_for_wave(node, "miner-b")
+    rest_miner_service.locks.ask_wave_to_yield(node, "miner-b")
+    wave_results = _wave_results()
+
+    await _request(rest_miner_service, wave_results=wave_results)
+
+    assert not other_miners_wave_lease.yield_requested.is_set()
+    assert wave_results.keeps_node_for_the_wave(node)
 
 
 @pytest.mark.asyncio

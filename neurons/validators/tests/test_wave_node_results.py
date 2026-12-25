@@ -8,6 +8,7 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.node_check_locks import NodeOfMiner
 from services.task.availability import RunningOutageTally
+from services.task.messages import GpuPowerLimitMessages, MachineSpecMessages, PortCountMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
 from services.task.service import HeldReset, TaskService
 
@@ -16,6 +17,7 @@ from core.wave_node_results import (
     RecheckVerdicts,
     RecordedVerdict,
     WaveNodeResults,
+    has_verdict_of_a_full_check,
 )
 
 BATCH = "2026-12-24 11:00:00"
@@ -242,6 +244,7 @@ def test_a_verdict_from_an_earlier_cycle_takes_its_spot_tier_from_the_wave_it_co
 
     [counted] = _rows_counted_for_the_cycle(wave_results, [])
     assert counted.is_spot is True
+    assert counted.spec["is_spot"] is True
 
 
 def test_a_verdict_of_the_waves_own_cycle_keeps_what_its_newer_read_of_the_rented_list_found() -> None:
@@ -274,16 +277,6 @@ def test_a_recheck_of_a_rented_node_never_replaces_the_waves_row() -> None:
     verdicts.record(_result(run_id=1, rented=True), "miner-a", "coldkey-a")
 
     assert not wave_results.has_verdict("miner-a", NODE)
-
-
-def test_a_verdict_from_an_earlier_cycle_is_not_paid_to_a_provider_the_wave_it_counts_for_finds_banned() -> None:
-    verdicts = _recheck_verdicts()
-    wave_results = verdicts.open_wave_results(NEXT_BATCH, _rented_list(banned_hotkeys=["miner-a"]))
-
-    verdicts.record(_result(run_id=1, batch=BATCH), "miner-a", "coldkey-a")
-
-    [counted] = _rows_counted_for_the_cycle(wave_results, [])
-    assert counted.is_provider_banned is True
 
 
 def test_a_verdict_from_an_earlier_cycle_takes_its_filler_averages_from_the_wave_it_counts_for() -> None:
@@ -364,18 +357,79 @@ def test_a_verdict_of_a_node_with_a_gpu_banned_at_wave_start_is_left_to_the_wave
     assert not wave_results.has_verdict("miner-a", NODE)
 
 
-def test_a_verdict_from_an_earlier_cycle_takes_gpu_splitting_from_the_wave_it_counts_for() -> None:
+def test_a_verdict_reached_under_another_gpu_splitting_rule_than_the_waves_is_left_to_the_waves_own_check() -> None:
     verdicts = _recheck_verdicts()
-    recheck_result = _result(run_id=1, batch=BATCH)
-    recheck_result.spec["storage_limit_supported"] = True
     wave_results = verdicts.open_wave_results(
         NEXT_BATCH, RentedExecutorsResponse(executors={}, gpu_splitting_config={NODE: 2})
     )
 
+    verdicts.record(_result(run_id=1, batch=BATCH), "miner-a", "coldkey-a")
+
+    assert not wave_results.has_verdict("miner-a", NODE)
+
+
+@pytest.mark.parametrize(
+    "banned_at_wave_start",
+    [
+        {"banned_provider_guids": [GPU]},
+        {"banned_guids": [OTHER_GPU]},
+        {"banned_hotkeys": ["miner-a"]},
+        {"banned_coldkeys": ["coldkey-a"]},
+        {"banned_executor_ids": [NODE]},
+    ],
+    ids=["provider-card", "card-only-the-kernel-reported", "hotkey", "coldkey", "node"],
+)
+def test_a_verdict_from_an_earlier_cycle_of_a_provider_the_wave_finds_banned_is_left_to_the_waves_own_check(
+    banned_at_wave_start: dict[str, list[str]],
+) -> None:
+    verdicts = _recheck_verdicts()
+    recheck_result = _result(run_id=1, batch=BATCH)
+    recheck_result.kernel_gpu_uuids_read = [OTHER_GPU]
+    wave_results = verdicts.open_wave_results(NEXT_BATCH, _rented_list(**banned_at_wave_start))
+
     verdicts.record(recheck_result, "miner-a", "coldkey-a")
 
-    [counted] = _rows_counted_for_the_cycle(wave_results, [])
-    assert (counted.supports_gpu_splitting, counted.gpu_splitting_min_count) == (True, 2)
+    assert not wave_results.has_verdict("miner-a", NODE)
+
+
+@pytest.mark.parametrize(
+    "reason_of_a_withheld_verdict",
+    [
+        PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.reason,
+        GpuPowerLimitMessages.TIER_STATE_UNKNOWN.reason,
+        MachineSpecMessages.SCRAPE_GPU_RESET_IN_PROGRESS.reason,
+    ],
+)
+def test_a_check_that_withheld_its_verdict_is_no_full_check(reason_of_a_withheld_verdict: str) -> None:
+    withheld = _result(passed=False, run_id=1)
+    withheld.failure_reason_code = reason_of_a_withheld_verdict
+
+    assert not has_verdict_of_a_full_check(withheld)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recheck_did_not_run", [True, False])
+async def test_the_waves_check_of_a_yielded_node_learns_whether_its_recheck_runs(recheck_did_not_run: bool) -> None:
+    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+    yielded_node = NodeOfMiner.of("miner-a", NODE)
+    recheck_begins = asyncio.create_task(wave_results.recheck_of_yielded_node_begins(yielded_node, max_seconds=60))
+    await asyncio.sleep(0)
+
+    if recheck_did_not_run:
+        wave_results.note_recheck_of_node_ended(yielded_node, recheck_did_not_run=True)
+    else:
+        wave_results.note_recheck_of_node_began(yielded_node)
+
+    assert await asyncio.wait_for(recheck_begins, timeout=1) is not recheck_did_not_run
+
+
+@pytest.mark.asyncio
+async def test_the_waves_check_of_a_yielded_node_stops_waiting_for_the_lane_at_its_limit() -> None:
+    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+
+    recheck_begins = await wave_results.recheck_of_yielded_node_begins(NodeOfMiner.of("miner-a", NODE), 0.01)
+
+    assert recheck_begins
 
 
 def test_a_pass_carried_from_between_two_waves_is_no_reading_of_what_the_validator_reaches_now() -> None:

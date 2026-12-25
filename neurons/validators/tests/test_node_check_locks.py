@@ -63,3 +63,14 @@ def test_a_late_release_of_an_ended_check_does_not_free_the_next_checks_lease() 
 
     assert locks.recheck_leases() == [recheck_lease]
     assert recheck_lease.run_id > ended_wave_lease.run_id
+
+
+def test_a_cancelled_yield_request_lets_every_wave_check_of_the_node_run_to_its_end() -> None:
+    locks = NodeCheckLocks()
+    first_miners_lease = locks.take_for_wave("node", "miner-a")
+    locks.take_for_wave("node", "miner-b")
+    locks.ask_wave_to_yield("node", "miner-a")
+
+    locks.cancel_wave_yield("node")
+
+    assert not first_miners_lease.yield_requested.is_set()
