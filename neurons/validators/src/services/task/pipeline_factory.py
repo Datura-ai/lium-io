@@ -84,6 +84,7 @@ from .checks import (
     PostRentalGpuRecheckCheck,
     ProviderMaintenanceCheck,
     ProviderSideLoadCheck,
+    ReclaimableSecureCheck,
     RegistryPullCheck,
     RentalEgressGuardCheck,
     RentalNetworkCheck,
@@ -482,6 +483,8 @@ class PipelineFactory:
                 RentalNetworkCheck(),
                 # a host with IPv4 forwarding off gives every pod a network that reaches nothing; same place
                 HostIpForwardCheck(),
+                # fatal, so after the stale container cleanup too, and before the rented short-circuit
+                ReclaimableSecureCheck(),
                 PortConnectivityCheck(),
                 PortCountCheck(),
                 # Before the rented short-circuit; it leaves a rented node alone itself (no pull beside a
@@ -668,6 +671,7 @@ class PipelineFactory:
                 HostPidMaxCheck(),
                 RentalNetworkCheck(),
                 HostIpForwardCheck(),
+                ReclaimableSecureCheck(),
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
@@ -788,6 +792,7 @@ class PipelineFactory:
                 GpuVramPrecheck(),
                 GraceHostArchCheck(),
                 SpecFloorCheck(),
+                ReclaimableSecureCheck(),
                 # DAH-2928: pure-data report on specs.disk_health, same place as in build_checks.
                 DiskHealthCheck(),
                 # one NVML read, no CUDA: safe in dry run, and a broken card is not rented out

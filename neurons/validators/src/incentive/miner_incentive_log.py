@@ -78,7 +78,7 @@ from pydantic import BaseModel, Field
 
 from core.log_message import _m, _StructuredMessage, get_extra_info
 from services.executor_image_policy import image_remediation
-from services.const import MIN_PORT_COUNT
+from services.const import MIN_IDLE_PAY_KERNEL, MIN_PORT_COUNT
 
 if TYPE_CHECKING:
     from incentive.rental_limits import (
@@ -138,6 +138,8 @@ class ZeroIncentiveReason(StrEnum):
     FILLER_LOW_OUTPUT = "filler_low_output"
     # Rented (appended): a non-fatal check zeroed the score while the rental runs on; context.detail has its values
     RENTED_SCORE_ZEROED = "rented_score_zeroed"
+    # Group B (appended): idle on a Linux kernel older than MIN_IDLE_PAY_KERNEL (DAH-7683)
+    KERNEL_BELOW_MINIMUM = "kernel_below_minimum"
 
 
 # The reason code a failed run carries when no check produced one (an exception in the pipeline).
@@ -471,6 +473,20 @@ class MinerLogLine(BaseModel):
                 "min_ram_to_vram_rate": measured.rate,
                 "required_ram_gb": required_ram_gb,
             },
+        )
+
+    @staticmethod
+    def no_payout_because_kernel_below_minimum(result: JobResult, kernel: str) -> MinerLogLine:
+        required = ".".join(map(str, MIN_IDLE_PAY_KERNEL))
+        return MinerLogLine._no_payout(
+            result,
+            reason=ZeroIncentiveReason.KERNEL_BELOW_MINIMUM,
+            message=(
+                f"No unrented incentive: this executor runs Linux kernel {kernel}. On a kernel older than {required}, "
+                "a large write by a renter can stop Docker on the whole node. Install kernel "
+                f"{required} or newer and reboot the host, or rent this executor out to earn."
+            ),
+            extra_fields={"kernel": kernel, "required_kernel": required},
         )
 
     @staticmethod

@@ -253,7 +253,9 @@ class _FakeRentalDockerClient:
             restart_count=0, error=None, oom_killed=False,
         )
 
-    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
+    async def start(
+        self, *, container_name: str, network: str | None = None, network_id: str | None = None, timeout: int | None = None
+    ) -> None:
         self.started_containers.append(container_name)
         self.start_networks.append(network)
         if self.start_error is not None:
@@ -15021,7 +15023,7 @@ async def test_a_pod_never_starts_on_a_bridge_without_the_egress_drop(docker_ser
                 raise RentalPodBridgeGone("Docker network gone since its egress drop was applied")
             return "cid"
 
-        async def start(self, *, container_name, network=None, network_id=None):
+        async def start(self, *, container_name, network=None, network_id=None, timeout=None):
             events.append(("start", network, network_id))
             if outcome == "bridge_gone_after_the_guard":
                 raise RentalPodBridgeGone("Docker network gone since its egress drop was applied")
@@ -15077,6 +15079,82 @@ async def test_a_pod_never_starts_on_a_bridge_without_the_egress_drop(docker_ser
         assert not [
             c for c in docker_service.redis_service.set.await_args_list if RENTAL_PROBE_FAILED_PREFIX in str(c.args[:1])
         ]
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_session", [True, False])
+@pytest.mark.parametrize(
+    "answer", ["", "gpu_page_pool_set emptied", "gpu_page_pool_failed write_denied", OSError("lost"), TimeoutError()]
+)
+async def test_every_pod_start_empties_the_gpu_page_pool_first(docker_service, monkeypatch, caplog, own_session, answer):
+    # a create and an edit's undo lend their session, a start of an existing pod opens its own: all pass this guard
+    events = []
+
+    async def guard(ssh, attempts=None, required_network_id=None):
+        events.append("rules")
+        return {}, None
+
+    async def run(ssh, command, timeout, input=None):
+        events.append(command)
+        if isinstance(answer, TimeoutError):
+            await asyncio.sleep(3 * timeout)  # the longest the helper takes
+        if isinstance(answer, Exception):
+            raise answer
+        return _make_ssh_command_result(stdout=answer)
+
+    monkeypatch.setattr(docker_service_module, "PRE_START_GUARD_SECONDS", 2)
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        yield Mock()
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
+    monkeypatch.setattr(docker_service_module, "_run_closing_channel_on_timeout", run)
+
+    network_id = await docker_service._guard_pod_network_before_start(
+        docker_client=Mock(ensure_network=AsyncMock(return_value="guarded-id")),
+        ssh_client=None if own_session else Mock(),
+        connect=connect if own_session else None,
+        network=rental_network_for("pod_a"),
+        default_extra={},
+    )
+
+    assert network_id == "guarded-id"  # a failed emptying never refuses the start
+    assert events == ["rules", docker_service_module.EMPTY_GPU_PAGE_POOL]
+    logged = "GPU_PAGE_POOL_NOT_EMPTIED" in caplog.text
+    assert logged is (isinstance(answer, Exception) or "failed" in answer)
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_session", [True, False])
+async def test_a_stuck_emptying_refuses_the_start_only_on_the_callers_session(docker_service, monkeypatch, own_session):
+    ssh = Mock()
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        yield ssh
+
+    monkeypatch.setattr(
+        "services.task.checks.rental_egress_guard.apply_rental_egress_guard", AsyncMock(return_value=({}, None))
+    )
+    stuck = AsyncMock(side_effect=docker_service_module.SshSessionMayStillBeTakenError("x"))
+    monkeypatch.setattr(docker_service_module, "_run_closing_channel_on_timeout", stuck)
+    guarded = docker_service._guard_pod_network_before_start(
+        docker_client=Mock(ensure_network=AsyncMock(return_value="guarded-id")),
+        ssh_client=None if own_session else ssh,
+        connect=connect if own_session else None,
+        network=rental_network_for("pod_a"),
+        default_extra={},
+    )
+
+    if own_session:
+        assert await guarded == "guarded-id"
+        ssh.abort.assert_called_once_with()  # its close waits on nothing
+    else:
+        with pytest.raises(docker_service_module.RentalEgressGuardRefused):
+            await guarded
 
 
 @pytest.mark.real_egress_guard
@@ -15406,7 +15484,7 @@ async def test_a_bridge_renewal_never_takes_the_session_the_guards_inventory_nee
             events.append("start")
             return "cid"
 
-        async def start(self, *, container_name, network=None, network_id=None):
+        async def start(self, *, container_name, network=None, network_id=None, timeout=None):
             events.append("start")
 
         async def container_identity(self, *, container_name):
