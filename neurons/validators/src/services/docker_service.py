@@ -6580,8 +6580,9 @@ class DockerService:
         # a kept volume. Alpine's stat cannot read it; an unknown one reads as 0, before any boot
         read = (
             'files=$(ls -A /v) && case "$files" in ""|lost+found) '
-            "echo empty $(stat -c %W /v) $(sed -n 's/^btime //p' /proc/stat);; esac"
+            "echo empty $(stat -c %W /v) $(sed -n 's/^btime //p' /proc/stat) $(date +%s);; esac"
         )
+        asked_at = datetime.now(timezone.utc)
         try:
             result = await ssh_client.run(
                 f"/usr/bin/docker volume inspect {volume} >/dev/null || exit 3; timeout 60 /usr/bin/docker run --rm "
@@ -6592,13 +6593,15 @@ class DockerService:
             answer = (result.stdout or "").split()
             if result.exit_status != 0 or answer[:1] != ["empty"]:
                 return False
-            made_at, booted_at = (datetime.fromtimestamp(int(seconds), timezone.utc) for seconds in answer[1:])
+            made_at, booted_at, host_now = (datetime.fromtimestamp(int(seconds), timezone.utc) for seconds in answer[1:])
             if made_at <= booted_at or self.backend_client is None:
                 return False
             # an unused volume is empty as well: new only if the pod is older than the boot the volume was made after
             rented = await self.backend_client.get_rented_executors_now()
             pods = [pod for node in (rented.executors if rented else {}).values() for pod in node.pods]
             created_at = next((pod.created_at for pod in pods if pod.pod_id == pod_id), None)
+            # created_at is on our clock, and the host's may be hours off
+            booted_at += asked_at - host_now
             return created_at is not None and created_at.replace(tzinfo=created_at.tzinfo or timezone.utc) < booted_at
         except Exception as exc:
             logger.warning(

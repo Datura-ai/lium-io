@@ -435,26 +435,32 @@ async def test_with_no_container_left_the_pod_starts_from_its_image_and_the_rent
     assert spec.keep_layer is None and spec.image == done.payload.docker_image
 
 
-BOOT = 1_700_000_000
-BEFORE_BOOT, AFTER_BOOT = (datetime.fromtimestamp(BOOT + hours * 3600, timezone.utc) for hours in (-24, 24))
+BOOT, NOW, HOUR = 1_700_000_000, int(time.time()), 3600
+BEFORE_BOOT, HOURS_BEFORE, HOURS_AFTER, AFTER_BOOT = (
+    datetime.fromtimestamp(BOOT + hours * HOUR, timezone.utc) for hours in (-24, -3, 3, 24)
+)
 
 
 @pytest.mark.parametrize(
     "path, read, rented_since, starts",
     [
-        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), BEFORE_BOOT, False),
-        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), BEFORE_BOOT, False),
-        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), BEFORE_BOOT.replace(tzinfo=None), False),
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n"), BEFORE_BOOT, False),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n"), BEFORE_BOOT, False),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n"), BEFORE_BOOT.replace(tzinfo=None), False),
+        # the host's clock is 7 h behind ours: the pod is older than the boot
+        ("/root", _ssh_result(stdout=f"empty {BOOT - 7 * HOUR + 60} {BOOT - 7 * HOUR} {NOW - 7 * HOUR}\n"), HOURS_BEFORE, False),
         # the kept volume, with files, never used, or emptied by the renter
-        ("/root", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT}\n"), BEFORE_BOOT, True),
+        ("/root", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT} {NOW}\n"), BEFORE_BOOT, True),
         ("/root", _ssh_result(stdout=""), BEFORE_BOOT, True),
         ("/workspace", _ssh_result(stdout=""), BEFORE_BOOT, True),
-        ("/workspace", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT}\n"), BEFORE_BOOT, True),
-        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), AFTER_BOOT, True),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT} {NOW}\n"), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n"), AFTER_BOOT, True),
+        # 7 h ahead: the pod was rented after the boot, and its volume never used
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 7 * HOUR + 60} {BOOT + 7 * HOUR} {NOW + 7 * HOUR}\n"), HOURS_AFTER, True),
         # not certain: the pod starts as before
-        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), None, True),
-        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), None, True),
-        ("/workspace", _ssh_result(stdout=f"empty 0 {BOOT}\n"), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n"), None, True),
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n"), None, True),
+        ("/workspace", _ssh_result(stdout=f"empty 0 {BOOT} {NOW}\n"), BEFORE_BOOT, True),
         ("/workspace", _ssh_result(stdout="empty\n"), BEFORE_BOOT, True),
         ("/root", _ssh_result(exit_status=125, stderr="cannot pull"), BEFORE_BOOT, True),
     ],
@@ -500,7 +506,7 @@ async def test_a_kept_container_or_an_encrypted_volume_is_not_asked_whether_it_i
         monkeypatch.setattr(DockerService, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
         monkeypatch.setattr(DockerService, "_volume_holds_gocryptfs", AsyncMock(return_value=False))
     done = await recreate(
-        Helper(**asked), enable_volume_encryption=encrypted, volume_read=_ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n")
+        Helper(**asked), enable_volume_encryption=encrypted, volume_read=_ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n")
     )
 
     assert getattr(done.result, "failure_step", None) != "workspace_volume_missing"
