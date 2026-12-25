@@ -220,8 +220,21 @@ def ssh_ready_timeout(deadline_monotonic: float | None) -> float:
     return max(DIND_MIN_SSH_READY_TIMEOUT_SECONDS, min(DIND_SSH_READY_TIMEOUT_SECONDS, left))
 
 
-# How long the removal of the probe container may take on the way out of a probe.
-REMOVE_TIMEOUT_SECONDS = 20
+# How long the removal of a probe container may take. Enforced on the node, as DIND_RUN_TIMEOUT_SECONDS is;
+# the grace covers an SSH link that died. 20 s in all: it runs inside the 60 s limit of a semi-batch chunk.
+REMOVE_TIMEOUT_SECONDS = 15
+REMOVE_SSH_GRACE_SECONDS = 5
+
+
+async def remove_probe_container(ssh_client: SSHClientConnection, name: str) -> None:
+    """Raises TimeoutError when the node's Docker did not answer in time."""
+    async with asyncio.timeout(REMOVE_TIMEOUT_SECONDS + REMOVE_SSH_GRACE_SECONDS):
+        result = await ssh_client.run(
+            f"timeout -s KILL {REMOVE_TIMEOUT_SECONDS} {DockerCommand.remove_with_volumes(name)}"
+        )
+    # `timeout` sent SIGKILL: 137 from a shell, -1 from asyncssh, 124 from the Rust coreutils of newer Ubuntu
+    if result.exit_status in (124, 137, -1):
+        raise TimeoutError(f"docker rm did not end within {REMOVE_TIMEOUT_SECONDS} s")
 
 
 class DindVerifier:
@@ -350,8 +363,7 @@ class DindVerifier:
 
     async def _remove_container(self, ssh_client: SSHClientConnection, name: str, log_ctx: dict[str, Any]) -> None:
         try:
-            async with asyncio.timeout(REMOVE_TIMEOUT_SECONDS):
-                await ssh_client.run(DockerCommand.remove_with_volumes(name))
+            await remove_probe_container(ssh_client, name)
         except Exception as e:  # noqa: BLE001 — the probe's own verdict is already decided
             logger.warning(
                 _m("DinD container removal failed", extra=get_extra_info({**log_ctx, "error": str(e)}))

@@ -174,12 +174,13 @@ class PortsMeasurement(Measurement):
         # without Sysbox an unrented node fails, so a saved miss would repeat that failure for the whole window
         if (
             not state.verified_port_pairs
-            or not state.sysbox_runtime
             or state.dind_probe_error
             or state.host_runtime_fault
             or state.external_probe_blocked
             or state.port_probe_connection_lost
+            or not state.sysbox_runtime
             or state.sysbox_daemon_down
+            or scrape_measured_sysbox_down(state.specs)
             or "port_verify_first_miss" in state.specs
         ):
             return None
@@ -539,7 +540,10 @@ class PortConnectivityCheck:
                 "state": updated_state,
             },
             measurement=(
-                None if short_of_ports else PortsMeasurement.of_clean_pass(updated_state, held_pairs)
+                None
+                # a rented node keeps its known Sysbox value even when the probe measured Sysbox broken
+                if short_of_ports or result.sysbox_measured is False
+                else PortsMeasurement.of_clean_pass(updated_state, held_pairs)
             ),
         )
 
