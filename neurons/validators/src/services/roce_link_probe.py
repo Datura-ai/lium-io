@@ -435,9 +435,9 @@ def seconds_left_for_probes(job_started_at: float) -> float:
     return settings.JOB_TIME_OUT - CYCLE_JOB_WAIT_SECONDS - seconds_spent - PROBE_TAIL_MARGIN_SECONDS
 
 
-def budget_left_for_probe(job_started_at: float) -> float:
-    """How long the sweep may run: its own ceiling, or the time this job has left if that is less."""
-    return min(float(PROBE_BUDGET_SECONDS), seconds_left_for_probes(job_started_at))
+def budget_left_for_probe(job_started_at: float, reserved_seconds: float = 0) -> float:
+    """How long the sweep may run: its own ceiling, or the time this job has left after the reserve if that is less."""
+    return min(float(PROBE_BUDGET_SECONDS), seconds_left_for_probes(job_started_at) - reserved_seconds)
 
 
 async def measure_and_attach(

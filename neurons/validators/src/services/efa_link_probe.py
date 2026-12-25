@@ -22,6 +22,7 @@ import asyncssh
 from core.utils import _m, get_extra_info
 from services.const import PROBE_CONTAINER_NAME
 from services.roce_link_probe import (
+    OVERLAY_PROBE_SECONDS,
     PROBE_HANDSHAKE_PORT,
     PROBE_ITERATIONS,
     PROBE_MINIMUM_BUDGET_SECONDS,
@@ -214,7 +215,7 @@ async def measure_and_attach(
         pairs = pairs_to_measure(results)
         if not pairs:
             return
-        budget_seconds = budget_left_for_probe(job_started_at)
+        budget_seconds = budget_left_for_probe(job_started_at, OVERLAY_PROBE_SECONDS)
         if budget_seconds < PROBE_MINIMUM_BUDGET_SECONDS:
             logger.info(
                 _m(

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
-from services import efa_link_probe
+from services import efa_link_probe, roce_link_probe
 from services.task.models import JobResult
 
 EFA_PORT = {"device": "rdmap87s0", "driver": "efa", "link_layer": "Unknown", "state": "4: ACTIVE"}
@@ -100,6 +100,24 @@ async def test_no_probe_runs_until_a_reviewed_image_digest_is_pinned(monkeypatch
     assert "efa_link_measurements" not in a.spec
 
 
+@pytest.mark.parametrize("seconds_left, timeouts", [(300, [180]), (100, [60]), (60, [20]), (59, []), (40, [])])
+@pytest.mark.asyncio
+async def test_the_sweep_leaves_the_overlay_probe_its_time(monkeypatch, seconds_left, timeouts):
+    used = []
+
+    async def cut_off(sweep, timeout):
+        sweep.close()
+        used.append(timeout)
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(roce_link_probe, "seconds_left_for_probes", lambda _: seconds_left)
+    monkeypatch.setattr(efa_link_probe.asyncio, "wait_for", cut_off)
+
+    await efa_link_probe.measure_and_attach([host(uuid, [EFA_PORT]) for uuid in "ab"], "key", {}, 0.0)
+
+    assert used == timeouts
+
+
 @pytest.mark.parametrize("failure", ["ssh_closed", "blackhole"])
 @pytest.mark.asyncio
 async def test_an_unreachable_host_is_recorded_as_failed_and_the_healthy_pair_is_still_measured(monkeypatch, failure):
@@ -129,7 +147,7 @@ async def test_an_unreachable_host_is_recorded_as_failed_and_the_healthy_pair_is
     monkeypatch.setattr(efa_link_probe, "_connected", connected)
     monkeypatch.setattr(efa_link_probe.asyncssh, "import_private_key", lambda _: None)
     # the real 180 s budget and 120 s ssh timeout, scaled by 1000
-    monkeypatch.setattr(efa_link_probe, "budget_left_for_probe", lambda _: 0.18)
+    monkeypatch.setattr(efa_link_probe, "budget_left_for_probe", lambda *_: 0.18)
     monkeypatch.setattr(efa_link_probe, "PROBE_MINIMUM_BUDGET_SECONDS", 0)
     monkeypatch.setattr(efa_link_probe, "CLIENT_RETRY_DELAY_SECONDS", 0.002)
 
