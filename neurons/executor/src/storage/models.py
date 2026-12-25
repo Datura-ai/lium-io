@@ -21,6 +21,7 @@ class StorageEngine(StrEnum):
 class WorkspaceMode(StrEnum):
     PLAIN_VOLUME = "plain_volume"
     ENCRYPTED_RUNNING = "encrypted_running"
+    CONTAINER = "container"  # DAH-8883: a folder of the running pod outside its volume
     # `encrypted_bootstrap` (DAH-3274) is gone on purpose: it carried the pod's gocryptfs
     # passphrase in this spec and into the helper's `docker run -e`, i.e. onto the provider's
     # disk. An encrypted volume is restored through the running pod's own mount only.
@@ -29,6 +30,8 @@ class WorkspaceMode(StrEnum):
 # Keys a spec must not carry at all. A validator that still sends one is refused before any
 # command is built, so the secret is never read past the parser.
 FORBIDDEN_WORKSPACE_KEYS = frozenset({"volume_passphrase"})
+# kernel views, and the encrypted volume's raw files (/lium-cipher): no renter data to back up or restore there
+SYSTEM_PATHS = ("/proc", "/sys", "/dev", "/lium-cipher")
 
 
 class ReporterResource(StrEnum):
@@ -104,8 +107,11 @@ class WorkspaceSpec:
             raise OperationSpecError(f"workspace.mode must be one of: {supported}") from error
 
         container_name = _optional_nullable_string(value, "container_name")
-        if mode is WorkspaceMode.ENCRYPTED_RUNNING and not container_name:
-            raise OperationSpecError("workspace.container_name is required for encrypted_running")
+        if mode is not WorkspaceMode.PLAIN_VOLUME and not container_name:
+            raise OperationSpecError(f"workspace.container_name is required for {mode.value}")
+        requested_path = _absolute_path(_required_string(value, "requested_path"), "workspace.requested_path")
+        if mode is WorkspaceMode.CONTAINER and any(requested_path.is_relative_to(path) for path in SYSTEM_PATHS):
+            raise OperationSpecError(f"{requested_path} is a system folder and cannot be backed up or restored")
         bootstrap = value.get("bootstrap", False)
         if not isinstance(bootstrap, bool):
             raise OperationSpecError("workspace.bootstrap must be a boolean")
@@ -121,7 +127,7 @@ class WorkspaceSpec:
             mode=mode,
             volume_name=_safe_identifier(_required_string(value, "volume_name"), "workspace.volume_name"),
             volume_path=_absolute_path(_required_string(value, "volume_path"), "workspace.volume_path"),
-            requested_path=_absolute_path(_required_string(value, "requested_path"), "workspace.requested_path"),
+            requested_path=requested_path,
             container_name=_safe_identifier(container_name, "workspace.container_name") if container_name else None,
             bootstrap=bootstrap,
             exclude_patterns=tuple(exclude_patterns),
@@ -297,7 +303,8 @@ def _safe_identifier(value: str, key: str) -> str:
 
 
 def _absolute_path(value: str, key: str) -> PurePosixPath:
-    path = PurePosixPath(value)
+    # a leading "//" survives PurePosixPath and would not match a folder below "/"
+    path = PurePosixPath(re.sub("^/+", "/", value))
     if not path.is_absolute() or ".." in path.parts:
         raise OperationSpecError(f"{key} must be an absolute path without '..'")
     return path

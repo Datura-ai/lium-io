@@ -1,5 +1,7 @@
 import logging
+import re
 import shlex
+from pathlib import PurePosixPath
 from uuid import UUID
 
 from asyncssh import SSHKey
@@ -251,7 +253,15 @@ class StorageDispatch:
             )
 
     @staticmethod
+    def _workspace_mode(encrypted: bool, volume_path: str, requested_path: str) -> str:
+        # the executor collapses leading slashes; PurePosixPath keeps "//root/new" outside "/root"
+        if not PurePosixPath(re.sub("^/+", "/", requested_path)).is_relative_to(volume_path):
+            return "container"  # DAH-8883: outside the volume, reached through the running pod
+        return "encrypted_running" if encrypted else "plain_volume"
+
+    @staticmethod
     def _restic_backup_operation_spec(payload: BackupContainerRequest) -> dict[str, object]:
+        requested_path = payload.backup_path or payload.source_volume_path
         return {
             "operation_id": payload.backup_log_id,
             "pod_id": payload.pod_id,
@@ -263,10 +273,10 @@ class StorageDispatch:
                 payload.repository_password,
             ),
             "workspace": {
-                "mode": "encrypted_running" if payload.volume_encrypted else "plain_volume",
+                "mode": StorageDispatch._workspace_mode(payload.volume_encrypted, payload.source_volume_path, requested_path),
                 "volume_name": payload.source_volume,
                 "volume_path": payload.source_volume_path,
-                "requested_path": payload.backup_path or payload.source_volume_path,
+                "requested_path": requested_path,
                 "container_name": payload.container_name,
                 "exclude_patterns": payload.exclude_patterns,
             },
@@ -280,6 +290,7 @@ class StorageDispatch:
 
     @staticmethod
     def _restic_restore_operation_spec(payload: RestoreContainerRequest) -> dict[str, object]:
+        requested_path = payload.restore_path or payload.target_volume_path
         return {
             "operation_id": payload.restore_log_id,
             "pod_id": payload.pod_id,
@@ -292,10 +303,10 @@ class StorageDispatch:
                 payload.repository_password,
             ),
             "workspace": {
-                "mode": "encrypted_running" if payload.volume_encrypted else "plain_volume",
+                "mode": StorageDispatch._workspace_mode(payload.volume_encrypted, payload.target_volume_path, requested_path),
                 "volume_name": payload.target_volume,
                 "volume_path": payload.target_volume_path,
-                "requested_path": payload.restore_path or payload.target_volume_path,
+                "requested_path": requested_path,
                 "container_name": payload.container_name,
             },
             "reporter": {

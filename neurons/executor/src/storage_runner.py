@@ -73,7 +73,7 @@ def main() -> int:
         if arguments.in_helper:
             # the helper's entrypoint: restic as a child, retries and reporting, all outside the executor container
             workspace = (
-                NamespaceWorkspace(arguments.namespace_pid, PurePosixPath(arguments.workspace))
+                NamespaceWorkspace(arguments.namespace_pid, arguments.container_id, PurePosixPath(arguments.workspace))
                 if arguments.namespace_pid
                 else LocalWorkspace(Path(arguments.workspace))
             )
@@ -139,8 +139,9 @@ def _parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--workspace", help="in the helper: the workspace path")
     parser.add_argument(
-        "--namespace-pid", type=int, help="in the helper: the encrypted rental's PID for nsenter"
+        "--namespace-pid", type=int, help="in the helper: the PID of the pod whose namespaces it joins"
     )
+    parser.add_argument("--container-id", help="in the helper: the container that PID must belong to")
     return parser.parse_args()
 
 

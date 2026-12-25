@@ -81,7 +81,7 @@ def _operation_payload(
         "volume_path": "/root",
         "requested_path": requested_path,
     }
-    if mode == "encrypted_running":
+    if mode != "plain_volume":
         workspace["container_name"] = "rental-pod"
     if bootstrap is not None:
         workspace["bootstrap"] = bootstrap
@@ -900,7 +900,7 @@ def test_in_helper_restore_uses_native_json_restore_to_requested_directory() -> 
 
 def _encrypted_workspace(path: str, read_only: bool = True) -> NamespaceWorkspace:
     """the in-helper encrypted workspace: the path as the rental sees it"""
-    return NamespaceWorkspace(4321, PurePosixPath(path))
+    return NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath(path))
 
 
 def test_encrypted_backup_runs_restic_inside_the_rental_namespaces() -> None:
@@ -916,9 +916,10 @@ def test_encrypted_backup_runs_restic_inside_the_rental_namespaces() -> None:
     assert "docker" not in " ".join(command)  # already in the helper: no per-command docker run
     launcher = command.index(RENTAL_EXEC_SOURCE)
     assert command[launcher - 3 : launcher] == ["-I", "-S", "-c"]
-    # pid, rental-side working directory, the same path checked inside the rental, restic and CA opened beforehand
+    # pid and the container it must belong to, rental-side working directory, the same path checked inside the rental,
+    # restic and CA opened beforehand
     assert command[launcher + 1 :] == [
-        "4321", "/root/checkpoints", "/root/checkpoints", "/usr/local/bin/restic", CA_BUNDLE,
+        "4321", CONTAINER_ID, "/root/checkpoints", "/root/checkpoints", "/usr/local/bin/restic", CA_BUNDLE,
         "--no-cache", "backup", "--json", ".",
     ]
     assert not any("/proc/" in argument for argument in command[launcher + 1 :])
@@ -936,7 +937,7 @@ def test_encrypted_restore_preserves_user_xattrs() -> None:
     assert cwd is None
     launcher = command.index(RENTAL_EXEC_SOURCE)
     # no backup pre-check; restic creates the target inside the rental's root, from the rental's /
-    assert command[launcher + 1 : launcher + 4] == ["4321", "/", ""]
+    assert command[launcher + 1 : launcher + 5] == ["4321", CONTAINER_ID, "/", ""]
     assert command[command.index("--target") + 1] == "/root/restored"
     assert not any("/proc/4321" in argument for argument in command)
     assert "restore" in command
@@ -1787,7 +1788,7 @@ def test_encrypted_backup_preflight_lets_an_absent_path_through(
         return real_run([sys.executable, *command[start + 1 :]], capture_output=True, text=True)
 
     monkeypatch.setattr("storage.workspace.subprocess.run", run_locally)
-    validate = lambda: WorkspaceResolver(docker_binary="docker")._validate_encrypted_path(  # noqa: E731
+    validate = lambda: WorkspaceResolver(docker_binary="docker")._validate_running_path(  # noqa: E731
         image="executor:test",
         pid=1,
         visible_root=PurePosixPath(str(tmp_path)),
@@ -1824,7 +1825,7 @@ def test_encrypted_path_check_reports_the_real_failure(
         lambda command, **kwargs: SimpleNamespace(returncode=returncode, stdout="", stderr=stderr),
     )
     with pytest.raises(WorkspaceResolutionError) as raised:
-        WorkspaceResolver(docker_binary="docker")._validate_encrypted_path(
+        WorkspaceResolver(docker_binary="docker")._validate_running_path(
             image="executor:test",
             pid=123,
             visible_root=PurePosixPath("/proc/123/root"),
@@ -2135,34 +2136,141 @@ def test_partial_restore_counts_files_left_on_the_pod() -> None:
     assert final["processed_files"] == 398
 
 
-def test_real_restic_finds_the_parent_when_the_backup_path_changes(
+def test_real_restic_finds_each_folders_own_parent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, restic_binary: str
 ) -> None:
-    """An encrypted pod's /proc/<pid>/root path changes on restart: the second backup must still find its parent."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    for index in range(20):
-        (workspace / f"file{index}").write_text(str(index))
-    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(_operation_payload()), LocalWorkspace(workspace))
+    """DAH-8883: a pod may back up several folders into its one repository; each must find its own last snapshot."""
     commands = []
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(_operation_payload()), LocalWorkspace(tmp_path))
     monkeypatch.setattr(runner, "_stream", lambda command, **kwargs: commands.append(command) or (0, {"snapshot_id": SNAPSHOT_ID}))
     runner._backup()
     env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD": "test"}
     subprocess.run([restic_binary, "init"], env=env, check=True, capture_output=True)
 
     summaries = []
-    for name in ("before-restart", "after-restart"):
+    for name in ("root", "data", "root", "data"):
         path = tmp_path / name
-        path.symlink_to(workspace)
-        # restic reads the backup path from PWD, as the shell's cd leaves it
+        if not path.exists():
+            path.mkdir()
+            for index in range(20):
+                (path / f"{name}{index}").write_text(name)
         result = subprocess.run(
             [restic_binary, *commands[0]], cwd=path, env={**env, "PWD": str(path)}, check=True, capture_output=True, text=True
         )
         summaries.append(next(m for m in map(json.loads, result.stdout.splitlines()) if m.get("message_type") == "summary"))
 
-    assert summaries[0]["files_new"] == 20
-    assert (summaries[1]["files_new"], summaries[1]["files_unmodified"]) == (0, 20)
+    assert [summary["files_unmodified"] for summary in summaries] == [0, 0, 20, 20]
 
+
+def test_a_folder_outside_the_volume_is_reached_through_the_running_pod_without_privileged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """DAH-8883: a plain pod (no gocryptfs, the host's user namespace) backs up a folder of its container layer."""
+    payload = _operation_payload(mode="container", requested_path="/data")
+    operation = StorageOperationSpec.from_mapping(payload)
+    (tmp_path / "4321").mkdir()
+    (tmp_path / "4321" / "cgroup").write_text(f"0::/docker/{CONTAINER_ID}\n")
+    inspection = json.dumps([{"Id": CONTAINER_ID, "State": {"Running": True, "Pid": 4321}, "Mounts": []}])
+    commands: list[list[str]] = []
+
+    def run_docker(command: list[str], **kwargs: object) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout=inspection if command[1] == "inspect" else "", stderr="")
+
+    monkeypatch.setattr("storage.workspace.subprocess.run", run_docker)
+    workspace = WorkspaceResolver(
+        docker_binary="docker", proc_root=tmp_path, environ={"LIUM_STORAGE_HELPER_IMAGE": "executor:test"}
+    ).resolve(operation)
+
+    assert workspace.path == PurePosixPath("/data")
+    preflight = next(command for command in commands if command[1] == "run")
+    assert preflight[preflight.index("--entrypoint") + 1] == "python3"
+    assert preflight[-3:] == [str(tmp_path / "4321" / "root"), "data", "check-backup"]
+    helper, _ = _launched_helper(monkeypatch, ResticStorageRunner(operation, workspace), json.dumps(payload))
+    for command in (preflight, helper):
+        assert command[command.index("--pid") + 1] == "host"
+        assert "--privileged" not in command
+        assert [command[i + 1] for i, part in enumerate(command) if part == "--cap-add"] == ["SYS_ADMIN", "SYS_PTRACE"]
+
+
+@pytest.mark.parametrize(("mode", "one_file_system"), [("container", True), ("plain_volume", False)])
+def test_only_a_backup_outside_the_volume_stays_on_one_file_system(
+    monkeypatch: pytest.MonkeyPatch, mode: str, one_file_system: bool
+) -> None:
+    payload = _operation_payload(mode=mode, requested_path="/" if mode == "container" else "/root")
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), NamespaceWorkspace(4321, CONTAINER_ID, PurePosixPath("/")))
+    commands = []
+    monkeypatch.setattr(runner, "_stream", lambda command, **kwargs: commands.append(command) or (0, {"snapshot_id": SNAPSHOT_ID}))
+
+    runner._backup()
+
+    assert ("--one-file-system" in commands[0]) is one_file_system
+    # both paths can read /workspace: the other mode's snapshot must not be the parent
+    host = commands[0][commands[0].index("--host") + 1]
+    assert host == f"lium-pod-{runner._operation.pod_id}{'-container' if one_file_system else ''}"
+
+
+@pytest.mark.parametrize("path", ["/proc", "//proc", "/./proc//1/root", "/sys", "/dev/shm", "/lium-cipher"])
+def test_a_system_folder_is_refused(path: str) -> None:
+    with pytest.raises(OperationSpecError, match="system folder"):
+        StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path=path))
+
+
+def test_a_folder_outside_the_volume_needs_the_container() -> None:
+    payload = _operation_payload(mode="container", requested_path="/data")
+    del payload["workspace"]["container_name"]  # type: ignore[attr-defined]
+    with pytest.raises(OperationSpecError, match="container_name is required for container"):
+        StorageOperationSpec.from_mapping(payload)
+
+
+# Runs as root of a user namespace: starts a pod that shares it, as a pod without Sysbox shares the host's, and runs
+# the launcher with a shell in restic's place, which prints whether the two host capabilities are still in reach.
+SAME_USER_DRIVER = r"""
+import subprocess, sys
+launcher, ca, container = sys.argv[1:]
+pod = subprocess.Popen(
+    ["unshare", "--mount", "--net", "--pid", "--fork", "--kill-child", "--mount-proc", "/bin/sh", "-c", "echo ready; sleep 600"],
+    stdout=subprocess.PIPE, text=True,
+)
+try:
+    assert pod.stdout.readline().strip() == "ready"
+    (pid,) = open(f"/proc/{pod.pid}/task/{pod.pid}/children").read().split()
+    container = container or open(f"/proc/{pid}/cgroup").read()  # holds the container's ID for a real pod
+    # the system's python: it needs no LD_LIBRARY_PATH, which the launcher clears
+    probe = "import ctypes; libc = ctypes.CDLL(None); print([libc.prctl(23, c, 0, 0, 0) for c in (19, 21)])"
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", launcher, pid, container, "/", "/", "/bin/sh", ca, "-c", 'exec /usr/bin/python3 -S -c "$0"', probe],
+        capture_output=True, text=True,
+    )
+finally:
+    pod.kill()
+print(result.stdout + result.stderr)
+"""
+
+
+@pytest.mark.parametrize(
+    ("container", "output"),
+    [
+        ("", "[0, 0]"),  # CAP_SYS_PTRACE and CAP_SYS_ADMIN are gone from the bounding set
+        (CONTAINER_ID, "is not in the rental's container"),
+    ],
+)
+def test_real_launcher_enters_only_its_own_pod_and_drops_the_host_rights(
+    tmp_path: Path, container: str, output: str
+) -> None:
+    outer = ["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "--mount-proc"]
+    if not shutil.which("unshare") or subprocess.run([*outer, "true"], capture_output=True).returncode != 0:
+        pytest.skip("unprivileged user namespaces are not available")
+    ca = tmp_path / "ca.crt"
+    ca.write_text("unused")
+    launcher = Path(storage_runner.__file__).parent / "storage" / "rental_exec.py"
+
+    driver = subprocess.run(
+        [*outer, sys.executable, "-c", SAME_USER_DRIVER, str(launcher), str(ca), container],
+        capture_output=True, text=True, timeout=60
+    )
+
+    assert driver.stdout.strip().endswith(output), driver.stdout + driver.stderr
 
 
 IMAGE = "sha256:" + "c" * 64
@@ -2209,6 +2317,7 @@ def test_executor_only_launches_the_helper_detached_with_the_runner_as_its_entry
     sent = next(c for c, _ in calls if c[1] == "exec" and c[-1] == restic.HELPER_RUNNER_DIR)
     assert sent[-2] == restic._UNPACK_HELPER_RUNNER
     assert ("--namespace-pid" in command and "--privileged" in command and "host" in command) is encrypted
+    assert (command[-2:] == ["--container-id", CONTAINER_ID]) is encrypted
     assert ("customer-volume:/workspace:ro" in command) is not encrypted
     # DAH-7914: the plain helper may mount, only to cover /proc and the spec for restic
     assert ("SYS_ADMIN" in command and "apparmor=unconfined" in command) is not encrypted
@@ -2369,7 +2478,11 @@ def test_real_encrypted_restore_through_a_rental_symlink_stays_in_the_rental_roo
         ca = tmp_path / "ca.crt"
         ca.write_text("unused by a local repository")
         monkeypatch.setattr("storage.restic.CA_BUNDLE", str(ca))
-        workspace = replace(_encrypted_workspace("/data/link/restored", read_only=False), pid=int(pid))
+        workspace = replace(
+            _encrypted_workspace("/data/link/restored", read_only=False),
+            pid=int(pid),
+            container_id=Path(f"/proc/{pid}/cgroup").read_text(),  # holds the container's ID for a real pod
+        )
         runner = ResticStorageRunner(
             StorageOperationSpec.from_mapping(_operation_payload(action="restore", mode="encrypted_running")),
             workspace,
@@ -2443,10 +2556,11 @@ rental_process = subprocess.Popen(
 try:
     assert rental_process.stdout.readline().strip() == "ready"
     (pid,) = open(f"/proc/{rental_process.pid}/task/{rental_process.pid}/children").read().split()
+    cgroup = open(f"/proc/{pid}/cgroup").read()  # holds the container's ID for a real pod
     repository = f"rest:https://127.0.0.1:{server.server_port}/"
     # restic retries a TLS failure with backoff for minutes: its first retry line already names the cause
     result = subprocess.run(
-        ["timeout", "10", sys.executable, "-I", "-S", launcher, pid, "/", "", restic, ca, "--no-cache", "-r",
+        ["timeout", "10", sys.executable, "-I", "-S", launcher, pid, cgroup, "/", "", restic, ca, "--no-cache", "-r",
          repository, "cat", "config"],
         capture_output=True, text=True, env={"RESTIC_PASSWORD": "test"},
     )
