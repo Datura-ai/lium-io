@@ -226,9 +226,9 @@ async def test_weights_are_due_a_tempo_after_the_last_ones_and_never_on_a_failed
     client = _validator_client(monkeypatch, _SlowChain([], call_seconds=0), [])
     client.get_current_block = MagicMock(return_value=1000)
     client.get_weights_rate_limit = MagicMock(return_value=100)
-    client.get_my_uid = MagicMock(return_value=0)
     node = MagicMock()
-    node.query.side_effect = [last_update if isinstance(last_update, Exception) else SimpleNamespace(value=[last_update])]
+    read = last_update if isinstance(last_update, Exception) else SimpleNamespace(value=[last_update])
+    node.query.side_effect = [SimpleNamespace(value=0), read]  # our uid, then LastUpdate
     client.get_node = MagicMock(return_value=node)
 
     assert await client.should_set_weights() is due

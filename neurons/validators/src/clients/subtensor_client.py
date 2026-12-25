@@ -467,10 +467,6 @@ class SubtensorClient:
             node = self.get_node()
             return node.query("SubtensorModule", "WeightsSetRateLimit", [self.netuid]).value
 
-    def get_uid_for_hotkey(self, hotkey):
-        metagraph = self.get_metagraph()
-        return metagraph.hotkeys.index(hotkey)
-
     def get_evm_address_for_hotkey(self, hotkey):
         return self.hotkey_to_evm_address.get(hotkey, None)
 
@@ -518,9 +514,6 @@ class SubtensorClient:
                 }),
             ),
         )
-
-    def get_my_uid(self):
-        return self.get_uid_for_hotkey(self.wallet.hotkey.ss58_address)
 
     def get_tempo(self):
         return self.subtensor.tempo(self.netuid)
@@ -1010,8 +1003,7 @@ class SubtensorClient:
     def get_last_update(self, block):
         # a failed read raises: a made-up age would send weights early, and they replace the last ones before the
         # chain's epoch has used them
-        last_updates = self.get_node().query("SubtensorModule", "LastUpdate", [self.netuid]).value
-        last_update_blocks = block - last_updates[self.get_my_uid()]
+        last_update_blocks = block - self.get_my_last_update_block()
 
         logger.info(
             _m(
