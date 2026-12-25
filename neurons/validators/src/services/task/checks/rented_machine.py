@@ -761,9 +761,28 @@ class TenantEnforcementCheck:
     ) -> _DownedPodOutcome:
         # a rented pod found not running: heal it when it carries the DAH-2306 reboot signature,
         # and report POD_NOT_RUNNING only if it is still down afterwards.
-        pod_running = False
-        ssh_pub_keys: list[str] = []
         container_state = _container_state_from_diagnostics(diagnostics)
+
+        async def read_again(deadline: float | None = None) -> _DownedPodOutcome | None:
+            # None while the pod is still down
+            pod_read = await _check_pod_running_and_read_authorized_keys(
+                ctx.ssh, container_name, ctx.default_extra, recorded_id, deadline=deadline
+            )
+            if pod_read.running and not _is_the_created_container(recorded_id, pod_read.container_id):
+                # the same re-check as the first read: an edit or a reboot may have finished since
+                first_id = pod_read.container_id
+                verdict, reread, current_id = await _reread_pod_identity(ctx, container_name, pod_id, first_id)
+                if verdict == "replaced":
+                    return await self._replaced_outcome(ctx, container_name, pod_id, current_id, first_id, extra)
+                if verdict == "deferred":
+                    extra.setdefault("pods_identity_deferred", []).append(pod_id)
+                    return _DownedPodOutcome(failure=None, ssh_pub_keys=[], container_state=ContainerState.UNKNOWN)
+                pod_read = reread
+            if not pod_read.running:
+                return None
+            return _DownedPodOutcome(
+                failure=None, ssh_pub_keys=pod_read.authorized_keys or [], container_state=ContainerState.RUNNING
+            )
 
         def unreachable(exc: BaseException) -> _DownedPodOutcome:
             return _DownedPodOutcome(
@@ -798,40 +817,31 @@ class TenantEnforcementCheck:
                 ):
                     # Re-read the pod, so the recovered container's own SSH keys are what gets
                     # reported and a start that did not stick still lands on POD_NOT_RUNNING.
-                    pod_read = await _check_pod_running_and_read_authorized_keys(
-                        ctx.ssh, container_name, ctx.default_extra, recorded_id
-                    )
-                    if pod_read.running and not _is_the_created_container(recorded_id, pod_read.container_id):
-                        # the same re-check as the first read: an edit may have finished since the recovery
-                        first_id = pod_read.container_id
-                        verdict, reread, current_id = await _reread_pod_identity(ctx, container_name, pod_id, first_id)
-                        if verdict == "replaced":
-                            return await self._replaced_outcome(
-                                ctx, container_name, pod_id, current_id, first_id, extra
-                            )
-                        if verdict == "deferred":
-                            extra.setdefault("pods_identity_deferred", []).append(pod_id)
-                            return _DownedPodOutcome(
-                                failure=None, ssh_pub_keys=[], container_state=ContainerState.UNKNOWN
-                            )
-                        pod_read = reread
-                    pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys or []
-                    container_finished_at = diagnostics.get("container_finished_at")
-                    if pod_running and isinstance(container_finished_at, str):
-                        await _report_host_reboot_recovery(ctx, pod_id, container_finished_at)
+                    outcome = await read_again()
+                    if outcome is not None:
+                        if outcome.failure is None and outcome.container_state == ContainerState.RUNNING:
+                            container_finished_at = diagnostics.get("container_finished_at")
+                            if isinstance(container_finished_at, str):
+                                await _report_host_reboot_recovery(ctx, pod_id, container_finished_at)
+                            extra.setdefault("recovered_pods", []).append(container_name)
+                        return outcome
             except (asyncssh.Error, OSError) as exc:
                 # Recovery adds SSH round-trips to the executor inside the DAH-2055 window, so
                 # losing the transport here means pod state is unknown, not "pod down".
                 return unreachable(exc)
 
-        if pod_running:
-            extra.setdefault("recovered_pods", []).append(container_name)
-            return _DownedPodOutcome(
-                failure=None, ssh_pub_keys=ssh_pub_keys, container_state=ContainerState.RUNNING
-            )
-
+        host_fault = None
         # a dry run starts nothing on the host
-        host_fault = await _host_gpu_container_failure(ctx, pod_status) if self.recover_stale_pods else None
+        if self.recover_stale_pods and pod_status == REBOOT_FAILED_POD_STATUS:
+            host_fault = await _host_gpu_container_failure(ctx, pod_status)
+            try:
+                # a retry of the reboot can finish while the check runs
+                async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)) as bound:
+                    outcome = await read_again(bound.when())
+            except (asyncssh.Error, OSError) as exc:
+                return unreachable(exc)
+            if outcome is not None:
+                return outcome
         if host_fault is not None and settings.REBOOT_FAILED_HOST_CHECK_ENABLED:
             return _DownedPodOutcome(
                 failure=self._reboot_failed_host_fault_result(

@@ -237,6 +237,27 @@ async def test_the_flag_off_only_logs_the_hosts_answer(context_factory, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("gpu_run", [_result(0), _result(125, stderr=NVIDIA_HOOK_ERROR)], ids=["host_ok", "host_fault"])
+async def test_a_reboot_retry_that_finishes_during_the_check_keeps_the_node(context_factory, enabled, gpu_run):
+    runner = FakeRunner(gpu_run=gpu_run)
+    ctx = _context(context_factory, runner)
+    answer = runner.run
+
+    async def run(cmd: str, **kwargs) -> SSHCommandResult:
+        ctx.ssh.pod_running = "docker run" in cmd
+        return await answer(cmd, **kwargs)
+
+    runner.run = run
+
+    result = await _run(ctx, enabled=enabled)
+
+    assert len(runner.commands) == 2
+    assert result.passed is True
+    assert "clear_verified_job_info" not in result.updates
+
+
+@pytest.mark.asyncio
 async def test_a_running_pod_status_runs_no_host_check(context_factory):
     runner = FakeRunner(gpu_run=_result(125, stderr=NVIDIA_HOOK_ERROR))
 
