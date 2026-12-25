@@ -1041,8 +1041,8 @@ class SysboxRequiredMessages:
             "toolkit; the sysbox check runs again on the next cycle."
         ),
     )
-    # The hook refused before nvidia-container-cli ran: it could not read the container's config.json. The
-    # GPUs themselves work and the error is not sysbox-only, so this names the runtime and toolkit setup.
+    # Only nvidia-cdi-hook prints this error: Docker routes --gpus through CDI (a driver, toolkit or Docker
+    # update turns it on), and that hook cannot read config.json from inside a sysbox container.
     NVIDIA_HOOK_SPEC_UNREADABLE = MessageTemplate(
         event="NVIDIA container hook cannot read the container spec",
         reason="NVIDIA_HOOK_SPEC_UNREADABLE",
@@ -1050,10 +1050,10 @@ class SysboxRequiredMessages:
         category="runtime",
         impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
         remediation=(
-            "The GPUs work, but the NVIDIA hook cannot read the container's spec, usually a container runtime "
-            "or NVIDIA toolkit setup or permission problem after a Docker root change. With no rented pods on "
-            "the host, check AppArmor denials in `dmesg` and re-run the NVIDIA container toolkit setup for the "
-            "runtime Docker uses; the sysbox check runs again on the next cycle."
+            "The GPUs work, but Docker starts them in NVIDIA's CDI mode, which does not work with sysbox. An NVIDIA "
+            "or Docker update often turns it on. With no rented pods on the host, run `sudo bash "
+            "nvidia_docker_sysbox_setup.sh` in compute-subnet/neurons/executor: it turns CDI off and restarts "
+            "Docker. The sysbox check runs again on the next cycle."
         ),
     )
     NVIDIA_TOOLKIT_CDI_MODE = MessageTemplate(

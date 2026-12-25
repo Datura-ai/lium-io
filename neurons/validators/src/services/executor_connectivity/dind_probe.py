@@ -97,7 +97,7 @@ _HOOK_LINE_START = "nvidia-container-cli:"
 _SYSBOX_HOOK_ERROR = "nvidia-container-cli: mount error:"
 # The toolkit's CDI mode refuses `--gpus`; that line has no `nvidia-container-cli:` prefix.
 _CDI_HOOK_ERROR = "invoking the NVIDIA Container Runtime Hook directly"
-# nvidia-container-runtime-hook's own refusal before it calls nvidia-container-cli: it cannot read the
+# nvidia-cdi-hook's refusal when Docker routes --gpus through CDI: under sysbox it cannot read the
 # container's config.json (a logrus `level=error msg=` line, so it has no `nvidia-container-cli:` prefix).
 _OCI_SPEC_HOOK_ERROR = "failed to open OCI spec file"
 _HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR, _OCI_SPEC_HOOK_ERROR)
@@ -124,8 +124,7 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
         ),
     ),
     (
-        # the GPUs work; the hook cannot read the container spec (runtime or toolkit setup or permissions,
-        # for example after a Docker root change), so "make nvidia-smi work" would be the wrong advice
+        # the GPUs work; CDI mode does not work with sysbox, so "make nvidia-smi work" would be the wrong advice
         _OCI_SPEC_HOOK_ERROR,
         DindLogCause(
             "NVIDIA_HOOK_SPEC_UNREADABLE",
