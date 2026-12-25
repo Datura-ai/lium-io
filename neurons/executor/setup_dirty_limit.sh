@@ -15,7 +15,7 @@
 # the node limit did not shorten the Docker wait (113 s with and without it).
 # A node with a rental on a folder volume is skipped until that rental ends: its saves go to the Docker disk.
 # A lower limit that the provider set is kept. The values reset at reboot; the executor sets them again at start.
-# Rollback: lower ALLOWED_GROUP (-1 = no host). At its next start a host out of the release gets its values back.
+# Rollback: change the default of RELEASE_STEP below to 0. At its next start each host gets its values back.
 #
 # Fail-open: a failure logs a warning and the host keeps its current setting.
 
@@ -27,18 +27,15 @@ HOST="$SYS_ROOT/proc/1/root"         # the host's filesystem, seen from this pid
 # /run is cleared at reboot, as the limits are.
 MARK="$HOST/run/lium-dirty-limit"
 MB=1000000
-# Release in steps: each host is in one of 8 groups by its machine id; groups 0..ALLOWED_GROUP get the limit
-# (the same sha256 split as the validator's Sysbox upgrade). -1 = no host, 7 = each host.
-ALLOWED_GROUP=${DIRTY_LIMIT_ALLOWED_GROUP:-7}   # the variable is test-only
-# 1 = only kernel 6.16+, where the limit removes the Docker wait in full; 2 = the older kernels too.
+# 0 = no host; 1 = only kernel 6.16+, where the limit removes the Docker wait in full; 2 = the older kernels too.
 RELEASE_STEP=${DIRTY_LIMIT_RELEASE_STEP:-1}
 
 log() { echo "[dirty-limit] $*"; }
 clamp() { local value=$1 floor=$2 ceiling=$3; [ "$value" -gt "$ceiling" ] && value=$ceiling; [ "$value" -lt "$floor" ] && value=$floor; echo "$value"; }
 min() { [ "$1" -lt "$2" ] && echo "$1" || echo "$2"; }
 
-# A host that left the release (ALLOWED_GROUP lowered, or the step moved back) gets back the values it had
-# before our first write (line 2 of the mark). A value that changed after our write is the provider's: kept.
+# A host that left the release (the step moved back) gets back the values it had before our first write (line 2 of
+# the mark). A value that changed after our write is the provider's: kept.
 remove_ours() {
     local node_ours disk_ours bdi strict max_fine max node background ratio background_ratio
     { read -r node_ours disk_ours; read -r bdi strict max_fine max node background ratio background_ratio; } 2>/dev/null < "$MARK" || return 0
@@ -90,11 +87,8 @@ measure_mb_per_s() {
     echo $(( 512 * 1048576 * 1000 / (end - start) ))
 }
 
-host_id=${DIRTY_LIMIT_HOST_ID:-$(cat "$HOST/etc/machine-id" 2>/dev/null)}
-[ -n "$host_id" ] || { log "cannot read the machine id; host setting kept"; exit 1; }
-group=$(( 0x$(printf %s "$host_id" | sha256sum | cut -c1-8) % 8 ))
-if [ "$group" -gt "$ALLOWED_GROUP" ]; then
-    log "host group $group is not in the release yet (groups 0..$ALLOWED_GROUP); host setting kept"
+if [ "$RELEASE_STEP" = 0 ]; then
+    log "release step 0: the limit is switched off"
     remove_ours
     exit 0
 fi
