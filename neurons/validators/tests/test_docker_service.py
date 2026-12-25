@@ -14778,6 +14778,37 @@ async def test_a_create_gets_the_ports_of_a_pod_whose_rental_is_closed(
 
 
 @pytest.mark.asyncio
+async def test_a_create_takes_the_ports_and_the_container_of_our_own_rental_probe(
+    docker_service, test_executor_id, test_miner_hotkey
+):
+    """Prod 24 Dec 2026: the rental probe held all 4 ports of a node; the backend does not know its pod, so the
+    renter's create that had waited for the probe failed with "No port mappings found"."""
+    from services.redis_service import RENTAL_PROBE_PODS_PREFIX, _parse_pending_port_member
+
+    probe_id, unknown_id = str(uuid4()), str(uuid4())
+    docker_service.backend_client = SimpleNamespace(get_pod_rental_active=AsyncMock(return_value=None))
+    docker_service.redis_service.hgetall = AsyncMock(return_value={probe_id.encode(): b"hotkey"})
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    docker_service.redis_service.record_pending_pod_ports = AsyncMock()
+    docker_service.redis_service.pending_pod_port_claims = AsyncMock(
+        return_value=[
+            _parse_pending_port_member(member)
+            for member in (f"20000:{probe_id}", f"20001:{probe_id}", f"20002:{unknown_id}")
+        ]
+    )
+    offer = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(20000, 20003)]
+
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, 3, available_ports_raw=offer, pod_mapping_raw=[]
+    )
+
+    assert {mapping[2] for mapping in result} == {20000, 20001}
+    docker_service.redis_service.hgetall.assert_awaited_with(f"{RENTAL_PROBE_PODS_PREFIX}{test_executor_id}")
+    names = [f"pod_{probe_id}", f"pod_{unknown_id}"]
+    assert await docker_service._rental_probe_pods(names, {"executor_uuid": test_executor_id}) == {names[0]}
+
+
+@pytest.mark.asyncio
 async def test_a_slow_rental_answer_keeps_only_its_own_pods_ports(
     docker_service, test_executor_id, test_miner_hotkey, monkeypatch
 ):

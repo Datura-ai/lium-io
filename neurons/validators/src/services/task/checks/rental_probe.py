@@ -37,6 +37,7 @@ from services.redis_service import (
     RENTAL_PROBE_FAILED_PREFIX,
     RENTAL_PROBE_OK_PREFIX,
     RENTAL_PROBE_PODS_PREFIX,
+    create_started_at_key,
 )
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
@@ -328,6 +329,7 @@ class _ProbeOutcome:
     # A passed probe's teardown, left for RentalProbeCheck.run to start once the verdict is recorded
     teardown: Callable[[], Awaitable[None]] | None = None
     pod_id: str | None = None
+    started_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -497,7 +499,7 @@ class RentalProbeCheck:
         # A renter may have taken the node while the probe ran: their create sweeps our container
         # away and a real rental is proof the node works. Never punish that race, and never
         # punish when the race cannot be ruled out.
-        rented_meanwhile = await _rented_meanwhile(ctx, gate.fillers_beside)
+        rented_meanwhile = await _rented_meanwhile(ctx, gate.fillers_beside, outcome.started_at)
         if rented_meanwhile is None:
             return self._inconclusive(
                 ctx,
@@ -1544,12 +1546,13 @@ async def _take_create_lock(ctx: Context) -> _CreateLock | None:
     return _CreateLock(lock, held)
 
 
-async def _rented_meanwhile(ctx: Context, fillers_beside: frozenset[str]) -> str | None:
+async def _rented_meanwhile(ctx: Context, fillers_beside: frozenset[str], started_at: float) -> str | None:
     """How the node was taken while the probe ran, "" when it was not, None when that could not be read.
 
     "rented": the backend lists a pod on it now, or this validator holds a pending-pod mark for it (a
     renter's create it is running at this moment; the probe's own mark is already cleared when this
-    runs). "given a filler": the backend lists a filler on it now; a filler's create sent meanwhile
+    runs), or a renter's create began since `started_at`: one that already failed may have removed the
+    probe's container. "given a filler": the backend lists a filler on it now; a filler's create sent meanwhile
     refuses beside `pod_<probe>` (not on its active_container_names) and removes nothing, and its
     pending mark is gone by the time this runs. A filler the probe ran beside (`fillers_beside`) was
     there before it and is not one given meanwhile.
@@ -1568,6 +1571,9 @@ async def _rented_meanwhile(ctx: Context, fillers_beside: frozenset[str]) -> str
         return "given a filler"
     try:
         if await ctx.services.redis.renting_in_progress(ctx.miner_hotkey, ctx.executor.uuid):
+            return "rented"
+        create_stamp = await ctx.services.redis.get(create_started_at_key(ctx.miner_hotkey, ctx.executor.uuid))
+        if create_stamp is not None and float(create_stamp) >= started_at:
             return "rented"
     except Exception:
         _read_failed(ctx, "its pending-pod marks in Redis after the probe")
@@ -1978,6 +1984,7 @@ async def remove_leftover_probe_containers(ctx: Context) -> list[str]:
                 )
             )
             continue
+        await ctx.services.redis.release_pending_pod_ports(ctx.executor.uuid, pod_id)
         await ctx.services.redis.hdel(key, pod_id)
         _PROBES_IN_FLIGHT.pop(pod_id, None)
         removed.append(container_name)
@@ -2123,8 +2130,10 @@ async def _settle(
 
 
 async def _clear_probe_record(ctx: Context, pod_id: str) -> None:
-    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then
+    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then. The ports go first:
+    # without the record, a renter's create cannot tell that the claim is the probe's
     try:
+        await ctx.services.redis.release_pending_pod_ports(ctx.executor.uuid, pod_id)
         await ctx.services.redis.hdel(_probe_pods_key(ctx), pod_id)
     except Exception:
         logger.warning(

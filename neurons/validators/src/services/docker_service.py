@@ -239,6 +239,7 @@ from services.redis_service import (
     RECENT_FILLER_TTL_SECONDS,
     RENTAL_PROBE_FAILED_PREFIX,
     RENTAL_PROBE_OK_PREFIX,
+    RENTAL_PROBE_PODS_PREFIX,
     SSHD_BOOTSTRAP_FAILED_TTL_SECONDS,
     SSHD_VERIFY_FAILED_MARKER,
     STOPPED_BY_RECOVERY_PREFIX,
@@ -6759,7 +6760,9 @@ class DockerService:
         except Exception:
             return set()  # the read under the lock logs it
         names = sorted({f"{POD_CONTAINER_PREFIX}{pod}" for port, pod in claims if pod not in ("", pod_id) and port in offered})
-        closed = await self._pods_with_closed_rental(names, {"executor_uuid": executor_id})
+        extra = {"executor_uuid": executor_id}
+        probes = await self._rental_probe_pods(names, extra)
+        closed = probes | await self._pods_with_closed_rental([name for name in names if name not in probes], extra)
         return {name.removeprefix(POD_CONTAINER_PREFIX) for name in closed}
 
     async def _skip_sibling_pending_ports(
@@ -7490,7 +7493,8 @@ class DockerService:
 
         DAH-5392: an unlisted `pod_*` other than ``pod_name`` is removed (with its volume) only when the
         backend confirms its rental closed: a create that waited may sweep after a newer create on the
-        same node, whose pod its older ``active_container_names`` do not name.
+        same node, whose pod its older ``active_container_names`` do not name. DAH-8882: a pod of our own
+        rental probe (recorded in Redis) goes without that answer; the backend does not know it.
 
         DAH-3257: ``host_probe`` supplies the `docker ps -a` listing; the removals still run here.
 
@@ -7562,8 +7566,11 @@ class DockerService:
             # built before it); it goes only when the backend confirms its rental closed
             unlisted_pods = [name for name in stale_containers if name != pod_name and name.startswith(POD_CONTAINER_PREFIX)]
             if unlisted_pods:
-                closed = await self._pods_with_closed_rental(unlisted_pods, default_extra)
+                # the backend knows our own probe pods neither as rentals nor as retained: no answer of its may keep one
+                probes = await self._rental_probe_pods(unlisted_pods, default_extra)
+                closed = await self._pods_with_closed_rental([n for n in unlisted_pods if n not in probes], default_extra)
                 closed -= await self._pods_the_backend_retains(closed, default_extra)
+                closed |= probes
                 stale_containers = [name for name in stale_containers if name not in unlisted_pods or name in closed]
             container_names = " ".join(shlex.quote(name) for name in stale_containers)
             if not container_names:
@@ -7606,6 +7613,19 @@ class DockerService:
                 report.removed_cleanly_without_volume_rm = removed_cleanly and not volumes_to_remove
             return stale_containers
         return []
+
+    async def _rental_probe_pods(self, names: list[str], default_extra: dict) -> set[str]:
+        """The ``names`` that are this validator's own rental probe pods; none when Redis can't be read."""
+        if not names:
+            return set()
+        try:
+            recorded = await self.redis_service.hgetall(f"{RENTAL_PROBE_PODS_PREFIX}{default_extra['executor_uuid']}")
+        except Exception as exc:
+            extra = {**default_extra, "error_type": exc.__class__.__name__}
+            logger.warning(_m("Rental probe pods could not be read", extra=get_extra_info(extra)))
+            return set()
+        pods = {pod.decode() if isinstance(pod, bytes) else pod for pod in recorded}
+        return {name for name in names if name.removeprefix(POD_CONTAINER_PREFIX) in pods}
 
     async def _pods_with_closed_rental(self, names: list[str], default_extra: dict) -> set[str]:
         """The ``names`` whose rental the backend confirms closed, plus names that are not `pod_<uuid>` (the

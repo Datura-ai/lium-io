@@ -246,6 +246,11 @@ class FakeRedis:
         # the renter creates running on the node now, as RentedMidCycleCheck reads them
         self.pending_pods: list[dict] = []
         self.hashes: dict[str, dict[str, str]] = {}
+        self.released_ports: list[tuple[str, str]] = []
+
+    async def release_pending_pod_ports(self, executor_id, pod_id):
+        assert pod_id in self.probe_records()  # the ports go before the record that names them the probe's
+        self.released_ports.append((executor_id, pod_id))
 
     async def get_pending_pods(self, miner_hotkey, executor_id):
         return self.pending_pods
@@ -1814,6 +1819,28 @@ async def test_a_renters_create_running_beside_the_probe_is_not_penalised():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("since_probe_start", [True, False])
+async def test_a_renters_create_that_came_and_went_during_the_probe_is_not_penalised(since_probe_start):
+    """Review of #2973: a create that removed the probe's container and then failed leaves no pod and no pending
+    mark, only the node's create stamp. One from before the probe explains nothing."""
+    from services.redis_service import create_started_at_key
+
+    class RedisWithACreateStamp(FakeRedis):
+        async def hset(self, key, field, value):  # the probe's record, written as it starts
+            await super().hset(key, field, value)
+            stamp = time.time() + (0 if since_probe_start else -60)
+            self.store[create_started_at_key(MINER, EXECUTOR.uuid)] = str(stamp)
+
+    ctx, _, redis = make_probe_context(redis=RedisWithACreateStamp())
+    with refused_ssh_attempts():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is since_probe_start
+    assert (redis.standing_failure() is None) is since_probe_start
+    if since_probe_start:
+        assert result.event.what_we_saw["reason"] == "node was rented during the probe"
+
+
+@pytest.mark.asyncio
 async def test_the_cycles_cancellation_mid_create_still_removes_the_container_by_name():
     """Regression: JOB_TIME_OUT cancels the run while create_container is on the host; the CancelledError
     passes every `except Exception`, so nothing removes `pod_<id>` and its volume or clears the pending
@@ -1924,7 +1951,7 @@ async def test_a_passed_probe_whose_teardown_dies_mid_delete_is_removed_by_the_n
 
     assert removed == [f"pod_{probe_pod_id}"]
     assert any(f"docker rm -fv pod_{probe_pod_id}" in cmd for cmd in _rm_commands(fresh))
-    assert not redis.probe_records()
+    assert not redis.probe_records() and redis.released_ports == [(EXECUTOR.uuid, probe_pod_id)]
 
 
 @pytest.mark.asyncio
