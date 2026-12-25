@@ -1,7 +1,7 @@
 """setup_dirty_limit.sh (DAH-7683): limit the host's dirty page cache by the write speed of the Docker-root disk.
 
 The script runs against a fixture /proc and /sys tree under DIRTY_LIMIT_SYS_ROOT. The facts that a fixture
-cannot fake (kernel, filesystem, device, disk speed, machine id, volume mounts) come from environment overrides."""
+cannot fake (kernel, filesystem, device, disk speed, volume mounts) come from environment overrides."""
 
 import os
 import subprocess
@@ -12,8 +12,6 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "setup_dirty_limit.sh"
 MB = 1_000_000
 GB = 1000 * MB
-HOST_ID_IN_GROUP_0 = "00000000000000000000000000000002"
-HOST_ID_IN_GROUP_7 = "00000000000000000000000000000004"
 DISK = "259:0"
 NO_DISK_LIMIT_RATIO = 1_000_000  # max_ratio_fine of a disk with no limit: 100 % in parts per million
 PARTITION = "259:1"
@@ -79,12 +77,10 @@ def run(
     kernel: str = "7.0.0-1021-aws",
     mb_per_s: int = 1000,
     dev: str = PARTITION,
-    host_id: str = HOST_ID_IN_GROUP_0,
     volume_mounts: str | None = "",
     docker_root: str = "/var/lib/docker",
     path: str | None = None,
     release_step: int = 1,
-    allowed_group: int = 7,
 ) -> subprocess.CompletedProcess[str]:
     env = {
             **os.environ,
@@ -94,9 +90,7 @@ def run(
             "DIRTY_LIMIT_KERNEL": kernel,
             "DIRTY_LIMIT_MB_S": str(mb_per_s),
             "DIRTY_LIMIT_DEV": dev,
-            "DIRTY_LIMIT_HOST_ID": host_id,
             "DIRTY_LIMIT_RELEASE_STEP": str(release_step),
-            "DIRTY_LIMIT_ALLOWED_GROUP": str(allowed_group),
     }
     if volume_mounts is not None:
         env["DIRTY_LIMIT_VOLUME_MOUNTS"] = volume_mounts
@@ -239,13 +233,13 @@ def test_a_device_without_a_bdi_keeps_the_host_setting(root: Path) -> None:
     assert "no writeback setting" in completed.stdout
 
 
-def test_a_host_in_a_later_group_is_not_touched(root: Path) -> None:
-    completed = run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
+def test_release_step_0_touches_no_host(root: Path) -> None:
+    completed = run(root, release_step=0)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert node_limit(root) == (0, 0)
     assert disk_limit(root) == (0, 300 * GB)
-    assert "host group 7 is not in the release yet" in completed.stdout
+    assert "release step 0" in completed.stdout
 
 
 def test_an_unreadable_proc_fails_open_with_a_warning(tmp_path: Path) -> None:
@@ -353,7 +347,7 @@ def test_a_host_that_left_the_release_gets_its_disk_setting_back(root: Path) -> 
     run(root)
     kernel_keeps_our_disk_limit_as(root, ratio=826)
 
-    completed = run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
+    completed = run(root, release_step=0)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert disk_ratio(root) == (0, NO_DISK_LIMIT_RATIO)
@@ -393,7 +387,7 @@ def test_a_limit_that_the_provider_changed_after_us_is_not_removed(root: Path) -
     kernel_keeps_our_disk_limit_as(root, ratio=826)
     (root / f"sys/class/bdi/{DISK}/max_ratio_fine").write_text("1700\n")
 
-    completed = run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
+    completed = run(root, release_step=0)
 
     assert disk_ratio(root) == (1, 1700)
     assert "removed" not in completed.stdout
@@ -404,7 +398,7 @@ def test_the_values_before_our_first_write_are_kept_over_the_next_starts(root: P
     kernel_keeps_our_disk_limit_as(root, ratio=826)
     run(root, mb_per_s=1000)
 
-    run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
+    run(root, release_step=0)
 
     assert disk_ratio(root) == (0, NO_DISK_LIMIT_RATIO)
 
@@ -425,7 +419,7 @@ def test_a_failed_removal_keeps_the_mark_for_the_next_start(root: Path) -> None:
     kernel_keeps_our_disk_limit_as(root, ratio=826)
     (root / f"sys/class/bdi/{DISK}/max_ratio_fine").chmod(0o444)
 
-    completed = run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
+    completed = run(root, release_step=0)
 
     assert "cannot remove the per-disk limit" in completed.stdout
     assert mark(root).exists()
