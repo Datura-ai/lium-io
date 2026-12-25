@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 # fetched again by the validator unless the outside fetch missed them. DAH-5597: they are published
 # with -p in their own container, so the outside fetch takes a renter pod's path
 EXTERNAL_PROBE_SAMPLE = 3
+# the outside prober refuses a request for more targets (external_prober/handler.py MAX_TARGETS)
+EXTERNAL_PROBE_MAX_TARGETS = 64
 
 
 @dataclass
@@ -271,7 +273,7 @@ class BatchVerifier:
                 missed_pending = False
                 return missed if missed_start.result().ok else []
 
-            successful, failed = await self.port_tester.test_many(host, ports_left, token, log_ctx)
+            successful, failed = await self._first_pass(host, ports_left, token, log_ctx, outside=bool(reached))
             start_watch.verified = ports_answered_so_far() if successful else None
             # a loaded host binds its nc listeners late; a refused port's listener is still waiting, so
             # re-probe the refused ports while the count is below what PortCountCheck needs to list the node;
@@ -322,6 +324,30 @@ class BatchVerifier:
             if missed_start is not None and not missed_start.done():
                 # a start left running would bind its listener after the cleanup and answer attempt 2 stale
                 missed_start.cancel()
+
+    async def _first_pass(
+        self, host: str, ports: list[PortPair], token: str, log_ctx: dict, *, outside: bool
+    ) -> tuple[list[PortPair], list[PortPair]]:
+        """Home routers block an address that opens about 15 ports, for an hour. From the validator's address that also
+        cut off the rest of the check, so the outside prober goes first once it has reached the node."""
+        if not outside:
+            return await self.port_tester.test_many(host, ports, token, log_ctx)
+        size = EXTERNAL_PROBE_MAX_TARGETS
+        chunks = [ports[i : i + size] for i in range(0, len(ports), size)]
+        readings = await asyncio.gather(*(self.external_probe.reached(host, chunk, token) for chunk in chunks))
+        answered = {port for reading in readings for port in reading or []}
+        # None: the prober itself failed, so nothing is known about that chunk
+        unread = [port for chunk, reading in zip(chunks, readings) if reading is None for port in chunk]
+        if unread:
+            answered.update((await self.port_tester.test_many(host, unread, token, log_ctx))[0])
+        logger.info(
+            _m(
+                f"first pass: {len(ports) - len(unread)} ports from outside, {len(unread)} from here, "
+                f"{len(answered)} answered",
+                extra=get_extra_info(log_ctx),
+            )
+        )
+        return [p for p in ports if p in answered], [p for p in ports if p not in answered]
 
     async def _start_container(
         self,

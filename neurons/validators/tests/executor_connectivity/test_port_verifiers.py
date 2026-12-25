@@ -404,7 +404,8 @@ async def test_batch_caps_the_reprobe_when_only_the_published_sample_answers(moc
 
     result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
 
-    assert port_tester.test_many.await_count == 2 * (1 + BatchVerifier.SAMPLE_ONLY_REPROBE_ROUNDS)
+    # the first probe of each attempt comes from the outside prober
+    assert port_tester.test_many.await_count == 2 * BatchVerifier.SAMPLE_ONLY_REPROBE_ROUNDS
     assert result.successful == []
 
 
