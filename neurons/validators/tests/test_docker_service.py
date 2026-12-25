@@ -7336,6 +7336,15 @@ async def test_rental_create_removes_the_failed_container_before_the_stale_mount
     assert events == ["run", "rm pod_test", "run"]
 
 
+@pytest.mark.asyncio
+async def test_a_delete_waits_while_the_run_step_prepares_the_image_volumes():
+    creates, executor = docker_service_module._InflightCreateRegistry(), ("miner", "exec")
+    with creates.track("pod", executor), creates.removes_own_container("pod", executor):
+        with creates.delete_waits("pod", executor):
+            assert not await creates.wait_until_done("pod", 0.01, executor)
+        assert await creates.wait_until_done("pod", 0.01, executor)
+
+
 @contextlib.asynccontextmanager
 async def _another_create_live(pod_id: str, live: bool):
     """Hold a second, separate create for the pod (its own task) while the body runs."""
@@ -10474,7 +10483,12 @@ async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cle
     monkeypatch.setattr(docker_service, "_reused_volume_is_capped", AsyncMock(return_value=True))
     restore = AsyncMock()
     monkeypatch.setattr(docker_service_module, "restore_filler_pod_gpu_power_limits", restore)
-    monkeypatch.setattr(docker_service_module.customer_creates, "ran_since_filler_started", lambda payload: True)
+    # the customer's create comes during the failing step
+    monkeypatch.setattr(
+        docker_service_module.customer_creates,
+        "ran_since_filler_started",
+        lambda payload: getattr(docker_service, steps[failure]).await_count > 0,
+    )
     client = docker_service.rental_docker_client_factory.client
     monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=("sha256:" + "4" * 64, ("/data",))))
     monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
@@ -10486,9 +10500,10 @@ async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cle
     for step, method in steps.items():
         monkeypatch.setattr(docker_service, method, AsyncMock(side_effect=RuntimeError(step) if step == failure else None))
     cleanup_spy = AsyncMock()
-    monkeypatch.setattr(docker_service, "_remove_host_volumes_of_refused_create", cleanup_spy)
-    docker_run = AsyncMock()
-    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", docker_run)
+    # the image's volumes are prepared inside the run step, after the network guard: its cleanup covers them
+    in_run_step = failure != "clock"
+    cleanup = "cleanup_failed_container_creation" if in_run_step else "_remove_host_volumes_of_refused_create"
+    monkeypatch.setattr(docker_service, cleanup, cleanup_spy)
     pod_id = str(uuid4())
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
@@ -10536,11 +10551,15 @@ async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cle
         restore.assert_not_awaited()
     if removed:
         cleanup_spy.assert_awaited_once()
-        assert cleanup_spy.await_args.args[0] is ssh_client
-        assert cleanup_spy.await_args.kwargs["local_volume"] == f"volume_{pod_id}"
+        if in_run_step:
+            assert cleanup_spy.await_args.kwargs["volume_name"] == f"volume_{pod_id}"
+            assert cleanup_spy.await_args.kwargs["remove_volume"] is True
+        else:
+            assert cleanup_spy.await_args.args[0] is ssh_client
+            assert cleanup_spy.await_args.kwargs["local_volume"] == f"volume_{pod_id}"
     else:
         cleanup_spy.assert_not_awaited()
-    docker_run.assert_not_awaited()
+    assert client.run_specs == []
 
 
 @pytest.mark.asyncio

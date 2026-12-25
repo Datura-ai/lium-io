@@ -103,7 +103,7 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), mounts=(), **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), mounts=(), guard_refusal=None, **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
@@ -130,7 +130,7 @@ def recreate(monkeypatch):
         run_with_retries = svc._run_rental_docker_create_with_port_retry
         _patch_happy(svc, monkeypatch, ssh)
         monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", run_with_retries)
-        monkeypatch.setattr(svc, "_guard_pod_network_before_start", AsyncMock(return_value="net-id"))
+        monkeypatch.setattr(svc, "_guard_pod_network_before_start", AsyncMock(return_value="net-id", side_effect=guard_refusal))
         monkeypatch.setattr(svc, "hold_node_until_probe_passes", AsyncMock())
         monkeypatch.setattr(svc, "_driver_of_reused_volume", AsyncMock(return_value=volume_driver))
 
@@ -257,6 +257,18 @@ async def test_a_kept_limit_refuses_a_volume_docker_added_when_the_request_has_n
 
     assert isinstance(done.result, FailedContainerRequest)
     assert "undo" in helper.events and "commit" not in helper.events
+    assert "start" not in helper.events  # the replacement never ran
+
+
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.asyncio
+async def test_the_workspace_is_written_only_after_the_network_guard_passed(recreate, refused):
+    refusal = docker_service.RentalEgressGuardRefused("rules not applied") if refused else None
+    done = await recreate(Helper(), image_volumes=("/data",), guard_refusal=refusal)
+
+    assert isinstance(done.result, FailedContainerRequest if refused else ContainerCreated)
+    assert done.svc._seed_fresh_workspace.await_count == (0 if refused else 1)
+    assert done.svc._make_image_volume_dirs.await_count == (0 if refused else 1)
 
 
 @pytest.mark.parametrize("after_undo, code", [

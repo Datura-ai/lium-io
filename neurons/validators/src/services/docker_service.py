@@ -3673,6 +3673,20 @@ class _InflightCreateRegistry:
                 create.removing_own -= 1
                 create.settle()
 
+    @contextlib.contextmanager
+    def delete_waits(self, pod_id: str, executor: ExecutorKey) -> Iterator[None]:
+        """Inside `removes_own_container`: a delete waits again while the create's helpers mount the pod's volume."""
+        creates = self._matching(pod_id, executor)
+        for create in creates:
+            create.removing_own -= 1
+            create.settle()
+        try:
+            yield
+        finally:
+            for create in creates:
+                create.removing_own += 1
+                create.settle()
+
     def _matching(self, pod_id: str, executor: ExecutorKey | None) -> list[_InflightCreate]:
         executor = executor or self._held.get().get(pod_id)
         if executor is not None:
@@ -5604,6 +5618,7 @@ class DockerService:
         connect_own_ssh: Callable[[], Any] | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
         synthetic_probe: bool = False,
+        after_network_guard: Callable[[], Awaitable[None]] | None = None,
     ) -> str | None:
         """`_run_rental_docker_create_attempts`, then the release of the flattened copy's lease (when a
         flatten ran) however the create ended: success (the container now keeps the copy), failure or
@@ -5633,6 +5648,7 @@ class DockerService:
                     bridge_hold=bridge_hold,
                     executor_apply=executor_apply,
                     synthetic_probe=synthetic_probe,
+                    after_network_guard=after_network_guard,
                 )
             return container_id
         finally:
@@ -5800,6 +5816,7 @@ class DockerService:
         bridge_hold: _PodBridgeHold | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
         synthetic_probe: bool = False,
+        after_network_guard: Callable[[], Awaitable[None]] | None = None,
     ) -> str | None:
         """`docker run` through the SDK with the same-command retry on known Docker races.
 
@@ -5857,6 +5874,8 @@ class DockerService:
                 executor_apply=executor_apply,
                 probe_pod_id=pod_id if synthetic_probe else None,
             )
+        if after_network_guard is not None:
+            await after_network_guard()
         # after the guard: its own time never uses up the port retries' budget
         deadline = time.monotonic() + _PORT_ALLOCATED_RETRY_BUDGET_SEC
         while True:
@@ -15260,23 +15279,40 @@ class DockerService:
                     if not beside_fillers:  # the probe shares its GPUs with a running PEARL, whose clock lock stays
                         current_step = "gpu_clock_reset"
                         await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
-                    if image_volume_dirs:
-                        # Docker mounts a volume subpath only once it exists; it then copies the image's files into
-                        # it. Inside the failed-create cleanup, so a failure here removes the new volume and build.
-                        current_step = "image_volumes"
-                        if not use_encrypted_volume:
-                            # Reused volumes can be empty too. Let Docker copy only into an empty volume
-                            # before creating the subdirectories, without a separate emptiness check.
-                            await self._seed_fresh_workspace(
-                                ssh_client,
-                                local_volume,
-                                local_volume_path,
-                                run_spec.image,
-                                image_volume_targets,
-                                container_name,
-                                default_extra,
-                            )
-                        await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
+
+                workspace_shared = False
+
+                async def prepare_image_volumes() -> None:
+                    # Docker mounts a volume subpath only once it exists; it then copies the image's files into it.
+                    # Runs once the network guard has passed: a refused edit leaves the reused workspace unwritten.
+                    nonlocal current_step, workspace_shared
+                    current_step = "image_volumes"
+                    with (
+                        inflight_creates.delete_waits(payload.pod_id, executor_key(payload)),
+                        inflight_creates.watch_shared_artifacts(payload.pod_id) as still_owned,
+                    ):
+                        # a delete during the guard did not wait: the volume may be gone, and a mount would remake it
+                        await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
+                        try:
+                            if not use_encrypted_volume:
+                                # Reused volumes can be empty too. Let Docker copy only into an empty volume
+                                # before creating the subdirectories, without a separate emptiness check.
+                                await self._seed_fresh_workspace(
+                                    ssh_client,
+                                    local_volume,
+                                    local_volume_path,
+                                    run_spec.image,
+                                    image_volume_targets,
+                                    container_name,
+                                    default_extra,
+                                )
+                            await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
+                        except Exception:
+                            # another create of the pod ran meanwhile and may use this volume and build
+                            workspace_shared = not still_owned()
+                            raise
+                    current_step = "docker_run"
+                    await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
 
                 container_id = None
                 attempted_token = None
@@ -15307,6 +15343,7 @@ class DockerService:
                             connect_own_ssh=connect_own_ssh,
                             executor_apply=executor_apply,
                             synthetic_probe=synthetic_probe,
+                            after_network_guard=prepare_image_volumes if image_volume_dirs else None,
                             # a filler removes no probe, so it has no live re-removal to run on a bind refusal
                             remove_port_checks_listed_live=(
                                 None
@@ -15434,7 +15471,7 @@ class DockerService:
                         default_extra=default_extra,
                         container_name=container_name,
                         volume_name=local_volume,
-                        remove_volume=created_local_volume,
+                        remove_volume=created_local_volume and not workspace_shared,
                         container_id=edit_swap.replacement_id,
                         pod_id=payload.pod_id,
                         # with a kept layer the undo removes it
@@ -15443,7 +15480,7 @@ class DockerService:
                     container_vanished = container_created and container_missing
                     # DAH-2211: inline cleanup of custom-build artifacts on docker_run failure; named by pod, so
                     # left to another live create of the same pod (F-78)
-                    if is_custom_build and inflight_creates.is_only_create(payload.pod_id):
+                    if is_custom_build and not workspace_shared and inflight_creates.is_only_create(payload.pod_id):
                         await self._cleanup_custom_build_artifacts(
                             ssh_client=ssh_client,
                             pod_id=payload.pod_id,
