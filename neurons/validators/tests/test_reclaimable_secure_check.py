@@ -9,6 +9,7 @@ import pytest
 from neurons.validators.src.services.task.checks import reclaimable_secure
 from neurons.validators.src.services.task.checks.reclaimable_secure import ReclaimableSecureCheck
 from neurons.validators.src.services.task.messages import ReclaimableSecureMessages as Msg
+from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 from protocol.vc_protocol.compute_requests import ExecutorConfig, RentedExecutorsResponse
 
 from tests.helpers import build_services, build_state, default_executor
@@ -91,3 +92,25 @@ async def test_before_the_announced_time_it_fails_nobody(run, monkeypatch):
     result = await run("spot")
 
     assert (result.passed, result.event.reason_code) == (True, Msg.OK.reason)
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_reads_the_stored_answer_and_changes_nothing(run, monkeypatch):
+    await run("spot")
+    run.redis.ttl.clear()
+    monkeypatch.setattr(reclaimable_secure.settings, "DRY_RUN", True)
+
+    await run("on-demand")
+    await run("preemptible")
+
+    assert run.redis.ttl == {}
+    result = await run("unknown")
+    assert (result.passed, result.event.what_we_saw["purchase_type"]) == (False, "spot")
+
+
+@pytest.mark.parametrize("build", ["build_checks", "build_fast_path_checks"])
+def test_it_stops_a_run_only_after_the_stale_container_cleanup(build):
+    names = [type(check).__name__ for check in getattr(PipelineFactory, build)()]
+
+    at = names.index("ReclaimableSecureCheck")
+    assert names.index("StaleContainerCleanupCheck") < at < names.index("TenantEnforcementCheck")

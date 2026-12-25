@@ -54,6 +54,8 @@ class ReclaimableSecureCheck:
             if reported == "unknown":
                 stored = await ctx.services.redis.get(key)
                 return stored.decode() if isinstance(stored, bytes) else stored
+            if settings.DRY_RUN:  # shares Redis with the live validator
+                return reported
             if reported in RECLAIMABLE_PURCHASE_TYPES:
                 await ctx.services.redis.set(key, reported, ex=REMEMBERED_SECONDS)
             else:

@@ -417,7 +417,6 @@ class PipelineFactory:
                 GraceHostArchCheck(),
                 # pure-data hard floors on the scraped specs, before the rented short-circuit like the VRAM gate
                 SpecFloorCheck(),
-                ReclaimableSecureCheck(),
                 # DAH-2928: pure-data, non-fatal report on specs.disk_health from the scrape. A
                 # docker root that refuses writes cannot start a container; placed before the rented
                 # short-circuit so a rented host that has just lost its disk is reported too. The
@@ -485,6 +484,8 @@ class PipelineFactory:
                 RentalNetworkCheck(),
                 # a host with IPv4 forwarding off gives every pod a network that reaches nothing; same place
                 HostIpForwardCheck(),
+                # fatal, so after the stale container cleanup too, and before the rented short-circuit
+                ReclaimableSecureCheck(),
                 PortConnectivityCheck(),
                 PortCountCheck(),
                 # Before the rented short-circuit; it leaves a rented node alone itself (no pull beside a
@@ -646,7 +647,6 @@ class PipelineFactory:
                 GpuVramPrecheck(),
                 GraceHostArchCheck(),
                 SpecFloorCheck(),
-                ReclaimableSecureCheck(),
                 DiskHealthCheck(),
                 GpuMemoryHealthCheck(),
                 CpuTruthCheck(),
@@ -674,6 +674,7 @@ class PipelineFactory:
                 HostPidMaxCheck(),
                 RentalNetworkCheck(),
                 HostIpForwardCheck(),
+                ReclaimableSecureCheck(),
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
