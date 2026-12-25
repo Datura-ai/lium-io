@@ -137,7 +137,7 @@ async def test_the_cycle_leaves_a_hostnames_registered_key_to_node_account_check
 )
 async def test_only_the_cycle_of_a_rented_node_leaves_the_tcb_status_aside(owner, pods, rented) -> None:
     service = _service(None)
-    rental = SimpleNamespace(miner_hotkey=owner, executor_ip_address="10.0.0.6", executor_ip_port="8080", pods=pods)
+    rental = SimpleNamespace(miner_hotkey=owner, executor_ip_address="192.0.2.6", executor_ip_port="8080", pods=pods)
 
     await _run(None, service, rented_data=SimpleNamespace(executors={"node-9": rental} if owner else {}))
 
