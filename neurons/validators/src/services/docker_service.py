@@ -10816,7 +10816,9 @@ class DockerService:
                 f"{shlex.quote(container_name)}",
                 _ATTACHED_VOLUME_READ_TIMEOUT_SECONDS,
             )
-        except Exception as exc:  # noqa: BLE001 — a reboot never fails on this read
+        except SshSessionMayStillBeTakenError:
+            raise  # the create stops here, before any host side effect, as after the host reads
+        except Exception as exc:  # noqa: BLE001 — a reboot never fails on an unread answer
             logger.warning(_m("Attached volume not read", extra=get_extra_info({"error": str(exc)})))
             return None
         for line in (listed.stdout or "").splitlines():
@@ -13418,18 +13420,16 @@ class DockerService:
                 if local_volume:
                     start_lock_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
                     connections.push_async_callback(start_lock_ssh.aclose)
-                if local_volume and not external_volume_info:
-                    detached = await self._attached_s3fs_volume(ssh_client, self.get_container_name(payload))
-                    if detached:
+                detached_volume: str | None = None  # read below, once the host reads have left the session
 
-                        async def remove_detached_volume() -> None:
-                            # pushed before the swap below, so it runs once the swap removed the old container
-                            if edit_swap is not None and edit_swap.replacement_is_up:
-                                await self._remove_host_volumes_of_refused_create(
-                                    ssh_client, default_extra, local_volume=None, external_volume_name=detached
-                                )
+                async def remove_detached_volume() -> None:
+                    # pushed before the swap below, so it runs once the swap removed the old container
+                    if detached_volume and edit_swap is not None and edit_swap.replacement_is_up:
+                        await self._remove_host_volumes_of_refused_create(
+                            ssh_client, default_extra, local_volume=None, external_volume_name=detached_volume
+                        )
 
-                        connections.push_async_callback(remove_detached_volume)
+                connections.push_async_callback(remove_detached_volume)
                 swap_class = _EditSwap
                 if payload.keep_container_layer:
                     if not local_volume:
@@ -13463,6 +13463,10 @@ class DockerService:
                 except SshSessionMayStillBeTakenError:
                     current_step = host_read_step
                     raise
+                if local_volume and not external_volume_info:
+                    # an edit starts no early probe, so nothing else is on the session here
+                    current_step = "attached_volume_read"
+                    detached_volume = await self._attached_s3fs_volume(ssh_client, self.get_container_name(payload))
 
                 # DAH-2728: cheapest place to notice the delete — the image pull/build below is
                 # where a cancelled create spends its minutes, and nothing is on the host yet.

@@ -851,6 +851,11 @@ class MountedVolumeSSHClient(RecordingSSHClient):
             return SimpleNamespace(stdout=mounts, stderr="", exit_status=0)
         return result
 
+    async def create_process(self, command, *args, **kwargs):
+        if "println .Driver .Name" in command:
+            return await create_process_answering_through(self.run)(command)
+        return await super().create_process(command, *args, **kwargs)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -878,6 +883,20 @@ async def test_a_reboot_without_its_volume_takes_the_volume_and_its_plugin_off_t
 
     for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
         assert any(command in c for c in ssh_client.commands) is removed
+    if not still_attached:
+        # an sshd with MaxSessions=1 refuses one of two overlapping channels
+        reads = [i for i, c in enumerate(ssh_client.commands) if c.startswith(("cat /proc/", "ls -1d /dev/nvidia"))]
+        [attached_read] = [i for i, c in enumerate(ssh_client.commands) if "println .Driver .Name" in c]
+        assert attached_read > max(reads)
+
+
+@pytest.mark.asyncio
+async def test_a_reboot_stops_when_the_attached_volume_read_may_still_hold_the_session(docker_service, monkeypatch):
+    taken = docker_service_module.SshSessionMayStillBeTakenError("channel close not confirmed")
+    monkeypatch.setattr("services.docker_service._run_with_host_timeout", AsyncMock(side_effect=taken))
+
+    with pytest.raises(docker_service_module.SshSessionMayStillBeTakenError):
+        await docker_service._attached_s3fs_volume(RecordingSSHClient(), "container_x")
 
 
 @pytest.mark.asyncio
