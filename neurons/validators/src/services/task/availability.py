@@ -88,6 +88,8 @@ class AvailabilityErrorCode(StrEnum):
     RENTAL_NETWORK_UNUSABLE = "RENTAL_NETWORK_UNUSABLE"
     # the host answered net.ipv4.ip_forward=0: no pod on it reaches the network (HostIpForwardCheck).
     HOST_IP_FORWARD_DISABLED = "HOST_IP_FORWARD_DISABLED"
+    # the host's system disk answers with I/O errors or was turned read-only by the kernel (SystemDiskCheck)
+    SYSTEM_DISK_FAILED = "SYSTEM_DISK_FAILED"
     # a rented host whose Sysbox is below SYSBOX_MIN_VERSION, with the switch on (SysboxRequiredCheck)
     SYSBOX_BELOW_MINIMUM_VERSION = "SYSBOX_BELOW_MINIMUM_VERSION"
     # a confirmed outbound outage from a container on the node's own rental network (ContainerOutboundCheck)
@@ -112,6 +114,7 @@ NODE_GPU_FAULT_CODES = frozenset(
         AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
         AvailabilityErrorCode.RENTAL_NETWORK_UNUSABLE,
         AvailabilityErrorCode.HOST_IP_FORWARD_DISABLED,
+        AvailabilityErrorCode.SYSTEM_DISK_FAILED,
         # the Sysbox version the node itself reported
         AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe

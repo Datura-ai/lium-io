@@ -1507,6 +1507,35 @@ class HostIpForwardMessages:
     )
 
 
+class SystemDiskMessages:
+    FAILED = MessageTemplate(
+        event="The host's system disk failed",
+        reason="SYSTEM_DISK_FAILED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; score 0, node inactive, no new rentals (a running pod is kept)",
+        remediation=(
+            "Reading the host's own files gave an I/O error, or the kernel turned the system disk read-only. A reboot "
+            "does not repair it. Check `dmesg` for the disk and replace it. The node comes back by itself once this "
+            "check passes."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host system disk not read this cycle",
+        reason="SYSTEM_DISK_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the disk",
+    )
+    OK = MessageTemplate(
+        event="Host system disk answers",
+        reason="SYSTEM_DISK_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
 class DuplicateExecutorMessages:
     DUPLICATE = MessageTemplate(
         event="Duplicate executor registration",

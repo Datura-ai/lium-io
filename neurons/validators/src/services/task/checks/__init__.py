@@ -76,6 +76,7 @@ from .sysbox_layer_reset import SysboxLayerResetCheck
 from .sysbox_required import SysboxRequiredCheck
 from .sysbox_runtime_wrapper import SysboxRuntimeWrapperCheck
 from .sysbox_upgrade import SysboxUpgradeCheck
+from .system_disk import SystemDiskCheck
 from .tdx_host import TdxHostCheck
 from .upload_files import UploadFilesCheck
 from .verifyx import VerifyXCheck
@@ -155,6 +156,7 @@ __all__ = [
     "HostKtlsBlockCheck",
     "SysboxRuntimeWrapperCheck",
     "SysboxUpgradeCheck",
+    "SystemDiskCheck",
     "HostPidMaxCheck",
     "RentalNetworkCheck",
     "HostIpForwardCheck",
