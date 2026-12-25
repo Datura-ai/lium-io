@@ -681,6 +681,8 @@ CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS = 600
 # the helper's `du` has `timeout 60`; this bounds the whole size read, `docker rm -f` included
 CACHE_SIZE_READ_TIMEOUT_SECONDS = 90
 _KIB_PER_GIB = 1024 * 1024
+# the smallest reserve the backend sends; it covers what the host memory guard protects (services/host_memory_guard.py)
+_MIN_MEASURED_HOST_RAM_RESERVE_KIB = 4 * _KIB_PER_GIB
 _LOCAL_VOLUME_TIMEOUT_THRESHOLD_GB = 100
 _LOCAL_VOLUME_TIMEOUT_BASE_SEC = 30
 _LOCAL_VOLUME_TIMEOUT_GB_PER_SEC = 10
@@ -6137,7 +6139,7 @@ class DockerService:
             )
             else 0
         )
-        memory_gb = self._rental_memory_gb(payload.memory_gb, host_ram_kib, gpu_share)
+        memory_gb = self._rental_memory_gb(payload.memory_gb, host_ram_kib, gpu_share, payload.host_ram_reserve_kib)
         # Swap off and the renter-first OOM score need a memory limit to hang on (Docker refuses
         # --memory-swap without --memory).
         swap_off = bool(memory_gb)
@@ -6436,8 +6438,15 @@ class DockerService:
         return value if value > 0 else None
 
     @staticmethod
-    def _rental_memory_gb(memory_gb: int | None, host_ram_kib: int | None, gpu_share: float = 1.0) -> int | None:
+    def _rental_memory_gb(
+        memory_gb: int | None, host_ram_kib: int | None, gpu_share: float = 1.0, reserve_kib: int | None = None
+    ) -> int | None:
         """The rental's memory limit: the backend's, or host RAM less the host reserve when it sent none.
+
+        The reserve is the backend's measured one for this host (`host_ram_reserve_kib`: what the host itself used
+        over the last week, plus a margin), so listing and limit use one figure; without it (an older backend, a
+        host with no history yet, or a value below the smallest reserve the backend sends) it is max(8 GiB, 10%),
+        and it is never more than that: the host can have less RAM now than when the backend measured it.
 
         The backend's limit is clamped to the rental's GPU share of host RAM less the reserve: it is sized
         from the specs the pod row was saved with, so a host whose RAM reads lower now would get a limit at
@@ -6455,7 +6464,9 @@ class DockerService:
         """
         if not host_ram_kib:
             return memory_gb
-        reserve_kib = host_ram_reserve_kib(host_ram_kib)
+        flat_reserve_kib = host_ram_reserve_kib(host_ram_kib)
+        if reserve_kib is None or not _MIN_MEASURED_HOST_RAM_RESERVE_KIB <= reserve_kib < flat_reserve_kib:
+            reserve_kib = flat_reserve_kib
         share = min(max(gpu_share, 0.0), 1.0)
         ceiling_gb = max(int(((host_ram_kib - reserve_kib) * share) // _KIB_PER_GIB), 1)
         return min(memory_gb, ceiling_gb) if memory_gb else ceiling_gb

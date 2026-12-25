@@ -477,6 +477,9 @@ class ContainerCreateRequest(ContainerBaseRequest):
     # protocol 1.18.0: False when the backend rents the pod part of its host, so it gets no host-wide devices
     # (RDMA, nvidia-caps) even when every GPU the host shows is requested. None from an older backend.
     whole_host: bool | None = None
+    # the backend's measured RAM reserve for this host in KiB (its own use over the last week plus a margin); the
+    # pod limit leaves it free, as the listing does. None from an older backend: max(8 GiB, 10%) of host RAM.
+    host_ram_reserve_kib: int | None = None
     # True on a recreate the platform started itself: the replacement gets the writable layer of the pod's current
     # container (services/pod_layer_keep.py) or the recreate is refused. None from an older backend.
     keep_container_layer: bool | None = None

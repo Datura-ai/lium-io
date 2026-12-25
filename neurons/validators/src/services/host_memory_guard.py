@@ -44,7 +44,7 @@ EMPTY_GPU_PAGE_POOL = (
     "|| echo gpu_page_pool_failed write_denied; fi; "
 )
 # protection per host unit, MiB. Only what a unit really uses is protected, so a generous value costs
-# nothing; the sum stays under the pod's minimum host RAM reserve (8 GiB).
+# nothing; the sum stays under the pod's minimum host RAM reserve (4 GiB).
 UNIT_MEMORY_MIN_MIB = {
     "ssh.service": 128,
     "sshd.service": 128,
