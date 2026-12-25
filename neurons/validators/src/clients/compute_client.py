@@ -1732,24 +1732,27 @@ class ComputeClient:
             await asyncio.sleep(max(0, min(LEAD_RENEWAL_INTERVAL_SECONDS, next_renewal)))
             started = loop.time()
             try:
+                left = max(self._lease_ends - started, LEAD_RENEWAL_INTERVAL_SECONDS)
                 try:
-                    left = self._lease_ends - started
-                    await asyncio.wait_for(lock.reacquire(), max(left, LEAD_RENEWAL_INTERVAL_SECONDS))
-                except redis.exceptions.LockNotOwnedError:
+                    await asyncio.wait_for(self._renew_or_retake_lead(lock), left)
+                except TimeoutError:
+                    # a stalled loop times out an answer that has already arrived: ask once more before giving up
                     started = loop.time()
-                    # the same token: commands already running prove the lead with it
-                    retake = lock.acquire(blocking=False, token=lock.local.token)
-                    if not await asyncio.wait_for(retake, LEAD_RENEWAL_INTERVAL_SECONDS):
-                        raise
-                    logger.warning(
-                        _m(
-                            "Connector lead lapsed and nobody took it; leading on",
-                            extra=get_extra_info(self.logging_extra),
-                        )
-                    )
+                    await asyncio.wait_for(self._renew_or_retake_lead(lock), LEAD_RENEWAL_INTERVAL_SECONDS)
             except Exception as exc:
                 return self._hand_back_lead("the renewal failed", exc)
             self._lease_ends = started + CONNECTOR_LEAD_LOCK_TTL_SECONDS
+
+    async def _renew_or_retake_lead(self, lock: aioredis.lock.Lock) -> None:
+        try:
+            await lock.reacquire()
+        except redis.exceptions.LockNotOwnedError:
+            # the same token: commands already running prove the lead with it
+            if not await lock.acquire(blocking=False, token=lock.local.token):
+                raise
+            logger.warning(
+                _m("Connector lead lapsed and nobody took it; leading on", extra=get_extra_info(self.logging_extra))
+            )
 
     async def fail_creates_cut_off_by_restart_until_done(self) -> None:
         # retried before any new create is accepted: a record left by a failed sweep would keep the

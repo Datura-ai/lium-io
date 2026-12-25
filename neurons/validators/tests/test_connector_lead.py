@@ -358,6 +358,32 @@ async def test_a_lead_that_lapsed_during_a_slow_loop_and_that_nobody_took_is_kep
 
 
 @pytest.mark.asyncio
+async def test_a_loop_stall_during_the_renewal_keeps_the_lead(tmp_path, monkeypatch) -> None:
+    """Redis renewed the lock, but the loop stalled past the renewal's timeout before it read the answer."""
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
+    renewals = []
+
+    async def reacquire(self):
+        renewals.append(1)
+        await self.redis.pexpire(self.name, int(self.timeout * 1000))
+        if len(renewals) == 1:
+            time.sleep(0.8)  # noqa: ASYNC251 - the loop stalls past the timeout, within the lease
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(aioredis.lock.Lock, "reacquire", reacquire)
+    client = _client(FakeServer())
+    await client.take_connector_lead()
+
+    await asyncio.sleep(1.5)
+
+    assert len(renewals) > 2
+    assert not client.draining and not client._lead_task.done()
+    client._lead_task.cancel()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("taken", [True, False])
 async def test_a_command_after_a_lapsed_lease_waits_until_the_lead_is_settled(tmp_path, monkeypatch, taken) -> None:
     """Redis answers the late renewal slowly: the command runs here only if no other connector took the lead."""
