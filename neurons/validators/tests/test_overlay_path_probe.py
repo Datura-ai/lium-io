@@ -10,7 +10,7 @@ from services import overlay_path_probe
 from services.const import LIUM_INFRA_CONTAINER_PREFIXES
 from services.docker_service import DockerService
 from services.overlay_path_probe import OverlayPath
-from services.redis_service import create_started_at_key
+from services.redis_service import RedisWrites, create_started_at_key
 
 from tests.test_roce_link_probe_rounds import roce_host
 
@@ -60,6 +60,9 @@ class FakeRedis:
         self.renting = renting
         self.just_rented = just_rented
         self.locked = {locked} - {""}
+        self.kept: dict[str, str] = {}
+        self.lifetimes: set[int | None] = set()
+        self.down = False
 
     def executor_create_lock(self, executor_id: str, ttl_seconds: float) -> FakeCreateLock:
         return FakeCreateLock(self, executor_id)
@@ -69,6 +72,19 @@ class FakeRedis:
 
     async def get(self, key: str) -> bytes | None:
         return b"1.0" if key == create_started_at_key("miner", self.just_rented) else None
+
+    async def mget(self, keys: list[str]) -> list[bytes | None]:
+        if self.down:
+            raise ConnectionError("redis is down")
+        return [self.kept[key].encode() if key in self.kept else None for key in keys]
+
+    async def write_atomically(self, writes: RedisWrites) -> None:
+        if self.down:
+            raise ConnectionError("redis is down")
+        for write in writes.ops:
+            key, value = write.args
+            self.kept[key] = value
+            self.lifetimes.add(write.kwargs["ex"])
 
 
 def _probe(monkeypatch, server: FakeSSH, client: FakeSSH, redis: FakeRedis | None = None) -> OverlayPath:
@@ -473,3 +489,144 @@ async def test_no_probe_when_the_cycle_has_no_time_left(monkeypatch):
     monkeypatch.setattr(overlay_path_probe, "_probe_every_round", lambda *_: pytest.fail("probed"))
 
     await overlay_path_probe.probe_and_log(hosts, "key", {}, 0.0, FakeRedis(), "miner")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size, cycles", [(4, 1), (5, 2), (6, 2), (13, 5)])
+async def test_every_pair_is_probed_in_as_few_cycles_as_three_rounds_a_cycle_allow(monkeypatch, size, cycles):
+    redis = FakeRedis()
+
+    for _ in range(cycles):
+        await _swept(monkeypatch, _segment(size), lambda *_: {"replies": 5}, redis)
+
+    assert len(redis.kept) == size * (size - 1) // 2
+    assert redis.lifetimes == {overlay_path_probe.REMEMBERED_PROBE_SECONDS}
+
+
+@pytest.mark.asyncio
+async def test_hosts_with_a_held_port_do_not_keep_the_other_pairs_from_the_probe(monkeypatch):
+    redis = FakeRedis()
+    probed_pairs: list[set[str]] = []
+
+    def path_of(*pair):
+        probed_pairs.append(set(pair))
+        return {"replies": 5} if set(pair) == {"h0", "h1"} else {"replies": None, "server_overlay_port": "busy"}
+
+    for _ in range(2):
+        await _swept(monkeypatch, _segment(5), path_of, redis)
+
+    assert {"h0", "h1"} in probed_pairs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [4, 5, 6])
+async def test_a_segment_where_no_pair_answers_has_no_link_after_two_cycles(monkeypatch, size):
+    redis = FakeRedis()
+    await _swept(monkeypatch, _segment(size), lambda *_: {"replies": 0}, redis)
+    measured_again = _segment(size)
+
+    await _swept(monkeypatch, measured_again, lambda *_: {"replies": 0}, redis)
+
+    assert _measured_pairs(measured_again) == set()
+
+
+@pytest.mark.asyncio
+async def test_the_one_pair_that_answers_in_a_silent_segment_keeps_its_link(monkeypatch):
+    redis = FakeRedis()
+
+    def path_of(*pair):
+        return {"replies": 5 if set(pair) == {"h0", "h1"} else 0}
+
+    await _swept(monkeypatch, _segment(5), path_of, redis)
+    measured_again = _segment(5)
+
+    await _swept(monkeypatch, measured_again, path_of, redis)
+
+    assert _measured_pairs(measured_again) == {"h0-h1"}
+
+
+@pytest.mark.asyncio
+async def test_an_answer_older_than_the_kept_time_no_longer_holds_the_link(monkeypatch):
+    redis = FakeRedis()
+    await _swept(monkeypatch, _segment(2), lambda *_: {"replies": 0}, redis)
+    later = time.time() + overlay_path_probe.REMEMBERED_ANSWER_SECONDS + 1
+    monkeypatch.setattr(overlay_path_probe.time, "time", lambda: later)
+    measured_again = _segment(2)
+
+    await _swept_without_time(monkeypatch, measured_again, redis)
+
+    assert _measured_pairs(measured_again) == {"h0-h1"}
+
+
+async def _swept_without_time(monkeypatch, hosts: list, redis: FakeRedis) -> None:
+    monkeypatch.setattr(overlay_path_probe, "budget_left_for_probe", lambda started: 5.0)
+    await _swept(monkeypatch, hosts, lambda *_: pytest.fail("probed"), redis)
+
+
+@pytest.mark.asyncio
+async def test_a_silent_pair_stays_without_a_link_in_a_cycle_that_has_no_time_for_the_probe(monkeypatch):
+    redis = FakeRedis()
+    await _swept(monkeypatch, _segment(4), lambda *pair: {"replies": 0 if set(pair) == {"h0", "h1"} else 5}, redis)
+    measured_again = _segment(4)
+
+    await _swept_without_time(monkeypatch, measured_again, redis)
+
+    assert _measured_pairs(measured_again) == {"h0-h2", "h0-h3", "h1-h2", "h1-h3", "h2-h3"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "later_path, link_is_back",
+    [({"replies": 5}, True), ({"replies": 0}, False), ({"replies": None, "error": "no container"}, False)],
+)
+async def test_only_a_reply_gives_a_silent_pair_its_link_back(monkeypatch, later_path, link_is_back):
+    redis = FakeRedis()
+    await _swept(monkeypatch, _segment(2), lambda *_: {"replies": 0}, redis)
+    measured_again = _segment(2)
+
+    await _swept(monkeypatch, measured_again, lambda *_: later_path, redis)
+
+    assert (_measured_pairs(measured_again) == {"h0-h1"}) is link_is_back
+
+
+@pytest.mark.asyncio
+async def test_without_redis_the_cycle_changes_no_link(monkeypatch):
+    redis = FakeRedis()
+    redis.down = True
+    hosts = _segment(4)
+
+    probed = await _swept(monkeypatch, hosts, lambda *_: {"replies": 0}, redis)
+
+    assert probed == [] and len(_measured_pairs(hosts)) == 6
+
+
+@pytest.mark.asyncio
+async def test_a_pair_whose_probe_fails_every_time_does_not_keep_the_other_pairs_from_the_probe(monkeypatch):
+    redis = FakeRedis()
+    probed_pairs: list[set[str]] = []
+
+    def path_of(*pair):
+        probed_pairs.append(set(pair))
+        if "h0" in pair:
+            raise OSError("unreachable")
+        return {"replies": 5}
+
+    for _ in range(2):
+        await _swept(monkeypatch, _segment(6), path_of, redis)
+
+    assert len({frozenset(pair) for pair in probed_pairs}) == 15
+
+
+@pytest.mark.asyncio
+async def test_two_groups_that_reach_only_their_own_hosts_keep_the_links_inside_each_group(monkeypatch):
+    redis = FakeRedis()
+    groups = [{"h0", "h4"}, {"h1", "h2", "h3", "h5"}]
+
+    def path_of(*pair):
+        return {"replies": 5 if any(set(pair) <= group for group in groups) else 0}
+
+    for _ in range(4):
+        hosts = _segment(6)
+        await _swept(monkeypatch, hosts, path_of, redis)
+
+    assert _measured_pairs(hosts) == {"h0-h4", "h1-h2", "h1-h3", "h1-h5", "h2-h3", "h2-h5", "h3-h5"}

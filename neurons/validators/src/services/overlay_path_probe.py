@@ -6,7 +6,8 @@ This probe sends UDP the way the overlay does: from a bridge container to the Wi
 publishes. It must be that port: providers open only UDP 51820 between their hosts, as our docs ask.
 Both ends send, as two WireGuard peers do: on a host that takes only replies, the pod's own packets let the peer's in.
 A pair whose overlay does not connect loses its measured link in the specs (DAH-8657): the backend sells a cluster only
-on measured links.
+on measured links. The last answer of each pair is kept: a cycle with no time for the probe does not put a silent pair
+on sale again, and the pairs probed longest ago go first.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import contextlib
 import logging
 import re
 import shlex
+import time
 from collections import defaultdict
 
 import asyncssh
@@ -24,7 +26,7 @@ from pydantic import BaseModel
 from core.utils import _m, get_extra_info
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT
 from services.const import PROBE_CONTAINER_NAME
-from services.redis_service import RedisService, create_started_at_key
+from services.redis_service import RedisService, RedisWrites, create_started_at_key
 from services.rental_docker_sdk import RENTAL_NETWORK_NAME
 from services.roce_link_probe import (
     PROBE_CONCURRENT_PAIRS,
@@ -54,6 +56,11 @@ CREATE_LOCK_TTL_SECONDS = COMMAND_TIMEOUT_SECONDS + 15
 REDIS_TIMEOUT_SECONDS = 5
 # The client starts after two Redis calls and one command: a server that ends before it makes a good pair look silent.
 SERVER_LIFETIME_SECONDS = COMMAND_TIMEOUT_SECONDS + 2 * REDIS_TIMEOUT_SECONDS + 5
+# How long the last answer of a pair stands in for a probe. Three rounds a cycle reach 24 rounds in that time, so an
+# answer does not end before the next probe of its pair.
+REMEMBERED_ANSWER_SECONDS = 2 * 3600
+# The time of the last probe gives the order of the rounds, so it must outlive one pass through every round.
+REMEMBERED_PROBE_SECONDS = 24 * 3600
 
 _ECHO_SERVER = f"""
 import socket, sys
@@ -119,6 +126,23 @@ class ProbedPair(BaseModel):
     server_uuid: str
     client_uuid: str
     path: OverlayPath
+
+    @property
+    def hosts(self) -> frozenset[str]:
+        return frozenset((self.server_uuid, self.client_uuid))
+
+
+class RememberedProbe(BaseModel):
+    """The last probe of one pair. `replies` is its last answer, which a later probe that did not run leaves as it is."""
+
+    replies: int | None
+    replied_at_epoch_seconds: float
+    probed_at_epoch_seconds: float
+
+    def has_an_answer_at(self, epoch_seconds: float) -> bool:
+        return (
+            self.replies is not None and epoch_seconds - self.replied_at_epoch_seconds <= REMEMBERED_ANSWER_SECONDS
+        )
 
 
 def _container_command(probe_image: str, lifetime_seconds: int, options: str, script: str, *arguments: str) -> str:
@@ -269,6 +293,11 @@ async def _probe_and_log_pair(
                 ) or await _taken_by_a_renter(redis_service, miner_hotkey, client.executor_info.uuid)
     except Exception as error:
         logger.warning(_m("Overlay path probe failed", extra=get_extra_info({**pair_extra, "error": str(error)})))
+        # Kept as a probe with no answer: a pair that fails every time must not hold its round first in the order.
+        path = OverlayPath(replies=None, server_overlay_port="unknown", client_overlay_port="unknown", error="")
+        paths.append(
+            ProbedPair(server_uuid=server.executor_info.uuid, client_uuid=client.executor_info.uuid, path=path)
+        )
         return
     if not taken:
         paths.append(
@@ -279,10 +308,16 @@ async def _probe_and_log_pair(
     )
 
 
-def _drop_links_without_an_overlay(results: list[JobResult], paths: list[ProbedPair]) -> list[str]:
+def _drop_links_without_an_overlay(
+    results: list[JobResult],
+    paths: list[ProbedPair],
+    silent_before: list[frozenset[str]],
+    answered_before: set[str],
+) -> list[str]:
     """No measured link for a pair without a reply, nor for any pair of a host whose overlay port is held, or that got no
     reply at all from two or more peers of which one answered another host. Returns those hosts. A probe that did not run
-    changes nothing."""
+    changes nothing. `silent_before` are the pairs whose last answer was no reply: each loses only its own link. A host
+    of `answered_before` got a reply in its last probe of some pair, so its silent pairs do not take its other links."""
     silent_pairs = [{pair.server_uuid, pair.client_uuid} for pair in paths if pair.path.replies == 0]
     answered = {host for pair in paths if pair.path.replies for host in (pair.server_uuid, pair.client_uuid)}
     silent_peers: dict[str, set[str]] = defaultdict(set)
@@ -291,16 +326,93 @@ def _drop_links_without_an_overlay(results: list[JobResult], paths: list[ProbedP
         silent_peers[client_uuid].add(server_uuid)
     # A peer that answered nobody may be the one that fails: only a peer that answered another host puts it on this host.
     cut_off = {
-        host for host, peers in silent_peers.items() if len(peers) > 1 and host not in answered and peers & answered
+        host
+        for host, peers in silent_peers.items()
+        if len(peers) > 1 and host not in answered | answered_before and peers & answered
     }
     cut_off |= {pair.server_uuid for pair in paths if pair.path.server_overlay_port == "busy"}
     cut_off |= {pair.client_uuid for pair in paths if pair.path.client_overlay_port == "busy"}
     for result in results:
         for link in (result.spec or {}).get(ROCE_MEASUREMENTS_KEY) or []:
             pair = {result.executor_info.uuid, link.get("peer_executor_uuid")}
-            if pair in silent_pairs or pair & cut_off:
+            if pair in silent_pairs or pair in silent_before or pair & cut_off:
                 link["gigabits_per_second"] = None
     return sorted(cut_off)
+
+
+def _remembered_probe_key(miner_hotkey: str, hosts: frozenset[str]) -> str:
+    return f"overlay_path_probe:{miner_hotkey}:" + "|".join(sorted(hosts))
+
+
+def _remembered_probe_of(stored: bytes | None) -> RememberedProbe | None:
+    try:
+        return RememberedProbe.model_validate_json(stored) if stored else None
+    except ValueError:
+        return None
+
+
+async def _remembered_probes(
+    results: list[JobResult], redis_service: RedisService, miner_hotkey: str
+) -> dict[frozenset[str], RememberedProbe]:
+    """The last probe of each free pair. Without Redis it raises, and the cycle changes no link: a probe that then did
+    not run would write over a kept answer."""
+    pairs = [
+        frozenset((server.executor_info.uuid, client.executor_info.uuid))
+        for pairs_of_round in rounds_to_measure(results)
+        for server, client in pairs_of_round
+    ]
+    async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+        stored = await redis_service.mget([_remembered_probe_key(miner_hotkey, hosts) for hosts in pairs])
+    remembered = {hosts: _remembered_probe_of(value) for hosts, value in zip(pairs, stored)}
+    return {hosts: probe for hosts, probe in remembered.items() if probe is not None}
+
+
+async def _remember(
+    paths: list[ProbedPair],
+    remembered: dict[frozenset[str], RememberedProbe],
+    redis_service: RedisService,
+    miner_hotkey: str,
+    log_extra: dict,
+) -> None:
+    now = time.time()
+    writes = RedisWrites()
+    for pair in paths:
+        before = remembered.get(pair.hosts)
+        if before and pair.path.replies is None:
+            probe = before.model_copy(update={"probed_at_epoch_seconds": now})
+        else:
+            probe = RememberedProbe(
+                replies=pair.path.replies, replied_at_epoch_seconds=now, probed_at_epoch_seconds=now
+            )
+        writes.set(
+            _remembered_probe_key(miner_hotkey, pair.hosts), probe.model_dump_json(), ex=REMEMBERED_PROBE_SECONDS
+        )
+    if not len(writes):
+        return
+    try:
+        async with asyncio.timeout(REDIS_TIMEOUT_SECONDS):
+            await redis_service.write_atomically(writes)
+    except Exception as error:
+        logger.warning(_m("Overlay path probes not kept", extra=get_extra_info({**log_extra, "error": repr(error)})))
+
+
+def _rounds_probed_longest_ago_first(
+    results: list[JobResult], remembered: dict[frozenset[str], RememberedProbe]
+) -> list[list[tuple[JobResult, JobResult]]]:
+    def oldest_probe_epoch_seconds(pairs: list[tuple[JobResult, JobResult]]) -> float:
+        # A round with no pair to sell has nothing to probe: it goes last.
+        return min(
+            (
+                probe.probed_at_epoch_seconds
+                if (probe := remembered.get(frozenset((server.executor_info.uuid, client.executor_info.uuid))))
+                else 0.0
+                for server, client in pairs
+                if _has_a_measured_rdma_link(server, client)
+            ),
+            default=float("inf"),
+        )
+
+    return sorted(rounds_to_measure(results), key=oldest_probe_epoch_seconds)
 
 
 async def _probe_every_round(
@@ -310,6 +422,7 @@ async def _probe_every_round(
     redis_service: RedisService,
     miner_hotkey: str,
     paths: list[ProbedPair],
+    remembered: dict[frozenset[str], RememberedProbe],
 ) -> None:
     concurrent_pairs = asyncio.Semaphore(PROBE_CONCURRENT_PAIRS)
 
@@ -317,7 +430,7 @@ async def _probe_every_round(
         async with concurrent_pairs:
             await _probe_and_log_pair(server, client, pkey, log_extra, redis_service, miner_hotkey, paths)
 
-    for pairs in rounds_to_measure(results)[:OVERLAY_PROBE_ROUNDS]:
+    for pairs in _rounds_probed_longest_ago_first(results, remembered)[:OVERLAY_PROBE_ROUNDS]:
         await asyncio.gather(*(probe_within_the_limit(server, client) for server, client in pairs))
 
 
@@ -331,15 +444,29 @@ async def probe_and_log(
 ) -> None:
     """Probe the free RoCE hosts in the time the link sweeps left. An error never reaches the miner's job."""
     paths: list[ProbedPair] = []
+    remembered: dict[frozenset[str], RememberedProbe] = {}
     try:
-        budget_seconds = budget_left_for_probe(job_started_at)
-        if budget_seconds < PROBE_MINIMUM_BUDGET_SECONDS or not rounds_to_measure(results):
+        if not rounds_to_measure(results):
             return
-        pkey = asyncssh.import_private_key(decrypted_private_key)
-        await asyncio.wait_for(
-            _probe_every_round(results, pkey, log_extra, redis_service, miner_hotkey, paths), timeout=budget_seconds
-        )
+        remembered = await _remembered_probes(results, redis_service, miner_hotkey)
+        budget_seconds = budget_left_for_probe(job_started_at)
+        if budget_seconds >= PROBE_MINIMUM_BUDGET_SECONDS:
+            pkey = asyncssh.import_private_key(decrypted_private_key)
+            await asyncio.wait_for(
+                _probe_every_round(results, pkey, log_extra, redis_service, miner_hotkey, paths, remembered),
+                timeout=budget_seconds,
+            )
     except Exception as error:
         logger.warning(_m("Overlay path probe stopped", extra=get_extra_info({**log_extra, "error": repr(error)})))
-    if paths and (cut_off := _drop_links_without_an_overlay(results, paths)):
+    await _remember(paths, remembered, redis_service, miner_hotkey, log_extra)
+    answered_now = {pair.hosts for pair in paths if pair.path.replies is not None}
+    now = time.time()
+    answers_before = {
+        hosts: probe.replies
+        for hosts, probe in remembered.items()
+        if probe.has_an_answer_at(now) and hosts not in answered_now
+    }
+    silent_before = [hosts for hosts, replies in answers_before.items() if not replies]
+    answered_before = {host for hosts, replies in answers_before.items() if replies for host in hosts}
+    if cut_off := _drop_links_without_an_overlay(results, paths, silent_before, answered_before):
         logger.warning(_m("Hosts without a cluster overlay", extra=get_extra_info({**log_extra, "executors": cut_off})))
