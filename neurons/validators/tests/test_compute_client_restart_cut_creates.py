@@ -58,6 +58,7 @@ def _redis_service(server: FakeServer | None = None) -> RedisService:
     SyncFakeRedis(server=server).set(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN, ex=3600)
     service = RedisService.__new__(RedisService)
     service.redis = _FakeRedis(server)
+    service.retired_resets = set()
     service.lock = asyncio.Lock()
     return service
 

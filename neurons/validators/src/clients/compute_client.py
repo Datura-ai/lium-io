@@ -1365,6 +1365,11 @@ class ComputeClient:
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
+        if kept and command_id in redis_service.retired_resets:
+            # a copy that waited here until even the retired answer expired: the backend has the result, so no run and
+            # no reply
+            await self._unstarted_after_lead_loss(job_request, claim)
+            return None
         # A retry can outlast the lease. Check ownership after the lookup, before dispatch.
         reboot = False
         if isinstance(job_request, ContainerCreateRequest):

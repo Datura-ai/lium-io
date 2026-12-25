@@ -464,8 +464,8 @@ class BackendCommand(BaseModel):
 # finished command of this owner, keeping the run's request, with no responses until the host shows no step of the run
 # still active; then a failed answer with the container state the host shows is stored here and replayed (compute_client).
 CUT_OFF_OWNER = "cut-off"
-# A copy of an acknowledged reset can still wait here for its claim, through a Redis outage or a stalled loop of any
-# length: the answer must outlive it, or that copy resets the GPUs again. Far past any such wait, and resets are few.
+# A copy of an acknowledged reset that waited for its claim replays the answer for this long; one that waited longer is
+# dropped by RedisService.retired_resets
 RETIRED_RESET_ANSWER_TTL_SECONDS = 7 * 24 * 3600
 
 # KEYS: the command, the connector lead; ARGV: the claim, the lead token. The lead's ms left while both are held, else 0;
@@ -883,6 +883,8 @@ class RedisService:
         # then GET, SCAN then DEL). A single command is atomic on the server; locking each one queued every Redis
         # call of the process behind one another, 5-12 s per call during a wave.
         self.lock = _CommandLock()
+        # resets whose answer this process let go (_retire_reset_answer), kept until it exits; resets are few
+        self.retired_resets: set[str] = set()
 
     @asynccontextmanager
     async def acquire_executor_lock(
@@ -2175,11 +2177,13 @@ class RedisService:
             command = BackendCommand.model_validate_json(value)
             if not deleted and command.running:
                 return
+            self.retired_resets.add(command_id)  # before the write: it can land with its reply lost
             retired = value
             if deleted or (command.owner == CUT_OFF_OWNER and not command.responses):
                 retired = BackendCommand(state="finished").model_dump_json()
             if await self.update_backend_command(command_id, value, retired, RETIRED_RESET_ANSWER_TTL_SECONDS):
                 break
+        self.retired_resets.add(command_id)
         await self.redis.delete(f"reset_progress:{command_id}")
         await self.redis.delete(f"reset_stop_pending:{command_id}")
         await self.redis.srem(index_key, command_id)

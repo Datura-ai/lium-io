@@ -115,6 +115,7 @@ class FakeRedis:
 def client():
     service = RedisService.__new__(RedisService)
     service.redis = FakeRedis()
+    service.retired_resets = set()
     service.redis.values[LEAD_KEY] = (LEAD_TOKEN, float("inf"))  # this connector leads
     service.lock = asyncio.Lock()
     client = ComputeClient.__new__(ComputeClient)

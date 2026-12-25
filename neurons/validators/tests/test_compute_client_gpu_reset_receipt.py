@@ -50,6 +50,7 @@ class KeepingRedis(FakeRedis):
 def client():
     service = RedisService.__new__(RedisService)
     service.redis = KeepingRedis()
+    service.retired_resets = set()
     service.redis.values[LEAD_KEY] = (LEAD_TOKEN, float("inf"))  # this connector leads
     service.lock = asyncio.Lock()
     client = ComputeClient.__new__(ComputeClient)
@@ -117,16 +118,17 @@ async def test_the_receipt_drops_the_kept_answer_after_the_answer_window(client)
 
 
 @pytest.mark.asyncio
-async def test_a_copy_that_waited_an_hour_for_its_claim_replays_the_acknowledged_reset(client, monkeypatch):
+@pytest.mark.parametrize("waits", [3600, RETIRED_RESET_ANSWER_TTL_SECONDS + 1])
+async def test_a_copy_that_waited_for_its_claim_never_repeats_an_acknowledged_reset(client, monkeypatch, waits):
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
     service = client.container_service.redis_service
     claim, waited = service.claim_backend_command, []
 
     async def acknowledged_while_the_copy_waits(*args):
-        if len(waited) == 1:  # the copy's first try: Redis is away, and its loop then stalls for an hour
+        if len(waited) == 1:  # the copy's first try: Redis is away, and its loop then stalls
             waited.append(1)
             await client.miner_driver(GpuResetResultReceipt(**POD, reset_command_id="reset"))
-            service.redis.now += 3600
+            service.redis.now += waits
             raise ConnectionError("redis down")
         waited.append(1)
         return await claim(*args)
