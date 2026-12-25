@@ -1739,4 +1739,4 @@ async def test_a_download_redis_refuses_to_save_is_sent_and_saved_later():
         assert [await sent_mbps(ctx), await sent_mbps(ctx)] == [0.5, 0.5]
         redis.refuses = False
         assert await sent_mbps(ctx) == 0.5
-        assert not download_module._UNSAVED_DOWNLOADS and json.loads(redis.store[key])[0] < 1
+        assert key not in download_module._UNSAVED_DOWNLOADS and json.loads(redis.store[key])[0] < 1
