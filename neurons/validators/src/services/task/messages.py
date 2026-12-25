@@ -233,8 +233,8 @@ class MachineSpecMessages:
         category="env",
         impact="Validation halted — GPU unverified",
         remediation=(
-            "This machine was being checked twice at the same time, most often because it is listed as two"
-            " nodes. Keep one node per machine and remove the other. The next cycle checks it again."
+            "Another check was still running on this machine. If the machine is listed as more than one node,"
+            " keep one and remove the others. The next cycle checks it again."
         ),
     )
     # Undetermined: no exit status came back from the host, and a host fault and a validator fault
