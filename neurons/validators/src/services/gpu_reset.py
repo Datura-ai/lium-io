@@ -1113,7 +1113,7 @@ async def reset_pod_gpus(
                 ]
             )
             return report
-    stop_failed = stop_unanswered = False
+    stop_failed = stop_unanswered = start_accepted = False
     preparation_failed = True
     try:
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
@@ -1280,15 +1280,24 @@ async def reset_pod_gpus(
             # a stop without an exit event leaves the container dying: `docker start` is then a no-op,
             # the remount's exec fails on setns and the pod exits seconds later. Wait for the exit, then start; a
             # start that fails for any other reason gets one more try after the same wait.
+            exit_seen = False
             for attempt in range(2):
                 try:
-                    settled = True
                     if stop_failed or attempt:
-                        settled = await _wait_exited(connect or (lambda: contextlib.nullcontext(runner)), container_name)
+                        exit_seen |= await _wait_exited(connect or (lambda: contextlib.nullcontext(runner)), container_name)
+                    if exit_seen and stop_unanswered and stop_receipt and not report.pod_stopped:
+                        # the exit confirms the stop its lost answer could not
+                        report.pod_stopped = report.stopped_during_reset = True
+                        if save_progress:
+                            try:
+                                await save_progress(report)
+                            except Exception:  # the start must still run
+                                logger.exception("GPU reset stop not saved")
                     await start_container()
                     # a stop whose answer was lost may still be running: docker accepts the start of a container that
                     # exits seconds later, so unless the wait saw the exit the restart is not known
-                    report.container_restarted = settled or not stop_unanswered
+                    report.container_restarted = exit_seen or not stop_unanswered
+                    start_accepted = True
                     break
                 except Exception as exc:
                     if attempt:
@@ -1300,8 +1309,8 @@ async def reset_pod_gpus(
                             report.error_code = exc.code
                         logger.exception("GPU reset restart failed")
                         notes.append("the container did not start again")
-    if stop_unanswered and stop_receipt:
-        # Let recovery start the container first, even if the receipt read fails.
+    if stop_unanswered and stop_receipt and not start_accepted and not report.pod_stopped:
+        # Only once no start went through: after an accepted start the pod may run, and the host check settles both.
         try:
             if await stop_receipt.confirmed(runner):
                 report.pod_stopped = report.stopped_during_reset = True

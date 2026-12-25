@@ -2514,7 +2514,7 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("curl_exit, wait_exit, restarted, stopped", [
-    (52, 0, True, None),  # the answer was lost, then the exit was seen
+    (52, 0, True, True),  # the answer was lost, then the exit was seen
     (52, 1, False, None),  # and dockerd did not answer the wait either
     (52, 124, False, None),
     (0, 1, True, True),  # dockerd answered 500: the stop failed for good
@@ -2536,7 +2536,7 @@ async def test_a_lost_answer_to_the_stop_is_no_restart_until_the_exit_is_seen(
             return await super().run(cmd, **kwargs)
 
     report, start = await _reset(Host(), stop_receipt=marker)
-    assert not report.ok and not report.pod_stopped
+    assert not report.ok and report.pod_stopped is (wait_exit == 0)
     assert report.container_restarted is restarted and report.stopped_during_reset is stopped
     start.assert_awaited_once()
 
@@ -2580,6 +2580,8 @@ async def test_reconcile_stop_receipt_after_transport_error(matches):
         async def run(self, cmd, **kwargs):
             if "/stop?t=" in cmd:
                 return make_command_result(False, exit_code=-1)
+            if "docker wait" in cmd:
+                return make_command_result(False, exit_code=124)
             if marker.path in cmd:
                 return make_command_result(True, marker.token if matches else "different")
             return await super().run(cmd, **kwargs)
@@ -2589,6 +2591,34 @@ async def test_reconcile_stop_receipt_after_transport_error(matches):
     assert not report.ok and not report.container_restarted and start.await_count == 2
     assert report.pod_stopped is matches
     assert report.stopped_during_reset is (True if matches else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waits, starts, saved, restarted, stopped", [
+    ([0, 124], [RuntimeError, RuntimeError], None, False, True),  # exit seen, both starts failed: left down by us
+    ([0, 124], [RuntimeError, RuntimeError], ConnectionError, False, True),  # an unsaved stop still starts the pod
+    ([0, 124], [RuntimeError, None], None, True, True),  # the exit seen before the first start still counts
+    ([124], [None], None, False, False),  # stop unsettled, start accepted: the receipt alone must not say left down
+])
+async def test_a_stop_without_an_answer_is_ours_once_its_exit_is_seen(waits, starts, saved, restarted, stopped):
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+    exits = iter(waits)
+
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            if "/stop?t=" in cmd:
+                return make_command_result(False, exit_code=gpu_reset._STOP_UNANSWERED_EXIT)
+            if "docker wait" in cmd:
+                code = next(exits)
+                return make_command_result(code == 0, exit_code=code)
+            if marker.path in cmd:
+                return make_command_result(True, marker.token)
+            return await super().run(cmd, **kwargs)
+
+    start, progress = AsyncMock(side_effect=starts), AsyncMock(side_effect=saved)
+    report, _ = await _reset(Host(), stop_receipt=marker, start=start, save_progress=progress)
+    assert not report.ok and report.container_restarted is restarted and report.pod_stopped is stopped
+    assert start.await_count == len(starts) and progress.await_count == int(stopped)
 
 
 @pytest.mark.asyncio
