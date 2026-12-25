@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
-from payload_models.payloads import ContainerCreated, ContainerWarningCode, FailedContainerRequest
+from payload_models.payloads import ContainerCreated, ContainerWarningCode, ExternalVolumeInfo, FailedContainerRequest
 from test_deploy_optimizations import _executor_info, _patch_happy, _payload, _ssh_result
 
 from datura import rental_egress
@@ -398,6 +398,52 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
     assert kwargs["local_volume_path"] == "/root" and kwargs["ssh_client"] is ssh
 
 
+@pytest.mark.parametrize("old_container_uses_it", [False, True])
+@pytest.mark.asyncio
+async def test_a_volume_that_did_not_mount_is_cleaned_up_only_after_the_old_container_is_back(
+    svc, monkeypatch, old_container_uses_it
+):
+    volume = ExternalVolumeInfo(
+        name="celium-volume-safe", plugin="s3fs", iam_user_access_key="access-key", iam_user_secret_key="secret-key"
+    )
+    payload = _edit_payload(external_volume_info=volume)
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    answer = ssh.run.side_effect
+
+    def host(cmd, *args, **kwargs):
+        result = answer(cmd, *args, **kwargs)
+        if "--filter volume=celium-volume-safe" in cmd and old_container_uses_it:
+            result.stdout = "c0ffee\n"
+        return result
+
+    ssh.run.side_effect = host
+    monkeypatch.setattr(svc, "create_s3fs_volume", AsyncMock(return_value=(False, "mount error")))
+    monkeypatch.setattr(
+        svc, "_bring_up_existing_container", AsyncMock(side_effect=lambda **kwargs: ssh.commands.append("old pod up"))
+    )
+    name, parked = _pod_name(payload), _kept(payload)
+
+    # the job runner registers every create; the clean-up reads that registry
+    with inflight_creates.track(payload.pod_id, executor_key(payload)):
+        result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "external_volume_creation"
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+    assert ssh.commands.index(f"/usr/bin/docker rename {name} {parked}") < ssh.commands.index(
+        f"/usr/bin/docker rename {parked} {name}"
+    )
+    after_undo = ssh.commands[ssh.commands.index("old pod up"):]
+    clean_up = [c for c in ssh.commands if "celium-volume-safe" in c]
+    assert clean_up == [c for c in after_undo if "celium-volume-safe" in c]
+    assert clean_up[0] == "/usr/bin/docker ps -aq --filter volume=celium-volume-safe"
+    if old_container_uses_it:
+        assert len(clean_up) == 1
+    else:
+        assert "docker volume rm celium-volume-safe" in clean_up[1]
+        assert clean_up[-1] == "/usr/bin/docker plugin rm s3fs-celium-volume-safe"
+
+
 @pytest.mark.asyncio
 async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(svc, monkeypatch):
     # gateway review at 37f8176: the run kept a container under the pod's name that this edit did not make; the undo
@@ -454,6 +500,9 @@ async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(sv
         # an edit that failed on anything, whose undo read the rules back missing: the undo's guard refusal as above
         (True, "ordinary", "readback", "down", "PodDownNotHostFault"),
         (True, "ordinary", "readback", "running", "UnknownError"),
+        # the attached Volume did not mount, and the old container needs it too: a stopped pod is not billed
+        (True, "volume", True, "down", "PodDownNotHostFault"),
+        (True, "volume", False, "running", "UnknownError"),
     ],
     ids=[
         "absent_guard",
@@ -479,6 +528,8 @@ async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(sv
         "readback_refused_undo_guard_refused_down",
         "ordinary_undo_readback_missing_down",
         "ordinary_undo_readback_missing_running",
+        "volume_not_mounted_down",
+        "volume_not_mounted_restored",
     ],
 )
 @pytest.mark.asyncio
@@ -509,6 +560,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
         "bridge": RentalPodBridgeGone("Docker network lium-rentals-pod_x is gone since its egress drop was applied"),
         "drop": RentalDockerTransportDropped("ssh channel closed"),
         "readback": _RentalEgressRulesMissing("rules missing"),
+        "volume": docker_service._EditVolumeNotMounted("The attached Volume could not be mounted on this node"),
     }.get(error, RuntimeError("gocryptfs: EPERM"))
     monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=exc))
 

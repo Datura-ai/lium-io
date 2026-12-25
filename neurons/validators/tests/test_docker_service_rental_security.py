@@ -87,7 +87,10 @@ class RecordingSSHClient:
         )
 
     async def create_process(self, command, *args, **kwargs):
-        # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
+        # only the bounded host commands open a channel here; other channel users stay unmodelled, as before
+        inner = shlex.split(command)[-1] if command.startswith("timeout -k 5 60 sh -c ") else ""
+        if inner.startswith(("/usr/bin/docker volume rm ", "/usr/bin/docker plugin ", "/usr/bin/docker ps -aq --filter volume=", "ids=$(")):
+            return await create_process_answering_through(self.run)(inner)
         if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
@@ -746,7 +749,7 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     assert "rent another node" in result.msg
     assert docker_service.rental_docker_client_factory.client.run_specs == []
     assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
-    plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
+    assert plugin_spy.await_args.args[1:] == ("celium-volume-safe",)
 
 
 @pytest.mark.asyncio
@@ -792,7 +795,14 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     keypair,
     monkeypatch,
 ):
-    ssh_client = RecordingSSHClient(stdout="sysbox:231072:65536")
+    class NodeSSHClient(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            answer = await super().run(command, *args, **kwargs)
+            if "--filter volume=" in command:
+                answer.stdout = ""  # no container uses the Volume
+            return answer
+
+    ssh_client = NodeSSHClient(stdout="sysbox:231072:65536")
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
     monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(False, "mount error")))
     plugin_spy = AsyncMock()
@@ -806,25 +816,33 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     assert "mount error" not in result.msg
     assert "Volume could not be mounted" in result.msg
     # the plugin holding the Volume's keys does not outlive the refused create
-    plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
+    assert plugin_spy.await_args.args[1:] == ("celium-volume-safe",)
     assert docker_service.rental_docker_client_factory.client.run_specs == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failing_step, local_volume, volume_removed",
+    "failing_step, local_volume, still_used, volume_removed",
     [
-        ("gpu_flags", None, True),  # between the attach and the container start
-        ("docker_run", None, True),
-        ("docker_run", "volume_existing", False),  # an edit keeps its pod and the pod's Volume
-        (None, None, False),
+        ("gpu_flags", None, False, True),  # between the attach and the container start
+        ("docker_run", None, False, True),
+        ("docker_run", "volume_existing", True, False),  # the pod's old container has the Volume: it keeps it
+        ("docker_run", "volume_existing", False, True),  # the pod's first attach of a Volume, undone
+        (None, None, False, False),
     ],
 )
 async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
-    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, volume_removed
+    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, still_used, volume_removed
 ):
     # a leftover plugin keeps its 20 GB cache disk on the provider's node until a reboot
-    ssh_client = RecordingSSHClient()
+    class NodeSSHClient(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            answer = await super().run(command, *args, **kwargs)
+            if "--filter volume=celium-volume-safe" in command and still_used:
+                answer.stdout = "c0ffee\n"
+            return answer
+
+    ssh_client = NodeSSHClient()
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
     monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
     monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
@@ -839,12 +857,13 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
     result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert getattr(result, "failure_step", None) == failing_step
-    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
-        assert any(command in c for c in ssh_client.commands) is volume_removed
+    assert any("docker plugin rm s3fs-celium-volume-safe" in c for c in ssh_client.commands) is volume_removed
+    if volume_removed:
+        assert any("docker volume rm celium-volume-safe" in c for c in ssh_client.commands)
 
 
 @pytest.mark.asyncio
-async def test_edit_create_still_starts_with_a_warning_when_the_volume_does_not_mount(
+async def test_an_edit_whose_volume_does_not_mount_fails_and_tells_the_renter(
     docker_service,
     executor_info,
     keypair,
@@ -868,8 +887,10 @@ async def test_edit_create_still_starts_with_a_warning_when_the_volume_does_not_
         private_key="encrypted-private-key",
     )
 
-    assert not isinstance(result, FailedContainerRequest)
-    assert ContainerWarningCode.ExternalVolumeFailed in (result.warnings or [])
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "external_volume_creation"
+    assert result.msg == "The attached Volume could not be mounted on this node; reboot the pod to try again"
+    assert not docker_service.rental_docker_client_factory.client.run_specs
 
 
 @pytest.mark.asyncio
@@ -1800,12 +1821,46 @@ async def test_a_refused_create_drops_the_s3fs_plugin_only_once_its_volume_is_go
     docker_service, rm_exit, plugin_removed
 ):
     # A volume still in use (rm fails) keeps its plugin, so a pod mounting it keeps its mount (jam_bot, lio#1579).
-    ssh_client = RecordingSSHClient(exit_status=rm_exit)
+    class NodeSSHClient(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            answer = await super().run(command, *args, **kwargs)
+            answer.exit_status = rm_exit if "docker volume rm" in command else 0
+            return answer
+
+    ssh_client = NodeSSHClient()
 
     await docker_service._remove_host_volumes_of_refused_create(ssh_client, {}, None, "celium-volume-safe")
 
     assert any("docker volume rm celium-volume-safe" in c for c in ssh_client.commands)
     assert any("docker plugin rm s3fs-celium-volume-safe" in c for c in ssh_client.commands) is plugin_removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stdout, exit_status, warned", [("c0ffee\n", 0, False), ("", 1, True)])
+async def test_a_volume_a_container_uses_stays_and_only_an_unreadable_list_warns(
+    docker_service, caplog, stdout, exit_status, warned
+):
+    ssh_client = RecordingSSHClient(stdout=stdout, exit_status=exit_status)
+
+    with caplog.at_level(logging.WARNING, logger="services.docker_service"):
+        await docker_service._remove_host_volumes_of_refused_create(ssh_client, {}, None, "celium-volume-safe")
+
+    assert not any("docker volume rm" in c or "docker plugin" in c for c in ssh_client.commands)
+    assert ("Failed to remove the volumes of a refused create" in caplog.text) is warned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_status, commands", [(0, 6), (124, 1)])  # 124: the host ended a `docker ps` that hung
+async def test_the_host_ends_every_cleanup_command_of_a_refused_create(docker_service, exit_status, commands):
+    answer = AsyncMock(return_value=SimpleNamespace(stdout="", stderr="", exit_status=exit_status))
+    # no `run`: a command without a limit would fail the test
+    ssh_client = Mock(spec=["create_process"], create_process=AsyncMock(side_effect=create_process_answering_through(answer)))
+
+    await docker_service._remove_host_volumes_of_refused_create(ssh_client, {}, "volume_pod", "celium-volume-safe")
+
+    sent = [call.args[0] for call in ssh_client.create_process.await_args_list]
+    assert len(sent) == commands
+    assert all(command.startswith("timeout -k 5 60 sh -c ") for command in sent)
 
 
 def test_create_request_str_leaves_out_renter_supplied_values():
