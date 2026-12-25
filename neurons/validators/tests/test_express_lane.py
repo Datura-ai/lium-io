@@ -1,16 +1,13 @@
 """DAH-2958: the express lane verifies never-validated executors ahead of the 15-min cycle.
 
 Kept cases (DAH-4027 cut the rest): a never-validated executor is verified alone and published
-spec-only (no incentive); a verification without its job files is never published as the node's
-verdict; the portal auth blob is what signature_auth_miner verifies. The helpers are also
+spec-only (no incentive); the portal auth blob is what signature_auth_miner verifies. The helpers are also
 imported by test_rented_executor_not_listed.py.
 """
 
 import asyncio
 import json
 import logging
-import shutil
-import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -19,7 +16,6 @@ from uuid import uuid4
 
 import bittensor
 import pytest
-import services.file_encrypt_service as file_encrypt_service
 from clients.validator_portal_api import PortalExecutor, ValidatorPortalAPI, portal_miner_auth_blob
 from core.express_lane import (
     EXPRESS_FAILED_EVENT,
@@ -34,7 +30,7 @@ from core.express_lane import (
 from fakeredis.aioredis import FakeRedis
 from fixtures.rest_miner_fixtures import VALIDATOR_HOTKEY
 from fixtures.rest_miner_fixtures import executor_info as _executor_info
-from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
+from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.machine_spec_publisher import MachineSpecPublisher
 from clients.miner_rest import MinerRestClient
@@ -97,27 +93,8 @@ def _portal_executor(
     )
 
 
-@pytest.fixture(autouse=True)
-def job_files_root(tmp_path, monkeypatch):
-    """Every cycle-* directory a test makes lands under pytest's tmp_path (the lane launches only
-    on a directory that exists, so the inputs name real ones)."""
-    monkeypatch.setattr(file_encrypt_service, "JOB_FILES_ROOT", tmp_path)
-    return tmp_path
-
-
-def _cycle_inputs(
-    tmp_directory: str | None = None, job_batch_id: str = CYCLE_BATCH_ID
-) -> CycleInputs:
-    if tmp_directory is None:
-        tmp_directory = tempfile.mkdtemp(prefix="cycle-", dir=file_encrypt_service.JOB_FILES_ROOT)
+def _cycle_inputs(job_batch_id: str = CYCLE_BATCH_ID) -> CycleInputs:
     return CycleInputs(
-        encrypted_files=MinerJobEnryptedFiles(
-            encrypt_key="k",
-            all_keys={},
-            tmp_directory=tmp_directory,
-            machine_scrape_file_name="scrape",
-            machine_scrape_source="",
-        ),
         default_image_digests={},
         executor_image_snapshot=None,
         job_batch_id=job_batch_id,
@@ -150,7 +127,6 @@ def _payload() -> MinerJobRequestPayload:
 async def _request(service: MinerService, **kwargs):
     return await service.request_job_to_miner(
         payload=_payload(),
-        encrypted_files=_cycle_inputs().encrypted_files,
         rented_data=RentedExecutorsResponse(executors={}),
         default_docker_image_digests={},
         **kwargs,
@@ -334,7 +310,6 @@ async def test_a_never_validated_executor_is_verified_alone_and_published_spec_o
     assert (request["payload"].miner_hotkey, request["payload"].miner_address, request["payload"].miner_port) == (
         "miner-a", "192.0.2.10", 8091
     )
-    assert request["encrypted_files"] is harness.inputs.encrypted_files
 
     (results, miner_hotkey, miner_coldkey), _ = harness.miner_service.spec_publisher.publish_machine_specs.await_args
     assert (miner_hotkey, miner_coldkey) == ("miner-a", "miner-coldkey")
@@ -587,48 +562,6 @@ async def test_every_miner_is_asked_under_the_cycles_block_time_id(
     validator.miner_service.start_awaiting_wave_lists.assert_called_once_with(
         CYCLE_BATCH_ID, ["miner-a", "miner-b"]
     )
-
-
-@pytest.mark.asyncio
-async def test_a_result_produced_after_the_job_files_vanished_is_not_the_nodes_verdict(
-    monkeypatch, wallet, caplog
-):
-    """The hold keeps the directory across cycles; if it is removed anyway while the verification
-    runs, the pipeline's failure is the validator's. Nothing is published, the executor is not
-    marked validated, the attempt is not counted, and the lane retries after the backoff."""
-    new_node = str(uuid4())
-    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(new_node)]}, [_Neuron("miner-a")])
-    directory = harness.inputs.encrypted_files.tmp_directory
-
-    def failed_job(payload, executor_id, **_):
-        return {"miner_hotkey": "miner-a", "miner_coldkey": "c", "results": [_job_result(executor_id, score=0.0)]}
-
-    async def request_job_to_miner(payload, executor_id, **_):
-        shutil.rmtree(directory)  # the upload finds no files; the pipeline scores the node 0
-        return failed_job(payload, executor_id)
-
-    harness.miner_service.request_job_to_miner = AsyncMock(side_effect=request_job_to_miner)
-
-    with caplog.at_level(logging.INFO):
-        assert await harness.tick_and_settle() == 1
-
-    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
-    assert await harness.redis_service.get_validated_executors() == set()
-    assert harness.lane.directories_in_use() == set()
-    assert harness.miner_service.in_flight == {}
-    pending = harness.lane._pending[new_node]
-    assert pending.attempts == 0 and pending.not_before > 0
-    assert "[express] Job files were removed during the verification, result discarded" in caplog.text
-    assert not [r for r in caplog.records if r.getMessage() == EXPRESS_PUBLISHED_EVENT]
-
-    # negative control — the same 0 score with the files in place is the node's verdict
-    harness.inputs = _cycle_inputs()
-    harness.miner_service.request_job_to_miner = AsyncMock(side_effect=failed_job)
-    pending.not_before = 0.0
-    assert await harness.tick_and_settle() == 1
-    harness.miner_service.spec_publisher.publish_machine_specs.assert_awaited_once()
-    assert harness.lane._pending[new_node].failed_runs == 1
-
 
 
 @pytest.mark.asyncio

@@ -287,7 +287,7 @@ def _bound_pod_id_label(container_name: str, label: str) -> str:
     return label if label == container_name else ""
 
 
-# The machine scrape's two capability checks (machine_scrape.run_capability_check), named since DAH-5192.
+# The machine scrape's two capability checks, named since DAH-5192.
 # Only the exact name it gives counts: a provider's lookalike name, or an unnamed executor-image
 # diagnostic of theirs, is never removed. Only never-started (Created) ones go: a running one is a check
 # in progress.
@@ -1018,7 +1018,7 @@ class ContainerCleanup:
         # volumes (see REMOVE_CACHE_SWEEP_CONTAINER). The `rm -f` first: `--rm` does not fire if dockerd is restarted mid-run, and a leftover
         # container would hold the name for good — the sweep would then fail silently on that node
         # forever. Worst case it interrupts a sweep another validator started, which simply runs again.
-        # `timeout` bounds a wedged dockerd the same way machine_scrape does for `docker stats`: this
+        # `timeout` bounds a wedged dockerd the same way the scrape does for `docker stats`: this
         # call sits in the per-executor pipeline ahead of the fatal port checks, so a hang here would
         # cost the node its whole cycle. A killed sweep simply removes nothing and runs again later.
         result = await ssh_client.run(

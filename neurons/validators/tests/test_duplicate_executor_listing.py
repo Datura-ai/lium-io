@@ -15,7 +15,7 @@ from incentive.config import IncentiveConfig
 from incentive.policy import ScoringPolicy
 from incentive.rental_price import RentalPriceIncentive
 from tests.helpers import scoring_rates
-from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
+from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.miner_service import MinerService
 from services.task.models import JobResult
@@ -56,13 +56,6 @@ def miner_task_result():
 async def _request(service: MinerService, **kwargs) -> dict:
     return await service.request_job_to_miner(
         payload=_payload(),
-        encrypted_files=MinerJobEnryptedFiles(
-            encrypt_key="k",
-            all_keys={},
-            tmp_directory="/tmp",
-            machine_scrape_file_name="scrape",
-            machine_scrape_source="",
-        ),
         rented_data=RentedExecutorsResponse(executors={}),
         default_docker_image_digests={},
         **kwargs,

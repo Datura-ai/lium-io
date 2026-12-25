@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import pytest
 
 from neurons.validators.src.services.task.checks import start_gpu_monitor
-from neurons.validators.src.services.task.checks.machine_spec_scrape import _binary_command
 from neurons.validators.src.services.task.checks.start_gpu_monitor import StartGPUMonitorCheck
 from neurons.validators.src.services.verifyx_validation_service import VerifyXValidationService
 
@@ -37,13 +36,6 @@ def test_verifyx_command_keeps_executor_reported_paths_as_single_arguments(tmp_p
 
     assert not (tmp_path / "a").exists()
     assert not (tmp_path / "b").exists()
-
-
-def test_scrape_command_keeps_the_upload_directory_as_a_single_argument(tmp_path):
-    command = _binary_command(_shell_text(tmp_path / "a"), "scrape.sh")
-    subprocess.run(["sh", "-c", command], cwd=tmp_path, capture_output=True, timeout=20)
-
-    assert not (tmp_path / "a").exists()
 
 
 @pytest.mark.asyncio

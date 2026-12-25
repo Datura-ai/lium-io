@@ -171,17 +171,16 @@ async def _scrape_listing_no_gpu(
     ctx = context_factory(
         services=services,
         config=build_context_config(
-            machine_scrape_filename="scrape.sh", machine_scrape_timeout=300, obfuscation_keys={}
+            machine_scrape_timeout=300
         ),
         state=build_state(
-            remote_dir="/remote/path", rented_data=_rented(executor.uuid, **rented_kwargs)
+            rented_data=_rented(executor.uuid, **rented_kwargs)
         ),
         runner=DummySSHCommandRunner(
             result=make_command_result(success=False, exit_code=1, stdout="")
         ),
         executor=executor,
         verified={"uuids": ",".join(anchor)},
-        encrypt_key="test-encrypt-key",
     )
     specs = {"gpu": {"count": count, "details": []}, "gpu_processes": []}
     if scrape_error:

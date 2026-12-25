@@ -166,6 +166,4 @@ cython_debug/
 logs
 temp/
 
-obfuscated_machine_scrape.py
-
 notebooks/

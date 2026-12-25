@@ -2131,7 +2131,6 @@ async def _create_task_on_a_session_lost_in_the_port_check(context_factory, monk
         keypair=MagicMock(ss58_address="5Val"),
         private_key="key",
         public_key="pub",
-        encrypted_files=MagicMock(),
         rented_data=None,
         default_docker_image_digests={},
     )

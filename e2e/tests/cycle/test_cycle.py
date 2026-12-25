@@ -1,9 +1,8 @@
 """One validation cycle, run by the validator's own services against the stack's miner and executor.
 
 `MinerService.request_job_to_miner` is what `Validator.sync` calls for every miner: sign in over REST, have the miner
-install the validator's key on each executor, SSH in, upload and run the obfuscated scrape, walk the check pipeline,
-build a JobResult. Nothing is mocked below the chain: the same pyarmor/PyInstaller scrape build, the same asyncssh
-hop, the same checks. `publish_machine_specs` then puts the verdict on the redis channel the connector forwards to
+install the validator's key on each executor, SSH in, run liumd's machine scrape, walk the check pipeline, build a
+JobResult. Nothing is mocked below the chain: the same asyncssh hop, the same checks. `publish_machine_specs` then puts the verdict on the redis channel the connector forwards to
 the platform — the message a node's "verification" state on lium.io is made from.
 
 Without a GPU (CI) the executor has no libnvidia-ml, so liumd's machine scrape returns no GPUs and the
@@ -46,16 +45,13 @@ async def _one_cycle(svc, miner_address=lib.MINER_IP, miner_port=lib.MINER_PORT,
         miner_port=miner_port,
     )
     t0 = time.monotonic()
-    encrypted_files = svc["FileEncryptService"].ecrypt_miner_job_files()
-    t_build = time.monotonic() - t0
     result = await svc["MinerService"].request_job_to_miner(
         payload=payload,
-        encrypted_files=encrypted_files,
         rented_data=rented_data or RentedExecutorsResponse(executors={}),
         default_docker_image_digests={},
         executor_image_snapshot=None,
     )
-    return payload, result, {"scrape_build_s": round(t_build, 1), "cycle_s": round(time.monotonic() - t0, 1)}
+    return payload, result, {"cycle_s": round(time.monotonic() - t0, 1)}
 
 
 def test_cycle_reaches_the_executor_and_returns_a_verdict(services):

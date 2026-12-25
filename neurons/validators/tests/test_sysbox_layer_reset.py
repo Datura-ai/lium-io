@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import os
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,55 +19,15 @@ from neurons.validators.src.services.task.checks.sysbox_layer_reset import (
     shipped_program_sha256,
 )
 from neurons.validators.src.services.task.messages import SysboxLayerResetMessages as Msg
-from neurons.validators.tests.helpers import build_scrape_namespace
 
 from core.config import settings
 from tests.helpers import build_state
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from tests.test_sysbox_required_check import _rented_data
 
-SRC = Path(__file__).resolve().parents[1] / "src"
 SETUP_SCRIPT = Path(__file__).resolve().parents[2] / "executor" / "nvidia_docker_sysbox_setup.sh"
-UNIT = "etc/systemd/system/lium-sysbox-layer-reset.service"
 HOTKEY = "5HotkeyOnTheAllowlist"
 CURRENT = int(re.search(r"^LAYER_RESET_VERSION=(\d+)$", SETUP_SCRIPT.read_text(), re.M).group(1))
-
-
-def _read(host_root: Path):
-    ns = build_scrape_namespace(
-        SRC / "miner_jobs" / "machine_scrape.py",
-        {"get_sysbox_layer_reset_version", "SYSBOX_LAYER_RESET_UNIT", "SYSBOX_LAYER_RESET_VERSION_LINE"},
-        {"os": os, "re": re},
-    )
-    return ns["get_sysbox_layer_reset_version"](str(host_root))
-
-
-def _unit(tmp_path: Path, first_line: str) -> Path:
-    (tmp_path / UNIT).parent.mkdir(parents=True)
-    (tmp_path / UNIT).write_text(first_line + "\n[Unit]\nDescription=Lium: shift sysbox pods' layers back\n")
-    return tmp_path
-
-
-def test_the_unit_the_setup_script_writes_reads_as_its_version(tmp_path):
-    # the line the setup script inserts first (once the unit is enabled), with its own version: scrape and script
-    # cannot drift apart
-    line = re.search(r'sed -i "1i (# lium-layer-reset-version=\$LAYER_RESET_VERSION)" "\$unit"', SETUP_SCRIPT.read_text()).group(1)
-    assert _read(_unit(tmp_path, line.replace("$LAYER_RESET_VERSION", str(CURRENT)))) == CURRENT
-
-
-def test_no_unit_reads_as_not_installed(tmp_path):
-    (tmp_path / "etc").mkdir()
-    assert _read(tmp_path) == 0
-
-
-@pytest.mark.parametrize("first_line", ["[Unit]", "# lium-layer-reset-version=", "# lium-layer-reset-version=2 x"])
-def test_a_unit_without_a_version_line_reads_as_the_pre_marker_install(tmp_path, first_line):
-    assert _read(_unit(tmp_path, first_line)) == 1
-
-
-def test_no_host_view_raises_so_the_scrape_reports_unknown():
-    with pytest.raises(RuntimeError, match="no host view"):
-        _read(Path("/"))
 
 
 def test_the_validator_ships_the_setup_scripts_version():
@@ -302,17 +261,6 @@ async def test_an_image_built_without_the_setup_script_installs_nothing(context_
 
     assert (result.passed, result.event.reason_code) == (True, Msg.UNKNOWN.reason)
     ssh.run.assert_not_awaited()
-
-
-def test_every_scrape_key_is_registered_in_both_obfuscation_tables():
-    # a key only in ORIGINAL_KEYS ships unobfuscated in the scrape binary; one only in generate_key_mappings is
-    # stripped by the backend model. Checking the whole tables keeps the next new key from missing either.
-    from neurons.validators.tests.test_scrape_disk_breakdown import _obfuscation_tables
-
-    original_keys, mapped_keys = _obfuscation_tables()
-
-    assert {"data_sysbox_layer_reset_version", "data_sysbox_layer_reset_scrape_error"} <= mapped_keys
-    assert sorted(original_keys - mapped_keys) == []
 
 
 @pytest.mark.asyncio

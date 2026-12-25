@@ -1,17 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
-import shlex
-from collections.abc import Iterator
 from dataclasses import dataclass, fields, replace
 from typing import Any
 
-from services import executor_payload
-from services.file_encrypt_service import ORIGINAL_KEYS
 from services.gpu_spec_table import classify_gpu_model, list_sxm_on_pcie_adapter_as_pcie
+from services.liumd_spec_keys import ORIGINAL_KEYS
 from services.nvidia_devices import read_kernel_gpu_view
 
 from core.config import settings
@@ -42,30 +38,6 @@ _KERNEL_VIEW_REASONS = frozenset(
     {"nvidia_module_missing", "proc_driver_missing", "proc_source_missing", "nvml_source_missing"}
 )
 
-# The scrape says only two things on stdout: a Fernet token when it worked, and a JSON object
-# with an "error" key when it ran but had nothing to report. Every Fernet token is base64url of
-# a 0x80 version byte, so this prefix separates ours from whatever the miner's image printed.
-FERNET_TOKEN_PREFIX = "gAAAAA"
-
-# How much stdout the miner puts in front of the scrape's own line is his choice, not a bounded
-# amount, so only the last lines are searched and only so many candidates are decrypted — both
-# run synchronously on the event loop shared with every other executor in the cycle.
-STDOUT_SEARCH_TAIL_BYTES = 256 * 1024
-MAX_PAYLOAD_DECRYPT_ATTEMPTS = 20
-
-
-def _lines_from_the_end(stdout: str) -> Iterator[str]:
-    # whole lines, newest first, until the window is spent — a token that is itself longer than
-    # the window would lose its prefix to a byte-wise cut and be dropped by every reader below
-    end = len(stdout)
-    scanned = 0
-    while end > 0 and scanned < STDOUT_SEARCH_TAIL_BYTES:
-        start = stdout.rfind("\n", 0, end)
-        yield stdout[start + 1 : end]
-        scanned += end - start
-        end = start
-
-
 def _update_keys(data: Any, key_mapping: dict[str, str]) -> Any:
     if isinstance(data, dict):
         updated: dict[str, Any] = {}
@@ -78,21 +50,13 @@ def _update_keys(data: Any, key_mapping: dict[str, str]) -> Any:
     return data
 
 
-def _deobfuscate(spec: dict[str, Any], obfuscation_keys: dict[str, str] | None) -> dict[str, Any]:
-    if not obfuscation_keys:
-        return spec
-    reverse = {v: k for k, v in obfuscation_keys.items()}
-    first_pass = _update_keys(spec, reverse)
-    return _update_keys(first_pass, ORIGINAL_KEYS)
-
-
 # Spec keys only the validator's own kernel read writes (BannedProviderCheck, the GPU loss hold): the executor's
 # document never supplies them, so a read that fails or is skipped sends no kernel list instead of the host's.
 VALIDATOR_KERNEL_KEYS = ("kernel_gpu_uuids", "kernel_gpu_uuids_last_seen")
 
 
 def _normalize_liumd_document(raw: dict[str, Any]) -> dict[str, Any]:
-    specs = _update_keys(_deobfuscate(raw, None), ORIGINAL_KEYS)
+    specs = _update_keys(raw, ORIGINAL_KEYS)
     for key in VALIDATOR_KERNEL_KEYS:
         specs.pop(key, None)
     return specs
@@ -155,32 +119,6 @@ async def _identity_kernel_uuids(
     if host and (not wanted or wanted <= {str(uuid).strip().lower() for uuid in host}):
         return host, views
     return own or None, views
-
-
-def _decrypt_payload(ctx: Context, stdout: str) -> str:
-    # decrypt the scrape's Fernet token out of whatever else the executor printed
-    #
-    # The token is the scrape's own print, but the image decides what surrounds it: a .pth or
-    # sitecustomize prints before it, an atexit handler after it. Searching newest-first beats
-    # betting on a fixed position.
-    if not ctx.encrypt_key:
-        raise ValueError("Missing encrypt_key in context")
-
-    last_exc: Exception | None = None
-    attempts = 0
-    for line in _lines_from_the_end(stdout):
-        candidate = line.strip()
-        if not candidate.startswith(FERNET_TOKEN_PREFIX):
-            continue
-        try:
-            return ctx.services.ssh.decrypt_payload(ctx.encrypt_key, candidate)
-        except Exception as exc:
-            last_exc = exc
-        attempts += 1
-        if attempts == MAX_PAYLOAD_DECRYPT_ATTEMPTS:
-            break
-
-    raise last_exc or ValueError("No scrape payload on stdout")
 
 
 @dataclass(frozen=True)
@@ -338,30 +276,26 @@ def _storage_limit_summary(specs: dict[str, Any], vloopback: Any) -> dict[str, A
     return summary
 
 
-def _binary_command(remote_dir: str, script_filename: str) -> str:
-    script_path = shlex.quote(f"{remote_dir.rstrip('/')}/{script_filename.lstrip('/')}")
-    return f"chmod +x {script_path} && {script_path}"
-
-
 async def scrape_gpu_details(ctx: Context, timeout: int) -> list[dict[str, Any]]:
-    """A fresh scrape's gpu_details, normalised as MachineSpecScrapeCheck stores them; [] when no payload decrypted.
+    """A fresh liumd read's gpu_details, normalised as MachineSpecScrapeCheck stores them; [] when liumd gave none.
 
     DAH-6469: GpuThermalThrottleCheck reads the cards under its own load with it. It writes nothing to ctx.state, so
     the checks after it keep the cycle's own scrape."""
-    if ctx.config.machine_scrape_source:
-        command, stdin_text = f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -", ctx.config.machine_scrape_source
-    elif ctx.state.remote_dir and ctx.config.machine_scrape_filename:
-        command, stdin_text = _binary_command(ctx.state.remote_dir, ctx.config.machine_scrape_filename), None
-    else:
-        return []
-    scrape_run = await ctx.runner.run(command, timeout=timeout, retryable=False, stdin_text=stdin_text)
-    if not scrape_run.success:
+    from services.executor_api_client import LiumdAnswer
+
+    from ..liumd_facts import start_liumd_facts
+
+    task = start_liumd_facts(ctx)
+    if task is None:
         return []
     try:
-        specs = _deobfuscate(json.loads(_decrypt_payload(ctx, scrape_run.stdout)), ctx.config.obfuscation_keys)
-    except Exception:  # noqa: BLE001 - no token this validator can read: no reading
+        answer = await asyncio.wait_for(task, timeout=timeout)
+    except Exception:  # noqa: BLE001 - a read that failed or timed out is no reading
         return []
-    gpu_info = specs.get("gpu") if isinstance(specs, dict) else None
+    if not isinstance(answer, LiumdAnswer):
+        return []
+    specs = _normalize_liumd_document(answer.specs)
+    gpu_info = specs.get("gpu")
     details = gpu_info.get("details") if isinstance(gpu_info, dict) else None
     if not isinstance(details, list):
         return []
@@ -371,7 +305,7 @@ async def scrape_gpu_details(ctx: Context, timeout: int) -> list[dict[str, Any]]
 
 
 class MachineSpecScrapeCheck:
-    """Run the obfuscated scrape script and unpack the executor's hardware profile.
+    """Read liumd's machine-scrape document and unpack the executor's hardware profile.
 
     This is the backbone for nearly every other check: GPU inventory, UUIDs, process
     lists, and sysbox hints are all extracted here exactly as the legacy flow did.

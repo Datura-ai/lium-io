@@ -14,7 +14,7 @@ from typing import cast
 import asyncssh
 import bittensor
 from datura.requests.miner_requests import ExecutorSSHInfo
-from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
+from payload_models.payloads import MinerJobRequestPayload
 
 from clients.backend_client import BackendClient
 from core.config import settings, shared_client
@@ -115,7 +115,6 @@ from .checks import (
     SysboxUpgradeCheck,
     TdxHostCheck,
     TenantEnforcementCheck,
-    UploadFilesCheck,
     VerifyXCheck,
 )
 from .pipeline import (
@@ -223,7 +222,6 @@ class PipelineFactory:
         keypair: bittensor.Keypair,
         private_key: str,
         public_key: str,
-        encrypted_files: MinerJobEnryptedFiles,
         rented_data: RentedExecutorsResponse,
         default_docker_image_digests: dict[str, str],
         executor_image_snapshot: ExpectedImageSnapshot | None = None,
@@ -249,7 +247,6 @@ class PipelineFactory:
             task_started_at: time.monotonic() at the executor task's start, which its timeout counts from
             deadline_monotonic: an express recheck's own earlier deadline (time.monotonic()), or None
             check_started_at: when the miner's answer this check connects from arrived, or None
-            encrypted_files: Encrypted validation files
             tdx_attestation_passed: Whether TDX attestation passed
             gpu_attestation_passed: NVIDIA CC GPU attestation outcome (None = not performed)
             first_pass: the executor's first, unscored verification (DAH-3011)
@@ -299,7 +296,6 @@ class PipelineFactory:
             runner=runner,
             verified=verified_job_info,
             settings={"version": settings.VERSION},
-            encrypt_key=encrypted_files.encrypt_key,
             executor_ssh_private_key=private_key,
             executor_ssh_private_key_encrypted=encrypted_private_key,
             default_extra=default_extra,
@@ -319,14 +315,7 @@ class PipelineFactory:
             ),
             config=ContextConfig(
                 compute_rest_app_url=settings.COMPUTE_REST_API_URL,
-                machine_scrape_filename=encrypted_files.machine_scrape_file_name,
-                # DAH-2794: an executor that can run the source needs no upload at all. The
-                # binary stays built because the miner picks the executor image, and one that
-                # predates a dependency the scrape imports has to keep the self-contained path.
-                machine_scrape_source=encrypted_files.machine_scrape_source,
-                machine_scrape_binary_build=encrypted_files.machine_scrape_binary_build,
                 machine_scrape_timeout=JOB_LENGTH,
-                obfuscation_keys=encrypted_files.all_keys,
                 default_docker_image_digests=default_docker_image_digests,
                 executor_image_snapshot=executor_image_snapshot,
                 validator_keypair=keypair,
@@ -343,7 +332,6 @@ class PipelineFactory:
                 first_pass=first_pass,
             ),
             state=ContextState(
-                upload_local_dir=encrypted_files.tmp_directory,
                 rented_data=rented_data,
             ),
             is_rental_succeed=is_rental_succeed,
@@ -376,7 +364,6 @@ class PipelineFactory:
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
                 StartGPUMonitorCheck(),
-                UploadFilesCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: right after the scrape, before any fatal check: writes the needrestart guard on hosts set up
                 # before 16 Nov, idle and rented alike, so apt never restarts sysbox-fs under running pods
@@ -620,7 +607,6 @@ class PipelineFactory:
                 # the scripts below run from a root-only directory under /root/app: a non-root login is refused first
                 LoginUserCheck(),
                 StartGPUMonitorCheck(),
-                UploadFilesCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: right after the scrape, before any fatal check: writes the needrestart guard on hosts set up
                 # before 16 Nov, idle and rented alike, so apt never restarts sysbox-fs under running pods
@@ -760,7 +746,6 @@ class PipelineFactory:
                 # as in build_checks(): the scrape below runs from a root-only directory, so a non-root login is refused first
                 LoginUserCheck(),
                 # StartGPUMonitorCheck(),  # SKIP: Starts processes on executor
-                UploadFilesCheck(),
                 MachineSpecScrapeCheck(),
                 # DAH-6566: same place as in build_checks(); under DRY_RUN it reports and writes nothing
                 NeedrestartGuardCheck(write=False),

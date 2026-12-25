@@ -18,7 +18,6 @@ from services.ioc import ioc
 from services.container_service import ContainerService
 from services.miner_service import MinerService
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.file_encrypt_service import FileEncryptService
 from payload_models.payloads import (
     MinerJobRequestPayload,
     ContainerCreateRequest,
@@ -137,9 +136,6 @@ async def _request_job_to_miner(miner_hotkey: str):
             raise ValueError(f"Miner with hotkey {miner_hotkey} not found")
 
         miner_service: MinerService = ioc["MinerService"]
-        file_encrypt_service: FileEncryptService = ioc["FileEncryptService"]
-
-        encrypted_files = file_encrypt_service.ecrypt_miner_job_files()
 
         executor_digest = await fetch_executor_image_digest()
         executor_image_snapshot = build_expected_image_snapshot(executor_digest)
@@ -152,7 +148,6 @@ async def _request_job_to_miner(miner_hotkey: str):
                 miner_address=miner.axon_info.ip,
                 miner_port=miner.axon_info.port,
             ),
-            encrypted_files=encrypted_files,
             rented_data=RentedExecutorsResponse(executors={}),
             default_docker_image_digests=await fetch_default_image_digests(),
             executor_image_snapshot=executor_image_snapshot,
@@ -179,9 +174,6 @@ async def _debug_validator(count: int):
     miners = await subtensor_client.get_miners()
 
     miner_service: MinerService = ioc["MinerService"]
-    file_encrypt_service: FileEncryptService = ioc["FileEncryptService"]
-
-    encrypted_files = file_encrypt_service.ecrypt_miner_job_files()
 
     job_batch_id = "123456789"
 
@@ -196,7 +188,6 @@ async def _debug_validator(count: int):
                         miner_address=miner.axon_info.ip,
                         miner_port=miner.axon_info.port,
                     ),
-                    encrypted_files=encrypted_files,
                 )
             )
             for miner in miners

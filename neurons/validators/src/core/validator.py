@@ -52,7 +52,6 @@ from services.executor_connectivity.port_tester import PortTester
 from services.executor_connectivity.external_probe import external_port_probe
 from services.executor_connectivity.port_verifiers import BatchVerifier, FallbackVerifier, SemiBatchVerifier
 from services.executor_connectivity_service import ExecutorConnectivityService
-from services.file_encrypt_service import FileEncryptService
 from services.matrix_validation_service import ValidationService
 from services.miner_service import MinerService
 from services.storage_operations import start_a_new_wave
@@ -142,7 +141,7 @@ class Validator:
         self._score_restore_pending = False
         self.default_extra = {}
         self.log = StructuredLogger(logger, self.default_extra)
-        # DAH-2958: the current cycle's job files / digests / image snapshot, reused by the
+        # DAH-2958: the current cycle's digests / image snapshot, reused by the
         # express lane so its verifications are the cycle's pipeline. None before the first cycle.
         self.cycle_inputs: CycleInputs | None = None
         # When the first cycle since start began (CycleInputs.fleet_known_since).
@@ -167,7 +166,6 @@ class Validator:
 
         ssh_service = SSHService()
         self.redis_service = RedisService()
-        self.file_encrypt_service = FileEncryptService(ssh_service=ssh_service)
         self.validation_service = ValidationService()
         self.verifyx_validation_service = VerifyXValidationService()
         self.attestation_service = AttestationService(redis_service=self.redis_service)
@@ -524,14 +522,6 @@ class Validator:
             self.log.error("[sync] Failed to fetch rented executors, skipping this iteration")
             return None
 
-        # A fresh job-files directory for this cycle; the ones an express verification
-        # still reads are kept (DAH-2958). The express lane uses the new one from here on.
-        # Prepared before the cycle and the rollout window count: a failed obfuscator run retries next tick.
-        # DAH-5899: the binary is built later, only if a stdin scrape fails.
-        encrypted_files = self.file_encrypt_service.prepare_cycle_job_files(
-            keep_directories=self.job_file_directories_in_use
-        )
-
         # DAH-3405: a push between two cycles opens the grace window here, after the last
         # early return and before the first job of this cycle runs against the new digest,
         # so an aborted iteration does not count as a cycle of the window.
@@ -561,7 +551,6 @@ class Validator:
             miners=miners,
             rented_executors=rented_executors,
             inputs=CycleInputs(
-                encrypted_files=encrypted_files,
                 default_image_digests=default_image_digests,
                 executor_image_snapshot=executor_image_snapshot,
                 job_batch_id=job_batch_id,
@@ -643,7 +632,7 @@ class Validator:
         try:
             await self.redis_service.clear_forced_validation_cycle_request()
         except Exception as exc:
-            # the cycle has started and its job files are built; a lost clear only means one more forced cycle
+            # the cycle has started; a lost clear only means one more forced cycle
             self.log.error(
                 "[sync] Failed to clear the forced validation cycle request", error=str(exc)
             )
@@ -977,14 +966,6 @@ class Validator:
             rented_now,
             job_block=job_block,
         )
-
-    def job_file_directories_in_use(self) -> set[str]:
-        """The job-file directories to keep: the express lane's, and the published inputs' one, which an express
-        tick reads until the new inputs are published."""
-        keep = set(self.express_lane.directories_in_use())
-        if self.cycle_inputs is not None:
-            keep.add(self.cycle_inputs.encrypted_files.tmp_directory)
-        return keep
 
     async def rented_at_cycle_end(
         self, all_job_results: dict[str, list[JobResult]]

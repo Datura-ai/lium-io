@@ -75,7 +75,7 @@ async def _run(
         settings.DRY_RUN = True
         return await (service or _service(known_hosts)).create_task(
             miner_info=miner, executor_info=executor, keypair=MagicMock(ss58_address="5Val"),
-            private_key="key", public_key="pub", encrypted_files=MagicMock(),
+            private_key="key", public_key="pub",
             rented_data=MagicMock(), default_docker_image_digests={},
         )
 

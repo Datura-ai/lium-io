@@ -14,7 +14,7 @@ from ..pipeline import CheckResult, Context
 
 logger = logging.getLogger(__name__)
 
-# the library the scrape hashes, picked the same way (machine_scrape.get_libnvidia_ml_path)
+# the library the scrape hashes, picked the same way
 LIBNVIDIA_ML_DIGEST_CMD = (
     "p=$(find /usr -name 'libnvidia-ml.so.1' 2>/dev/null | grep -E 'x86_64|lib64' | head -n 1); "
     "[ -n \"$p\" ] || p=$(find /usr -name 'libnvidia-ml.so.1' 2>/dev/null | head -n 1); "

@@ -19,8 +19,6 @@ then the code.
 - The exception is a cache volume that a container other than a filler mounts. The validator
   cannot remove it, so it stays used.
 - A cache volume is never mounted into a customer pod.
-- The liumd scrape obeys this rule. The older Python scrape (`machine_scrape.py`) is frozen: it
-  reports only the Engy cache as free.
 
 ## 2. When a node gets a cache
 
