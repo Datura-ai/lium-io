@@ -2462,20 +2462,26 @@ async def test_interrupted_missing_container_requires_the_exact_name(name, expec
 
 
 @pytest.mark.asyncio
-async def test_stop_and_gpu_outcomes_are_saved_before_start_and_the_restart_after_it():
-    snapshots = []
+@pytest.mark.parametrize("found_stopped", [False, True])
+async def test_stop_and_gpu_outcomes_are_saved_before_start_and_the_restart_after_it(found_stopped):
+    running, snapshots = FakeHost(), []
+    host = FakeHost(main_pid=0) if found_stopped else running
+    saves = [(True, [], False), (True, ["failed", "failed"], False), (True, ["reset", "reset"], False)]
 
-    async def save(report):
-        snapshots.append((report.pod_stopped, [gpu.result for gpu in report.gpus]))
-        if report.container_restarted:
-            snapshots.append("restarted")
+    async def save(report, restarted=False):
+        snapshots.append((report.pod_stopped, [gpu.result for gpu in report.gpus], restarted))
+        if restarted:
             raise ConnectionError("down")  # unsaved, the finished reset is still answered as one
 
-    async def start():
-        assert snapshots == [(True, []), (True, ["failed", "failed"]), (True, ["reset", "reset"])]
+    async def start_it():
+        if snapshots:
+            assert snapshots == saves
+        host.inspect, host.cgroups = running.inspect, running.cgroups
 
-    report, _ = await _reset(FakeHost(), start=start, save_progress=save)
-    assert report.ok and report.container_restarted and snapshots[-1] == "restarted" and len(snapshots) == 5
+    start = AsyncMock(side_effect=start_it)
+    report, _ = await _reset(host, start=start, save_progress=save)
+    assert report.ok and report.container_restarted and start.await_count == 1 + found_stopped
+    assert snapshots == [*saves, (True, ["reset", "reset"], True)]
 
 
 @pytest.mark.asyncio

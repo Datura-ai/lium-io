@@ -1021,7 +1021,7 @@ async def reset_pod_gpus(
     keep_waiting: Callable[[], bool] = lambda: False,
     stop_receipt: ResetStopReceipt | None = None,
     before_stop: Callable[[list[str]], Awaitable[None]] | None = None,
-    save_progress: Callable[[GpuResetReport], Awaitable[None]] | None = None,
+    save_progress: Callable[..., Awaitable[None]] | None = None,
     connect: Callable[[], contextlib.AbstractAsyncContextManager[SSHCommandRunner]] | None = None,
 ) -> GpuResetReport:
     """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
@@ -1328,9 +1328,10 @@ async def reset_pod_gpus(
             notes.append("could not confirm the stop receipt")
     if save_progress and report.ok and report.container_restarted:
         # a running container does not show that the start got as far as its SSH: a run cut off from here on is answered
-        # as finished only by this
+        # as finished only by this. Said here alone: container_restarted may be the start of a pod found stopped, before
+        # the reset
         try:
-            await save_progress(report)
+            await save_progress(report, restarted=True)
         except Exception:
             logger.exception("GPU reset restart not saved")
     if fabric_manager_problem:
