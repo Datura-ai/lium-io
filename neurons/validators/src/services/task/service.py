@@ -29,6 +29,7 @@ from services.ssh_service import SSHService
 from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
+from .checks.rental_owner import rental_owned_by
 from .checks.rental_probe import with_the_hold_when_free, with_the_unproven_hold
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
@@ -452,7 +453,7 @@ class TaskService:
             encrypted_private_key = private_key
             private_key = self.ssh_service.decrypt_payload(keypair.ss58_address, private_key)
 
-            progress.host_policy = await self.attestate(miner_info, executor_info, attestation_nonce)
+            progress.host_policy = await self.attestate(miner_info, executor_info, attestation_nonce, rented_data)
 
             progress.is_opening_ssh_connection = True
             async with InteractiveShellService(
@@ -502,14 +503,21 @@ class TaskService:
         miner_info: MinerJobRequestPayload,
         executor_info: ExecutorSSHInfo,
         attestation_nonce: AttestationNonce | None,
+        rented_data: RentedExecutorsResponse | None,
     ) -> HostPolicyResult:
         # the SSH known-hosts policy and TDX/GPU attestation of the node, prepared before the SSH connection
+        rental = rental_owned_by(
+            rented_data.executors.get(executor_info.uuid) if rented_data else None,
+            miner_info.miner_hotkey, executor_info.address, executor_info.port,
+        )
         try:
             return await self.attestation_service.prepare_host_policy(
                 executor_info,
                 nonce=attestation_nonce,
                 # NodeAccountCheck compares the key the node presents and reports NODE_ACCOUNT_MISMATCH
                 check_registered_key=False,
+                # a running rental never ends over the TCB status: the check applies once the node is free
+                teardown=bool(rental and rental.pods),
             )
         except AttestationError as exc:
             log_text = _m(

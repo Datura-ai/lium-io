@@ -21,6 +21,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import asyncssh
 import pytest
@@ -40,6 +41,7 @@ from datura.requests.validator_requests import ssh_pubkey_signing_blob  # noqa: 
 from core.config import settings  # noqa: E402
 from services.attestation_service import (  # noqa: E402
     TDX_ATTESTED_EXECUTOR_SET,
+    TDX_ATTESTED_HOST_KEYS,
     AttestationError,
     AttestationNonce,
     AttestationService,
@@ -101,6 +103,12 @@ class FakeRedis:
     async def set(self, key, value):
         self.kv[key] = value
 
+    async def hset(self, key, field, value):
+        self.kv[f"{key}:{field}"] = value
+
+    async def hget(self, key, field):
+        return self.kv.get(f"{key}:{field}")
+
 
 def _jwt(claims: dict) -> str:
     def seg(obj):
@@ -128,7 +136,6 @@ def _nras_response(
 def service(monkeypatch):
     monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
     monkeypatch.setattr(settings, "ENABLE_ATTESTATION_WHITELIST", False)
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", False)
     return AttestationService()
 
 
@@ -137,10 +144,23 @@ def service(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_g4_bad_tcb_status_only_warns_on_rental_teardown(service):
+    # Arrange — rental teardown verifies with enforce_tcb=False: the pinned host key suffices
+    response = _verifier_response()
+    response["details"]["tcb_status"] = "OutOfDate"
+    expected = "0x" + response["details"]["report_data"][:64]
+
+    # Act — must not raise
+    service._validate_verifier_response(response, expected, _make_executor(), enforce_tcb=False)
+
+    # Assert — the validation path still rejects the same quote
+    with pytest.raises(AttestationError, match="tcb_status_not_allowed"):
+        service._validate_verifier_response(response, expected, _make_executor())
+
+
 @pytest.mark.parametrize("bad_status", ["OutOfDate", "SWHardeningNeeded", "ConfigurationNeeded"])
 def test_g4_bad_tcb_status_rejected_when_enforced(service, monkeypatch, bad_status):
     # Arrange
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
     response = _verifier_response()
     response["details"]["tcb_status"] = bad_status
     expected = "0x" + response["details"]["report_data"][:64]
@@ -150,19 +170,8 @@ def test_g4_bad_tcb_status_rejected_when_enforced(service, monkeypatch, bad_stat
         service._validate_verifier_response(response, expected, _make_executor())
 
 
-def test_g4_bad_tcb_status_warn_only_when_not_enforced(service):
-    # Arrange — enforcement off (fixture default): violations must not reject
-    response = _verifier_response()
-    response["details"]["tcb_status"] = "OutOfDate"
-    expected = "0x" + response["details"]["report_data"][:64]
-
-    # Act — must not raise
-    service._validate_verifier_response(response, expected, _make_executor())
-
-
 def test_g4_allowlisted_tcb_status_accepted(service, monkeypatch):
     # Arrange
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
     monkeypatch.setattr(settings, "TDX_ALLOWED_TCB_STATUSES", "UpToDate,SWHardeningNeeded")
     response = _verifier_response()
     response["details"]["tcb_status"] = "SWHardeningNeeded"
@@ -174,7 +183,6 @@ def test_g4_allowlisted_tcb_status_accepted(service, monkeypatch):
 
 def test_g4_unexpected_advisory_rejected_when_enforced(service, monkeypatch):
     # Arrange
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
     response = _verifier_response()
     response["details"]["advisory_ids"] = ["INTEL-SA-00837"]
     expected = "0x" + response["details"]["report_data"][:64]
@@ -186,7 +194,6 @@ def test_g4_unexpected_advisory_rejected_when_enforced(service, monkeypatch):
 
 def test_g4_allowlisted_advisory_accepted(service, monkeypatch):
     # Arrange
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
     monkeypatch.setattr(settings, "TDX_ALLOWED_ADVISORY_IDS", "INTEL-SA-00837")
     response = _verifier_response()
     response["details"]["advisory_ids"] = ["INTEL-SA-00837"]
@@ -197,16 +204,17 @@ def test_g4_allowlisted_advisory_accepted(service, monkeypatch):
 
 
 @pytest.mark.parametrize("flag", ["event_log_verified", "os_image_hash_verified"])
-def test_g4_unverified_flags_rejected_when_enforced(service, monkeypatch, flag):
-    # Arrange
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
+@pytest.mark.parametrize("enforce_tcb", [True, False])
+def test_g4_unverified_flags_always_rejected(service, flag, enforce_tcb):
+    # Arrange — also beside a TCB status that alone would be passed over
     response = _verifier_response()
     response["details"][flag] = False
+    response["details"]["tcb_status"] = "OutOfDate"
     expected = "0x" + response["details"]["report_data"][:64]
 
     # Act / Assert
-    with pytest.raises(AttestationError):
-        service._validate_verifier_response(response, expected, _make_executor())
+    with pytest.raises(AttestationError, match=flag.replace("_verified", "_not_verified")):
+        service._validate_verifier_response(response, expected, _make_executor(), enforce_tcb=enforce_tcb)
 
 
 # ---------------------------------------------------------------------------
@@ -524,7 +532,7 @@ async def test_g1_only_a_passed_verdict_bound_to_the_challenge_claims_gpu_cc(
     nonce = AttestationNonce(value_hex=CHALLENGE) if challenged else None
     executor = _make_executor(nvidia_payload=payload)
 
-    async def fake_tdx(executor_, nonce=None):
+    async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
         return "digest", "dstack/tdx"
 
     async def fake_post(payload_, executor_):
@@ -547,7 +555,7 @@ async def test_g1_only_a_passed_verdict_bound_to_the_challenge_claims_gpu_cc(
 
 async def test_g1_gpu_is_not_verified_without_a_tdx_digest(service, monkeypatch):
     # Arrange — the verifier accepted the quote but sent no os_image_hash (no digest); the GPU evidence is garbage
-    async def fake_tdx(executor_, nonce=None):
+    async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
         return None, "dstack/tdx"
 
     monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
@@ -655,12 +663,10 @@ def test_g1_attestation_passed_invariant():
 
 
 async def test_g5_ratcheted_executor_omitting_quote_fails_closed(monkeypatch):
-    # Arrange — executor previously attested (in the ratchet set), now no quote
+    # Arrange — executor previously attested, now no quote
     monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
-    redis = FakeRedis()
-    await redis.sadd(TDX_ATTESTED_EXECUTOR_SET, "test-executor")
-    service = AttestationService(redis_service=redis)
+    service = AttestationService(redis_service=FakeRedis())
+    await service._record_attested_executor(_make_executor())
     executor = _make_executor(tdx_quote=None)
 
     # Act / Assert
@@ -668,10 +674,171 @@ async def test_g5_ratcheted_executor_omitting_quote_fails_closed(monkeypatch):
         await service.prepare_host_policy(executor)
 
 
+async def test_g5_ratcheted_executor_omitting_quote_can_be_torn_down_on_its_pinned_key(monkeypatch):
+    # Arrange — stop/delete/key removal must still reach a CVM whose quote collection failed
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
+    import asyncssh
+
+    pinned = object()
+    monkeypatch.setattr(asyncssh, "import_known_hosts", lambda value: pinned)
+    redis = FakeRedis()
+    service = AttestationService(redis_service=redis)
+    await service._record_attested_executor(_make_executor())
+    executor = _make_executor(tdx_quote=None)
+
+    # Act
+    host_policy = await service.prepare_host_policy(executor, teardown=True)
+
+    # Assert — the host key stays pinned and nothing is claimed as attested
+    assert host_policy.known_hosts is pinned
+    assert host_policy.attestation_digest is None
+
+
+@pytest.mark.parametrize("address", ["203.0.113.7", "executor.example"], ids=["ip-addressed", "hostname"])
+async def test_g5_quote_less_teardown_refuses_a_host_key_other_than_the_attested_one(monkeypatch, address):
+    # Arrange — attested with one key, now no quote and another key (an IP node has no registered key to catch it)
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
+    import asyncssh
+
+    monkeypatch.setattr(asyncssh, "import_known_hosts", lambda value: object())
+    redis = FakeRedis()
+    service = AttestationService(redis_service=redis)
+    await service._record_attested_executor(_make_executor(address=address))
+    replaced = _make_executor(
+        address=address, tdx_quote=None, ssh_host_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKey other@host"
+    )
+
+    # Act / Assert — fail closed
+    with pytest.raises(AttestationError, match="omitted its TDX quote"):
+        await service.prepare_host_policy(replaced, teardown=True, check_registered_key=False)
+
+
+async def test_g5_a_node_attested_before_host_keys_were_kept_is_refused_except_for_teardown(monkeypatch):
+    # Arrange — only the old uuid-only record exists
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
+    import asyncssh
+
+    monkeypatch.setattr(asyncssh, "import_known_hosts", lambda value: object())
+    redis = FakeRedis()
+    await redis.sadd(TDX_ATTESTED_EXECUTOR_SET, "test-executor")
+    service = AttestationService(redis_service=redis)
+    quote_less = _make_executor(tdx_quote=None)
+
+    # Act / Assert — its pods can be stopped and deleted
+    assert (await service.prepare_host_policy(quote_less, teardown=True)).known_hosts is not None
+
+    # Act / Assert — nothing else goes ahead without a quote
+    with pytest.raises(AttestationError, match="omitted its TDX quote"):
+        await service.prepare_host_policy(quote_less)
+
+
+async def test_g5_the_host_key_is_kept_from_a_full_verification_only(service, monkeypatch):
+    # Arrange
+    async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
+        return "digest", "dstack/tdx"
+
+    monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
+    service.redis_service = FakeRedis()
+
+    # Act / Assert — a teardown records the node, not its host key
+    await service.prepare_host_policy(_make_executor(), teardown=True)
+    assert await service.redis_service.is_elem_exists_in_set(TDX_ATTESTED_EXECUTOR_SET, "test-executor")
+    assert await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") is None
+
+    # Act / Assert
+    await service.prepare_host_policy(_make_executor())
+    kept = await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor")
+    assert kept == " ".join(HOST_KEY.split()[:2])
+
+    # Act / Assert — another key needs the full verification also on a teardown: once passed, that key is kept, and a
+    # later teardown without a quote goes ahead on it
+    other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+    await service.prepare_host_policy(_make_executor(ssh_host_key=other), teardown=True, check_registered_key=False)
+    assert await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") == " ".join(other.split()[:2])
+    quote_less = _make_executor(ssh_host_key=other, tdx_quote=None)
+    assert (await service.prepare_host_policy(quote_less, teardown=True, check_registered_key=False)).known_hosts
+
+
+async def test_g5_a_teardown_skips_the_tcb_status_on_the_kept_host_key_or_when_none_is_kept(service, monkeypatch):
+    # Arrange — a quote that verifies, with a TCB status that is not allowed
+    async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
+        if enforce_tcb:
+            raise AttestationError("TCB enforcement failed")
+        return "digest", "dstack/tdx"
+
+    monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
+    service.redis_service = FakeRedis()
+
+    # Act / Assert — no key kept yet
+    assert (await service.prepare_host_policy(_make_executor(), teardown=True)).known_hosts is not None
+
+    # Act / Assert — the kept key
+    await service._record_attested_executor(_make_executor())
+    assert (await service.prepare_host_policy(_make_executor(), teardown=True)).known_hosts is not None
+
+    # Act / Assert — another key
+    other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+    with pytest.raises(AttestationError, match="TCB enforcement failed"):
+        await service.prepare_host_policy(_make_executor(ssh_host_key=other), teardown=True, check_registered_key=False)
+
+    # Act / Assert — the kept key cannot be read
+    monkeypatch.setattr(service.redis_service, "hget", AsyncMock(side_effect=ConnectionError("redis down")))
+    with pytest.raises(AttestationError, match="TCB enforcement failed"):
+        await service.prepare_host_policy(_make_executor(), teardown=True)
+
+
+async def test_g5_an_existing_pods_operation_goes_ahead_only_on_a_kept_host_key(service, monkeypatch):
+    # Arrange — a quote that verifies, with a TCB status that is not allowed
+    async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
+        if enforce_tcb:
+            raise AttestationError("TCB enforcement failed")
+        return "digest", "dstack/tdx"
+
+    monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
+    redis = service.redis_service = FakeRedis()
+    await redis.sadd(TDX_ATTESTED_EXECUTOR_SET, "test-executor")
+    other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+
+    async def refused(match, **overrides):
+        with pytest.raises(AttestationError, match=match):
+            await service.prepare_host_policy(
+                _make_executor(**overrides), existing_pod=True, check_registered_key=False
+            )
+
+    # Act / Assert — attested before, no key kept
+    await refused("TCB enforcement failed")
+    await refused("omitted its TDX quote", tdx_quote=None)
+
+    # Act / Assert — the kept key, with a refused status and without a quote
+    await service._record_attested_executor(_make_executor())
+    for executor in (_make_executor(), _make_executor(tdx_quote=None)):
+        assert (await service.prepare_host_policy(executor, existing_pod=True)).known_hosts is not None
+
+    # Act / Assert — another key, or none
+    await refused("TCB enforcement failed", ssh_host_key=other)
+    await refused("omitted its TDX quote", tdx_quote=None, ssh_host_key=other)
+    await refused("omitted its TDX quote", tdx_quote=None, ssh_host_key=None)
+
+    # Act / Assert — the kept key cannot be read
+    monkeypatch.setattr(redis, "hget", AsyncMock(side_effect=ConnectionError("redis down")))
+    await refused("TCB enforcement failed")
+
+
+async def test_g5_ratcheted_executor_without_a_host_key_fails_closed_even_on_teardown(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
+    service = AttestationService(redis_service=FakeRedis())
+    await service._record_attested_executor(_make_executor())
+    executor = _make_executor(tdx_quote=None, ssh_host_key=None)
+
+    # Act / Assert — no unpinned SSH
+    with pytest.raises(AttestationError, match="omitted its TDX quote"):
+        await service.prepare_host_policy(executor, teardown=True)
+
+
 async def test_g5_unknown_executor_without_quote_unaffected(monkeypatch):
     # Arrange — bare-metal executor (never attested) stays on the legacy path
     monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
     import asyncssh
 
     monkeypatch.setattr(asyncssh, "import_known_hosts", lambda value: object())
@@ -714,7 +881,7 @@ def _score_ctx(tdx_quote, attestation_passed, gpu_attestation_passed=None):
 
 def test_g5_score_gate_zeroes_failed_cvm(monkeypatch):
     # Arrange
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
 
     # Act
     actual, job, warning = calculate_scores(_score_ctx('{"quote":"00"}', False), rented=False)
@@ -725,37 +892,39 @@ def test_g5_score_gate_zeroes_failed_cvm(monkeypatch):
     assert "CVM attestation not passed" in warning
 
 
-def test_g5_score_gate_passes_attested_cvm_and_bare_metal(monkeypatch):
-    # Arrange
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
+def test_g5_score_gate_needs_the_tdx_verifier(monkeypatch):
+    # Arrange — plain compose: no verifier, so nothing is attested
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", None)
 
+    # Act
+    actual, _, warning = calculate_scores(_score_ctx('{"quote":"00"}', False), rented=False)
+
+    # Assert
+    assert actual == 1.0
+    assert "CVM attestation not passed" not in warning
+
+
+def test_g5_score_gate_ignores_a_failed_gpu_verdict_alone(monkeypatch):
+    # Arrange — GPU-CC is observe-only: a bad GPU verdict alone never zeroes the score
+    monkeypatch.setattr(settings, "TDX_VERIFIER_URL", "https://verifier.example/verify")
+
+    # Act
+    actual, _, warning = calculate_scores(
+        _score_ctx('{"quote":"00"}', False, gpu_attestation_passed=False), rented=False
+    )
+
+    # Assert
+    assert actual == 1.0
+    assert "CVM attestation not passed" not in warning
+
+
+def test_g5_score_gate_passes_attested_cvm_and_bare_metal():
     # Act / Assert — attested CVM keeps its score
     actual, _, _ = calculate_scores(_score_ctx('{"quote":"00"}', True), rented=False)
     assert actual == 1.0
 
     # Act / Assert — bare-metal node (no quote) is untouched by the gate
     actual, _, _ = calculate_scores(_score_ctx(None, False), rented=False)
-    assert actual == 1.0
-
-
-def test_g5_score_gate_ignores_an_observe_only_bad_gpu_verdict(monkeypatch):
-    # Arrange — the TDX quote verified, the GPU evidence verified bad: attestation_passed is false
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", True)
-
-    # Act
-    actual, job, warning = calculate_scores(_score_ctx('{"quote":"00"}', False, gpu_attestation_passed=False), rented=False)
-
-    # Assert — GPU attestation is observe-only, so the verdict alone never zeroes the score
-    assert (actual, job) == (1.0, 1.0)
-    assert "CVM attestation not passed" not in warning
-
-
-def test_g5_score_gate_inert_when_enforcement_off(monkeypatch):
-    # Arrange — safe-off default: gate must not fire
-    monkeypatch.setattr(settings, "ENABLE_TCB_ENFORCEMENT", False)
-
-    # Act / Assert
-    actual, _, _ = calculate_scores(_score_ctx('{"quote":"00"}', False), rented=False)
     assert actual == 1.0
 
 

@@ -16,17 +16,21 @@ from fastapi import Depends
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services.const import TDX_WHITELIST
-from services.node_host import reports_registered_host_key
+from services.node_host import host_key_body, reports_registered_host_key
 from services.redis_service import RedisService
 from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
-# Redis set of executor UUIDs that have ever presented a valid TDX quote.
-# Minimal-G5 ratchet: once an executor is known-CVM, an omitted quote is treated
-# as a bypass attempt (fail-closed under ENABLE_TCB_ENFORCEMENT), not as a
-# bare-metal node.
+# Minimal-G5 ratchet: executor uuid -> the host keys ("<type> <base64>", one per line) its last verified quote came
+# with. An executor in it that omits its quote is a bypass attempt (fail-closed), not a bare-metal node.
+TDX_ATTESTED_HOST_KEYS = "tdx_attested_host_keys"
+# executor uuids that attested, also from before host keys were kept
 TDX_ATTESTED_EXECUTOR_SET = "tdx_attested_executors"
+
+
+def _host_key_bodies(openssh_lines: str | None) -> set[str]:
+    return {host_key_body(line) for line in (openssh_lines or "").splitlines()} - {""}
 
 
 class AttestationError(RuntimeError):
@@ -228,30 +232,33 @@ class AttestationService:
 
         return violations
 
-    def _enforce_tcb(self, details: dict, executor: ExecutorSSHInfo) -> None:
+    def _enforce_tcb(self, details: dict, executor: ExecutorSSHInfo, enforce: bool = True) -> None:
         violations = self._collect_tcb_violations(details)
         if not violations:
             return
+        # the event log and the OS image are always required; `enforce` decides on the TCB status and advisories
+        always = [v for v in violations if v[0] not in {"tcb_status_not_allowed", "advisory_present"}]
+        violations = always or violations
 
         extra = get_extra_info({
             "executor": f"{executor.address}:{executor.port}",
             "violations": [
                 {"reason": reason, "value": value} for reason, value in violations
             ],
-            "enforced": settings.ENABLE_TCB_ENFORCEMENT,
         })
 
-        if settings.ENABLE_TCB_ENFORCEMENT:
-            reason, value = violations[0]
-            logger.warning(_m("TCB enforcement rejected TDX quote", extra=extra))
-            raise AttestationError(
-                f"TCB enforcement failed for executor {executor.address}:{executor.port}: "
-                f"{reason}={value!r}"
-                + (f" (+{len(violations) - 1} more violations)" if len(violations) > 1 else "")
-            )
+        if not (enforce or always):
+            # a teardown or the cycle of a rented node: the pinned host key is enough
+            logger.warning(_m("TCB enforcement warning (not enforced)", extra=extra))
+            return
 
-        # Warn-only telemetry window: size the blast radius before enforcing.
-        logger.warning(_m("TCB enforcement warning (not enforced)", extra=extra))
+        reason, value = violations[0]
+        logger.warning(_m("TCB enforcement rejected TDX quote", extra=extra))
+        raise AttestationError(
+            f"TCB enforcement failed for executor {executor.address}:{executor.port}: "
+            f"{reason}={value!r}"
+            + (f" (+{len(violations) - 1} more violations)" if len(violations) > 1 else "")
+        )
 
     def _is_retryable_reject(
         self,
@@ -283,6 +290,7 @@ class AttestationService:
         expected_report_hex: str,
         executor: ExecutorSSHInfo,
         nonce: AttestationNonce | None = None,
+        enforce_tcb: bool = True,
     ) -> None:
         details = verifier_payload.get("details")
         if not isinstance(details, dict):
@@ -350,8 +358,8 @@ class AttestationService:
                     "the issued attestation nonce (stale or replayed quote)"
                 )
 
-        # G4 — enforce TCB/advisory posture (warn-only unless ENABLE_TCB_ENFORCEMENT).
-        self._enforce_tcb(details, executor)
+        # G4 — enforce TCB/advisory posture (fail closed).
+        self._enforce_tcb(details, executor, enforce=enforce_tcb)
 
     # ------------------------------------------------------------------
     # G1 — NVIDIA GPU confidential-compute attestation (verification side)
@@ -515,6 +523,7 @@ class AttestationService:
         self,
         executor: ExecutorSSHInfo,
         nonce: AttestationNonce | None = None,
+        enforce_tcb: bool = True,
     ) -> tuple[str | None, str | None]:
         """Verify TDX quote and return (attestation_digest, tee_type).
 
@@ -544,7 +553,9 @@ class AttestationService:
                 }),
             ))
             verifier_payload = await self._call_verifier(quote.strip(), executor)
-        self._validate_verifier_response(verifier_payload, expected_report, executor, nonce=nonce)
+        self._validate_verifier_response(
+            verifier_payload, expected_report, executor, nonce=nonce, enforce_tcb=enforce_tcb
+        )
 
         details = verifier_payload.get("details", {})
         app_info = details.get("app_info", {})
@@ -599,48 +610,91 @@ class AttestationService:
 
         return attestation_digest, tee_type
 
-    async def _record_attested_executor(self, executor: ExecutorSSHInfo) -> None:
-        """Ratchet: remember that this executor is a CVM (minimal-G5)."""
+    async def _record_attested_executor(self, executor: ExecutorSSHInfo, tcb_enforced: bool = True) -> None:
+        """Ratchet: remember that this executor is a CVM (minimal-G5), and the host keys it was attested with.
+        A verification that accepted any TCB status leaves the kept host keys as they are."""
         if self.redis_service is None:
             return
         try:
             await self.redis_service.sadd(TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid))
+            if not tcb_enforced:
+                return
+            await self.redis_service.hset(
+                TDX_ATTESTED_HOST_KEYS, str(executor.uuid), "\n".join(sorted(_host_key_bodies(executor.ssh_host_key)))
+            )
         except Exception as exc:
             logger.warning(_m(
-                "Failed to record attested executor in ratchet set",
+                "Failed to record attested executor in the ratchet",
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
 
-    async def _reject_omitted_quote_if_ratcheted(self, executor: ExecutorSSHInfo) -> None:
+    async def _kept_host_keys(self, executor: ExecutorSSHInfo) -> set[str] | None:
+        """The host keys kept from the executor's last full verification; None when they cannot be read."""
+        if self.redis_service is None:
+            return set()
+        try:
+            stored = await self.redis_service.hget(TDX_ATTESTED_HOST_KEYS, str(executor.uuid))
+        except Exception as exc:
+            logger.warning(_m(
+                "Failed to read the attested host key",
+                extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
+            ))
+            return None
+        return _host_key_bodies(stored.decode() if isinstance(stored, bytes) else stored)
+
+    async def _reports_other_host_key(self, executor: ExecutorSSHInfo) -> bool:
+        """Whether a host key is kept for this executor and it now reports one that is not kept; also when unreadable."""
+        kept = await self._kept_host_keys(executor)
+        return kept is None or (bool(kept) and not _host_key_bodies(executor.ssh_host_key) <= kept)
+
+    async def _reports_kept_host_key(self, executor: ExecutorSSHInfo) -> bool:
+        """Whether this executor reports a host key and every one it reports is kept."""
+        reported = _host_key_bodies(executor.ssh_host_key)
+        return bool(reported) and reported <= (await self._kept_host_keys(executor) or set())
+
+    async def _reject_omitted_quote_if_ratcheted(self, executor: ExecutorSSHInfo, teardown: bool = False) -> None:
         """Minimal-G5 fail-closed: a previously attested executor cannot silently
         drop its quote to skip verification (host-key-only bypass)."""
-        if not (self.enabled and settings.ENABLE_TCB_ENFORCEMENT):
+        if not self.enabled:
             return
         if executor.tdx_quote or self.redis_service is None:
             return
         try:
-            is_ratcheted = await self.redis_service.is_elem_exists_in_set(
-                TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid)
+            stored = await self.redis_service.hget(TDX_ATTESTED_HOST_KEYS, str(executor.uuid))
+            # with no key kept there is nothing to check a teardown against, so that goes ahead
+            ratcheted = stored or (
+                not teardown
+                and await self.redis_service.is_elem_exists_in_set(TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid))
             )
         except Exception as exc:
             logger.warning(_m(
-                "Failed to check attested-executor ratchet set",
+                "Failed to check the attested-executor ratchet",
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
             return
-        if is_ratcheted:
+        if not ratcheted:
+            return
+        attested = _host_key_bodies(stored.decode() if isinstance(stored, bytes) else stored)
+        reported = _host_key_bodies(executor.ssh_host_key)
+        if teardown and reported and reported <= attested and self._build_known_hosts(executor) is not None:
+            # stopping or deleting a rental needs only the host key the node was attested with, never unpinned SSH
             logger.warning(_m(
-                "Attestation rejected: previously attested executor omitted its TDX quote",
-                extra=get_extra_info({
-                    "executor": f"{executor.address}:{executor.port}",
-                    "executor_uuid": executor.uuid,
-                    "reason": "quote_omitted_ratcheted",
-                }),
+                "Previously attested executor omitted its TDX quote; host-key-only teardown",
+                extra=get_extra_info({"executor_uuid": executor.uuid, "reason": "quote_omitted_teardown"}),
             ))
-            raise AttestationError(
-                f"Executor {executor.address}:{executor.port} previously attested as a CVM "
-                "but omitted its TDX quote (fail-closed)"
-            )
+            return
+        logger.warning(_m(
+            "Attestation rejected: previously attested executor omitted its TDX quote",
+            extra=get_extra_info({
+                "executor": f"{executor.address}:{executor.port}",
+                "executor_uuid": executor.uuid,
+                "reason": "quote_omitted_ratcheted",
+            }),
+        ))
+        raise AttestationError(
+            f"Executor {executor.address}:{executor.port} previously attested as a CVM "
+            "but omitted its TDX quote (fail-closed)"
+        )
 
     def _build_known_hosts(
         self,
@@ -693,11 +747,16 @@ class AttestationService:
         self,
         executor: ExecutorSSHInfo,
         nonce: AttestationNonce | None = None,
+        teardown: bool = False,
         *,
+        existing_pod: bool = False,
         check_registered_key: bool = True,
     ) -> HostPolicyResult:
         """Verify TDX (and, when supplied, NVIDIA GPU) attestation and build the
-        SSH known_hosts policy for the executor.
+        SSH known_hosts policy for the executor. `teardown` (a stop or delete, and the
+        cycle of a rented node) goes ahead on any TCB status, on the kept host key. So does any
+        operation on a pod that already lives on the node (`existing_pod`), but only when a kept host
+        key could be read and the node reports it; otherwise it needs the full verification.
 
         Returns a HostPolicyResult carrying:
         - known_hosts: SSH host key policy built from the verified TDX quote
@@ -709,7 +768,8 @@ class AttestationService:
         All fields are None when attestation is disabled or the executor has no
         host key. Raises AttestationError if verification is enabled but fails.
         """
-        await self._reject_omitted_quote_if_ratcheted(executor)
+        teardown = teardown or (existing_pod and self.enabled and await self._reports_kept_host_key(executor))
+        await self._reject_omitted_quote_if_ratcheted(executor, teardown=teardown)
 
         should_verify = self._should_verify(executor)
 
@@ -729,8 +789,10 @@ class AttestationService:
         attestation_digest, tee_type = None, None
         gpu_attestation_passed: bool | None = None
         if should_verify:
-            attestation_digest, tee_type = await self._verify_tdx(executor, nonce=nonce)
-            await self._record_attested_executor(executor)
+            # a teardown goes ahead on any TCB status, but only on the host key kept from a full verification
+            enforce_tcb = not teardown or await self._reports_other_host_key(executor)
+            attestation_digest, tee_type = await self._verify_tdx(executor, nonce=nonce, enforce_tcb=enforce_tcb)
+            await self._record_attested_executor(executor, tcb_enforced=enforce_tcb)
 
             # only beside a verified TDX digest, so a GPU verdict never stands in for a missing one
             if attestation_digest is not None:

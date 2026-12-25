@@ -24,7 +24,7 @@ def zero_score_gate_failed(ctx: Context) -> bool:
 def _tdx_gate_failed(ctx: Context) -> bool:
     # GPU attestation is observe-only: tdx_attestation_passed also drops on a verified-bad GPU verdict
     tdx_passed = ctx.tdx_attestation_passed or ctx.gpu_attestation_passed is False
-    return bool(settings.ENABLE_TCB_ENFORCEMENT and ctx.executor.tdx_quote and not tdx_passed)
+    return bool(settings.TDX_VERIFIER_URL and ctx.executor.tdx_quote and not tdx_passed)
 
 
 def calculate_scores(
@@ -82,8 +82,8 @@ def calculate_scores(
         )
 
     # Minimal-G5 CVM attestation gate: a CVM-flagged executor (it presented a TDX
-    # quote) whose TDX attestation did not pass earns nothing while TCB enforcement is
-    # on. Non-CVM executors (no quote) are untouched — omitted-quote bypass by a
+    # quote) whose TDX attestation did not pass earns nothing once a TDX verifier is
+    # configured. Non-CVM executors (no quote) are untouched — omitted-quote bypass by a
     # known CVM is rejected upstream by the attestation ratchet. GPU attestation is
     # observe-only: tdx_attestation_passed also drops on a verified-bad GPU verdict
     # (only verified beside a TDX digest, so False implies one), and that alone must not zero the score.

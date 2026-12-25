@@ -1,5 +1,6 @@
 """create_task marks the node's SSH host key verified only when the shell opened with known_hosts pinned to it."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
@@ -51,7 +52,8 @@ def _service(known_hosts: asyncssh.SSHKnownHosts | None) -> TaskService:
 
 
 async def _run(
-    known_hosts: asyncssh.SSHKnownHosts | None, service: TaskService | None = None, ssh_host_key: str = HOST_KEY
+    known_hosts: asyncssh.SSHKnownHosts | None, service: TaskService | None = None, ssh_host_key: str = HOST_KEY,
+    rented_data: object = None,
 ) -> JobResult:
     executor = ExecutorSSHInfo(
         uuid="node-9", address="10.0.0.5", port=8080, ssh_username="root", ssh_port=2200,
@@ -76,7 +78,7 @@ async def _run(
         return await (service or _service(known_hosts)).create_task(
             miner_info=miner, executor_info=executor, keypair=MagicMock(ss58_address="5Val"),
             private_key="key", public_key="pub", encrypted_files=MagicMock(),
-            rented_data=MagicMock(), default_docker_image_digests={},
+            rented_data=rented_data or MagicMock(), default_docker_image_digests={},
         )
 
 
@@ -126,6 +128,21 @@ async def test_the_cycle_leaves_a_hostnames_registered_key_to_node_account_check
     await _run(None, service)
 
     assert service.attestation_service.prepare_host_policy.await_args.kwargs["check_registered_key"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "pods", "rented"),
+    [("5Miner", ["pod"], True), ("5Miner", [], False), ("5Other", ["pod"], False), (None, [], False)],
+    ids=["rented", "no-pod", "another-miners-rental", "free"],
+)
+async def test_only_the_cycle_of_a_rented_node_leaves_the_tcb_status_aside(owner, pods, rented) -> None:
+    service = _service(None)
+    rental = SimpleNamespace(miner_hotkey=owner, executor_ip_address="192.0.2.6", executor_ip_port="8080", pods=pods)
+
+    await _run(None, service, rented_data=SimpleNamespace(executors={"node-9": rental} if owner else {}))
+
+    assert service.attestation_service.prepare_host_policy.await_args.kwargs["teardown"] is rented
 
 
 @pytest.mark.asyncio

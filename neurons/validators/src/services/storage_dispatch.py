@@ -45,6 +45,7 @@ async def _storage_known_hosts(docker_service: DockerService, executor_info: Exe
         executor_info,
         payload.miner_hotkey,
         {"miner_hotkey": payload.miner_hotkey, "executor_id": payload.executor_id, "pod_id": payload.pod_id},
+        existing_pod=True,
     )
 
 

@@ -153,6 +153,8 @@ async def test_one_host_command_decides_and_no_sdk_call_is_made(docker_service, 
         assert isinstance(result, ContainerDeleted)
     else:
         assert isinstance(result, FailedContainerRequest) and result.error_code is expected
+    # a teardown: a TCB status or an omitted quote never leaves the moved pod's old container on the node
+    assert docker_service._prepare_known_hosts_policy.await_args.kwargs == {"teardown": True}
 
 
 @pytest.mark.asyncio
