@@ -557,17 +557,32 @@ async def test_an_unreadable_process_section_leaves_the_verdict_alone(context_fa
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
-def test_the_second_look_command_runs_in_a_plain_shell():
-    result = subprocess.run(
-        ["sh", "-c", provider_side_load_module.CPU_RESAMPLE_COMMAND],
-        capture_output=True, text=True, timeout=60,
-    )
+def test_the_second_look_command_runs_in_a_plain_shell(tmp_path):
+    # two busy processes, one of them named like the docker daemon, which _HOST_SAMPLE counts already
+    (tmp_path / "dockerd").symlink_to("/bin/sh")
+    busy = [subprocess.Popen([shell, "-c", "while :; do :; done"]) for shell in ("/bin/sh", tmp_path / "dockerd")]
+    try:
+        result = subprocess.run(
+            # `docker stats` takes about two seconds on a node and none on a machine without docker
+            ["sh", "-c", provider_side_load_module.CPU_RESAMPLE_COMMAND.replace("timeout 30", "sleep 1; timeout 30")],
+            capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        for process in busy:
+            process.kill()
+            process.wait()
 
     before, _, after, processes = result.stdout.split("@@@", 3)
     assert "awk" not in result.stderr
     assert len(before.split()) == len(after.split()) == 4
     assert all(line.count("|") >= 2 for line in processes.strip().splitlines())
-    assert f"|{provider_side_load_module._ALL_PROCESSES}" in processes
+    rows = [line.split("|", 2) for line in processes.strip().splitlines()]
+    [(daemon_cores, own)] = [(float(cores), id_) for cores, id_, name in rows if name == "dockerd" and float(cores) > 0.2]
+    of_own = {name: float(cores) for cores, id_, name in rows if id_ == own}
+    total = of_own.pop(provider_side_load_module._ALL_PROCESSES)
+    del of_own["dockerd"]
+    # the sum holds the other processes; what the node did not send by name is far below a busy core
+    assert sum(of_own.values()) - 0.1 < total < sum(of_own.values()) + daemon_cores / 2
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")

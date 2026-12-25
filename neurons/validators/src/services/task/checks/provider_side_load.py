@@ -105,8 +105,9 @@ _PROCESS_SNAPSHOT = (
     r"""END{if(last!="") print "up", last}'; }"""
 )
 # `docker stats` reads a sysbox container's own `init.scope` cgroup only, so what a renter runs in Docker
-# inside the pod is missing from it. This line carries the sum of all processes of a container. Longer
-# than the 15 characters a process can name itself with, so no process can write it.
+# inside the pod is missing from it. This line carries the sum of all processes of a container, without
+# dockerd and containerd: _HOST_SAMPLE counts those already, also the ones inside a pod. Longer than the
+# 15 characters a process can name itself with, so no process can write it.
 _ALL_PROCESSES = "all processes of the container"
 # `cores|container id|name` of the busiest processes between the two snapshots, same-named ones of one
 # container added up, and one _ALL_PROCESSES line per container. `self` is the executor's own container
@@ -124,7 +125,7 @@ _TOP_PROCESSES = (
     r"""{d=$3-old[$1 " " $2]; if(d<=0) next; g=cgroup($1); if(g=="") next; """
     r"""c=(g==own) ? "self" : match(g, id) ? substr(g, RSTART, 12) : ""; """
     r"""name=$0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", name); used[c "|" name]+=d; """
-    f'used[c "|{_ALL_PROCESSES}"]+=d}} '
+    f'if(name!="dockerd" && name!="containerd") used[c "|{_ALL_PROCESSES}"]+=d}} '
     r"""END{if(t[2]>t[1]) for(k in used) printf "%.2f|%s\n", used[k]/100/(t[2]-t[1]), k}' """
     r"""| sort -rn | awk -F'|' '++sent[$2]<=8' | head -n 1000 | LC_ALL=C tr -c '\n -~' '?'"""
 )
