@@ -415,7 +415,7 @@ def test_restic_backup_spec_carries_the_exclude_patterns():
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
-@pytest.mark.parametrize(("path", "outside"), [("/data", True), ("/", True), ("/rootfs", True), ("/root/a", False), ("", False)])
+@pytest.mark.parametrize(("path", "outside"), [("/data", True), ("/", True), ("/rootfs", True), ("/root/a", False), ("//root/a", False), ("//data", True), ("", False)])
 def test_a_folder_outside_the_volume_is_backed_up_and_restored_through_the_container(path, outside, encrypted):
     """DAH-8883: the validator chooses how a folder is reached; folders in the volume keep their old way."""
     backup, restore = _backup_payload(), _restore_payload()

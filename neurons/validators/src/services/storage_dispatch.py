@@ -1,4 +1,5 @@
 import logging
+import re
 import shlex
 from pathlib import PurePosixPath
 from uuid import UUID
@@ -253,7 +254,8 @@ class StorageDispatch:
 
     @staticmethod
     def _workspace_mode(encrypted: bool, volume_path: str, requested_path: str) -> str:
-        if not PurePosixPath(requested_path).is_relative_to(volume_path):
+        # the executor collapses leading slashes; PurePosixPath keeps "//root/new" outside "/root"
+        if not PurePosixPath(re.sub("^/+", "/", requested_path)).is_relative_to(volume_path):
             return "container"  # DAH-8883: outside the volume, reached through the running pod
         return "encrypted_running" if encrypted else "plain_volume"
 
