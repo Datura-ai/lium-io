@@ -2515,6 +2515,8 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
 @pytest.mark.asyncio
 @pytest.mark.parametrize("curl_exit, wait_exit, restarted, stopped", [
     (52, 0, True, True),  # the answer was lost, then the exit was seen
+    (56, 0, True, None),  # dockerd never read the request: the exit is not known to be the reset's
+    (7, 0, True, None),
     (52, 1, False, None),  # and dockerd did not answer the wait either
     (52, 124, False, None),
     (0, 1, True, True),  # dockerd answered 500: the stop failed for good
@@ -2536,7 +2538,7 @@ async def test_a_lost_answer_to_the_stop_is_no_restart_until_the_exit_is_seen(
             return await super().run(cmd, **kwargs)
 
     report, start = await _reset(Host(), stop_receipt=marker)
-    assert not report.ok and report.pod_stopped is (wait_exit == 0)
+    assert not report.ok and report.pod_stopped is bool(curl_exit == 52 and wait_exit == 0)
     assert report.container_restarted is restarted and report.stopped_during_reset is stopped
     start.assert_awaited_once()
 
@@ -2572,16 +2574,15 @@ async def test_receipt_write_failure_preserves_progress_and_restarts():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("matches", [True, False])
-async def test_reconcile_stop_receipt_after_transport_error(matches):
+@pytest.mark.parametrize("stop_exit", [-1, gpu_reset._STOP_UNPROVEN_EXIT])
+@pytest.mark.parametrize("matches", [True, False])  # False: the container exits, but not known by this stop
+async def test_reconcile_stop_receipt_after_transport_error(matches, stop_exit):
     marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
 
     class Host(FakeHost):
         async def run(self, cmd, **kwargs):
             if "/stop?t=" in cmd:
-                return make_command_result(False, exit_code=-1)
-            if "docker wait" in cmd:
-                return make_command_result(False, exit_code=124)
+                return make_command_result(False, exit_code=stop_exit)
             if marker.path in cmd:
                 return make_command_result(True, marker.token if matches else "different")
             return await super().run(cmd, **kwargs)

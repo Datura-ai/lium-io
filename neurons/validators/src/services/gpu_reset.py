@@ -946,6 +946,8 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
 
 # the receipt's stop: dockerd's answer was lost, so it may have stopped the container, still be stopping it, or neither
 _STOP_UNANSWERED_EXIT = 3
+# the same, without proof that dockerd ever read the request: only curl's 52 (closed after reading it) gives that
+_STOP_UNPROVEN_EXIT = 4
 
 
 @dataclass(frozen=True)
@@ -1113,13 +1115,14 @@ async def reset_pod_gpus(
                 ]
             )
             return report
-    stop_failed = stop_unanswered = start_accepted = False
+    stop_failed = stop_unanswered = stop_taken = restart_unknown = False
     preparation_failed = True
     try:
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
         if stop_receipt:
             command = (
-                f"(code=$({stop_receipt.stop_request(container_name)}) || exit {_STOP_UNANSWERED_EXIT}; "
+                f"(code=$({stop_receipt.stop_request(container_name)}) || "
+                f"{{ [ $? = 52 ] && exit {_STOP_UNANSWERED_EXIT}; exit {_STOP_UNPROVEN_EXIT}; }}; "
                 '[ "$code" = 204 ])'
             )
             command = stop_receipt.stop(command)
@@ -1133,8 +1136,9 @@ async def reset_pod_gpus(
             preparation_failed = True
             report.stopped_during_reset = bool(report.stopped_during_reset)
             raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not prepare stop receipt")
-        stop_unanswered = stopped.exit_code < 0 or (
-            stop_receipt is not None and stopped.exit_code == _STOP_UNANSWERED_EXIT
+        stop_taken = stop_receipt is not None and stopped.exit_code == _STOP_UNANSWERED_EXIT
+        stop_unanswered = stop_taken or stopped.exit_code < 0 or (
+            stop_receipt is not None and stopped.exit_code == _STOP_UNPROVEN_EXIT
         )
         if not stop_unanswered:  # docker ran the stop, even one that then failed
             report.stopped_during_reset = True
@@ -1285,8 +1289,8 @@ async def reset_pod_gpus(
                 try:
                     if stop_failed or attempt:
                         exit_seen |= await _wait_exited(connect or (lambda: contextlib.nullcontext(runner)), container_name)
-                    if exit_seen and stop_unanswered and stop_receipt and not report.pod_stopped:
-                        # the exit confirms the stop its lost answer could not
+                    if exit_seen and stop_taken and not report.pod_stopped:
+                        # dockerd took this command's stop: the exit is its result. Any other needs the receipt below
                         report.pod_stopped = report.stopped_during_reset = True
                         if save_progress:
                             try:
@@ -1297,7 +1301,7 @@ async def reset_pod_gpus(
                     # a stop whose answer was lost may still be running: docker accepts the start of a container that
                     # exits seconds later, so unless the wait saw the exit the restart is not known
                     report.container_restarted = exit_seen or not stop_unanswered
-                    start_accepted = True
+                    restart_unknown = not report.container_restarted
                     break
                 except Exception as exc:
                     if attempt:
@@ -1309,8 +1313,8 @@ async def reset_pod_gpus(
                             report.error_code = exc.code
                         logger.exception("GPU reset restart failed")
                         notes.append("the container did not start again")
-    if stop_unanswered and stop_receipt and not start_accepted and not report.pod_stopped:
-        # Only once no start went through: after an accepted start the pod may run, and the host check settles both.
+    if stop_unanswered and stop_receipt and not restart_unknown and not report.pod_stopped:
+        # Not after a start that may not hold: the pod may run, and the host check settles both.
         try:
             if await stop_receipt.confirmed(runner):
                 report.pod_stopped = report.stopped_during_reset = True
