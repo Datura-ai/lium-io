@@ -6564,6 +6564,53 @@ class DockerService:
             )
         return (result.stdout or "").strip()
 
+    async def _kept_volume_is_new(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        local_volume: str,
+        volume_path: str,
+        pod_id: str,
+        default_extra: dict,
+    ) -> bool:
+        """Whether the volume under the pod's name is a new empty one, not the disk the pod had (DAH-8910). Asked only
+        when the pod's container is gone too. False whenever that is not certain: the pod then starts as before."""
+        if not _is_safe_docker_volume_name(local_volume):
+            return False
+        volume = shlex.quote(local_volume)
+        # not `volume inspect`'s CreatedAt: the loopback plugin answers with the time of the last write
+        read = (
+            'files=$(ls -A /v) && case "$files" in ""|lost+found) '
+            "echo empty $(stat -c %Y /v) $(sed -n 's/^btime //p' /proc/stat);; esac"
+        )
+        try:
+            result = await ssh_client.run(
+                f"/usr/bin/docker volume inspect {volume} >/dev/null || exit 3; timeout 60 /usr/bin/docker run --rm "
+                f"-v {volume}:/v:ro {ALPINE_HELPER_IMAGE} sh -c {shlex.quote(read)}",
+                check=False,
+                timeout=90,
+            )
+            answer = (result.stdout or "").split()
+            if result.exit_status != 0 or answer[:1] != ["empty"]:
+                return False
+            if volume_path == "/root":
+                return True  # a pod's /root holds at least its SSH keys
+            made_at, booted_at = (datetime.fromtimestamp(int(seconds), timezone.utc) for seconds in answer[1:])
+            if made_at <= booted_at or self.backend_client is None:
+                return False
+            # an unused volume is empty as well: new only if the pod is older than the boot the volume was made after
+            rented = await self.backend_client.get_rented_executors_now()
+            pods = [pod for node in (rented.executors if rented else {}).values() for pod in node.pods]
+            created_at = next((pod.created_at for pod in pods if pod.pod_id == pod_id), None)
+            return created_at is not None and created_at.replace(tzinfo=created_at.tzinfo or timezone.utc) < booted_at
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Could not tell whether the kept volume is new; starting the pod",
+                    extra=get_extra_info({**default_extra, "local_volume": local_volume, "error": str(exc)}),
+                )
+            )
+            return False
+
     async def repair_stale_vloopback_mountpoint(
         self,
         ssh_client: asyncssh.SSHClientConnection,
@@ -13492,6 +13539,13 @@ class DockerService:
                         payload.docker_image = kept_image
                         is_custom_build, image_present = False, True
                     else:
+                        if await self._kept_volume_is_new(
+                            ssh_client, local_volume, local_volume_path, payload.pod_id, default_extra
+                        ):
+                            current_step = WORKSPACE_VOLUME_MISSING_STEP
+                            raise WorkspaceVolumeMissingError(
+                                f"workspace volume {local_volume} on the host is new and empty; the pod's kept disk is gone"
+                            )
                         # nothing on the node to keep: a fresh start, and the renter is told
                         await edit_swap.layer.close()
                         edit_swap.keeps_layer = False

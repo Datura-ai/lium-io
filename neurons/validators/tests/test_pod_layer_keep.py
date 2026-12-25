@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -17,6 +18,7 @@ from miner_jobs import pod_layer_swap
 from payload_models.payloads import (
     ContainerCreated,
     ContainerWarningCode,
+    CustomOptions,
     FailedContainerErrorCodes,
     FailedContainerRequest,
 )
@@ -103,15 +105,21 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, volume_read=None, rented_since=None, **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
         payload = _payload(**{**defaults, **payload})
         ssh = _ssh_recording(after_undo=after_undo)
         answer = ssh.run.side_effect
+        listed = SimpleNamespace(pod_id=payload.pod_id, created_at=rented_since)
+        rented = SimpleNamespace(executors={payload.executor_id: SimpleNamespace(pods=[listed])})
+        svc.backend_client = Mock(get_rented_executors_now=AsyncMock(return_value=rented))
 
         def run(cmd, *args, **kwargs):
+            if "ls -A /v" in cmd:
+                ssh.commands.append(cmd)
+                return volume_read or _ssh_result(exit_status=125, stderr="docker: no answer")
             if cmd == f"/usr/bin/docker inspect -f '{{{{.Id}}}}' {NEW}":
                 return _ssh_result(stdout=on_node, exit_status=0 if on_node else 1)
             if stopped_pod_gpus is not None:
@@ -425,6 +433,58 @@ async def test_with_no_container_left_the_pod_starts_from_its_image_and_the_rent
     assert helper.events == ["open", "prepare", "close"]
     spec = plain.await_args.kwargs["run_spec"]
     assert spec.keep_layer is None and spec.image == done.payload.docker_image
+
+
+BOOT = 1_700_000_000
+BEFORE_BOOT, AFTER_BOOT = (datetime.fromtimestamp(BOOT + hours * 3600, timezone.utc) for hours in (-24, 24))
+
+
+@pytest.mark.parametrize(
+    "path, read, rented_since, starts",
+    [
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), None, False),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), BEFORE_BOOT, False),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), BEFORE_BOOT.replace(tzinfo=None), False),
+        # the kept volume, with files or never used
+        ("/root", _ssh_result(stdout=""), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout=""), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT}\n"), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), AFTER_BOOT, True),
+        # not certain: the pod starts as before
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), None, True),
+        ("/workspace", _ssh_result(stdout="empty\n"), BEFORE_BOOT, True),
+        ("/root", _ssh_result(exit_status=125, stderr="cannot pull"), BEFORE_BOOT, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_with_no_container_left_a_new_empty_volume_under_the_pods_name_is_refused(
+    recreate, monkeypatch, path, read, rented_since, starts
+):
+    plain = AsyncMock(return_value="cid")
+    monkeypatch.setattr(DockerService, "_run_rental_docker_create_with_port_retry", plain)
+    done = await recreate(
+        Helper(container=None),
+        dockerfile_content=None,
+        volume_read=read,
+        rented_since=rented_since,
+        custom_options=CustomOptions(volumes=[f"volume_x:{path}"]),
+    )
+
+    if starts:
+        assert isinstance(done.result, ContainerCreated)
+        assert ContainerWarningCode.ContainerLayerGone in done.result.warnings
+    else:
+        assert isinstance(done.result, FailedContainerRequest)
+        assert done.result.failure_step == "workspace_volume_missing"
+        plain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_pod_whose_container_is_there_is_not_asked_about_its_volume(recreate):
+    done = await recreate(Helper())
+
+    assert isinstance(done.result, ContainerCreated)
+    assert not [command for command in done.commands if "ls -A /v" in command]
 
 
 @pytest.mark.asyncio
