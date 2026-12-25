@@ -5,6 +5,7 @@ are measured then; the sweep at the end of the job measures only the pairs still
 """
 
 import asyncio
+import time
 from itertools import combinations
 from uuid import uuid4
 
@@ -61,13 +62,13 @@ def probes(real_sweep, monkeypatch) -> list[frozenset[str]]:
 @pytest.fixture
 def budgets(monkeypatch) -> list[float]:
     given: list[float] = []
-    real = roce_link_probe.budget_left_for_probe
+    real = roce_link_probe.seconds_left_for_probes
 
     def spy(job_started_at: float) -> float:
         given.append(real(job_started_at))
         return given[-1]
 
-    monkeypatch.setattr(roce_link_probe, "budget_left_for_probe", spy)
+    monkeypatch.setattr(roce_link_probe, "seconds_left_for_probes", spy)
     return given
 
 
@@ -112,6 +113,34 @@ async def test_finished_hosts_are_measured_with_the_full_budget_before_a_slow_ta
         **{uuid: sorted(set(FAST) - {uuid}) for uuid in FAST},
         SLOW: [],
     }
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_early_sweep_leaves_time_for_the_end_sweep_and_the_overlay_probe(early_sweep_soon, monkeypatch):
+    now = [0.0]
+    timeouts: list[float] = []
+
+    async def cut_off(sweep, timeout):
+        sweep.close()
+        timeouts.append(timeout)
+        now[0] += timeout
+        raise asyncio.TimeoutError
+
+    async def host(uuid: str, seconds: float) -> JobResult:
+        await asyncio.sleep(seconds)
+        return roce_host(uuid, f"10.0.1.{[*FAST, SLOW].index(uuid) + 1}")
+
+    monkeypatch.setattr(roce_link_probe, "seconds_left_for_probes", lambda started: 180.0 - now[0])
+    monkeypatch.setattr(roce_link_probe.asyncio, "wait_for", cut_off)
+    tasks = [asyncio.ensure_future(host(uuid, 0)) for uuid in FAST] + [
+        asyncio.ensure_future(host(SLOW, SLOW_TASK_SECONDS))
+    ]
+
+    results = await roce_link_probe.gather_with_early_sweep(tasks, "key", {}, time.monotonic())
+    await roce_link_probe.measure_and_attach(results, "key", {}, 0.0)
+
+    assert timeouts == [120.0, 20.0]
+    assert 180.0 - now[0] == roce_link_probe.OVERLAY_PROBE_SECONDS
 
 
 @pytest.mark.asyncio
