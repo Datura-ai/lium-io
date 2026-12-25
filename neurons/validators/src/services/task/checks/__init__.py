@@ -78,7 +78,7 @@ from .sysbox_runtime_wrapper import SysboxRuntimeWrapperCheck
 from .sysbox_upgrade import SysboxUpgradeCheck
 from .tdx_host import TdxHostCheck
 from .upload_files import UploadFilesCheck
-from .verifyx import VerifyXCheck, VerifyXColdRetryCheck
+from .verifyx import VerifyXCheck
 
 __all__ = [
     "BannedGpuCheck",
@@ -165,5 +165,4 @@ __all__ = [
     "SshdBootstrapCheck",
     "UploadFilesCheck",
     "VerifyXCheck",
-    "VerifyXColdRetryCheck",
 ]
