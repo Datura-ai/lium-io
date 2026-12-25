@@ -15124,7 +15124,8 @@ class DockerService:
                             raise
 
                 async with preparing_workspace():
-                    if effective_storage_limit_gb:
+                    # a kept layer keeps its limit also when this request names none
+                    if effective_storage_limit_gb or (edit_swap.keeps_layer and edit_swap.disk_limit_gb):
                         # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
                         current_step = "image_volumes"
                         inspected_image_id, image_volume_targets = await docker_client.image_volume_targets(
@@ -15187,6 +15188,7 @@ class DockerService:
                         docker_data_gb = (effective_storage_limit_gb or 0) - (run_spec.storage_limit_gb or 0)
                         effective_storage_limit_gb = kept_limit and math.ceil(kept_limit + docker_data_gb)
                         run_spec.storage_limit_gb = kept_limit
+                        run_spec.refuse_unplanned_volumes |= bool(kept_limit)
                     if inspected_image_id:
                         # the create (and its retry adoption and flatten) runs the image whose volumes were planned
                         run_spec = dataclasses.replace(run_spec, image=inspected_image_id)

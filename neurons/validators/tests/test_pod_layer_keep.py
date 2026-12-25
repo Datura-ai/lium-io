@@ -103,7 +103,7 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), mounts=(), **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
@@ -158,7 +158,7 @@ def recreate(monkeypatch):
         api = Mock(
             api_version="1.45",
             create_host_config=dict,
-            inspect_container=lambda container: {"Mounts": []},
+            inspect_container=lambda container: {"Mounts": list(mounts)},
             create_container_config=lambda **config: {"Labels": config["labels"], **config},
         )
         sdk = RentalDockerSdkClient(api)
@@ -237,15 +237,26 @@ async def test_the_reply_has_the_disk_limit_the_pod_kept(recreate, requested, ke
     assert sent == ({"size": kept} if kept else None)
 
 
+@pytest.mark.parametrize("requested", [2, None])  # None: only the kept container has a limit
 @pytest.mark.asyncio
-async def test_a_kept_pod_has_its_image_volumes_inside_the_workspace_volume(recreate):
+async def test_a_kept_pod_has_its_image_volumes_inside_the_workspace_volume(recreate, requested):
     helper = Helper()
-    done = await recreate(helper, storage_limit_gb=2, image_volumes=("/data",))
+    done = await recreate(helper, storage_limit_gb=requested, image_volumes=("/data",))
 
     assert isinstance(done.result, ContainerCreated)
     (mount,) = helper.requests["create"]["config"]["host_config"]["mounts"]
     assert (mount["Target"], mount["Source"]) == ("/data", "volume_x")
     assert mount["VolumeOptions"] == {"Subpath": docker_service.image_volume_subpath("/data")}
+
+
+@pytest.mark.asyncio
+async def test_a_kept_limit_refuses_a_volume_docker_added_when_the_request_has_no_limit(recreate):
+    helper = Helper()
+    added = {"Type": "volume", "Destination": "/data", "Name": "f" * 64}
+    done = await recreate(helper, storage_limit_gb=None, mounts=(added,))
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert "undo" in helper.events and "commit" not in helper.events
 
 
 @pytest.mark.parametrize("after_undo, code", [
