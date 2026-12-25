@@ -2910,7 +2910,8 @@ class GpuMemoryHealthMessages:
         "is GPU_RESET, reset only that card with `nvidia-smi -r -i <index>`. Reboot the host only "
         "for NODE_REBOOT or when no rental runs on the node: a reboot stops every pod on it. If the "
         "driver asks again after the recovery action, check `dmesg` for Xid lines on that card: it may "
-        "need replacing. The node passes again on the first validation that reads the card clean.",
+        "need replacing. On an unrented node the validator also tries the GPU_RESET itself, when no process uses "
+        "the card. The node passes again on the first validation that reads the card clean.",
     )
     FLAGGED = MessageTemplate(
         event="GPU memory reported broken by NVML",

@@ -20,7 +20,9 @@ from neurons.validators.src.services.task.checks.gpu_fault_probe import (
 from neurons.validators.src.services.task.checks.gpu_memory_health import GpuMemoryHealthCheck
 from neurons.validators.src.services.task.messages import GpuMemoryHealthMessages as Msg
 from neurons.validators.src.services.task.pipeline import Pipeline
+from payload_models.payloads import ContainerWarningCode
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from services.hung_gpu_reset import HungGpuResult
 
 from core.config import settings
 from services.task.models import JobResult
@@ -408,3 +410,105 @@ async def test_a_fault_read_before_the_session_drops_in_its_marker_write_is_kept
     [entry] = availability_errors(events)
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert last.clear_verified_job_info is True
+
+
+NOT_RENTED = RentedExecutorsResponse(executors={}, banned_guids=[])
+
+
+class _IdleResetNode:
+    """An idle node whose card asks for a recovery action every read; `reset_gpus` is recorded, not run."""
+
+    def __init__(self, context_factory, monkeypatch, *, warnings=RESET_REQUIRED, warning=None):
+        from neurons.validators.src.services.task.checks import gpu_memory_health
+
+        self.context_factory, self.module, self.resets = context_factory, gpu_memory_health, []
+        for state in ("_reset_required_streak", "_card_recovery_runs", "_idle_reset_tries"):
+            getattr(gpu_memory_health, state).clear()
+        gpus = [{"index": i, "uuid": f"GPU-{i}", "recovery_action": 1 if i == 4 else 0} for i in range(8)]
+        self.asking = _report("ok", flags=[], warnings=warnings, nvml={"available": True, "gpus": gpus})
+        clean = [{**gpu, "recovery_action": 0} for gpu in gpus]
+        self.clean = _report("ok", flags=[], nvml={"available": True, "gpus": clean})
+
+        async def reset_gpus(runner, hung, latched, node_gpus):
+            self.resets.append((hung, node_gpus))
+            return HungGpuResult(hung, warning or ContainerWarningCode.HungGpuReset, "processes use the GPUs: [7]")
+
+        monkeypatch.setattr(gpu_memory_health, "reset_gpus", reset_gpus)
+
+    async def read(self, out=None, *, rented_data=NOT_RENTED, pending=()):
+        ctx = make_ctx(self.context_factory, FakeRunner(out or self.asking), rented_data=rented_data)
+        ctx.services.redis.get_pending_pods = AsyncMock(return_value=list(pending))
+        return await GpuMemoryHealthCheck().run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_an_idle_node_hidden_for_a_gpu_reset_is_reset_on_the_next_read(context_factory, monkeypatch):
+    node = _IdleResetNode(context_factory, monkeypatch)
+    for _ in range(node.module.RESET_REQUIRED_STREAK_LIMIT):
+        result = await node.read()
+    # the read that hides the node resets nothing: a rental could still be starting
+    assert result.fatal and node.resets == []
+
+    result = await node.read()
+
+    assert node.resets == [(["GPU-4"], [f"GPU-{i}" for i in range(8)])]
+    assert (result.passed, result.event.what_we_saw["validator_gpu_reset"]) == (False, "done")
+    assert (await node.read(node.clean)).passed
+
+
+@pytest.mark.asyncio
+async def test_a_card_left_asking_by_a_long_rental_is_reset_once_the_rental_ended(context_factory, monkeypatch):
+    node = _IdleResetNode(context_factory, monkeypatch, warning=ContainerWarningCode.HungGpuNotResetInUse)
+    for _ in range(30):
+        await node.read(rented_data=_live_rental())
+    assert node.resets == []
+
+    result = await node.read()
+    assert result.event.what_we_saw["validator_gpu_reset"] == "not done: processes use the GPUs: [7]"
+
+    # a process on the card refuses the reset, however long it runs
+    for _ in range(20):
+        await node.read()
+    assert len(node.resets) == 21
+
+
+@pytest.mark.asyncio
+async def test_a_card_that_never_comes_clean_is_left_to_the_provider(context_factory, monkeypatch):
+    node = _IdleResetNode(context_factory, monkeypatch)
+    for _ in range(30):
+        await node.read()
+    assert len(node.resets) == node.module.IDLE_RESET_TRIES
+    # a clean read ends the run: the next one gets new tries
+    await node.read(node.clean)
+    for _ in range(node.module.RESET_REQUIRED_STREAK_LIMIT + 1):
+        await node.read()
+    assert len(node.resets) == node.module.IDLE_RESET_TRIES + 1
+
+
+@pytest.mark.parametrize(
+    "warnings, read, dry_run",
+    [
+        (["gpu 4 (GPU-4): NVML recovery action NODE_REBOOT required"], {}, False),
+        (["gpu None (None): NVML recovery action GPU_RESET required"], {}, False),
+        (RESET_REQUIRED, {"rented_data": None}, False),
+        (RESET_REQUIRED, {"pending": [{"pod_id": "pod-2"}]}, False),
+        (RESET_REQUIRED, {}, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_validator_resets_nothing_it_may_not(context_factory, monkeypatch, warnings, read, dry_run):
+    node = _IdleResetNode(context_factory, monkeypatch, warnings=warnings)
+    monkeypatch.setattr(node.module.settings, "DRY_RUN", dry_run)
+    for _ in range(node.module.RESET_REQUIRED_STREAK_LIMIT + 2):
+        result = await node.read(**read)
+    assert result.fatal and node.resets == []
+
+
+@pytest.mark.asyncio
+async def test_a_reset_that_raises_leaves_the_verdict(context_factory, monkeypatch):
+    node = _IdleResetNode(context_factory, monkeypatch)
+    monkeypatch.setattr(node.module, "reset_gpus", AsyncMock(side_effect=OSError("ssh gone")))
+    for _ in range(node.module.RESET_REQUIRED_STREAK_LIMIT + 1):
+        result = await node.read()
+    assert result.event.reason_code == Msg.RESET_REQUIRED_FAILED.reason
+    assert result.event.what_we_saw["validator_gpu_reset"] == "failed"
