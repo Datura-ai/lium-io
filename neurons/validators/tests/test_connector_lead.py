@@ -354,10 +354,11 @@ async def test_a_lead_that_lapsed_during_a_slow_loop_is_kept_only_if_nobody_led_
     token = client._lead_lock.local.token
     await asyncio.sleep(0.1)
 
-    time.sleep(1.5)  # noqa: ASYNC251 - the loop stalls past the lease
     if another_led:
         monkeypatch.setattr(client, "_hand_back_lead", MagicMock())
         await FakeRedis(server=server).set(compute_client.CONNECTOR_LAST_LEAD_KEY, "another connector")
+    time.sleep(1.5)  # noqa: ASYNC251 - the loop stalls past the lease
+    if another_led:
         await asyncio.wait_for(client._lead_task, 3)
         client._hand_back_lead.assert_called_once()
         assert await FakeRedis(server=server).get(compute_client.CONNECTOR_LEAD_LOCK_KEY) is None
