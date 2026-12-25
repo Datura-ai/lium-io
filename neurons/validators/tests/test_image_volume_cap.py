@@ -4,6 +4,7 @@ volume."""
 
 import csv
 import shlex
+import shutil
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -338,6 +339,17 @@ async def test_a_cut_off_copy_of_the_images_files_never_counts_as_the_volumes_da
     await make()
     assert len(creates) == 2  # a directory that is there is the renter's
     assert not any((tmp_path / volume.subpath / "first").exists() for volume in volumes)
+
+    # the renter deleted one path through the workspace; its <hash> directory and what else is in it stays
+    gone, kept = (tmp_path / volume.subpath for volume in volumes)
+    shutil.rmtree(gone)
+    (gone.parent / "renters").write_text("mine")
+    await make()
+    assert len(creates) == 3 and "/data" in creates[-1]
+    assert sorted(f.name for f in gone.iterdir()) == ["first", "second"]
+    assert (gone.parent / "renters").read_text() == "mine"
+    assert not (kept / "first").exists()
+    assert not list((tmp_path / docker_service_module.IMAGE_VOLUMES_DIR).glob("*.new"))
 
 
 @pytest.mark.asyncio

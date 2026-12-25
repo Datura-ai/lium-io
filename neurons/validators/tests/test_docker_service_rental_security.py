@@ -735,7 +735,7 @@ async def test_create_container_puts_a_volume_the_image_declares_inside_the_pods
     assert run_spec.image == client.image_id  # the create runs the image whose volumes were read
     [helper] = [c for c in ssh_client.commands if "--entrypoint sh " in c and f"-v {volume}:/v " in c]
     top, path = image_volume_subpath("/lium-fill").rsplit("/", 1)
-    assert helper.endswith(f" sh {top} {top}.new/{path}")
+    assert helper.endswith(f" sh {top} {top}.new/{path} {top}/{path}")
 
 
 @pytest.mark.asyncio

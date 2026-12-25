@@ -6907,16 +6907,17 @@ class DockerService:
     ) -> None:
         """Create the workspace volume's directories that the image's VOLUME paths are mounted from, with the image's
         files. Docker copies those into an empty directory, and what a cut-off copy left would count as the renter's
-        data at the next try: the copy goes to `<hash>.new`, which takes its name only once it is whole."""
+        data at the next try: the copy goes to `<hash>.new`, and the path takes its place only once it is whole. The
+        path itself is looked up, not `<hash>`: the renter can delete it there through the workspace."""
         tops = {volume.subpath: "/".join(volume.subpath.split("/")[:2]) for volume in image_volumes}
         staged = {subpath: f"{top}.new{subpath[len(top):]}" for subpath, top in tops.items()}
         missing = (
             await self._run_image_volume_helper(
                 ssh_client,
                 local_volume,
-                'while [ $# -gt 0 ]; do [ -d "/v/$1" ] || '
-                '{ rm -rf "/v/$1.new" && mkdir -p "/v/$2" && echo "$1"; } || exit 1; shift 2; done',
-                [argument for subpath, top in tops.items() for argument in (top, staged[subpath])],
+                'while [ $# -gt 0 ]; do [ -d "/v/$3" ] || '
+                '{ rm -rf "/v/$1.new" && mkdir -p "/v/$2" && echo "$1"; } || exit 1; shift 3; done',
+                [argument for subpath, top in tops.items() for argument in (top, staged[subpath], subpath)],
                 default_extra,
             )
         ).split()
@@ -6930,8 +6931,14 @@ class DockerService:
             ssh_client,
             local_volume,
             # a repeat after the repair finds the directories an earlier run already named
-            'for top; do [ -d "/v/$top" ] || mv "/v/$top.new" "/v/$top" || exit 1; done',
-            missing,
+            'while [ $# -gt 0 ]; do [ -d "/v/$3" ] || { mkdir -p "/v/${3%/*}" && mv "/v/$2" "/v/$3"; } || exit 1; '
+            'rm -rf "/v/$1.new"; shift 3; done',
+            [
+                argument
+                for subpath, top in tops.items()
+                if top in missing
+                for argument in (top, staged[subpath], subpath)
+            ],
             default_extra,
         )
 
@@ -14696,6 +14703,7 @@ class DockerService:
 
                 image_volume_targets: tuple[str, ...] = ()
                 inspected_image_id: str | None = None
+                quote_socket: bool | None = None  # None: the broker was not asked for yet
                 is_fresh_create = not payload.local_volume
                 # a kept layer keeps its limit also when this request names none
                 if local_volume and (
@@ -14721,7 +14729,16 @@ class DockerService:
                             if payload.is_sysbox and payload.storage_limit_gb and _is_vloopback_driver(reused_driver or ""):
                                 taken.add(_DEFAULT_DOCKER_ROOT_DIR)
                             if _wants_quote_socket(payload, in_cvm=bool(executor_info.tdx_quote)):
-                                taken.add(quote_socket_pod_mount().target)
+                                # started here, not after the park: without it the pod gets no socket mount, and an
+                                # image VOLUME at that path would need the workspace
+                                quote_socket = await self._ensure_pod_quote_socket(
+                                    docker_client=docker_client,
+                                    ssh_client=ssh_client,
+                                    default_extra=default_extra,
+                                    log_tag=log_tag,
+                                )
+                                if quote_socket:
+                                    taken.add(quote_socket_pod_mount().target)
                             inside_workspace = _keepable_image_volumes(
                                 image_volume_targets,
                                 taken,
@@ -15284,8 +15301,7 @@ class DockerService:
                 in_cvm = bool(executor_info.tdx_quote)
                 cpu_count = None if in_cvm else payload.cpu_count
 
-                quote_socket = False
-                if _wants_quote_socket(payload, in_cvm=in_cvm):
+                if quote_socket is None and _wants_quote_socket(payload, in_cvm=in_cvm):
                     current_step = "cvm_quote_broker"
                     quote_socket = await self._ensure_pod_quote_socket(
                         docker_client=docker_client,
@@ -15366,7 +15382,7 @@ class DockerService:
                         host_pid_max=host_pid_max,
                         host_ram_kib=host_ram_kib,
                         gpu_share=rental_gpu_share,
-                        quote_socket=quote_socket,
+                        quote_socket=bool(quote_socket),
                         image_command_fallback=image_command_fallback,
                         docker_data_volume_driver=local_volume_driver,
                         image_volume_targets=image_volume_targets,

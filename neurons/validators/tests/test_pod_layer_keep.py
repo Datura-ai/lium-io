@@ -278,6 +278,20 @@ async def test_an_image_volume_the_quote_socket_covers_does_not_refuse_the_recre
 
     assert isinstance(done.result, ContainerCreated)
     assert "commit" in helper.events
+    docker_service.DockerService._ensure_pod_quote_socket.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_recreate_whose_quote_broker_fails_is_refused_while_the_pod_still_runs(recreate, monkeypatch):
+    monkeypatch.setattr(docker_service, "_wants_quote_socket", lambda payload, in_cvm: True)
+    monkeypatch.setattr(docker_service.DockerService, "_ensure_pod_quote_socket", AsyncMock(return_value=False))
+    helper = Helper()
+    socket = docker_service.quote_socket_pod_mount().target
+    done = await recreate(helper, image_volumes=(socket,), capped=False)
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.msg == docker_service.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
+    assert "park" not in helper.events
 
 
 @pytest.mark.asyncio
