@@ -1353,7 +1353,69 @@ async def test_tenant_enforcement_renames_back_a_stranded_parked_container(
         assert result.updates["default_extra"]["recovered_pods"] == ["pod_pod-1"]
         kwargs = docker.recover_parked_pod_container.await_args.kwargs
         assert (kwargs["container_name"], kwargs["local_volume_path"]) == ("pod_pod-1", "/workspace")
+        assert kwargs["start_stopped"] is False  # a stopped pod that takes the name back meanwhile stays stopped
         lock.release.assert_awaited_once()
+
+
+class StoppedPodSSHClient(DummySSHClient):
+    """A pod that exited at 16:59:21 UTC on 3 Aug 2026, on a host whose last boot is `booted_at`."""
+
+    booted_at = "2026-08-03T17:06:00Z"
+    container_error = ""
+
+    async def run(self, command: str):
+        result = await super().run(command)
+        if "/proc/stat" in command:
+            result.stdout = f"{int(datetime.fromisoformat(self.booted_at).timestamp())}\n"
+        elif "docker inspect" in command and "{{.State.Running}}" not in command:
+            result.stdout = json.dumps({**json.loads(result.stdout), "Error": self.container_error})
+        return result
+
+
+@pytest.mark.parametrize(
+    "booted_at, container_error, pod_status, started",
+    [
+        pytest.param("2026-08-03T17:06:00Z", "", "RUNNING", True, id="host_rebooted_since"),
+        pytest.param("2026-08-01T00:00:00Z", "", "RUNNING", False, id="stopped_without_a_reboot"),
+        pytest.param("2026-08-03T17:06:00Z", "unknown device", "RUNNING", False, id="docker_tried_and_failed"),
+        pytest.param("2026-08-03T17:06:00Z", "", "REBOOT_PENDING", False, id="the_backend_is_rebooting_it"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_pod_left_stopped_by_a_host_reboot_is_started(
+    context_factory, booted_at, container_error, pod_status, started
+):
+    # node eee94abf, 21 Dec 2026: back online at 13:46, its renter's pod down until 14:40
+    ssh = StoppedPodSSHClient(pod_running=False, ssh_keys=["ssh-rsa recovered"])
+    ssh.booted_at, ssh.container_error = booted_at, container_error
+    docker = AsyncMock()
+    docker.recover_pod_after_stale_vloopback_mount.return_value = False
+
+    async def start(**kwargs):
+        ssh.pod_running = True
+        return True
+
+    docker.recover_parked_pod_container.side_effect = start
+    redis = Mock(
+        get=AsyncMock(return_value=None),
+        backend_create_inflight=AsyncMock(return_value=False),
+        renting_in_progress=AsyncMock(return_value=False),
+        executor_create_lock=Mock(
+            return_value=Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+        ),
+    )
+    backend = DummyBackendClient(active=True, status=pod_status)
+    ctx = build_recovery_context(context_factory, ssh, docker, backend=backend, redis=redis)
+    ctx.state.rented_data.executors["executor-123"].pods[0].status = pod_status
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.passed is started, result.event
+    if started:
+        assert docker.recover_parked_pod_container.await_args.kwargs["start_stopped"] is True
+        assert backend.host_reboot_recoveries == [("pod-1", ssh.container_finished_at)]
+    else:
+        docker.recover_parked_pod_container.assert_not_awaited()
 
 
 def _parked_recovery_ctx(context_factory, docker):
@@ -1708,7 +1770,7 @@ async def test_tenant_enforcement_starts_next_cycle_a_pod_it_stopped_while_the_b
         return False
 
     async def start_marked(**kwargs):  # as the real one: starts a marked pod once the path is known
-        if not (kwargs["stopped_by_recovery"] and kwargs["local_volume_path"]):
+        if not (kwargs["start_stopped"] and kwargs["local_volume_path"]):
             return False
         marks.clear()
         ssh.pod_running = True
