@@ -19136,6 +19136,11 @@ class DockerService:
                         ) is not None:
                             return GpuResetReport(ok=False, detail="checking the interrupted container start")
                     elif identity:
+                        if progress is not None:
+                            # the stop below puts the pod down: its saved restart no longer counts, so it is not billed
+                            await self.redis_service.save_reset_progress(
+                                payload.command_id, json.dumps({**json.loads(progress), "restarted": False})
+                            )
                         recorded = (
                             payload.container_name, identity, datetime.now(timezone.utc).isoformat(), path,
                             payload.miner_hotkey, recovery_id,

@@ -1905,10 +1905,13 @@ async def test_only_confirmed_missing_mount_queues_fenced_stop(mount):
         )
     assert first.mount_missing
     assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
-    await service.set("reset_progress:reset", "[]")
+    await service.set(BACKEND_COMMAND_PREFIX + "reset", BackendCommand(state="running", kept=True).model_dump_json())
+    await service.set("reset_progress:reset", '{"gpus": [], "restarted": true}')
     assert await _check_interrupted(
         AsyncMock(return_value=True), mount=mount, docker=docker, command_id="reset", return_value=connection
     ) is None
+    # a pod this recovery puts down was not left running by its reset
+    assert json.loads(await service.get("reset_progress:reset")) == {"gpus": [], "restarted": mount != 1}
     if mount == 1:
         assert docker._mark_half_started_stop_pending.await_args.args[2][1] == "id@started"
         docker._stop_half_started_container_later.assert_called_once()

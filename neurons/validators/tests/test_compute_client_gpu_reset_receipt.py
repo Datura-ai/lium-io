@@ -657,7 +657,8 @@ async def test_an_interrupted_reset_is_answered_as_finished_only_once_its_start_
     [answer] = client.message_queue
     finished = restarted and running
     assert answer.ok is finished and (answer.error_code is None) is finished
-    assert answer.container_restarted is running and [gpu.result for gpu in answer.gpus] == ["reset"]
+    # (True, False): the pod stopped after the restart, so the reset did not leave it down
+    assert answer.container_restarted and [gpu.result for gpu in answer.gpus] == ["reset"]
 
 
 @pytest.mark.asyncio

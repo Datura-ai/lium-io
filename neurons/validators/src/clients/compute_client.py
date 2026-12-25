@@ -1571,8 +1571,9 @@ class ComputeClient:
             ok=finished,
             # the code an old validator and the backend already read as "the reset's effect on the pod is not known"
             error_code=None if finished else GpuResetErrorCode.ExecutorUnreachable,
-            # A confirmed stop followed by a running host proves a restart.
-            container_restarted=stopped and result is not None and result.container_running,
+            # A confirmed stop followed by a running host proves a restart. So does a saved one: a pod down since then
+            # stopped for another reason, and is not billed as left down by this reset.
+            container_restarted=saved["restarted"] or (stopped and result is not None and result.container_running),
             detail=None if finished else "reset interrupted and not run again; " + (
                 "the outcome is unknown because the host check timed out"
                 if result is None else "the container is now " + ("running" if result.container_running else "stopped")
