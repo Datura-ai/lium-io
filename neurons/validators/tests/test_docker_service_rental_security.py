@@ -733,9 +733,9 @@ async def test_create_container_puts_a_volume_the_image_declares_inside_the_pods
     if custom_dockerfile:  # the build container gets the pod's pids cap, clamped to the host's pid_max read
         assert build.await_args.kwargs["host_pid_max"] == 4_194_304
     assert run_spec.image == client.image_id  # the create runs the image whose volumes were read
-    mkdirs = [c for c in ssh_client.commands if "--entrypoint mkdir" in c]
-    assert len(mkdirs) == 1 and f"-v {volume}:/v " in mkdirs[0]
-    assert mkdirs[0].endswith(f" -p /v/{image_volume_subpath('/lium-fill')}")
+    [helper] = [c for c in ssh_client.commands if "--entrypoint sh " in c and f"-v {volume}:/v " in c]
+    top, path = image_volume_subpath("/lium-fill").rsplit("/", 1)
+    assert helper.endswith(f" sh {top} {top}.new/{path}")
 
 
 @pytest.mark.asyncio

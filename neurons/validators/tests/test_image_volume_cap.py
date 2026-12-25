@@ -2,6 +2,8 @@
 a directory of the pod's own workspace volume, and the build of a custom Dockerfile writes only inside a capped
 volume."""
 
+import csv
+import shlex
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -283,11 +285,59 @@ async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc
 
     svc.repair_stale_vloopback_mountpoint = repair
     if helper == "mkdir":
-        await svc._make_image_volume_dirs(_Ssh(), "volume_pod", (image_volume_subpath("/data"),), {})
+        volume = VolumeMount("volume_pod", "/data", subpath=image_volume_subpath("/data"))
+        await svc._make_image_volume_dirs(_Ssh(), "volume_pod", (volume,), "sha256:abc", ("/data",), "pod_x", {})
         assert events == ["stale", "repair", "ok"]
     else:
         await svc._seed_fresh_workspace(_Ssh(), "volume_pod", "/root", "sha256:abc", ("/data",), "pod_x", {})
         assert events == ["stale", "repair", "cleanup", "ok", "cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_copy_of_the_images_files_never_counts_as_the_volumes_data(svc, tmp_path):  # noqa: F811
+    targets = ("/data", '/a "b", c')
+    volumes = tuple(VolumeMount("volume_pod", t, subpath=image_volume_subpath(t)) for t in targets)
+    creates, cut_off = [], True
+
+    async def run(command, **kwargs):
+        argv = shlex.split(command)
+        if "create" in argv:
+            creates.append(command)
+            for option in [argv[i + 1] for i, word in enumerate(argv) if word == "--mount"]:
+                [fields] = csv.reader([option])
+                if "volume-nocopy" in fields:
+                    continue
+                _, source, target, subpath = fields
+                assert source == "src=volume_pod"
+                into = tmp_path / subpath.removeprefix("volume-subpath=")
+                (into / "first").write_text(target)
+                if cut_off:
+                    return SimpleNamespace(exit_status=1, stdout="", stderr="cut off")
+                (into / "second").write_text(target)
+        elif "-c" in argv and "docker rm" not in command:
+            script, arguments = argv[argv.index("-c") + 1], argv[argv.index("-c") + 2:]
+            done = subprocess.run(["sh", "-c", script.replace("/v/", f"{tmp_path}/"), *arguments], capture_output=True, text=True)
+            return SimpleNamespace(exit_status=done.returncode, stdout=done.stdout, stderr=done.stderr)
+        return SimpleNamespace(exit_status=0, stdout="", stderr="")
+
+    ssh = SimpleNamespace(run=run, create_process=create_process_answering_through(run))
+
+    async def make():
+        await svc._make_image_volume_dirs(ssh, "volume_pod", volumes, "sha256:abc", (*targets, "/root"), "pod_x", {})
+
+    with pytest.raises(RuntimeError):
+        await make()
+    assert not any((tmp_path / volume.subpath).exists() for volume in volumes)
+
+    cut_off = False
+    await make()
+    for volume in volumes:
+        files = sorted((tmp_path / volume.subpath).iterdir())
+        assert [(f.name, f.read_text()) for f in files] == [(n, f"dst={volume.target}") for n in ("first", "second")]
+        files[0].unlink()  # the renter's own change
+    await make()
+    assert len(creates) == 2  # a directory that is there is the renter's
+    assert not any((tmp_path / volume.subpath / "first").exists() for volume in volumes)
 
 
 @pytest.mark.asyncio

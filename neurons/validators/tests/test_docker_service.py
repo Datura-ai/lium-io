@@ -9904,6 +9904,29 @@ def test_a_start_command_on_the_encrypted_volume_waits_for_the_mount(tmp_path, o
     assert started.communicate(timeout=10)[0] == "started\n"
 
 
+def test_an_encrypted_pod_with_image_volumes_starts_once_their_directories_are_in_the_mount(tmp_path):
+    volume, mounts = tmp_path / "root", tmp_path / "mounts"
+    cache = volume / "cache"
+    cache.mkdir(parents=True)  # the tmpfs the mount will cover
+    mounts.write_text("")
+    environment = {"discovery.type": "single-node", "PATH": os.environ["PATH"]}
+    prefix = docker_service_module._start_after_mount(str(volume), "", str(mounts), (str(cache),))
+    prefix += docker_service_module._carry_dotted_variables(environment)
+    assert "single-node" not in " ".join(prefix)  # the run spec's entrypoint is logged
+    started = subprocess.Popen([*prefix, "env"], env=environment, stdout=subprocess.PIPE, text=True)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        started.wait(timeout=1.5)
+    cache.rmdir()
+    mounts.write_text(f"{_LIUM_CIPHER_MOUNT} {volume} fuse.gocryptfs rw 0 0\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        started.wait(timeout=1.5)
+    cache.mkdir()
+
+    names = started.communicate(timeout=10)[0]
+    assert "discovery.type=single-node\n" in names and "LIUM_ENV" not in names
+
+
 def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path):
     slept = tmp_path / "slept"
     sleep = tmp_path / "sleep"  # takes whole seconds only, as in some images
@@ -9925,24 +9948,30 @@ def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error"),
+    ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error", "image_volumes"),
     [
-        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None),
-        ("/root/app/launch.sh", "bash", {}, ("bash",), None),
-        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None, None),
-        ("bash /opt/launch.sh", None, {}, None, None),
-        ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed")),
+        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None, ()),
+        ("/root/app/launch.sh", "bash", {}, ("bash",), None, ()),
+        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, ("/entry.sh",), None, ()),
+        ("bash /opt/launch.sh", None, {}, None, None, ()),
+        ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed"), ()),
+        ("bash /opt/launch.sh", None, {}, ("/entry.sh",), None, ("/root/cache",)),
+        # no start command: the image's own, which Docker drops with an entrypoint of ours
+        (None, None, {}, ("/entry.sh",), None, ("/root/cache",)),
     ],
 )
 async def test_create_container_holds_only_a_start_command_on_the_encrypted_volume(
-    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error
+    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error, image_volumes
 ):
     monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
     monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
     client = docker_service.rental_docker_client_factory.client
-    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)), side_effect=inspect_error)
+    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("serve",)), side_effect=inspect_error)
+    image_id = "sha256:" + "5" * 64
+    client.image_volume_targets = AsyncMock(return_value=(image_id, image_volumes))
+    monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
         executor_id=str(uuid4()),
@@ -9987,12 +10016,16 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
         assert result.failure_step == "encrypted_volume_image_inspect"
         return
     run_spec = client.run_specs[-1]
-    assert run_spec.command == tuple(startup_commands.split())
+    assert run_spec.command == tuple((startup_commands or "serve").split())
     if wrapped is None:
         assert run_spec.entrypoint == entrypoint
     else:
         assert run_spec.entrypoint[:2] == ("sh", "-c")
-        assert run_spec.entrypoint[3:] == ("sh", *wrapped)
+        assert run_spec.entrypoint[3] == "sh" and run_spec.entrypoint[-len(wrapped):] == wrapped
+        assert (len(run_spec.entrypoint) > 4 + len(wrapped)) is bool(environment)
+        assert all(f"[ -d {path} ]" in run_spec.entrypoint[2] for path in image_volumes)
+        if not entrypoint:  # the image the create runs, not the tag
+            assert client.image_default_command.await_args.kwargs == {"image": image_id}
 
 
 @pytest.mark.asyncio
@@ -10809,29 +10842,41 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
             "fusermount3: fuse device not found",
             1,
             ["setup", "put"],
-            pytest.raises(RuntimeError, match="back failed: not permitted .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+            pytest.raises(RuntimeError, match="back failed .step=restore_fuse_device, exit_status=91, failure=fuse device not found.$"),
         ),
         (
             "fusermount3: fuse device not found",
             TimeoutError(),
             ["setup", "put"],
-            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, failure=fuse device not found.$"),
         ),
         (
             "fusermount3: fuse device not found",
             124,
             ["setup", "put"],
-            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, failure=fuse device not found.$"),
         ),
         (
             "fusermount3: fuse device not found",
             137,
             ["setup", "put"],
-            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, failure=fuse device not found.$"),
         ),
         ("Password incorrect.", 0, ["setup"], pytest.raises(RuntimeError, match="incorrect")),
+        # the container's own words never reach the reply, only the phrases we know
+        ("their words", 0, ["setup"], pytest.raises(RuntimeError, match="exit_status=91.$")),
+        (
+            "their words; gocryptfs.conf missing under /lium-cipher; refusing to re-initialise an existing rental volume",
+            0,
+            ["setup"],
+            pytest.raises(
+                RuntimeError,
+                match="=91, failure=gocryptfs.conf missing under /lium-cipher; refusing to re-initialise.$",
+            ),
+        ),
     ],
-    ids=["device_put_back", "host_has_none", "host_never_answers", "host_ends_it", "host_kills_it", "other_failure"],
+    ids=["device_put_back", "host_has_none", "host_never_answers", "host_ends_it", "host_kills_it", "other_failure",
+         "unknown_words", "volume_not_initialised"],
 )
 async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
     docker_service, caplog, monkeypatch, mount_error, put_exit, commands_run, raised

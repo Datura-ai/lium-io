@@ -60,6 +60,19 @@ async def test_probe_name_is_unique_so_it_cannot_delete_renter_data():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("user, results", [("root", [1]), ("prism", [0, 1])])
+async def test_a_refusal_never_quotes_the_containers_own_words(user, results):
+    answers = iter(results)
+
+    async def run(command, **kwargs):
+        return SimpleNamespace(exit_status=next(answers), stdout="", stderr="their words: container pod_x is not running")
+
+    ssh_client = SimpleNamespace(create_process=create_process_answering_through(run))
+    refusal = await _grant(ssh_client, (0, user))
+    assert "their words" not in refusal and "failure=is not running" in refusal
+
+
+@pytest.mark.asyncio
 async def test_workspace_path_is_quoted_into_the_shell():
     ssh_client = _FakeSshClient([(0, ""), (0, "")])
 

@@ -2171,6 +2171,7 @@ class RequestedCapabilityUnavailable(RuntimeError):
 
 
 _IMAGE_VOLUME_DIRS_TIMEOUT_SEC = 120  # includes the helper image's pull on a node that lacks it
+_IMAGE_COPY_TIMEOUT_SEC = 600  # a large image's files take minutes, as in the create itself
 IMAGE_VOLUME_UNSUPPORTED_SENTENCE = (
     "This node's Docker cannot keep the image's VOLUME paths inside the pod's disk; rent another node"
 )
@@ -2192,6 +2193,24 @@ def image_volume_subpath(target: str) -> str:
     pair (/data, /data/cache) never puts the child inside the parent's directory (Docker seeds only an empty one)."""
     normalized = posixpath.normpath("/" + target.lstrip("/"))
     return f"{IMAGE_VOLUMES_DIR}/{hashlib.sha256(normalized.encode()).hexdigest()}{normalized.rstrip('/')}"
+
+
+def _keepable_image_volumes(
+    image_targets: Sequence[str], taken: set[str], encrypted_path: str | None, volume_subpath: bool
+) -> tuple[str, ...]:
+    """The image's VOLUME paths no planned mount covers. Raises when the pod cannot hold one inside its own disk; fixed
+    texts: the paths are the image's, and the backend classifies host faults on the detail."""
+    targets = tuple(sorted({posixpath.normpath(target) for target in image_targets} - taken))
+    if encrypted_path is not None:
+        workspace = posixpath.normpath(encrypted_path)
+        inside = workspace.rstrip("/") + "/"
+        if any(target != workspace and not target.startswith(inside) for target in targets):
+            # the decrypted view exists only at the workspace path: a path outside it would hold the renter's data
+            # unencrypted (and outside the backup); one inside it is covered by the encrypted mount
+            raise RequestedCapabilityUnavailable(IMAGE_VOLUME_ENCRYPTED_SENTENCE)
+    elif targets and not volume_subpath:
+        raise RequestedCapabilityUnavailable(IMAGE_VOLUME_UNSUPPORTED_SENTENCE)
+    return targets
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -5037,6 +5056,10 @@ def _can_remount_encrypted_volume(local_volume_path: str | None) -> bool:
     return _PLAINTEXT_PATH_RE.fullmatch(local_volume_path) is not None
 
 
+# the backend reads this text (utils/reboot_fault.py)
+_GOCRYPTFS_CONF_MISSING = f"gocryptfs.conf missing under {_LIUM_CIPHER_MOUNT}; refusing to re-initialise"
+
+
 def _shell_branch_when_gocryptfs_config_missing(allow_init: bool) -> str:
     if allow_init:
         # scrypt N=2^10, not the default 2^16 (0.44 s less per create). The passphrase is HKDF of
@@ -5052,8 +5075,7 @@ def _shell_branch_when_gocryptfs_config_missing(allow_init: bool) -> str:
             '  rmdir "$_i"'
         )
     return (
-        f'  echo "gocryptfs.conf missing under {_LIUM_CIPHER_MOUNT};'
-        ' refusing to re-initialise an existing rental volume" >&2\n'
+        f'  echo "{_GOCRYPTFS_CONF_MISSING} an existing rental volume" >&2\n'
         "  exit 1"
     )
 
@@ -5080,27 +5102,50 @@ def _image_volume_dirs_in_decrypted_tree(plaintext_path: str, mounts_file: str =
     )
 
 
-def _start_after_mount(plaintext_path: str, start: str, mounts_file: str = "/proc/mounts") -> tuple[str, ...]:
-    """Entrypoint prefix for a start command stored on the pod's encrypted volume, () when ``start`` names no file there.
+def _start_after_mount(
+    plaintext_path: str, start: str, mounts_file: str = "/proc/mounts", volume_dirs: Sequence[str] = ()
+) -> tuple[str, ...]:
+    """Entrypoint prefix for a start command stored on the pod's encrypted volume, () when nothing has to wait for it.
 
     The volume is mounted after the container starts. Without the wait such a command exits first, and the mount
     then meets a container Docker restarted. A named path the image itself has starts at once: the mount hides it.
-    Bounded, so a restart nobody remounts still runs its command.
+    Bounded, so a restart nobody remounts still runs its command. ``volume_dirs``, the image's VOLUME paths inside the
+    workspace: any command waits for them, without a bound, since the mount would hide what it wrote there before.
     """
     named = set(re.findall(rf"(?<![\w./-]){re.escape(plaintext_path.rstrip('/'))}/[\w./+@-]*\w", start))
-    if not named:
+    if not named and not volume_dirs:
         return ()
-    in_image = " || ".join(f"[ -e {shlex.quote(path)} ]" for path in sorted(named))
+    ready = _gocryptfs_mount_listed(plaintext_path, mounts_file)
+    bound = f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]"
+    if volume_dirs:
+        # made in the decrypted tree once the workspace is the image user's (_grant_workspace_to_container_user)
+        ready = " && ".join(
+            (ready, f"[ -w {shlex.quote(plaintext_path)} ]", *(f"[ -d {shlex.quote(path)} ]" for path in volume_dirs))
+        )
+        bound = ""
+    in_image = "".join(f"[ -e {shlex.quote(path)} ] || " for path in sorted(named))
     return (
         "sh",
         "-c",
-        f"i=0; until {in_image} || {_gocryptfs_mount_listed(plaintext_path, mounts_file)} "
         # whole seconds: some images' sleep refuses 0.2
-        f"|| [ $i -ge {_START_AFTER_MOUNT_LIMIT_SECONDS} ]; do i=$((i + 1)); sleep 1; done; "
+        f"i=0; until {in_image}{{ {ready}; }} {bound}; do i=$((i + 1)); sleep 1; done; "
         # the working directory may be on the volume: enter it again, now mounted
         'cd "$PWD"; exec "$@"',
         "sh",
     )
+
+
+def _carry_dotted_variables(environment: dict[str, str]) -> tuple[str, ...]:
+    """`env` arguments that give the command the variables `sh` drops (`discovery.type`): each rides in a variable of a
+    plain name, so its value is in no logged command."""
+    dotted = [key for key in environment if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
+    if not dotted:
+        return ()
+    carriers = {f"LIUM_ENV_{i}": f"{key}={environment[key]}" for i, key in enumerate(dotted)}
+    environment.update(carriers)
+    unset = " ".join(f"-u {name}" for name in carriers)
+    values = " ".join(f'"${name}"' for name in carriers)
+    return ("sh", "-c", f'exec env {unset} -- {values} "$@"', "sh")
 
 
 def _gocryptfs_mount_check(plaintext_path: str, mounts_file: str = "/proc/mounts") -> str:
@@ -5337,6 +5382,24 @@ _VOLUME_SETUP_EXEC_FAILURES: dict[int, tuple[str, str]] = {
     124: ("setup_or_mount", "gocryptfs setup did not finish in time inside container"),  # the host's `timeout`
 }
 _VOLUME_SETUP_UPLOAD_FAILURE = _VOLUME_SETUP_EXEC_FAILURES[90]
+
+
+# what the backend tells an exited image or a missing volume from a node fault by, and what an operator needs first
+_KNOWN_SETUP_FAILURES = (
+    _GOCRYPTFS_CONF_MISSING,
+    "is not running",
+    "is restarting",
+    "No such exec instance",
+    "executable file not found",
+    "fuse device not found",
+    "Password incorrect",
+)
+
+
+def _known_setup_failure(stderr: str | None) -> str:
+    """The known phrases in a setup command's stderr, never the text itself: it comes from the renter's container."""
+    found = [phrase for phrase in _KNOWN_SETUP_FAILURES if phrase in (stderr or "")]
+    return f", failure={'; '.join(found)}" if found else ""
 
 
 def _build_volume_setup_exec_script(
@@ -6426,23 +6489,16 @@ class DockerService:
         taken = {posixpath.normpath(volume.target) for volume in volumes}
         if docker_data_volume_gb:
             taken.add(_DEFAULT_DOCKER_ROOT_DIR)
-        image_targets = sorted({posixpath.normpath(target) for target in image_volume_targets} - taken)
-        workspace = posixpath.normpath(local_volume_path)
+        image_targets = _keepable_image_volumes(
+            image_volume_targets, taken, local_volume_path if encrypted_local_volume else None, volume_subpath
+        )
         tmpfs_targets: tuple[str, ...] = ()
-        if encrypted_local_volume and image_targets:
-            inside = workspace.rstrip("/") + "/"
-            if any(target != workspace and not target.startswith(inside) for target in image_targets):
-                # the decrypted view exists only at the workspace path: a path outside it would hold the renter's data
-                # unencrypted (and outside the backup); one inside it is covered by the encrypted mount
-                raise RequestedCapabilityUnavailable(IMAGE_VOLUME_ENCRYPTED_SENTENCE)
+        if encrypted_local_volume:
             # Not a directory of the cipher volume: what the entrypoint writes before the gocryptfs mount would sit
             # there unencrypted. A tmpfs keeps Docker from making an anonymous volume and puts nothing on disk; the
             # mount covers it, and the mount script makes the path a directory of the decrypted tree.
-            tmpfs_targets = tuple(image_targets)
-        elif image_targets:
-            if not volume_subpath:
-                # fixed text: the paths are the image's, and the backend classifies host faults on this detail
-                raise RequestedCapabilityUnavailable(IMAGE_VOLUME_UNSUPPORTED_SENTENCE)
+            tmpfs_targets = image_targets
+        else:
             volumes.extend(
                 VolumeMount(source=local_volume, target=target, subpath=image_volume_subpath(target))
                 for target in image_targets
@@ -6801,21 +6857,21 @@ class DockerService:
                 )
             )
 
-    async def _make_image_volume_dirs(
+    async def _run_image_volume_helper(
         self,
         ssh_client: asyncssh.SSHClientConnection,
         local_volume: str,
-        subpaths: tuple[str, ...],
+        script: str,
+        arguments: Iterable[str],
         default_extra: dict,
-    ) -> None:
-        """Create the workspace volume's directories that the image's VOLUME paths are mounted from. No shell runs
-        in the helper (mkdir is its entrypoint) and each path is quoted for the host's, since the paths are the
-        image's; Docker itself refuses a subpath that resolves outside the volume."""
+    ) -> str:
+        """Runs `script` over the workspace volume at /v and returns its stdout. The paths are the image's: they reach
+        the helper's shell as arguments only, each quoted for the host's."""
         volume = _quote_safe_docker_volume_name(local_volume, field_name="local_volume")
-        dirs = " ".join(shlex.quote(f"/v/{subpath}") for subpath in subpaths)
         command = (
             f"timeout -k 5 {_IMAGE_VOLUME_DIRS_TIMEOUT_SEC} /usr/bin/docker run --rm --network none "
-            f"-v {volume}:/v --entrypoint mkdir {ALPINE_HELPER_IMAGE} -p {dirs}"
+            f"-v {volume}:/v --entrypoint sh {ALPINE_HELPER_IMAGE} -c {shlex.quote(script)} sh "
+            + " ".join(shlex.quote(argument) for argument in arguments)
         )
         result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
         # the helper is the first mount of a reused workspace: a stale loopback mountpoint fails here, not at the
@@ -6835,6 +6891,47 @@ class DockerService:
             )
             # fixed text: the stderr names the image's paths, and the backend classifies host faults on the detail
             raise RuntimeError("the image's VOLUME directories could not be created in the pod's volume")
+        return str(result.stdout or "")
+
+    async def _make_image_volume_dirs(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        local_volume: str,
+        image_volumes: tuple[VolumeMount, ...],
+        image: str,
+        image_targets: tuple[str, ...],
+        container_name: str,
+        default_extra: dict,
+    ) -> None:
+        """Create the workspace volume's directories that the image's VOLUME paths are mounted from, with the image's
+        files. Docker copies those into an empty directory, and what a cut-off copy left would count as the renter's
+        data at the next try: the copy goes to `<hash>.new`, which takes its name only once it is whole."""
+        tops = {volume.subpath: "/".join(volume.subpath.split("/")[:2]) for volume in image_volumes}
+        staged = {subpath: f"{top}.new{subpath[len(top):]}" for subpath, top in tops.items()}
+        missing = (
+            await self._run_image_volume_helper(
+                ssh_client,
+                local_volume,
+                'while [ $# -gt 0 ]; do [ -d "/v/$1" ] || '
+                '{ rm -rf "/v/$1.new" && mkdir -p "/v/$2" && echo "$1"; } || exit 1; shift 2; done',
+                [argument for subpath, top in tops.items() for argument in (top, staged[subpath])],
+                default_extra,
+            )
+        ).split()
+        copied = {volume.target: staged[volume.subpath] for volume in image_volumes if tops[volume.subpath] in missing}
+        if not copied:
+            return
+        await self._copy_image_files(
+            ssh_client, local_volume, copied, image, image_targets, container_name, default_extra
+        )
+        await self._run_image_volume_helper(
+            ssh_client,
+            local_volume,
+            # a repeat after the repair finds the directories an earlier run already named
+            'for top; do [ -d "/v/$top" ] || mv "/v/$top.new" "/v/$top" || exit 1; done',
+            missing,
+            default_extra,
+        )
 
     async def _seed_fresh_workspace(
         self,
@@ -6847,20 +6944,47 @@ class DockerService:
         default_extra: dict,
     ) -> None:
         """Docker copies an image's files into an empty volume only, and the image VOLUME directories make the
-        workspace nonempty: a stopped create seeds the fresh workspace from the image first. The image's other
-        VOLUME paths get empty no-copy volumes there, which the removal drops."""
+        workspace nonempty: a stopped create seeds the fresh workspace from the image first."""
+        await self._copy_image_files(
+            ssh_client,
+            local_volume,
+            {posixpath.normpath(workspace_path): None},
+            image,
+            image_targets,
+            container_name,
+            default_extra,
+        )
+
+    async def _copy_image_files(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        local_volume: str,
+        copied: dict[str, str | None],
+        image: str,
+        image_targets: tuple[str, ...],
+        container_name: str,
+        default_extra: dict,
+    ) -> None:
+        """A stopped create, removed at once, has Docker copy the image's files at each `copied` target into the
+        workspace volume, or into the volume's directory named there. The image's other VOLUME paths get empty no-copy
+        volumes, which the removal drops."""
         volume = _quote_safe_docker_volume_name(local_volume, field_name="local_volume")
-        workspace = posixpath.normpath(workspace_path)
         seed = shlex.quote(f"{container_name}_seed")
-        nocopy = "".join(
-            " --mount " + shlex.quote('type=volume,"dst=' + target.replace('"', '""') + '",volume-nocopy')
-            for target in image_targets
-            if posixpath.normpath(target) != workspace
+
+        def mount(*fields: str) -> str:
+            # --mount reads one CSV record: a quoted field may hold a comma, and a doubled quote
+            quoted = ('"' + field.replace('"', '""') + '"' for field in fields)
+            return " --mount " + shlex.quote(",".join(("type=volume", *quoted)))
+
+        mounts = "".join(
+            mount(f"src={local_volume}", f"dst={target}", *([f"volume-subpath={subpath}"] if subpath else []))
+            for target, subpath in copied.items()
+        ) + "".join(
+            mount(f"dst={target}", "volume-nocopy") for target in image_targets if posixpath.normpath(target) not in copied
         )
         command = (
-            f"timeout -k 5 {_IMAGE_VOLUME_DIRS_TIMEOUT_SEC} /usr/bin/docker create --name {seed} --network none "
-            f"--label {WORKSPACE_SEED_LABEL}={volume} "
-            f"-v {volume}:{shlex.quote(workspace)}{nocopy} --entrypoint true {shlex.quote(image)}"
+            f"timeout -k 5 {_IMAGE_COPY_TIMEOUT_SEC} /usr/bin/docker create --name {seed} --network none "
+            f"--label {WORKSPACE_SEED_LABEL}={volume}{mounts} --entrypoint true {shlex.quote(image)}"
         )
 
         async def remove_seed() -> None:
@@ -6871,7 +6995,7 @@ class DockerService:
             raise RuntimeError("the workspace seed container could not be removed")
 
         try:
-            result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
+            result = await ssh_client.run(command, check=False, timeout=_IMAGE_COPY_TIMEOUT_SEC + 15)
             # On restart this seed can be the first mount of a reused workspace.
             if (
                 result.exit_status != 0
@@ -6879,7 +7003,7 @@ class DockerService:
                 and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra)
             ):
                 await remove_seed()
-                result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
+                result = await ssh_client.run(command, check=False, timeout=_IMAGE_COPY_TIMEOUT_SEC + 15)
         finally:
             await remove_seed()
         if result.exit_status != 0:
@@ -9690,9 +9814,7 @@ class DockerService:
                 if exec_failed
                 else RuntimeError
             )
-            raise error_class(
-                f"{message} (step={step}, exit_status={exit_status}, stderr={stderr or '<empty>'})"
-            )
+            raise error_class(f"{message} (step={step}, exit_status={exit_status}{_known_setup_failure(stderr)})")
 
         await self.stream_log("Setting up encrypted local volume", "info", log_tag)
         logger.info(
@@ -9787,7 +9909,14 @@ class DockerService:
             if put is None or put.exit_status != 0:
                 # 124 and 137: the host's own `timeout` ended it and printed nothing
                 timed_out = put is None or put.exit_status in (124, 137)
-                outcome = "did not finish in time" if timed_out else f"failed: {(put.stderr or '')[-500:].strip()}"
+                outcome = "did not finish in time" if timed_out else "failed"
+                if not timed_out:
+                    logger.warning(
+                        _m(
+                            "Putting /dev/fuse back failed",
+                            extra=get_extra_info({**log_extra, "stderr": (put.stderr or "")[-500:]}),
+                        )
+                    )
                 # with the mount's own result: its output is the diagnostic of the pod
                 await fail_step(
                     "restore_fuse_device", f"Pod had no /dev/fuse, putting it back {outcome}", setup_result
@@ -9866,6 +9995,10 @@ class DockerService:
         at ``/root/workspace`` under a 0700 ``/root`` is chown-ed and still
         unreachable).
         """
+        def log_stderr(message: str, result: Any) -> None:
+            extra = {**log_extra, "image_user": image_user, "stderr": (result.stderr or "")[-500:]}
+            logger.warning(_m(message, extra=get_extra_info(extra)))
+
         # a probe we cannot run must not be mistaken for a probe that passed
         if user_inspect_result.exit_status != 0:
             return (
@@ -9883,9 +10016,10 @@ class DockerService:
                 _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS,
             )
             if dirs_result.exit_status != 0:
+                log_stderr("Image VOLUME paths not made in the encrypted workspace", dirs_result)
                 return (
                     f"could not make the image's VOLUME paths in the encrypted workspace at {plaintext_path} "
-                    f"(exit={dirs_result.exit_status}, stderr={(dirs_result.stderr or '')[-300:]!r})"
+                    f"(exit={dirs_result.exit_status}{_known_setup_failure(dirs_result.stderr)})"
                 )
             return None
 
@@ -9897,16 +10031,7 @@ class DockerService:
             _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS,
         )
         if chown_result.exit_status != 0:
-            logger.warning(
-                _m(
-                    "Failed to chown encrypted workspace; probing writability anyway",
-                    extra=get_extra_info({
-                        **log_extra,
-                        "image_user": image_user,
-                        "stderr": (chown_result.stderr or "")[-500:],
-                    }),
-                )
-            )
+            log_stderr("Failed to chown encrypted workspace; probing writability anyway", chown_result)
 
         # Unique name: the workspace may already hold renter data on a remount, and
         # a fixed probe path would delete a same-named file of theirs.
@@ -9919,10 +10044,10 @@ class DockerService:
             _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS,
         )
         if probe_result.exit_status != 0:
+            log_stderr("Encrypted workspace not writable by the image user", probe_result)
             return (
                 f"encrypted workspace at {plaintext_path} is not writable by the image user "
-                f"{image_user} (probe exit={probe_result.exit_status}, "
-                f"stderr={(probe_result.stderr or '')[-300:]!r})"
+                f"{image_user} (probe exit={probe_result.exit_status}{_known_setup_failure(probe_result.stderr)})"
             )
         return None
 
@@ -12862,7 +12987,8 @@ class DockerService:
             finally:
                 export_reporter.cancel()
             if not ok:
-                if stream_timed_out(err):
+                # 124: the host's own `timeout` ended it before the streamer's did
+                if stream_timed_out(err) or (err or "").rstrip().endswith("Process exited with status 124"):
                     return CustomBuildOutcome(False, "build_timeout", f"image export exceeded {export_timeout_s} s")
                 # The stderr here is the HOST daemon's `docker load` (paths, disk state), not the
                 # renter's build: it goes to ops, the renter gets a fixed reason.
@@ -14098,6 +14224,9 @@ class DockerService:
                 # Docker Hub's unauthenticated rate limit, while the credentials sat unused. A custom
                 # build has no image to probe and keeps the login it always had.
                 image_present = False
+                requested_image = (
+                    self._custom_build_image_tag(payload.pod_id) if is_custom_build else payload.docker_image
+                )
                 if edit_swap.keeps_layer:
                     current_step = "find_kept_layer"
                     if kept_image := await edit_swap.find():
@@ -14494,6 +14623,107 @@ class DockerService:
                 created_local_volume = False
                 # Observe registrations from here through every cleanup, including short retries.
                 still_owned = connections.enter_context(inflight_creates.watch_shared_artifacts(payload.pod_id))
+                @contextlib.asynccontextmanager
+                async def preparing_workspace():
+                    try:
+                        yield
+                    except Exception:
+                        # With an external Volume the exit stack already owns both removals.
+                        if is_fresh_create and not external_volume_info and still_owned():
+                            await self._remove_host_volumes_of_refused_create(
+                                ssh_client,
+                                default_extra,
+                                local_volume=local_volume if created_local_volume else None,
+                                external_volume_name=external_volume_name,
+                                still_owned=still_owned,
+                            )
+                        if is_custom_build and still_owned():
+                            await self._cleanup_custom_build_artifacts(
+                                ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra,
+                                still_owned=still_owned,
+                            )
+                        if _is_filler_create_beside_customer_create(payload):
+                            await restore_filler_pod_gpu_power_limits(
+                                ssh_client, self.redis_service, payload.pod_id, log_extra=default_extra
+                            )
+                            _refuse_filler_during_customer_create(payload)
+                        raise
+
+                # Decided before the park and before the volume exists, so a refusal below leaves the pod as it was and
+                # nothing behind.
+                use_encrypted_volume = _should_encrypt_local_volume(
+                    local_volume or f"volume_{payload.pod_id}",
+                    payload.workload_kind,
+                    payload.is_sysbox,
+                    payload.enable_volume_encryption,
+                )
+                if use_encrypted_volume:
+                    current_step = "encrypted_volume_image_inspect"
+                    if not await self._image_has_encrypted_volume_label(
+                        ssh_client,
+                        payload.docker_image,
+                        host_probe=host_probe,
+                    ):
+                        use_encrypted_volume = False
+                        volume_encryption_status = VolumeEncryptionStatus.UNSUPPORTED_IMAGE
+                        await self.stream_log(
+                            "Image missing lium.volume_encryption.enable=1; using plain local volume",
+                            "warning",
+                            log_tag,
+                        )
+                        logger.warning(
+                            _m(
+                                "Image missing volume-encryption label; falling back to plain volume",
+                                extra=get_extra_info({
+                                    **default_extra,
+                                    "container_name": container_name,
+                                    "docker_image": payload.docker_image,
+                                    "image_label": _ENCRYPTED_VOLUME_IMAGE_LABEL,
+                                }),
+                            ),
+                        )
+
+                image_volume_targets: tuple[str, ...] = ()
+                inspected_image_id: str | None = None
+                is_fresh_create = not payload.local_volume
+                # a kept layer keeps its limit also when this request names none
+                if local_volume and (
+                    payload.storage_limit_gb or (edit_swap.keeps_layer and edit_swap.disk_limit_gb)
+                ):
+                    # a recreate the image's VOLUME paths refuse is refused here, while the pod still runs
+                    async with preparing_workspace():
+                        current_step = "image_volumes"
+                        inspected_image_id, image_volume_targets = await docker_client.image_volume_targets(
+                            image=payload.docker_image
+                        )
+                        if image_volume_targets:
+                            try:
+                                reused_driver = await self._driver_of_reused_volume(ssh_client, local_volume)
+                            except WorkspaceVolumeMissingError:
+                                current_step = WORKSPACE_VOLUME_MISSING_STEP
+                                raise
+                            # the mounts _build_rental_container_run_spec plans for this pod
+                            taken = {_LIUM_CIPHER_MOUNT if use_encrypted_volume else posixpath.normpath(local_volume_path)}
+                            if external_volume_info:
+                                taken.add("/mnt")
+                            taken.update(mount.target for mount in _build_cache_volume_mounts(payload, set(taken)))
+                            if payload.is_sysbox and payload.storage_limit_gb and _is_vloopback_driver(reused_driver or ""):
+                                taken.add(_DEFAULT_DOCKER_ROOT_DIR)
+                            inside_workspace = _keepable_image_volumes(
+                                image_volume_targets,
+                                taken,
+                                local_volume_path if use_encrypted_volume else None,
+                                docker_client.supports_volume_subpath(),
+                            )
+                            # the image's paths share the workspace's cap only if it has one: a workspace made before
+                            # the node capped storage is unsized, so the edit is refused and the workspace kept as it is
+                            if (
+                                inside_workspace
+                                and not use_encrypted_volume
+                                and not await self._reused_volume_is_capped(ssh_client, local_volume)
+                            ):
+                                raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
+
                 protected_volume_names = set(payload.active_volume_names or [])
                 if local_volume:
                     protected_volume_names.add(local_volume)
@@ -14701,39 +14931,6 @@ class DockerService:
                 effective_storage_limit_gb = payload.storage_limit_gb
                 local_volume_driver = None
 
-                # Decided before the volume exists so a refusal below leaves nothing behind.
-                use_encrypted_volume = _should_encrypt_local_volume(
-                    local_volume or f"volume_{payload.pod_id}",
-                    payload.workload_kind,
-                    payload.is_sysbox,
-                    payload.enable_volume_encryption,
-                )
-                if use_encrypted_volume:
-                    current_step = "encrypted_volume_image_inspect"
-                    if not await self._image_has_encrypted_volume_label(
-                        ssh_client,
-                        payload.docker_image,
-                        host_probe=host_probe,
-                    ):
-                        use_encrypted_volume = False
-                        volume_encryption_status = VolumeEncryptionStatus.UNSUPPORTED_IMAGE
-                        await self.stream_log(
-                            "Image missing lium.volume_encryption.enable=1; using plain local volume",
-                            "warning",
-                            log_tag,
-                        )
-                        logger.warning(
-                            _m(
-                                "Image missing volume-encryption label; falling back to plain volume",
-                                extra=get_extra_info({
-                                    **default_extra,
-                                    "container_name": container_name,
-                                    "docker_image": payload.docker_image,
-                                    "image_label": _ENCRYPTED_VOLUME_IMAGE_LABEL,
-                                }),
-                            ),
-                        )
-
                 # A kept volume stays as it was made: a gocryptfs volume mounted plain shows the renter its
                 # ciphertext and backs that up, so a recreate that cannot open it is refused instead.
                 if (
@@ -14934,7 +15131,6 @@ class DockerService:
                         encrypted=False,
                     )
                 # a fresh rental fails before its container exists rather than start without what it asked for
-                is_fresh_create = not payload.local_volume
                 if external_volume_info:
                     if is_fresh_create:
 
@@ -15108,38 +15304,10 @@ class DockerService:
                                 extra=get_extra_info(default_extra),
                             )
                         )
-                image_volume_targets: tuple[str, ...] = ()
-                inspected_image_id: str | None = None
-
-                @contextlib.asynccontextmanager
-                async def preparing_workspace():
-                    try:
-                        yield
-                    except Exception:
-                        # With an external Volume the exit stack already owns both removals.
-                        if is_fresh_create and not external_volume_info and still_owned():
-                            await self._remove_host_volumes_of_refused_create(
-                                ssh_client,
-                                default_extra,
-                                local_volume=local_volume if created_local_volume else None,
-                                external_volume_name=external_volume_name,
-                                still_owned=still_owned,
-                            )
-                        if is_custom_build and still_owned():
-                            await self._cleanup_custom_build_artifacts(
-                                ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra,
-                                still_owned=still_owned,
-                            )
-                        if _is_filler_create_beside_customer_create(payload):
-                            await restore_filler_pod_gpu_power_limits(
-                                ssh_client, self.redis_service, payload.pod_id, log_extra=default_extra
-                            )
-                            _refuse_filler_during_customer_create(payload)
-                        raise
-
                 async with preparing_workspace():
-                    # a kept layer keeps its limit also when this request names none
-                    if effective_storage_limit_gb or (edit_swap.keeps_layer and edit_swap.disk_limit_gb):
+                    if inspected_image_id is None and (
+                        effective_storage_limit_gb or (edit_swap.keeps_layer and edit_swap.disk_limit_gb)
+                    ):
                         # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
                         current_step = "image_volumes"
                         inspected_image_id, image_volume_targets = await docker_client.image_volume_targets(
@@ -15195,6 +15363,8 @@ class DockerService:
                         restart_policy=None if synthetic_probe else "unless-stopped",
                     )
                     if edit_swap.keeps_layer:
+                        # the create runs the kept image's ID; the guards that read the label know the image by name
+                        run_spec.labels[LIUM_IMAGE_LABEL] = requested_image
                         run_spec.create_token = edit_swap.create_token
                         run_spec.keep_layer = KeptLayer(edit_swap.layer, edit_swap.park_again)
                         # the layer keeps its own limit whatever this request says; the reply adds inner Docker's share to it
@@ -15206,23 +15376,22 @@ class DockerService:
                     if inspected_image_id:
                         # the create (and its retry adoption and flatten) runs the image whose volumes were planned
                         run_spec = dataclasses.replace(run_spec, image=inspected_image_id)
-                    image_volume_dirs = tuple(volume.subpath for volume in run_spec.volumes if volume.subpath)
-                    if image_volume_dirs and not created_local_volume:
-                        # the image's paths share the workspace's cap only if it has one: a workspace made before
-                        # the node capped storage is unsized, so the edit is refused and the workspace kept as it is
-                        current_step = "image_volumes"
-                        if not await self._reused_volume_is_capped(ssh_client, local_volume):
-                            raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
-                    # shortcut: a pod with a variable `sh` cannot hold (`discovery.type`) starts as before, since dash would
-                    # drop it; needs a small static waiter if such a pod ever keeps its start command on the volume
-                    if use_encrypted_volume and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in run_spec.environment):
-                        start = " ".join((run_spec.entrypoint or "", *run_spec.command))
-                        if wait := _start_after_mount(local_volume_path, start):
-                            current_step = "encrypted_volume_image_inspect"
-                            entrypoint = (run_spec.entrypoint,) if run_spec.entrypoint else (
-                                await docker_client.image_default_command(image=run_spec.image)
-                            )[0]
-                            run_spec.entrypoint = (*wait, *entrypoint)
+                    image_volumes = tuple(volume for volume in run_spec.volumes if volume.subpath)
+                    if use_encrypted_volume:
+                        current_step = "encrypted_volume_image_inspect"
+                        entrypoint = (run_spec.entrypoint,) if run_spec.entrypoint else ()
+                        command = run_spec.command
+                        if run_spec.tmpfs and not entrypoint:
+                            entrypoint, image_command = await docker_client.image_default_command(image=run_spec.image)
+                            command = command or image_command
+                        start = " ".join((*entrypoint, *command))
+                        if wait := _start_after_mount(local_volume_path, start, volume_dirs=run_spec.tmpfs):
+                            if not entrypoint and not run_spec.tmpfs:
+                                entrypoint = (await docker_client.image_default_command(image=run_spec.image))[0]
+                            run_spec.command = command
+                            run_spec.entrypoint = (
+                                *wait, *_carry_dotted_variables(run_spec.environment), *entrypoint
+                            )
 
                 logger.info(
                     _m(
@@ -15274,7 +15443,7 @@ class DockerService:
                         await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
 
                 async def prepare_image_volumes() -> None:
-                    # Docker mounts a volume subpath only once it exists; it then copies the image's files into it.
+                    # Docker mounts a volume subpath only once it exists.
                     # Runs once the network guard has passed: a refused edit leaves the reused workspace unwritten.
                     nonlocal current_step
                     current_step = "image_volumes"
@@ -15293,7 +15462,15 @@ class DockerService:
                                 container_name,
                                 default_extra,
                             )
-                        await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
+                        await self._make_image_volume_dirs(
+                            ssh_client,
+                            local_volume,
+                            image_volumes,
+                            run_spec.image,
+                            image_volume_targets,
+                            container_name,
+                            default_extra,
+                        )
                     current_step = "docker_run"
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
 
@@ -15326,7 +15503,7 @@ class DockerService:
                             connect_own_ssh=connect_own_ssh,
                             executor_apply=executor_apply,
                             synthetic_probe=synthetic_probe,
-                            after_network_guard=prepare_image_volumes if image_volume_dirs else None,
+                            after_network_guard=prepare_image_volumes if image_volumes else None,
                             # a filler removes no probe, so it has no live re-removal to run on a bind refusal
                             remove_port_checks_listed_live=(
                                 None

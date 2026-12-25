@@ -21,6 +21,7 @@ from payload_models.payloads import (
     FailedContainerRequest,
 )
 from services import docker_service, pod_layer_keep, rental_docker_sdk
+from services.const import LIUM_IMAGE_LABEL
 from services.container_cleanup import ContainerCleanup
 from services.docker_service import DockerService, _CreateCancelledByDelete
 from services.nvidia_devices import COUNTED_HOST_GPU_LIST_CMD
@@ -103,7 +104,7 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), mounts=(), guard_refusal=None, **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), mounts=(), guard_refusal=None, capped=True, subpaths=True, **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
@@ -168,9 +169,11 @@ def recreate(monkeypatch):
         client.run_container = sdk.run_container
         client.image_default_command = AsyncMock(return_value=((), ("sleep", "infinity")))
         client.image_volume_targets = AsyncMock(side_effect=lambda image: (image, image_volumes))
-        client.supports_volume_subpath = lambda: True
-        for step in ("_reused_volume_is_capped", "_seed_fresh_workspace", "_make_image_volume_dirs"):
-            monkeypatch.setattr(svc, step, AsyncMock(return_value=True))
+        client.supports_volume_subpath = lambda: subpaths
+        monkeypatch.setattr(svc, "_reused_volume_is_capped", AsyncMock(return_value=capped))
+        for step in ("_seed_fresh_workspace", "_make_image_volume_dirs"):
+            monkeypatch.setattr(svc, step, AsyncMock())
+        requested_image = payload.docker_image
 
         @contextlib.asynccontextmanager
         async def own_ssh(*args, **kwargs):
@@ -188,6 +191,7 @@ def recreate(monkeypatch):
             result=result,
             svc=svc,
             payload=payload,
+            requested_image=requested_image,
             pod=f"pod_{payload.pod_id}",
             executor_id=payload.executor_id,
             restart_on_record=restart_on_record(),
@@ -246,7 +250,30 @@ async def test_a_kept_pod_has_its_image_volumes_inside_the_workspace_volume(recr
     assert isinstance(done.result, ContainerCreated)
     (mount,) = helper.requests["create"]["config"]["host_config"]["mounts"]
     assert (mount["Target"], mount["Source"]) == ("/data", "volume_x")
-    assert mount["VolumeOptions"] == {"Subpath": docker_service.image_volume_subpath("/data")}
+    # no copy at the pod's own create: the image's files are in the directory already, or none of them
+    assert mount["VolumeOptions"] == {"Subpath": docker_service.image_volume_subpath("/data"), "NoCopy": True}
+
+
+@pytest.mark.parametrize("refusal", ["uncapped workspace", "docker without subpaths"])
+@pytest.mark.asyncio
+async def test_a_recreate_its_image_volumes_refuse_never_stops_the_pod(recreate, refusal):
+    helper = Helper()
+    done = await recreate(
+        helper, image_volumes=("/data",), capped=refusal != "uncapped workspace",
+        subpaths=refusal != "docker without subpaths",
+    )
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.failure_step == "image_volumes"
+    assert "prepare" in helper.events and "park" not in helper.events
+
+
+@pytest.mark.asyncio
+async def test_a_kept_pod_keeps_its_image_name_on_the_label(recreate):
+    helper = Helper()
+    done = await recreate(helper, dockerfile_content=None)
+    config = helper.requests["create"]["config"]
+    assert (config["image"], config["Labels"][LIUM_IMAGE_LABEL]) == (IMAGE, done.requested_image)
 
 
 @pytest.mark.asyncio

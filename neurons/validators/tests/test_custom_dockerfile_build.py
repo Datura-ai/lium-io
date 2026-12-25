@@ -1411,13 +1411,14 @@ async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk
 
 
 @pytest.mark.asyncio
-async def test_an_export_that_never_got_the_node_disk_lock_is_no_built_image(svc, monkeypatch):
+@pytest.mark.parametrize("status, failed_step", [(96, "build_export"), (124, "build_timeout")])
+async def test_an_export_that_never_got_the_node_disk_lock_is_no_built_image(svc, monkeypatch, status, failed_step):
     from services.docker_service import CUSTOM_BUILD_EXPORT_FAILED_REASON
 
     async def esl(**kwargs):
         # the lock wait ends silently (exit 96, nothing on stderr); the streamer fails it only on check_exit_status
         if "docker save" in kwargs.get("command", "") and kwargs.get("check_exit_status"):
-            return (False, "Process exited with status 96\n")
+            return (False, f"Process exited with status {status}\n")
         return (True, "")
 
     monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
@@ -1428,7 +1429,9 @@ async def test_an_export_that_never_got_the_node_disk_lock_is_no_built_image(svc
         ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
     )
 
-    assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON)
+    assert (ok, step) == (False, failed_step)
+    # 124: the host's own `timeout` ended the export
+    assert reason.startswith("image export exceeded" if status == 124 else CUSTOM_BUILD_EXPORT_FAILED_REASON)
 
 
 @pytest.mark.asyncio

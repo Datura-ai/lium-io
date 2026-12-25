@@ -2597,7 +2597,9 @@ def _mounts(volumes: tuple[VolumeMount, ...], driver_volumes: tuple[DriverVolume
     mounts = []
     for volume in subpath_volumes:
         mount = Mount(target=volume.target, source=volume.source, read_only=volume.read_only)
-        mount["VolumeOptions"] = {"Subpath": volume.subpath}  # docker-py's Mount has no subpath argument
+        # docker-py's Mount has no subpath argument. The image's files are there already, copied whole
+        # (_make_image_volume_dirs): a copy here, cut off, would leave a part of them that counts as the renter's
+        mount["VolumeOptions"] = {"Subpath": volume.subpath, "NoCopy": True}
         mounts.append(mount)
     mounts.extend(
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
