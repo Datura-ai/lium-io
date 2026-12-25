@@ -843,6 +843,43 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
         assert any(command in c for c in ssh_client.commands) is volume_removed
 
 
+class MountedVolumeSSHClient(RecordingSSHClient):
+    async def run(self, command, *args, **kwargs):
+        result = await super().run(command, *args, **kwargs)
+        if "println .Driver .Name" in command:
+            mounts = "local volume_existing\ns3fs-celium-volume-safe:latest celium-volume-safe\n\n"
+            return SimpleNamespace(stdout=mounts, stderr="", exit_status=0)
+        return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "still_attached, run_fails, removed",
+    [(False, False, True), (True, False, False), (False, True, False)],
+    ids=["detached", "still_attached", "failed_reboot"],
+)
+async def test_a_reboot_without_its_volume_takes_the_volume_and_its_plugin_off_the_node(
+    docker_service, executor_info, keypair, monkeypatch, still_attached, run_fails, removed
+):
+    ssh_client = MountedVolumeSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
+    monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
+    if run_fails:
+        docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("no")
+    payload = _base_create_payload(
+        local_volume="volume_existing", external_volume_info=_s3fs_volume_info() if still_attached else None
+    )
+
+    await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+    await docker_service_module.create_steps_after_reply.wait_until_done(
+        payload.pod_id, docker_service_module.executor_key(payload), timeout=10
+    )
+
+    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
+        assert any(command in c for c in ssh_client.commands) is removed
+
+
 @pytest.mark.asyncio
 async def test_edit_create_still_starts_with_a_warning_when_the_volume_does_not_mount(
     docker_service,
