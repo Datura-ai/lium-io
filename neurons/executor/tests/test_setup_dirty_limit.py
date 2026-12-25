@@ -85,6 +85,7 @@ def run(
     path: str | None = None,
     release_step: int = 1,
     allowed_group: int = 7,
+    system_dev: str = "8:1",
 ) -> subprocess.CompletedProcess[str]:
     env = {
             **os.environ,
@@ -94,6 +95,7 @@ def run(
             "DIRTY_LIMIT_KERNEL": kernel,
             "DIRTY_LIMIT_MB_S": str(mb_per_s),
             "DIRTY_LIMIT_DEV": dev,
+            "DIRTY_LIMIT_SYSTEM_DEV": system_dev,
             "DIRTY_LIMIT_HOST_ID": host_id,
             "DIRTY_LIMIT_RELEASE_STEP": str(release_step),
             "DIRTY_LIMIT_ALLOWED_GROUP": str(allowed_group),
@@ -304,6 +306,18 @@ def test_a_rental_with_a_sized_volume_gets_the_limit(root: Path) -> None:
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert disk_limit(root) == (1, 2 * GB)
+
+
+def test_a_slow_disk_that_also_holds_the_host_system_keeps_the_host_setting(root: Path) -> None:
+    run(root, mb_per_s=1000, system_dev=PARTITION)
+    assert disk_limit(root) == (1, 2 * GB)
+    kernel_keeps_our_disk_limit_as(root, ratio=826)
+
+    completed = run(root, mb_per_s=82, system_dev=PARTITION)
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert disk_ratio(root) == (0, NO_DISK_LIMIT_RATIO)
+    assert "system disk writes only 82 MB/s" in completed.stdout
 
 
 @pytest.fixture
