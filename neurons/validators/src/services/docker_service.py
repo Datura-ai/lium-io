@@ -310,6 +310,7 @@ from services.storage_operations import (
     wait_for_storage_operation,
 )
 from services.task.runner import SSHCommandRunner
+from services.task.checks.rental_owner import rental_owned_by
 from services.task.checks.rented_gpu_drop import report_gpus_lost_on_reset
 from services.task.checks.rented_pod_ssh import tcp_connect_fault
 from protocol.vc_protocol.validator_requests import PodSshResult
@@ -6403,6 +6404,7 @@ class DockerService:
         miner_hotkey: str | None,
         log_context: dict,
         teardown: bool = False,
+        existing_pod: bool = False,
     ) -> asyncssh.SSHKnownHosts | None:
         """Single chokepoint for every rental-path SSH host-key policy.
 
@@ -6415,6 +6417,7 @@ class DockerService:
             host_policy = await self.attestation_service.prepare_host_policy(
                 executor,
                 teardown=teardown,
+                existing_pod=existing_pod,
             )
             return host_policy.known_hosts
         except AttestationError:
@@ -6430,6 +6433,32 @@ class DockerService:
                 f"Unable to prepare host-key policy for executor "
                 f"{executor.address}:{executor.port}; refusing unpinned rental SSH"
             ) from exc
+
+    async def _create_known_hosts_policy(
+        self, payload: ContainerCreateRequest, executor: ExecutorSSHInfo, log_context: dict
+    ) -> asyncssh.SSHKnownHosts | None:
+        """A new rental needs the full verification. A reboot or edit arrives as the same request with the pod's own id
+        and is an operation on an existing pod, which the backend is asked about only once that verification failed."""
+        try:
+            return await self._prepare_known_hosts_policy(executor, payload.miner_hotkey, log_context)
+        except AttestationError:
+            if payload.workload_kind == WorkloadKind.FILLER or not await self._pod_already_ran_here(payload, executor):
+                raise
+        return await self._prepare_known_hosts_policy(executor, payload.miner_hotkey, log_context, existing_pod=True)
+
+    async def _pod_already_ran_here(self, payload: ContainerCreateRequest, executor: ExecutorSSHInfo) -> bool:
+        """Whether the backend lists the pod on this node with a container: it has that name only from a create that
+        succeeded. False when the list cannot be read."""
+        rented = None
+        if self.backend_client is not None:
+            try:
+                rented = await self.backend_client.get_rented_executors_now()
+            except Exception as exc:
+                logger.warning(_m("Rented list could not be read", extra=get_extra_info({"pod_id": payload.pod_id, "error": str(exc)})))
+        rental = rental_owned_by(
+            rented.executors.get(str(executor.uuid)) if rented else None, payload.miner_hotkey, executor.address, executor.port
+        )
+        return any(pod.pod_id == payload.pod_id and pod.container_name for pod in (rental.pods if rental else []))
 
     async def _skip_probe_held_ports(self, executor_id: str, available_ports: dict, required_port_count: int) -> dict:
         """The backend's free ports less those a running port check holds, unless too few would be left."""
@@ -12682,11 +12711,7 @@ class DockerService:
             known_hosts_policy: asyncssh.SSHKnownHosts | None = None
             try:
                 current_step = "attestation"
-                known_hosts_policy = await self._prepare_known_hosts_policy(
-                    executor_info,
-                    payload.miner_hotkey,
-                    default_extra,
-                )
+                known_hosts_policy = await self._create_known_hosts_policy(payload, executor_info, default_extra)
             except AttestationError as exc:
                 log_text = _m(
                     "Attestation failed",
@@ -15320,6 +15345,7 @@ class DockerService:
                 executor_info,
                 payload.miner_hotkey,
                 default_extra,
+                existing_pod=True,
             )
         except AttestationError as exc:
             log_text = _m(
@@ -15794,7 +15820,10 @@ class DockerService:
         """``connect``: a connection opened earlier (a create's, while its uploaded key was still there), used instead
         of dialling one now."""
         if connect is None:
-            policy = await self._prepare_known_hosts_policy(executor_info, None, {"pod_id": pod_id})
+            # a create's own verification came first, so this lock never decides on a new rental
+            policy = await self._prepare_known_hosts_policy(
+                executor_info, None, {"pod_id": pod_id}, existing_pod=True
+            )
             if policy is None:
                 raise RentalDockerOperationError("no pinned host key to hold the pod's start lock over")
             connect = partial(_connect_own_ssh, executor_info, asyncssh.import_private_key(private_key), policy)
@@ -16316,6 +16345,7 @@ class DockerService:
                 executor_info,
                 miner_hotkey,
                 log_extra,
+                existing_pod=True,
             )
             require_rental_docker_ssh_host_key(executor_info)
             start = partial(
@@ -16455,7 +16485,7 @@ class DockerService:
             # before the rename: a failure here must leave the container parked, where this
             # recovery finds it again next cycle
             known_hosts_policy = await self._prepare_known_hosts_policy(
-                executor_info, miner_hotkey, log_extra
+                executor_info, miner_hotkey, log_extra, existing_pod=True
             )
             require_rental_docker_ssh_host_key(executor_info)
             if current_name == parked:
@@ -18000,6 +18030,7 @@ class DockerService:
                 executor_info,
                 payload.miner_hotkey,
                 default_extra,
+                existing_pod=True,
             )
         except AttestationError as exc:
             log_text = _m(
@@ -18225,7 +18256,7 @@ class DockerService:
         pkey = asyncssh.import_private_key(private_key)
         try:
             known_hosts_policy = await self._prepare_known_hosts_policy(
-                executor_info, payload.miner_hotkey, default_extra
+                executor_info, payload.miner_hotkey, default_extra, existing_pod=True
             )
             require_rental_docker_ssh_host_key(executor_info)
         except (AttestationError, RentalDockerConnectionError) as exc:
@@ -18595,6 +18626,7 @@ class DockerService:
                 executor_info,
                 payload.miner_hotkey,
                 default_extra,
+                existing_pod=True,
             )
         except AttestationError as exc:
             log_text = _m(

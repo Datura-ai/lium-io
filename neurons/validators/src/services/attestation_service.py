@@ -625,10 +625,10 @@ class AttestationService:
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
 
-    async def _reports_other_host_key(self, executor: ExecutorSSHInfo) -> bool:
-        """Whether a host key is kept for this executor and it now reports one that is not kept."""
+    async def _kept_host_keys(self, executor: ExecutorSSHInfo) -> set[str]:
+        """The host keys kept from the executor's last full verification; empty when none is kept or readable."""
         if self.redis_service is None:
-            return False
+            return set()
         try:
             stored = await self.redis_service.hget(TDX_ATTESTED_HOST_KEYS, str(executor.uuid))
         except Exception as exc:
@@ -636,9 +636,18 @@ class AttestationService:
                 "Failed to read the attested host key",
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
-            return False
-        attested = _host_key_bodies(stored.decode() if isinstance(stored, bytes) else stored)
-        return bool(attested) and not _host_key_bodies(executor.ssh_host_key) <= attested
+            return set()
+        return _host_key_bodies(stored.decode() if isinstance(stored, bytes) else stored)
+
+    async def _reports_other_host_key(self, executor: ExecutorSSHInfo) -> bool:
+        """Whether a host key is kept for this executor and it now reports one that is not kept."""
+        kept = await self._kept_host_keys(executor)
+        return bool(kept) and not _host_key_bodies(executor.ssh_host_key) <= kept
+
+    async def _reports_kept_host_key(self, executor: ExecutorSSHInfo) -> bool:
+        """Whether this executor reports a host key and every one it reports is kept."""
+        reported = _host_key_bodies(executor.ssh_host_key)
+        return bool(reported) and reported <= await self._kept_host_keys(executor)
 
     async def _reject_omitted_quote_if_ratcheted(self, executor: ExecutorSSHInfo, teardown: bool = False) -> None:
         """Minimal-G5 fail-closed: a previously attested executor cannot silently
@@ -737,11 +746,14 @@ class AttestationService:
         nonce: AttestationNonce | None = None,
         teardown: bool = False,
         *,
+        existing_pod: bool = False,
         check_registered_key: bool = True,
     ) -> HostPolicyResult:
         """Verify TDX (and, when supplied, NVIDIA GPU) attestation and build the
         SSH known_hosts policy for the executor. `teardown` (a stop or delete, and the
-        cycle of a rented node) goes ahead on any TCB status, on the kept host key.
+        cycle of a rented node) goes ahead on any TCB status, on the kept host key. So does any
+        operation on a pod that already lives on the node (`existing_pod`), but only when a kept host
+        key could be read and the node reports it; otherwise it needs the full verification.
 
         Returns a HostPolicyResult carrying:
         - known_hosts: SSH host key policy built from the verified TDX quote
@@ -753,6 +765,7 @@ class AttestationService:
         All fields are None when attestation is disabled or the executor has no
         host key. Raises AttestationError if verification is enabled but fails.
         """
+        teardown = teardown or (existing_pod and self.enabled and await self._reports_kept_host_key(executor))
         await self._reject_omitted_quote_if_ratcheted(executor, teardown=teardown)
 
         should_verify = self._should_verify(executor)

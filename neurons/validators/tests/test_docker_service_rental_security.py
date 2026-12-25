@@ -27,6 +27,7 @@ from payload_models.payloads import (
 )
 import services.docker_service as docker_service_module
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
+from services.attestation_service import AttestationError
 from services.docker_service import (
     IMAGE_ACCESS_UNCONFIRMED_SENTENCE,
     IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
@@ -1567,9 +1568,10 @@ async def test_lifecycle_operations_pass_container_names_as_sdk_data(
         _all_host_commands(retried_commands, ssh_client),
         ["CONTAINER_MARKER"],
     )
-    # start keeps TCB fail-closed; stop and delete only tear down, so a TCB status cannot block them
+    # start needs the kept host key; stop and delete only tear down, so a TCB status cannot block them
     teardown = [c.kwargs.get("teardown", False) for c in docker_service._prepare_known_hosts_policy.await_args_list]
     assert teardown == [False, True, True]
+    assert docker_service._prepare_known_hosts_policy.await_args_list[0].kwargs["existing_pod"] is True
     # the start runs the id read for that name (as SDK data too), not the name itself
     assert docker_client.started_containers == ["cid"]
     # two stops: the explicit stop_container call + the graceful stop inside
@@ -1768,7 +1770,7 @@ def test_create_request_str_leaves_out_renter_supplied_values():
 @pytest.mark.asyncio
 async def test_the_half_started_stop_is_a_teardown_and_the_start_lock_is_not():
     """lio#1742 review: the half-started pod's stop and its mount read only tear down, so a TCB status cannot keep the
-    pod up unmounted; the host start lock is taken by every start and remount, which stay fail-closed."""
+    pod up unmounted; the host start lock is taken by every start and remount, which need the kept host key."""
     service = DockerService.__new__(DockerService)
     service._prepare_known_hosts_policy = AsyncMock(return_value=None)
     executor = SimpleNamespace(uuid="executor", address="127.0.0.1", ssh_port=22, ssh_username="root")
@@ -1782,6 +1784,50 @@ async def test_the_half_started_stop_is_a_teardown_and_the_start_lock_is_not():
 
     teardown = [c.kwargs.get("teardown", False) for c in service._prepare_known_hosts_policy.await_args_list]
     assert teardown == [True, True, False]
+    assert service._prepare_known_hosts_policy.await_args.kwargs["existing_pod"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listed_id", "container_name", "owner", "workload_kind", "goes_ahead"),
+    [
+        ("own", "pod_own", "miner-hotkey", WorkloadKind.CUSTOMER_RENTAL, True),
+        ("own", "", "miner-hotkey", WorkloadKind.CUSTOMER_RENTAL, False),
+        ("another", "pod_another", "miner-hotkey", WorkloadKind.CUSTOMER_RENTAL, False),
+        ("own", "pod_own", "another-miner", WorkloadKind.CUSTOMER_RENTAL, False),
+        ("own", "pod_own", "miner-hotkey", WorkloadKind.FILLER, False),
+        (None, "", "", WorkloadKind.CUSTOMER_RENTAL, False),
+    ],
+    ids=["reboot", "never-created", "new-rental", "another-miners-node", "filler", "list-unreadable"],
+)
+async def test_only_a_create_of_a_pod_that_ran_here_is_an_existing_pods_operation(
+    listed_id, container_name, owner, workload_kind, goes_ahead
+):
+    service = DockerService.__new__(DockerService)
+    policy = object()
+
+    async def prepare(*_, existing_pod=False, **__):
+        if not existing_pod:
+            raise AttestationError("refused")
+        return policy
+
+    service._prepare_known_hosts_policy = prepare
+    rental = SimpleNamespace(
+        miner_hotkey=owner,
+        executor_ip_address="192.0.2.9",
+        executor_ip_port="8080",
+        pods=[SimpleNamespace(pod_id=listed_id, container_name=container_name)],
+    )
+    rented = SimpleNamespace(executors={"executor": rental}) if listed_id else None
+    service.backend_client = SimpleNamespace(get_rented_executors_now=AsyncMock(return_value=rented))
+    executor = SimpleNamespace(uuid="executor", address="192.0.2.1", port=8080)
+    payload = SimpleNamespace(pod_id="own", miner_hotkey="miner-hotkey", workload_kind=workload_kind)
+
+    if goes_ahead:
+        assert await service._create_known_hosts_policy(payload, executor, {}) is policy
+    else:
+        with pytest.raises(AttestationError):
+            await service._create_known_hosts_policy(payload, executor, {})
 
 
 @pytest.mark.asyncio
@@ -1814,7 +1860,7 @@ async def test_create_container_presets_src_valid_mark_only_for_runc_pods(
 @pytest.mark.asyncio
 async def test_a_reported_host_key_that_builds_no_policy_is_refused(docker_service, executor_info, monkeypatch):
     # asyncssh reads known_hosts=None as "verify nothing": every rental SSH path would connect to any host
-    from services.attestation_service import AttestationError, AttestationService
+    from services.attestation_service import AttestationService
 
     monkeypatch.setattr("services.attestation_service.settings.TDX_VERIFIER_URL", None)
     docker_service.attestation_service = AttestationService()

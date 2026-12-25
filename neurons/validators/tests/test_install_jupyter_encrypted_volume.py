@@ -21,7 +21,7 @@ class _InstallJupyterService(DockerService):
         self.run_jupyter_kwargs: dict = {}
         self.ssh_service = SimpleNamespace(decrypt_payload=lambda *_: "key")
 
-    async def _prepare_known_hosts_policy(self, *_):
+    async def _prepare_known_hosts_policy(self, *_, **__):
         return None
 
     async def _local_volume_encryption_state(self, ssh_client, container_name):

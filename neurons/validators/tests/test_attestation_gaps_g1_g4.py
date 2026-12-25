@@ -21,6 +21,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import asyncssh
 import pytest
@@ -773,6 +774,43 @@ async def test_g5_a_teardown_skips_the_tcb_status_only_on_the_kept_host_key(serv
     other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
     with pytest.raises(AttestationError, match="TCB enforcement failed"):
         await service.prepare_host_policy(_make_executor(ssh_host_key=other), teardown=True, check_registered_key=False)
+
+
+async def test_g5_an_existing_pods_operation_goes_ahead_only_on_a_kept_host_key(service, monkeypatch):
+    # Arrange — a quote that verifies, with a TCB status that is not allowed
+    async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
+        if enforce_tcb:
+            raise AttestationError("TCB enforcement failed")
+        return "digest", "dstack/tdx"
+
+    monkeypatch.setattr(service, "_verify_tdx", fake_tdx)
+    redis = service.redis_service = FakeRedis()
+    await redis.sadd(TDX_ATTESTED_EXECUTOR_SET, "test-executor")
+    other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
+
+    async def refused(match, **overrides):
+        with pytest.raises(AttestationError, match=match):
+            await service.prepare_host_policy(
+                _make_executor(**overrides), existing_pod=True, check_registered_key=False
+            )
+
+    # Act / Assert — attested before, no key kept
+    await refused("TCB enforcement failed")
+    await refused("omitted its TDX quote", tdx_quote=None)
+
+    # Act / Assert — the kept key, with a refused status and without a quote
+    await service._record_attested_executor(_make_executor())
+    for executor in (_make_executor(), _make_executor(tdx_quote=None)):
+        assert (await service.prepare_host_policy(executor, existing_pod=True)).known_hosts is not None
+
+    # Act / Assert — another key, or none
+    await refused("TCB enforcement failed", ssh_host_key=other)
+    await refused("omitted its TDX quote", tdx_quote=None, ssh_host_key=other)
+    await refused("omitted its TDX quote", tdx_quote=None, ssh_host_key=None)
+
+    # Act / Assert — the kept key cannot be read
+    monkeypatch.setattr(redis, "hget", AsyncMock(side_effect=ConnectionError("redis down")))
+    await refused("TCB enforcement failed")
 
 
 async def test_g5_ratcheted_executor_without_a_host_key_fails_closed_even_on_teardown(monkeypatch):
