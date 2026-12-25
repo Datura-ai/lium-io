@@ -6,7 +6,8 @@ PROTOCOL_VERSION that lium-platform's prod backend vendors; raise it only after 
 validator_protocol holds the PROTOCOL_VERSION this validator speaks (a test keeps it equal to lium_protocol's).
 That version moves only at a protocol release, so a wire change merged since (a new message type, field or code) is
 in this build under the old version and in no backend yet. unreleased_protocol_changes lists the fragments under
-lium_protocol/changes/ (a test keeps it equal to them; release.py empties it), and the gate refuses while it lists one.
+lium_protocol/changes/ (a test keeps it equal to them; release.py empties it), and the gate refuses while it lists one
+without the VALIDATOR_FIRST mark: the prod backend works with a validator that already has a marked change.
 The Dockerfile runs this check when built with PROTOCOL_RELEASE_GATE=1, which every prod build passes: docker_build.sh
 for the public latest image and the deployment's prod stack for the image Lium's prod runs. Staging, dev and other
 builds pass nothing, run ahead of the prod backend and are not held.
@@ -19,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 PIN = HERE / "backend_protocol_in_prod"
 VALIDATOR_PROTOCOL = HERE / "validator_protocol"
 UNRELEASED = HERE / "unreleased_protocol_changes"
+VALIDATOR_FIRST = "validator-first"
 
 
 def _minor(version: str) -> tuple[int, int]:
@@ -26,11 +28,16 @@ def _minor(version: str) -> tuple[int, int]:
     return int(major), int(minor)
 
 
+def changes_waiting_for_the_backend(unreleased: str) -> list[str]:
+    lines = [line.split() for line in unreleased.splitlines() if line.strip()]
+    return [name for name, *marks in lines if marks != [VALIDATOR_FIRST]]
+
+
 def refusal(validator_version: str, backend_version: str, unreleased: str = "") -> str | None:
     """Why the release must wait, or None when the prod backend reads everything this validator sends."""
-    if unreleased.split():
+    if waiting := changes_waiting_for_the_backend(unreleased):
         return (
-            f"this build carries wire changes no protocol release has shipped ({', '.join(unreleased.split())}): "
+            f"this build carries wire changes no protocol release has shipped ({', '.join(waiting)}): "
             "release lium_protocol and the backend first, then set "
             f"{PIN.name} to its version"
         )
