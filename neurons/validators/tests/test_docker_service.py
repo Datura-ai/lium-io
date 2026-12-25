@@ -253,7 +253,9 @@ class _FakeRentalDockerClient:
             restart_count=0, error=None, oom_killed=False,
         )
 
-    async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
+    async def start(
+        self, *, container_name: str, network: str | None = None, network_id: str | None = None, timeout: int | None = None
+    ) -> None:
         self.started_containers.append(container_name)
         self.start_networks.append(network)
         if self.start_error is not None:
@@ -15060,7 +15062,7 @@ async def test_a_pod_never_starts_on_a_bridge_without_the_egress_drop(docker_ser
                 raise RentalPodBridgeGone("Docker network gone since its egress drop was applied")
             return "cid"
 
-        async def start(self, *, container_name, network=None, network_id=None):
+        async def start(self, *, container_name, network=None, network_id=None, timeout=None):
             events.append(("start", network, network_id))
             if outcome == "bridge_gone_after_the_guard":
                 raise RentalPodBridgeGone("Docker network gone since its egress drop was applied")
@@ -15445,7 +15447,7 @@ async def test_a_bridge_renewal_never_takes_the_session_the_guards_inventory_nee
             events.append("start")
             return "cid"
 
-        async def start(self, *, container_name, network=None, network_id=None):
+        async def start(self, *, container_name, network=None, network_id=None, timeout=None):
             events.append("start")
 
         async def container_identity(self, *, container_name):

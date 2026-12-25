@@ -1,8 +1,9 @@
 #!/bin/bash
 # Runs pod_layer_swap_gate.py in a throwaway KVM machine with its own kernel, Docker, Sysbox and disk, because the gate
 # cuts the power. Usage:
-# pod_layer_swap_vm.sh <ubuntu: jammy|noble> <kernel: 6.8|7.0> <docker version> <sysbox version> <store> <part: cases|power_cut>
+# pod_layer_swap_vm.sh <ubuntu: jammy|noble> <kernel: 6.8|7.0> <docker version> <sysbox version> <store> <part> [cases]
 #   store: xfs = overlay2 with disk limits (XFS pquota), ext4 = overlay2 without, containerd = Docker's containerd image store
+#   part: cases or power_cut of the gate, or validator = e2e/tests/recreate against this machine (cases: pytest -k)
 set -euo pipefail
 ubuntu=$1 kernel=$2 docker=$3 sysbox=$4 store=$5 part=$6
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -18,7 +19,7 @@ printf '#cloud-config\ndisable_root: false\nssh_authorized_keys: ["%s"]\n' "$(ca
 cloud-localds seed.iso user-data
 
 # writeback without a flush on exit: what the machine had not synced is lost with its power, as on a real one
-sudo qemu-system-x86_64 -enable-kvm -cpu host -smp "$(nproc)" -m 8G -display none -serial file:serial.log -daemonize \
+sudo qemu-system-x86_64 -enable-kvm -cpu host -smp "$(nproc)" -m 12G -display none -serial file:serial.log -daemonize \
     -pidfile qemu.pid -netdev user,id=net,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=net \
     -drive file=root.qcow2,if=virtio -drive file=data.qcow2,if=virtio -drive file=seed.iso,if=virtio,format=raw,readonly=on
 trap 'sudo kill "$(sudo cat "$work/qemu.pid")"; sudo tail -n 30 "$work/serial.log"' EXIT
@@ -79,6 +80,20 @@ done
 exit 1
 SETUP
 if [ "$part" = cases ]; then vm python3 pod_layer_swap_gate.py run; exit; fi
+if [ "$part" = validator ]; then
+    git -C "$repo" archive HEAD e2e datura lium_protocol neurons | vm 'mkdir repo && tar x -C repo'
+    rc=0
+    # E2E_GPU=1 is "the executor uses the host's own Docker"; the hook gives the pods no GPU
+    vm "PART='${7:-}' bash -s" <<'RUN' || rc=$?
+apt-get -qq install -y make docker-compose-plugin >/dev/null
+install -m 755 repo/e2e/dind/nvidia-container-runtime-hook /usr/bin/ && systemctl restart docker
+export PART
+E2E_GPU=1 SUITES=recreate T_BUILD=45m T_SUITE=100m repo/e2e/gate.sh
+RUN
+    mkdir -p "$repo/e2e/artifacts"
+    vm tar c -C repo/e2e/artifacts . | tar x -C "$repo/e2e/artifacts"
+    exit $rc
+fi
 vm python3 pod_layer_swap_gate.py arm || true  # the connection dies with the machine
 wait_up
 vm systemctl is-system-running --wait || true
