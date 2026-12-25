@@ -81,6 +81,7 @@ def _ctx(host: Host):
     redis = AsyncMock()
     redis.sadd.return_value = 0  # seen before: no first-sight grace
     redis.hgetall.return_value = {}
+    redis.backend_create_inflight.return_value = False
     rented = RentedExecutorsResponse(
         executors={
             "another-node": RentedExecutor(

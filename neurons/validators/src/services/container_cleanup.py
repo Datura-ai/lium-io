@@ -372,7 +372,7 @@ def parse_host_snapshot(stdout: str) -> dict[str, SimpleNamespace]:
         if tag not in status:
             continue
         body = lines[tag] if tag != "RENTAL" else [now, *lines[tag]]
-        answers[command] = SimpleNamespace(exit_status=status[tag], stdout="\n".join(body) + "\n", stderr="")
+        answers[command] = SimpleNamespace(exit_status=status[tag], stdout="".join(f"{line}\n" for line in body), stderr="")
     return answers
 
 
