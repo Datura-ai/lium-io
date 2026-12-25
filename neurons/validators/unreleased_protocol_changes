@@ -1,2 +1,2 @@
-keep-container-layer.md
-restore-needed-bytes.md
+keep-container-layer.md validator-first
+restore-needed-bytes.md validator-first
