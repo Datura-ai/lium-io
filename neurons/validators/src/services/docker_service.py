@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import cache, partial
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, TypeVar
@@ -6580,7 +6580,7 @@ class DockerService:
         # a kept volume. Alpine's stat cannot read it; an unknown one reads as 0, before any boot
         read = (
             'files=$(ls -A /v) && case "$files" in ""|lost+found) '
-            "echo empty $(stat -c %W /v) $(sed -n 's/^btime //p' /proc/stat) $(date +%s);; esac"
+            "echo empty $(stat -c %W /v) $(stat -c %Y /v) $(sed -n 's/^btime //p' /proc/stat) $(date +%s);; esac"
         )
         asked_at = datetime.now(timezone.utc)
         try:
@@ -6593,7 +6593,13 @@ class DockerService:
             answer = (result.stdout or "").split()
             if result.exit_status != 0 or answer[:1] != ["empty"]:
                 return False
-            made_at, booted_at, host_now = (datetime.fromtimestamp(int(seconds), timezone.utc) for seconds in answer[1:])
+            made_at, changed_at, booted_at, host_now = (
+                datetime.fromtimestamp(int(seconds), timezone.utc) for seconds in answer[1:]
+            )
+            # files came and went since it was made: the pod's own disk, even when a clock set right since dates it after
+            # the boot
+            if abs(changed_at - made_at) > timedelta(seconds=5):
+                return False
             # a date in the host's future: its clock went back since, and a kept volume can look new
             if not booted_at < made_at <= host_now or self.backend_client is None:
                 return False
@@ -6603,7 +6609,18 @@ class DockerService:
             created_at = next((pod.created_at for pod in pods if pod.pod_id == pod_id), None)
             # created_at is on our clock, and the host's may be hours off
             booted_at += asked_at - host_now
-            return created_at is not None and created_at.replace(tzinfo=created_at.tzinfo or timezone.utc) < booted_at
+            if created_at is None or created_at.replace(tzinfo=created_at.tzinfo or timezone.utc) >= booted_at:
+                return False
+            times = {"volume_made_at": made_at + asked_at - host_now, "host_booted_at": booted_at, "pod_created_at": created_at}
+            logger.warning(
+                _m(
+                    "The volume under the pod's name is new and empty; refusing the pod",
+                    extra=get_extra_info(
+                        {**default_extra, "local_volume": local_volume, **{name: str(at) for name, at in times.items()}}
+                    ),
+                )
+            )
+            return True
         except Exception as exc:
             logger.warning(
                 _m(
