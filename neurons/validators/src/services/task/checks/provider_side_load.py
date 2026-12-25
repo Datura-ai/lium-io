@@ -214,7 +214,7 @@ def provider_cores_outside_lium(
 
 
 def with_nested_docker(rows: list[ContainerRow], section: str) -> list[ContainerRow]:
-    """The rows, a pod or filler at the sum of its processes where that is above `docker stats`."""
+    """The rows, a pod, filler or custom build at the sum of its processes where that is above `docker stats`."""
     percents: dict[str, float] = {}
     for line in section.splitlines():
         raw_cores, _, rest = line.partition("|")
@@ -229,7 +229,7 @@ def with_nested_docker(rows: list[ContainerRow], section: str) -> list[Container
             percents[container_id] = percent
     return [
         replace(row, cpu_percent=max(row.measured_cpu_percent, percents.get(row.container_id[:12], 0.0)))
-        if carries_a_rental_prefix(row.name)
+        if carries_a_rental_prefix(row.name) or row.name.startswith(BUILD_DIND_PREFIX)
         else row
         for row in rows
     ]

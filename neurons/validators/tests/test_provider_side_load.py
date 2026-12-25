@@ -494,7 +494,7 @@ async def test_an_unreadable_second_look_withholds_nothing(context_factory):
 
 
 async def _seen_with_processes(context_factory, processes: str) -> dict[str, object]:
-    rows = [("c1", "pod_renter", 158.0), ("f00df00df00d", "sn13", 400.0)]
+    rows = [("c1", "pod_renter", 158.0), ("f00df00df00d", "sn13", 400.0), ("b1", "lium-dind-build-pod-1", 0.0)]
     ctx = context_factory(
         state=_rented_state(CPU_ONLY_SPECS),
         runner=confirming_runner(11.0, 32, rows, dockerd_cores=0.5, processes=processes),
@@ -528,14 +528,17 @@ async def test_the_verdict_names_the_providers_processes(context_factory):
 
 @pytest.mark.asyncio
 async def test_what_a_renter_runs_in_docker_inside_the_pod_is_not_the_providers_load(context_factory):
-    # docker stats saw 1.58 cores of the pod, its processes hold 6; a foreign container gets no such excuse
+    # docker stats saw 1.58 cores of the pod, its processes hold 6; the same for a custom image build that holds 1;
+    # a foreign container gets no such excuse
     total = provider_side_load_module._ALL_PROCESSES
     seen = await _seen_with_processes(
-        context_factory, f"\n@@@\n6.00|c1|{total}\n6.00|c1|python\n4.50|f00df00df00d|{total}\n4.50|f00df00df00d|miner\n"
+        context_factory,
+        f"\n@@@\n6.00|c1|{total}\n6.00|c1|python\n1.00|b1|{total}\n1.00|b1|gcc\n"
+        f"4.50|f00df00df00d|{total}\n4.50|f00df00df00d|miner\n",
     )
 
-    assert seen["lium_container_cores"] == 6.0
-    assert seen["provider_cpu_cores"] == 4.5  # 11 host - 0.5 dockerd - 6 the pod
+    assert seen["lium_container_cores"] == 7.0
+    assert seen["provider_cpu_cores"] == 3.5  # 11 host - 0.5 dockerd - 6 the pod - 1 the build
     assert [process["name"] for process in seen["top_provider_processes"]] == ["miner"]
 
 
