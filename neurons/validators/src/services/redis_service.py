@@ -232,14 +232,15 @@ PROBE_HELD_PORTS_PREFIX = "probe_held_ports"
 POD_PORTS_PENDING_PREFIX = "pod_ports_pending"
 
 
-def _pending_port_member(port: int, pod_id: str) -> str:
-    return f"{port}:{pod_id}" if pod_id else str(port)
+def _pending_port_member(port: int, pod_id: str, filler: bool = False) -> str:
+    member = f"{port}:{pod_id}" if pod_id else str(port)
+    return f"{member}:filler" if filler else member
 
 
-def _parse_pending_port_member(member: bytes | str) -> tuple[int, str]:
-    """(port, pod id); a member written before pod ids (a bare port) has no pod."""
-    port, _, pod_id = (member.decode() if isinstance(member, bytes) else member).partition(":")
-    return int(port), pod_id
+def _parse_pending_port_member(member: bytes | str) -> tuple[int, str, bool]:
+    """(port, pod id, is filler); a member written before pod ids (a bare port) has no pod."""
+    port, pod_id, kind = ((member.decode() if isinstance(member, bytes) else member).split(":") + ["", ""])[:3]
+    return int(port), pod_id, kind == "filler"
 
 # DAH-5244: one key per executor counting port checks deferred in a row (":shadow" for the simulated count).
 DISK_PRESSURE_DEFERRALS_PREFIX = "disk_pressure_deferrals"
@@ -1128,23 +1129,24 @@ class RedisService:
         return {int(port) for port in await self.redis.smembers(f"{PROBE_HELD_PORTS_PREFIX}:{executor_id}")}
 
     async def record_pending_pod_ports(
-        self, executor_id: str, external_ports: list[int], ttl_seconds: int, pod_id: str = ""
+        self, executor_id: str, external_ports: list[int], ttl_seconds: int, pod_id: str = "", filler: bool = False
     ) -> None:
         """A pod was just given these external ports; the backend's rental list may not show them yet.
         Each port expires on its own (sorted-set score = expiry time), so a later pod never extends an earlier one's.
-        A member is `port:pod_id`, so the pod's own create skips none of them and failure releases them early."""
+        A member is `port:pod_id`, so the pod's own create skips none of them and failure releases them early; a
+        filler's ends in `:filler`, so a create that removes the fillers can take its ports."""
         if not external_ports:
             return
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         expires_at = time.time() + ttl_seconds
-        await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
+        await self.redis.zadd(key, {_pending_port_member(port, pod_id, filler): expires_at for port in external_ports})
         await self.redis.expire(key, ttl_seconds)
 
     async def pending_pod_ports(self, executor_id: str) -> set[int]:
-        return {port for port, _ in await self.pending_pod_port_claims(executor_id)}
+        return {port for port, *_ in await self.pending_pod_port_claims(executor_id)}
 
-    async def pending_pod_port_claims(self, executor_id: str) -> list[tuple[int, str]]:
-        """(port, pod id) of every claim that has not expired."""
+    async def pending_pod_port_claims(self, executor_id: str) -> list[tuple[int, str, bool]]:
+        """(port, pod id, is filler) of every claim that has not expired."""
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         now = time.time()
         await self.redis.zremrangebyscore(key, "-inf", now)

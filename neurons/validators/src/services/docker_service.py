@@ -444,9 +444,10 @@ IMAGE_JUPYTER_DOCKER_PORT = 8888
 # mochoa/s3fs-volume-plugin carries s3fs 1.86, whose retried requests go out unsigned, so S3 refuses a renter's read
 # after a network blip and it fails with an I/O error
 S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
+# Google's copy of Docker Hub: it does not count against the node address's anonymous Docker Hub pull limit
+S3FS_PLUGIN_MIRROR = "mirror.gcr.io/"
 # the same build for ARM nodes (GB10): the x86 one installs there but never starts
 S3FS_PLUGIN_IMAGE_ARM64 = f"{S3FS_PLUGIN_IMAGE}-arm64"
-S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 
 
@@ -476,7 +477,7 @@ def _published_ports(
 
 def _s3fs_plugin_is_current(reference: str, plugin_image: str) -> bool:
     # `docker plugin create` records the name without the registry, a pull with it
-    return reference.removeprefix("docker.io/") == plugin_image
+    return reference.removeprefix("docker.io/").removeprefix(S3FS_PLUGIN_MIRROR) == plugin_image
 
 
 def _s3fs_plugin_alias(volume_name: str) -> str:
@@ -6824,23 +6825,41 @@ class DockerService:
             claims = await self.redis_service.pending_pod_port_claims(executor_id)
         except Exception:
             return set()  # the read under the lock logs it
-        names = sorted({f"{POD_CONTAINER_PREFIX}{pod}" for port, pod in claims if pod not in ("", pod_id) and port in offered})
+        # the backend has no rental for a filler
+        names = sorted(
+            {
+                f"{POD_CONTAINER_PREFIX}{pod}"
+                for port, pod, filler in claims
+                if pod not in ("", pod_id) and port in offered and not filler
+            }
+        )
         closed = await self._pods_with_closed_rental(names, {"executor_uuid": executor_id})
         return {name.removeprefix(POD_CONTAINER_PREFIX) for name in closed}
 
     async def _skip_sibling_pending_ports(
-        self, executor_id: str, pod_id: str, available_ports: dict, pod_mapping: dict, closed_pods: set[str]
+        self,
+        executor_id: str,
+        pod_id: str,
+        available_ports: dict,
+        pod_mapping: dict,
+        closed_pods: set[str],
+        removes_fillers: bool,
     ) -> dict:
         """The backend's free ports less those this validator gave another pod's create on the node that has not ended.
         The backend lists a pod's ports as busy only once its create reports, so two creates on one node read the same
         offer; SSH takes the highest free port and the rest the lowest, so both would get the same host ports. Not
-        skipped when too few are left: those ports are held, and using them fails the bind."""
+        skipped when too few are left: those ports are held, and using them fails the bind. A filler's ports are free
+        to a create that removes the fillers before its `docker run`."""
         try:
             claims = await self.redis_service.pending_pod_port_claims(executor_id)
         except Exception as e:
             logger.warning(f"pending pod ports unknown for executor {executor_id}: {str(e)[:100]}")
             return available_ports
-        pending = {port for port, pod in claims if pod != pod_id and pod not in closed_pods}
+        pending = {
+            port
+            for port, pod, filler in claims
+            if pod != pod_id and pod not in closed_pods and not (filler and removes_fillers)
+        }
         own = {mapping["external_port"] for mapping in pod_mapping.values()}
         free = {port: mapping for port, mapping in available_ports.items() if port not in pending or port in own}
         if len(free) < len(available_ports):
@@ -6849,10 +6868,12 @@ class DockerService:
             )
         return free
 
-    async def _record_pending_pod_ports(self, executor_id: str, pod_id: str, external_ports: list[int]) -> None:
+    async def _record_pending_pod_ports(
+        self, executor_id: str, pod_id: str, external_ports: list[int], filler: bool
+    ) -> None:
         try:
             await self.redis_service.record_pending_pod_ports(
-                executor_id, external_ports, POD_PORTS_PENDING_TTL_SECONDS, pod_id=pod_id
+                executor_id, external_ports, POD_PORTS_PENDING_TTL_SECONDS, pod_id=pod_id, filler=filler
             )
         except Exception as e:
             logger.warning(f"pending pod ports not recorded for executor {executor_id}: {str(e)[:100]}")
@@ -6868,6 +6889,7 @@ class DockerService:
         available_ports_raw: list[PayloadPortMapping] | None = None,
         pod_mapping_raw: list[PayloadPortMapping] | None = None,
         workload_kind: WorkloadKind | None = None,
+        removes_fillers: bool = False,
     ) -> tuple[list[tuple[int, int, int]], tuple[int, int] | None]:
         UUID(executor_id)  # validates the id format, raises ValueError otherwise
 
@@ -6892,7 +6914,7 @@ class DockerService:
                 # them fails to bind it ("port is already allocated"). The backend's list does not know them.
                 available_ports = await self._skip_probe_held_ports(executor_id, available_ports, required_port_count)
                 available_ports = await self._skip_sibling_pending_ports(
-                    executor_id, str(pod_id), available_ports, pod_mapping, closed_pods
+                    executor_id, str(pod_id), available_ports, pod_mapping, closed_pods, removes_fillers
                 )
                 if not pod_mapping and len(available_ports) < required_port_count:
                     logger.warning(
@@ -6973,7 +6995,12 @@ class DockerService:
                         jupyter_port_map = (mapping[0], mapping[2])
 
                 # Port reservation now handled by backend; a port check reads these until the backend lists them
-                await self._record_pending_pod_ports(executor_id, str(pod_id), [mapping[2] for mapping in mappings])
+                await self._record_pending_pod_ports(
+                    executor_id,
+                    str(pod_id),
+                    [mapping[2] for mapping in mappings],
+                    filler=workload_kind == WorkloadKind.FILLER,
+                )
 
                 return mappings, jupyter_port_map
 
@@ -10721,17 +10748,14 @@ class DockerService:
         log_extra: dict,
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
-        install_command: str = (
-            f"/usr/bin/docker plugin install {plugin_image} "
-            f"--alias {plugin_alias} --grant-all-permissions --disable"
-        )
-        # the install pulls the plugin from Docker Hub every time; one TLS timeout there failed the whole rental
-        install_result = await ssh_client.run(install_command)
-        for _ in range(S3FS_PLUGIN_INSTALL_RETRIES):
+        options: str = f"--alias {plugin_alias} --grant-all-permissions --disable"
+        # the install pulls the plugin from Docker Hub every time; one TLS timeout or 429 there failed the whole rental
+        install_result = await ssh_client.run(f"/usr/bin/docker plugin install {plugin_image} {options}")
+        for image in (f"{S3FS_PLUGIN_MIRROR}{plugin_image}", plugin_image):
             if install_result.exit_status == 0 or "already exists" in (install_result.stderr or ""):
                 break
             await asyncio.sleep(S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS)
-            install_result = await ssh_client.run(install_command)
+            install_result = await ssh_client.run(f"/usr/bin/docker plugin install {image} {options}")
         commands: list[str] = [
             f"/usr/bin/docker plugin disable {plugin_alias} -f",
             # backend-sent keys and options: each assignment is one quoted word
@@ -13067,6 +13091,7 @@ class DockerService:
                 payload.available_ports,
                 payload.pod_mapping,
                 payload.workload_kind,
+                removes_every_filler,
             )
             # the UI shows the SSH command from this line while the pod is still being built
             ssh_port_map = self._find_mapping_by_docker_port(port_maps, 22)
