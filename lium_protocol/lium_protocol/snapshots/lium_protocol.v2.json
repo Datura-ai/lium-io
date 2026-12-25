@@ -3278,6 +3278,18 @@
           "title": "Command Id",
           "type": "string"
         },
+        "container_output": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Output"
+        },
         "detail": {
           "anyOf": [
             {

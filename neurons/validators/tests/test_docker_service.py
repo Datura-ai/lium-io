@@ -13709,12 +13709,12 @@ async def test_a_filler_that_exits_at_start_sends_its_log_tail_as_its_own_detail
 
     detail_fields = json.loads(result.detail.split(" >>> ", 1)[1])
     assert detail_fields["container_logs_tail"] == "error: missing --pool"
-    assert result.build_log_tail is None
+    assert result.container_output is None
     assert "missing --pool" not in detail_fields["error"]
 
 
 @pytest.mark.asyncio
-async def test_a_renters_container_output_travels_in_build_log_tail_alone(docker_service, monkeypatch, caplog) -> None:
+async def test_a_renters_container_output_travels_in_its_own_field_alone(docker_service, monkeypatch, caplog) -> None:
     """DAH-8874: the output can hold the renter's secrets: not in the detail, the headline, the repr or a log line of
     the create itself. The cleanup, mocked here, logs a failed container's last output in its diagnostics as before."""
     build_run_spec = docker_service._build_rental_container_run_spec
@@ -13738,7 +13738,8 @@ async def test_a_renters_container_output_travels_in_build_log_tail_alone(docker
             workload_kind=WorkloadKind.CUSTOMER_RENTAL,
         )
 
-    assert result.build_log_tail == "Traceback\n***\nKeyError: 'renter output'"
+    assert result.container_output == "Traceback\n***\nKeyError: 'renter output'"
+    assert result.build_log_tail is None  # an older backend puts that one into the error text
     logged = [f"{record.getMessage()} {getattr(record.msg, 'extra', '')}" for record in caplog.records]
     assert not [text for text in [result.msg, result.detail, str(result), *logged] if "renter output" in text]
 

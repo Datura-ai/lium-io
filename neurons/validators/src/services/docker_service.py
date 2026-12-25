@@ -2086,7 +2086,7 @@ class VolumeSetupExecFailed(RuntimeError):
 
 # DAH-5037: a default job's own last output rides as `container_logs_tail` in the failure detail, so a
 # provider whose image exits at start sees why; the backend's GPU-fault check skips that field.
-# DAH-8874: a renter's can hold their secrets, so it rides in `build_log_tail`, never in the detail.
+# DAH-8874: a renter's can hold their secrets, so it rides in `container_output`, never in the detail.
 # The diagnostics line cleanup logs for every failed container (DAH-2395) holds that container's last output as before.
 CONTAINER_LOG_TAIL_LINES = 20
 CONTAINER_LOG_TAIL_MAX_CHARS = 1500
@@ -15414,10 +15414,9 @@ class DockerService:
                     }
                     else None
                 ),
-                # Renter-safe on its own: the output of the renter's Dockerfile or container, no executor host data.
-                build_log_tail=(
-                    e.log_tail if isinstance(e, CustomBuildFailed) else None if is_filler else log_tail or None
-                ),
+                # Renter-safe on its own: the output of the renter's Dockerfile, no executor host data.
+                build_log_tail=e.log_tail if isinstance(e, CustomBuildFailed) else None,
+                container_output=None if is_filler else log_tail or None,
                 # The Docker daemon's reason for a volume failure; the dead-transport hint alone for
                 # any other step it surfaces at (docker_run on a template switch); else None.
                 step_detail=failure_step_detail(e, current_step),
