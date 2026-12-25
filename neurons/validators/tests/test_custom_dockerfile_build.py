@@ -1559,6 +1559,8 @@ def _run_export_with_plugin(
         '[ "$1" = info ] && echo /var/lib/docker\n'
         f'[ "$1" = run ] && echo 1 1 1 {free} {free} {free}\n'
         f'[ "$1" = plugin ] && cat {answer}\n'
+        f'[ -e /dev/fd/9 ] && echo lock-inherited >> {log}\n'
+        f'flock -n {tmp_path / "lock"} true && echo lock-free >> {log}\n'
         '[ "$1" = load ] && echo load-invoked\n'
         "exit 0\n"
     )
@@ -1595,6 +1597,8 @@ def test_the_export_measures_the_build_volume_store_wherever_the_plugin_keeps_it
 
     assert status == 0
     assert f"src={store},dst=/b" in log
+    # the shell holds the lock through every docker call, and no child of it does
+    assert "lock-free" not in log and "lock-inherited" not in log
 
 
 def test_a_plugin_with_no_absolute_data_dir_refuses_the_export(tmp_path):

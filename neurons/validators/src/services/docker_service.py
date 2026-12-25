@@ -1378,7 +1378,8 @@ def custom_build_export_command(
     probe = 'echo $(stat -c %d /r/. /s/. /b/.) $(df -P -B1 /r /s /b | awk "NR>1{print \\$4}")'
     no_room = f'{{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=$4 stage_avail=$5 build_avail=$6" >&2; exit 95; }}'
     return (
-        f"exec 9>>{FLATTEN_LOCK_PATH}; flock -w {int(lock_wait_s)} 9 || exit 96; "
+        # only this shell holds the lock: a child that outlives it must not keep it
+        f"exec 9>>{FLATTEN_LOCK_PATH}; flock -w {int(lock_wait_s)} 9 || exit 96; {{ "
         f'[ "$(stat -c %y {FLATTEN_SIZED_PATH} 2>/dev/null)" = {shlex.quote(sized_mark)} ] || '
         f'{{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} node sized meanwhile" >&2; exit 95; }}; '
         "root=$(/usr/bin/docker info --format '{{.DockerRootDir}}') && [ -n \"$root\" ] || "
@@ -1400,7 +1401,7 @@ def custom_build_export_command(
         '[ "$2" = "$1" ] && { nr=$((nr+ns)); ns=0; }; '
         'if [ "$3" = "$1" ]; then nr=$((nr+nb)); nb=0; elif [ "$3" = "$2" ]; then ns=$((ns+nb)); nb=0; fi; '
         f'[ "$4" -ge "$nr" ] && [ "$5" -ge "$ns" ] && [ "$6" -ge "$nb" ] || {no_room}; '
-        f"/usr/bin/docker exec {shlex.quote(dind_name)} docker save {shlex.quote(image_tag)} | /usr/bin/docker load"
+        f"/usr/bin/docker exec {shlex.quote(dind_name)} docker save {shlex.quote(image_tag)} | /usr/bin/docker load; }} 9>&-"
     )
 # stderr with no BUILD_FAILED_RC= marker: the build script never finished and the text is the host
 # daemon's `docker exec` error, so the renter gets this fixed line.
