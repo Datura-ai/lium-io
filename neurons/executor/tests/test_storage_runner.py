@@ -891,6 +891,8 @@ def test_in_helper_restore_uses_native_json_restore_to_requested_directory() -> 
     assert command[-2:] == ["--", SNAPSHOT_ID]
     script = command.index(SAFE_ENTER_SCRIPT)
     assert command[script + 1 : script + 4] == ["/workspace", "restored", "restore"]
+    assert "--no-cache" not in command  # uncached, every folder is two S3 requests, one after the other
+    assert "s3.connections=16" in command
     assert command[command.index("--target") + 1] == "."
     assert "restore" in command
     assert "--json" in command
@@ -937,6 +939,7 @@ def test_encrypted_restore_preserves_user_xattrs() -> None:
     launcher = command.index(RENTAL_EXEC_SOURCE)
     # no backup pre-check; restic creates the target inside the rental's root, from the rental's /
     assert command[launcher + 1 : launcher + 4] == ["4321", "/", ""]
+    assert "--no-cache" not in command
     assert command[command.index("--target") + 1] == "/root/restored"
     assert not any("/proc/4321" in argument for argument in command)
     assert "restore" in command
@@ -2302,7 +2305,7 @@ def test_rental_launcher_checks_the_source_then_executes_restic_by_descriptor(
     if kind == "file":
         source.write_text("x")
     # /bin/sh stands in for restic (a static binary): prints where and how it was started
-    probe = 'echo "$(pwd -P) $PWD $SSL_CERT_FILE $SSL_CERT_DIR $TMPDIR"'
+    probe = 'echo "$(pwd -P) $PWD $SSL_CERT_FILE $SSL_CERT_DIR $TMPDIR $RESTIC_CACHE_DIR"'
     cwd = source if kind == "files" else tmp_path
     run = (
         "import os, runpy, sys; launcher = runpy.run_path(sys.argv[1]); "
@@ -2316,7 +2319,7 @@ def test_rental_launcher_checks_the_source_then_executes_restic_by_descriptor(
     )
 
     assert result.returncode == exit_code, result.stderr
-    assert result.stdout == (f"{cwd} {cwd} /proc/certs/lium-ca.crt /proc/certs /proc\n" if exit_code == 0 else "")
+    assert result.stdout == (f"{cwd} {cwd} /proc/certs/lium-ca.crt /proc/certs /proc /proc/restic-cache\n" if exit_code == 0 else "")
 
 
 def test_real_encrypted_restore_through_a_rental_symlink_stays_in_the_rental_root(

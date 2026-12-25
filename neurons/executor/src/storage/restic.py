@@ -38,7 +38,9 @@ RESTORE_CHECKPOINT_PREFIX = "LIUM_RESTORE_CHECKPOINT_"
 TAR_RECORD_SIZE_BYTES = 20 * 512
 TAR_CHECKPOINT_RECORDS = 1024
 MEBIBYTE = 1024 * 1024
-RESTIC_TMPFS_BYTES = 512 * MEBIBYTE
+# Holds the restore's cache too: about 190 bytes per file for folder lists and index, and restic fails when it is full.
+RESTIC_TMPFS_BYTES = 2048 * MEBIBYTE
+RESTIC_CACHE_DIR = "/tmp/restic-cache"
 # DAH-2002: bound the helper so a backup cannot OOM the rental. Measured restic 0.19.1 peak RSS: 0.41 GiB at
 # 2M files, ~125 B per extra file; bytes barely matter (20 GiB file: 0.17 GiB). 4g covers ~30M files.
 # restic sizes its worker pools from GOMAXPROCS (~7.5 MiB per CPU); unpinned, 192+ CPU hosts hit 4g in seconds.
@@ -54,6 +56,7 @@ MEMINFO_PATH = "/proc/meminfo"
 # Highest OOM score: the kernel kills the helper before the rental.
 RESTIC_HELPER_OOM_SCORE_ADJ = "1000"
 RESTIC_HELPER_GOGC = "50"
+RESTIC_RESTORE_CONNECTIONS = 16
 SIGKILL_EXIT = 137
 HELPER_LABEL = "lium.backup-helper"
 # Set on helpers whose entrypoint is storage_runner.py: they report for themselves and outlive the executor.
@@ -1054,13 +1057,11 @@ class ResticStorageRunner:
         return f"lium-storage-{str(self._operation.operation_id)[:12]}"
 
     def _restic_command(self, arguments: list[str]) -> list[str]:
-        # Restic's native concurrency avoided the intermittent S3 transfer tails
-        # observed when Lium forced 64 connections.
-        return [
-            self._restic_binary,
-            "--no-cache",
-            *arguments,
-        ]
+        # A restore reads the folder tree twice, one folder at a time: uncached, each read is its own S3 request.
+        # 64 connections gave intermittent S3 transfer tails; restic's default of 5 is slow far from the storage.
+        restore = self._operation.action is StorageAction.RESTORE
+        options = ["-o", f"s3.connections={RESTIC_RESTORE_CONNECTIONS}"] if restore else ["--no-cache"]
+        return [self._restic_binary, *options, *arguments]
 
     def _workspace_path(self) -> str:
         return str(self._workspace.path)
@@ -1080,6 +1081,7 @@ class ResticStorageRunner:
                 "AWS_SECRET_ACCESS_KEY": repository.secret_access_key,
                 "AWS_DEFAULT_REGION": repository.region,
                 "RESTIC_REPOSITORY": repository.url_for_pod(self._operation.repository_pod_id),
+                "RESTIC_CACHE_DIR": RESTIC_CACHE_DIR,
             }
         )
         if repository.password:
