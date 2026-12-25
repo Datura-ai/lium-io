@@ -63,5 +63,7 @@ def test_a_rental_joins_the_isolated_network(docker_service, is_sysbox) -> None:
     # what the pod needs from docker0 it keeps on the new bridge: its published ports and NET_ADMIN
     assert [(port.container_port, port.host_port) for port in run_spec.ports] == [(22, 30022)]
     assert "NET_ADMIN" in run_spec.cap_add
+    # NUMA memory policy calls: sysbox pods only, on runc SYS_NICE would be a capability on the host
+    assert ("SYS_NICE" in run_spec.cap_add) is is_sysbox
 
 
