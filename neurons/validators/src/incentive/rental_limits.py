@@ -253,8 +253,9 @@ def _log_insufficient_ram_unmeasured(result: JobResult, cause: str) -> None:
 
 def kernel_below_minimum(policy: ScoringPolicy, result: JobResult) -> str | None:
     # The node's kernel release when it is older than MIN_IDLE_PAY_KERNEL; None when it is new enough or not reported
-    # (fail open). The free part of a partly rented node is exempt: its host cannot reboot under the rental.
-    if not policy.enforce_min_kernel or result.is_split_remainder:
+    # (fail open). The free part of a partly rented node is exempt: its host cannot reboot under the rental. An
+    # attested CVM is exempt: it reports the kernel of the guest image, which the provider cannot change.
+    if not policy.enforce_min_kernel or result.is_split_remainder or result.attestation_digest is not None:
         return None
     kernel = str((result.spec or {}).get("kernel") or "")
     # the node reports this text: at most 4 digits, so int() cannot raise on a huge number and stop the cycle

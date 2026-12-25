@@ -18,8 +18,10 @@ def gate_on(monkeypatch):
     monkeypatch.setattr(settings, "OLD_KERNEL_IDLE_PAY_GATE_ENABLED", True)
 
 
-def test_the_gate_is_off_by_default():
-    assert type(settings).model_fields["OLD_KERNEL_IDLE_PAY_GATE_ENABLED"].default is False
+def test_the_gate_is_off_by_default(monkeypatch):
+    default = type(settings).model_fields["OLD_KERNEL_IDLE_PAY_GATE_ENABLED"].default
+    assert default is False
+    monkeypatch.setattr(settings, "OLD_KERNEL_IDLE_PAY_GATE_ENABLED", default)
 
     result = _score("6.8.0-149-generic")
 
@@ -53,6 +55,14 @@ def test_a_rented_node_is_not_touched(gate_on):
 def test_the_free_part_of_a_partly_rented_node_is_exempt(gate_on):
     # its host cannot reboot while the rental runs
     assert "kernel_below_minimum" not in _codes(_score("6.8.0-149-generic", is_split_remainder=True))
+
+
+def test_an_attested_cvm_is_exempt(gate_on):
+    # it reports the kernel of the guest image, which the provider cannot change
+    result = _score("6.9.0-dstack", attestation_digest="sha256:quote")
+
+    assert result.eligible_for_rental_share is True
+    assert _codes(result) == []
 
 
 def test_a_cycle_saved_before_the_rule_replays_without_it(gate_on):
