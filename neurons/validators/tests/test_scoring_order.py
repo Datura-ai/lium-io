@@ -96,7 +96,7 @@ async def test_price_cache_can_expire_while_preparing_rental_cost(
         order.append("tao")
         return 500.0
 
-    async def read_alpha():
+    async def read_alpha(redis_service):
         order.append("alpha")
         return 0.5
 

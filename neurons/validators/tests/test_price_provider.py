@@ -21,6 +21,7 @@ from core.config import settings
 from core.config import Settings as SettingsCls
 from incentive.price_provider import (
     LAST_GOOD_TAO_PRICE_KEY,
+    LAST_GOOD_ALPHA_RATE_KEY,
     PriceProvider,
 )
 
@@ -194,6 +195,28 @@ async def test_a_fetched_price_is_saved_in_redis_as_the_last_good_price(price_pr
 # ============================================================================
 # ALPHA RATE PROVIDER TESTS
 # ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_validator_with_no_chain_uses_the_last_good_alpha_rate_saved_in_redis(price_provider):
+    redis = _FakeRedis()
+    with patch.object(price_provider, "_get_alpha_rate", AsyncMock(return_value=0.012)):
+        await price_provider.get_alpha_rate(redis)
+    price_provider.clear_cache()  # what a restart does to the in-memory values
+
+    with patch.object(price_provider, "_get_alpha_rate", AsyncMock(side_effect=TimeoutError("handshake"))):
+        assert await price_provider.get_alpha_rate(redis) == 0.012
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [None, "not a number"])
+async def test_with_no_chain_and_no_usable_saved_rate_there_is_no_alpha_rate(price_provider, saved):
+    redis = _FakeRedis()
+    if saved:
+        redis.values[LAST_GOOD_ALPHA_RATE_KEY] = saved
+
+    with patch.object(price_provider, "_get_alpha_rate", AsyncMock(side_effect=TimeoutError("handshake"))):
+        assert await price_provider.get_alpha_rate(redis) is None
 
 
 # ============================================================================
