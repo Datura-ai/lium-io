@@ -1098,17 +1098,17 @@ def _seconds_beyond(ctx: Context, check) -> float:
         MATRIX_VERIFY_TIMEOUT_SECONDS,
     )
 
-    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS, VerifyXCheck  # these import this module
+    from .verifyx import MIN_RUN_SECONDS, SCORING_MARGIN_SECONDS, VerifyXCheck  # these import this module
 
     if isinstance(check, VerifyXCheck):
-        needed = MIN_COLD_RETRY_SECONDS
+        needed = MIN_RUN_SECONDS
     else:
         cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
         waves = -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
         all_cards = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS * waves + MATMUL_KILL_TIMEOUT_SECONDS
         # CapabilityCheck then runs the single-card matmul too, killed when it times out
         needed = all_cards + MATRIX_VERIFY_TIMEOUT_SECONDS + MATMUL_KILL_TIMEOUT_SECONDS
-    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - needed
+    return task_seconds_left(ctx) - SCORING_MARGIN_SECONDS - needed
 
 
 async def _probe_container_removed(ctx: Context, first) -> bool:

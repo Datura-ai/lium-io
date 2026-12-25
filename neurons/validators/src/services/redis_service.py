@@ -36,8 +36,8 @@ PENDING_PODS_PREFIX = "pending_pods_prefix"
 # the probe's create, cleared only once the container is gone; no TTL and kept across a restart (unlike
 # PENDING_PODS_PREFIX), so the stale sweep can remove a probe container a killed teardown left behind
 RENTAL_PROBE_PODS_PREFIX = "rental_probe_pods:"
-# epoch seconds of the node's latest create (add_pending_pod); outlives VERIFYX_COMMAND_TIMEOUT_SECONDS (600) so a
-# VerifyX cold retry sees a create whose pending-pod marker came and went between two of its reads
+# epoch seconds of the node's latest create (add_pending_pod), so a check sees a create whose pending-pod marker
+# came and went between two of its reads
 CREATE_STARTED_AT_PREFIX = "create_started_at"
 CREATE_STARTED_AT_TTL_SECONDS = 900
 # set on the pending-pod entry of a renter's create (not a filler's, a probe's or a GPU operation's)

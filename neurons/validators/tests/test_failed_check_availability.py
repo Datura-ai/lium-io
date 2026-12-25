@@ -45,6 +45,7 @@ HIDES_AT_ONCE = [
     ("executor.validate.rental_probe", "NVIDIA_DRIVER_BELOW_MINIMUM"),
     ("executor.validate.login_user", "LOGIN_USER_NOT_ROOT"),
     ("executor.validate.image_version", "EXECUTOR_IMAGE_UNOFFICIAL"),
+    ("executor.validate.reclaimable_secure", "RECLAIMABLE_SECURE_REJECTED"),
 ]
 
 
