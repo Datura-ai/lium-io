@@ -10,7 +10,7 @@ from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from .gpu_fault_probe import GpuFaultProbeCheck
 from .post_rental_gpu_recheck import GPU_LOSS_LOAD_SECONDS, load_that_fits
-from .verifyx import RENTAL_STATE_TIMEOUT_SECONDS, _not_idle_now
+from .rented_mid_cycle import renter_pod_created_since_cycle_start
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +37,9 @@ class GpuLossLoadCheck:
         seconds = load_that_fits(ctx, GPU_LOSS_LOAD_SECONDS)
         if not seconds:
             return {"skipped": "no time left"}
-        busy, _ = await _not_idle_now(ctx, RENTAL_STATE_TIMEOUT_SECONDS)
-        if busy is not None:
-            return {"skipped": busy}
+        # the recheck before it passes no node rented at cycle start, so only a create since then counts
+        if await renter_pod_created_since_cycle_start(ctx, unread="unknown"):
+            return {"skipped": "rented"}
         try:
             probe = await GpuFaultProbeCheck(is_post_rental_recheck=True, heat_seconds=seconds).run(ctx)
         except Exception as exc:  # noqa: BLE001 — only a measurement: the cycle's verdict stands

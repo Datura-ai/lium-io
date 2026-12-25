@@ -1052,6 +1052,7 @@ def test_the_host_holder_scan_exits_3_when_a_live_holders_cgroup_cannot_be_read(
 def test_the_host_holder_scan_exits_3_when_an_open_file_cannot_be_read(tmp_path):
     done = _run_holder_units_scan(tmp_path, {4242: (f"0::/system.slice/{AGENT}", "195:0"), 4250: ("0::/", "denied")})
     assert done.returncode == 3
+    assert "Permission denied" in done.stderr  # the validator logs why nothing was reset
 
 
 def test_the_host_holder_scan_names_a_holder_in_a_user_session(tmp_path):
@@ -2184,18 +2185,20 @@ def _run_holder_scan(tmp_path, holders: dict[int, str], minors: dict[str, int], 
     command = command.replace("/proc/$k/comm", f"{root}/$k/comm").replace("/proc/$p/fdinfo", f"{root}/$p/fdinfo")
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, env=env)
     assert done.returncode == 0, done.stderr
+    print(done.stderr)
     return done.stdout.splitlines()
 
 
-def test_a_find_error_other_than_an_exited_process_leaves_the_gpu_unread(tmp_path):
+def test_a_find_error_other_than_an_exited_process_leaves_the_gpu_unread(tmp_path, capsys):
     # Arrange: find lists Xorg, then fails on a /proc entry it could not read
     find = """printf 'c3 3 21b6 %s\\n' "$ROOT/1500/fd/5"; echo "find: '/proc/9/fd': Permission denied" >&2; exit 1"""
 
     # Act
     lines = _run_holder_scan(tmp_path, {1500: "195:3"}, {"0000:1b:00.0": 3}, find=find)
 
-    # Assert: the holder is named, and the GPU has no "gpu" line, so the reset is refused as unread
+    # Assert: the holder is named, and the GPU has no "gpu" line, so the reset is refused as unread; stderr says why
     assert lines == ["1500 proc1500"]
+    assert capsys.readouterr().out.split("\n")[:2] == ["find exit 1", "find: '/proc/9/fd': Permission denied"]
 
 
 def test_a_find_killed_without_a_message_leaves_the_gpu_unread(tmp_path):
@@ -2257,14 +2260,17 @@ def test_the_holder_scan_never_names_its_own_session(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_gpu_whose_holders_could_not_be_read_is_refused_before_the_pod_stops():
+async def test_a_gpu_whose_holders_could_not_be_read_is_refused_before_the_pod_stops(caplog):
     # Arrange: the scan answered for GPU 1b (U[0]) only
-    host = FakeHost(holder_scan=make_command_result(True, f"gpu {BUS[0][-12:].lower()}\n"))
+    scan = make_command_result(True, f"gpu {BUS[0][-12:].lower()}\n")
+    scan.stderr = "find exit 1\nstat: cannot statx '/proc/9/fd/5': Permission denied\n"
+    host = FakeHost(holder_scan=scan)
 
     # Act
     report, start = await _reset(host)
 
     # Assert
+    assert "/proc/9/fd/5': Permission denied" in caplog.text  # the log says why
     assert not report.ok and report.error_code == GpuResetErrorCode.ResetNotSupported
     assert "could not read which host processes hold GPU 0" in report.detail and "pod was not stopped" in report.detail
     _no_change(host, start)

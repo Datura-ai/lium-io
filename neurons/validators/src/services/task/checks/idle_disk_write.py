@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import replace
@@ -8,6 +9,7 @@ from typing import NamedTuple
 from core.config import settings
 from core.utils import _m, get_extra_info
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from services.redis_service import create_started_at_key
 
 from ..availability import ReachSource, ReachTarget
 from ..messages import IdleDiskWriteMessages as Msg
@@ -23,7 +25,6 @@ from .rented_throughput import (
     phase_offset_seconds,
 )
 from .task_time import task_seconds_left
-from .verifyx import RENTAL_STATE_TIMEOUT_SECONDS, _not_idle_now
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,8 @@ SNAPSHOT_TIMEOUT_SECONDS = 30
 WRITE_TIMEOUT_SECONDS = 2 * DISK_TIMEOUT_SECONDS + 30
 # the backend's rented re-read: one un-retried read with a 30 s timeout
 _RENTED_REREAD_TIMEOUT_SECONDS = 30
+# cap on the Redis re-read before the sustained write
+_RENT_MARKS_TIMEOUT_SECONDS = 30
 # Redis, scoring and the result save after this check
 _AFTER_CHECK_SLACK_SECONDS = 60
 _RESERVE_SECONDS = (
@@ -91,6 +94,25 @@ class DiskReading(NamedTuple):
     measured_at: float  # epoch seconds
     slow_in_a_row: int
     slow_past_cache: bool = False  # the long write was the slow one: only a long write that passes ends the count
+
+
+async def _rented_since(ctx: Context, since: float) -> bool:
+    """A customer pod in the rental data, a rental being created, or a create stamped after `since` (epoch s), so one
+    that came and went is seen too. A rental state that cannot be read counts as rented."""
+    redis, uuid = ctx.services.redis, str(ctx.executor.uuid)
+    if ctx.state.rented_data is None:
+        return True
+    rented = ctx.state.rented_data.executors.get(uuid)
+    if rented is not None and rented.pods:
+        return True
+    try:
+        async with asyncio.timeout(_RENT_MARKS_TIMEOUT_SECONDS):
+            if await redis.renting_in_progress(ctx.miner_hotkey, uuid):
+                return True
+            started = await redis.get(create_started_at_key(ctx.miner_hotkey, uuid))
+        return started is not None and float(started) > since
+    except Exception:  # noqa: BLE001 — unknown (incl. too slow) counts as rented
+        return True
 
 
 class IdleDiskWriteCheck:
@@ -195,14 +217,9 @@ class IdleDiskWriteCheck:
         """MB/s past the drive's own cache (over the whole write when it ended too fast for a second half); None when
         not measured."""
         # a container of its own, after the short reading is stored: a disk that stalls here cannot lose that reading
-        if ctx.state.verifyx_cold_retry is not None:
-            # the retry decides whether the node passes, so the task's last minutes belong to it
-            return None
         if task_seconds_left(ctx) < _SUSTAINED_RESERVE_SECONDS:
             return None
-        # also sees a rent that was created and finished its create during the short write
-        busy, _ = await _not_idle_now(ctx, RENTAL_STATE_TIMEOUT_SECONDS, backend=False, created_since=idle_since)
-        if busy is not None:
+        if await _rented_since(ctx, idle_since):
             return None
         result = await ctx.runner.run(
             download_speed_command(bool(ctx.state.sysbox_runtime), _SUSTAINED_SCRIPT),

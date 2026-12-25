@@ -275,6 +275,7 @@ def test_a_node_the_miner_did_not_hear_from_keeps_the_could_not_reach_event(flag
 
     assert result.validation_event.event == "Miner could not reach this node to install the validator's key"
     assert "node_answer" not in result.validation_event.what_we_saw
+    assert all(step in result.validation_event.remediation for step in ("docker ps", "EXTERNAL_PORT", "curl -i"))
 
 
 SECOND = "5d1c4a3e-7b20-4a8f-9c11-2f6e0d9b7a41"
@@ -295,6 +296,7 @@ def test_a_miner_whose_nodes_all_refused_the_key_reports_each_refusal(flag_on):
     assert all(r.score == 0 for r in results)
     assert by_uuid[UNREACHABLE].validation_event.what_we_saw["node_answer"] == "HTTP 401: Stale upload nonce"
     assert by_uuid[SECOND].validation_event.what_we_saw["node_answer"] == "HTTP 500: boom"
+    assert "The executor answered: HTTP 500: boom." in by_uuid[SECOND].validation_event.remediation
 
 
 @pytest.mark.asyncio

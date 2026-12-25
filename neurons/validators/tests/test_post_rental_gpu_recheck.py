@@ -12,6 +12,7 @@ from neurons.validators.src.services.matrix_validation_service import (
     AllCardsProbe,
     ValidationResult,
 )
+from neurons.validators.src.services.redis_service import PENDING_RENTER_CREATE
 from neurons.validators.src.services.task.checks import (
     CapabilityCheck,
     GpuFaultProbeCheck,
@@ -600,7 +601,7 @@ async def test_a_node_back_from_a_gpu_loss_lists_only_after_the_whole_load(conte
     services.redis.store[KEY] = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
     state = build_state(specs={"gpu": {"count": 2}})
     loads, results = [], []
-    with patch.object(module, "task_seconds_left", return_value=755.0):  # room for 500 s of load
+    with patch.object(module, "task_seconds_left", return_value=765.0):  # room for 500 s of load
         while KEY in services.redis.store:
             ctx = context_factory(services=services, config=build_context_config(), state=state, runner=runner)
             results.append(await PostRentalGpuRecheckCheck().run(ctx))
@@ -629,7 +630,7 @@ async def test_with_the_load_not_enforced_the_node_lists_at_once_and_the_load_is
     runner = Runner()
     ctx = _idle_ctx(context_factory, runner, FakeValidation(_all_cards("", "")), marker=LOSS_MARKER)
 
-    with patch.object(module, "task_seconds_left", return_value=755.0):  # room for 500 s of load
+    with patch.object(module, "task_seconds_left", return_value=765.0):  # room for 500 s of load
         result = await PostRentalGpuRecheckCheck().run(ctx)
         assert result.passed and result.event.reason_code == Msg.PASSED.reason and not result.extra_events
         assert KEY not in ctx.services.redis.store
@@ -637,8 +638,7 @@ async def test_with_the_load_not_enforced_the_node_lists_at_once_and_the_load_is
         assert ["--heat-seconds" in call["cmd"] for call in runner.calls] == [False]
 
         ctx = ctx.model_copy(update=result.updates)
-        ctx.services.backend.get_rented_executors_now.return_value = RentedExecutorsResponse(executors={})
-        ctx.services.redis.renting_in_progress = AsyncMock(return_value=False)
+        ctx.services.redis.get_pending_pods = AsyncMock(return_value=[])
         measured = await GpuLossLoadCheck().run(ctx)
 
     assert "--heat-seconds 500" in runner.calls[-1]["cmd"] and measured.passed
@@ -649,9 +649,9 @@ async def test_with_the_load_not_enforced_the_node_lists_at_once_and_the_load_is
 @pytest.mark.parametrize(
     ("due", "left", "renting", "skipped"),
     [
-        (False, 755.0, False, "not due"),
+        (False, 765.0, False, "not due"),
         (True, 200.0, False, "no time left"),
-        (True, 755.0, True, "rental_create_in_progress"),
+        (True, 765.0, True, "rented"),
     ],
 )
 async def test_the_logged_load_stays_off_a_node_that_is_not_due_late_or_being_rented(
@@ -660,7 +660,8 @@ async def test_the_logged_load_stays_off_a_node_that_is_not_due_late_or_being_re
     runner = FakeRunner(_loaded())
     ctx = _idle_ctx(context_factory, runner, None, marker=None)
     ctx = ctx.model_copy(update={"state": replace(ctx.state, gpu_loss_load_due=due)})
-    ctx.services.redis.renting_in_progress = AsyncMock(return_value=renting)
+    pending = [{"pod_id": "pod-1", PENDING_RENTER_CREATE: True}] if renting else []
+    ctx.services.redis.get_pending_pods = AsyncMock(return_value=pending)
 
     with patch.object(module, "task_seconds_left", return_value=left):
         result = await GpuLossLoadCheck().run(ctx)
@@ -672,8 +673,8 @@ async def test_the_logged_load_stays_off_a_node_that_is_not_due_late_or_being_re
 @pytest.mark.parametrize(
     ("stdout", "left", "load_test", "kept"),
     [
-        (_loaded("fault"), 755.0, Msg.FAILED.reason, 0),  # a card fell out: the load starts again
-        (_loaded(heat_error="no JIT"), 755.0, "passed 10 of 30 minutes; the load did not start: no JIT", 600),
+        (_loaded("fault"), 765.0, Msg.FAILED.reason, 0),  # a card fell out: the load starts again
+        (_loaded(heat_error="no JIT"), 765.0, "passed 10 of 30 minutes; the load did not start: no JIT", 600),
         (_loaded(), 200.0, "passed 10 of 30 minutes", 600),  # no room in this cycle
     ],
 )
@@ -697,7 +698,7 @@ async def test_the_load_sum_counts_only_for_the_cards_it_ran_on(context_factory,
     ctx = _idle_ctx(context_factory, FakeRunner(_loaded()), FakeValidation(_all_cards("", "")), marker=marker)
     ctx = ctx.model_copy(update={"state": replace(ctx.state, gpu_uuids=cards_now)})
 
-    with patch.object(module, "task_seconds_left", return_value=755.0):  # room for 500 s of load
+    with patch.object(module, "task_seconds_left", return_value=765.0):  # room for 500 s of load
         await PostRentalGpuRecheckCheck().run(ctx)
 
     stored = json.loads(ctx.services.redis.store[KEY])

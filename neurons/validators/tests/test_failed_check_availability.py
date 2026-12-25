@@ -45,6 +45,7 @@ HIDES_AT_ONCE = [
     ("executor.validate.rental_probe", "NVIDIA_DRIVER_BELOW_MINIMUM"),
     ("executor.validate.login_user", "LOGIN_USER_NOT_ROOT"),
     ("executor.validate.image_version", "EXECUTOR_IMAGE_UNOFFICIAL"),
+    ("executor.validate.reclaimable_secure", "RECLAIMABLE_SECURE_REJECTED"),
 ]
 
 
@@ -62,6 +63,14 @@ def test_an_allowlisted_failure_hides_the_node(check_id, reason) -> None:
     assert errors[0]["reach_source"] == "validator"
     assert errors[0]["reach_target"] == "node"
     assert errors[0]["what_we_saw"] == {"failed_check": check_id, "failed_reason": reason}
+
+
+def test_the_entry_carries_the_failed_checks_own_fix() -> None:
+    event = build_msg(event="x", reason="LOGIN_USER_NOT_ROOT", severity="error", impact="x", remediation="Do this.")
+
+    [error] = _errors_the_service_sends(False, [event])
+
+    assert error["remediation"] == "Do this. The node is listed again on the first check that passes."
 
 
 @pytest.mark.parametrize(

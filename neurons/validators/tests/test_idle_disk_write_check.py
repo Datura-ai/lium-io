@@ -6,7 +6,6 @@ import asyncio
 import os
 import subprocess
 from contextlib import contextmanager
-from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -428,14 +427,6 @@ async def test_a_sustained_write_that_fails_keeps_the_short_reading():
         res = await IdleDiskWriteCheck().run(ctx)
     assert res.passed and res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(400, rel=0.01)
     assert float(redis.store[KEY]) == clock.now
-
-
-async def test_the_sustained_write_leaves_the_task_time_to_a_pending_cold_retry():
-    with flags() as clock:
-        ctx, runner, _ = make_ctx(clock, IDLE, write(400), SUSTAINED, rented_data=NO_RENTS)
-        ctx = ctx.model_copy(update={"state": replace(ctx.state, verifyx_cold_retry=object())})
-        await IdleDiskWriteCheck().run(ctx)
-    assert writes(runner) == 1 and sustained_writes(runner) == 0
 
 
 async def test_no_sustained_write_once_a_rent_started_during_the_short_one():

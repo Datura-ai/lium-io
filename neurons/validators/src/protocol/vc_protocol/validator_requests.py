@@ -28,6 +28,7 @@ class RequestType(enum.Enum):
     EstimateResponse = "EstimateResponse"
     PodStatesReport = "PodStatesReport"
     ResumedCreatesReport = "ResumedCreatesReport"
+    CreateDriverHeartbeat = "CreateDriverHeartbeat"
 
 
 class BaseValidatorRequest(BaseRequest, DeliveryStamps):
@@ -47,6 +48,8 @@ class AuthenticateRequest(BaseValidatorRequest):
     message_type: RequestType = RequestType.AuthenticateRequest
     payload: AuthenticationPayload
     signature: str
+    # the backend sends ContainerCreateRequest.keep_container_layer only to a validator that says this
+    keeps_container_layer: bool = True
 
     def blob_for_signing(self):
         return self.payload.blob_for_signing()
@@ -177,6 +180,16 @@ class ResumedCreatesReport(BaseValidatorRequest):
 
     message_type: RequestType = RequestType.ResumedCreatesReport
     pod_ids: list[str] = pydantic.Field(default_factory=list)
+
+
+class CreateDriverHeartbeat(BaseValidatorRequest):
+    """Sent every command heartbeat while this connector still drives the create `command_id` for `pod_id`, the
+    hand-back drain included, so the backend holds a restart sweep's resend of it until the beats stop. No sender
+    yet: this release only adds the wire type."""
+
+    message_type: RequestType = RequestType.CreateDriverHeartbeat
+    pod_id: str
+    command_id: str
 
 
 class ExecutorSpecRequest(BaseValidatorRequest):
