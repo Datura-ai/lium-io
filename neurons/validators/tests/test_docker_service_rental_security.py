@@ -1512,6 +1512,7 @@ async def test_remove_ssh_key_writes_public_keys_as_stdin_data(
     assert spec.container_name == HOSTILE_CONTAINER_NAME
     assert HOSTILE_PUBLIC_KEY not in " ".join(spec.argv)
     assert spec.stdin == f"{HOSTILE_PUBLIC_KEY}\n"
+    assert docker_service._prepare_known_hosts_policy.await_args.kwargs["teardown"] is True
 
 
 @pytest.mark.asyncio

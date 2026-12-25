@@ -748,12 +748,16 @@ async def test_g5_the_host_key_is_kept_from_a_full_verification_only(service, mo
     kept = await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor")
     assert kept == " ".join(HOST_KEY.split()[:2])
 
+    # Act / Assert — another key needs the full verification also on a teardown: once passed, that key is kept, and a
+    # later teardown without a quote goes ahead on it
     other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
     await service.prepare_host_policy(_make_executor(ssh_host_key=other), teardown=True, check_registered_key=False)
-    assert await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") == kept
+    assert await service.redis_service.hget(TDX_ATTESTED_HOST_KEYS, "test-executor") == " ".join(other.split()[:2])
+    quote_less = _make_executor(ssh_host_key=other, tdx_quote=None)
+    assert (await service.prepare_host_policy(quote_less, teardown=True, check_registered_key=False)).known_hosts
 
 
-async def test_g5_a_teardown_skips_the_tcb_status_only_on_the_kept_host_key(service, monkeypatch):
+async def test_g5_a_teardown_skips_the_tcb_status_on_the_kept_host_key_or_when_none_is_kept(service, monkeypatch):
     # Arrange — a quote that verifies, with a TCB status that is not allowed
     async def fake_tdx(executor_, nonce=None, enforce_tcb=True):
         if enforce_tcb:

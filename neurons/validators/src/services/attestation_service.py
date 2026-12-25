@@ -607,14 +607,14 @@ class AttestationService:
 
         return attestation_digest, tee_type
 
-    async def _record_attested_executor(self, executor: ExecutorSSHInfo, teardown: bool = False) -> None:
+    async def _record_attested_executor(self, executor: ExecutorSSHInfo, tcb_enforced: bool = True) -> None:
         """Ratchet: remember that this executor is a CVM (minimal-G5), and the host keys it was attested with.
-        A teardown accepts any TCB status, so it leaves the kept host keys as they are."""
+        A verification that accepted any TCB status leaves the kept host keys as they are."""
         if self.redis_service is None:
             return
         try:
             await self.redis_service.sadd(TDX_ATTESTED_EXECUTOR_SET, str(executor.uuid))
-            if teardown:
+            if not tcb_enforced:
                 return
             await self.redis_service.hset(
                 TDX_ATTESTED_HOST_KEYS, str(executor.uuid), "\n".join(sorted(_host_key_bodies(executor.ssh_host_key)))
@@ -789,7 +789,7 @@ class AttestationService:
             # a teardown goes ahead on any TCB status, but only on the host key kept from a full verification
             enforce_tcb = not teardown or await self._reports_other_host_key(executor)
             attestation_digest, tee_type = await self._verify_tdx(executor, nonce=nonce, enforce_tcb=enforce_tcb)
-            await self._record_attested_executor(executor, teardown=teardown)
+            await self._record_attested_executor(executor, tcb_enforced=enforce_tcb)
 
             # only beside a verified TDX digest, so a GPU verdict never stands in for a missing one
             if attestation_digest is not None:
