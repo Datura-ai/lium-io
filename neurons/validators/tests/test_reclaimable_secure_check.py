@@ -35,6 +35,7 @@ def run(context_factory, monkeypatch):
         ctx = context_factory(services=services, state=build_state(specs=specs, rented_data=rented_data))
         return await ReclaimableSecureCheck().run(ctx)
 
+    go.redis = services.redis
     return go
 
 
@@ -75,7 +76,9 @@ async def test_no_other_answer_fails_a_node(run, purchase_type):
 async def test_no_answer_does_not_clear_an_earlier_one_and_a_real_answer_does(run, no_answer):
     assert (await run("spot", rented=True)).passed is True
 
+    run.redis.ttl.clear()
     assert (await run(no_answer)).passed is False  # the rental ended
+    assert run.redis.ttl == {}  # read, not renewed
 
     assert (await run("on-demand")).passed is True
     assert (await run(no_answer)).passed is True

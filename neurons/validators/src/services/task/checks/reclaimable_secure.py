@@ -15,7 +15,7 @@ from .rented_mid_cycle import POD_UNKNOWN, renter_pod_created_since_cycle_start
 logger = logging.getLogger(__name__)
 
 RECLAIMABLE_PURCHASE_TYPES = frozenset({"spot", "preemptible"})
-# renewed every cycle the node keeps such a type, so it ends with the node
+# counted from the last time the node itself reported such a type
 REMEMBERED_SECONDS = 30 * 24 * 3600
 
 
@@ -53,9 +53,7 @@ class ReclaimableSecureCheck:
         try:
             if reported == "unknown":
                 stored = await ctx.services.redis.get(key)
-                reported = stored.decode() if isinstance(stored, bytes) else stored
-                if reported is None:
-                    return None
+                return stored.decode() if isinstance(stored, bytes) else stored
             if reported in RECLAIMABLE_PURCHASE_TYPES:
                 await ctx.services.redis.set(key, reported, ex=REMEMBERED_SECONDS)
             else:
