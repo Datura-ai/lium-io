@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 # nodes land above them before enforcement withholds the first payout.
 PROVIDER_SIDE_CPU_CORES_LIMIT = 2.0
 PROVIDER_SIDE_DISK_LIMIT_KB = 100 * 1024 * 1024  # 100 GB outside docker
+# The CPU floor grows with the machine: a 240-thread server's own OS alone can hold 4 cores.
+# The count is the advertised one, which CpuTruthCheck holds to the kernel's.
+PROVIDER_SIDE_CPU_SHARE_LIMIT = 0.2
 
 # A probe is excused by its NAME, which anyone can copy, so the name tier is capped together at
 # the gate's own floor: names can never excuse enough load to hide a violation. The executor's
@@ -265,6 +268,7 @@ class ProviderSideLoad:
     second_look: SecondLook | None = field(default=None, kw_only=True)
     cpu_cores: float | None
     disk_kb: int | None
+    cpu_cores_limit: float
 
     @property
     def is_measured(self) -> bool:
@@ -276,7 +280,7 @@ class ProviderSideLoad:
 
     @property
     def is_cpu_above_limit(self) -> bool:
-        return (self.cpu_cores or 0.0) >= PROVIDER_SIDE_CPU_CORES_LIMIT
+        return (self.cpu_cores or 0.0) >= self.cpu_cores_limit
 
     @property
     def is_disk_above_limit(self) -> bool:
@@ -541,7 +545,10 @@ def compute_provider_side_load(
     except (TypeError, ValueError, AttributeError, OverflowError):
         pass
 
-    return ProviderSideLoad(cpu_cores=cpu_cores, disk_kb=disk_kb)
+    cpu_cores_limit = max(
+        PROVIDER_SIDE_CPU_CORES_LIMIT, PROVIDER_SIDE_CPU_SHARE_LIMIT * (core_count or 0)
+    )
+    return ProviderSideLoad(cpu_cores=cpu_cores, disk_kb=disk_kb, cpu_cores_limit=cpu_cores_limit)
 
 
 def lium_named_cores_outside_snapshot(
@@ -699,7 +706,7 @@ class ProviderSideLoadCheck:
                 if provider_side_load.disk_kb is not None
                 else None
             ),
-            "cpu_cores_limit": PROVIDER_SIDE_CPU_CORES_LIMIT,
+            "cpu_cores_limit": provider_side_load.cpu_cores_limit,
             "disk_gb_limit": PROVIDER_SIDE_DISK_LIMIT_KB // (1024 * 1024),
             "is_rented": is_rented,
             "lium_named_outside_snapshot_cores": lium_named_cores_outside_snapshot(
@@ -725,7 +732,7 @@ class ProviderSideLoadCheck:
         measured = compute_provider_side_load(
             ctx.state.specs or {}, core_count, lium_container_keys
         )
-        if (measured.cpu_cores or 0.0) < PROVIDER_SIDE_CPU_CORES_LIMIT:
+        if not measured.is_cpu_above_limit:
             return measured
         if lium_container_keys is not None:
             # the second look trusts only a fresh read of the helpers: a backup that started since
