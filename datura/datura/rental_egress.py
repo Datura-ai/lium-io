@@ -375,8 +375,18 @@ def new_connection_count_rule(bridge: str) -> str:
     return f"-i {bridge} -m conntrack --ctstate NEW ! --ctstatus CONFIRMED"
 
 
+def over_limit_count_rule(bridge: str) -> str:
+    """Counts the new outbound connections of ``bridge`` above 300 a second after a burst of 10,000, as ``-S`` prints it;
+    measurement only, nothing is dropped or slowed. The kernel forgets an idle bucket after 35 s, when it is full again."""
+    return (
+        f"{new_connection_count_rule(bridge)} -m hashlimit --hashlimit-above 300/sec --hashlimit-burst 10000 "
+        f"--hashlimit-name {bridge} --hashlimit-htable-expire 35000"
+    )
+
+
 def _count_rules(bridge: str) -> tuple[str, ...]:
-    return (*ssh_count_rules(bridge), new_connection_count_rule(bridge))
+    # the over-limit rule last: a liumd that does not know it reads the first NEW rule of a bridge
+    return (*ssh_count_rules(bridge), new_connection_count_rule(bridge), over_limit_count_rule(bridge))
 
 
 def ssh_count_step(bridges: list[str]) -> str:
