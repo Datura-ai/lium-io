@@ -167,7 +167,7 @@ def recreate(monkeypatch):
         client = svc.rental_docker_client_factory.client
         client.run_container = sdk.run_container
         client.image_default_command = AsyncMock(return_value=((), ("sleep", "infinity")))
-        client.image_volume_targets = AsyncMock(return_value=(IMAGE, image_volumes))
+        client.image_volume_targets = AsyncMock(side_effect=lambda image: (image, image_volumes))
         client.supports_volume_subpath = lambda: True
         for step in ("_reused_volume_is_capped", "_seed_fresh_workspace", "_make_image_volume_dirs"):
             monkeypatch.setattr(svc, step, AsyncMock(return_value=True))
