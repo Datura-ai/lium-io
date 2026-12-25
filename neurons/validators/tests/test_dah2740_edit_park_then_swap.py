@@ -223,6 +223,8 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
     assert [cmd for cmd in ssh.commands if cmd not in hung_check] == [
         # with the host reads, before anything else on the session and before any container starts
         host_memory_guard_script(),
+        # the Volume the old container has mounted: this restart names none, so it leaves the node afterwards
+        "/usr/bin/docker inspect --format '{{range .Mounts}}{{println .Driver .Name}}{{end}}' " + name,
         # the pre-run host probe (DAH-3257); no image-label section, the volume is not encrypted; before the park, so
         # a probe that stops the create leaves the current container as it was
         prerun_host_probe_command(

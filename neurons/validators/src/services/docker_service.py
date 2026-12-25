@@ -479,6 +479,9 @@ def _s3fs_plugin_is_current(reference: str, plugin_image: str) -> bool:
     return reference.removeprefix("docker.io/") == plugin_image
 
 
+_ATTACHED_VOLUME_READ_TIMEOUT_SECONDS = 10
+
+
 def _s3fs_plugin_alias(volume_name: str) -> str:
     """DAH-2512: one plugin instance per volume.
 
@@ -10802,6 +10805,28 @@ class DockerService:
             await ssh_client.run(f"/usr/bin/docker volume rm {volume_name}"),
         ]
 
+    async def _attached_s3fs_volume(
+        self, ssh_client: asyncssh.SSHClientConnection, container_name: str
+    ) -> str | None:
+        """The renter's Volume mounted in this container, by the plugin instance that serves it. Best effort."""
+        try:
+            listed = await _run_with_host_timeout(
+                ssh_client,
+                "/usr/bin/docker inspect --format '{{range .Mounts}}{{println .Driver .Name}}{{end}}' "
+                f"{shlex.quote(container_name)}",
+                _ATTACHED_VOLUME_READ_TIMEOUT_SECONDS,
+            )
+        except SshSessionMayStillBeTakenError:
+            raise  # the create stops here, before any host side effect, as after the host reads
+        except Exception as exc:  # noqa: BLE001 — a reboot never fails on an unread answer
+            logger.warning(_m("Attached volume not read", extra=get_extra_info({"error": str(exc)})))
+            return None
+        for line in (listed.stdout or "").splitlines():
+            driver, _, name = line.strip().partition(" ")
+            if name and driver.removesuffix(":latest") == _s3fs_plugin_alias(name):
+                return name
+        return None
+
     async def _remove_host_volumes_of_refused_create(
         self,
         ssh_client: asyncssh.SSHClientConnection,
@@ -13395,6 +13420,16 @@ class DockerService:
                 if local_volume:
                     start_lock_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
                     connections.push_async_callback(start_lock_ssh.aclose)
+                detached_volume: str | None = None  # read below, once the host reads have left the session
+
+                async def remove_detached_volume() -> None:
+                    # pushed before the swap below, so it runs once the swap removed the old container
+                    if detached_volume and edit_swap is not None and edit_swap.replacement_is_up:
+                        await self._remove_host_volumes_of_refused_create(
+                            ssh_client, default_extra, local_volume=None, external_volume_name=detached_volume
+                        )
+
+                connections.push_async_callback(remove_detached_volume)
                 swap_class = _EditSwap
                 if payload.keep_container_layer:
                     if not local_volume:
@@ -13428,6 +13463,10 @@ class DockerService:
                 except SshSessionMayStillBeTakenError:
                     current_step = host_read_step
                     raise
+                if local_volume and not external_volume_info:
+                    # an edit starts no early probe, so nothing else is on the session here
+                    current_step = "attached_volume_read"
+                    detached_volume = await self._attached_s3fs_volume(ssh_client, self.get_container_name(payload))
 
                 # DAH-2728: cheapest place to notice the delete — the image pull/build below is
                 # where a cancelled create spends its minutes, and nothing is on the host yet.
