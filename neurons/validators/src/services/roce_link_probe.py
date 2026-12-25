@@ -73,6 +73,8 @@ PROBE_TAIL_MARGIN_SECONDS = 30
 PROBE_MINIMUM_BUDGET_SECONDS = 20
 # What the link sweep leaves for `overlay_path_probe`, which runs after it and takes up to 35 s for a large miner.
 OVERLAY_PROBE_SECONDS = 40
+# What the early sweep leaves: the end-of-job sweep takes its minimum before the overlay probe runs.
+EARLY_SWEEP_RESERVE_SECONDS = OVERLAY_PROBE_SECONDS + PROBE_MINIMUM_BUDGET_SECONDS
 # How many pairs one sweep measures at once. A pair costs two SSH sessions and about 8 s, nearly all
 # of it connection and container start, so one pair at a time fits about 21 pairs in the budget.
 PROBE_CONCURRENT_PAIRS = 16
@@ -512,7 +514,7 @@ async def gather_with_early_sweep(
     few slow tasks still run.
 
     Waiting for every task let a few slow hosts of a large miner leave the end-of-job sweep a
-    fraction of its budget. So once only the sweep's full budget is left, the finished hosts are
+    fraction of its budget. So once only the sweep's full budget and its reserve are left, the finished hosts are
     measured; the other tasks keep running, and the end-of-job sweep takes only the pairs still
     unmeasured. Awaited in place: a cancel of the job stops the sweep and the tasks together.
     """
@@ -523,6 +525,7 @@ async def gather_with_early_sweep(
         - CYCLE_JOB_WAIT_SECONDS
         - PROBE_TAIL_MARGIN_SECONDS
         - PROBE_BUDGET_SECONDS
+        - EARLY_SWEEP_RESERVE_SECONDS
     )
     try:
         await asyncio.wait([gathered], timeout=max(0.0, sweep_at - time.monotonic()))
@@ -540,8 +543,7 @@ async def gather_with_early_sweep(
                 decrypted_private_key,
                 {**log_extra, "sweep": "early"},
                 job_started_at,
-                # the end-of-job sweep takes its minimum before the overlay probe runs
-                reserved_seconds=OVERLAY_PROBE_SECONDS + PROBE_MINIMUM_BUDGET_SECONDS,
+                reserved_seconds=EARLY_SWEEP_RESERVE_SECONDS,
             )
         return await gathered
     except BaseException:
