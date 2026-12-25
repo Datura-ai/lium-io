@@ -304,6 +304,10 @@ EXPRESS_LANE_VALIDATED_SET = "express_lane_validated_executors"
 EXPRESS_LANE_RECHECK_REQUESTS_SET = "express_lane:recheck_requests"
 # shortcut: one TTL for the whole set, refreshed per request; per-id expiry if requests pile up.
 EXPRESS_LANE_RECHECK_REQUESTS_TTL_SECONDS = 30 * 60
+# executor id -> its provider said in the portal that the GPUs now missing were taken out (gpu_fingerprint.cards_taken_out).
+# Outlives the two cycles the change takes: the reset for the new count, then the new anchor.
+GPUS_TAKEN_OUT_PREFIX = "gpu_set:taken_out"
+GPUS_TAKEN_OUT_TTL_SECONDS = 6 * 3600
 # DAH-6137: a node a check asked to recheck itself, so it asks once per window.
 EXPRESS_LANE_RECHECK_ONCE_PREFIX = "express_lane:recheck_once"
 # executor id -> how many times it was requested; a run ends only the request it started from (review 4510532999)

@@ -22,6 +22,7 @@ from neurons.validators.src.services.task.pipeline_factory import PipelineFactor
 from neurons.validators.src.services.task.result_handler import ResultHandler
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.redis_service import (
+    GPUS_TAKEN_OUT_PREFIX,
     VERIFIED_JOB_COUNT_KEY,
     RedisService,
     anchor_uuids,
@@ -30,7 +31,7 @@ from services.redis_service import (
     queue_record_write,
 )
 
-from tests.helpers import build_state, default_executor
+from tests.helpers import build_services, build_state, default_executor
 
 EXECUTOR = "11111111-1111-1111-1111-111111111111"
 
@@ -95,13 +96,16 @@ async def _cycle(
     model: str = "A100",
     attestation_fails: bool = False,
     ends_after_fingerprint: bool = False,
+    **context,
 ):
     """One validation cycle as the service runs it: record from Redis, the two GPU-set checks through the real
     Pipeline, the outcome persisted by the ResultHandler. `attestation_fails` adds a fatally failing attestation
     check where the production pipeline runs it relative to the two."""
     verified = await service.get_verified_job_info("hk", EXECUTOR)
     ctx = context_factory(
-        state=build_state(gpu_uuids=uuids, gpu_model_count=f"{model}:{len(uuids.split(','))}"), verified=verified
+        state=build_state(gpu_uuids=uuids, gpu_model_count=f"{model}:{len(uuids.split(','))}"),
+        verified=verified,
+        **context,
     )
     checks = [GpuFingerprintCheck(), SpecChangeCheck(), _IdentityChecksPass()]
     if attestation_fails:
@@ -244,6 +248,25 @@ async def test_cards_added_to_an_idle_node_are_reset_once_then_verified_under_th
         ok, _, record = await _cycle(service, handler, context_factory, uuids=grown)
         assert ok is True and record["uuids"] == grown and record["count"] == count
     assert service.publish.await_count == 1  # one reset for the whole change
+
+
+@pytest.mark.asyncio
+async def test_fewer_cards_verify_under_the_same_node_only_once_the_provider_said_so(context_factory):
+    service = _redis_service()
+    service.publish = AsyncMock()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    services = build_services(redis=service)
+    await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002,gpu-003", services=services)
+
+    for _ in range(2):  # a dropout: the anchor stays
+        ok, _, record = await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002", services=services)
+        assert ok is False and record["uuids"] == "gpu-001,gpu-002,gpu-003" and record["spec"].endswith(":3")
+
+    await service.set(f"{GPUS_TAKEN_OUT_PREFIX}:{default_executor().uuid}", "1", ex=60)
+    ok, _, record = await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002", services=services)
+    assert ok is False and record["spec"].endswith(":2")
+    ok, _, record = await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002", services=services)
+    assert ok is True and record["uuids"] == "gpu-001,gpu-002"
 
 
 @pytest.mark.asyncio

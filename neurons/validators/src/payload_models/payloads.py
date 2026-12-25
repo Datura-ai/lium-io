@@ -271,6 +271,8 @@ class RecheckExecutorRequest(BaseModel):
 
     message_type: Literal["RecheckExecutorRequest"]
     executor_id: str
+    # the provider says the missing GPUs were taken out: verify the idle node with the ones it has now
+    keep_current_gpus: bool = False
 
 
 class AwaitedGpuResets(BaseModel):

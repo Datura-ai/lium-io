@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 
+from redis.exceptions import RedisError
 from services.gpu_spec_table import H100_PCIE, H100_SXM, normalize_gpu_model
-from services.redis_service import GPU_ANCHOR_KEY
+from services.redis_service import GPU_ANCHOR_KEY, GPUS_TAKEN_OUT_PREFIX
 
 from ..messages import GpuFingerprintMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
@@ -29,6 +30,18 @@ def full_set_changed(anchor: list[str], current: list[str]) -> bool:
 def cards_added(anchor: list[str], current: list[str]) -> bool:
     """Every anchored card is still listed, with more cards beside them: the owner put GPUs into the same machine."""
     return bool(anchor) and set(anchor) < set(current)
+
+
+async def cards_taken_out(ctx: Context, anchor: list[str], current: list[str]) -> bool:
+    """An idle node lists only some of its anchored cards and its provider said in the portal that the rest were taken
+    out. Without that word a missing card is a dropout. A card put back later is an added one (`cards_added`)."""
+    if not current or not set(current) < set(anchor) or has_live_rental(ctx):
+        return False
+    try:
+        return await ctx.services.redis.get(f"{GPUS_TAKEN_OUT_PREFIX}:{ctx.executor.uuid}") in ("1", b"1")
+    except (RedisError, OSError):
+        logger.warning("Redis unavailable: missing GPUs judged as a dropout", exc_info=True, extra=ctx.default_extra)
+        return False
 
 
 # DAH-6546: the same GPU under two datacenter names, one explicit pair as the backend's GPU-set move treats it
@@ -83,6 +96,7 @@ class GpuFingerprintCheck:
 
     Cards added beside every anchored one (`cards_added`) on a node with no live rental take the same path, so the
     node keeps its ID: SpecChangeCheck resets it once for the new count, the next cycle anchors and verifies the set.
+    So do fewer cards once the provider said the missing ones were taken out (`cards_taken_out`).
 
     Any other difference (cards missing, or cards added under a live rental) is fatal with a verification reset and
     keeps the anchor: GPU_MISSING (DAH-3457) when only anchored cards are missing, GPU_UUID_CHANGED otherwise. The node passes again on the first cycle that shows the full set. This check runs
@@ -123,7 +137,11 @@ class GpuFingerprintCheck:
             )
         seen = {"duplicate_uuid": True} if duplicated else {}
 
-        if full_set_changed(anchor, current) or (cards_added(anchor, current) and not has_live_rental(ctx)):
+        if (
+            full_set_changed(anchor, current)
+            or (cards_added(anchor, current) and not has_live_rental(ctx))
+            or await cards_taken_out(ctx, anchor, current)
+        ):
             prev_spec = verified.get("spec") or ""
             current_spec = ctx.state.gpu_model_count or ""
             if prev_spec and current_spec and listed_model(prev_spec) != listed_model(current_spec):
