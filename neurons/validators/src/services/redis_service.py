@@ -583,6 +583,12 @@ def pass_mark(cards) -> str:
     return json.dumps({"at": time.time(), "cards": sorted({gpu_uuid_key(u) for u in cards})})
 
 
+def pass_mark_time(mark: str) -> float:
+    """When the pass was: a mark from before the cards were recorded is the plain timestamp."""
+    value = json.loads(mark)
+    return float(value["at"] if isinstance(value, dict) else value)
+
+
 def pass_covers(mark: str | None, card: str) -> bool:
     """Whether a holder's pass mark holds `card`. A plain timestamp (a mark from before the cards were recorded) holds
     every card until its TTL."""

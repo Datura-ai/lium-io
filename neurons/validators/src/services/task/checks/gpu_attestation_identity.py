@@ -44,6 +44,7 @@ from services.redis_service import (
     gpu_uuid_key,
     holder_executor,
     holder_still_held,
+    pass_mark_time,
     verified_record_version_key,
 )
 
@@ -363,6 +364,15 @@ async def new_cards_withheld(ctx: Context) -> str | None:
     return fault
 
 
+def _removed_from_lium(ctx: Context, holder: str, mark: str) -> bool:
+    """The backend's list of every node no longer has the holder's: its GPUs moved to another server hold up a rented
+    pod there until its pass mark runs out. A mark written after that list was read may be a node added since."""
+    listed = ctx.state.rented_data
+    if listed is None or not listed.executor_owner_hotkeys or listed.read_at is None:
+        return False
+    return holder_executor(holder) not in listed.executor_owner_hotkeys and pass_mark_time(mark) < listed.read_at
+
+
 def _pin(stored: dict, prefix: str, gpu_uuid: str) -> str | None:
     return next((v for v in (stored[k] for k in pin_spellings(prefix, gpu_uuid)) if v), None)
 
@@ -423,7 +433,7 @@ class GpuAttestationIdentityCheck:
     refusal is logged, the score is kept, and the anchor write still never moves the anchor onto that card. Its
     judgement for the checks before it (new_cards_withheld) keeps a held card from the backend in every mode, and
     those checks fail on it in every mode. A holder holds while its own pass
-    mark lasts (GPU_HOLDER_RELEASE_SECONDS). Pins are keyed by gpu_uuid_key (a pin from before under the listed
+    mark lasts (GPU_HOLDER_RELEASE_SECONDS) and its node is still on Lium. Pins are keyed by gpu_uuid_key (a pin from before under the listed
     spelling or under NVML's own is still read). Only this check's pass (with
     HardwareIdentityCheck's) lets ResultHandler save a re-anchor. Shadow observes a node's own cards; it never moves
     the anchor onto cards that fail these.
@@ -571,6 +581,10 @@ class GpuAttestationIdentityCheck:
                     attested_keys = [gpu_identity_attested_key(h) for h in others]
                     version_keys = [verified_record_version_key(h) for h in others]
                     marks = [_text(v) for v in await redis.mget(pass_keys + attested_keys + version_keys)]
+                    for i, holder in enumerate(others):
+                        if marks[i] and _removed_from_lium(ctx, holder, marks[i]):
+                            await redis.delete(pass_keys[i])
+                            marks[i] = None
                     # decided on too: a pass or record (by its version key, read before the record, so a write between
                     # the two changes it) changed before the commit re-runs the decision
                     stored.update(zip(pass_keys + attested_keys + version_keys, marks))

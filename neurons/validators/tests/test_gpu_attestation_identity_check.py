@@ -6,6 +6,7 @@ import dataclasses
 import datetime
 import json
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -1006,13 +1007,16 @@ def _node_b(ctx):
 
 
 async def _claim(
-    context_factory, ca, gpu_uuid, redis, *, reanchor=True, hotkey="miner-hotkey", enforce=False, card=None
+    context_factory, ca, gpu_uuid, redis, *, reanchor=True, hotkey="miner-hotkey", enforce=False, card=None,
+    listed=None,
 ):
     """Node B (executor-456, under `hotkey`) lists `gpu_uuid`: a re-anchor, or a first anchor (no anchor yet). With
     `card`, B attests that card under the UUID; else it attests nothing."""
     rows_for = (lambda n: [_row(gpu_uuid, card, n)]) if card else (lambda n: [_hw(gpu_uuid, serial="1650000000002")])
     ctx = _ctx(context_factory, ca, rows_for, gpus=(gpu_uuid,), redis=redis)
     ctx = ctx.model_copy(update={"executor": _node_b(ctx), "miner_hotkey": hotkey, "gpu_reanchor": reanchor})
+    if listed:
+        ctx = ctx.model_copy(update={"state": dataclasses.replace(ctx.state, rented_data=listed)})
     return await _run(ctx, ca, enforce=enforce)
 
 
@@ -1029,6 +1033,31 @@ async def test_a_reanchor_onto_a_gpu_another_nodes_anchor_holds_is_refused_but_i
     # a node copying the GPU never knocks out the node that holds it: its own cycles go on as before
     _, again = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", holder.services.redis, reanchor=False)
     assert again.passed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("nodes", "read_ago", "released"),
+    [
+        (["executor-456"], 0, True),
+        (["executor-456", "executor-123"], 0, False),
+        ([], 0, False),  # an older backend sends no list
+        (["executor-456"], 20 * 60, False),  # the holder passed after the list was read: it may be a new node
+    ],
+    ids=["removed", "still-listed", "no-list", "list-older-than-the-pass"],
+)
+async def test_a_node_removed_from_lium_holds_its_gpus_no_longer(context_factory, nodes, read_ago, released):
+    ca, redis = FakeCa(), build_services().redis
+    await _anchored(redis, NEW, passed_ago=10 * 60)
+    listed = RentedExecutorsResponse(
+        executors={}, executor_owner_hotkeys=dict.fromkeys(nodes, "miner-hotkey"), read_at=time.time() - read_ago
+    )
+
+    result = await _claim(context_factory, ca, NEW, redis, enforce=True, listed=listed)
+
+    assert _released(result) if released else _refused(result)
+    # the anchor write reads the same mark
+    assert ("gpu_identity:pass:miner-hotkey:executor-123" in redis.store) is not released
 
 
 @pytest.mark.asyncio
