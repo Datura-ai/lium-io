@@ -28,7 +28,7 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 from incentive.config import BASE_GPU_MAP
 
-from .checks.container_download_speed import SPECS_KEY, slow_download_mbps
+from .checks.container_download_speed import SPECS_KEYS, slow_download_mbps
 from .checks.rental_owner import rental_of_this_node
 from .checks.verifyx import hold_verifyx_ema, verifyx_ema_hold_reason
 from .event_report_fit import fit_event_report
@@ -303,9 +303,10 @@ class ResultHandler:
         specs = self._specs_with_verifyx_ema_hold(context, specs, validation_event)
         # DAH-7387: here, not in a check, so a cycle that any check ended still sends it (the backend keeps only the
         # latest specs)
-        specs[SPECS_KEY] = await slow_download_mbps(
-            self.redis_service, miner_info.miner_hotkey, executor_info.uuid
-        )
+        for direction, key in SPECS_KEYS.items():
+            specs[key] = await slow_download_mbps(
+                self.redis_service, miner_info.miner_hotkey, executor_info.uuid, direction
+            )
         # G1 — NVIDIA CC GPU attestation outcome. Only added when a verification
         # was actually performed (None → key omitted), mirroring gpu_metrics.
         # Rides executor.specs to the backend like tdx_attestation_passed.
