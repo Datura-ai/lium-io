@@ -22,10 +22,10 @@ logger = get_logger(__name__)
 
 LIUMD = "/usr/local/bin/liumd"
 REPORT_INTERVAL_SECONDS = 30
-MAX_BACKOFF_SECONDS = 600
+MAX_BACKOFF_SECONDS = 120
 REFUSED_STATUSES = (401, 404)
-# liumd bounds collection and the request at 5 s each
-SEND_TIMEOUT_SECONDS = 15
+# liumd retries for up to 25 s; the process must end before the next report is due
+SEND_TIMEOUT_SECONDS = 28
 
 
 def report_origin(api_url: str) -> str:
