@@ -127,7 +127,7 @@ async def reset_hung_pod_gpus(
     if not hung:
         return HungGpuResult()
     async with resetting() as reset_result_holder:
-        result = await _reset(runner, hung, latched, pod_gpu_uuids, settle_seconds)
+        result = await reset_gpus(runner, hung, latched, pod_gpu_uuids, settle_seconds)
         if reset_result_holder is not None:
             reset_result_holder.append(result)  # the caller acts on it while still holding its mark
     return result
@@ -141,14 +141,19 @@ async def _restore_left_stopped(runner: SSHCommandRunner) -> None:
         if listed.exit_code not in (0, 127):  # 127: no nsenter, so no unit can have run on this host
             logger.error("could not read which host services a GPU reset left stopped: %s", _tail(listed.stderr))
         elif (listed.stdout or "").strip() and not await _reset_unit_pending(runner):
-            await _restore_fabric_services(runner, [])  # logs what stays down; _reset refuses on it
+            await _restore_fabric_services(runner, [])  # logs what stays down; reset_gpus refuses on it
     except Exception as exc:
         logger.error("could not restore the host services an earlier GPU reset stopped: %s", exc)
 
 
-async def _reset(
-    runner: SSHCommandRunner, hung: list[str], latched: set[str], pod_gpu_uuids: list[str], settle_seconds: float
+async def reset_gpus(
+    runner: SSHCommandRunner,
+    hung: list[str],
+    latched: set[str],
+    pod_gpu_uuids: list[str],
+    settle_seconds: float = 2.0,
 ) -> HungGpuResult:
+    """Resets `hung` under the module's refusal rules. An idle node passes all its GPUs as `pod_gpu_uuids`."""
     if await _reset_unit_pending(runner):
         # as in reset_pod_gpus: an earlier reset that outlived its SSH timeout still holds the GPUs and the fabric
         detail = "the GPU reset is still running on the host"

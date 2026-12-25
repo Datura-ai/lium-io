@@ -9,7 +9,9 @@ from typing import Any
 
 import redis.exceptions
 
+from payload_models.payloads import ContainerWarningCode
 from services import executor_payload
+from services.hung_gpu_reset import reset_gpus
 from core.config import settings
 from core.utils import _m, get_extra_info
 
@@ -34,6 +36,9 @@ _FLAG_UUID = re.compile(r"^gpu \S+ \(([^()]+)\): ")
 # (RESET_RUNS_KEY_PREFIX), so a validator restart reports the same cards as a validator that kept running.
 RESET_REQUIRED_STREAK_LIMIT = 3
 RESET_RUNS_KEY_PREFIX = "gpu_reset_runs"
+# How often the validator tries the GPU reset itself on an idle node, one try a cycle; a card that still asks after
+# them is left to the provider
+IDLE_RESET_TRIES = 8
 # DAH-7421: the recovery actions NVIDIA's recovery guide documents as a reset or reboot the card's host must do, so a
 # rented card held on one is reported as gpu_reset_required. DRAIN_P2P is the GPU processes' own drain (the next read
 # names the action behind it); the codes the guide does not document are not counted.
@@ -42,6 +47,8 @@ _reset_required_streak: dict[tuple[str, str], dict[str, int]] = {}
 # per card, how many reads in a row naming it asked card recovery (asks_card_recovery): the run reset_required_uuids
 # reports, so a read naming the card with any other action starts it over
 _card_recovery_runs: dict[tuple[str, str], dict[str, int]] = {}
+# the tries of the reset run now open; a restarted validator starts over
+_idle_reset_tries: dict[tuple[str, str], int] = {}
 
 # DAH-5869: per executor, the kernel time of the last Xid line already judged, the host's boot id and one held Xid fault per
 # card: it closes only on proof it healed
@@ -400,6 +407,41 @@ def reset_unread_streaks(ctx: Context, report: dict[str, Any], card_recovery_onl
     return {card: n for card, n in before.items() if card in unread and card not in named and card in asked}
 
 
+async def _reset_idle_cards(
+    ctx: Context, report: dict[str, Any], failing: dict[str, list[Any]], streak: int
+) -> str | None:
+    """Resets the cards that keep an idle node hidden only because the driver asks GPU_RESET (a card a rental left
+    hung), so the node comes back without a host reboot by the provider. Returns what happened, None when not tried.
+    Not on the read that hides the node: only from the next one on can no new rental start during the reset. The
+    verdict stays this read's; the next read finds the card clean."""
+    key = (ctx.miner_hotkey, ctx.executor.uuid)
+    if (
+        settings.DRY_RUN
+        or not settings.GPU_MEMORY_HEALTH_ENFORCEMENT_ENABLED
+        or streak <= RESET_REQUIRED_STREAK_LIMIT
+        or _idle_reset_tries.get(key, 0) >= IDLE_RESET_TRIES
+        or "None" in failing
+        or not all(" NVML recovery action GPU_RESET required" in str(w) for ws in failing.values() for w in ws)
+        # without the backend's answer nobody knows whether a renter is on the node
+        or ctx.state.rented_data is None
+        or has_live_rental(ctx)
+    ):
+        return None
+    gpus = (report.get("nvml") or {}).get("gpus") or []
+    node_gpus = [g["uuid"] for g in gpus if isinstance(g, dict) and isinstance(g.get("uuid"), str)]
+    try:
+        if await ctx.services.redis.get_pending_pods(ctx.miner_hotkey, ctx.executor.uuid):
+            return None
+        _idle_reset_tries[key] = _idle_reset_tries.get(key, 0) + 1
+        result = await reset_gpus(ctx.runner, sorted(failing), set(), node_gpus)
+        if result.warning == ContainerWarningCode.HungGpuNotResetInUse:
+            _idle_reset_tries[key] -= 1  # nothing was touched: try again once the process is gone
+    except Exception as exc:  # noqa: BLE001 - the reset is an extra: the verdict stands without it
+        logger.warning(_m("Idle GPU reset failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return "failed"
+    return "done" if result.warning == ContainerWarningCode.HungGpuReset else f"not done: {result.detail}"
+
+
 class GpuMemoryHealthCheck:
     """Flag a card whose memory NVML reports broken (DAH-3110): uncorrected ECC errors since the
     driver loaded, a failed row remap, or a pending remap / required recovery action on a card with
@@ -454,6 +496,7 @@ class GpuMemoryHealthCheck:
             else:
                 _reset_required_streak.pop(key, None)
                 _card_recovery_runs.pop(key, None)
+                _idle_reset_tries.pop(key, None)
             # an executor with no run, before or after, writes nothing
             if had_runs or kept:
                 await _save_reset_runs(ctx)
@@ -463,6 +506,8 @@ class GpuMemoryHealthCheck:
             flags = _cap(report.get("flags")) if status == "flagged" else [w for card in failing for w in cards[card]]
             if status != "flagged":
                 what["reset_required_streak"] = streak
+                if tried := await _reset_idle_cards(ctx, report, {card: cards[card] for card in failing}, streak):
+                    what["validator_gpu_reset"] = tried
             what["flags"] = flags if isinstance(flags, list) else []
             if has_live_rental(ctx):
                 # DAH-4482: the node owes an every-card recheck on its next unrented cycle
