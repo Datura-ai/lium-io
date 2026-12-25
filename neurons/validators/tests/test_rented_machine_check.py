@@ -1628,6 +1628,27 @@ async def test_tenant_enforcement_takes_no_lock_for_a_running_pod_without_a_reco
     docker.forget_recovery_stop.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("connect_errno", "status", "reruns"), [(111, "RUNNING", 1), (None, "RUNNING", 0), (113, "RUNNING", 0), (111, "REBOOTING", 0)]
+)
+@pytest.mark.asyncio
+async def test_a_running_pod_whose_ssh_port_is_closed_gets_its_bootstrap_again(monkeypatch, connect_errno, status, reruns):
+    monkeypatch.setattr(
+        rented_machine_module, "tcp_connect_fault", AsyncMock(return_value=SimpleNamespace(errno=connect_errno))
+    )
+    ssh = AsyncMock()
+    ctx = SimpleNamespace(executor=SimpleNamespace(address="203.0.113.1"), ssh=ssh, default_extra={})
+    pod = RentedPod(pod_id="pod-1", container_name="pod_pod-1", ssh_port=2222, status=status)
+
+    await rented_machine_module._reopen_closed_ssh(ctx, pod, "pod_pod-1")
+
+    assert ssh.run.await_count == reruns
+    if reruns:
+        command = ssh.run.await_args.args[0]
+        assert command.startswith("/usr/bin/docker exec -d -u 0 pod_pod-1 sh -c ")
+        assert "exec sh /tmp/lium-ssh-bootstrap.sh" in command
+
+
 def _recovery_redis(lock, marks: dict[str, str]) -> Mock:
     return Mock(
         backend_create_inflight=AsyncMock(return_value=False),

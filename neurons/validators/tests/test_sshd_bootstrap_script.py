@@ -430,6 +430,15 @@ def test_vulkan_icd_only_registers_the_driver_and_leaves_sshd_alone(harness):
     assert "Started sshd watchdog" in result.stdout
 
 
+def test_a_stale_pidfile_naming_another_process_does_not_stop_the_watchdog(harness):
+    # /run outlives a container restart; the old number then belongs to something else (here: this test)
+    (harness.run_dir / "sshd-watchdog.pid").write_text(f"{os.getpid()}\n")
+
+    result = harness.run("--vulkan-icd-only")
+
+    assert "Started sshd watchdog" in result.stdout
+
+
 # DAH-6029: records the narrowed sources apt-get was pointed at (the temp dir is gone afterwards)
 APT_GET_CAPTURES_SOURCES = """#!/bin/sh
 for a in "$@"; do
