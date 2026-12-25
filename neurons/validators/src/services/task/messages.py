@@ -816,7 +816,7 @@ class SpecChangeMessages:
         severity="warning",
         category="env",
         impact="Verification reset; score set to 0",
-        remediation="Keep GPU configuration stable between checks. If you added GPUs, do nothing: the node is "
+        remediation="Keep GPU configuration stable between checks. If you added GPUs or took some out, wait: the node is "
         "verified with them in its next checks.",
     )
     SPEC_MODEL_CHANGED = MessageTemplate(
