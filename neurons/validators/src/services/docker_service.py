@@ -6594,7 +6594,8 @@ class DockerService:
             if result.exit_status != 0 or answer[:1] != ["empty"]:
                 return False
             made_at, booted_at, host_now = (datetime.fromtimestamp(int(seconds), timezone.utc) for seconds in answer[1:])
-            if made_at <= booted_at or self.backend_client is None:
+            # a date in the host's future: its clock went back since, and a kept volume can look new
+            if not booted_at < made_at <= host_now or self.backend_client is None:
                 return False
             # an unused volume is empty as well: new only if the pod is older than the boot the volume was made after
             rented = await self.backend_client.get_rented_executors_now()

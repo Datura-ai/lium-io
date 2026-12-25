@@ -461,6 +461,8 @@ BEFORE_BOOT, HOURS_BEFORE, HOURS_AFTER, AFTER_BOOT = (
         ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n"), None, True),
         ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT} {NOW}\n"), None, True),
         ("/workspace", _ssh_result(stdout=f"empty 0 {BOOT} {NOW}\n"), BEFORE_BOOT, True),
+        # the host's clock went back after the volume was made
+        ("/workspace", _ssh_result(stdout=f"empty {NOW} {BOOT - 7 * HOUR} {NOW - 7 * HOUR}\n"), BEFORE_BOOT, True),
         ("/workspace", _ssh_result(stdout="empty\n"), BEFORE_BOOT, True),
         ("/root", _ssh_result(exit_status=125, stderr="cannot pull"), BEFORE_BOOT, True),
     ],
