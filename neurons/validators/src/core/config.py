@@ -734,6 +734,9 @@ class Settings(BaseSettings):
         env="DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", default=False
     )
 
+    # DAH-8895: ReclaimableSecureCheck fails a free Secure node on a machine its cloud can take back. Off: logged only.
+    RECLAIMABLE_SECURE_ENFORCE_ENABLED: bool = Field(env="RECLAIMABLE_SECURE_ENFORCE_ENABLED", default=False)
+
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
     # once a day per node (skipped while the docker root disk already moves DISK_BUSY_MB_PER_S) and logs
     # IDLE_DISK_WRITE with a shadow verdict against DISK_MIN_MB_PER_S. Logged only; ENFORCE_ENABLED is read by nothing

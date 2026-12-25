@@ -84,6 +84,7 @@ from .checks import (
     PostRentalGpuRecheckCheck,
     ProviderMaintenanceCheck,
     ProviderSideLoadCheck,
+    ReclaimableSecureCheck,
     RegistryPullCheck,
     RentalEgressGuardCheck,
     RentalNetworkCheck,
@@ -416,6 +417,7 @@ class PipelineFactory:
                 GraceHostArchCheck(),
                 # pure-data hard floors on the scraped specs, before the rented short-circuit like the VRAM gate
                 SpecFloorCheck(),
+                ReclaimableSecureCheck(),
                 # DAH-2928: pure-data, non-fatal report on specs.disk_health from the scrape. A
                 # docker root that refuses writes cannot start a container; placed before the rented
                 # short-circuit so a rented host that has just lost its disk is reported too. The
@@ -644,6 +646,7 @@ class PipelineFactory:
                 GpuVramPrecheck(),
                 GraceHostArchCheck(),
                 SpecFloorCheck(),
+                ReclaimableSecureCheck(),
                 DiskHealthCheck(),
                 GpuMemoryHealthCheck(),
                 CpuTruthCheck(),
@@ -793,6 +796,7 @@ class PipelineFactory:
                 GpuVramPrecheck(),
                 GraceHostArchCheck(),
                 SpecFloorCheck(),
+                ReclaimableSecureCheck(),
                 # DAH-2928: pure-data report on specs.disk_health, same place as in build_checks.
                 DiskHealthCheck(),
                 # one NVML read, no CUDA: safe in dry run, and a broken card is not rented out
