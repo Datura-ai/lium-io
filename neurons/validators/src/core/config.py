@@ -2,6 +2,7 @@ import functools
 import logging
 import pathlib
 import re
+from datetime import UTC, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
@@ -13,7 +14,7 @@ from datura.chain import (
     ChainEndpoint,
     chain_endpoint_candidates,
 )
-from pydantic import Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 if TYPE_CHECKING:
@@ -733,6 +734,12 @@ class Settings(BaseSettings):
     DISK_PRESSURE_CHECK_ENABLED: bool = Field(env="DISK_PRESSURE_CHECK_ENABLED", default=True)
     DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED: bool = Field(
         env="DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", default=False
+    )
+
+    # DAH-8895: ReclaimableSecureCheck fails a free Secure node on a machine its cloud can take back from this time on,
+    # the one announced to providers. Before it: logged only.
+    RECLAIMABLE_SECURE_ENFORCE_FROM: AwareDatetime = Field(
+        env="RECLAIMABLE_SECURE_ENFORCE_FROM", default=datetime(2026, 12, 26, 12, tzinfo=UTC)
     )
 
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
