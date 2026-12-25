@@ -1,4 +1,5 @@
 import logging
+import os
 import shlex
 import struct
 import subprocess
@@ -17,6 +18,9 @@ from tests.helpers import build_services
 
 pytestmark = pytest.mark.asyncio
 PIN = "sys/fs/bpf/lium_no_ktls"
+UNIT = "etc/systemd/system/lium-no-ktls.service"
+WANTS = "etc/systemd/system/multi-user.target.wants/lium-no-ktls.service"
+LOADER = "usr/local/lib/lium/no_ktls.py"
 LOADED = "tls 155648 1 - Live 0x0000000000000000\n"
 STRINGS = b"\0int\0security_socket_setsockopt\0"
 # INT "int" (4 extra bytes), FUNC_PROTO, FUNC "security_socket_setsockopt": the hook is type 3
@@ -50,6 +54,7 @@ class libc:
     @staticmethod
     def setns(fd, kind):
         open("calls", "a").write("setns %d\\n" % kind)
+        sys.path.clear()  # the host's root replaces the container's: its stdlib is gone for later imports
         return 0
 
     @staticmethod
@@ -68,6 +73,27 @@ def hide_bpffs(root):
     (root / "proc/1/ns").mkdir(parents=True)
     (root / "proc/1/ns/mnt").touch()
     (root / "proc/1/mountinfo").write_text("25 1 0:23 / / rw - ext4 /dev/sda1 rw\n")
+
+
+def fake_kernel(script, arch="x86_64"):
+    script = script.replace('"/proc/1/root"', '"."').replace('"/proc/', '"proc/')
+    script = script.replace("libc = ctypes.CDLL(None, use_errno=True)", KERNEL)
+    return script.replace("platform.machine()", repr(arch))
+
+
+def boot(root):
+    """The unit's ExecStart after a reboot: the pin is gone, the installed loader runs on the host."""
+    (root / PIN).unlink()
+    unit = (root / UNIT).read_text()
+    command = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+    assert command == f"ExecStart=/usr/bin/python3 -I /{LOADER} all"
+    return subprocess.run(
+        [sys.executable, "-c", fake_kernel((root / LOADER).read_text()), "all"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
 
 
 def load_tls(root, *holders):
@@ -95,9 +121,7 @@ def host(tmp_path, mock_ssh_client, context_factory, monkeypatch, connect):
         assert timeout == ["timeout", "-k", "5", "5", "sh", "-c"]
         *python, script, mode = shlex.split(command)
         assert python == ["python3", "-c"]
-        script = script.replace('"/proc/1/root"', '"."').replace('"/proc/', '"proc/')
-        script = script.replace("libc = ctypes.CDLL(None, use_errno=True)", KERNEL)
-        script = script.replace("platform.machine()", repr(machine["name"]))
+        script = fake_kernel(script, machine["name"])
         result = subprocess.run(
             [sys.executable, "-c", script, mode],
             cwd=tmp_path,
@@ -143,7 +167,7 @@ async def test_read_only_modes_change_nothing_on_the_host(host, tmp_path, mode, 
 
     assert result.event.what_we_saw["mode"] == "log"
     assert result.event.what_we_saw["state"] == "not_filtered"
-    assert not (tmp_path / PIN).exists()
+    assert not (tmp_path / PIN).exists() and not (tmp_path / "etc").exists()
     assert (tmp_path / "calls").read_text() == "321 5 3\n"
 
 
@@ -207,7 +231,42 @@ async def test_remove_takes_the_filter_off(host, tmp_path):
     result = await host("remove")
 
     assert result.event.what_we_saw["state"] == "not_filtered"
+    assert result.event.what_we_saw["at_boot"] is False
     assert not (tmp_path / PIN).exists()
+    assert not any(os.path.lexists(tmp_path / path) for path in (UNIT, WANTS, LOADER))
+
+
+async def test_all_installs_a_unit_that_pins_the_filter_at_boot_before_docker(host, tmp_path):
+    first = await host("all")
+    second = await host("all")
+
+    assert first.event.what_we_saw["at_boot"] is second.event.what_we_saw["at_boot"] is True
+    assert "Before=docker.service containerd.service" in (tmp_path / UNIT).read_text()
+    assert "TimeoutStartSec=15s" in (tmp_path / UNIT).read_text()
+    assert (tmp_path / WANTS).readlink().as_posix() == f"/{UNIT}"
+    booted = boot(tmp_path)
+    assert booted.returncode == 0, booted.stderr
+    assert (tmp_path / PIN).exists()
+
+
+async def test_a_unit_without_its_loader_is_not_reported_as_installed(host, tmp_path):
+    await host("all")
+    (tmp_path / LOADER).unlink()
+    (tmp_path / "usr/local/lib/lium").rmdir()
+    (tmp_path / "usr/local/lib/lium").write_text("")
+
+    what = (await host("all")).event.what_we_saw
+
+    assert (what["state"], what["at_boot"]) == ("filtered", False)
+
+
+async def test_a_host_whose_etc_cannot_be_written_still_gets_the_filter(host, tmp_path):
+    (tmp_path / "etc").write_text("")
+
+    what = (await host("all")).event.what_we_saw
+
+    assert (what["state"], what["at_boot"]) == ("filtered", False)
+    assert (tmp_path / PIN).exists()
 
 
 @pytest.mark.parametrize(
@@ -297,6 +356,7 @@ async def test_each_cycle_logs_one_state_at_info(host, caplog, second_batch, lin
         "state": "not_filtered",
         "tls_loaded": False,
         "held_by": "",
+        "at_boot": False,
         "executor_uuid": "executor-123",
         "miner_hotkey": "miner-hotkey",
     }
