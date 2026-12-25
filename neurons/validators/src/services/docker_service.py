@@ -6568,7 +6568,6 @@ class DockerService:
         self,
         ssh_client: asyncssh.SSHClientConnection,
         local_volume: str,
-        volume_path: str,
         pod_id: str,
         default_extra: dict,
     ) -> bool:
@@ -6577,23 +6576,22 @@ class DockerService:
         if not _is_safe_docker_volume_name(local_volume):
             return False
         volume = shlex.quote(local_volume)
-        # not `volume inspect`'s CreatedAt: the loopback plugin answers with the time of the last write
+        # the volume's birth time (%W): the change time, like the loopback plugin's CreatedAt, moves when a renter empties
+        # a kept volume. Alpine's stat cannot read it; an unknown one reads as 0, before any boot
         read = (
             'files=$(ls -A /v) && case "$files" in ""|lost+found) '
-            "echo empty $(stat -c %Y /v) $(sed -n 's/^btime //p' /proc/stat);; esac"
+            "echo empty $(stat -c %W /v) $(sed -n 's/^btime //p' /proc/stat);; esac"
         )
         try:
             result = await ssh_client.run(
                 f"/usr/bin/docker volume inspect {volume} >/dev/null || exit 3; timeout 60 /usr/bin/docker run --rm "
-                f"-v {volume}:/v:ro {ALPINE_HELPER_IMAGE} sh -c {shlex.quote(read)}",
+                f"-v {volume}:/v:ro --entrypoint sh daturaai/compute-subnet-executor:latest -c {shlex.quote(read)}",
                 check=False,
                 timeout=90,
             )
             answer = (result.stdout or "").split()
             if result.exit_status != 0 or answer[:1] != ["empty"]:
                 return False
-            if volume_path == "/root":
-                return True  # a pod's /root holds at least its SSH keys
             made_at, booted_at = (datetime.fromtimestamp(int(seconds), timezone.utc) for seconds in answer[1:])
             if made_at <= booted_at or self.backend_client is None:
                 return False
@@ -13541,7 +13539,7 @@ class DockerService:
                     else:
                         # an encrypted volume has its own check: a new one holds no gocryptfs.conf
                         if not payload.enable_volume_encryption and await self._kept_volume_is_new(
-                            ssh_client, local_volume, local_volume_path, payload.pod_id, default_extra
+                            ssh_client, local_volume, payload.pod_id, default_extra
                         ):
                             current_step = WORKSPACE_VOLUME_MISSING_STEP
                             raise WorkspaceVolumeMissingError(

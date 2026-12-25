@@ -442,16 +442,19 @@ BEFORE_BOOT, AFTER_BOOT = (datetime.fromtimestamp(BOOT + hours * 3600, timezone.
 @pytest.mark.parametrize(
     "path, read, rented_since, starts",
     [
-        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), None, False),
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), BEFORE_BOOT, False),
         ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), BEFORE_BOOT, False),
         ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), BEFORE_BOOT.replace(tzinfo=None), False),
-        # the kept volume, with files or never used
+        # the kept volume, with files, never used, or emptied by the renter
+        ("/root", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT}\n"), BEFORE_BOOT, True),
         ("/root", _ssh_result(stdout=""), BEFORE_BOOT, True),
         ("/workspace", _ssh_result(stdout=""), BEFORE_BOOT, True),
         ("/workspace", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT}\n"), BEFORE_BOOT, True),
         ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), AFTER_BOOT, True),
         # not certain: the pod starts as before
         ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), None, True),
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n"), None, True),
+        ("/workspace", _ssh_result(stdout=f"empty 0 {BOOT}\n"), BEFORE_BOOT, True),
         ("/workspace", _ssh_result(stdout="empty\n"), BEFORE_BOOT, True),
         ("/root", _ssh_result(exit_status=125, stderr="cannot pull"), BEFORE_BOOT, True),
     ],
@@ -477,6 +480,16 @@ async def test_with_no_container_left_a_new_empty_volume_under_the_pods_name_is_
         assert isinstance(done.result, FailedContainerRequest)
         assert done.result.failure_step == "workspace_volume_missing"
         plain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_volumes_age_is_read_as_its_birth_time_with_a_stat_that_knows_it(recreate, monkeypatch):
+    # QA of #2995: a file deleted after the reboot moved the change time, and the kept volume was refused as new
+    monkeypatch.setattr(DockerService, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
+    done = await recreate(Helper(container=None), dockerfile_content=None)
+
+    [read] = [command for command in done.commands if "ls -A /v" in command]
+    assert "stat -c %W /v" in read and "daturaai/compute-subnet-executor:latest" in read
 
 
 @pytest.mark.asyncio
