@@ -14,7 +14,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
 from core.config import settings
 import services.miner_service as miner_service
-from services import roce_link_probe
+from services import overlay_path_probe, roce_link_probe
 from services.task.models import JobResult
 from tests.test_rented_executor_not_listed import request, rest_service  # noqa: F401
 from tests.test_roce_link_probe_rounds import roce_host
@@ -69,6 +69,8 @@ def budgets(monkeypatch) -> list[float]:
         return given[-1]
 
     monkeypatch.setattr(roce_link_probe, "seconds_left_for_probes", spy)
+    # the overlay probe reads the same time: count only the link sweeps
+    monkeypatch.setattr(overlay_path_probe, "budget_left_for_probe", lambda job_started_at: 0.0)
     return given
 
 
