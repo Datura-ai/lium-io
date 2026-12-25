@@ -944,6 +944,10 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
     return [f"{name} (pid {pid})" for pid, name in sorted(held.items())]
 
 
+# the receipt's stop: dockerd's answer was lost, so it may have stopped the container, still be stopping it, or neither
+_STOP_UNANSWERED_EXIT = 3
+
+
 @dataclass(frozen=True)
 class ResetStopReceipt:
     """One replaceable receipt per container on the executor, independent of connector lifetime."""
@@ -982,7 +986,7 @@ class ResetStopReceipt:
             'old=""; if [ -f "$slot" ]; then old=$(head -c 64 "$slot") || exit 125; fi; '
             f'printf "%64s" "$old" > "$tmp" || exit 125; '
             '{ mv -fT "$tmp" "$slot" || exit 125; '
-            f'{command} >/dev/null 3>&- || exit 1; printf %s {self.token} >&3 || exit 126; }} 3<>"$tmp" || exit 125'
+            f'{command} >/dev/null 3>&- || exit; printf %s {self.token} >&3 || exit 126; }} 3<>"$tmp" || exit 125'
         )
 
     async def confirmed(self, runner: SSHCommandRunner) -> bool:
@@ -1109,12 +1113,15 @@ async def reset_pod_gpus(
                 ]
             )
             return report
-    stop_failed = False
+    stop_failed = stop_unanswered = False
     preparation_failed = True
     try:
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
         if stop_receipt:
-            command = f'(code=$({stop_receipt.stop_request(container_name)}) && [ "$code" = 204 ])'
+            command = (
+                f"(code=$({stop_receipt.stop_request(container_name)}) || exit {_STOP_UNANSWERED_EXIT}; "
+                '[ "$code" = 204 ])'
+            )
             command = stop_receipt.stop(command)
         if before_stop:
             await before_stop(plan.targets)
@@ -1126,7 +1133,10 @@ async def reset_pod_gpus(
             preparation_failed = True
             report.stopped_during_reset = bool(report.stopped_during_reset)
             raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not prepare stop receipt")
-        if stopped.exit_code >= 0:  # docker ran the stop, even one that then failed
+        stop_unanswered = stopped.exit_code < 0 or (
+            stop_receipt is not None and stopped.exit_code == _STOP_UNANSWERED_EXIT
+        )
+        if not stop_unanswered:  # docker ran the stop, even one that then failed
             report.stopped_during_reset = True
         receipt_failed = stop_receipt is not None and stopped.exit_code == 126
         if stopped.exit_code != 0 and not receipt_failed:
@@ -1276,9 +1286,9 @@ async def reset_pod_gpus(
                     if stop_failed or attempt:
                         settled = await _wait_exited(connect or (lambda: contextlib.nullcontext(runner)), container_name)
                     await start_container()
-                    # a stop whose session dropped may still be running: docker accepts the start of a container that
-                    # exits seconds later, so without an answer from the wait the restart is not known
-                    report.container_restarted = settled or not (stop_failed and stopped.exit_code < 0)
+                    # a stop whose answer was lost may still be running: docker accepts the start of a container that
+                    # exits seconds later, so unless the wait saw the exit the restart is not known
+                    report.container_restarted = settled or not stop_unanswered
                     break
                 except Exception as exc:
                     if attempt:
@@ -1290,7 +1300,7 @@ async def reset_pod_gpus(
                             report.error_code = exc.code
                         logger.exception("GPU reset restart failed")
                         notes.append("the container did not start again")
-    if stop_failed and stop_receipt and stopped.exit_code < 0:
+    if stop_unanswered and stop_receipt:
         # Let recovery start the container first, even if the receipt read fails.
         try:
             if await stop_receipt.confirmed(runner):
@@ -1308,7 +1318,7 @@ async def _wait_exited(
     connect: Callable[[], contextlib.AbstractAsyncContextManager[SSHCommandRunner]], container_name: str
 ) -> bool:
     """Until the container has exited, at most EXIT_WAIT_SECONDS (`docker wait` answers at once for a stopped one).
-    True when the host answered: it exited, or it still runs after the whole wait (124), longer than any stop takes."""
+    True only when it was seen to exit: one still running after the whole wait (124) may yet be stopped."""
     try:
         async with connect() as runner:
             waited = await _run(
@@ -1316,7 +1326,7 @@ async def _wait_exited(
                 f"timeout {EXIT_WAIT_SECONDS} {DOCKER} wait {shlex.quote(container_name)}",
                 timeout=EXIT_WAIT_SECONDS + 30,
             )
-        return waited.exit_code in (0, 124)
+        return waited.exit_code == 0
     except Exception:  # best effort: the start runs over its own session either way
         return False
 

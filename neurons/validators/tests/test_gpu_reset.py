@@ -1962,7 +1962,7 @@ async def test_a_stop_without_an_exit_event_waits_for_the_exit_then_starts():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "wait_exit, restarted",
-    [(0, True), (124, True), (-1, False), (None, False)],  # exited, still up after the whole wait, dropped, no session
+    [(0, True), (124, False), (-1, False), (None, False)],  # exited, still up after the whole wait, dropped, no session
 )
 async def test_a_restart_counts_only_when_the_container_runs(wait_exit, restarted):
     # the stop's session drops while docker may still be stopping: a start is then accepted and undone seconds later
@@ -2510,6 +2510,35 @@ async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, re
     assert subprocess.run(["sh", "-c", receipt("second").stop("false")]).returncode != 0
     assert not await receipt("second").confirmed(host)
     assert await receipt("first").confirmed(host) is credited
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("curl_exit, wait_exit, restarted, stopped", [
+    (52, 0, True, None),  # the answer was lost, then the exit was seen
+    (52, 1, False, None),  # and dockerd did not answer the wait either
+    (52, 124, False, None),
+    (0, 1, True, True),  # dockerd answered 500: the stop failed for good
+])
+async def test_a_lost_answer_to_the_stop_is_no_restart_until_the_exit_is_seen(
+    tmp_path, curl_exit, wait_exit, restarted, stopped
+):
+    marker = gpu_reset.ResetStopReceipt(str(tmp_path / "receipt"), "0" * 64)
+
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            stop = gpu_reset.ResetStopReceipt.stop_request(NAME)
+            if stop in cmd or marker.path in cmd:
+                shell = cmd.replace(stop, f"printf 500; (exit {curl_exit})")
+                done = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
+                return make_command_result(done.returncode == 0, done.stdout, exit_code=done.returncode)
+            if f"docker wait {NAME}" in cmd:
+                return make_command_result(wait_exit == 0, exit_code=wait_exit)
+            return await super().run(cmd, **kwargs)
+
+    report, start = await _reset(Host(), stop_receipt=marker)
+    assert not report.ok and not report.pod_stopped
+    assert report.container_restarted is restarted and report.stopped_during_reset is stopped
+    start.assert_awaited_once()
 
 
 @pytest.mark.asyncio
