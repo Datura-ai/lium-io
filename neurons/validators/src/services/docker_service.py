@@ -121,12 +121,14 @@ from services.const import (
     FILLER_CONTAINER_PREFIX,
     GPU_WEDGE_SWEEP_SETTLE_SECONDS,
     MAX_POD_PORT_MAPPINGS,
+    MAX_DISK_UTILIZATION_PERCENT,
     MIN_POD_PORT_COUNT,
     POD_CONTAINER_PREFIX,
     POD_PORTS_PENDING_TTL_SECONDS,
     PREFERRED_POD_PORTS,
 )
 from services.container_cleanup import (
+    FREE_DISK_UNDER_DOCKER_ROOT,
     NO_EXEC_FILLER_IMAGE_REPOSITORIES,
     REMOVE_CACHE_SWEEP_CONTAINER,
     evict_cache_volumes_oldest_first,
@@ -201,6 +203,7 @@ from services.image_flatten import (
     ImageDiskFacts,
     ImageFlattenNoDisk,
     ImageFlattenRefused,
+    containerd_store_refusal,
     flatten_copy_bytes,
     flatten_image_on_host,
     flatten_lease_release_command,
@@ -1116,6 +1119,22 @@ def _parse_remove_and_list_containers(stdout: str) -> RemoveAndListContainersOut
     return RemoveAndListContainersOutput(
         rm_exit_status, parse_container_listing(names) if ps_statuses == ["0"] else None
     )
+
+
+async def _image_disk_is_low(ssh_client: asyncssh.SSHClientConnection) -> bool:
+    """The disk Docker keeps images on has less free than the rental listing asks for, or is fuller than the
+    executor's own image prune allows; images on another disk than Docker's, or a failed read, count as low."""
+    run = partial(ssh_client.run, check=True, timeout=30)
+    try:
+        driver = (await run("/usr/bin/docker info --format '{{.Driver}}'")).stdout.strip()
+        # the containerd store (overlayfs) can keep images outside Docker's root, the only disk read here
+        if driver != "overlay2" and (driver != "overlayfs" or await containerd_store_refusal(ssh_client)):
+            return True
+        df = (await run(FREE_DISK_UNDER_DOCKER_ROOT)).stdout
+        free, used = parse_df_available_bytes(df), int(df.strip().splitlines()[1].split()[2])
+        return free < DPHN_CACHE_LISTING_FLOOR_GB * 1024**3 or used * 100 > MAX_DISK_UTILIZATION_PERCENT * (used + free)
+    except Exception:
+        return True
 
 
 def _docker_root_dir_shell() -> str:
@@ -18353,9 +18372,9 @@ class DockerService:
                         )
 
                 # DAH-6314: the image this pod ran, removed after the pod if a re-pull left it untagged
-                image_id = ""
+                image_id = image_name = ""
                 with _best_effort_delete_step(log, "read_pod_image_id"):
-                    image_id = await docker_client.container_image_id(container=payload.container_name)
+                    image_id, image_name = await docker_client.container_image(container=payload.container_name)
 
                 # a failed or skipped first wipe keeps the SDK stop: its fresh SSH dial may fail while the open
                 # Docker connection is healthy, and the own-connection wait would then skip the grace
@@ -18454,16 +18473,6 @@ class DockerService:
                         payload.miner_hotkey, payload.executor_id,
                     )
 
-                # DAH-6314: never a host-wide prune here: it collects the layers a renter's pull on this host is
-                # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
-                if image_id:
-                    with _best_effort_delete_step(log, "remove_untagged_pod_image"):
-                        await run_logged_rental_docker_sdk_operation(
-                            operation="remove_untagged_image",
-                            log_extra=default_extra,
-                            call=partial(docker_client.remove_image_if_untagged, image_id=image_id),
-                        )
-
                 # DAH-3467: after a removal confirmed by inspect, a volume dockerd still holds is
                 # retried before the step gives it up; every volume failure stays best-effort. A
                 # re-ask after DeletionInProgress finds the container absent, not confirmed by
@@ -18503,6 +18512,18 @@ class DockerService:
                         )
                         await self.remove_s3fs_volume_plugin(
                             ssh_client=ssh_client, volume_name=payload.external_volume
+                        )
+
+                # DAH-6314: never a host-wide prune here: it collects the layers a renter's pull on this host is
+                # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
+                # An image rented by digest never has a tag: it stays for the next pod while the disk has room, read
+                # after the volumes are gone. The node's own prune runs only while no pod is on it.
+                if image_id and ("@" not in image_name or await _image_disk_is_low(ssh_client)):
+                    with _best_effort_delete_step(log, "remove_untagged_pod_image"):
+                        await run_logged_rental_docker_sdk_operation(
+                            operation="remove_untagged_image",
+                            log_extra=default_extra,
+                            call=partial(docker_client.remove_image_if_untagged, image_id=image_id),
                         )
 
                 # the delete completed (the volumes are gone or given up): the next delete for this

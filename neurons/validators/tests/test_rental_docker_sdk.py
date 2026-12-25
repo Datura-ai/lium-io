@@ -1410,6 +1410,16 @@ async def test_an_image_is_removed_by_id_only_once_no_tag_names_it(repo_tags, ex
 
 
 @pytest.mark.asyncio
+async def test_container_image_gives_the_id_and_the_name_the_container_was_created_with():
+    api_client = FakeApiClient()
+    api_client.container_states = [{"Image": "sha256:pod", "Config": {"Image": "ghcr.io/org/app@sha256:abc"}}]
+    client = RentalDockerSdkClient(api_client)
+
+    assert await client.container_image(container="pod") == ("sha256:pod", "ghcr.io/org/app@sha256:abc")
+    assert await client.container_image_id(container="pod") == "sha256:pod"
+
+
+@pytest.mark.asyncio
 async def test_factory_does_not_mutate_home_and_closes_client(monkeypatch):
     original_home = "/validator/home"
     monkeypatch.setenv("HOME", original_home)

@@ -34,6 +34,7 @@ from services.image_flatten import (
     ImageFlattenRefused,
 )
 import services.image_flatten as image_flatten_module
+from services.container_cleanup import FREE_DISK_UNDER_DOCKER_ROOT
 from services.cvm_quote_broker import DSTACK_GUEST_SOCKET_PATH, QUOTE_BROKER_SOCKET_PATH
 from services.prerun_host_probe import IMAGE_CONFIG_MISSING, PrerunHostProbe
 from services.docker_service import (
@@ -60,6 +61,7 @@ from services.docker_service import (
 )
 from services.rental_docker_sdk import (
     ContainerExecResult,
+    ContainerImage,
     ContainerNameTakenOnRetry,
     ContainerRunSpec,
     ContainerStateSnapshot,
@@ -177,6 +179,7 @@ class _FakeRentalDockerClient:
         self.created_volumes = []
         self.removed_volumes = []
         self.removed_pod_images = 0
+        self.image_name = "daturaai/pytorch:latest"
         self.login_error = None
         self.pull_error = None
         self.run_error = None
@@ -331,6 +334,9 @@ class _FakeRentalDockerClient:
 
     async def container_image_id(self, *, container: str) -> str:
         return "sha256:pod-image"
+
+    async def container_image(self, *, container: str) -> ContainerImage:
+        return ContainerImage(image_id="sha256:pod-image", image_name=self.image_name)
 
     async def remove_image_if_untagged(self, *, image_id: str) -> bool:
         self.removed_pod_images += 1
@@ -1877,7 +1883,7 @@ async def test_delete_container_image_removal_failure_still_deleted(
     )
 
     assert isinstance(result, ContainerDeleted)
-    # the image removal ran (and raised); the local volume is still removed afterwards
+    # the image removal ran (and raised); the local volume is removed too
     assert docker_service.rental_docker_client_factory.client.removed_pod_images == 1
     assert docker_service.rental_docker_client_factory.client.removed_volumes == [
         {"volume_name": payload.local_volume, "force": False}
@@ -1886,6 +1892,73 @@ async def test_delete_container_image_removal_failure_still_deleted(
         executor_info,
         payload.container_name,
     )
+
+
+DIGEST_IMAGE = "ghcr.io/org/app@sha256:abc"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_name", "disk", "driver", "refusal", "removed"),
+    [
+        # a disk is (free GB, used GB)
+        (DIGEST_IMAGE, (101, 900), "overlay2", None, 0),
+        (DIGEST_IMAGE, (99, 100), "overlay2", None, 1),
+        (DIGEST_IMAGE, (900, 9000), "overlay2", None, 1),  # 91 % of used + free, 90 % of the total with reserved blocks
+        (DIGEST_IMAGE, None, "overlay2", None, 1),  # the disk cannot be read
+        (DIGEST_IMAGE, (900, 900), "overlayfs", None, 0),
+        (DIGEST_IMAGE, (900, 900), "overlayfs", "containerd root is not on Docker's data-root filesystem", 1),
+        (DIGEST_IMAGE, (900, 900), "native", None, 1),  # a snapshotter whose directory nothing checks
+        ("daturaai/pytorch:latest", (900, 900), "overlay2", None, 1),
+    ],
+)
+async def test_delete_container_keeps_a_digest_image_only_while_the_disk_has_room(
+    docker_service, monkeypatch, image_name, disk, driver, refusal, removed
+):
+    client = docker_service.rental_docker_client_factory.client
+    client.image_name = image_name
+    volumes_gone_at_check = []
+
+    async def run(command, *args, **kwargs):
+        if command == "/usr/bin/docker info --format '{{.Driver}}'":
+            volumes_gone_at_check.append(len(client.removed_volumes))
+            return _make_ssh_command_result(stdout=f"{driver}\n")
+        if command != FREE_DISK_UNDER_DOCKER_ROOT or disk is None:
+            return _make_ssh_command_result()
+        free, used = (gb * 1024**3 for gb in disk)
+        return _make_ssh_command_result(
+            stdout=f"Filesystem 1B-blocks Used Available Capacity Mounted\n/dev/sda {10000 * 1024**3} {used} {free} 1% /hostfs"
+        )
+
+    monkeypatch.setattr("services.docker_service.containerd_store_refusal", AsyncMock(return_value=refusal))
+    monkeypatch.setattr(
+        "services.docker_service.asyncssh.connect",
+        Mock(return_value=DummySSHConnectionManager(AsyncMock(run=AsyncMock(side_effect=run)))),
+    )
+    monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock())
+    monkeypatch.setattr(docker_service, "_prepare_known_hosts_policy", AsyncMock(return_value=None))
+    docker_service.ssh_service.decrypt_payload = Mock(return_value="private-key")
+    docker_service.redis_service.remove_rented_machine = AsyncMock()
+
+    payload = ContainerDeleteRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        container_name="pod_digest",
+        local_volume="volume_digest",
+    )
+    result = await docker_service.delete_container(
+        payload=payload,
+        executor_info=_delete_container_executor_info(payload.executor_id),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, ContainerDeleted)
+    assert client.removed_pod_images == removed
+    # measured once the pod's volume is gone, and only for a digest image
+    assert volumes_gone_at_check == ([1] if "@" in image_name else [])
 
 
 @pytest.mark.asyncio
