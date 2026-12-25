@@ -3842,8 +3842,8 @@ class RentedPodResourcesMessages:
         category="policy",
         impact="Score set to 0",
         remediation=(
-            "Processes, VMs or containers outside Lium's pods hold more unreclaimable memory than the host's RAM "
-            "less the rented pods' memory limits (see host_ram, in kB), so a renter cannot get the memory it "
+            "Processes, VMs or containers outside Lium's pods hold more unreclaimable memory than the host may use "
+            "(outside_pods_kb above allowed_kb in host_ram), so a renter cannot get the memory it "
             "rented. Stop them or move them off this machine."
         ),
     )

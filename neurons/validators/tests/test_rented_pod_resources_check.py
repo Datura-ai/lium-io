@@ -562,7 +562,7 @@ def _limited(limit_gib, **kw):
 
 
 @pytest.mark.asyncio
-async def test_host_ram_outside_the_pods_above_what_their_limits_leave_zeroes_the_score(context_factory):
+async def test_host_ram_far_above_the_reserve_zeroes_the_score(context_factory):
     # a 60 GiB host held 53 GiB outside Lium's containers; the whole-host pod's limit left it 8 GiB
     result = await _run(_ctx(context_factory, _ssh(_limited(52)), _host_memory(60, 53)))
     assert result.passed is False
@@ -572,7 +572,7 @@ async def test_host_ram_outside_the_pods_above_what_their_limits_leave_zeroes_th
     }
     assert result.event.what_we_saw["host_ram"] == {
         "total_kb": 60 * GIB_KB, "outside_pods_kb": 53 * GIB_KB, "pods_limit_kb": 52 * GIB_KB,
-        "left_kb": 8 * GIB_KB, "over_left": True,
+        "left_kb": 8 * GIB_KB, "allowed_kb": 16 * GIB_KB, "over_allowed": True,
     }
 
 
@@ -582,7 +582,7 @@ async def test_a_partial_rental_leaves_the_unrented_share_to_the_host(context_fa
     result = await _run(_ctx(context_factory, _ssh(_limited(26)), _host_memory(60, 20)))
     assert result.passed is True
     assert result.event.reason_code == Msg.RESOURCES_OK.reason
-    assert result.event.what_we_saw["host_ram"]["over_left"] is False
+    assert result.event.what_we_saw["host_ram"]["over_allowed"] is False
 
 
 @pytest.mark.asyncio
@@ -591,7 +591,7 @@ async def test_host_ram_is_logged_not_scored_until_its_flag_is_on(context_factor
     assert result.passed is True
     assert result.event.reason_code == Msg.RESOURCES_OK.reason
     assert "rented_pod_host_ram_taken" not in result.updates
-    assert result.event.what_we_saw["host_ram"]["over_left"] is True
+    assert result.event.what_we_saw["host_ram"]["over_allowed"] is True
 
 
 @pytest.mark.asyncio
@@ -608,7 +608,7 @@ async def test_a_cpu_cut_keeps_its_own_reason_beside_a_host_ram_finding(context_
     result = await _run(_ctx(context_factory, _ssh(_limited(52, cpuset="2-7")), _host_memory(60, 53)))
     assert result.event.reason_code == Msg.RESOURCES_REDUCED.reason
     assert "rented_pod_host_ram_taken" not in result.updates
-    assert result.event.what_we_saw["host_ram"]["over_left"] is True
+    assert result.event.what_we_saw["host_ram"]["over_allowed"] is True
 
 
 def _pods(*limits_gib):
@@ -617,13 +617,39 @@ def _pods(*limits_gib):
 
 def test_only_the_kernel_unreclaimable_figure_is_judged():
     # the scrape's figure counts reclaimable kernel memory and the ZFS ARC: 53 GiB there, 6 GiB unreclaimable
-    assert host_ram_outside_pods({"host_memory": _host_memory(60, 6, no_cache_gib=53)}, _pods(52)).over_left is False
+    assert host_ram_outside_pods({"host_memory": _host_memory(60, 6, no_cache_gib=53)}, _pods(52)).over_allowed is False
     no_unreclaimable = {"host_memory": {"mem_total_kb": 60 * GIB_KB, "outside_workloads_no_cache_kb": 53 * GIB_KB}}
     assert host_ram_outside_pods(no_unreclaimable, _pods(52)) is None
 
 
+@pytest.mark.parametrize(
+    ("total", "limit", "outside", "over"),
+    [
+        (504, 498, 21, False),  # an old pod's limit leaves 6 GiB: the documented reserve of 50 counts
+        (62, 53, 11, False),  # 2 GiB above what the limit leaves
+        (123, 110, 20, False),  # 7 GiB above it
+        (60, 52, 16, False),  # exactly the reserve twice
+        (60, 52, 17, True),
+        (92, 82, 24, True),
+        (441, 396, 116, True),
+    ],
+)
+def test_only_a_host_a_whole_reserve_over_is_flagged(total, limit, outside, over):
+    assert host_ram_outside_pods({"host_memory": _host_memory(total, outside)}, _pods(limit)).over_allowed is over
+
+
+def test_a_gb10_is_not_judged():
+    # its GPU uses the host's RAM and the driver does not charge it to the pod: 7 GiB outside, 111 once the pod ran
+    memory = _host_memory(122, 111)
+    gb10 = {"gpu": {"details": [{"name": "NVIDIA GB10"}]}, "host_memory": memory}
+    assert host_ram_outside_pods(gb10, _pods(109)) is None
+    other = {"gpu": {"details": [{"name": "NVIDIA GeForce RTX 5090"}]}, "host_memory": memory}
+    assert host_ram_outside_pods(other, _pods(109)).over_allowed is True
+
+
 def test_every_pods_limit_counts():
-    assert host_ram_outside_pods({"host_memory": _host_memory(60, 9)}, _pods(26, 26)).over_left is True
+    assert host_ram_outside_pods({"host_memory": _host_memory(60, 20)}, _pods(26, 26)).over_allowed is True
+    assert host_ram_outside_pods({"host_memory": _host_memory(60, 20)}, _pods(26)).over_allowed is False
     assert host_ram_outside_pods({"host_memory": _host_memory(60, 9)}, _pods(26, 0)) is None  # no limit: no verdict
     assert host_ram_outside_pods({"host_memory": _host_memory(60, 9)}, []) is None
 
