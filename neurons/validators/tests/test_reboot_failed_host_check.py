@@ -142,9 +142,9 @@ async def test_the_host_check_runs_the_executors_own_image_with_gpus(context_fac
 
     assert CONTAINER_ID in runner.commands[0]
     assert "--gpus all" in runner.commands[1]
-    label = f"{rented_machine._HOST_GPU_CONTAINER_LABEL}=validator-a"
-    assert runner.commands[1].startswith(f"/usr/bin/docker ps -aq --filter label={label} | xargs -r")
-    assert f"docker run --rm --label {label} " in runner.commands[1]
+    name = f"{rented_machine._HOST_GPU_CONTAINER_NAME}-validator-a"
+    assert runner.commands[1].startswith(f"/usr/bin/docker rm -f {name} >/dev/null 2>&1; exec /usr/bin/docker run ")
+    assert f"docker run --rm --name {name} " in runner.commands[1]
     assert f"--entrypoint nvidia-smi {IMAGE_ID} -L" in runner.commands[1]
 
 
@@ -154,8 +154,7 @@ async def test_the_leftover_cleanup_leaves_another_validators_probe_alone(contex
 
     await _run(_context(context_factory, runner, validator="validator-b"))
 
-    assert "--filter label=" in runner.commands[1]
-    assert "=validator-b " in runner.commands[1]
+    assert runner.commands[1].count("-validator-b ") == 2
     assert "validator-a" not in runner.commands[1]
 
 
@@ -183,6 +182,17 @@ async def test_a_failed_inspect_is_logged_and_decides_nothing(context_factory, c
     assert result.event.reason_code == Msg.POD_NOT_RUNNING.reason
     assert len(runner.commands) == 1
     assert "REBOOT_FAILED_HOST_CHECK" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_leftover_still_being_removed_is_no_host_fault(context_factory):
+    name = f"{rented_machine._HOST_GPU_CONTAINER_NAME}-validator-a"
+    conflict = f'docker: Error response from daemon: Conflict. The container name "/{name}" is already in use by container "1".'
+    runner = FakeRunner(gpu_run=_result(125, stderr=conflict))
+
+    result = await _run(_context(context_factory, runner))
+
+    assert result.event.reason_code == Msg.POD_NOT_RUNNING.reason
 
 
 @pytest.mark.asyncio

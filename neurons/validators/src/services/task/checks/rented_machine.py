@@ -973,7 +973,7 @@ class TenantEnforcementCheck:
 
 REBOOT_FAILED_POD_STATUS = "REBOOT_FAILED"
 _HOST_GPU_CONTAINER_TIMEOUT_SECONDS = 60
-_HOST_GPU_CONTAINER_LABEL = "io.lium.validator.reboot-failed-host-probe"
+_HOST_GPU_CONTAINER_NAME = "lium-reboot-failed-host-probe"
 _HOST_OUTPUT_TAIL_CHARS = 256
 _IMAGE_ID_RX = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -1049,13 +1049,13 @@ async def _host_gpu_container_failure(
     ):
         _log_reboot_failed_host_check(ctx, "inspect", executor_inspect)
         return None
-    # one label per validator: another validator's probe can be running on this host now
-    label = f"{_HOST_GPU_CONTAINER_LABEL}={ctx.config.validator_keypair.ss58_address}"
+    # one name per validator: another validator's probe can be running on this host now
+    name = f"{_HOST_GPU_CONTAINER_NAME}-{ctx.config.validator_keypair.ss58_address}"
     gpu_container_run = await ctx.runner.run(
-        # a run that timed out leaves its container on the host
-        f"/usr/bin/docker ps -aq --filter label={label}"
-        " | xargs -r /usr/bin/docker rm -f >/dev/null 2>&1; "
-        f"/usr/bin/docker run --rm --label {label} --network none --gpus all "
+        # a run that timed out leaves its container on the host. `exec`: without it some shells report a `docker` client
+        # killed by a signal as exit 143, not as a signal
+        f"/usr/bin/docker rm -f {name} >/dev/null 2>&1; "
+        f"exec /usr/bin/docker run --rm --name {name} --network none --gpus all "
         f"-e NVIDIA_DRIVER_CAPABILITIES=utility --entrypoint nvidia-smi {image_id} -L",
         timeout=_host_gpu_container_timeout(ctx),
         retryable=False,
@@ -1063,6 +1063,8 @@ async def _host_gpu_container_failure(
     _log_reboot_failed_host_check(ctx, "gpu_container", gpu_container_run)
     if gpu_container_run.error_type or gpu_container_run.exit_code <= 0:
         return None
+    if f'The container name "/{name}" is already in use' in gpu_container_run.stderr:
+        return None  # our leftover is still being removed: nothing was started
     return HostGpuContainerFailure(
         exit_code=gpu_container_run.exit_code,
         stderr_tail=gpu_container_run.stderr[-_HOST_OUTPUT_TAIL_CHARS:],
