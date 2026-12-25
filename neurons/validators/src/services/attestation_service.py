@@ -245,8 +245,8 @@ class AttestationService:
         })
 
         if not enforce:
-            # teardown of a rental: the pinned host key is enough to remove the renter's container
-            logger.warning(_m("TCB enforcement warning (not enforced on teardown)", extra=extra))
+            # a teardown or the cycle of a rented node: the pinned host key is enough
+            logger.warning(_m("TCB enforcement warning (not enforced)", extra=extra))
             return
 
         reason, value = violations[0]
@@ -740,7 +740,8 @@ class AttestationService:
         check_registered_key: bool = True,
     ) -> HostPolicyResult:
         """Verify TDX (and, when supplied, NVIDIA GPU) attestation and build the
-        SSH known_hosts policy for the executor.
+        SSH known_hosts policy for the executor. `teardown` (a stop or delete, and the
+        cycle of a rented node) goes ahead on any TCB status, on the kept host key.
 
         Returns a HostPolicyResult carrying:
         - known_hosts: SSH host key policy built from the verified TDX quote
