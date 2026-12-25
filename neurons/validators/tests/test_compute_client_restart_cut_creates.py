@@ -78,6 +78,7 @@ def _client(redis_service: RedisService) -> ComputeClient:
     client.resumed_creates_report = None
     client.report_awaiting = {}
     client.create_accepted_while_report_pending = False
+    client.draining = False
     client._lead_lock = MagicMock(local=MagicMock(token=LEAD_TOKEN))
     return client
 
@@ -2510,6 +2511,7 @@ async def test_a_sweep_that_lost_the_lead_removes_nothing_of_the_new_leader(new_
     """0: lost before the sweep; else right after the check of the mark's, the saved report's or the ports' removal."""
     service = _redis_service()
     client = _client(service)
+    client.draining = new_lead is None  # nobody leads: the lead keeper gave the lead up
     client._hand_back_lead = MagicMock()
     await service.add_inflight_backend_create("other", "miner-hk", "exec-1", WorkloadKind.FILLER, "create:cmd")
 
@@ -2542,6 +2544,27 @@ async def test_a_sweep_that_lost_the_lead_removes_nothing_of_the_new_leader(new_
     assert await service.unacked_container_created() == {"other": "fresh"}
     [record] = (await service.inflight_backend_creates())["other"]
     assert record.resumes == 0 and client.resumed_creates_report is None
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_in_a_lapsed_lead_runs_again_once_it_is_retaken(monkeypatch):
+    service = _redis_service()
+    client = _client(service)
+    client._hand_back_lead = MagicMock()
+    await service.add_inflight_backend_create("other", "miner-hk", "exec-1", WorkloadKind.FILLER, "create:cmd")
+    await service.redis.delete(CONNECTOR_LEAD_LOCK_KEY)
+    waits = []
+
+    async def retaken(delay):
+        waits.append(delay)
+        await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
+
+    monkeypatch.setattr("clients.compute_client.asyncio.sleep", retaken)
+    await client.fail_creates_cut_off_by_restart_until_done()
+
+    assert len(waits) == 1
+    client._hand_back_lead.assert_not_called()
+    assert client.resumed_creates_report.pod_ids == ["other"]
 
 
 @pytest.mark.asyncio

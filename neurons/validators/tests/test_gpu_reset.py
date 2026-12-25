@@ -2593,7 +2593,17 @@ async def test_reconcile_stop_receipt_after_transport_error(matches):
             return await super().run(cmd, **kwargs)
 
     start = AsyncMock(side_effect=RuntimeError("start failed"))
-    report, _ = await _reset(Host(), stop_receipt=marker, start=start)
+    dropped = Host()
+
+    async def run(cmd, **kwargs):  # the reset's own session is gone after the stop: only a fresh one reads the receipt
+        if marker.path in cmd and "/stop?t=" not in cmd:
+            raise ConnectionError("session dropped")
+        return await Host.run(dropped, cmd, **kwargs)
+
+    dropped.run = run
+    report, _ = await _reset(
+        dropped, stop_receipt=marker, start=start, connect=lambda: contextlib.nullcontext(Host())
+    )
     assert not report.ok and not report.container_restarted and start.await_count == 2
     assert report.pod_stopped is matches
     assert report.stopped_during_reset is (True if matches else None)

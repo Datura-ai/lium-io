@@ -1026,7 +1026,7 @@ async def reset_pod_gpus(
 ) -> GpuResetReport:
     """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
     started once it ends (False once anything else waits on the pod, such as its delete).
-    connect: a session of its own for the wait for the container's exit, as the reset's may be the one that dropped."""
+    connect: a session of its own for the wait for the container's exit and the stop receipt; the reset's may be gone."""
 
     async def precheck() -> _Plan:
         return await _precheck(
@@ -1321,8 +1321,9 @@ async def reset_pod_gpus(
     if stop_unanswered and stop_receipt and not restart_unknown and not report.pod_stopped:
         # Not after a start that may not hold: the pod may run, and the host check settles both.
         try:
-            if await stop_receipt.confirmed(runner):
-                report.pod_stopped = report.stopped_during_reset = True
+            async with (connect or (lambda: contextlib.nullcontext(runner)))() as fresh:
+                if await stop_receipt.confirmed(fresh):
+                    report.pod_stopped = report.stopped_during_reset = True
         except Exception:
             notes.append("could not confirm the stop receipt")
     if fabric_manager_problem:

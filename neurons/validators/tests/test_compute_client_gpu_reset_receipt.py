@@ -18,7 +18,13 @@ from payload_models.payloads import (
 )
 from services.gpu_reset import ResetRunCheck
 from services.container_service import InterruptedResetCheck
-from services.redis_service import BACKEND_COMMAND_PREFIX, CUT_OFF_OWNER, BackendCommand, RedisService
+from services.redis_service import (
+    BACKEND_COMMAND_PREFIX,
+    CUT_OFF_OWNER,
+    RETIRED_RESET_ANSWER_TTL_SECONDS,
+    BackendCommand,
+    RedisService,
+)
 from test_compute_client_command_dedup import LEAD_KEY, LEAD_TOKEN, FakeRedis
 
 POD = dict(miner_hotkey="miner", executor_id="executor", pod_id="pod")
@@ -106,8 +112,31 @@ async def test_the_receipt_drops_the_kept_answer_after_the_answer_window(client)
     assert client.container_service.handle_container.await_count == 1
     response = client.container_service.handle_container.return_value
     assert client.message_queue == [response, response]
-    redis.now += 901
+    redis.now += RETIRED_RESET_ANSWER_TTL_SECONDS + 1
     assert await kept_answer(client) is None
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_waited_an_hour_for_its_claim_replays_the_acknowledged_reset(client, monkeypatch):
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    service = client.container_service.redis_service
+    claim, waited = service.claim_backend_command, []
+
+    async def acknowledged_while_the_copy_waits(*args):
+        if len(waited) == 1:  # the copy's first try: Redis is away, and its loop then stalls for an hour
+            waited.append(1)
+            await client.miner_driver(GpuResetResultReceipt(**POD, reset_command_id="reset"))
+            service.redis.now += 3600
+            raise ConnectionError("redis down")
+        waited.append(1)
+        return await claim(*args)
+
+    service.claim_backend_command = acknowledged_while_the_copy_waits
+    await client.miner_driver(reset())
+    await client.miner_driver(reset())
+
+    assert len(waited) == 3
+    client.container_service.handle_container.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -140,7 +169,7 @@ async def test_the_pods_delete_drops_the_kept_answer(client):
     await client.miner_driver(reset())
     client.container_service.handle_container.assert_awaited_once()
     assert not (await client.container_service.redis_service.get_backend_command("reset")).responses
-    client.container_service.redis_service.redis.now += 901
+    client.container_service.redis_service.redis.now += RETIRED_RESET_ANSWER_TTL_SECONDS + 1
     assert await kept_answer(client) is None
 
 
@@ -298,7 +327,7 @@ async def test_a_node_moved_while_the_validator_was_offline_loses_its_answer_on_
     await client.handle_message(awaited())
 
     assert await client.container_service.redis_service.redis.smembers("kept_reset_answers:pod") == set()
-    client.container_service.redis_service.redis.now += 901
+    client.container_service.redis_service.redis.now += RETIRED_RESET_ANSWER_TTL_SECONDS + 1
     assert await kept_answer(client) is None
 
 
@@ -324,7 +353,7 @@ async def test_an_empty_list_drops_only_answers_kept_for_a_receipt(client):
     await client.handle_message(awaited())
 
     assert await redis.smembers("kept_reset_answers:pod") == set()
-    assert redis.values[BACKEND_COMMAND_PREFIX + "reset"][1] == redis.now + 900  # the kept one now expires
+    assert redis.values[BACKEND_COMMAND_PREFIX + "reset"][1] == redis.now + RETIRED_RESET_ANSWER_TTL_SECONDS
     assert await redis.get(BACKEND_COMMAND_PREFIX + "plain") is not None
 
 
@@ -599,6 +628,21 @@ async def test_interrupted_stopped_pod_replays_recorded_outcome(client, outcome)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcomes, finished", [(["reset", "reset"], True), (["reset", "failed"], False), ([], False)])
+async def test_an_interrupted_reset_that_had_finished_is_answered_as_finished(client, outcomes, finished):
+    await cut_off(client, reset().model_dump_json())
+    service = client.container_service.redis_service
+    gpus = [dict(index=i, uuid=f"GPU-{i}", result=result) for i, result in enumerate(outcomes)]
+    await service.set("reset_progress:reset", json.dumps(gpus))
+    client.container_service.handle_container.side_effect = host_shows(True)
+    await client.check_interrupted_resets()
+    await checks_done(client)
+    [answer] = client.message_queue
+    assert answer.ok is finished and (answer.error_code is None) is finished
+    assert answer.container_restarted and [gpu.result for gpu in answer.gpus] == outcomes
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("running", [False, True])
 async def test_host_receipt_before_redis_progress_answers_without_inventing_gpu_outcomes(client, running):
     await cut_off(client, reset().model_dump_json())
@@ -681,7 +725,7 @@ async def test_retirement_after_takeover_fences_queued_resend(client, delete):
     client.container_service.handle_container.assert_not_awaited()
     assert not client.message_queue
     assert await kept_answer(client)
-    service.redis.now += 901
+    service.redis.now += RETIRED_RESET_ANSWER_TTL_SECONDS + 1
     assert await kept_answer(client) is None
 
 

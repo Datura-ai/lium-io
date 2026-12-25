@@ -114,6 +114,7 @@ from services.redis_service import (
     MACHINE_SPEC_CHANNEL,
     POD_STATES_CHANNEL,
     RESET_VERIFIED_JOB_CHANNEL,
+    RETAKE_CONNECTOR_LEAD,
     STREAMING_LOG_CHANNEL,
     NORMALIZED_SCORE_CHANNEL,
     renter_create_id,
@@ -152,6 +153,7 @@ CONNECTOR_LEAD_LOCK_KEY = "lock:connector-lead"
 # The old pod is SIGKILLed holding the lock, so the backend loses the validator for what is left of the TTL plus the
 # reconnect (12-14 s at 15 s, 29 Oct); 6 s keeps that under the backend's 10 s rent wait (lium-platform DAH-5174).
 CONNECTOR_LEAD_LOCK_TTL_SECONDS = 6
+CONNECTOR_LAST_LEAD_KEY = "connector-last-lead"  # the lead token of the connector that led last
 CONNECTOR_READY_FILE = "/tmp/connector-ready"  # the deployment's readinessProbe
 # the lead lock is renewed this often; it also bounds the release at SIGTERM: a release slower than that is a Redis
 # fault, and the lock then just expires in its TTL
@@ -1490,7 +1492,8 @@ class ComputeClient:
         task.add_done_callback(lambda _: self.interrupted_reset_checks.pop(command_id, None))
 
     async def _answer_interrupted_reset(self, command_id: str, request: ResetPodGpuRequest) -> None:
-        """Store and send one replayable failure with the settled host state or an unknown outcome on timeout."""
+        """Store and send one replayable answer: the finished reset, else a failure with the settled host state or, on
+        timeout, an unknown outcome."""
         redis_service = self.container_service.redis_service
         lead = (CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token)
         check = InterruptedResetCheck.model_validate(request.model_dump())
@@ -1547,25 +1550,28 @@ class ComputeClient:
                 break
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         stopped = progress is not None or (result is not None and result.stopped_by_reset)
+        gpus = json.loads(progress) if progress is not None else []
+        # every GPU reset and the pod up again: only the run's answer was cut off
+        finished = bool(gpus and result and result.container_running) and all(gpu["result"] == "reset" for gpu in gpus)
         answer = PodGpuResetResult(
             miner_hotkey=request.miner_hotkey,
             executor_id=request.executor_id,
             pod_id=request.pod_id,
             workload_kind=request.workload_kind,
             request_id=request.request_id,
-            ok=False,
+            ok=finished,
             # the code an old validator and the backend already read as "the reset's effect on the pod is not known"
-            error_code=GpuResetErrorCode.ExecutorUnreachable,
+            error_code=None if finished else GpuResetErrorCode.ExecutorUnreachable,
             # A confirmed stop followed by a running host proves a restart.
             container_restarted=stopped and result is not None and result.container_running,
-            detail="reset interrupted and not run again; " + (
+            detail=None if finished else "reset interrupted and not run again; " + (
                 "the outcome is unknown because the host check timed out"
                 if result is None else "the container is now " + ("running" if result.container_running else "stopped")
             ),
             # Saved progress proves a stop, but a timeout cannot establish whether the pod stayed down.
             pod_stopped=True if stopped and result is not None else None,
             stopped_by_reset=stopped,
-            gpus=json.loads(progress) if progress is not None else [],
+            gpus=gpus,
         ).model_dump_json()
         stored = await self._until_stored(
             f"answer interrupted reset {command_id}", lambda: redis_service.answer_cut_off_reset(command_id, answer, *lead)
@@ -1985,6 +1991,8 @@ class ComputeClient:
             logger.info(_m("Waiting to lead the backend connection", extra=extra))
             try:
                 await lock.acquire()
+                # before anything runs under the lead: a connector that led earlier must not take it back unnoticed
+                await lock.redis.set(CONNECTOR_LAST_LEAD_KEY, lock.local.token)
                 break
             except redis.exceptions.RedisError as exc:
                 mark_connector_unready()
@@ -2077,7 +2085,8 @@ class ComputeClient:
     async def _keep_connector_lead(self, lock: aioredis.lock.Lock) -> None:
         """Fails closed: once another connector took the lead, or Redis does not answer within the lease, this one hands
         the lead back (_hand_back_lead) instead of leading on with a lease it cannot prove. A lease that lapsed while
-        the loop was slow (a chain redial) and that nobody took is taken again: a restart would stop rents for minutes.
+        the loop was slow (a chain redial) and that nobody took meanwhile is taken again: a restart would stop rents for
+        minutes.
         Until that is settled handle_message starts no command."""
         loop = asyncio.get_running_loop()
         # from the lead's acquire (just before this task starts); each renewal restarts the lease from its own start
@@ -2104,7 +2113,10 @@ class ComputeClient:
             await lock.reacquire()
         except redis.exceptions.LockNotOwnedError:
             # the same token: this lock's later renewals and its release check it
-            if not await lock.acquire(blocking=False, token=lock.local.token):
+            if not await lock.redis.eval(
+                RETAKE_CONNECTOR_LEAD, 2, lock.name, CONNECTOR_LAST_LEAD_KEY,
+                lock.local.token, int(lock.timeout * 1000),
+            ):
                 raise
             logger.warning(
                 _m("Connector lead lapsed and nobody took it; leading on", extra=get_extra_info(self.logging_extra))
@@ -2130,8 +2142,10 @@ class ComputeClient:
                 await self.fail_creates_cut_off_by_restart()
                 return
             except ConnectorLeadLost as exc:
-                self._hand_back_lead("lost the lead during restart settlement", exc)
-                raise
+                if not self._may_retake_lead(exc):
+                    self._hand_back_lead("lost the lead during restart settlement", exc)
+                    raise
+                await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
             except Exception as exc:
                 logger.error(
                     _m(

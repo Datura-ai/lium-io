@@ -464,9 +464,10 @@ class BackendCommand(BaseModel):
 # finished command of this owner, keeping the run's request, with no responses until the host shows no step of the run
 # still active; then a failed answer with the container state the host shows is stored here and replayed (compute_client).
 CUT_OFF_OWNER = "cut-off"
+# A copy of an acknowledged reset can still wait here for its claim, through a Redis outage or a stalled loop of any
+# length: the answer must outlive it, or that copy resets the GPUs again. Far past any such wait, and resets are few.
+RETIRED_RESET_ANSWER_TTL_SECONDS = 7 * 24 * 3600
 
-# KEYS: the command, the connector lead; ARGV: the claim, the lead token. The lead's remaining ms while both still hold,
-# else 0
 # KEYS: the command, the connector lead; ARGV: the claim, the lead token. The lead's ms left while both are held, else 0;
 # -2: nobody leads
 HOLDS_BACKEND_COMMAND = """
@@ -496,6 +497,17 @@ if not held then
     return 0
 end
 return held
+"""
+
+
+# KEYS: the connector lead, who led last; ARGV: the lead token, the lease in ms. Takes the vacant lead again only when no
+# other connector led since: that one's claims and records need the full startup sweep
+RETAKE_CONNECTOR_LEAD = """
+local last = redis.call('GET', KEYS[2])
+if last and last ~= ARGV[1] then
+    return 0
+end
+return redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) and 1 or 0
 """
 
 
@@ -2157,7 +2169,8 @@ class RedisService:
         await self._retire_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
 
     async def _retire_reset_answer(self, index_key: str, command_id: str, *, deleted: bool = False) -> None:
-        """Keep a replay window for queued resends. A delete or an abandoned check needs only an empty answer."""
+        """Kept on for queued resends (RETIRED_RESET_ANSWER_TTL_SECONDS). A delete or an abandoned check needs only an
+        empty answer."""
         while (value := await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")) is not None:
             command = BackendCommand.model_validate_json(value)
             if not deleted and command.running:
@@ -2165,7 +2178,7 @@ class RedisService:
             retired = value
             if deleted or (command.owner == CUT_OFF_OWNER and not command.responses):
                 retired = BackendCommand(state="finished").model_dump_json()
-            if await self.update_backend_command(command_id, value, retired, settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS):
+            if await self.update_backend_command(command_id, value, retired, RETIRED_RESET_ANSWER_TTL_SECONDS):
                 break
         await self.redis.delete(f"reset_progress:{command_id}")
         await self.redis.delete(f"reset_stop_pending:{command_id}")
