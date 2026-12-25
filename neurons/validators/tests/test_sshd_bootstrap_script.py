@@ -185,7 +185,11 @@ class BootstrapHarness:
         return path.read_text().splitlines() if path.exists() else []
 
     def watchdog_spawned(self) -> bool:
-        return (self.state / "nohup_calls").exists()
+        # the script starts it in the background, so the marker may come after the script ended
+        deadline = time.monotonic() + 5
+        while not (marker := self.state / "nohup_calls").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return marker.exists()
 
     def run(self, *args: str, verify_secs: int = 2, **extra_env: str) -> subprocess.CompletedProcess:
         env = {
