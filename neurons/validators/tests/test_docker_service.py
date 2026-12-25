@@ -23,7 +23,7 @@ import pytest
 import pytest_asyncio
 from tenacity import Future, RetryError
 
-from core.docker_utils import DockerCommand, df_command
+from core.docker_utils import DockerCommand
 import services.docker_service as docker_service_module
 from ssh_channel_double import create_process_answering_through
 from services.attestation_service import AttestationError
@@ -32,9 +32,6 @@ from services.image_flatten import (
     IMAGE_VOLUME_PATH_RENTER_SENTENCE,
     ImageFlattenNoDisk,
     ImageFlattenRefused,
-    containerd_config_command,
-    containerd_daemons_command,
-    containerd_plugins_command,
 )
 import services.image_flatten as image_flatten_module
 from services.container_cleanup import FREE_DISK_UNDER_DOCKER_ROOT
@@ -1902,59 +1899,38 @@ DIGEST_IMAGE = "ghcr.io/org/app@sha256:abc"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("image_name", "docker_disk", "containerd_config", "containerd_disk", "removed", "containerd_args", "running_root"),
+    ("image_name", "disk", "driver", "refusal", "removed"),
     [
-        # a disk is (free GB, used %); no containerd config: the images are on Docker's own disk
-        (DIGEST_IMAGE, (101, 90), None, None, 0, "", "/data/containerd"),
-        (DIGEST_IMAGE, (99, 50), None, None, 1, "", "/data/containerd"),
-        (DIGEST_IMAGE, (900, 91), None, None, 1, "", "/data/containerd"),
-        (DIGEST_IMAGE, None, None, None, 1, "", "/data/containerd"),  # the disk cannot be read
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (101, 90), 0, "", "/data/containerd"),
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (99, 50), 1, "", "/data/containerd"),
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 91), 1, "", "/data/containerd"),
-        (DIGEST_IMAGE, (900, 50), 'imports = ["/etc/containerd/conf.d/*.toml"]', None, 1, "", "/data/containerd"),  # its root is unknown
-        ("daturaai/pytorch:latest", (900, 50), None, None, 1, "", "/data/containerd"),
-        # containerd runs on another root than its config file names
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 50), 1, " --root /mnt/b", "/data/containerd"),
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 50), 1, " --config /b.toml", "/data/containerd"),
-        (DIGEST_IMAGE, (900, 50), 'root = "/data/containerd"', (900, 50), 1, "", "/var/lib/containerd"),
+        # a disk is (free GB, used GB)
+        (DIGEST_IMAGE, (101, 900), "overlay2", None, 0),
+        (DIGEST_IMAGE, (99, 100), "overlay2", None, 1),
+        (DIGEST_IMAGE, (900, 9000), "overlay2", None, 1),  # 91 % of used + free, 90 % of the total with reserved blocks
+        (DIGEST_IMAGE, None, "overlay2", None, 1),  # the disk cannot be read
+        (DIGEST_IMAGE, (900, 900), "overlayfs", None, 0),
+        (DIGEST_IMAGE, (900, 900), "overlayfs", "containerd root is not on Docker's data-root filesystem", 1),
+        (DIGEST_IMAGE, (900, 900), "native", None, 1),  # a snapshotter whose directory nothing checks
+        ("daturaai/pytorch:latest", (900, 900), "overlay2", None, 1),
     ],
 )
 async def test_delete_container_keeps_a_digest_image_only_while_the_disk_has_room(
-    docker_service, monkeypatch, image_name, docker_disk, containerd_config, containerd_disk, removed,
-    containerd_args, running_root,
+    docker_service, monkeypatch, image_name, disk, driver, refusal, removed
 ):
     client = docker_service.rental_docker_client_factory.client
     client.image_name = image_name
-    volumes_gone_at_df = []
+    volumes_gone_at_check = []
 
     async def run(command, *args, **kwargs):
-        if command == "/usr/bin/docker info --format '{{json .DriverStatus}}'":
-            store = "io.containerd.snapshotter.v1" if containerd_config else "extfs"
-            return _make_ssh_command_result(stdout=f'[["driver-type","{store}"]]')
-        if command == containerd_config_command():
-            return _make_ssh_command_result(stdout=containerd_config)
-        if command == containerd_daemons_command():
-            return _make_ssh_command_result(stdout=f"/usr/bin/containerd{containerd_args}\n")
-        if command == containerd_plugins_command("/run/containerd/containerd.sock"):
-            return _make_ssh_command_result(stdout="".join(
-                f"Type: {kind}\nID: {name}\nExports:\n  root {running_root}/{kind}.{name}\n"
-                for kind, name in (("io.containerd.snapshotter.v1", "overlayfs"), ("io.containerd.content.v1", "content"))
-            ))
-        if command == FREE_DISK_UNDER_DOCKER_ROOT:
-            volumes_gone_at_df.append(len(client.removed_volumes))
-            disk = docker_disk
-        elif command == df_command("/data/containerd"):
-            disk = containerd_disk
-        else:
+        if command == "/usr/bin/docker info --format '{{.Driver}}'":
+            volumes_gone_at_check.append(len(client.removed_volumes))
+            return _make_ssh_command_result(stdout=f"{driver}\n")
+        if command != FREE_DISK_UNDER_DOCKER_ROOT or disk is None:
             return _make_ssh_command_result()
-        if disk is None:
-            return _make_ssh_command_result()
-        free, used = disk[0] * 1024**3, disk[1] * 10**11
+        free, used = (gb * 1024**3 for gb in disk)
         return _make_ssh_command_result(
-            stdout=f"Filesystem 1B-blocks Used Available Capacity Mounted\n/dev/sda {10**13} {used} {free} 1% /hostfs"
+            stdout=f"Filesystem 1B-blocks Used Available Capacity Mounted\n/dev/sda {10000 * 1024**3} {used} {free} 1% /hostfs"
         )
 
+    monkeypatch.setattr("services.docker_service.containerd_store_refusal", AsyncMock(return_value=refusal))
     monkeypatch.setattr(
         "services.docker_service.asyncssh.connect",
         Mock(return_value=DummySSHConnectionManager(AsyncMock(run=AsyncMock(side_effect=run)))),
@@ -1982,7 +1958,7 @@ async def test_delete_container_keeps_a_digest_image_only_while_the_disk_has_roo
     assert isinstance(result, ContainerDeleted)
     assert client.removed_pod_images == removed
     # measured once the pod's volume is gone, and only for a digest image
-    assert volumes_gone_at_df == ([1] if "@" in image_name else [])
+    assert volumes_gone_at_check == ([1] if "@" in image_name else [])
 
 
 @pytest.mark.asyncio

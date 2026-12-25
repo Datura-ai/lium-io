@@ -198,11 +198,11 @@ from services.image_flatten import (
     ImageDiskFacts,
     ImageFlattenNoDisk,
     ImageFlattenRefused,
+    containerd_store_refusal,
     flatten_copy_bytes,
     flatten_image_on_host,
     flatten_lease_release_command,
     flatten_sized_mark_command,
-    read_containerd_root,
     wait_for_node_flatten,
 )
 from services.loopback_plugin_setup import (
@@ -1117,20 +1117,17 @@ def _parse_remove_and_list_containers(stdout: str) -> RemoveAndListContainersOut
 
 
 async def _image_disk_is_low(ssh_client: asyncssh.SSHClientConnection) -> bool:
-    """A disk Docker keeps images on has less free than the rental listing asks for, or is fuller than the idle
-    node's disk check allows; a disk that cannot be read counts as low."""
+    """The disk Docker keeps images on has less free than the rental listing asks for, or is fuller than the
+    executor's own image prune allows; images on another disk than Docker's, or a failed read, count as low."""
     run = partial(ssh_client.run, check=True, timeout=30)
     try:
-        disks = [await run(FREE_DISK_UNDER_DOCKER_ROOT)]
-        if "io.containerd.snapshotter" in (await run("/usr/bin/docker info --format '{{json .DriverStatus}}'")).stdout:
-            # the containerd image store keeps images under containerd's root, which can be another disk
-            disks.append(await run(df_command(shlex.quote(await read_containerd_root(ssh_client)))))
-        for disk in disks:
-            free = parse_df_available_bytes(disk.stdout)
-            total, used = (int(column) for column in disk.stdout.strip().splitlines()[1].split()[1:3])
-            if free < DPHN_CACHE_LISTING_FLOOR_GB * 1024**3 or used * 100 > MAX_DISK_UTILIZATION_PERCENT * total:
-                return True
-        return False
+        driver = (await run("/usr/bin/docker info --format '{{.Driver}}'")).stdout.strip()
+        # the containerd store (overlayfs) can keep images outside Docker's root, the only disk read here
+        if driver != "overlay2" and (driver != "overlayfs" or await containerd_store_refusal(ssh_client)):
+            return True
+        df = (await run(FREE_DISK_UNDER_DOCKER_ROOT)).stdout
+        free, used = parse_df_available_bytes(df), int(df.strip().splitlines()[1].split()[2])
+        return free < DPHN_CACHE_LISTING_FLOOR_GB * 1024**3 or used * 100 > MAX_DISK_UTILIZATION_PERCENT * (used + free)
     except Exception:
         return True
 
