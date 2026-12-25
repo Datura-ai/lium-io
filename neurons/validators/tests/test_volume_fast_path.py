@@ -644,11 +644,15 @@ async def test_create_container_probes_once_and_passes_it_on(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("storage_limit_gb", [1, None])
 @pytest.mark.parametrize("first_volume_fails", [False, True])
-async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(svc, monkeypatch, first_volume_fails):
+async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(
+    svc, monkeypatch, first_volume_fails, storage_limit_gb
+):
     """Review of #2948: a volume still being preallocated is not in the listing and only partly in df."""
     _patch_happy(svc, monkeypatch, _deploy_ssh_client())
-    first = _create_payload()
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
+    first = _create_payload().model_copy(update={"storage_limit_gb": storage_limit_gb})
     sibling = first.model_copy(update={"pod_id": "0b7a1b5e-6f0e-4b43-9d1c-0f6f3f1f9a11"})
     creating, created = asyncio.Event(), asyncio.Event()
 
@@ -665,6 +669,8 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(svc, monk
     sibling_create = asyncio.create_task(_run_create_container(svc, sibling))
     await asyncio.sleep(0.5)
     assert svc.resolve_volume_sizing.await_count == 1
+    if storage_limit_gb is None:  # the probe's free disk decides the volume type: not read before the turn
+        assert svc.probe_volume_host.await_count == 1
 
     created.set()
     await asyncio.wait_for(asyncio.gather(first_create, sibling_create), 10)

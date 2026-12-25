@@ -13258,7 +13258,9 @@ class DockerService:
                     )
                 )
                 connections.callback(early_host_probe.cancel)
-                if wants_volume_probe:
+                # without a storage limit the probe's free disk decides the volume type: beside other pods it is
+                # read only once this create has the node's volume turn
+                if wants_volume_probe and (payload.storage_limit_gb is not None or (payload.disk_share or 0) >= 1.0):
                     early_volume_probe = asyncio.create_task(
                         after_host_limits_read(
                             lambda: _with_own_duration(
