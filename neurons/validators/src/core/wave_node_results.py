@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 
+from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.efa_link_probe import has_live_efa_port
 from services.node_check_locks import NodeOfMiner
@@ -65,6 +66,19 @@ def keep_idle_checks_of_earlier_pass(later_pass: JobResult, earlier_result: JobR
 
 
 @dataclass(frozen=True)
+class ListingOfNode:
+    # what the miner lists for a node: a check under another price or endpoint is of another listing
+    price_per_gpu: float | None
+    address: str
+    port: int
+    ssh_port: int
+
+    @classmethod
+    def of(cls, executor_info: ExecutorSSHInfo) -> "ListingOfNode":
+        return cls(executor_info.price_per_gpu, executor_info.address, executor_info.port, executor_info.ssh_port)
+
+
+@dataclass(frozen=True)
 class RecordedVerdict:
     # the result of a run under a lease, so its run_id is set
     result: JobResult
@@ -100,8 +114,9 @@ class WaveNodeResults:
         self._nodes_yielded_to_a_running_recheck: set[NodeOfMiner] = set()
         self._no_yielded_node_is_being_rechecked = asyncio.Event()
         self._no_yielded_node_is_being_rechecked.set()
-        # resolved True once the recheck of a yielded node began, False when the lane will not run it
-        self._recheck_began_by_yielded_node: dict[NodeOfMiner, asyncio.Future[bool]] = {}
+        # resolved once the recheck of a yielded node ended: True when the wave must check the node after all
+        self._recheck_left_yielded_node_to_the_wave: dict[NodeOfMiner, asyncio.Future[bool]] = {}
+        self._listing_the_miner_gave_the_wave: dict[NodeOfMiner, ListingOfNode] = {}
         self._cycle_recorded_checked_nodes_as_validated = False
         # rented, a RoCE or EFA host, other GPUs than published, listed by two miners: no recheck runs on these
         # while the wave is open
@@ -116,6 +131,7 @@ class WaveNodeResults:
             self.is_closed
             or self._is_rented_at_wave_start(verdict.result.executor_info.uuid)
             or self._wave_must_check_node_itself(verdict)
+            or self._was_reached_under_another_listing_than_the_waves(verdict)
             or (accepted is not None and accepted.result.run_id > verdict.result.run_id)
         ):
             return
@@ -128,6 +144,18 @@ class WaveNodeResults:
         if verdict.result.is_successful:
             # the wave's failure it was held for no longer stands, and an aborted cycle would still send it
             self._drop_held_resets_of_node(verdict.node)
+
+    def note_listing_the_miner_gave_the_wave(self, miner_hotkey: str, executor_info: ExecutorSSHInfo) -> None:
+        node = NodeOfMiner.of(miner_hotkey, executor_info.uuid)
+        self._listing_the_miner_gave_the_wave[node] = ListingOfNode.of(executor_info)
+        accepted = self._recheck_verdicts.get(node)
+        if accepted is not None and self._was_reached_under_another_listing_than_the_waves(accepted):
+            del self._recheck_verdicts[node]
+
+    def _was_reached_under_another_listing_than_the_waves(self, verdict: RecordedVerdict) -> bool:
+        # it would pay the old price and publish the old endpoint
+        listing = self._listing_the_miner_gave_the_wave.get(verdict.node)
+        return listing is not None and listing != ListingOfNode.of(verdict.result.executor_info)
 
     def _is_rented_at_wave_start(self, executor_id: str) -> bool:
         rented = self._rented_at_wave_start
@@ -160,9 +188,9 @@ class WaveNodeResults:
     def _result_as_this_wave_pays_it(self, verdict: RecordedVerdict) -> JobResult:
         recheck_result = verdict.result.model_copy(deep=True)
         rented = self._rented_at_wave_start
-        if not rented or recheck_result.job_batch_id == self.job_batch_id:
+        if not rented:
             return recheck_result.model_copy(update={"job_batch_id": self.job_batch_id})
-        # a recheck started under an earlier cycle read its pay flags and filler averages from that cycle's list
+        # the wave pays by the list it started with: a recheck read another one, a later or an earlier cycle's
         paid_by_this_wave = _carried_row(
             recheck_result,
             recheck_result,
@@ -173,12 +201,8 @@ class WaveNodeResults:
         )
         if paid_by_this_wave.spec is not None:
             # the published spec names the tier too
-            paid_by_this_wave.spec["is_spot"] = paid_by_this_wave.is_spot
+            paid_by_this_wave.spec["is_spot"] = str(paid_by_this_wave.executor_info.uuid) in rented.spot_executor_ids
         return paid_by_this_wave
-
-    def verdict_result_of_node(self, miner_hotkey: str, executor_id: str) -> JobResult | None:
-        accepted = self._recheck_verdicts.get(NodeOfMiner.of(miner_hotkey, executor_id))
-        return accepted.result if accepted is not None else None
 
     def accepted_result_of_run(self, miner_hotkey: str, recheck_result: JobResult) -> JobResult | None:
         accepted = self._recheck_verdicts.get(NodeOfMiner.of(miner_hotkey, recheck_result.executor_info.uuid))
@@ -207,27 +231,27 @@ class WaveNodeResults:
         self._nodes_yielded_to_a_running_recheck.add(node)
         self._no_yielded_node_is_being_rechecked.clear()
 
-    def note_recheck_of_node_began(self, node: NodeOfMiner) -> None:
-        self._tell_whether_recheck_of_yielded_node_began(node, True)
-
-    def note_recheck_of_node_ended(self, node: NodeOfMiner, recheck_did_not_run: bool = False) -> None:
+    def note_recheck_of_node_ended(self, node: NodeOfMiner, wave_checks_node_left_without_verdict: bool) -> None:
         self._nodes_yielded_to_a_running_recheck.discard(node)
         if not self._nodes_yielded_to_a_running_recheck:
             self._no_yielded_node_is_being_rechecked.set()
-        self._tell_whether_recheck_of_yielded_node_began(node, not recheck_did_not_run)
-
-    def _tell_whether_recheck_of_yielded_node_began(self, node: NodeOfMiner, began: bool) -> None:
-        waiting_wave_check = self._recheck_began_by_yielded_node.pop(node, None)
+        waiting_wave_check = self._recheck_left_yielded_node_to_the_wave.pop(node, None)
         if waiting_wave_check is not None and not waiting_wave_check.done():
-            waiting_wave_check.set_result(began)
+            waiting_wave_check.set_result(
+                wave_checks_node_left_without_verdict and node not in self._recheck_verdicts
+            )
 
-    async def recheck_of_yielded_node_begins(self, node: NodeOfMiner, max_seconds: float) -> bool:
-        # False: the lane will not run the recheck, so the wave checks the node after all
-        began = self._recheck_began_by_yielded_node.setdefault(node, asyncio.get_running_loop().create_future())
+    async def recheck_leaves_yielded_node_to_the_wave(self, node: NodeOfMiner, max_seconds: float) -> bool:
+        # True: the recheck ended, or never ran, and gave the node no verdict, so the wave checks it after all
+        if node not in self._nodes_yielded_to_a_running_recheck:
+            return False
+        left_to_the_wave = self._recheck_left_yielded_node_to_the_wave.setdefault(
+            node, asyncio.get_running_loop().create_future()
+        )
         try:
-            return await asyncio.wait_for(asyncio.shield(began), max_seconds)
+            return await asyncio.wait_for(asyncio.shield(left_to_the_wave), max_seconds)
         except TimeoutError:
-            return True
+            return False
 
     async def wait_for_rechecks_of_yielded_nodes(self, max_seconds: float) -> None:
         # a node the wave gave up has no row until its recheck ends; closing before that costs it the cycle
@@ -338,10 +362,6 @@ class RecheckVerdicts:
         if self.wave_results is not None:
             self.wave_results.note_cycle_recorded_checked_nodes_as_validated()
 
-    def note_recheck_of_node_began(self, node: NodeOfMiner) -> None:
+    def note_recheck_of_node_ended(self, node: NodeOfMiner, wave_checks_node_left_without_verdict: bool) -> None:
         if self.wave_results is not None:
-            self.wave_results.note_recheck_of_node_began(node)
-
-    def note_recheck_of_node_ended(self, node: NodeOfMiner, recheck_did_not_run: bool = False) -> None:
-        if self.wave_results is not None:
-            self.wave_results.note_recheck_of_node_ended(node, recheck_did_not_run)
+            self.wave_results.note_recheck_of_node_ended(node, wave_checks_node_left_without_verdict)

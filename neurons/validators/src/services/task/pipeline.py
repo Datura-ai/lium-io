@@ -518,6 +518,8 @@ def should_yield_to_recheck(ctx: Context) -> bool:
     published_gpu_uuids = request.gpu_uuids_last_published_for_node
     return (
         not request.node_is_kept_for_the_wave()
+        # a passed idle check is cached for hours: the recheck would skip it and its row would lack the proof
+        and not ctx.idle_checks_passed
         and not has_live_rental(ctx)
         and not scraped_specs.get("infiniband_ports")
         and bool(scraped_gpu_uuids)

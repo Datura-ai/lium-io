@@ -52,7 +52,7 @@ async def test_the_wave_closes_only_once_the_recheck_of_a_node_it_yielded_has_en
     await asyncio.sleep(0)
     closed_while_the_recheck_ran = node_results.is_closed
 
-    node_results.note_recheck_of_node_ended(yielded_node)
+    node_results.note_recheck_of_node_ended(yielded_node, wave_checks_node_left_without_verdict=False)
     await asyncio.wait_for(collect, timeout=1)
 
     assert not closed_while_the_recheck_ran

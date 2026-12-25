@@ -488,7 +488,7 @@ class ExpressLane:
 
         # Removed from the portal (or validated by the cycle) before this lane got to it.
         for executor_id in [e for e in self._pending if e not in present and locks.owner_of(e) is None]:
-            del self._pending[executor_id]
+            self._tell_wave_recheck_of_node_ended(self._pending.pop(executor_id), recheck_did_not_run=True)
         for executor_id in [e for e in self._recheck_pending if e not in present and locks.owner_of(e) is None]:
             self._tell_wave_recheck_of_node_ended(self._recheck_pending.pop(executor_id), recheck_did_not_run=True)
 
@@ -632,9 +632,6 @@ class ExpressLane:
         lease: NodeCheckLease,
     ) -> None:
         # no await here: the hold on the job files directory is taken before a new cycle can remove it
-        self.miner_service.recheck_verdicts.note_recheck_of_node_began(
-            NodeOfMiner.of(pending.miner_hotkey, pending.executor.id)
-        )
         if pending.requested:
             self._recheck_runs[pending.executor.id] += 1
         self._directories_in_use[inputs.encrypted_files.tmp_directory] += 1
@@ -643,9 +640,11 @@ class ExpressLane:
         task.add_done_callback(self._tasks.discard)
 
     def _tell_wave_recheck_of_node_ended(self, pending: _Pending, recheck_did_not_run: bool = False) -> None:
-        # the wave waits before it closes for a node it left to a recheck, and checks one whose recheck did not run
+        # the wave waits for a node it left to a recheck, and checks one whose recheck gave it no verdict; a new
+        # node's first pass records none, so only one that did not run goes back to the wave
         self.miner_service.recheck_verdicts.note_recheck_of_node_ended(
-            NodeOfMiner.of(pending.miner_hotkey, pending.executor.id), recheck_did_not_run
+            NodeOfMiner.of(pending.miner_hotkey, pending.executor.id),
+            wave_checks_node_left_without_verdict=recheck_did_not_run or pending.is_recheck_of_validated_node,
         )
 
     def _current_wave_job_batch_id(self) -> str | None:
@@ -863,6 +862,7 @@ class ExpressLane:
             # DAH-8886: only a run with a verdict; one without (above) never replaces the wave's own check
             self.miner_service.recheck_verdicts.record(result, miner.hotkey, miner.coldkey)
             if passed and self.miner_service.open_wave_decides_who_holds_the_gpus_of(result, miner.hotkey):
+                self.miner_service.count_passed_recheck_in_the_waves_outage_share(result, miner.hotkey)
                 with suppress(Exception):
                     await self._end_recheck(pending)
                 logger.info(

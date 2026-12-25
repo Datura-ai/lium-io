@@ -247,16 +247,42 @@ def test_a_verdict_from_an_earlier_cycle_takes_its_spot_tier_from_the_wave_it_co
     assert counted.spec["is_spot"] is True
 
 
-def test_a_verdict_of_the_waves_own_cycle_keeps_what_its_newer_read_of_the_rented_list_found() -> None:
+def test_a_verdict_of_the_waves_own_cycle_is_paid_by_the_list_the_wave_started_with() -> None:
     verdicts = _recheck_verdicts()
-    recheck_result = _result(run_id=1, batch=BATCH)
-    recheck_result.is_new_rentals_paused = True
-    wave_results = verdicts.open_wave_results(BATCH, _rented_list())
+    recheck_that_read_a_later_list = _result(run_id=1, batch=BATCH)
+    recheck_that_read_a_later_list.is_new_rentals_paused = True
+    wave_results = verdicts.open_wave_results(BATCH, _rented_list(maintenance_executor_ids=[NODE]))
 
-    verdicts.record(recheck_result, "miner-a", "coldkey-a")
+    verdicts.record(recheck_that_read_a_later_list, "miner-a", "coldkey-a")
 
     [counted] = _rows_counted_for_the_cycle(wave_results, [])
-    assert counted.is_new_rentals_paused is True
+    assert (counted.is_in_maintenance, counted.is_new_rentals_paused) == (True, False)
+
+
+def test_a_verdict_reached_under_another_listing_than_the_miner_gave_the_wave_does_not_count() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    listed_for_the_wave = _result().executor_info.model_copy(update={"price_per_gpu": 2.5})
+    wave_results.note_listing_the_miner_gave_the_wave("miner-a", listed_for_the_wave)
+
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+
+    assert not wave_results.has_verdict("miner-a", NODE)
+
+
+@pytest.mark.parametrize("changed_field", [{"price_per_gpu": 2.5}, {"address": "10.0.0.6"}, {"ssh_port": 2201}])
+def test_a_verdict_the_wave_holds_is_dropped_when_the_miner_gives_the_wave_another_listing(
+    changed_field: dict[str, float | str | int],
+) -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+
+    wave_results.note_listing_the_miner_gave_the_wave(
+        "miner-a", _result().executor_info.model_copy(update=changed_field)
+    )
+
+    assert not wave_results.has_verdict("miner-a", NODE)
 
 
 def test_a_pass_older_than_one_cycle_does_not_count_for_the_next_wave(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,7 +360,7 @@ async def test_the_wave_waits_for_the_recheck_of_a_node_it_yielded() -> None:
     await asyncio.sleep(0)
     waited_while_the_recheck_ran = not wait.done()
 
-    wave_results.note_recheck_of_node_ended(yielded_node)
+    wave_results.note_recheck_of_node_ended(yielded_node, wave_checks_node_left_without_verdict=False)
     await asyncio.wait_for(wait, timeout=1)
 
     assert waited_while_the_recheck_ran
@@ -408,28 +434,50 @@ def test_a_check_that_withheld_its_verdict_is_no_full_check(reason_of_a_withheld
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recheck_did_not_run", [True, False])
-async def test_the_waves_check_of_a_yielded_node_learns_whether_its_recheck_runs(recheck_did_not_run: bool) -> None:
-    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+@pytest.mark.parametrize("recheck_gave_a_verdict", [True, False])
+async def test_the_wave_checks_a_yielded_node_itself_only_when_its_recheck_gave_no_verdict(
+    recheck_gave_a_verdict: bool,
+) -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
     yielded_node = NodeOfMiner.of("miner-a", NODE)
-    recheck_begins = asyncio.create_task(wave_results.recheck_of_yielded_node_begins(yielded_node, max_seconds=60))
+    wave_results.note_node_yielded_to_recheck(yielded_node)
+    left_to_the_wave = asyncio.create_task(
+        wave_results.recheck_leaves_yielded_node_to_the_wave(yielded_node, max_seconds=60)
+    )
     await asyncio.sleep(0)
+    if recheck_gave_a_verdict:
+        verdicts.record(_result(passed=False, run_id=1), "miner-a", "coldkey-a")
 
-    if recheck_did_not_run:
-        wave_results.note_recheck_of_node_ended(yielded_node, recheck_did_not_run=True)
-    else:
-        wave_results.note_recheck_of_node_began(yielded_node)
+    wave_results.note_recheck_of_node_ended(yielded_node, wave_checks_node_left_without_verdict=True)
 
-    assert await asyncio.wait_for(recheck_begins, timeout=1) is not recheck_did_not_run
+    assert await asyncio.wait_for(left_to_the_wave, timeout=1) is not recheck_gave_a_verdict
 
 
 @pytest.mark.asyncio
-async def test_the_waves_check_of_a_yielded_node_stops_waiting_for_the_lane_at_its_limit() -> None:
+async def test_a_new_nodes_first_pass_never_leaves_the_node_to_the_wave() -> None:
     wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+    yielded_node = NodeOfMiner.of("miner-a", NODE)
+    wave_results.note_node_yielded_to_recheck(yielded_node)
+    left_to_the_wave = asyncio.create_task(
+        wave_results.recheck_leaves_yielded_node_to_the_wave(yielded_node, max_seconds=60)
+    )
+    await asyncio.sleep(0)
 
-    recheck_begins = await wave_results.recheck_of_yielded_node_begins(NodeOfMiner.of("miner-a", NODE), 0.01)
+    wave_results.note_recheck_of_node_ended(yielded_node, wave_checks_node_left_without_verdict=False)
 
-    assert recheck_begins
+    assert await asyncio.wait_for(left_to_the_wave, timeout=1) is False
+
+
+@pytest.mark.asyncio
+async def test_the_waves_check_of_a_yielded_node_stops_waiting_for_its_recheck_at_its_limit() -> None:
+    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+    yielded_node = NodeOfMiner.of("miner-a", NODE)
+    wave_results.note_node_yielded_to_recheck(yielded_node)
+
+    left_to_the_wave = await wave_results.recheck_leaves_yielded_node_to_the_wave(yielded_node, 0.01)
+
+    assert not left_to_the_wave
 
 
 def test_a_pass_carried_from_between_two_waves_is_no_reading_of_what_the_validator_reaches_now() -> None:

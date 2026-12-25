@@ -433,3 +433,14 @@ def test_dah8541_a_list_holding_only_a_hold_taken_once_free_is_not_published_ear
     published = tally.add([deferred, failing] + [_result([], passed=True) for _ in range(8)], "miner-a")
 
     assert published == [failing]
+
+
+def test_a_node_that_passed_since_its_early_report_keeps_the_pass_when_the_cycle_end_silencer_fired() -> None:
+    tally = RunningOutageTally(BATCH)
+    passed_since = _result([], passed=True)
+    tally.published_early = {NodeOfMiner.of("miner-a", passed_since.executor_info.uuid)}
+    hidden_before_the_cycle = {str(passed_since.executor_info.uuid).lower(): [BY_MINER]}
+
+    tally.restore_published_early([passed_since], hidden_before_the_cycle, "miner-a")
+
+    assert passed_since.availability_errors == []

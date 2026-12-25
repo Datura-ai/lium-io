@@ -477,9 +477,10 @@ class RunningOutageTally:
         checked, unreachable = _checked_and_unreachable(
             [result for result in job_results if result.job_batch_id == self.job_batch_id]
         )
+        unreachable_result_ids = {id(failed) for failed in unreachable}
         for result in checked:
             node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
-            self._is_unreachable_by_checked_node[node] = any(result is failed for failed in unreachable)
+            self._is_unreachable_by_checked_node[node] = id(result) in unreachable_result_ids
         if self.checked_count < SMALLEST_FLEET_THAT_CAN_SHOW_AN_OUTAGE or is_our_own_outage(
             self.unreachable_count, self.checked_count
         ):
@@ -504,7 +505,8 @@ class RunningOutageTally:
         """
         for result in job_results:
             uuid = str(result.executor_info.uuid)
-            if NodeOfMiner.of(miner_hotkey, uuid) not in self.published_early:
+            # a node that passed since its early report keeps the pass
+            if result.is_successful or NodeOfMiner.of(miner_hotkey, uuid) not in self.published_early:
                 continue
             before = published_before.get(uuid.lower())
             if before is None:

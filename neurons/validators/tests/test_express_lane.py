@@ -1440,6 +1440,53 @@ async def test_a_passed_recheck_takes_the_node_out_of_the_waves_unreachable_shar
 
 
 @pytest.mark.asyncio
+async def test_a_passed_recheck_with_other_gpus_than_published_leaves_the_waves_unreachable_share(
+    monkeypatch, wallet
+) -> None:
+    node = str(uuid4())
+    harness = _harness_whose_wave_counts_outages(monkeypatch, node, checked_count=100)
+    await _request_recheck_of_validated_node(harness, node)
+    harness.miner_service.spec_publisher.published_gpu_uuids[node] = {"gpu-of-the-last-published-spec"}
+    harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
+    tally = harness.miner_service.outage_tally
+    tally.add(_unreachable_job(_payload().model_copy(update={"job_batch_id": CYCLE_BATCH_ID}), node)["results"], "miner-a")
+
+    def reachable_with_another_gpu(payload: MinerJobRequestPayload, executor_id: str) -> dict:
+        reachable = _job_result(executor_id, job_batch_id=payload.job_batch_id)
+        reachable.availability_errors = []
+        reachable.spec = {"gpu": {"count": 1, "details": [{"uuid": "GPU-put-in-since"}]}}
+        return {"results": [reachable]}
+
+    harness.job_for = reachable_with_another_gpu
+
+    await harness.tick_and_settle()
+
+    assert tally.unreachable_count == 0
+
+
+@pytest.mark.asyncio
+async def test_the_wave_learns_that_a_new_node_gone_from_the_portal_gets_no_first_pass(monkeypatch, wallet) -> None:
+    node = str(uuid4())
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(node)]}, [_Neuron("miner-a")])
+    harness.release.clear()
+    wave_results = harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
+    wave_lease = harness.miner_service.locks.take_for_wave(node, "miner-a")
+    await harness.lane.tick()
+    harness.miner_service.locks.release(wave_lease)
+    yielded_node = NodeOfMiner.of("miner-a", node)
+    wave_results.note_node_yielded_to_recheck(yielded_node)
+    left_to_the_wave = asyncio.create_task(
+        wave_results.recheck_leaves_yielded_node_to_the_wave(yielded_node, max_seconds=60)
+    )
+    await asyncio.sleep(0)
+    harness.portal_api.get_all_executors.return_value = {"miner-a": []}
+
+    await harness.lane.tick()
+
+    assert await asyncio.wait_for(left_to_the_wave, timeout=1) is True
+
+
+@pytest.mark.asyncio
 async def test_the_wave_stops_waiting_for_a_yielded_node_once_its_recheck_ends(monkeypatch, wallet) -> None:
     node = str(uuid4())
     harness = _harness_with_a_requested_recheck_of_a_validated_node(monkeypatch, node)
@@ -1649,8 +1696,9 @@ async def test_the_waves_check_of_a_yielded_node_learns_that_the_lane_will_not_r
     wave_lease = harness.miner_service.locks.take_for_wave(node, "miner-a")
     await harness.tick_and_settle()
     harness.miner_service.locks.release(wave_lease)
-    recheck_begins = asyncio.create_task(
-        wave_results.recheck_of_yielded_node_begins(NodeOfMiner.of("miner-a", node), max_seconds=60)
+    wave_results.note_node_yielded_to_recheck(NodeOfMiner.of("miner-a", node))
+    left_to_the_wave = asyncio.create_task(
+        wave_results.recheck_leaves_yielded_node_to_the_wave(NodeOfMiner.of("miner-a", node), max_seconds=60)
     )
     await asyncio.sleep(0)
     harness.lane.backend_client.get_all_rented_executors.return_value = RentedExecutorsResponse(
@@ -1663,7 +1711,7 @@ async def test_the_waves_check_of_a_yielded_node_learns_that_the_lane_will_not_r
 
     await harness.tick_and_settle()
 
-    assert await asyncio.wait_for(recheck_begins, timeout=1) is False
+    assert await asyncio.wait_for(left_to_the_wave, timeout=1) is True
 
 
 @pytest.mark.asyncio
