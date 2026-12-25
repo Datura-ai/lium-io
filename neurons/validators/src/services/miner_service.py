@@ -688,7 +688,7 @@ class MinerService:
                 await measure_and_attach(results, decrypted_key, default_extra, job_started_at)
                 # DAH-5932: EFA pairs the same way, in whatever budget the RoCE sweep left.
                 await measure_and_attach_efa(results, decrypted_key, default_extra, job_started_at)
-                # DAH-8578: log only, whether pods of these hosts can reach each other.
+                # DAH-8578: a pair whose pods cannot reach each other loses its measured link.
                 await probe_and_log_overlay_path(
                     results, decrypted_key, default_extra, job_started_at, self.redis_service, payload.miner_hotkey
                 )
