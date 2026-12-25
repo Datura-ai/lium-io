@@ -7226,7 +7226,8 @@ class DockerService:
 
         DAH-5392: an unlisted `pod_*` other than ``pod_name`` is removed (with its volume) only when the
         backend confirms its rental closed: a create that waited may sweep after a newer create on the
-        same node, whose pod its older ``active_container_names`` do not name.
+        same node, whose pod its older ``active_container_names`` do not name. DAH-8882: a pod of our own
+        rental probe (recorded in Redis) goes without that answer; the backend does not know it.
 
         DAH-3257: ``host_probe`` supplies the `docker ps -a` listing; the removals still run here.
 
