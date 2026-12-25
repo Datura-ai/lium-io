@@ -13745,6 +13745,44 @@ async def test_a_renters_container_output_travels_in_its_own_field_alone(docker_
 
 
 @pytest.mark.asyncio
+async def test_a_renters_container_that_exits_after_the_key_step_still_sends_its_output(
+    docker_service, monkeypatch
+) -> None:
+    """DAH-8874: the last State read before "created" finds it stopped; no exec failed before that."""
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,))
+    client = docker_service.rental_docker_client_factory.client
+    client.running = False
+    calls: list[str] = []
+
+    async def log_tail(**_kwargs) -> str:
+        calls.append("log")
+        return "KeyError: 'renter output'\n"
+
+    async def cleanup(**_kwargs) -> bool:
+        calls.append("cleanup")
+        return False
+
+    client.container_log_tail = log_tail
+    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup)
+    payload = _filler_create_payload()
+    payload.workload_kind = WorkloadKind.CUSTOMER_RENTAL
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_filler_executor_info(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "finalize"
+    assert calls == ["log", "cleanup"]
+    assert result.container_output == "KeyError: 'renter output'"
+    assert "renter output" not in result.detail
+
+
+@pytest.mark.asyncio
 async def test_a_restarting_filler_whose_first_log_read_is_empty_is_read_again_before_cleanup(
     docker_service, monkeypatch
 ) -> None:

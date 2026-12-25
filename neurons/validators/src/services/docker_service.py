@@ -2153,7 +2153,12 @@ async def _reread_empty_exit_log_tail(
     environment: dict[str, str] | None,
     log_extra: dict,
 ) -> None:
-    if not isinstance(explained_failure, ImageExitedDuringKeyInjection) or explained_failure.log_tail:
+    # an image can also exit after the key step: the later execs and the last State read raise ContainerGoneBeforeExec
+    image_exited = isinstance(explained_failure, ImageExitedDuringKeyInjection) or (
+        isinstance(explained_failure, ContainerGoneBeforeExec)
+        and container_gone_cause(explained_failure.state) == "exited"
+    )
+    if not image_exited or explained_failure.log_tail:
         return
     for delay_s in EXIT_LOG_TAIL_REREAD_DELAYS_S:
         await asyncio.sleep(delay_s)
@@ -15265,7 +15270,11 @@ class DockerService:
             error_class = rental_docker_error_class(e) or port_collision_error_class(e)
             # DAH-5037: its own field, never in `error`, which the backend's GPU-fault check reads
             last_exc = _last_attempt_exception(e)
-            log_tail = last_exc.log_tail if isinstance(last_exc, ImageExitedDuringKeyInjection) else ""
+            log_tail = (
+                last_exc.log_tail
+                if isinstance(last_exc, (ImageExitedDuringKeyInjection, ContainerGoneBeforeExec))
+                else ""
+            )
             is_filler = payload.workload_kind == WorkloadKind.FILLER
             log_text = _m(
                 "Failed create_container",
