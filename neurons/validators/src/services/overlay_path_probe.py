@@ -15,7 +15,7 @@ import contextlib
 import logging
 import re
 import shlex
-from collections import Counter
+from collections import defaultdict
 
 import asyncssh
 from pydantic import BaseModel
@@ -260,12 +260,19 @@ async def _probe_and_log_pair(
 
 
 def _drop_links_without_an_overlay(results: list[JobResult], paths: list[ProbedPair]) -> list[str]:
-    """No measured link for a pair without a reply, nor for any pair of a host whose overlay port is held or that got no
-    reply from two peers and one from none. Returns those hosts. A probe that did not run changes nothing."""
+    """No measured link for a pair without a reply, nor for any pair of a host whose overlay port is held, or that got no
+    reply at all from two or more peers of which one answered another host. Returns those hosts. A probe that did not run
+    changes nothing."""
     silent_pairs = [{pair.server_uuid, pair.client_uuid} for pair in paths if pair.path.replies == 0]
     answered = {host for pair in paths if pair.path.replies for host in (pair.server_uuid, pair.client_uuid)}
-    silent_peers = Counter(host for pair in silent_pairs for host in pair)
-    cut_off = {host for host, peers in silent_peers.items() if peers > 1 and host not in answered}
+    silent_peers: dict[str, set[str]] = defaultdict(set)
+    for server_uuid, client_uuid in silent_pairs:
+        silent_peers[server_uuid].add(client_uuid)
+        silent_peers[client_uuid].add(server_uuid)
+    # A peer that answered nobody may be the one that fails: only a peer that answered another host puts it on this host.
+    cut_off = {
+        host for host, peers in silent_peers.items() if len(peers) > 1 and host not in answered and peers & answered
+    }
     cut_off |= {pair.server_uuid for pair in paths if pair.path.server_overlay_port == "busy"}
     cut_off |= {pair.client_uuid for pair in paths if pair.path.client_overlay_port == "busy"}
     for result in results:

@@ -345,6 +345,24 @@ async def test_a_host_without_an_overlay_loses_every_link_and_its_peers_keep_the
 
 
 @pytest.mark.asyncio
+async def test_a_good_host_that_met_only_the_two_failing_hosts_keeps_its_links(monkeypatch):
+    hosts = _segment(5)
+    failing = {"h0", "h2"}
+    met_by_h3 = set()
+
+    def path_of(*pair):
+        if "h3" in pair:
+            met_by_h3.update(set(pair) - {"h3"})
+        return {"replies": 0 if failing & set(pair) else 5}
+
+    await _swept(monkeypatch, hosts, path_of)
+
+    assert met_by_h3 == failing
+    good = sorted({host.executor_info.uuid for host in hosts} - failing)
+    assert _measured_pairs(hosts) == {f"{a}-{b}" for a in good for b in good if a < b}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("taken_by", ["renting", "just_rented"])
 @pytest.mark.parametrize("path", [{"replies": 0}, {"replies": None, "server_overlay_port": "busy"}])
 async def test_a_host_a_renter_took_during_the_cycle_costs_no_link(monkeypatch, taken_by, path):
