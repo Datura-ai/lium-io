@@ -10877,8 +10877,10 @@ class DockerService:
                 # rm -f first: the volume is the renter's, so whatever sits at the target
                 # (a FIFO would block the open forever) is unlinked, not opened; the timeout is the
                 # backstop, after which the `rm -fv` below kills the container.
+                # --network none: the copy needs no network, and on a bridge a host with IPv4 forwarding off
+                # makes Docker warn on stderr, which fails the step although the script was copied.
                 command = (
-                    f"/usr/bin/docker run --rm -i -v "
+                    f"/usr/bin/docker run --rm -i --network none -v "
                     f"{_quote_safe_docker_volume_name(local_volume, field_name='local_volume')}:/mnt "
                     f"--name {temp_container_name} --entrypoint sh "
                     f"daturaai/compute-subnet-executor:latest -c "

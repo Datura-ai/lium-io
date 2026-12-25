@@ -70,6 +70,8 @@ async def test_volume_script_copy_finishes_before_the_temp_container_is_removed(
 
     copy_index = next(i for i, c in enumerate(service.commands) if "> /mnt/run_jupyter.sh" in c)
     assert " -d " not in service.commands[copy_index]
+    # a bridge network lets Docker's IPv4 forwarding warning reach stderr, which fails the step
+    assert " --network none " in service.commands[copy_index]
     # a renter-placed FIFO at the target must be unlinked, not opened
     assert "rm -f /mnt/run_jupyter.sh && " in service.commands[copy_index]
     assert "docker rm -fv" in service.commands[copy_index + 1]
