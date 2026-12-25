@@ -12,6 +12,7 @@ from services.executor_rollout import (
     session_kept_hotkeys,
     withhold_rental_change_verdicts,
 )
+from services.node_check_locks import NodeOfMiner
 from services.task.models import build_msg
 from test_executor_rollout_grace import _failed, _scored, _validator_process
 from test_rented_host_gpu_fault_reset import _redis_service
@@ -212,7 +213,7 @@ async def test_dah8541_an_entry_the_node_takes_once_free_does_not_stop_the_withh
 
 @pytest.mark.asyncio
 async def test_a_failure_published_early_stands():
-    _, withheld = await _rule([_fail(PORTS)], _listed(), _listed(fillers={NODE: ["f"]}), published_early={NODE})
+    _, withheld = await _rule([_fail(PORTS)], _listed(), _listed(fillers={NODE: ["f"]}), published_early={NodeOfMiner.of(MINER, NODE)})
     assert withheld == []
 
 

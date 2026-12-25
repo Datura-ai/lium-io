@@ -14,6 +14,7 @@ from core.wave_node_results import WaveNodeResults
 from core.wave_rollout import WaveRollout
 from services.machine_spec_publisher import MachineSpecPublisher
 from services.miner_service import MinerService
+from services.node_check_locks import NodeOfMiner
 from services.task.availability import (
     RunningOutageTally,
     silence_availability_errors_on_our_own_outage,
@@ -91,7 +92,7 @@ async def test_only_an_unrented_validator_reading_that_failed_is_published_early
         assert args == ([candidate], "miner-hotkey", "miner-coldkey")
         assert kwargs == {"is_whole_miner_batch": False, "published_early": True}
         assert candidate.scored_at is None
-        assert service.outage_tally.published_early == {candidate.executor_info.uuid}
+        assert service.outage_tally.published_early == {NodeOfMiner.of("miner-hotkey", candidate.executor_info.uuid)}
     else:
         service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
@@ -136,7 +137,7 @@ def test_the_cycle_end_silencer_gives_nodes_published_early_their_state_from_bef
     as does every node not published early: the backend leaves their stored errors alone."""
     tally = RunningOutageTally(BATCH)
     listed, hidden, gpu, unknown = _result([SSH]), _result([SSH]), _result([SSH, GPU_LOST]), _result([SSH])
-    tally.published_early = {r.executor_info.uuid for r in (listed, hidden, gpu, unknown)}
+    tally.published_early = {NodeOfMiner.of("miner-a", r.executor_info.uuid) for r in (listed, hidden, gpu, unknown)}
     before = {
         str(listed.executor_info.uuid).lower(): [],
         str(hidden.executor_info.uuid).lower(): [BY_MINER],
@@ -146,7 +147,7 @@ def test_the_cycle_end_silencer_gives_nodes_published_early_their_state_from_bef
     cycle = [listed, hidden, gpu, unknown, *later]
 
     assert silence_availability_errors_on_our_own_outage(cycle) == 10
-    tally.restore_published_early(cycle, before)
+    tally.restore_published_early(cycle, before, "miner-a")
 
     assert listed.availability_errors == []
     assert hidden.availability_errors == [BY_MINER]

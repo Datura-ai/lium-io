@@ -387,6 +387,9 @@ def _is_the_validators_own_reading(job_result: JobResult, count_kept: bool = Fal
     both sides, and the silencer leaves it alone. A wave-wide drop by one miner would otherwise
     read as our outage and silence real SSH failures on the rest of the cycle.
     """
+    if job_result.carried_from_between_waves:
+        # checked before this cycle began: it says nothing about what the validator can reach now
+        return False
     errors = job_result.availability_errors
     if errors is None:
         # a run that reached the node but keeps the stored list (it stopped before the hold re-reads) still read it.
@@ -458,8 +461,8 @@ class RunningOutageTally:
         self.rented_executor_ids = rented_executor_ids
         # each node's newest reading, so a recheck of a node the wave has counted replaces it
         self._is_unreachable_by_checked_node: dict[NodeOfMiner, bool] = {}
-        # executor uuids published early this cycle
-        self.published_early: set[str] = set()
+        # nodes published early this cycle
+        self.published_early: set[NodeOfMiner] = set()
 
     @property
     def checked_count(self) -> int:
@@ -492,7 +495,7 @@ class RunningOutageTally:
         ]
 
     def restore_published_early(
-        self, job_results: list[JobResult], published_before: dict[str, list[dict]]
+        self, job_results: list[JobResult], published_before: dict[str, list[dict]], miner_hotkey: str
     ) -> None:
         """After the cycle-end silencer fired: a node published early gets back the list the last cycle
         published for it (published_before), so a node hidden before this cycle stays hidden and one
@@ -501,7 +504,7 @@ class RunningOutageTally:
         """
         for result in job_results:
             uuid = str(result.executor_info.uuid)
-            if uuid not in self.published_early:
+            if NodeOfMiner.of(miner_hotkey, uuid) not in self.published_early:
                 continue
             before = published_before.get(uuid.lower())
             if before is None:

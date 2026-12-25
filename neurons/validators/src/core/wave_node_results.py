@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.efa_link_probe import has_live_efa_port
 from services.node_check_locks import NodeOfMiner
+from services.redis_service import gpu_uuid_key
 from services.roce_link_probe import roce_fabric_host_of
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.executor_rollout import _carried_row
@@ -95,6 +96,7 @@ class WaveNodeResults:
         if (
             self.is_closed
             or self._is_rented_at_wave_start(verdict.result.executor_info.uuid)
+            or self._has_gpu_banned_at_wave_start(verdict.result)
             or (accepted is not None and accepted.result.run_id > verdict.result.run_id)
         ):
             return
@@ -112,12 +114,21 @@ class WaveNodeResults:
         rented = self._rented_at_wave_start
         return bool(rented) and str(executor_id).lower() in {str(rented_id).lower() for rented_id in rented.executors}
 
+    def _has_gpu_banned_at_wave_start(self, recheck_result: JobResult) -> bool:
+        # the wave's own check decides what a banned card costs the node
+        rented = self._rented_at_wave_start
+        return bool(rented) and not {gpu_uuid_key(guid) for guid in rented.banned_guids}.isdisjoint(
+            _gpu_uuids(recheck_result)
+        )
+
     def _result_as_this_wave_pays_it(self, verdict: RecordedVerdict) -> JobResult:
         recheck_result = verdict.result.model_copy(deep=True)
         rented = self._rented_at_wave_start
         if not rented or recheck_result.job_batch_id == self.job_batch_id:
             return recheck_result.model_copy(update={"job_batch_id": self.job_batch_id})
-        # a recheck started under an earlier cycle read its pay flags, ban and filler averages from that cycle's list
+        # a recheck started under an earlier cycle read its pay flags, ban, filler averages and GPU splitting from
+        # that cycle's list
+        gpu_splitting_min_count = rented.gpu_splitting_config.get(str(recheck_result.executor_info.uuid))
         return _carried_row(
             recheck_result,
             recheck_result,
@@ -125,6 +136,9 @@ class WaveNodeResults:
             verdict.miner_hotkey,
             verdict.miner_coldkey,
             job_batch_id=self.job_batch_id,
+            gpu_splitting_min_count=gpu_splitting_min_count,
+            supports_gpu_splitting=bool((recheck_result.spec or {}).get("storage_limit_supported", False))
+            and gpu_splitting_min_count is not None,
         )
 
     def accepted_result_of_run(self, miner_hotkey: str, recheck_result: JobResult) -> JobResult | None:
@@ -262,6 +276,7 @@ class RecheckVerdicts:
         oldest_recorded_at = time.monotonic() - VERDICT_BETWEEN_WAVES_MAX_AGE_SECONDS
         for verdict in self._recorded_between_waves.values():
             if verdict.result.is_successful and verdict.recorded_at_monotonic >= oldest_recorded_at:
+                verdict.result.carried_from_between_waves = True
                 self.wave_results.accept(verdict)
         self._recorded_between_waves = {}
         return self.wave_results

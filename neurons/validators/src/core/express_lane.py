@@ -161,6 +161,8 @@ class _Pending:
     wave_at_first_sight: str | None = None
     # the wave was asked to yield the node: its slot stays reserved until the wave lets go of the node
     asked_wave_to_yield: bool = False
+    # the validator lost this recheck's session and repeats it at once: the wave still waits for its verdict
+    runs_again_at_once: bool = False
     # Taken only because it was requested: never queued in _pending, so the wave never leaves it out.
     recheck_only: bool = False
     # Picked this tick because a recheck was requested; its run spends the request's budget.
@@ -487,7 +489,7 @@ class ExpressLane:
         for executor_id in [e for e in self._pending if e not in present and locks.owner_of(e) is None]:
             del self._pending[executor_id]
         for executor_id in [e for e in self._recheck_pending if e not in present and locks.owner_of(e) is None]:
-            del self._recheck_pending[executor_id]
+            self._tell_wave_no_recheck_of_node_will_run(self._recheck_pending.pop(executor_id))
 
         # Oldest registration first; _launch applies the two caps that bound a registration flood.
         candidates.sort(key=lambda p: p.executor.created_at or p.first_seen_at)
@@ -537,14 +539,18 @@ class ExpressLane:
         rented_executor_ids = frozenset(str(rented_id).lower() for rented_id in rented_data.executors)
         rechecks_a_later_wave_served: list[_Pending] = []
         launched = 0
+        rechecks_the_wave_may_wait_for = [
+            pending for pending in candidates if pending.asked_wave_to_yield or pending.runs_again_at_once
+        ]
         # a node the wave yielded goes first, so no other node takes the slot reserved for it
         for pending in sorted(candidates, key=lambda candidate: not candidate.asked_wave_to_yield):
             if pending in waiting_for_the_wave_to_yield:
                 continue
-            # the wave let go of the node, or was replaced by a new one: the reservation ended with it
-            pending.asked_wave_to_yield = False
             if room <= 0:
                 break
+            # the wave let go of the node, or was replaced by a new one: the reservation ended with it
+            pending.asked_wave_to_yield = False
+            pending.runs_again_at_once = False
             if (
                 pending.miner_hotkey not in central
                 and per_miner[pending.miner_hotkey] >= settings.EXPRESS_LANE_MAX_IN_FLIGHT_PER_MINER
@@ -573,8 +579,11 @@ class ExpressLane:
                 # The wave is on the node: it publishes a new node at its end, and yields a validated one to
                 # its recheck between two steps; a later tick takes the freed node. Asked only with a slot
                 # free for it, which stays reserved; no run is spent.
-                if pending.is_recheck_of_validated_node:
-                    locks.ask_wave_to_yield(pending.executor.id)
+                # another miner's copy under the wave: its duplicate pass needs both rows, so the wave is not asked
+                if pending.is_recheck_of_validated_node and not locks.is_checked_by_wave_for_another_miner(
+                    pending.executor.id, pending.miner_hotkey
+                ):
+                    locks.ask_wave_to_yield(pending.executor.id, pending.miner_hotkey)
                     pending.asked_wave_to_yield = True
                     room -= 1
                     per_miner[pending.miner_hotkey] += 1
@@ -586,6 +595,10 @@ class ExpressLane:
             per_miner[pending.miner_hotkey] += 1
             self._start_verification(pending, miner, inputs, rented_data, lease)
             launched += 1
+        for pending in rechecks_the_wave_may_wait_for:
+            was_reached = not (pending.asked_wave_to_yield or pending.runs_again_at_once)
+            if was_reached and locks.owner_of(pending.executor.id) is not CheckOwner.RECHECK:
+                self._tell_wave_no_recheck_of_node_will_run(pending)
         # only here: an await inside the loop would let a new cycle remove the job files the runs above start on
         for pending in rechecks_a_later_wave_served:
             with suppress(Exception):
@@ -624,6 +637,12 @@ class ExpressLane:
         task = asyncio.create_task(self._verify(pending, miner, inputs, rented_data, lease))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _tell_wave_no_recheck_of_node_will_run(self, pending: _Pending) -> None:
+        # the wave waits before it closes for a node it left to a recheck
+        self.miner_service.recheck_verdicts.note_recheck_of_node_ended(
+            NodeOfMiner.of(pending.miner_hotkey, pending.executor.id)
+        )
 
     def _current_wave_job_batch_id(self) -> str | None:
         wave_results = self.miner_service.recheck_verdicts.wave_results
@@ -751,9 +770,8 @@ class ExpressLane:
             if pending.requested and self._recheck_runs.get(executor_id, 0) >= RECHECK_MAX_RUNS:
                 with suppress(Exception):
                     await self._end_recheck(pending)
-            self.miner_service.recheck_verdicts.note_recheck_of_node_ended(
-                NodeOfMiner.of(pending.miner_hotkey, executor_id)
-            )
+            if not pending.runs_again_at_once:
+                self._tell_wave_no_recheck_of_node_will_run(pending)
             self.miner_service.release_lease_once_probe_container_is_gone(lease)
             self._directories_in_use[directory] -= 1
             if self._directories_in_use[directory] <= 0:
@@ -1027,6 +1045,7 @@ class ExpressLane:
         # DAH-8886: the wave left the node to this recheck, so a run the validator itself lost is repeated at once
         validator_lost_the_recheck = reason == SESSION_LOST_IN_PORT_CHECK and pending.is_recheck_of_validated_node
         retry_seconds = 0 if validator_lost_the_recheck else retry_seconds_for(reason)
+        pending.runs_again_at_once = validator_lost_the_recheck
         pending.not_before = time.monotonic() + retry_seconds
         logger.info(
             _m(

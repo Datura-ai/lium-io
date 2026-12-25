@@ -81,9 +81,10 @@ class NodeCheckLocks:
         leases = self._leases_by_executor.get(executor_id)
         return leases[0] if leases and leases[0].owner is CheckOwner.RECHECK else None
 
-    def ask_wave_to_yield(self, executor_id: str) -> None:
+    def ask_wave_to_yield(self, executor_id: str, miner_hotkey: str) -> None:
+        # only the check of the miner the recheck is for: another miner's copy has no recheck to wait for
         for lease in self._leases_by_executor.get(executor_id, []):
-            if lease.owner is CheckOwner.WAVE:
+            if lease.owner is CheckOwner.WAVE and lease.miner_hotkey == miner_hotkey:
                 lease.yield_requested.set()
 
     def release(self, lease: NodeCheckLease) -> None:

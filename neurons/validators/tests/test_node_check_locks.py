@@ -21,15 +21,15 @@ def test_a_recheck_cannot_take_a_node_the_wave_is_checking() -> None:
     assert locks.owner_of("node") is CheckOwner.WAVE
 
 
-def test_the_wave_checks_one_node_for_two_miners_and_both_checks_are_asked_to_yield() -> None:
+def test_the_wave_checks_one_node_for_two_miners_and_only_the_rechecked_miners_check_is_asked_to_yield() -> None:
     locks = NodeCheckLocks()
 
     first_miners_lease = locks.take_for_wave("node", "miner-a")
     second_miners_lease = locks.take_for_wave("node", "miner-b")
-    locks.ask_wave_to_yield("node")
+    locks.ask_wave_to_yield("node", "miner-a")
 
     assert locks.is_checked_by_wave_for_another_miner("node", "miner-a")
-    assert first_miners_lease.yield_requested.is_set() and second_miners_lease.yield_requested.is_set()
+    assert first_miners_lease.yield_requested.is_set() and not second_miners_lease.yield_requested.is_set()
 
 
 def test_the_wave_never_checks_one_node_twice_at_once_for_one_miner() -> None:

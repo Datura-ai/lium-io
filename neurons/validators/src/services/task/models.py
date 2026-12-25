@@ -239,6 +239,8 @@ class JobResult(IncentiveFields):
     observed_at: float = Field(default_factory=time.monotonic, exclude=True)
     # DAH-8886: NodeCheckLease.run_id of the check that produced this result; None for a row built without one
     run_id: int | None = Field(default=None, exclude=True)
+    # DAH-8886: a recheck verdict from between two waves, counted for the wave that opened after it
+    carried_from_between_waves: bool = Field(default=False, exclude=True)
     # DAH-4658: the node's last scored result, standing in for a scrape the renter's GPU reset hid the cards
     # from; scored like the cycle it came from, never published
     carried_for_renter_gpu_reset: bool = Field(default=False, exclude=True)

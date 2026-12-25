@@ -303,10 +303,15 @@ async def test_the_wave_leaves_its_own_miners_idle_node_to_the_recheck_without_w
     node = str(uuid4())
     rest_miner_service.miner_returns(node)
     rest_miner_service.locks.take_for_recheck(node, "miner-a")
+    wave_results = _wave_results()
 
-    job = await _request(rest_miner_service, wave_results=_wave_results())
+    job = await _request(rest_miner_service, wave_results=wave_results)
+    wait_for_the_recheck = asyncio.create_task(wave_results.wait_for_rechecks_of_yielded_nodes(max_seconds=60))
+    await asyncio.sleep(0)
 
     assert job["results"] == []
+    assert not wait_for_the_recheck.done()
+    wait_for_the_recheck.cancel()
 
 
 @pytest.mark.asyncio

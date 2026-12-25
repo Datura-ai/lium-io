@@ -180,6 +180,8 @@ class MinerService:
                 job_log.info(
                     "Executor left to the express lane this cycle", executor_uuid=executor.uuid
                 )
+                if recheck_lease is not None and wave_results is not None:
+                    wave_results.note_node_yielded_to_recheck(NodeOfMiner.of(payload.miner_hotkey, executor.uuid))
                 continue
             if wave_checks_node_after_its_recheck:
                 if wave_results is not None:
@@ -366,7 +368,10 @@ class MinerService:
         # not put its earlier list back
         if self.outage_tally is None:
             return
-        self.outage_tally.published_early.discard(str(passed_recheck.executor_info.uuid))
+        executor_id = str(passed_recheck.executor_info.uuid)
+        if self.spec_publisher.express_passed(executor_id, passed_recheck.job_batch_id, miner_hotkey):
+            # only a pass the backend received: an unsent one leaves the node hidden as the early report left it
+            self.outage_tally.published_early.discard(NodeOfMiner.of(miner_hotkey, executor_id))
         counted = self._recheck_result_the_open_waves_outage_share_counts(passed_recheck, miner_hotkey)
         if counted is not None:
             self.outage_tally.add([counted], miner_hotkey)
@@ -611,7 +616,9 @@ class MinerService:
                 # the cycle's scored report of the node is on its way: no early one may land after it
                 return
             # recorded before the publish: a node hidden by a partial publish must be re-listable too
-            tally.published_early.update(str(result.executor_info.uuid) for result in early)
+            tally.published_early.update(
+                NodeOfMiner.of(job["miner_hotkey"], result.executor_info.uuid) for result in early
+            )
             await self.spec_publisher.publish_machine_specs(
                 early, job["miner_hotkey"], job["miner_coldkey"], is_whole_miner_batch=False, published_early=True
             )

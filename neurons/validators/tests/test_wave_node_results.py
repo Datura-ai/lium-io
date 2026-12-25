@@ -7,6 +7,7 @@ import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.node_check_locks import NodeOfMiner
+from services.task.availability import RunningOutageTally
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
 from services.task.service import HeldReset, TaskService
 
@@ -352,3 +353,41 @@ async def test_the_wait_for_a_yielded_nodes_recheck_ends_at_its_limit() -> None:
     wave_results.note_node_yielded_to_recheck(NodeOfMiner.of("miner-a", NODE))
 
     await asyncio.wait_for(wave_results.wait_for_rechecks_of_yielded_nodes(max_seconds=0.01), timeout=1)
+
+
+def test_a_verdict_of_a_node_with_a_gpu_banned_at_wave_start_is_left_to_the_waves_own_check() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, _rented_list(banned_guids=[GPU]))
+
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+
+    assert not wave_results.has_verdict("miner-a", NODE)
+
+
+def test_a_verdict_from_an_earlier_cycle_takes_gpu_splitting_from_the_wave_it_counts_for() -> None:
+    verdicts = _recheck_verdicts()
+    recheck_result = _result(run_id=1, batch=BATCH)
+    recheck_result.spec["storage_limit_supported"] = True
+    wave_results = verdicts.open_wave_results(
+        NEXT_BATCH, RentedExecutorsResponse(executors={}, gpu_splitting_config={NODE: 2})
+    )
+
+    verdicts.record(recheck_result, "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [])
+    assert (counted.supports_gpu_splitting, counted.gpu_splitting_min_count) == (True, 2)
+
+
+def test_a_pass_carried_from_between_two_waves_is_no_reading_of_what_the_validator_reaches_now() -> None:
+    verdicts = _recheck_verdicts()
+    passed_between_waves = _result(run_id=1)
+    passed_between_waves.availability_errors = []
+    verdicts.record(passed_between_waves, "miner-a", "coldkey-a")
+    wave_results = verdicts.open_wave_results(NEXT_BATCH, None)
+    [carried] = _rows_counted_for_the_cycle(wave_results, [])
+    tally = RunningOutageTally(NEXT_BATCH)
+
+    tally.add([carried], "miner-a")
+
+    assert carried.carried_from_between_waves
+    assert tally.checked_count == 0
