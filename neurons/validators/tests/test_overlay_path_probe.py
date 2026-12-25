@@ -148,6 +148,24 @@ def test_the_server_sends_to_the_client_before_it_hears_from_it():
     assert data == b"lium-overlay-0"
 
 
+@pytest.mark.parametrize("echoes", [True, False])
+def test_the_servers_own_packets_do_not_use_up_the_clients_reads(echoes):
+    """As many queued `lium-peer` packets as the client sends datagrams once made a good pair show 0 replies."""
+    script = overlay_path_probe._ECHO_CLIENT.replace("0.0.0.0", "127.0.0.4")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.3", 51820))
+        server.settimeout(10)
+        with subprocess.Popen([sys.executable, "-c", script, "127.0.0.3"], stdout=subprocess.PIPE, text=True) as client:
+            for _ in range(overlay_path_probe.DATAGRAMS):
+                data, address = server.recvfrom(64)
+                for _ in range(overlay_path_probe.DATAGRAMS):
+                    server.sendto(b"lium-peer", address)
+                if echoes:
+                    server.sendto(data, address)
+            output, _ = client.communicate(timeout=10)
+    assert output == f"replies={overlay_path_probe.DATAGRAMS if echoes else 0}\n"
+
+
 def _container_starts(ssh: FakeSSH) -> int:
     return sum(" run --rm " in command for command in ssh.commands)
 

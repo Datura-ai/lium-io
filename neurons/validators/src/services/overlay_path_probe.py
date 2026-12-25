@@ -71,18 +71,23 @@ while True:
     except OSError:
         pass
 """
+# The server's own packets can queue up before an echo, so each datagram is read for until its echo or one second.
 _ECHO_CLIENT = f"""
-import socket, sys
+import socket, sys, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("0.0.0.0", {WIREGUARD_LISTEN_PORT}))
-s.settimeout(1)
 replies = 0
 for number in range({DATAGRAMS}):
+    deadline = time.monotonic() + 1
+    echoed = False
     try:
         s.sendto(b"lium-overlay-%d" % number, (sys.argv[1], {WIREGUARD_LISTEN_PORT}))
-        replies += s.recvfrom(64)[0].startswith(b"lium-overlay-")
+        while not echoed:
+            s.settimeout(max(deadline - time.monotonic(), 0.001))
+            echoed = s.recvfrom(64)[0].startswith(b"lium-overlay-")
     except OSError:
         pass
+    replies += echoed
 print("replies=%d" % replies)
 """
 _REPLIES = re.compile(r"^replies=(\d+)$", re.MULTILINE)
