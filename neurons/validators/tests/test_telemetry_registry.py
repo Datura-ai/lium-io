@@ -213,7 +213,10 @@ async def test_a_run_without_a_verdict_neither_removes_nor_renews_a_key(redis_so
         assert 0 < await seconds_left(writer, key) <= 100
 
 
-@pytest.mark.parametrize("disproof", ["other-account", "shared-key", "two-keys", "rotated-in-an-unfinished-run"])
+@pytest.mark.parametrize(
+    "disproof",
+    ["other-account", "shared-key", "two-keys", "rotated-in-an-unfinished-run", "moved-in-an-unfinished-run"],
+)
 def test_a_wave_contradicts_a_stored_key(disproof):
     key, another = (Ed25519PrivateKey.generate().public_key() for _ in range(2))
     node = checked_node(key)
@@ -226,9 +229,13 @@ def test_a_wave_contradicts_a_stored_key(disproof):
         wave = [node, checked_node(key)]
     elif disproof == "two-keys":
         wave = [node, rotated]
-    else:
+    elif disproof == "rotated-in-an-unfinished-run":
         rotated.node_account_passed = False
         wave = [rotated]
+    else:
+        moved = checked_node(key)
+        moved.node_account_passed = False
+        wave = [moved]
 
     host_keys = read_host_keys({"miner": wave})
 

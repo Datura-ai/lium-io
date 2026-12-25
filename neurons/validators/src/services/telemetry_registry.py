@@ -43,7 +43,7 @@ class WaveHostKeys(NamedTuple):
         # a stored binding this wave disproved; an executor the wave did not read disproves nothing
         return (
             executor in self.executors_of_other_accounts
-            or len(self.executors_by_key.get(fingerprint, ())) > 1
+            or self.executors_by_key.get(fingerprint, {executor}) != {executor}
             or self.keys_by_executor.get(executor, {fingerprint}) != {fingerprint}
         )
 
