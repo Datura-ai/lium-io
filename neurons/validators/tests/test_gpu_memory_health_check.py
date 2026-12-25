@@ -155,9 +155,23 @@ def test_nvml_only_runs_no_cuda_and_always_prints_a_report():
 
 
 FLAGS = ["gpu 2 (GPU-2): 1 uncorrected ECC error(s) since the driver loaded"]
+CARDS8 = [{**BROKEN, "index": i, "uuid": f"GPU-{i}"} for i in range(8)]
 
 
-def _live_rental() -> RentedExecutorsResponse:
+def _flags8(faulty) -> list[str]:
+    # three standing faults per card, as nvml_health names them
+    return [
+        f"gpu {i} (GPU-{i}): {what}"
+        for i in faulty
+        for what in ("1 uncorrected ECC error(s) since the driver loaded", "row remap failed", "recovery action 4")
+    ]
+
+
+IDLE_RESET = {"clear_verified_job_info": True, "clear_verified_job_unrented_only": True}
+RENTED_RESET = {"clear_verified_job_info": True, "clear_verified_job_evidence": {"rented_pod_ids": ["pod-1"]}}
+
+
+def _live_rental(gpu_uuids: list[str] | None = None) -> RentedExecutorsResponse:
     executor = default_executor()
     return RentedExecutorsResponse(
         executors={
@@ -165,7 +179,7 @@ def _live_rental() -> RentedExecutorsResponse:
                 miner_hotkey="miner-hotkey",
                 executor_ip_address=executor.address,
                 executor_ip_port=str(executor.port),
-                pods=[RentedPod(pod_id="pod-1", container_name="pod_p1")],
+                pods=[RentedPod(pod_id="pod-1", container_name="pod_p1", gpu_uuids=gpu_uuids)],
             )
         },
         banned_guids=[],
@@ -185,7 +199,7 @@ async def test_a_broken_card_fails_an_idle_node_and_stops_its_pipeline(context_f
         True,
         Msg.FAILED.reason,
     )
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates == IDLE_RESET
     assert result.event.what_we_saw["flags"] == FLAGS
     assert success is False
     assert runner.calls[0]["cmd"].endswith("-I - --nvml-only")
@@ -203,12 +217,42 @@ async def test_a_broken_card_under_a_live_rental_fails_without_stopping_verifica
     result = await GpuMemoryHealthCheck().run(ctx)
 
     assert (result.passed, result.fatal) == (False, False)
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates == RENTED_RESET
     # DAH-4683: the backend hides the node and refuses new rentals; the live pod is untouched
     [entry] = availability_errors([result.event])
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert (entry.reach_source, entry.reach_target) == ("validator", "gpu")
     assert entry.what_we_saw["flags"] == FLAGS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gpus, flags, xid_faults, reset",
+    [
+        ([HEALTHY, BROKEN], FLAGS, [], False),
+        ([BROKEN], FLAGS, [], True),
+        # a failure that names no card proves no card works
+        ([HEALTHY, BROKEN], ["1 uncorrected ECC error(s) since the driver loaded"], [], True),
+        # the other card is held for a hardware Xid, so no card works
+        ([HEALTHY, BROKEN], FLAGS, ["gpu 0 (GPU-0): new NVRM Xid on a probed GPU: NVRM: Xid (PCI:0000:01:00): 62"], True),
+        # 3 flag lines a card: 24 and 21 lines, past the 16-line display cap
+        (CARDS8, _flags8(range(8)), [], True),
+        (CARDS8, _flags8(range(7)), [], False),
+    ],
+)
+async def test_under_a_live_rental_a_broken_card_resets_only_when_no_card_works(
+    context_factory, gpus, flags, xid_faults, reset
+):
+    stdout = _report("flagged", flags=flags, nvml={"available": True, "gpus": gpus}, xid_faults=xid_faults)
+    ctx = make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental())
+
+    result = await GpuMemoryHealthCheck().run(ctx)
+
+    assert (result.passed, result.fatal) == (False, False)
+    assert result.updates == (RENTED_RESET if reset else {})
+    # the node stays hidden from new rentals either way; the renter keeps the rental and pays for it
+    [entry] = availability_errors([result.event])
+    assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
 
 
 def test_broken_gpu_memory_entries_do_not_count_toward_our_own_outage():
@@ -283,7 +327,7 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
     result = await check.run(ctx())
 
     assert (result.passed, result.fatal) == (False, False)
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates == RENTED_RESET
     [entry] = availability_errors([result.event])
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert entry.what_we_saw["flags"] == RESET_REQUIRED
@@ -301,6 +345,71 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
     remap = _report("ok", flags=[], warnings=["gpu 1 (GPU-1): row remap pending"])
     for _ in range(limit + 1):
         assert (await check.run(ctx(remap))).event.reason_code == Msg.RESET_ADVISED.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action, flags",
+    [
+        ("GPU_RESET", []),
+        ("BUS_RESET", []),
+        ("BUS_RESET", ["gpu 4 (GPU-4): row remap failed"]),
+    ],
+)
+async def test_under_a_live_rental_a_reset_required_card_beside_a_working_one_sends_no_reset(
+    context_factory, action, flags
+):
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
+    gpus = [HEALTHY, {"index": 4, "uuid": "GPU-4", "recovery_action": 1}]
+    stdout = _report(
+        "flagged" if flags else "ok", flags=flags, nvml={"available": True, "gpus": gpus},
+        warnings=[f"gpu 4 (GPU-4): NVML recovery action {action} required"],
+    )
+    check = GpuMemoryHealthCheck()
+    for _ in range(gpu_memory_health.RESET_REQUIRED_STREAK_LIMIT - 1):
+        await check.run(make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental()))
+    result = await check.run(make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental()))
+
+    assert (result.passed, result.fatal) == (False, False)
+    assert result.updates == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held, reset", [(["GPU-4"], True), (["GPU-0", "GPU-4"], False), (None, False)])
+async def test_a_free_working_card_does_not_withhold_the_reset_of_a_rental_whose_cards_all_failed(
+    context_factory, held, reset
+):
+    nvml = {"available": True, "gpus": [{"index": 0, "uuid": "GPU-0"}, {"index": 4, "uuid": "GPU-4"}]}
+    runner = FakeRunner(_report("flagged", flags=["gpu 4 (GPU-4): row remap failed"], nvml=nvml))
+
+    result = await GpuMemoryHealthCheck().run(make_ctx(context_factory, runner, rented_data=_live_rental(held)))
+
+    assert result.updates == (RENTED_RESET if reset else {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_reads, reset", [(0, True), (1, False)])
+async def test_a_card_with_a_full_reset_run_counts_as_broken_while_its_action_is_unread(
+    context_factory, missing_reads, reset
+):
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
+    check = GpuMemoryHealthCheck()
+
+    def ctx(out):
+        return make_ctx(context_factory, FakeRunner(out), rented_data=_live_rental(["GPU-2", "GPU-4"]))
+
+    for _ in range(gpu_memory_health.RESET_REQUIRED_STREAK_LIMIT - missing_reads):
+        await check.run(ctx(_report("ok", flags=[], warnings=RESET_REQUIRED)))
+    nvml = {"available": True, "gpus": [BROKEN, {"index": 4, "uuid": "GPU-4", "recovery_action": None}]}
+    result = await check.run(ctx(_report("flagged", flags=FLAGS, nvml=nvml)))
+
+    assert result.updates == (RENTED_RESET if reset else {})
 
 
 @pytest.mark.asyncio
@@ -408,3 +517,4 @@ async def test_a_fault_read_before_the_session_drops_in_its_marker_write_is_kept
     [entry] = availability_errors(events)
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert last.clear_verified_job_info is True
+    assert last.clear_verified_job_evidence["rented_pod_ids"] == ["pod-1"]

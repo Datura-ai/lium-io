@@ -51,9 +51,10 @@ renter's card can go next). A fault that rests only on detail rows cut short by 
 while the driver's count still covers the rental and the anchor, or on an anchored UUID missing from a
 scrape that lists another card twice while its rows still cover every card (`confirm_first`), posts from
 its second consecutive cycle instead. The first clean cycle after an incident the backend recorded or
-never answered posts `state=recovered` and deletes the mark once the backend answered with a delivery
-that needs no retry; a fault after a posted recovery starts a new incident that still owes the recovery
-the backend did not acknowledge. A mark nothing was posted
+never answered posts `state=recovered` (after the unanswered fault, when there is one) and deletes the
+mark once the backend answered with a delivery that needs no retry; a fault after a posted recovery starts a new incident that still owes the recovery
+the backend did not acknowledge, and keeps in `earlier` a healed incident whose fault it did not record: that one's
+fault and recovery go out before anything of the new one. A mark nothing was posted
 for is deleted without a post. A backend that is down or older (404) is no answer: the next cycle asks
 again. A dry run judges and logs only: it
 posts nothing and reads and writes no mark. Every mark is also kept in this process and preferred to
@@ -323,6 +324,12 @@ class DropMark:
     observed_at: str | None = None
     # latest fault observation: first_seen_at stays the incident's identity, so it cannot fence a renewed loss
     fault_seen_at: str | None = None
+    # the fault reports the backend has not recorded, oldest first, one per change of the fault: each is delivered in
+    # order before the recovery, so every part of the incident is credited at its own lost count
+    unsent: list[dict[str, Any]] = field(default_factory=list)
+    # the mark of this pod's previous incident when its card failed again before the backend recorded that one's fault:
+    # its fault and recovery are delivered before anything of this incident
+    earlier: dict[str, Any] | None = None
 
     @classmethod
     def load(cls, raw: object) -> DropMark | None:
@@ -344,7 +351,7 @@ class DropMark:
     def last_seen(self) -> str:
         return self.fault_seen_at or self.first_seen_at
 
-    def after_answer(self, answer: RentedGpuDropResponse | None, evidence: list[Any]) -> DropMark:
+    def after_answer(self, answer: RentedGpuDropResponse | None, evidence: list[Any] | None) -> DropMark:
         if answer is None:
             return replace(self, reported=False, unanswered=True)
         reported = answer.delivery in _NO_RETRY_DELIVERIES
@@ -353,7 +360,12 @@ class DropMark:
             reported=reported,
             recorded=self.recorded or answer.delivery not in _NOT_RECORDED_DELIVERIES,
             evidence=evidence if reported else self.evidence,
+            unsent=self.unsent[1:] if _taken(answer) else self.unsent,
         )
+
+
+def _taken(answer: RentedGpuDropResponse | None) -> bool:
+    return answer is not None and (answer.recorded or answer.delivery in _NO_RETRY_DELIVERIES)
 
 
 def _key(pod_id: str) -> str:
@@ -785,6 +797,8 @@ class RentedGpuDropCheck:
 
             if mark is None:
                 mark = DropMark(now_iso)
+            elif mark.recovering and mark.unsent:
+                mark = DropMark(now_iso, earlier=asdict(mark))
             elif mark.recovering:
                 # A recovery the backend has not acknowledged is still owed: a held fault posts nothing, so the
                 # next clean cycle must still find it.
@@ -810,20 +824,29 @@ class RentedGpuDropCheck:
             evidence = drop.evidence(rented_total, pod.gpu_count)
             due = not mark.reported or mark.evidence != evidence
             if due and not held:
-                if redis_required:
-                    # the cycle that posts the recovery runs in another process and finds the incident only in Redis
+                report = {**asdict(drop), "observed_at": now_iso, "rented_total": rented_total}
+                same = [{**queued, "observed_at": now_iso} == report for queued in mark.unsent[-2:]]
+                # only this cycle's own report carries the new cards, so with cards a repeat is queued too, at most once
+                if not (same and same[-1]) or (drop.has_replacements and not drop.withheld_fault):
+                    kept = mark.unsent[:-1] if same == [True, True] else mark.unsent
+                    mark = replace(mark, unsent=[*kept, report])
+                if redis_ok:
+                    # saved before the post: a restart during it, or the recovery's cycle in another process, finds the
+                    # incident only in Redis
                     try:
                         await ctx.services.redis.set(
                             key, replace(mark, unanswered=True).dump(), ex=settings.RENTED_GPU_DROP_STATE_TTL_SECONDS
                         )
                     except GPU_DROP_REDIS_ERRORS:
                         self._log_redis_unavailable(ctx, pod.pod_id, "write")
-                        return None
-                answer = await self._post(
-                    ctx, pod, STATE_FAULT, mark, drop, rented_total, nvml_count, now_iso
-                )
-                posted = True
-                mark = mark.after_answer(answer, evidence)
+                        if redis_required:
+                            return None
+                mark = await self._deliver_earlier(ctx, pod, mark, rented_total, nvml_count)
+                if mark.earlier:
+                    mark = mark.after_answer(None, evidence)
+                else:
+                    mark, answer = await self._deliver_unsent(ctx, pod, mark, evidence, now_iso)
+                    posted = True
             await self._save(ctx, pod.pod_id, mark, redis_ok)
             return {
                 "pod_id": pod.pod_id,
@@ -849,6 +872,9 @@ class RentedGpuDropCheck:
         now_iso: str,
         changed: bool = False,
     ) -> dict[str, Any] | None:
+        if mark.earlier and not mark.needs_recovery:
+            # a held fault that posted nothing: only the earlier incident is owed
+            mark, changed = DropMark(**mark.earlier), True
         if not mark.needs_recovery:
             await self._forget(ctx, pod.pod_id, mark)
             return None
@@ -857,13 +883,15 @@ class RentedGpuDropCheck:
             recovering=True,
             observed_at=(mark.recovering and mark.observed_at) or now_iso,
         )
-        answer = await self._post(
-            ctx, pod, STATE_RECOVERED, mark, None, rented_total, nvml_count, owed.observed_at
-        )
+        if changed or owed != mark:
+            # before the posts: a restart during them must not move the recovery to a later cycle
+            await self._save(ctx, pod.pod_id, owed, redis_ok)
+        saved = owed
+        owed, answer = await self._deliver(ctx, pod, owed, rented_total, nvml_count)
         done = answer is not None and answer.delivery in _NO_RETRY_DELIVERIES
         if done:
             await self._forget(ctx, pod.pod_id, mark)
-        elif changed or owed != mark:
+        elif owed != saved:
             await self._save(ctx, pod.pod_id, owed, redis_ok)
         return {
             "pod_id": pod.pod_id,
@@ -875,6 +903,51 @@ class RentedGpuDropCheck:
             "reported": done,
             "gpu_count": pod.gpu_count,
         }
+
+    async def _deliver(
+        self, ctx: Context, pod: RentedPod, owed: DropMark, rented_total: int | None, nvml_count: int
+    ) -> tuple[DropMark, RentedGpuDropResponse | None]:
+        """Post what a healed incident owes, oldest first, up to the first report the backend did not take."""
+        owed = await self._deliver_earlier(ctx, pod, owed, rented_total, nvml_count)
+        if owed.earlier:
+            return owed, None
+        owed, answer = await self._deliver_unsent(ctx, pod, owed, owed.evidence)
+        if owed.unsent:
+            return owed, answer
+        return owed, await self._post(
+            ctx, pod, STATE_RECOVERED, owed, None, rented_total, nvml_count, owed.observed_at
+        )
+
+    async def _deliver_unsent(
+        self, ctx: Context, pod: RentedPod, mark: DropMark, evidence: list[Any] | None, now_iso: str | None = None
+    ) -> tuple[DropMark, RentedGpuDropResponse | None]:
+        """Post the owed fault reports, oldest first, up to the first one the backend did not take. Only the report of
+        this cycle (`now_iso`) carries the new cards: the cards listed now are not the ones an older report saw."""
+        answer = None
+        for report in mark.unsent:
+            fault = dict(report)
+            seen_at, rented_total = fault.pop("observed_at"), fault.pop("rented_total")
+            drop = GpuDrop(**fault)
+            cards = seen_at == now_iso and drop.has_replacements and not drop.withheld_fault
+            if cards and await new_cards_withheld(ctx):
+                # refused while the older reports went out: no evidence kept, so the next cycle reports again
+                cards, evidence = False, None
+            answer = await self._post(
+                ctx, pod, STATE_FAULT, mark, drop, rented_total, drop.nvml_count, seen_at, cards=cards
+            )
+            mark = mark.after_answer(answer, evidence)
+            if not _taken(answer):
+                break
+        return mark, answer
+
+    async def _deliver_earlier(
+        self, ctx: Context, pod: RentedPod, mark: DropMark, rented_total: int | None, nvml_count: int
+    ) -> DropMark:
+        if not mark.earlier:
+            return mark
+        earlier, answer = await self._deliver(ctx, pod, DropMark(**mark.earlier), rented_total, nvml_count)
+        # recorded is enough: a refused "recovered" notice is not retried once the card has failed again
+        return replace(mark, earlier=None if _taken(answer) else asdict(earlier))
 
     async def _save(self, ctx: Context, pod_id: str, mark: DropMark, redis_ok: bool) -> None:
         key = _key(pod_id)
@@ -917,12 +990,12 @@ class RentedGpuDropCheck:
         rented_total: int | None,
         nvml_count: int,
         observed_at: str,
+        cards: bool = False,
     ) -> RentedGpuDropResponse | None:
         # Never fatal: a backend that is down, older (404) or raising is no answer, and the next cycle asks again.
         specs = ctx.state.specs or {}
-        # the anchored cards are gone: the cards the node lists now, so the pod can move onto them, and the host's
+        # cards: the anchored ones are gone, so the cards the node lists now, for the pod to move onto, and the host's
         # counts, so its recreate fits the host it is on now (DAH-7143)
-        swapped = bool(drop and drop.has_replacements and not drop.withheld_fault)
         try:
             answer = await ctx.services.backend.report_rented_gpu_drop(
                 pod.pod_id,
@@ -939,9 +1012,9 @@ class RentedGpuDropCheck:
                 rented_gpu_count=_gpus(rented_total),
                 nvml_gpu_count=_gpus(nvml_count),
                 observed_at=observed_at,
-                gpu_details=(specs.get("gpu") or {}).get("details") if swapped else None,
-                cpu_count=_count((specs.get("cpu") or {}).get("count")) if swapped else None,
-                ram_total=_count((specs.get("ram") or {}).get("total")) if swapped else None,
+                gpu_details=(specs.get("gpu") or {}).get("details") if cards else None,
+                cpu_count=_count((specs.get("cpu") or {}).get("count")) if cards else None,
+                ram_total=_count((specs.get("ram") or {}).get("total")) if cards else None,
             )
         except Exception:
             logger.warning(

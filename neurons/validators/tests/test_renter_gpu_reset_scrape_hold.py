@@ -1066,7 +1066,8 @@ async def _reset_with_gpus_lost(service, backend):
         (True, "busy-lock", None),
         (False, "redis-down", None),
         (False, "redis-read-error", None),
-        (False, "redis-write-error", ["fault", "recovered"]),
+        # the lost write leaves the fault unconfirmed in Redis, so it is sent once more before the recovery
+        (False, "redis-write-error", ["fault", "fault", "recovered"]),
         (True, "dirty-cycle-local", ["fault"]),
     ],
     ids=[
