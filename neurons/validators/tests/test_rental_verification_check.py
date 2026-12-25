@@ -14,6 +14,7 @@ from neurons.validators.src.protocol.vc_protocol.compute_requests import (
     CPU_QUOTA_EXCEEDS_HOST_REASON,
     GPU_RUNTIME_DEVICE_FAULT_REASON,
     GPU_RUNTIME_NVML_MISMATCH_REASON,
+    HOST_PACKAGE_INDEX_UNREACHABLE_REASON,
     ExecutorHealthCheckResponse,
     FillerRunActiveResponse,
 )
@@ -375,6 +376,36 @@ async def test_rental_verification_empty_kernel_gpu_list_says_restart_the_execut
     assert result.passed is False
     assert result.event.reason_code == Msg.FAILED.reason
     assert "docker restart executor-executor-1" in result.event.remediation
+    assert result.event.what_we_saw["error"] == error
+
+
+@pytest.mark.asyncio
+async def test_rental_verification_dns_fault_in_containers_says_fix_dns():
+    """The container had no DNS: restarting the executor cannot help, so the remediation names DNS."""
+    error = (
+        "SSH server failed to install in the health-check container (alpine, exit=1): WARNING: fetching "
+        "https://cdn.alpinelinux.org/v3.25/main/x86_64/APKINDEX.tar.gz: DNS: transient error (try again later)"
+    )
+    backend_client = DummyBackendClient(
+        response=ExecutorHealthCheckResponse(
+            success=False,
+            error=error,
+            details={"docker_stderr": error, "reason_code": HOST_PACKAGE_INDEX_UNREACHABLE_REASON},
+        )
+    )
+    services = build_services(backend=backend_client, container_cleanup=ContainerCleanup())
+    state = build_state(specs={"verified_ports": [8080]})
+
+    from tests.helpers import make_context
+    ctx = make_context(services=services, state=state)
+
+    with patch("neurons.validators.src.services.task.checks.rental_verification.settings"):
+        result = await RentalVerificationCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.FAILED.reason
+    assert '"dns" in /etc/docker/daemon.json' in result.event.remediation
+    assert "executor-runner" not in result.event.remediation
     assert result.event.what_we_saw["error"] == error
 
 
