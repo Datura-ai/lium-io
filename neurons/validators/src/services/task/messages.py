@@ -1988,11 +1988,12 @@ class TenantEnforcementMessages:
         reason="EXECUTOR_TRANSPORT_UNREACHABLE",
         severity="warning",
         category="transport",
-        impact="No verdict for this cycle - pod state unknown",
+        impact="The node could not be checked, so this cycle scores 0",
         remediation=(
-            "The validator's SSH session to the node dropped mid-check (`transport_error` names how), so this "
-            "cycle has no verdict and the next one retries. If it repeats, check that the node's SSH port answers "
-            "from outside and that the executor container is running."
+            "The validator's SSH session to the node dropped mid-check (`transport_error` names how). The next cycle "
+            "checks again. A drop in the port check or during an executor release is left out instead of scored 0. "
+            "If it repeats, check that the node's SSH port answers from outside and that the executor container is "
+            "running."
         ),
     )
     GPU_OUTSIDE_TENANT = MessageTemplate(
