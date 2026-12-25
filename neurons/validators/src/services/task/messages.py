@@ -1051,9 +1051,9 @@ class SysboxRequiredMessages:
         impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
         remediation=(
             "The GPUs work, but Docker starts them in NVIDIA's CDI mode, which does not work with sysbox. An NVIDIA "
-            "or Docker update often turns it on. With no rented pods on the host, run `sudo bash "
-            "nvidia_docker_sysbox_setup.sh` in compute-subnet/neurons/executor: it turns CDI off and restarts "
-            "Docker. The sysbox check runs again on the next cycle."
+            "or Docker update often turns it on. With no rented pods on the host, run `curl -fsSL "
+            "https://raw.githubusercontent.com/Datura-ai/lium-io/main/neurons/executor/nvidia_docker_sysbox_setup.sh "
+            "| sudo bash`: it turns CDI off and restarts Docker. The sysbox check runs again on the next cycle."
         ),
     )
     NVIDIA_TOOLKIT_CDI_MODE = MessageTemplate(

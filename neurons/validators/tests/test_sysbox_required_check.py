@@ -199,7 +199,8 @@ async def test_unreadable_spec_in_the_nodes_own_sysbox_test_gets_its_own_code_no
     assert "failed to open OCI spec file" in result.event.remediation
     assert "Install the sysbox runtime" not in result.event.remediation
     assert "nvidia-smi" not in result.event.remediation
-    assert "nvidia_docker_sysbox_setup.sh" in result.event.remediation
+    # the current script, whatever directory or age the checkout on the node has
+    assert "lium-io/main/neurons/executor/nvidia_docker_sysbox_setup.sh | sudo bash`" in result.event.remediation
 
 
 @pytest.mark.asyncio
