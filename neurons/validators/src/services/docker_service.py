@@ -6203,7 +6203,7 @@ class DockerService:
             ),
             restart_policy=restart_policy,
             runtime="sysbox-runc" if payload.is_sysbox else None,
-            cap_add=self._capabilities_for(devices),
+            cap_add=self._capabilities_for(devices, is_sysbox=payload.is_sysbox),
             # A sysbox pod owns its network namespace, so its root (wg-quick) sets this itself; preset by sysbox-runc
             # it is written through sysbox-fs on every start, and a Docker restart where that path is not up yet
             # fails the pod (OCI create "src_valid_mark: no such file"). runc pods cannot write /proc/sys, so keep it.
@@ -6480,16 +6480,20 @@ class DockerService:
         return max(1, min(settings.RENTAL_CONTAINER_OOM_SCORE_ADJ, kept_points))
 
     @classmethod
-    def _capabilities_for(cls, devices: tuple[DeviceMount, ...]) -> tuple[str, ...]:
+    def _capabilities_for(cls, devices: tuple[DeviceMount, ...], *, is_sysbox: bool) -> tuple[str, ...]:
         """NET_ADMIN always, plus IPC_LOCK once the container holds verbs devices.
+
+        SYS_NICE makes Docker's seccomp profile allow the NUMA memory policy calls (`numactl --interleave`, `--membind`).
+        Sysbox only: its root holds every capability inside the pod's user namespace anyway, a runc pod would get it on the host.
 
         Registering an RDMA memory region locks pages. Unlimited memlock covers a root process, but
         a workload that drops to an unprivileged user needs the capability as well, and without it
         `ibv_reg_mr` fails where every sysfs read still succeeds (DAH-2620).
         """
+        capabilities = ("NET_ADMIN", "SYS_NICE") if is_sysbox else ("NET_ADMIN",)
         if not cls._forwards_rdma(devices):
-            return ("NET_ADMIN",)
-        return ("NET_ADMIN", "IPC_LOCK")
+            return capabilities
+        return (*capabilities, "IPC_LOCK")
 
     @classmethod
     def _memlock_ulimit_for(
