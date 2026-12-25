@@ -57,7 +57,27 @@ async def test_batch_counts_ports_the_outside_prober_reached_without_fetching_th
 
     assert result.external == "passed"
     assert sorted(result.successful, key=lambda p: p.internal) == PORTS
-    assert len(port_tester.test_many.call_args.args[1]) == len(PORTS) - 3
+    port_tester.test_many.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_validator_tests_only_the_ports_whose_outside_request_failed(mocker):
+    # a home router blocks the address that opens about 15 ports; an outside miss is not tried again from ours
+    ports = [PortPair(9000 + i, 9000 + i) for i in range(3 + 64 + 10)]
+
+    def reached(asked):
+        if len(asked) == 10:
+            return None  # the prober itself failed for this request
+        return asked[1:] if len(asked) == 64 else asked
+
+    mocker.patch("services.executor_connectivity.port_verifiers.random.sample", lambda ps, k: ps[:k])
+    verifier, port_tester = _verifier(mocker, reached)
+
+    result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
+
+    assert [call.args[1] for call in port_tester.test_many.await_args_list] == [ports[67:]]
+    assert result.failed == [ports[3]]
+    assert result.successful == ports[:3] + ports[4:]
 
 
 @pytest.mark.asyncio
@@ -81,6 +101,8 @@ async def test_outside_prober_fetches_ports_published_through_docker_not_the_hos
     external = mocker.Mock(spec=ExternalPortProbe)
 
     async def reached(host, sample, token):
+        if sample != PORTS[:3]:
+            return sample  # the later request, to the host listener
         # the published listener is the only one up while the prober fetches
         assert [call.args[3] for call in runner.run.await_args_list] == [
             " ".join(f"-p {p.internal}:{p.internal}" for p in sample)
@@ -111,7 +133,9 @@ async def test_a_host_that_answers_only_published_ports_still_reaches_the_semi_b
         side_effect=lambda host, tested, token, log_ctx=None: (tested, []) if tested == PORTS[:3] else ([], tested)
     )
     external = mocker.Mock(spec=ExternalPortProbe)
-    external.reached = mocker.AsyncMock(side_effect=lambda host, sample, token: sample if outside == "passed" else [])
+    external.reached = mocker.AsyncMock(
+        side_effect=lambda host, sample, token: sample if outside == "passed" and sample == PORTS[:3] else []
+    )
     mocker.patch("services.executor_connectivity.port_verifiers.random.sample", lambda ps, k: ps[:k])
     semi, fallback = mocker.Mock(), mocker.Mock()
     semi.verify = mocker.AsyncMock(return_value=(PORTS, []))
@@ -286,7 +310,12 @@ def _parallel_verifier(mocker, reached, answer=lambda tested: (tested, [])):
     port_tester = mocker.Mock()
     port_tester.test_many = mocker.AsyncMock(side_effect=lambda host, tested, token, log_ctx=None: answer(tested))
     external = mocker.Mock(spec=ExternalPortProbe)
-    external.reached = mocker.AsyncMock(side_effect=reached)
+
+    async def sample_only(host, ports, token):
+        # the request for the other ports fails, so the validator tests them itself
+        return await reached(host, ports, token) if ports == TEN[:3] else None
+
+    external.reached = mocker.AsyncMock(side_effect=sample_only)
     mocker.patch("services.executor_connectivity.port_verifiers.random.sample", lambda ps, k: ps[:k])
     return BatchVerifier(port_tester, runner, external), runner
 
