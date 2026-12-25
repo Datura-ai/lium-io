@@ -845,6 +845,8 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
 
 class MountedVolumeSSHClient(RecordingSSHClient):
     async def run(self, command, *args, **kwargs):
+        if command.startswith("cat /proc/"):
+            await asyncio.sleep(0.01)  # a host read still runs when both connections are up
         result = await super().run(command, *args, **kwargs)
         if "println .Driver .Name" in command:
             mounts = "local volume_existing\ns3fs-celium-volume-safe:latest celium-volume-safe\n\n"
