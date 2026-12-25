@@ -767,8 +767,8 @@ class Validator:
             rates = inputs.rates.model_copy(
                 update={
                     "tao_price": await cycle_prices.get_tao_price(self.redis_service),
-                    "alpha_rate": await cycle_prices.get_alpha_rate(),
-                    "miner_pool_ratio": await cycle_prices.get_miner_pool_ratio(),
+                    "alpha_rate": await cycle_prices.get_alpha_rate(self.redis_service),
+                    "miner_pool_ratio": await cycle_prices.get_miner_pool_ratio(self.redis_service),
                 }
             )
             inputs = inputs.model_copy(update={"rates": rates})
@@ -832,13 +832,13 @@ class Validator:
             return None
 
     async def book_cycle_scores(self, start: WaveStart, scored: ScoredWave, scored_at: datetime | None) -> None:
-        # the cycle's weights go into the accumulator and the settlement report, unless the TAO price or miner pool was missing
+        # the cycle's weights go into the accumulator and the settlement report, unless the TAO price, alpha rate or miner pool was missing
         job_batch_id = start.inputs.job_batch_id
         if scored_at is None:
-            # with no TAO price or miner pool, skip this weight update and keep the previous weights,
+            # with no TAO price, alpha rate or miner pool, skip this weight update and keep the previous weights,
             # so a made-up price never moves pay
             self.log.error(
-                "[sync] No TAO price or miner pool: this cycle is not scored into the weights",
+                "[sync] No TAO price, alpha rate or miner pool: this cycle is not scored into the weights",
                 job_batch_id=job_batch_id,
             )
             if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:

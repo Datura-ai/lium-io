@@ -47,6 +47,12 @@ def provider():
     return provider
 
 
+def _restarted(provider):
+    with patch("incentive.price_provider.SubtensorClient") as client_cls:
+        client_cls.get_instance.return_value = provider.subtensor_client
+        return PriceProvider()
+
+
 async def _incentive(provider):
     rates = scoring_rates(
         tao_price=await provider.get_tao_price(),
@@ -93,6 +99,32 @@ async def test_a_failed_read_keeps_the_last_good_pool_two_hours_then_scores_noth
     assert incentive._calculate_rental_share(10.0) == 0.0
     # price_missing: the validator loop adds nothing this cycle and keeps the weights it has
     assert incentive.price_missing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age, expected", [(7199, 0.60), (7200, None)])
+async def test_a_restarted_validator_uses_the_saved_pool_for_two_hours(provider, monkeypatch, age, expected):
+    now = [1_000_000.0]
+    monkeypatch.setattr("time.time", lambda: now[0])
+    saved = {}
+    redis = SimpleNamespace(get=AsyncMock(side_effect=saved.get), set=AsyncMock(side_effect=saved.__setitem__))
+    await provider.get_miner_pool_ratio(redis)
+    restarted = _restarted(provider)
+    provider.subtensor_client.get_node.return_value.query_multi.side_effect = TimeoutError("handshake")
+    now[0] += age
+
+    assert await restarted.get_miner_pool_ratio(redis) == (expected and pytest.approx(expected))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("get", [{"side_effect": ConnectionError("redis down")}, {"return_value": "not json"}])
+async def test_with_no_usable_saved_pool_a_failed_read_scores_nothing(provider, get):
+    redis = SimpleNamespace(get=AsyncMock(**get), set=AsyncMock(side_effect=ConnectionError("redis down")))
+    restarted = _restarted(provider)
+    assert await provider.get_miner_pool_ratio(redis) == pytest.approx(0.60)
+    provider.subtensor_client.get_node.return_value.query_multi.side_effect = TimeoutError("handshake")
+
+    assert await restarted.get_miner_pool_ratio(redis) is None
 
 
 @pytest.mark.asyncio
