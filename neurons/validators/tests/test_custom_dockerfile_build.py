@@ -1401,6 +1401,7 @@ async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk
 
     assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
     [export] = [c for c in esl.seen if "docker save" in c]
+    assert export.startswith("timeout -k 5 ")  # the host ends it too, and with it the hold on the lock
     # the node disk lock and the room for the staged archive plus the loaded layers come before the load; each
     # staged copy reserves its staging volume's size (storage 1 + volume 2 GiB), not the image's
     layers = 1024**3 + FLATTEN_DISK_MARGIN_BYTES

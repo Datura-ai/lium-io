@@ -12821,6 +12821,8 @@ class DockerService:
                 build_volume_bytes,
                 image_store_driver=host_driver,
             )
+            # bounded on the host too: an export left running after the SSH timeout would keep the node's disk lock
+            export_cmd = _host_bounded_command(export_cmd, export_timeout_s)
             export_reporter = asyncio.ensure_future(
                 self._report_export_progress(image_tag, size_bytes, log_tag)
             )
