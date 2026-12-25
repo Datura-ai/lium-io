@@ -3477,8 +3477,9 @@ class ReclaimableSecureMessages:
         category="env",
         impact="Validation fails while the node is Secure and not rented. A running rental is not touched",
         remediation=(
-            "The cloud can take this machine back at any time, so it can't be Secure. Switch the node to Spot or Flex, "
-            "or run it on a machine that is not Spot or preemptible."
+            "The cloud can take this machine back at any time, so it can't be Secure. Open the node in the Provider "
+            "Portal, click Change Tier and pick Spot or FLEX. A node can change tier once every 24 hours. Or run it on a "
+            "machine that is not Spot or preemptible."
         ),
     )
 

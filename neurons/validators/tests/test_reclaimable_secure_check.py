@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -14,9 +15,13 @@ from tests.helpers import build_services, build_state, default_executor
 from tests.test_gpu_fingerprint_check import _live_rental
 
 
+def _enforce_from(monkeypatch, at):
+    monkeypatch.setattr(reclaimable_secure.settings, "RECLAIMABLE_SECURE_ENFORCE_FROM", at)
+
+
 @pytest.fixture
 def run(context_factory, monkeypatch):
-    monkeypatch.setattr(reclaimable_secure.settings, "RECLAIMABLE_SECURE_ENFORCE_ENABLED", True)
+    _enforce_from(monkeypatch, datetime.now(UTC))
     created = AsyncMock(return_value=None)
     monkeypatch.setattr(reclaimable_secure, "renter_pod_created_since_cycle_start", created)
     services = build_services()
@@ -41,7 +46,7 @@ async def test_a_free_secure_node_fails_and_the_provider_reads_what_to_do(run, p
     assert (result.passed, result.fatal, result.updates) == (False, None, {})  # it keeps its verification
     assert ReclaimableSecureCheck.fatal is True
     assert result.event.reason_code == Msg.REJECTED.reason
-    assert "can't be Secure" in result.event.remediation and "Spot or Flex" in result.event.remediation
+    assert "can't be Secure" in result.event.remediation and "Change Tier and pick Spot or FLEX" in result.event.remediation
 
 
 @pytest.mark.parametrize(
@@ -77,8 +82,8 @@ async def test_no_answer_does_not_clear_an_earlier_one_and_a_real_answer_does(ru
 
 
 @pytest.mark.asyncio
-async def test_switched_off_it_fails_nobody(run, monkeypatch):
-    monkeypatch.setattr(reclaimable_secure.settings, "RECLAIMABLE_SECURE_ENFORCE_ENABLED", False)
+async def test_before_the_announced_time_it_fails_nobody(run, monkeypatch):
+    _enforce_from(monkeypatch, datetime.now(UTC) + timedelta(minutes=1))
 
     result = await run("spot")
 

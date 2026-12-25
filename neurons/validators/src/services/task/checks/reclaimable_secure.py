@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -21,7 +22,7 @@ REMEMBERED_SECONDS = 30 * 24 * 3600
 class ReclaimableSecureCheck:
     """DAH-8895: a Secure node on a machine its cloud can take back at any time fails while nobody rents it. Before the
     rented short-circuit, so a type reported during a rental is remembered; the rented node itself always passes.
-    RECLAIMABLE_SECURE_ENFORCE_ENABLED off: only logged."""
+    Before RECLAIMABLE_SECURE_ENFORCE_FROM: only logged."""
 
     check_id = "executor.validate.reclaimable_secure"
     fatal = True
@@ -29,7 +30,7 @@ class ReclaimableSecureCheck:
     async def run(self, ctx: Context) -> CheckResult:
         purchase_type = await self._purchase_type(ctx)
         if purchase_type in RECLAIMABLE_PURCHASE_TYPES and _is_secure(ctx) and not await self._is_rented(ctx):
-            enforced = settings.RECLAIMABLE_SECURE_ENFORCE_ENABLED
+            enforced = datetime.now(UTC) >= settings.RECLAIMABLE_SECURE_ENFORCE_FROM
             logger.info(
                 _m(
                     "RECLAIMABLE_SECURE_NODE",
