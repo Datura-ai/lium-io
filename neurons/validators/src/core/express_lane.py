@@ -765,6 +765,7 @@ class ExpressLane:
         node = NodeOfMiner.of(miner.hotkey, executor_id)
         wave_results = self.miner_service.wave_results
         counts_for_open_wave = False
+        waits_for_cycle_end = False
         if not pending.is_first_pass:
             if wave_results.must_be_judged_by_wave(node, miner.coldkey, result):
                 await self._leave_to_wave(pending, result, miner.hotkey)
@@ -772,6 +773,8 @@ class ExpressLane:
             if wave_results.is_open:
                 counts_for_open_wave = True
                 result = self._count_for_open_wave(node, miner.coldkey, result)
+                waits_for_cycle_end = not passed and not await self._may_publish_failure_early(node, result)
+                result = result.model_copy(update={"job_batch_id": _cycle_batch_id_or_clock(result.job_batch_id)})
         should_run_first_pass_again = (
             not passed
             and settings.EXPRESS_LANE_FAILED_FIRST_PASS_RETRY_ENABLED
@@ -781,15 +784,17 @@ class ExpressLane:
         # the outage restore starts from it (review 4510532986: a recheck that cleared a hold).
         # A failure counted for the open wave is an early report, which the outage restore must be able to undo.
         is_early_failure = counts_for_open_wave and not passed
-        await self.miner_service.spec_publisher.publish_machine_specs(
-            [result],
-            miner.hotkey,
-            miner.coldkey,
-            is_whole_miner_batch=False,
-            remember_availability=not is_early_failure,
-            published_early=is_early_failure,
-            is_express_run=True,
-        )
+        if not waits_for_cycle_end:
+            await self.miner_service.spec_publisher.publish_machine_specs(
+                [result],
+                miner.hotkey,
+                miner.coldkey,
+                is_whole_miner_batch=False,
+                remember_availability=not is_early_failure,
+                published_early=is_early_failure,
+                is_express_run=True,
+            )
+            self._log_published(pending, result, passed, extra, started)
         tally = self.miner_service.outage_tally
         is_delivered = self.miner_service.spec_publisher.newest_published_run_id.get(node) == result.run_id
         if counts_for_open_wave and passed and tally is not None and is_delivered:
@@ -803,7 +808,6 @@ class ExpressLane:
             # once the retry is due takes it instead (_LaneOwnedNodes) and its publish records it.
             pending.failed_runs += 1
             pending.not_before = time.monotonic() + FIRST_PASS_FAILED_RETRY_SECONDS
-            self._log_published(pending, result, passed, extra, started)
             logger.info(
                 _m(
                     "[express] Executor not verified yet, will retry",
@@ -824,7 +828,6 @@ class ExpressLane:
             # cycle's end (6-7 min); the cycle's publish records it.
             self._left_to_cycle.add(executor_id)
             self._pending.pop(executor_id, None)
-            self._log_published(pending, result, passed, extra, started)
             return
         try:
             await self.redis_service.mark_executors_validated([executor_id])
@@ -840,19 +843,25 @@ class ExpressLane:
                 ),
             )
         self._pending.pop(executor_id, None)
-        self._log_published(pending, result, passed, extra, started)
 
     def _count_for_open_wave(self, node: NodeOfMiner, miner_coldkey: str, result: JobResult) -> JobResult:
         # a full check that ended while the wave is open: the cycle settles and pays the returned row
         counted = self.miner_service.wave_results.record_express_check(node, miner_coldkey, result)
-        tally = self.miner_service.outage_tally
-        if tally is not None:
-            tally.add([counted], node.miner_hotkey)
-            if not counted.is_successful:
-                tally.published_early.add(node)
         if counted.is_successful:
             self.miner_service.task_service.drop_held_resets_of_node(counted.job_batch_id, node)
-        return counted.model_copy(update={"job_batch_id": _cycle_batch_id_or_clock(counted.job_batch_id)})
+            if self.miner_service.outage_tally is not None:
+                self.miner_service.outage_tally.add([counted], node.miner_hotkey)
+        return counted
+
+    async def _may_publish_failure_early(self, node: NodeOfMiner, failed: JobResult) -> bool:
+        # by the rule of the wave's own early failures; one held here is in the wave's results, for the cycle's report
+        tally = self.miner_service.outage_tally
+        if tally is None or not tally.add([failed], node.miner_hotkey):
+            return False
+        if await self.miner_service.rollout_window_may_open(tally) or not self.miner_service.wave_results.is_open:
+            return False
+        tally.published_early.add(node)
+        return True
 
     async def _leave_to_wave(self, pending: _Pending, result: JobResult, miner_hotkey: str) -> None:
         # the wave that is open now or the next one judges the node; only its pods' states go out

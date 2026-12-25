@@ -94,6 +94,7 @@ class _Stand:
     def start_wave(self, rented: RentedExecutorsResponse = NOTHING_RENTED) -> None:
         self.service.wave_results.open(WAVE_BATCH, rented)
         self.service.outage_tally = RunningOutageTally(WAVE_BATCH)
+        self.count_healthy_nodes(9)
         self.wave_job = asyncio.create_task(
             self.service.request_job_to_miner(
                 payload=MinerJobRequestPayload(
@@ -108,6 +109,12 @@ class _Stand:
                 default_docker_image_digests={},
             )
         )
+
+    def count_healthy_nodes(self, count: int) -> None:
+        healthy = [_job_result(f"healthy-{number}", job_batch_id=WAVE_BATCH) for number in range(count)]
+        for result in healthy:
+            result.availability_errors = []
+        self.service.outage_tally.add(healthy, "miner-b")
 
     async def end_wave(self) -> WaveResults:
         start = SimpleNamespace(
@@ -187,6 +194,39 @@ async def test_a_recheck_that_crosses_the_wave_start_is_the_waves_check_of_the_n
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["too-few-readings", "our-own-outage", "inside-rollout-window", "push-mid-cycle"])
+async def test_a_failure_the_wave_may_not_report_early_waits_for_the_cycles_report(stand, why: str) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    await recheck.request_recheck(node)
+    await recheck.until_checks_started(1)
+    recheck.start_wave()
+    await recheck.let_the_wave_reach_the_lock()
+    if why == "too-few-readings":
+        recheck.service.outage_tally = RunningOutageTally(WAVE_BATCH)
+    elif why == "our-own-outage":
+        for number in range(9):
+            healthy_node = NodeOfMiner.of("miner-b", f"healthy-{number}")
+            recheck.service.outage_tally._is_unreachable_by_node[healthy_node] = True
+    elif why == "inside-rollout-window":
+        recheck.service.outage_tally = None
+    else:
+        recheck.service.outage_tally.rollout_digest = "sha256:" + "a" * 64
+        recheck.service.outage_tally.rollout_began = True
+
+    recheck.checks[0].finish(passed=False)
+    await recheck.settle_express()
+    wave = await recheck.end_wave()
+
+    assert recheck.published() == []
+    assert [row.is_successful for row in wave.results_by_hotkey["miner-a"]] == [False]
+    if recheck.service.outage_tally is not None:
+        assert recheck.service.outage_tally.published_early == set()
+    assert await recheck.harness.redis_service.get_executor_recheck_requests() == {node}  # its retry still runs
+    assert recheck.harness.lane._recheck_pending[node].failed_runs == 1
+
+
+@pytest.mark.asyncio
 async def test_a_recheck_right_after_the_waves_failure_replaces_it_while_the_miners_other_node_is_checked(stand) -> None:
     node, slow_node = str(uuid4()), str(uuid4())
     node_of_miner = NodeOfMiner.of("miner-a", node)
@@ -197,6 +237,7 @@ async def test_a_recheck_right_after_the_waves_failure_replaces_it_while_the_min
     checks[node].finish(passed=False)
     await recheck.until(lambda: not recheck.service.node_locks.is_held(node))
     recheck.service.outage_tally.published_early.add(node_of_miner)
+    recheck.service.outage_tally._is_unreachable_by_node[node_of_miner] = True
     held_of_slow_node = HeldReset(slow_node, {"miner_hotkey": "miner-a"})
     recheck.service.task_service.held_resets[WAVE_BATCH] = [
         HeldReset(node, {"miner_hotkey": "miner-a"}),
@@ -215,6 +256,7 @@ async def test_a_recheck_right_after_the_waves_failure_replaces_it_while_the_min
     assert {row.executor_info.uuid: row.score for row in wave.results_by_hotkey["miner-a"]} == {node: 1.0, slow_node: 1.0}
     assert recheck.service.task_service.held_resets[WAVE_BATCH] == [held_of_slow_node]
     assert recheck.service.outage_tally.published_early == set()
+    assert recheck.service.outage_tally.unreachable_count == 0
 
 
 @pytest.mark.asyncio

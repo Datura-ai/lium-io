@@ -32,6 +32,18 @@ def _is_roce_or_efa_host(result: JobResult) -> bool:
     return roce_fabric_host_of(result) is not None or has_live_efa_port(result)
 
 
+def _keep_idle_checks_of_earlier_pass(later: JobResult, earlier: JobResult) -> None:
+    # an idle check does not run in every pass: the pass that skipped it must not hide its proof of the same cards
+    if (
+        later.is_successful
+        and earlier.is_successful
+        and earlier.idle_checks_passed
+        and later.is_rented == earlier.is_rented
+        and set(_gpu_uuids(later)) == set(_gpu_uuids(earlier))
+    ):
+        later.idle_checks_passed = list(dict.fromkeys([*earlier.idle_checks_passed, *(later.idle_checks_passed or [])]))
+
+
 def _is_banned(node: NodeOfMiner, coldkey: str | None, result: JobResult, rented: RentedExecutorsResponse) -> bool:
     gpu_uuids = {*_gpu_uuids(result), *map(gpu_uuid_key, result.kernel_gpu_uuids_read or [])}
     banned_gpu_uuids = {gpu_uuid_key(uuid) for uuid in (*rented.banned_guids, *rented.banned_provider_guids)}
@@ -154,6 +166,8 @@ class WaveNodeResults:
             and (recorded.is_newer_than(check.result) or (has_verdict(recorded.result) and not has_verdict(check.result)))
         ):
             return
+        if recorded is not None:
+            _keep_idle_checks_of_earlier_pass(check.result, recorded.result)
         self._checks[node] = check
 
     def has_check(self, node: NodeOfMiner) -> bool:

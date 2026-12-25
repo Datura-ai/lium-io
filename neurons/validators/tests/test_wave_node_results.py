@@ -56,6 +56,31 @@ def test_the_later_check_of_a_node_wins_whichever_is_recorded_last(wave_run_id: 
     assert row.job_batch_id == WAVE_BATCH
 
 
+@pytest.mark.parametrize(
+    ("wave_row_fields", "idle_checks_passed"),
+    [
+        ({}, ["rental_probe", "verifyx", "port"]),
+        ({"spec": {"gpu": {"count": 1, "details": [{"uuid": "GPU-2"}]}}}, ["verifyx", "port"]),
+        ({"is_rented": True}, ["verifyx", "port"]),
+        ({"passed": False}, ["verifyx", "port"]),
+    ],
+    ids=["same-node-state", "other-cards", "rented-before", "failed-before"],
+)
+def test_a_later_pass_keeps_the_idle_checks_an_earlier_pass_of_the_same_cards_proved(
+    wave_row_fields: dict[str, object], idle_checks_passed: list[str]
+) -> None:
+    wave_results = _open_wave()
+    wave_row = _result(1, idle_checks_passed=["rental_probe", "verifyx"], **wave_row_fields)
+    wave_results.record_wave_check(NODE_OF_MINER, "coldkey", wave_row)
+
+    published = wave_results.record_express_check(
+        NODE_OF_MINER, "coldkey", _result(2, idle_checks_passed=["verifyx", "port"])
+    )
+
+    [row] = wave_results.with_newer_express_results("miner-a", [wave_row])
+    assert published.idle_checks_passed == row.idle_checks_passed == idle_checks_passed
+
+
 def test_an_express_result_is_paid_by_the_rented_list_of_the_wave_it_counts_for() -> None:
     wave_results = _open_wave(maintenance_executor_ids=[NODE], spot_executor_ids=[NODE])
 

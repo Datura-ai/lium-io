@@ -337,13 +337,13 @@ async def test_an_older_registry_read_finishing_last_never_clears_a_seen_push(mo
     monkeypatch.setattr("services.miner_service.fetch_executor_image_digest", reads)
     tally = RunningOutageTally(BATCH, rollout_digest=OLD)
 
-    older = asyncio.ensure_future(MinerService._rollout_window_may_open(tally))
+    older = asyncio.ensure_future(MinerService.rollout_window_may_open(tally))
     await asyncio.sleep(0)
-    assert await MinerService._rollout_window_may_open(tally) is True
+    assert await MinerService.rollout_window_may_open(tally) is True
     older_done.set()
     await older
 
-    assert tally.rollout_began is True and await MinerService._rollout_window_may_open(tally) is True
+    assert tally.rollout_began is True and await MinerService.rollout_window_may_open(tally) is True
 
 
 @pytest.mark.asyncio

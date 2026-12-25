@@ -444,7 +444,7 @@ class MinerService:
             early = [result for result in early if id(result) not in held]
             if not early or not job.get("miner_coldkey"):
                 return
-            if await self._rollout_window_may_open(tally):
+            if await self.rollout_window_may_open(tally):
                 # DAH-6951: held for the cycle end, which publishes these only if the rollout withhold lets them stand
                 return
             # an express check may have been published during the registry read
@@ -466,7 +466,7 @@ class MinerService:
             log.error("Early publish of unreachable nodes failed", error=str(exc), exc_info=True)
 
     @staticmethod
-    async def _rollout_window_may_open(tally: RunningOutageTally) -> bool:
+    async def rollout_window_may_open(tally: RunningOutageTally) -> bool:
         """DAH-6951: True when this cycle's end may open an executor rollout window, which withholds an unreachable
         verdict: the registry digest moved since cycle start (a push mid-cycle). Nothing goes early then, as in a
         cycle that starts inside a window. Each early publish reads the registry itself, so a push after an earlier
