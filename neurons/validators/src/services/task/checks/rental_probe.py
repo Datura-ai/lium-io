@@ -2130,8 +2130,10 @@ async def _settle(
 
 
 async def _clear_probe_record(ctx: Context, pod_id: str) -> None:
-    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then
+    # a failed clear leaves the record: the stale sweep finds the container gone and clears it then. The ports go first:
+    # without the record, a renter's create cannot tell that the claim is the probe's
     try:
+        await ctx.services.redis.release_pending_pod_ports(ctx.executor.uuid, pod_id)
         await ctx.services.redis.hdel(_probe_pods_key(ctx), pod_id)
     except Exception:
         logger.warning(

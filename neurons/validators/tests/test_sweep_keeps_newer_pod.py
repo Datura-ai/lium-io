@@ -52,7 +52,9 @@ def retry_ssh_mock(monkeypatch):
     return mock
 
 
-async def _sweep(answers: dict, retry_ssh_mock, backend: bool = True, snapshot: AsyncMock | None = None) -> tuple[list[str], str]:
+async def _sweep(
+    answers: dict, retry_ssh_mock, backend: bool = True, snapshot: AsyncMock | None = None, probe: str | None = None
+) -> tuple[list[str], str]:
     async def rental_active(pod_id):
         answer = answers[pod_id]
         if isinstance(answer, BaseException):
@@ -66,18 +68,22 @@ async def _sweep(answers: dict, retry_ssh_mock, backend: bool = True, snapshot: 
     )
     svc = DockerService(
         ssh_service=Mock(),
-        redis_service=Mock(get=AsyncMock(return_value=None)),
+        redis_service=Mock(
+            get=AsyncMock(return_value=None), hgetall=AsyncMock(return_value={probe.encode(): b"m"} if probe else {})
+        ),
         attestation_service=Mock(),
         backend_client=backend_client,
     )
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(return_value=Mock(exit_status=0, stdout=f"pod_target\npod_{NEWER}\npod_{LEFTOVER}\n", stderr=""))
     removed = await svc.clean_existing_containers(
-        ssh_client=ssh_client, default_extra={}, pod_name="pod_target", active_container_names=[]
+        ssh_client=ssh_client, default_extra={"executor_uuid": "node"}, pod_name="pod_target", active_container_names=[]
     )
     if backend_client is not None:
         # the create's own container is never asked about: its handling is unchanged
-        assert sorted(call.args[0] for call in backend_client.get_pod_rental_active.await_args_list) == [NEWER, LEFTOVER]
+        assert sorted(call.args[0] for call in backend_client.get_pod_rental_active.await_args_list) == [
+            pod for pod in (NEWER, LEFTOVER) if pod != probe
+        ]
     return removed, " ".join(call.args[1] for call in retry_ssh_mock.await_args_list)
 
 
@@ -172,6 +178,20 @@ async def test_a_hung_retained_list_read_is_bounded_and_keeps_the_pod(retry_ssh_
 
     assert removed == ["pod_target"]
     assert loop.time() - started < 1
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [AsyncMock(return_value=None), AsyncMock(return_value=RentedExecutorsResponse(executors={}, retained_container_names=[]))],
+    ids=["no-answer", "empty"],
+)
+@pytest.mark.asyncio
+async def test_our_own_probe_pod_goes_whatever_the_backend_answers(retry_ssh_mock, snapshot):
+    """Review of #2973: it holds the ports a renter's create was just given, and the backend does not know it."""
+    removed, sent = await _sweep({NEWER: CLOSED}, retry_ssh_mock, snapshot=snapshot, probe=LEFTOVER)
+
+    assert removed == ["pod_target", f"pod_{LEFTOVER}"]
+    assert f"volume_{LEFTOVER}" in sent and f"volume_{NEWER}" not in sent
 
 
 @pytest.mark.parametrize("suffix", ["__prev", "__stopped"])

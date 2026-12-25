@@ -6493,7 +6493,9 @@ class DockerService:
         except Exception:
             return set()  # the read under the lock logs it
         names = sorted({f"{POD_CONTAINER_PREFIX}{pod}" for port, pod in claims if pod not in ("", pod_id) and port in offered})
-        closed = await self._pods_with_closed_rental(names, {"executor_uuid": executor_id})
+        extra = {"executor_uuid": executor_id}
+        probes = await self._rental_probe_pods(names, extra)
+        closed = probes | await self._pods_with_closed_rental([name for name in names if name not in probes], extra)
         return {name.removeprefix(POD_CONTAINER_PREFIX) for name in closed}
 
     async def _skip_sibling_pending_ports(
@@ -7296,8 +7298,11 @@ class DockerService:
             # built before it); it goes only when the backend confirms its rental closed
             unlisted_pods = [name for name in stale_containers if name != pod_name and name.startswith(POD_CONTAINER_PREFIX)]
             if unlisted_pods:
-                closed = await self._pods_with_closed_rental(unlisted_pods, default_extra)
+                # the backend knows our own probe pods neither as rentals nor as retained: no answer of its may keep one
+                probes = await self._rental_probe_pods(unlisted_pods, default_extra)
+                closed = await self._pods_with_closed_rental([n for n in unlisted_pods if n not in probes], default_extra)
                 closed -= await self._pods_the_backend_retains(closed, default_extra)
+                closed |= probes
                 stale_containers = [name for name in stale_containers if name not in unlisted_pods or name in closed]
             container_names = " ".join(shlex.quote(name) for name in stale_containers)
             if not container_names:
@@ -7342,6 +7347,7 @@ class DockerService:
         return []
 
     async def _rental_probe_pods(self, names: list[str], default_extra: dict) -> set[str]:
+        """The ``names`` that are this validator's own rental probe pods; none when Redis can't be read."""
         if not names:
             return set()
         try:
@@ -7350,16 +7356,16 @@ class DockerService:
             extra = {**default_extra, "error_type": exc.__class__.__name__}
             logger.warning(_m("Rental probe pods could not be read", extra=get_extra_info(extra)))
             return set()
-        return {pod.decode() if isinstance(pod, bytes) else pod for pod in recorded}
+        pods = {pod.decode() if isinstance(pod, bytes) else pod for pod in recorded}
+        return {name for name in names if name.removeprefix(POD_CONTAINER_PREFIX) in pods}
 
     async def _pods_with_closed_rental(self, names: list[str], default_extra: dict) -> set[str]:
         """The ``names`` whose rental the backend confirms closed, plus names that are not `pod_<uuid>` (the
-        backend names every pod it creates after the pod's uuid, so such a name is no newer create's pod) and
-        this validator's own rental probe pods, which the backend does not know.
+        backend names every pod it creates after the pod's uuid, so such a name is no newer create's pod).
         No backend client, no answer, an error or a timeout keeps the pod: a removal cannot be undone.
         At most MAX_UNLISTED_POD_LOOKUPS pods are asked about per sweep; the rest are kept unchecked."""
         lookups = skipped = 0
-        probe_pods = await self._rental_probe_pods(names, default_extra)
+
         # one deadline for the whole sweep, so a long list never multiplies a stalled backend's wait on the create
         deadline = asyncio.get_running_loop().time() + _POD_RENTAL_ACTIVE_TIMEOUT_SECONDS
 
@@ -7369,8 +7375,6 @@ class DockerService:
             try:
                 UUID(pod_id)
             except ValueError:
-                return True
-            if pod_id in probe_pods:
                 return True
             # past the deadline no read starts: an expired timeout only cancels on the next loop turn, after the request began
             if self.backend_client is None or asyncio.get_running_loop().time() >= deadline:

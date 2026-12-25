@@ -249,6 +249,7 @@ class FakeRedis:
         self.released_ports: list[tuple[str, str]] = []
 
     async def release_pending_pod_ports(self, executor_id, pod_id):
+        assert pod_id in self.probe_records()  # the ports go before the record that names them the probe's
         self.released_ports.append((executor_id, pod_id))
 
     async def get_pending_pods(self, miner_hotkey, executor_id):

@@ -14803,7 +14803,7 @@ async def test_a_create_takes_the_ports_and_the_container_of_our_own_rental_prob
     assert {mapping[2] for mapping in result} == {20000, 20001}
     docker_service.redis_service.hgetall.assert_awaited_with(f"{RENTAL_PROBE_PODS_PREFIX}{test_executor_id}")
     names = [f"pod_{probe_id}", f"pod_{unknown_id}"]
-    assert await docker_service._pods_with_closed_rental(names, {"executor_uuid": test_executor_id}) == {names[0]}
+    assert await docker_service._rental_probe_pods(names, {"executor_uuid": test_executor_id}) == {names[0]}
 
 
 @pytest.mark.asyncio
