@@ -2366,6 +2366,8 @@ class RegistryPullMessages:
 
 
 _CONTAINER_NETWORK_FIX = (
+    "if the error is `bad address`, set a DNS server that works from your network under \"dns\" in "
+    "/etc/docker/daemon.json and restart docker; "
     "remove any traffic shaping or extra firewall rules added on docker "
     "traffic (keep docker's own NAT rules); "
     "if the uplink MTU (`ip link`) is below 1500, recreate the rentals network with it while no pod container exists, running or stopped: "
@@ -3179,6 +3181,21 @@ class RentalVerificationMessages:
         remediation=(
             "The rental check could not confirm this node; `error` in this event names what failed. If it "
             "repeats, run `docker compose restart executor-runner` in neurons/executor."
+        ),
+    )
+    # Same verdict as FAILED; the test container could not reach the package index: DNS or TLS fails in containers.
+    CONTAINER_DNS_OR_TLS_FAULT = MessageTemplate(
+        event="Rental verification failed",
+        reason="RENTAL_NOT_VERIFIED",
+        severity="error",
+        category="policy",
+        impact="Validation halted",
+        remediation=(
+            "A container on this node could not download from the internet; `error` in this event says whether DNS or "
+            "TLS failed. Test it several times with `docker run --rm alpine:3.19 wget -O /dev/null "
+            "https://dl-cdn.alpinelinux.org/alpine/v3.19/main/x86_64/APKINDEX.tar.gz`. On `bad address`, set a DNS "
+            'server that works from your network under "dns" in /etc/docker/daemon.json; on a TLS error, fix the '
+            "proxy or firewall that answers for the site. Then restart docker."
         ),
     )
     # Same verdict as FAILED; the kernel GPU list read from inside the executor container came back empty.

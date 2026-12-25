@@ -11,6 +11,7 @@ from services.const import FILLER_CONTAINER_PREFIX, POD_CONTAINER_PREFIX
 logger = logging.getLogger(__name__)
 
 GPU_RUNTIME_NVML_MISMATCH_REASON = "GPU_RUNTIME_NVML_MISMATCH"
+HOST_PACKAGE_INDEX_UNREACHABLE_REASON = "HOST_PACKAGE_INDEX_UNREACHABLE"
 # The GPU itself is gone until a host reset (post-Xid): "gpu requires reset", "unknown device",
 # "NVML unknown". Same quarantine as the mismatch above — the host cannot serve a rental either way.
 GPU_RUNTIME_DEVICE_FAULT_REASON = "GPU_RUNTIME_DEVICE_FAULT"
