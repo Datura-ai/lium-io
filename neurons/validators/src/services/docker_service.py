@@ -14703,7 +14703,6 @@ class DockerService:
 
                 image_volume_targets: tuple[str, ...] = ()
                 inspected_image_id: str | None = None
-                counts_on_quote_socket = False
                 is_fresh_create = not payload.local_volume
                 # a kept layer keeps its limit also when this request names none
                 if local_volume and (
@@ -14730,12 +14729,11 @@ class DockerService:
                                 taken.add(_DEFAULT_DOCKER_ROOT_DIR)
                             socket_path = quote_socket_pod_mount().target
                             # only read: the pod still runs and may use the broker, which is replaced after the park
-                            counts_on_quote_socket = (
+                            if (
                                 socket_path in map(posixpath.normpath, image_volume_targets)
                                 and _wants_quote_socket(payload, in_cvm=bool(executor_info.tdx_quote))
                                 and await quote_broker_ready(docker_client, ssh_client)
-                            )
-                            if counts_on_quote_socket:
+                            ):
                                 taken.add(socket_path)
                             inside_workspace = _keepable_image_volumes(
                                 image_volume_targets,
@@ -15310,15 +15308,6 @@ class DockerService:
                     )
                     # the broker cold start (image pull, socket wait) must not read as port-check wait
                     prev_timestamp = now_ms()
-                    if (
-                        counts_on_quote_socket
-                        and not quote_socket
-                        and not use_encrypted_volume
-                        and not await self._reused_volume_is_capped(ssh_client, local_volume)
-                    ):
-                        # the broker went away since the check before the park
-                        current_step = "image_volumes"
-                        raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
                 image_command_fallback: tuple[str, ...] = ()
                 if not build_container_command_argv(custom_options.startup_commands) and not (
                     custom_options.entrypoint and custom_options.entrypoint.strip()
@@ -15414,6 +15403,14 @@ class DockerService:
                         # the create (and its retry adoption and flatten) runs the image whose volumes were planned
                         run_spec = dataclasses.replace(run_spec, image=inspected_image_id)
                     image_volumes = tuple(volume for volume in run_spec.volumes if volume.subpath)
+                    if (
+                        image_volumes
+                        and not created_local_volume
+                        and not await self._reused_volume_is_capped(ssh_client, local_volume)
+                    ):
+                        # a mount the check before the park counted on (the quote socket, the S3 Volume) did not come
+                        current_step = "image_volumes"
+                        raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
                     if use_encrypted_volume:
                         current_step = "encrypted_volume_image_inspect"
                         entrypoint = (run_spec.entrypoint,) if run_spec.entrypoint else ()

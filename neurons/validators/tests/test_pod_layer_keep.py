@@ -17,6 +17,7 @@ from miner_jobs import pod_layer_swap
 from payload_models.payloads import (
     ContainerCreated,
     ContainerWarningCode,
+    ExternalVolumeInfo,
     FailedContainerErrorCodes,
     FailedContainerRequest,
 )
@@ -314,6 +315,19 @@ async def test_a_quote_broker_lost_after_the_park_refuses_the_recreate_and_the_p
     assert done.result.msg == docker_service.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
     assert done.result.failure_step == "image_volumes"
     assert "undo" in helper.events and "create" not in helper.events
+
+
+@pytest.mark.asyncio
+async def test_an_s3_volume_lost_after_the_park_leaves_no_image_volume_in_an_uncapped_workspace(recreate, monkeypatch):
+    monkeypatch.setattr(docker_service.DockerService, "create_s3fs_volume", AsyncMock(return_value=(False, "no mount")))
+    helper = Helper()
+    s3 = ExternalVolumeInfo(name="s3-data", plugin="s3fs", iam_user_access_key="a", iam_user_secret_key="b")
+    done = await recreate(helper, image_volumes=("/mnt",), capped=False, external_volume_info=s3)
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.msg == docker_service.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
+    assert done.result.failure_step == "image_volumes"
+    assert "park" in helper.events and "undo" in helper.events and "create" not in helper.events
 
 
 @pytest.mark.asyncio
