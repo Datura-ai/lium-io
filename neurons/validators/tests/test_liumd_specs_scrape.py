@@ -335,6 +335,22 @@ async def test_a_liumd_refusal_keeps_its_error_and_detail(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_busy_host_gets_its_own_code_not_a_host_failure(monkeypatch):
+    _liumd_on(monkeypatch)
+    refusal = LiumdRefusal(
+        exit_status=5, error="busy", detail="another verify is running on this host",
+        echoed=True, round_trip_ms=15,
+    )
+    _start_reading(monkeypatch, refusal)
+    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is False
+    assert result.event.reason_code == "SCRAPE_HOST_BUSY"
+
+
+@pytest.mark.asyncio
 async def test_a_slow_liumd_read_fails_with_timeout(monkeypatch):
     _liumd_on(monkeypatch)
 
