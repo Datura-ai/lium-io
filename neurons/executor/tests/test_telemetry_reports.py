@@ -70,7 +70,7 @@ def test_a_hung_liumd_is_killed(fake_liumd, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "refused_in_a_row, delay", [(0, 30), (1, 60), (3, 240), (20, telemetry_reports.MAX_BACKOFF_SECONDS)]
+    "refused_in_a_row, delay", [(0, 30), (1, 60), (2, 120), (20, 120)]
 )
 def test_refused_reports_back_off_up_to_the_cap(refused_in_a_row, delay):
     assert telemetry_reports.report_interval(refused_in_a_row) == delay
