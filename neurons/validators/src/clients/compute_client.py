@@ -236,6 +236,8 @@ class AuthenticationError(Exception):
 class ComputeClient:
     HEARTBEAT_PERIOD = 60
     draining: bool = False
+    # loop time until which this process is known to lead; set by _keep_connector_lead
+    _lease_ends: float = float("inf")
 
     def __init__(
         self, keypair: bittensor.Keypair, compute_app_uri: str, container_service: ContainerService
@@ -1035,6 +1037,9 @@ class ComputeClient:
             )
             pass
         else:
+            # past the lease another connector may lead: the renewal under way decides who runs this command
+            while not self.draining and asyncio.get_running_loop().time() >= self._lease_ends:
+                await asyncio.sleep(0.05)
             if self.draining and isinstance(job_request, (BackupContainerRequest, RestoreContainerRequest)):
                 # DAH-7696: a storage dispatch (SSH, then the helper start) may outlast what is left of the drain and be
                 # cut halfway; left unstarted, the backend sends it again once the new leader authenticates
@@ -1716,18 +1721,20 @@ class ComputeClient:
     async def _keep_connector_lead(self, lock: aioredis.lock.Lock) -> None:
         """Fails closed: once another connector took the lead, or Redis does not answer within the lease, this one hands
         the lead back (_hand_back_lead) instead of leading on with a lease it cannot prove. A lease that lapsed while
-        the loop was slow (a chain redial) and that nobody took is taken again: a restart would stop rents for minutes."""
+        the loop was slow (a chain redial) and that nobody took is taken again: a restart would stop rents for minutes.
+        Until that is settled handle_message starts no command."""
         loop = asyncio.get_running_loop()
         # from the lead's acquire (just before this task starts); each renewal restarts the lease from its own start
-        lease_ends = loop.time() + CONNECTOR_LEAD_LOCK_TTL_SECONDS
+        self._lease_ends = loop.time() + CONNECTOR_LEAD_LOCK_TTL_SECONDS
         while True:
             # sooner after a late renewal, so its lease does not lapse before the next one
-            next_renewal = lease_ends - LEAD_RENEWAL_INTERVAL_SECONDS - loop.time()
+            next_renewal = self._lease_ends - LEAD_RENEWAL_INTERVAL_SECONDS - loop.time()
             await asyncio.sleep(max(0, min(LEAD_RENEWAL_INTERVAL_SECONDS, next_renewal)))
             started = loop.time()
             try:
                 try:
-                    await asyncio.wait_for(lock.reacquire(), max(lease_ends - started, LEAD_RENEWAL_INTERVAL_SECONDS))
+                    left = self._lease_ends - started
+                    await asyncio.wait_for(lock.reacquire(), max(left, LEAD_RENEWAL_INTERVAL_SECONDS))
                 except redis.exceptions.LockNotOwnedError:
                     started = loop.time()
                     # the same token: commands already running prove the lead with it
@@ -1742,7 +1749,7 @@ class ComputeClient:
                     )
             except Exception as exc:
                 return self._hand_back_lead("the renewal failed", exc)
-            lease_ends = started + CONNECTOR_LEAD_LOCK_TTL_SECONDS
+            self._lease_ends = started + CONNECTOR_LEAD_LOCK_TTL_SECONDS
 
     async def fail_creates_cut_off_by_restart_until_done(self) -> None:
         # retried before any new create is accepted: a record left by a failed sweep would keep the

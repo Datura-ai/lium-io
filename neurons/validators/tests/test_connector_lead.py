@@ -358,6 +358,48 @@ async def test_a_lead_that_lapsed_during_a_slow_loop_and_that_nobody_took_is_kep
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("taken", [True, False])
+async def test_a_command_after_a_lapsed_lease_waits_until_the_lead_is_settled(tmp_path, monkeypatch, taken) -> None:
+    """Redis answers the late renewal slowly: the command runs here only if no other connector took the lead."""
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
+
+    async def reacquire(self):
+        await asyncio.sleep(0.2)
+        raise redis.exceptions.LockNotOwnedError("expired")
+
+    monkeypatch.setattr(aioredis.lock.Lock, "reacquire", reacquire)
+    _no_lua_release(monkeypatch)
+    exited, codes = _fake_exit(monkeypatch)
+    server = FakeServer()
+    client = _client(server)
+    client.container_service.redis_service.get_backend_command = AsyncMock(return_value=None)
+    client.miner_drivers = asyncio.Queue()
+    client.resumed_creates_report = None
+    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace(command_id="cmd-new"))
+    client._hand_back_during_drain = AsyncMock()
+    client.miner_driver = MagicMock(side_effect=lambda job_request: asyncio.sleep(0))  # a run here
+    await client.take_connector_lead()
+    await asyncio.sleep(0.1)
+
+    time.sleep(1.5)  # noqa: ASYNC251 - the loop stalls past the lease
+    if taken:
+        await FakeRedis(server=server).set(compute_client.CONNECTOR_LEAD_LOCK_KEY, "another connector")
+    await client.handle_message('{"command": 1}')
+
+    if taken:
+        client.miner_driver.assert_not_called()
+        await asyncio.wait_for(exited.wait(), 3)
+        client._hand_back_during_drain.assert_awaited_once_with(SimpleNamespace(command_id="cmd-new"))
+        assert codes == [compute_client.LEAD_LOST_EXIT_CODE]
+    else:
+        client.miner_driver.assert_called_once()
+        assert not client.draining and not codes
+    client._lead_task.cancel()
+
+
+@pytest.mark.asyncio
 async def test_sigterm_after_a_lost_lead_starts_no_second_drain(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
     exited, codes = _fake_exit(monkeypatch)
