@@ -210,9 +210,8 @@ def require_request_names_authenticated_miner(request_miner_hotkey: str, authent
         )
 
 
-# DAH-6430: the signature over the validator's own hotkey is still accepted from validators that do not
-# send the signed headers yet. Set False, then remove the body-signature path, once validators send them.
-ACCEPT_UNBOUND_SIGNATURES = True
+# DAH-6430: only the signed headers are accepted. Next: remove the body-signature path.
+ACCEPT_UNBOUND_SIGNATURES = False
 
 
 async def verify_simple_validator_signature(
