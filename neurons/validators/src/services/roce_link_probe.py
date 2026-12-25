@@ -71,6 +71,8 @@ PROBE_TAIL_MARGIN_SECONDS = 30
 # Below this there is no room for even one pair, so the sweep is skipped rather than started and
 # cut off halfway.
 PROBE_MINIMUM_BUDGET_SECONDS = 20
+# What the link sweep leaves for `overlay_path_probe`, which runs after it and takes up to 35 s for a large miner.
+OVERLAY_PROBE_SECONDS = 40
 # How many pairs one sweep measures at once. A pair costs two SSH sessions and about 8 s, nearly all
 # of it connection and container start, so one pair at a time fits about 21 pairs in the budget.
 PROBE_CONCURRENT_PAIRS = 16
@@ -465,6 +467,8 @@ async def measure_and_attach(
             )
             return
 
+        # A pair without a reply loses its link only in the overlay probe: a sweep that takes all the time sells it.
+        budget_seconds = max(budget_seconds - OVERLAY_PROBE_SECONDS, PROBE_MINIMUM_BUDGET_SECONDS)
         logger.info(
             _m(
                 "Measuring RoCE links before the backend sells them",
