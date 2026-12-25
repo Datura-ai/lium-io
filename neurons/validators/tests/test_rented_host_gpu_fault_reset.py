@@ -69,6 +69,7 @@ class _Sink:
 def _redis_service() -> RedisService:
     service = RedisService.__new__(RedisService)
     service.redis = FakeRedis(server=FakeServer())
+    service.retired_resets = set()
     service.lock = asyncio.Lock()
     service.publish = AsyncMock()
     return service
