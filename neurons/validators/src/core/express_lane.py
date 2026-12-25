@@ -776,9 +776,13 @@ class ExpressLane:
                         await self._end_recheck(pending)
             finally:
                 # a cancel during the await above must not keep the node, the wave or the job files held
-                if not pending.runs_again_at_once:
-                    self._tell_wave_recheck_of_node_ended(pending)
-                self.miner_service.release_lease_once_probe_container_is_gone(lease)
+                # told once the node is free: a wave that learns earlier would find the recheck still on it
+                self.miner_service.release_lease_once_probe_container_is_gone(
+                    lease,
+                    on_released=None
+                    if pending.runs_again_at_once
+                    else lambda: self._tell_wave_recheck_of_node_ended(pending),
+                )
                 self._directories_in_use[directory] -= 1
                 if self._directories_in_use[directory] <= 0:
                     del self._directories_in_use[directory]
@@ -858,7 +862,11 @@ class ExpressLane:
                 )
             )
             return
-        if pending.is_recheck_of_validated_node and result.run_id is not None and has_verdict_of_a_full_check(result):
+        if pending.is_recheck_of_validated_node and not has_verdict_of_a_full_check(result):
+            # a withheld verdict is no zero: published, it would replace the wave's pass of the node
+            self._defer(pending, result.failure_reason_code)
+            return
+        if pending.is_recheck_of_validated_node and result.run_id is not None:
             # DAH-8886: only a run with a verdict; one without (above) never replaces the wave's own check
             self.miner_service.recheck_verdicts.record(result, miner.hotkey, miner.coldkey)
             if passed and self.miner_service.open_wave_decides_who_holds_the_gpus_of(result, miner.hotkey):

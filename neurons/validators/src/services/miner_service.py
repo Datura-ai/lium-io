@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Container
+from collections.abc import Callable, Container
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -168,6 +168,8 @@ class MinerService:
         self._stop_awaiting_wave_list(payload)
         executors = self._first_entry_per_uuid(executors, default_extra)
         job_log = StructuredLogger(logger, default_extra)
+        if wave_results is not None:
+            wave_results.note_listings_the_miner_gave_the_wave(payload.miner_hotkey, executors)
         claimed: list[ExecutorSSHInfo] = []
         for executor in executors:
             recheck_lease = self.locks.recheck_lease_of(executor.uuid)
@@ -187,7 +189,6 @@ class MinerService:
                 if wave_results is not None:
                     wave_results.keep_node_for_the_wave(executor.uuid)
             elif wave_results is not None:
-                wave_results.note_listing_the_miner_gave_the_wave(payload.miner_hotkey, executor)
                 # under a running recheck the node is claimed: its check waits for the recheck's verdict
                 if recheck_lease is None and wave_results.has_verdict(payload.miner_hotkey, executor.uuid):
                     job_log.info("Executor has a recheck verdict for this cycle", executor_uuid=executor.uuid)
@@ -328,14 +329,22 @@ class MinerService:
         else:
             self.roce_or_efa_host_executor_ids.discard(executor_id)
 
-    def release_lease_once_probe_container_is_gone(self, lease: NodeCheckLease) -> None:
+    def release_lease_once_probe_container_is_gone(
+        self, lease: NodeCheckLease, on_released: Callable[[], None] | None = None
+    ) -> None:
         """The next check's rental probe must not start beside the container this check's passed probe is still removing."""
+
+        def release() -> None:
+            self.locks.release(lease)
+            if on_released is not None:
+                on_released()
+
         teardown = running_teardown_of_node(NodeOfMiner.of(lease.miner_hotkey, lease.executor_id))
         if teardown is None:
-            self.locks.release(lease)
+            release()
         else:
             # runs for a failed or cancelled teardown too
-            teardown.add_done_callback(lambda _ended_teardown: self.locks.release(lease))
+            teardown.add_done_callback(lambda _ended_teardown: release())
 
     def failed_recheck_the_open_waves_outage_rule_decides(
         self, failed_recheck: JobResult, miner_hotkey: str
@@ -843,9 +852,6 @@ class MinerService:
                 async def check_node_once(
                     executor_info: ExecutorSSHInfo, timeout: float, recheck_left_node_to_the_wave: bool
                 ) -> JobResult:
-                    # each node check's own start dates its published result; the filler re-check inside the run keeps
-                    # the answer time, the newest moment the node's address is known
-                    check_started_at = datetime.now(UTC)
                     node = NodeOfMiner.of(payload.miner_hotkey, executor_info.uuid)
                     wave_gives_node_up_to_recheck = executor_id is None and wave_results is not None
                     run_started_at = time.monotonic()
@@ -863,6 +869,10 @@ class MinerService:
                         if wave_gives_node_up_to_recheck and self.locks.recheck_lease_of(executor_info.uuid):
                             wave_results.note_node_yielded_to_recheck(node)
                         raise
+                    # each node check's own start dates its published result (after the wait for a recheck on the
+                    # node); the filler re-check inside the run keeps the answer time, the newest moment the node's
+                    # address is known
+                    check_started_at = datetime.now(UTC)
                     timeout -= time.monotonic() - run_started_at
                     is_wave_check = lease.owner is CheckOwner.WAVE
                     keeps_lease_until_the_job_ends = False

@@ -67,15 +67,27 @@ def keep_idle_checks_of_earlier_pass(later_pass: JobResult, earlier_result: JobR
 
 @dataclass(frozen=True)
 class ListingOfNode:
-    # what the miner lists for a node: a check under another price or endpoint is of another listing
+    # what the miner lists for a node: a check under another price, endpoint, port set or host key is of another
+    # listing
     price_per_gpu: float | None
     address: str
     port: int
     ssh_port: int
+    port_range: str | None
+    port_mappings: str | None
+    expected_ssh_host_key: str | None
 
     @classmethod
     def of(cls, executor_info: ExecutorSSHInfo) -> "ListingOfNode":
-        return cls(executor_info.price_per_gpu, executor_info.address, executor_info.port, executor_info.ssh_port)
+        return cls(
+            executor_info.price_per_gpu,
+            executor_info.address,
+            executor_info.port,
+            executor_info.ssh_port,
+            executor_info.port_range,
+            executor_info.port_mappings,
+            executor_info.expected_ssh_host_key,
+        )
 
 
 @dataclass(frozen=True)
@@ -117,6 +129,8 @@ class WaveNodeResults:
         # resolved once the recheck of a yielded node ended: True when the wave must check the node after all
         self._recheck_left_yielded_node_to_the_wave: dict[NodeOfMiner, asyncio.Future[bool]] = {}
         self._listing_the_miner_gave_the_wave: dict[NodeOfMiner, ListingOfNode] = {}
+        # None until the wave launches its jobs
+        self._miner_hotkeys_the_wave_asks: frozenset[str] | None = None
         self._cycle_recorded_checked_nodes_as_validated = False
         # rented, a RoCE or EFA host, other GPUs than published, listed by two miners: no recheck runs on these
         # while the wave is open
@@ -124,11 +138,15 @@ class WaveNodeResults:
         self.is_closed = False
 
     def accept(self, verdict: RecordedVerdict) -> None:
-        """Left out once the wave has closed, for a node this wave found rented, and when a later run of the node
-        is already accepted."""
+        """Left out once the wave has closed, for a miner the wave does not ask, for a node this wave found rented,
+        and when a later run of the node is already accepted."""
         accepted = self._recheck_verdicts.get(verdict.node)
         if (
             self.is_closed
+            or (
+                self._miner_hotkeys_the_wave_asks is not None
+                and verdict.miner_hotkey not in self._miner_hotkeys_the_wave_asks
+            )
             or self._is_rented_at_wave_start(verdict.result.executor_info.uuid)
             or self._wave_must_check_node_itself(verdict)
             or self._was_reached_under_another_listing_than_the_waves(verdict)
@@ -145,12 +163,23 @@ class WaveNodeResults:
             # the wave's failure it was held for no longer stands, and an aborted cycle would still send it
             self._drop_held_resets_of_node(verdict.node)
 
-    def note_listing_the_miner_gave_the_wave(self, miner_hotkey: str, executor_info: ExecutorSSHInfo) -> None:
-        node = NodeOfMiner.of(miner_hotkey, executor_info.uuid)
-        self._listing_the_miner_gave_the_wave[node] = ListingOfNode.of(executor_info)
-        accepted = self._recheck_verdicts.get(node)
-        if accepted is not None and self._was_reached_under_another_listing_than_the_waves(accepted):
-            del self._recheck_verdicts[node]
+    def note_miners_the_wave_asks(self, miner_hotkeys: frozenset[str]) -> None:
+        self._miner_hotkeys_the_wave_asks = miner_hotkeys
+
+    def note_listings_the_miner_gave_the_wave(self, miner_hotkey: str, executors: list[ExecutorSSHInfo]) -> None:
+        # drops the verdicts the miner's answer outdates: of another listing, or carried for a node it lists no more
+        for executor_info in executors:
+            node = NodeOfMiner.of(miner_hotkey, executor_info.uuid)
+            self._listing_the_miner_gave_the_wave[node] = ListingOfNode.of(executor_info)
+        for node, accepted in list(self._recheck_verdicts.items()):
+            if node.miner_hotkey == miner_hotkey and (
+                self._was_reached_under_another_listing_than_the_waves(accepted)
+                or (
+                    accepted.result.carried_from_between_waves
+                    and node not in self._listing_the_miner_gave_the_wave
+                )
+            ):
+                del self._recheck_verdicts[node]
 
     def _was_reached_under_another_listing_than_the_waves(self, verdict: RecordedVerdict) -> bool:
         # it would pay the old price and publish the old endpoint
@@ -162,8 +191,8 @@ class WaveNodeResults:
         return bool(rented) and str(executor_id).lower() in {str(rented_id).lower() for rented_id in rented.executors}
 
     def _wave_must_check_node_itself(self, verdict: RecordedVerdict) -> bool:
-        # a ban on this wave's list, or a GPU splitting rule the recheck's earlier cycle did not have: the wave's
-        # own ban and port checks decide on them
+        # a ban on this wave's list, or a pass under another GPU splitting rule than the wave started with: the
+        # wave's own ban and port checks decide on them
         rented = self._rented_at_wave_start
         if not rented:
             return False
@@ -180,7 +209,7 @@ class WaveNodeResults:
                 executor_uuid=executor_id,
             )
             or (
-                recheck_result.job_batch_id != self.job_batch_id
+                recheck_result.is_successful
                 and rented.gpu_splitting_config.get(executor_id) != recheck_result.gpu_splitting_min_count
             )
         )

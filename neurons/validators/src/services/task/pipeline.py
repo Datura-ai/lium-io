@@ -509,6 +509,7 @@ def should_yield_to_recheck(ctx: Context) -> bool:
     """Whether the wave's check stops before its next step. Never for a node the wave must finish itself: rented,
     on a RoCE or EFA fabric, or with other GPUs than last published (the cycle's duplicate pass decides those)."""
     from .checks.banned_provider import has_live_rental  # the checks import this module
+    from .checks.node_account import CHECK_ID as NODE_ACCOUNT_CHECK_ID
 
     request = ctx.recheck_yield_request
     scraped_specs = ctx.state.specs
@@ -518,8 +519,9 @@ def should_yield_to_recheck(ctx: Context) -> bool:
     published_gpu_uuids = request.gpu_uuids_last_published_for_node
     return (
         not request.node_is_kept_for_the_wave()
-        # a passed idle check is cached for hours: the recheck would skip it and its row would lack the proof
-        and not ctx.idle_checks_passed
+        # a passed rental check is cached for hours: the recheck would skip it and its row would lack the proof.
+        # The node account check is read again by every run
+        and all(passed.startswith(NODE_ACCOUNT_CHECK_ID) for passed in ctx.idle_checks_passed)
         and not has_live_rental(ctx)
         and not scraped_specs.get("infiniband_ports")
         and bool(scraped_gpu_uuids)

@@ -3,6 +3,7 @@ a node to the recheck that holds it."""
 
 import asyncio
 from collections.abc import Callable
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutor
 from services.node_check_locks import NodeOfMiner
 from services.redis_service import gpu_uuid_key
 from services.task.checks import rental_probe
+from services.task.checks.node_account import HOST_KEY_PART
 from services.task.messages import GpuFingerprintMessages, render_message
 from services.task.models import JobResult
 from services.task.pipeline import CheckResult, Context, Pipeline, RecheckYieldRequest, YieldedToRecheck
@@ -165,7 +167,7 @@ async def test_the_wave_finishes_its_check_of_a_node_that_passed_an_idle_check_i
     steps_run: list[str] = []
     ctx = _context_of_a_wave_check(
         context_factory, SPECS_OF_AN_IDLE_NODE, frozenset({gpu_uuid_key(PUBLISHED_GPU_UUID)})
-    ).model_copy(update={"idle_checks_passed": ("rental_probe",)})
+    ).model_copy(update={"idle_checks_passed": (rental_probe.RentalProbeCheck.check_id,)})
     pipeline = Pipeline(
         [_StepDuringWhichTheRecheckIsRequested("first", steps_run), _StepThatRecords("second", steps_run)], _Sink()
     )
@@ -173,6 +175,22 @@ async def test_the_wave_finishes_its_check_of_a_node_that_passed_an_idle_check_i
     await pipeline.run(ctx)
 
     assert steps_run == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_a_passed_node_account_check_does_not_keep_the_wave_check_from_yielding(context_factory) -> None:
+    steps_run: list[str] = []
+    ctx = _context_of_a_wave_check(
+        context_factory, SPECS_OF_AN_IDLE_NODE, frozenset({gpu_uuid_key(PUBLISHED_GPU_UUID)})
+    ).model_copy(update={"idle_checks_passed": (HOST_KEY_PART,)})
+    pipeline = Pipeline(
+        [_StepDuringWhichTheRecheckIsRequested("first", steps_run), _StepThatRecords("second", steps_run)], _Sink()
+    )
+
+    with pytest.raises(YieldedToRecheck):
+        await pipeline.run(ctx)
+
+    assert steps_run == ["first"]
 
 
 async def _wave_job_whose_check_of_a_node_yielded(rest_miner_service, wave_results: WaveNodeResults) -> asyncio.Task:
@@ -340,6 +358,30 @@ async def test_a_checked_node_is_free_only_once_its_probe_container_is_gone(
 
 
 @pytest.mark.asyncio
+async def test_the_one_waiting_for_a_released_node_is_told_only_once_the_node_is_free(
+    rest_miner_service, monkeypatch
+) -> None:
+    node = str(uuid4())
+    container_removed = asyncio.Event()
+    teardown = asyncio.create_task(container_removed.wait())
+    monkeypatch.setitem(rental_probe._RUNNING_TEARDOWN_OF_NODE, NodeOfMiner.of("miner-a", node), teardown)
+    recheck_lease = rest_miner_service.locks.take_for_recheck(node, "miner-a")
+    node_was_free_when_told: list[bool] = []
+
+    rest_miner_service.release_lease_once_probe_container_is_gone(
+        recheck_lease,
+        on_released=lambda: node_was_free_when_told.append(rest_miner_service.locks.recheck_lease_of(node) is None),
+    )
+    told_while_the_container_is_removed = bool(node_was_free_when_told)
+    container_removed.set()
+    await asyncio.wait([teardown])
+    await asyncio.sleep(0)
+
+    assert not told_while_the_container_is_removed
+    assert node_was_free_when_told == [True]
+
+
+@pytest.mark.asyncio
 async def test_waiting_for_one_nodes_teardown_gives_up_at_its_limit_and_leaves_the_teardown_running(monkeypatch):
     node = str(uuid4())
     teardown = asyncio.create_task(asyncio.Event().wait())
@@ -396,12 +438,14 @@ async def test_the_wave_checks_another_miners_copy_of_a_node_once_its_recheck_en
     wave_results = _wave_results()
     wave_job = await _wave_job_started_while_a_recheck_holds_the_node(rest_miner_service, wave_results)
     waited_for_the_recheck = not wave_job.done()
+    recheck_ended_at = datetime.now(UTC)
 
     rest_miner_service.locks.release(recheck_of_the_other_miner)
     job = await wave_job
 
     assert waited_for_the_recheck
     assert {row.executor_info.uuid for row in job["results"]} == {node}
+    assert job["results"][0].check_started_at >= recheck_ended_at
     assert wave_results.keeps_node_for_the_wave(node)
 
 

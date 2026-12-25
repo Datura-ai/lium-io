@@ -505,8 +505,11 @@ class RunningOutageTally:
         """
         for result in job_results:
             uuid = str(result.executor_info.uuid)
-            # a node that passed since its early report keeps the pass
-            if result.is_successful or NodeOfMiner.of(miner_hotkey, uuid) not in self.published_early:
+            if NodeOfMiner.of(miner_hotkey, uuid) not in self.published_early:
+                continue
+            if result.is_successful:
+                # it passed since its early report: the pass stays, and lifts the early list if its own report was lost
+                result.availability_errors = result.availability_errors or []
                 continue
             before = published_before.get(uuid.lower())
             if before is None:

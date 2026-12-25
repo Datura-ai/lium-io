@@ -1848,6 +1848,7 @@ async def test_a_recheck_that_withheld_its_verdict_never_replaces_the_waves_own_
     await harness.tick_and_settle()
 
     assert wave_results.rows_counted_for_the_cycle("miner-a", [wave_pass]) == [wave_pass]
+    harness.miner_service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
 
 @pytest.mark.asyncio

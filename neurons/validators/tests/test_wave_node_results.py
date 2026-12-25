@@ -263,14 +263,24 @@ def test_a_verdict_reached_under_another_listing_than_the_miner_gave_the_wave_do
     verdicts = _recheck_verdicts()
     wave_results = verdicts.open_wave_results(BATCH, None)
     listed_for_the_wave = _result().executor_info.model_copy(update={"price_per_gpu": 2.5})
-    wave_results.note_listing_the_miner_gave_the_wave("miner-a", listed_for_the_wave)
+    wave_results.note_listings_the_miner_gave_the_wave("miner-a", [listed_for_the_wave])
 
     verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
 
     assert not wave_results.has_verdict("miner-a", NODE)
 
 
-@pytest.mark.parametrize("changed_field", [{"price_per_gpu": 2.5}, {"address": "10.0.0.6"}, {"ssh_port": 2201}])
+@pytest.mark.parametrize(
+    "changed_field",
+    [
+        {"price_per_gpu": 2.5},
+        {"address": "10.0.0.6"},
+        {"ssh_port": 2201},
+        {"port_range": "40000-40010"},
+        {"port_mappings": '[[40000, 40000]]'},
+        {"expected_ssh_host_key": "AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfAnotherMachine"},
+    ],
+)
 def test_a_verdict_the_wave_holds_is_dropped_when_the_miner_gives_the_wave_another_listing(
     changed_field: dict[str, float | str | int],
 ) -> None:
@@ -278,9 +288,35 @@ def test_a_verdict_the_wave_holds_is_dropped_when_the_miner_gives_the_wave_anoth
     wave_results = verdicts.open_wave_results(BATCH, None)
     verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
 
-    wave_results.note_listing_the_miner_gave_the_wave(
-        "miner-a", _result().executor_info.model_copy(update=changed_field)
+    wave_results.note_listings_the_miner_gave_the_wave(
+        "miner-a", [_result().executor_info.model_copy(update=changed_field)]
     )
+
+    assert not wave_results.has_verdict("miner-a", NODE)
+
+
+@pytest.mark.parametrize("passed_between_two_waves", [True, False])
+def test_only_a_pass_carried_from_between_two_waves_is_dropped_for_a_node_the_miner_lists_no_more(
+    passed_between_two_waves: bool,
+) -> None:
+    verdicts = _recheck_verdicts()
+    if passed_between_two_waves:
+        verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
+    wave_results = verdicts.open_wave_results(NEXT_BATCH, None)
+    if not passed_between_two_waves:
+        verdicts.record(_result(run_id=1, batch=NEXT_BATCH), "miner-a", "coldkey-a")
+
+    wave_results.note_listings_the_miner_gave_the_wave("miner-a", [])
+
+    assert wave_results.has_verdict("miner-a", NODE) is not passed_between_two_waves
+
+
+def test_a_verdict_of_a_miner_the_wave_does_not_ask_is_not_the_waves_to_count() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(BATCH, None)
+    wave_results.note_miners_the_wave_asks(frozenset({"miner-b"}))
+
+    verdicts.record(_result(run_id=1), "miner-a", "coldkey-a")
 
     assert not wave_results.has_verdict("miner-a", NODE)
 
@@ -386,7 +422,7 @@ def test_a_verdict_of_a_node_with_a_gpu_banned_at_wave_start_is_left_to_the_wave
 def test_a_verdict_reached_under_another_gpu_splitting_rule_than_the_waves_is_left_to_the_waves_own_check() -> None:
     verdicts = _recheck_verdicts()
     wave_results = verdicts.open_wave_results(
-        NEXT_BATCH, RentedExecutorsResponse(executors={}, gpu_splitting_config={NODE: 2})
+        BATCH, RentedExecutorsResponse(executors={}, gpu_splitting_config={NODE: 2})
     )
 
     verdicts.record(_result(run_id=1, batch=BATCH), "miner-a", "coldkey-a")

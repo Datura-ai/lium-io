@@ -58,6 +58,7 @@ class MinerWave:
 
     def launch_jobs(self, start: WaveStart) -> dict[asyncio.Task, str]:
         # one job per miner, keyed to the miner's hotkey for the timeout and no-result logs
+        start.node_results.note_miners_the_wave_asks(frozenset(miner.hotkey for miner in start.miners))
         return {
             asyncio.create_task(
                 self.request_wave_job(
