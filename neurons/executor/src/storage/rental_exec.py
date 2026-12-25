@@ -2,7 +2,7 @@
 of its folders outside the volume (DAH-8883).
 
 The storage helper (host PID namespace) runs this file's source as
-`python3 -I -S -c <source> <pid> <cwd> <check path or ""> <restic> <ca bundle> <restic arguments...>`.
+`python3 -I -S -c <source> <pid> <container id> <cwd> <check path or ""> <restic> <ca bundle> <restic arguments...>`.
 It joins the rental's network, mount and user namespaces, never its PID namespace, so the rental can neither see
 restic nor read its environment (the repository credentials). It roots itself in the rental's root, so every path,
 symlinks included, resolves there. Nothing is loaded from the rental's filesystem: every import happens first,
@@ -78,7 +78,7 @@ def _libc_call(libc, name, argtypes):
 
 
 def main(argv):
-    pid, cwd, check, restic_path, ca_path, *restic_arguments = argv
+    pid, container_id, cwd, check, restic_path, ca_path, *restic_arguments = argv
     libc = ctypes.CDLL(None, use_errno=True)
     setns = _libc_call(libc, "setns", [ctypes.c_int, ctypes.c_int])
     unshare = _libc_call(libc, "unshare", [ctypes.c_int])
@@ -87,11 +87,16 @@ def main(argv):
     restic = os.open(restic_path, os.O_RDONLY | os.O_CLOEXEC)
     with open(ca_path, "rb") as ca_file:
         ca = ca_file.read()
-    root = os.open(f"/proc/{pid}/root", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    # this descriptor stays with one process: once that ends, reads through it fail, also when the PID is used again
+    process = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    with open(os.open("cgroup", os.O_RDONLY | os.O_CLOEXEC, dir_fd=process)) as cgroup:
+        if container_id not in cgroup.read():
+            sys.exit(f"rental exec: process {pid} is not in the rental's container")
+    root = os.open("root", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=process)
     # a pod without Sysbox has the host's user namespace, which is ours too: the kernel refuses to join it again
-    same_user = os.stat(f"/proc/{pid}/ns/user").st_ino == os.stat("/proc/self/ns/user").st_ino
+    same_user = os.stat("ns/user", dir_fd=process).st_ino == os.stat("/proc/self/ns/user").st_ino
     namespaces = [
-        (os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY | os.O_CLOEXEC), flag)
+        (os.open(f"ns/{name}", os.O_RDONLY | os.O_CLOEXEC, dir_fd=process), flag)
         for name, flag in (("net", CLONE_NEWNET), ("mnt", CLONE_NEWNS), ("user", CLONE_NEWUSER))
         if not (name == "user" and same_user)
     ]

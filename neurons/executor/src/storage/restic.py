@@ -548,16 +548,18 @@ class ResticStorageRunner:
     def _backup(self) -> ResticResult:
         if self._operation.engine is not StorageEngine.RESTIC:
             raise ResticOperationError("new backups require the restic engine")
+        outside_volume = self._operation.workspace.mode is WorkspaceMode.CONTAINER
         command = [
             "backup",
             "--json",
             "--host",
-            f"lium-pod-{self._operation.pod_id}",
+            # a plain volume is /workspace in its helper: a pod's own /workspace must not get its snapshot as parent
+            f"lium-pod-{self._operation.pod_id}{'-container' if outside_volume else ''}",
             "--tag",
             f"lium-operation:{self._operation.operation_id}",
             *(f"--exclude={pattern}" for pattern in self._operation.workspace.exclude_patterns),
             # DAH-8883: "/" is the container's own disk, without /proc, the volume and other mounts
-            *(["--one-file-system"] if self._operation.workspace.mode is WorkspaceMode.CONTAINER else []),
+            *(["--one-file-system"] if outside_volume else []),
             ".",
         ]
         # DAH-2002/DAH-4693: a missing, empty or fully excluded path is a no-op, not a failed run
@@ -926,6 +928,7 @@ class ResticStorageRunner:
             "-c",
             RENTAL_EXEC_SOURCE,
             str(self._workspace.pid),
+            self._workspace.container_id,
             cwd,
             cwd if working_directory else "",  # the missing/empty check runs inside the rental, after joining
             self._restic_binary,
@@ -945,7 +948,8 @@ class ResticStorageRunner:
         workspace = self._workspace
         if isinstance(workspace, DockerUserNamespaceWorkspace):
             access = [*workspace.access]
-            arguments = ["--workspace", str(workspace.path), "--namespace-pid", str(workspace.pid)]
+            arguments = ["--workspace", str(workspace.path), "--namespace-pid", str(workspace.pid),
+                         "--container-id", workspace.container_id]
         elif isinstance(workspace, DockerVolumeWorkspace):
             volume_mode = "ro" if workspace.read_only else "rw"
             # mount rights only to cover /proc and the spec for restic (DAH-7914); far less than the encrypted helper's

@@ -65,6 +65,7 @@ class NamespaceWorkspace:
     """Inside the helper: a workspace of a running pod, reached by joining the pod's namespaces."""
 
     pid: int
+    container_id: str
     path: PurePosixPath
 
 
