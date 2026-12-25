@@ -13539,7 +13539,8 @@ class DockerService:
                         payload.docker_image = kept_image
                         is_custom_build, image_present = False, True
                     else:
-                        if await self._kept_volume_is_new(
+                        # an encrypted volume has its own check: a new one holds no gocryptfs.conf
+                        if not payload.enable_volume_encryption and await self._kept_volume_is_new(
                             ssh_client, local_volume, local_volume_path, payload.pod_id, default_extra
                         ):
                             current_step = WORKSPACE_VOLUME_MISSING_STEP

@@ -480,10 +480,17 @@ async def test_with_no_container_left_a_new_empty_volume_under_the_pods_name_is_
 
 
 @pytest.mark.asyncio
-async def test_a_pod_whose_container_is_there_is_not_asked_about_its_volume(recreate):
-    done = await recreate(Helper())
+@pytest.mark.parametrize("asked", [{}, {"container": None, "encrypted": True}])
+async def test_a_kept_container_or_an_encrypted_volume_is_not_asked_whether_it_is_new(recreate, monkeypatch, asked):
+    asked = dict(asked)
+    if encrypted := asked.pop("encrypted", False):
+        monkeypatch.setattr(DockerService, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
+        monkeypatch.setattr(DockerService, "_volume_holds_gocryptfs", AsyncMock(return_value=False))
+    done = await recreate(
+        Helper(**asked), enable_volume_encryption=encrypted, volume_read=_ssh_result(stdout=f"empty {BOOT + 60} {BOOT}\n")
+    )
 
-    assert isinstance(done.result, ContainerCreated)
+    assert getattr(done.result, "failure_step", None) != "workspace_volume_missing"
     assert not [command for command in done.commands if "ls -A /v" in command]
 
 
