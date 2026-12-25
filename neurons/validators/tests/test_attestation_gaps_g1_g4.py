@@ -204,15 +204,17 @@ def test_g4_allowlisted_advisory_accepted(service, monkeypatch):
 
 
 @pytest.mark.parametrize("flag", ["event_log_verified", "os_image_hash_verified"])
-def test_g4_unverified_flags_rejected_when_enforced(service, monkeypatch, flag):
-    # Arrange
+@pytest.mark.parametrize("enforce_tcb", [True, False])
+def test_g4_unverified_flags_always_rejected(service, flag, enforce_tcb):
+    # Arrange — also beside a TCB status that alone would be passed over
     response = _verifier_response()
     response["details"][flag] = False
+    response["details"]["tcb_status"] = "OutOfDate"
     expected = "0x" + response["details"]["report_data"][:64]
 
     # Act / Assert
-    with pytest.raises(AttestationError):
-        service._validate_verifier_response(response, expected, _make_executor())
+    with pytest.raises(AttestationError, match=flag.replace("_verified", "_not_verified")):
+        service._validate_verifier_response(response, expected, _make_executor(), enforce_tcb=enforce_tcb)
 
 
 # ---------------------------------------------------------------------------
@@ -778,6 +780,11 @@ async def test_g5_a_teardown_skips_the_tcb_status_on_the_kept_host_key_or_when_n
     other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode().strip()
     with pytest.raises(AttestationError, match="TCB enforcement failed"):
         await service.prepare_host_policy(_make_executor(ssh_host_key=other), teardown=True, check_registered_key=False)
+
+    # Act / Assert — the kept key cannot be read
+    monkeypatch.setattr(service.redis_service, "hget", AsyncMock(side_effect=ConnectionError("redis down")))
+    with pytest.raises(AttestationError, match="TCB enforcement failed"):
+        await service.prepare_host_policy(_make_executor(), teardown=True)
 
 
 async def test_g5_an_existing_pods_operation_goes_ahead_only_on_a_kept_host_key(service, monkeypatch):

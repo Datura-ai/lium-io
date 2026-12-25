@@ -236,6 +236,9 @@ class AttestationService:
         violations = self._collect_tcb_violations(details)
         if not violations:
             return
+        # the event log and the OS image are always required; `enforce` decides on the TCB status and advisories
+        always = [v for v in violations if v[0] not in {"tcb_status_not_allowed", "advisory_present"}]
+        violations = always or violations
 
         extra = get_extra_info({
             "executor": f"{executor.address}:{executor.port}",
@@ -244,7 +247,7 @@ class AttestationService:
             ],
         })
 
-        if not enforce:
+        if not (enforce or always):
             # a teardown or the cycle of a rented node: the pinned host key is enough
             logger.warning(_m("TCB enforcement warning (not enforced)", extra=extra))
             return
@@ -625,8 +628,8 @@ class AttestationService:
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
 
-    async def _kept_host_keys(self, executor: ExecutorSSHInfo) -> set[str]:
-        """The host keys kept from the executor's last full verification; empty when none is kept or readable."""
+    async def _kept_host_keys(self, executor: ExecutorSSHInfo) -> set[str] | None:
+        """The host keys kept from the executor's last full verification; None when they cannot be read."""
         if self.redis_service is None:
             return set()
         try:
@@ -636,18 +639,18 @@ class AttestationService:
                 "Failed to read the attested host key",
                 extra=get_extra_info({"executor_uuid": executor.uuid, "error": str(exc)}),
             ))
-            return set()
+            return None
         return _host_key_bodies(stored.decode() if isinstance(stored, bytes) else stored)
 
     async def _reports_other_host_key(self, executor: ExecutorSSHInfo) -> bool:
-        """Whether a host key is kept for this executor and it now reports one that is not kept."""
+        """Whether a host key is kept for this executor and it now reports one that is not kept; also when unreadable."""
         kept = await self._kept_host_keys(executor)
-        return bool(kept) and not _host_key_bodies(executor.ssh_host_key) <= kept
+        return kept is None or (bool(kept) and not _host_key_bodies(executor.ssh_host_key) <= kept)
 
     async def _reports_kept_host_key(self, executor: ExecutorSSHInfo) -> bool:
         """Whether this executor reports a host key and every one it reports is kept."""
         reported = _host_key_bodies(executor.ssh_host_key)
-        return bool(reported) and reported <= await self._kept_host_keys(executor)
+        return bool(reported) and reported <= (await self._kept_host_keys(executor) or set())
 
     async def _reject_omitted_quote_if_ratcheted(self, executor: ExecutorSSHInfo, teardown: bool = False) -> None:
         """Minimal-G5 fail-closed: a previously attested executor cannot silently
