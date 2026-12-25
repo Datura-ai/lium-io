@@ -1,6 +1,7 @@
 import asyncio
 import os
 import signal
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -326,6 +327,34 @@ async def test_a_lead_it_cannot_renew_takes_no_new_command_and_lets_the_running_
     client._hand_back_during_drain.assert_awaited_once_with(SimpleNamespace(command_id="cmd-new"))
     # a fault, not a clean stop: an on-failure restart brings the connector back once Redis is back
     assert codes == [compute_client.LEAD_LOST_EXIT_CODE] and codes[0] != 0
+
+
+@pytest.mark.asyncio
+async def test_a_lead_that_lapsed_during_a_slow_loop_and_that_nobody_took_is_kept(tmp_path, monkeypatch) -> None:
+    """A chain redial slows the loop past the lease; the restart that followed stopped rents for up to two minutes."""
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
+
+    async def reacquire(self):
+        # shortcut: fakeredis runs no Lua without lupa (not a dependency); compare the token, then a plain PEXPIRE
+        if await self.redis.get(self.name) != self.local.token:
+            raise redis.exceptions.LockNotOwnedError("expired")
+        await self.redis.pexpire(self.name, int(self.timeout * 1000))
+
+    monkeypatch.setattr(aioredis.lock.Lock, "reacquire", reacquire)
+    server = FakeServer()
+    client = _client(server)
+    await client.take_connector_lead()
+    token = client._lead_lock.local.token
+    await asyncio.sleep(0.1)
+
+    time.sleep(1.5)  # the loop stalls past the lease
+    await asyncio.sleep(0.5)
+
+    assert not client.draining and not client._lead_task.done()
+    assert await FakeRedis(server=server).get(compute_client.CONNECTOR_LEAD_LOCK_KEY) == token
+    client._lead_task.cancel()
 
 
 @pytest.mark.asyncio

@@ -1714,23 +1714,35 @@ class ComputeClient:
         )
 
     async def _keep_connector_lead(self, lock: aioredis.lock.Lock) -> None:
-        """Fails closed: once a renewal fails, or the lease would lapse before the next one, another connector may
-        lead, so this one hands the lead back (_hand_back_lead) instead of leading on with a lease it cannot prove."""
+        """Fails closed: once another connector took the lead, or Redis does not answer within the lease, this one hands
+        the lead back (_hand_back_lead) instead of leading on with a lease it cannot prove. A lease that lapsed while
+        the loop was slow (a chain redial) and that nobody took is taken again: a restart would stop rents for minutes."""
         loop = asyncio.get_running_loop()
         # from the lead's acquire (just before this task starts); each renewal restarts the lease from its own start
         lease_ends = loop.time() + CONNECTOR_LEAD_LOCK_TTL_SECONDS
         while True:
-            await asyncio.sleep(LEAD_RENEWAL_INTERVAL_SECONDS)
+            # sooner after a late renewal, so its lease does not lapse before the next one
+            next_renewal = lease_ends - LEAD_RENEWAL_INTERVAL_SECONDS - loop.time()
+            await asyncio.sleep(max(0, min(LEAD_RENEWAL_INTERVAL_SECONDS, next_renewal)))
             started = loop.time()
-            if started >= lease_ends:
-                return self._hand_back_lead("the lease lapsed before its renewal (a stalled loop)")
             try:
-                await asyncio.wait_for(lock.reacquire(), lease_ends - started)
+                try:
+                    await asyncio.wait_for(lock.reacquire(), max(lease_ends - started, LEAD_RENEWAL_INTERVAL_SECONDS))
+                except redis.exceptions.LockNotOwnedError:
+                    started = loop.time()
+                    # the same token: commands already running prove the lead with it
+                    retake = lock.acquire(blocking=False, token=lock.local.token)
+                    if not await asyncio.wait_for(retake, LEAD_RENEWAL_INTERVAL_SECONDS):
+                        raise
+                    logger.warning(
+                        _m(
+                            "Connector lead lapsed and nobody took it; leading on",
+                            extra=get_extra_info(self.logging_extra),
+                        )
+                    )
             except Exception as exc:
                 return self._hand_back_lead("the renewal failed", exc)
             lease_ends = started + CONNECTOR_LEAD_LOCK_TTL_SECONDS
-            if loop.time() + LEAD_RENEWAL_INTERVAL_SECONDS >= lease_ends:
-                return self._hand_back_lead("the renewal was too slow: the lease would lapse before the next one")
 
     async def fail_creates_cut_off_by_restart_until_done(self) -> None:
         # retried before any new create is accepted: a record left by a failed sweep would keep the
