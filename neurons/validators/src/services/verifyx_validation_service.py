@@ -319,7 +319,7 @@ class VerifyXValidationService:
             "storage_throughput_test_gb": settings.verifyx.STORAGE_THROUGHPUT_TEST_GB,
             "network_timeout_seconds": settings.verifyx.NETWORK_TIMEOUT_SECONDS,
             # every run, not only the first pass: without the floor each speed-test direction waits the whole
-            # timeout and one slow leg stretches the test far past it (package tries keep the full timeout)
+            # timeout and one slow leg stretches the test far past it (all package tries share one full timeout)
             "network_floor_mbps": min(
                 settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
             ),
