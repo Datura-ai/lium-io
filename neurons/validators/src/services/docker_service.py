@@ -19037,7 +19037,10 @@ class DockerService:
             async def save_progress(progress: GpuResetReport) -> None:
                 await self.redis_service.save_reset_progress(
                     payload.command_id,
-                    json.dumps([gpu.model_dump(mode="json") for gpu in progress.gpus]),
+                    json.dumps({
+                        "gpus": [gpu.model_dump(mode="json") for gpu in progress.gpus],
+                        "restarted": progress.container_restarted,
+                    }),
                 )
 
             return await reset_pod_gpus(
@@ -19100,10 +19103,10 @@ class DockerService:
 
         # The original reset's finally can still clear its own request during handoff.
         recovery_id = f"{GPU_RESET_RECOVERY_PREFIX}{payload.command_id}"
-        mount_missing = encrypted = False
+        mount_missing = False
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
-            nonlocal mount_missing, encrypted
+            nonlocal mount_missing
             running = await interrupted_reset_state(runner, payload.container_name, payload.gpu_uuids)
             if running is None:
                 return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
@@ -19148,7 +19151,6 @@ class DockerService:
                 # A confirmed missing mount without a matching stop is not
                 # this reset's partial restart. Release its mark without cleanup.
                 mount_missing = mount == 1 and bool(payload.command_id) and not stopped
-                encrypted = mount == 0
                 if mount not in (0, 2) and not mount_missing:
                     return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
             # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
@@ -19204,8 +19206,7 @@ class DockerService:
         if not report.ok:
             return None
         return ResetRunCheck(
-            container_running=report.container_restarted, stopped_by_reset=report.pod_stopped,
-            mount_missing=mount_missing, encrypted=encrypted,
+            container_running=report.container_restarted, stopped_by_reset=report.pod_stopped, mount_missing=mount_missing
         )
 
     async def lock_pod_gpu_clocks(

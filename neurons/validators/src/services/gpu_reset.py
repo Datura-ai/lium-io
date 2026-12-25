@@ -1326,6 +1326,13 @@ async def reset_pod_gpus(
                     report.pod_stopped = report.stopped_during_reset = True
         except Exception:
             notes.append("could not confirm the stop receipt")
+    if save_progress and report.ok and report.container_restarted:
+        # a running container does not show that the start got as far as its SSH: a run cut off from here on is answered
+        # as finished only by this
+        try:
+            await save_progress(report)
+        except Exception:
+            logger.exception("GPU reset restart not saved")
     if fabric_manager_problem:
         report.ok = False
         report.error_code = report.error_code or GpuResetErrorCode.ResetNotSupported
@@ -1368,9 +1375,6 @@ class ResetRunCheck:
     container_running: bool
     stopped_by_reset: bool = False
     mount_missing: bool = False
-    # up with its encrypted mount: its SSH and Jupyter come from the validator's start alone, which may have been cut off
-    # after the mount (the executor brings back a plain pod's)
-    encrypted: bool = False
 
 
 # a stop dockerd accepted before the run was cut off ends within its grace plus the kill: a read past it must agree

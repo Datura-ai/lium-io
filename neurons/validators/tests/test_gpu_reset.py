@@ -2462,17 +2462,20 @@ async def test_interrupted_missing_container_requires_the_exact_name(name, expec
 
 
 @pytest.mark.asyncio
-async def test_stop_and_gpu_outcomes_are_saved_before_start():
+async def test_stop_and_gpu_outcomes_are_saved_before_start_and_the_restart_after_it():
     snapshots = []
 
     async def save(report):
         snapshots.append((report.pod_stopped, [gpu.result for gpu in report.gpus]))
+        if report.container_restarted:
+            snapshots.append("restarted")
+            raise ConnectionError("down")  # unsaved, the finished reset is still answered as one
 
     async def start():
         assert snapshots == [(True, []), (True, ["failed", "failed"]), (True, ["reset", "reset"])]
 
     report, _ = await _reset(FakeHost(), start=start, save_progress=save)
-    assert report.container_restarted
+    assert report.ok and report.container_restarted and snapshots[-1] == "restarted" and len(snapshots) == 5
 
 
 @pytest.mark.asyncio

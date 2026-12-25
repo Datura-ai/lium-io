@@ -632,7 +632,7 @@ async def test_a_backend_that_sends_no_list_leaves_the_kept_answer(client):
 async def test_interrupted_stopped_pod_replays_recorded_outcome(client, outcome):
     await cut_off(client, reset().model_dump_json())
     service = client.container_service.redis_service
-    await service.set("reset_progress:reset", json.dumps([dict(index=0, uuid="GPU-1", result=outcome)]))
+    await service.set("reset_progress:reset", json.dumps(dict(gpus=[dict(index=0, uuid="GPU-1", result=outcome)], restarted=False)))
     client.container_service.handle_container.side_effect = host_shows(False)
     await client.check_interrupted_resets()
     await checks_done(client)
@@ -645,21 +645,19 @@ async def test_interrupted_stopped_pod_replays_recorded_outcome(client, outcome)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcomes, encrypted, finished", [
-    (["reset", "reset"], False, True), (["reset", "reset"], True, False), (["reset", "failed"], False, False),
-    ([], False, False),
-])
-async def test_an_interrupted_reset_that_had_finished_is_answered_as_finished(client, outcomes, encrypted, finished):
+@pytest.mark.parametrize("restarted, running", [(True, True), (True, False), (False, True)])
+async def test_an_interrupted_reset_is_answered_as_finished_only_once_its_start_was_saved(client, restarted, running):
     await cut_off(client, reset().model_dump_json())
     service = client.container_service.redis_service
-    gpus = [dict(index=i, uuid=f"GPU-{i}", result=result) for i, result in enumerate(outcomes)]
-    await service.set("reset_progress:reset", json.dumps(gpus))
-    client.container_service.handle_container.return_value = ResetRunCheck(container_running=True, encrypted=encrypted)
+    gpus = [dict(index=0, uuid="GPU-0", result="reset")]
+    await service.set("reset_progress:reset", json.dumps(dict(gpus=gpus, restarted=restarted)))
+    client.container_service.handle_container.return_value = ResetRunCheck(container_running=running)
     await client.check_interrupted_resets()
     await checks_done(client)
     [answer] = client.message_queue
+    finished = restarted and running
     assert answer.ok is finished and (answer.error_code is None) is finished
-    assert answer.container_restarted and [gpu.result for gpu in answer.gpus] == outcomes
+    assert answer.container_restarted is running and [gpu.result for gpu in answer.gpus] == ["reset"]
 
 
 @pytest.mark.asyncio
@@ -708,7 +706,7 @@ async def test_recovery_rechecks_after_timeout_when_stop_possible(client, monkey
     service = client.container_service.redis_service
     await service.set("reset_stop_pending:reset", "1")
     if progress:
-        await service.set("reset_progress:reset", "[]")
+        await service.set("reset_progress:reset", '{"gpus": [], "restarted": false}')
     monkeypatch.setattr(settings, "INTERRUPTED_RESET_CHECK_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
 
@@ -822,7 +820,7 @@ async def test_missing_mount_never_proves_a_restart(client, monkeypatch, late_pr
     async def check(job):
         if client.container_service.handle_container.await_count == 1:
             if late_progress:
-                await service.set("reset_progress:reset", "[]")
+                await service.set("reset_progress:reset", '{"gpus": [], "restarted": false}')
             return ResetRunCheck(container_running=True, mount_missing=True)
         return ResetRunCheck(container_running=False, stopped_by_reset=True)
 
