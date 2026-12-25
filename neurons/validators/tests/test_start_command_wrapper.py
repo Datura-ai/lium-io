@@ -26,6 +26,7 @@ from services.rental_docker_sdk import (
     IMAGE_SHELL_PROBE_SECONDS,
     START_COMMAND_EXIT_CODE_FILE,
     START_COMMAND_WRAPPER_ENTRYPOINT,
+    START_COMMAND_WRAPPER_ENVIRONMENT,
     START_COMMAND_WRAPPER_SCRIPT,
     ContainerRunSpec,
     GpuDockerConfig,
@@ -538,6 +539,25 @@ async def test_the_run_read_ends_on_the_host_too(tmp_path, exec_body, expected):
     if pid.exists():
         with pytest.raises(ProcessLookupError):
             os.kill(int(pid.read_text()), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pod_env", "code"), [(START_COMMAND_WRAPPER_ENVIRONMENT, 137), ({}, None)])
+async def test_an_unwrapped_restart_does_not_report_the_code_kept_from_an_earlier_run(tmp_path, pod_env, code):
+    docker, code_file = tmp_path / "docker", tmp_path / "code"
+    code_file.write_text("137\n")
+    docker.write_text(f'#!/bin/sh\n[ $1 = inspect ] && echo {STARTED} && exit 0\nshift 5; exec "$@"\n')
+    docker.chmod(0o755)
+
+    async def run(command):
+        command = command.replace("/usr/bin/docker", str(docker)).replace(START_COMMAND_EXIT_CODE_FILE, str(code_file))
+        env = {"PATH": os.environ["PATH"], **pod_env}
+        done = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=10, env=env)
+        return SimpleNamespace(stdout=done.stdout, stderr=done.stderr, exit_status=done.returncode)
+
+    with patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=600.0):
+        found = await _read_start_command_run(SimpleNamespace(ssh=SimpleNamespace(run=run)), "cid")
+    assert found == StartCommandRun("cid", STARTED_AT, code)
 
 
 @pytest.mark.asyncio

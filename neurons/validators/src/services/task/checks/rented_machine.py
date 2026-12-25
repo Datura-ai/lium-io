@@ -30,7 +30,11 @@ from ...const import (
 )
 from core.config import settings
 from services.gpu_reset import renter_gpu_reset_in_progress
-from services.rental_docker_sdk import START_COMMAND_EXIT_CODE_FILE, _authorized_keys_lock
+from services.rental_docker_sdk import (
+    START_COMMAND_EXIT_CODE_FILE,
+    START_COMMAND_WRAPPER_ENVIRONMENT,
+    _authorized_keys_lock,
+)
 from services.redis_service import (
     EXECUTOR_CREATE_LOCK_TIMEOUT,
     RECENT_FILLER_PREFIX,
@@ -1823,7 +1827,10 @@ async def _read_start_command_run(ctx: Context, container_id: str) -> StartComma
     seconds = min(START_COMMAND_EXIT_CODE_READ_SECONDS, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)
     if not container_id or seconds <= 0:
         return None
-    read_code = DockerCommand.exec_command(container_id, f"cat {START_COMMAND_EXIT_CODE_FILE}")
+    # a platform restart keeps /tmp: without the wrapper (it alone sets this variable) the file is an earlier run's
+    read_code = DockerCommand.exec_command(
+        container_id, f'[ -n "${next(iter(START_COMMAND_WRAPPER_ENVIRONMENT))}" ] && cat {START_COMMAND_EXIT_CODE_FILE}'
+    )
     command = (
         f"{_START_COMMAND_READ_HOST_BOUND}/usr/bin/docker inspect -f '{{{{.State.StartedAt}}}}' {shlex.quote(container_id)}"
         # no file yet is an answer (the command still runs); a read cut off by the bound is none
