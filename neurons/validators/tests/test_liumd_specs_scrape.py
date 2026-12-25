@@ -14,6 +14,7 @@ import pytest
 from helpers import build_context_config, build_services, build_state, make_context
 from services.liumd_exec_client import LiumdRefusal
 from services.executor_api_client import LiumdAnswer, LiumdUnavailable
+from services.executor_rollout import ROLLOUT_FAILURE_REASONS
 from services.nvidia_devices import KernelGpuView
 from services.task import liumd_facts
 from services.task.checks import gpu_identity, machine_spec_scrape
@@ -332,6 +333,23 @@ async def test_a_liumd_refusal_keeps_its_error_and_detail(monkeypatch):
     assert result.passed is False
     assert result.event.what_we_saw["liumd_reason"] == "docker_unavailable"
     assert result.event.what_we_saw["detail"] == "cannot reach the docker daemon"
+
+
+@pytest.mark.asyncio
+async def test_a_busy_host_gets_its_own_code_not_a_host_failure(monkeypatch):
+    _liumd_on(monkeypatch)
+    refusal = LiumdRefusal(
+        exit_status=5, error="busy", detail="another verify is running on this host",
+        echoed=True, round_trip_ms=15,
+    )
+    _start_reading(monkeypatch, refusal)
+    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is False
+    assert result.event.reason_code == "SCRAPE_HOST_BUSY"
+    assert result.event.reason_code in ROLLOUT_FAILURE_REASONS
 
 
 @pytest.mark.asyncio

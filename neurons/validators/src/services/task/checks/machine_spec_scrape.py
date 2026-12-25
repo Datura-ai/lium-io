@@ -626,7 +626,9 @@ class MachineSpecScrapeCheck:
             else:
                 reason = "malformed"
         detail = (detail or reason)[:300]
-        template = Msg.SCRAPE_TIMEOUT if reason == "timeout" else Msg.SCRAPE_FAILED_ON_HOST
+        template = {"timeout": Msg.SCRAPE_TIMEOUT, "busy": Msg.SCRAPE_HOST_BUSY}.get(
+            reason, Msg.SCRAPE_FAILED_ON_HOST
+        )
         event = render_message(
             template,
             ctx=ctx,

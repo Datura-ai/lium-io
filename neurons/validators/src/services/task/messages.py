@@ -225,6 +225,18 @@ class MachineSpecMessages:
             " has free disk and memory."
         ),
     )
+    # liumd runs one check per host at a time, so this says nothing about the node itself
+    SCRAPE_HOST_BUSY = MessageTemplate(
+        event="Machine specs scrape refused: another check is running on this host",
+        reason="SCRAPE_HOST_BUSY",
+        severity="error",
+        category="env",
+        impact="Validation halted — GPU unverified",
+        remediation=(
+            "Another check was still running on this machine. If the machine is listed as more than one node,"
+            " keep one and remove the others. The next cycle checks it again."
+        ),
+    )
     # Undetermined: no exit status came back from the host, and a host fault and a validator fault
     # both end this way.
     SCRAPE_TIMEOUT = MessageTemplate(
@@ -298,6 +310,7 @@ SCRAPE_UNDETERMINED_FAILURE_REASONS = frozenset(
     {
         MachineSpecMessages.SCRAPE_TIMEOUT.reason,
         MachineSpecMessages.SCRAPE_TRANSPORT_FAILED.reason,
+        MachineSpecMessages.SCRAPE_HOST_BUSY.reason,
     }
 )
 
