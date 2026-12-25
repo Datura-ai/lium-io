@@ -2,38 +2,40 @@ import json
 import logging
 import re
 import shlex
+from contextlib import ExitStack
+from contextvars import Context
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-
-from ssh_channel_double import create_process_answering_through
 from uuid import uuid4
 
 import pytest
-
+import services.docker_service as docker_service_module
 from datura.requests.miner_requests import ExecutorSSHInfo
+from helpers import no_host_start_lock, shared_pod_start_stop_lock
 from payload_models.payloads import (
     AddSshPublicKeyRequest,
     ContainerCreateRequest,
     ContainerDeleteRequest,
-    FailedContainerRequest,
     ContainerStartRequest,
     ContainerStopRequest,
     ContainerWarningCode,
     CustomOptions,
     ExternalVolumeInfo,
+    FailedContainerRequest,
     PayloadPortMapping,
     RemoveSshPublicKeysRequest,
     WorkloadKind,
 )
-import services.docker_service as docker_service_module
-from helpers import no_host_start_lock, shared_pod_start_stop_lock
 from services.docker_service import (
     IMAGE_ACCESS_UNCONFIRMED_SENTENCE,
     IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
+    IMAGE_VOLUME_UNSUPPORTED_SENTENCE,
     LEGACY_S3FS_PLUGIN_ALIAS,
+    CustomBuildOutcome,
     DockerService,
     _is_vloopback_driver,
     _s3fs_plugin_alias,
+    image_volume_subpath,
     is_host_fault_create_failure,
 )
 from services.rental_docker_sdk import (
@@ -44,7 +46,7 @@ from services.rental_docker_sdk import (
     build_gpu_docker_config,
 )
 from services.static_sshd import ENVIRONMENT_SCRIPT
-
+from ssh_channel_double import create_process_answering_through
 
 HOSTILE_USERNAME = "user'; rm -rf / #"
 HOSTILE_PASSWORD = (
@@ -87,8 +89,14 @@ class RecordingSSHClient:
         )
 
     async def create_process(self, command, *args, **kwargs):
+        cleanup = command.startswith("timeout -k 5 ") and (
+            "sh -c '/usr/bin/docker image rm " in command
+            or "sh -c '/usr/bin/rm -rf " in command
+            or "docker volume rm " in command
+            or ("docker rm -fv " in command and "_seed" in command)
+        )
         # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
-        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
+        if not cleanup and not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
 
@@ -112,8 +120,19 @@ class RecordingRentalDockerClient:
         self.removed_volumes = []
         self.removed_untagged_images = []
         self.run_container_error = None
+        self.image_volumes: tuple[str, ...] = ()
+        self.image_volume_reads: list[str] = []
+        self.image_id: str | None = None
+        self.volume_subpath = True
         self.registry_check_error = None
         self.inspect_error = None
+
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        self.image_volume_reads.append(image)
+        return self.image_id or image, self.image_volumes
+
+    def supports_volume_subpath(self) -> bool:
+        return self.volume_subpath
 
     async def login(self, *, username: str, password: str, image: str) -> None:
         self.login_calls.append({"username": username, "password": password, "image": image})
@@ -671,6 +690,185 @@ async def test_create_container_mounts_a_new_volume_at_a_bare_template_path(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("custom_dockerfile", [False, True])
+async def test_create_container_puts_a_volume_the_image_declares_inside_the_pods_own_volume(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    custom_dockerfile,
+):
+    # ticket-1463: an image `VOLUME ["/lium-fill"]` was an anonymous host volume with no size beside a capped pod;
+    # a custom Dockerfile's VOLUME is read from the image it built
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_local_volume", AsyncMock(return_value="vloopback:v2"))
+    client = docker_service.rental_docker_client_factory.client
+    client.image_volumes = ("/lium-fill", "/workspace")
+    client.image_id = "sha256:" + "1" * 64
+    payload = _base_create_payload()
+    if custom_dockerfile:
+        payload = payload.model_copy(update={"dockerfile_content": 'FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n'})
+        build = AsyncMock(return_value=CustomBuildOutcome(True, None, None))
+        monkeypatch.setattr(docker_service, "_custom_build_image", build)
+
+    await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    run_spec = client.run_specs[0]
+    volume = f"volume_{payload.pod_id}"
+    assert [(v.source, v.target, v.subpath) for v in run_spec.volumes] == [
+        (volume, "/workspace", None),
+        (volume, "/lium-fill", image_volume_subpath("/lium-fill")),
+    ]
+    assert run_spec.driver_volumes == ()  # no second sized volume: the workspace volume's own cap holds it
+    assert run_spec.storage_limit_gb == 22  # the writable layer keeps the whole allowance
+    assert run_spec.refuse_unplanned_volumes is True
+    read_image = DockerService._custom_build_image_tag(payload.pod_id) if custom_dockerfile else payload.docker_image
+    assert client.image_volume_reads == [read_image]
+    if custom_dockerfile:  # the build container gets the pod's pids cap, clamped to the host's pid_max read
+        assert build.await_args.kwargs["host_pid_max"] == 4_194_304
+    assert run_spec.image == client.image_id  # the create runs the image whose volumes were read
+    [helper] = [c for c in ssh_client.commands if "--entrypoint sh " in c and f"-v {volume}:/v " in c]
+    top, path = image_volume_subpath("/lium-fill").rsplit("/", 1)
+    assert helper.endswith(f" sh {top} {top}.new/{path} {top}/{path}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "exit_status", "capped"),
+    [("local ", 0, False), ("vloopback:v2 ", 0, False), ("vloopback:v2 19g", 0, True),
+     ("vloopback:v2 19g", 1, False), ("local 19g", 0, False)],
+)
+async def test_only_a_sized_loopback_workspace_counts_as_capped(docker_service, answer, exit_status, capped):
+    ssh_client = RecordingSSHClient(stdout=answer, exit_status=exit_status)
+    assert await docker_service._reused_volume_is_capped(ssh_client, "volume_existing") is capped
+    assert await docker_service._reused_volume_is_capped(ssh_client, HOSTILE_VOLUME_NAME) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("helper", ["_seed_fresh_workspace", "_make_image_volume_dirs"])
+@pytest.mark.parametrize("retry", [None, "running", "finished", "during cleanup"])
+async def test_workspace_setup_failure_only_reclaims_owned_volumes(
+    docker_service, executor_info, keypair, monkeypatch, helper, retry,
+):
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_local_volume", AsyncMock(return_value="vloopback:v2"))
+    client = docker_service.rental_docker_client_factory.client
+    client.image_volumes = ("/lium-fill",)
+    payload = _base_create_payload()
+    creates = docker_service_module.inflight_creates
+    with creates.track(payload.pod_id, docker_service_module.executor_key(payload)), ExitStack() as stack:
+        async def start_retry(*args):
+            context = Context()
+            other = creates.track(payload.pod_id, ("other-miner", "other-executor"))
+            context.run(other.__enter__)
+            stack.callback(context.run, other.__exit__, None, None, None)
+
+        async def fail(*args):
+            if retry == "during cleanup":
+                monkeypatch.setattr(docker_service_module, "remove_finished_helpers_mounting", start_retry)
+            elif retry:
+                await start_retry()
+                if retry == "finished":
+                    stack.close()
+            raise RuntimeError("workspace setup failed")
+
+        hook = AsyncMock(side_effect=fail)
+        monkeypatch.setattr(docker_service, helper, hook)
+        await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key",
+        )
+    hook.assert_awaited_once()
+    assert client.run_specs == []
+    pod_rm = f"docker rm -fv {docker_service.get_container_name(payload)}"
+    assert not any(pod_rm in cmd and not (pod_rm + "_seed") in cmd for cmd in ssh_client.commands)
+    assert any(f"docker volume rm volume_{payload.pod_id}" in cmd for cmd in ssh_client.commands) is (retry is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "custom_dockerfile, overlap",
+    [(build, race) for build in (False, True) for race in (None, "same", "other", "during", "finished")]
+    + [(True, "image")],
+)
+async def test_create_container_refuses_an_image_volume_on_a_docker_without_subpaths(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    custom_dockerfile,
+    overlap,
+):
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_local_volume", AsyncMock(return_value="vloopback:v2"))
+    client = docker_service.rental_docker_client_factory.client
+    client.image_volumes = ("/lium-fill",)
+    client.volume_subpath = False
+    payload = _base_create_payload()
+    if custom_dockerfile:
+        payload = payload.model_copy(update={"dockerfile_content": 'FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n'})
+        monkeypatch.setattr(docker_service, "_custom_build_image", AsyncMock(return_value=CustomBuildOutcome(True, None, None)))
+
+    # registered as miner_service registers a create: the cleanup leaves the pod's build to another live create
+    creates = docker_service_module.inflight_creates
+    key = docker_service_module.executor_key(payload)
+    with creates.track(payload.pod_id, key), ExitStack() as stack:
+        def start_retry():
+            # A retry runs in a separate task. Nested registrations in one task count once.
+            context = Context()
+            retry_key = key if overlap == "same" else ("other-miner", "other-executor")
+            retry = creates.track(payload.pod_id, retry_key)
+            context.run(retry.__enter__)
+            stack.callback(context.run, retry.__exit__, None, None, None)
+
+        if overlap == "image":
+            run = docker_service_module._run_with_host_timeout
+            async def register_during_remove(ssh, command, *args, **kwargs):
+                if "docker image rm" in command:
+                    ssh.commands.append(command)
+                    start_retry()
+                    return Mock(exit_status=1, stderr="busy")
+                return await run(ssh, command, *args, **kwargs)
+            monkeypatch.setattr(docker_service_module, "_run_with_host_timeout", register_during_remove)
+        elif overlap in ("during", "finished"):
+            async def sweep(*args):
+                start_retry()
+                if overlap == "finished":
+                    stack.close()
+
+            monkeypatch.setattr(docker_service_module, "remove_finished_helpers_mounting", sweep)
+        elif overlap:
+            start_retry()
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=keypair,
+            private_key="encrypted-private-key",
+        )
+
+    assert client.run_specs == []
+    assert result.msg == IMAGE_VOLUME_UNSUPPORTED_SENTENCE
+    assert "/lium-fill" not in result.detail  # the backend classifies host faults on the detail
+    # the refused fresh create takes back the workspace volume it made
+    volume_rm = f"/usr/bin/docker volume rm volume_{payload.pod_id}"
+    if overlap == "image":
+        assert sum("docker image rm" in cmd for cmd in ssh_client.commands) == 1
+        assert not any(DockerService._custom_build_scratch_dir(payload.pod_id) in cmd and "rm -rf" in cmd for cmd in ssh_client.commands)
+        return
+    assert any(volume_rm in cmd for cmd in ssh_client.commands) is (not overlap)
+    # and the image it built, before the reply rather than at the orphan sweep
+    image_rm = f"/usr/bin/docker image rm {DockerService._custom_build_image_tag(payload.pod_id)}"
+    assert any(image_rm in command for command in ssh_client.commands) is (custom_dockerfile and not overlap)
+
+
+@pytest.mark.asyncio
 async def test_create_container_keeps_sysbox_runtime_for_s3fs_external_volume(
     docker_service,
     executor_info,
@@ -722,6 +920,28 @@ async def _create_as_the_job_runner(docker_service, payload, executor_info, keyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mounted", [False, True])
+async def test_s3_refusal_preserves_a_siblings_resources(docker_service, executor_info, keypair, monkeypatch, mounted):
+    ssh = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh)
+    monkeypatch.setattr(docker_service, "resolve_sysbox_subuid_base", AsyncMock(return_value=None))
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(mounted, "")))
+    plugin = AsyncMock()
+    monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin)
+    payload = _base_create_payload(is_sysbox=True, external_volume_info=_s3fs_volume_info())
+    creates = docker_service_module.inflight_creates
+    with creates.track(payload.pod_id, docker_service_module.executor_key(payload)), ExitStack() as stack:
+        context = Context()
+        retry = creates.track(payload.pod_id, ("other", "executor"))
+        context.run(retry.__enter__)
+        stack.callback(context.run, retry.__exit__, None, None, None)
+        result = await docker_service.create_container(payload, executor_info, keypair, "encrypted-private-key")
+    assert result.failure_step == ("external_volume_sysbox_owner" if mounted else "external_volume_creation")
+    plugin.assert_not_awaited()
+    assert not any("docker volume rm" in cmd for cmd in ssh.commands)
+
+
+@pytest.mark.asyncio
 async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     docker_service,
     executor_info,
@@ -745,7 +965,7 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     assert result.failure_step == "external_volume_sysbox_owner"
     assert "rent another node" in result.msg
     assert docker_service.rental_docker_client_factory.client.run_specs == []
-    assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
+    assert any(f"docker volume rm volume_{payload.pod_id}" in cmd for cmd in ssh_client.commands)
     plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
 
 
@@ -812,16 +1032,17 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failing_step, local_volume, volume_removed",
+    "failing_step, local_volume, retry_finished, volume_removed",
     [
-        ("gpu_flags", None, True),  # between the attach and the container start
-        ("docker_run", None, True),
-        ("docker_run", "volume_existing", False),  # an edit keeps its pod and the pod's Volume
-        (None, None, False),
+        ("gpu_flags", None, False, True),  # between the attach and the container start
+        ("docker_run", None, False, True),
+        ("gpu_flags", None, True, False),  # another create completed during setup
+        ("docker_run", "volume_existing", False, False),  # an edit keeps its pod and the pod's Volume
+        (None, None, False, False),
     ],
 )
 async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
-    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, volume_removed
+    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, retry_finished, volume_removed
 ):
     # a leftover plugin keeps its 20 GB cache disk on the provider's node until a reboot
     ssh_client = RecordingSSHClient()
@@ -829,9 +1050,17 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
     monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
     monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
     if failing_step == "gpu_flags":
-        monkeypatch.setattr(
-            "services.docker_service.build_gpu_docker_config_for_executor", AsyncMock(side_effect=RuntimeError("gpu"))
-        )
+        async def fail_gpu_config(*args, **kwargs):
+            if retry_finished:
+                # A retry can finish before the exit stack runs.
+                def retry():
+                    with docker_service_module.inflight_creates.track(payload.pod_id, ("other", "executor")):
+                        pass
+
+                Context().run(retry)
+            raise RuntimeError("gpu")
+
+        monkeypatch.setattr("services.docker_service.build_gpu_docker_config_for_executor", fail_gpu_config)
     elif failing_step == "docker_run":
         docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("mount refused")
 
@@ -1869,3 +2098,24 @@ async def test_a_node_that_reports_no_host_key_keeps_its_policy(docker_service, 
     executor = executor_info.model_copy(update={"ssh_host_key": None})
 
     assert await docker_service._prepare_known_hosts_policy(executor, None, {}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_owned", [True, False])
+async def test_refused_volume_removal_rechecks_ownership_before_retry(docker_service, still_owned):
+    ssh = RecordingSSHClient()
+    attempts = []
+
+    async def run(command, **kwargs):
+        if "docker volume rm" in command:
+            attempts.append(command)
+            if len(attempts) == 1:
+                raise docker_service_module.asyncssh.ConnectionLost("lost")
+        return SimpleNamespace(exit_status=0, stdout="", stderr="")
+
+    ssh.run = run
+    ssh.create_process = create_process_answering_through(run)
+    await docker_service._remove_host_volumes_of_refused_create(
+        ssh, {}, "volume_test", None, still_owned=lambda: not attempts or still_owned
+    )
+    assert len(attempts) == (2 if still_owned else 1)

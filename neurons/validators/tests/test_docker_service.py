@@ -231,6 +231,9 @@ class _FakeRentalDockerClient:
         if self.pull_error is not None:
             raise self.pull_error
 
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        return image, ()
+
     async def run_container(self, spec) -> None:
         self.run_specs.append(spec)
         if self.run_error is not None:
@@ -7333,6 +7336,15 @@ async def test_rental_create_removes_the_failed_container_before_the_stale_mount
     assert events == ["run", "rm pod_test", "run"]
 
 
+@pytest.mark.asyncio
+async def test_a_delete_waits_while_the_run_step_prepares_the_image_volumes():
+    creates, executor = docker_service_module._InflightCreateRegistry(), ("miner", "exec")
+    with creates.track("pod", executor), creates.removes_own_container("pod", executor):
+        with creates.delete_waits("pod", executor):
+            assert not await creates.wait_until_done("pod", 0.01, executor)
+        assert await creates.wait_until_done("pod", 0.01, executor)
+
+
 @contextlib.asynccontextmanager
 async def _another_create_live(pod_id: str, live: bool):
     """Hold a second, separate create for the pod (its own task) while the body runs."""
@@ -7525,9 +7537,9 @@ async def test_rental_create_keeps_a_same_name_container_another_create_made(doc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("live_creates, removed", [(1, True), (2, False)])
-async def test_failed_create_without_container_id_removes_by_name_only_when_no_other_create_is_live(
-    docker_service, monkeypatch, live_creates, removed,
+@pytest.mark.parametrize("live_creates", [1, 2])
+async def test_failed_create_without_container_id_never_removes_by_name(
+    docker_service, monkeypatch, live_creates,
 ):
     monkeypatch.setattr(
         docker_service, "capture_failed_container_diagnostics", AsyncMock(return_value=Mock(container_missing=False))
@@ -7540,7 +7552,7 @@ async def test_failed_create_without_container_id_removes_by_name_only_when_no_o
             await docker_service.cleanup_failed_container_creation(
                 ssh_client=Mock(), default_extra={}, container_name="pod_test", pod_id="test",
             )
-    assert any("rm -fv pod_test" in str(call) for call in ssh_commands.call_args_list) is removed
+    assert not any("rm -fv pod_test" in str(call) for call in ssh_commands.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -7612,20 +7624,22 @@ async def test_failed_create_removes_the_pods_volume_only_when_no_other_create_i
     monkeypatch.setattr(
         docker_service, "capture_failed_container_diagnostics", AsyncMock(return_value=Mock(container_missing=False))
     )
-    ssh_commands = AsyncMock()
-    monkeypatch.setattr(docker_service_module, "retry_ssh_command", ssh_commands)
+    monkeypatch.setattr(docker_service_module, "retry_ssh_command", AsyncMock())
+    monkeypatch.setattr(docker_service_module, "remove_finished_helpers_mounting", AsyncMock())
+    ssh_commands = AsyncMock(return_value=Mock(exit_status=0))
+    monkeypatch.setattr(docker_service_module, "_run_with_host_timeout", ssh_commands)
     registry = docker_service_module.inflight_creates
     async with _another_create_live("test", live_creates == 2):
-        with registry.track("test", ("miner", "exec")):
+        with registry.track("test", ("miner", "exec")), registry.watch_shared_artifacts("test") as still_owned:
             await docker_service.cleanup_failed_container_creation(
                 ssh_client=AsyncMock(), default_extra={}, container_name="pod_test", volume_name="volume_test",
-                remove_volume=True, container_id="cid", pod_id="test",
+                remove_volume=True, container_id="cid", pod_id="test", still_owned=still_owned,
             )
     assert any("volume rm volume_test" in str(call) for call in ssh_commands.call_args_list) is removed
 
 
-def test_every_failed_create_cleanup_that_may_remove_a_volume_names_its_pod():
-    # F-78 (review): without pod_id the cleanup cannot see another live create of the pod and removes its volume
+def test_every_failed_create_cleanup_that_may_remove_a_volume_watches_its_owner():
+    # F-78 (review): without still_owned the cleanup cannot see another live create of the pod and removes its volume
     import ast
     import inspect
 
@@ -7635,7 +7649,7 @@ def test_every_failed_create_cleanup_that_may_remove_a_volume_names_its_pod():
         if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "cleanup_failed_container_creation"
     ]
     removing = [call for call in calls if any(k.arg == "remove_volume" for k in call.keywords)]
-    assert removing and all(any(k.arg == "pod_id" for k in call.keywords) for call in removing)
+    assert removing and all(any(k.arg == "still_owned" for k in call.keywords) for call in removing)
 
 
 @pytest.mark.asyncio
@@ -9680,6 +9694,129 @@ async def test_a_restart_inspects_its_kept_volume_before_binding_it(
         assert not run_spec.driver_volumes
 
 
+@pytest.mark.parametrize("capped", [False, True])
+@pytest.mark.asyncio
+async def test_an_edit_keeps_image_volumes_only_in_a_sized_workspace(docker_service, monkeypatch, capped):
+    # the image's VOLUME paths share the workspace volume's cap: a workspace made before the node capped has none
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_driver_of_reused_volume", AsyncMock(return_value="local"))
+    monkeypatch.setattr(docker_service, "_reused_volume_is_capped", AsyncMock(return_value=capped))
+    make_dirs = AsyncMock()
+    monkeypatch.setattr(docker_service, "_make_image_volume_dirs", make_dirs)
+    client = docker_service.rental_docker_client_factory.client
+    image_id = "sha256:" + "3" * 64
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=(image_id, ("/lium-fill",))), raising=False)
+    monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/pytorch:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=80,
+        storage_limit_gb=40,
+        local_volume="volume_existing",
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=ExecutorSSHInfo(
+            uuid=payload.executor_id,
+            address="127.0.0.1",
+            port=8080,
+            ssh_username="root",
+            ssh_port=2200,
+            python_path="/usr/bin/python",
+            root_dir="/root/app",
+            ssh_host_key=FAKE_SSH_HOST_KEY,
+        ),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert "volume_existing" not in [v.get("volume_name") for v in client.removed_volumes if isinstance(v, dict)]
+    if not capped:
+        assert isinstance(result, FailedContainerRequest), result
+        assert result.msg == docker_service_module.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
+        assert client.run_specs == []
+        make_dirs.assert_not_awaited()
+        return
+    run_spec = client.run_specs[-1]
+    assert run_spec.image == image_id
+    assert ("volume_existing", "/lium-fill", docker_service_module.image_volume_subpath("/lium-fill")) in [
+        (v.source, v.target, v.subpath) for v in run_spec.volumes
+    ]
+    make_dirs.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [None, "volume_existing"])
+async def test_plain_workspace_seed_precedes_image_volume_dirs(docker_service, monkeypatch, existing):
+    # Docker copies an image's /root files into an empty volume only: the seed must run before the mkdir
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_driver_of_reused_volume", AsyncMock(return_value="local"))
+    monkeypatch.setattr(docker_service, "_reused_volume_is_capped", AsyncMock(return_value=True))
+    order = []
+    seed = AsyncMock(side_effect=lambda *a, **k: order.append(("seed", a, k)))
+    make_dirs = AsyncMock(side_effect=lambda *a, **k: order.append(("mkdir", a, k)))
+    monkeypatch.setattr(docker_service, "_seed_fresh_workspace", seed, raising=False)
+    monkeypatch.setattr(docker_service, "_make_image_volume_dirs", make_dirs)
+    client = docker_service.rental_docker_client_factory.client
+    image_id = "sha256:" + "4" * 64
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=(image_id, ("/data",))), raising=False)
+    monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/pytorch:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=80,
+        storage_limit_gb=40,
+        local_volume=existing,
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=ExecutorSSHInfo(
+            uuid=payload.executor_id,
+            address="127.0.0.1",
+            port=8080,
+            ssh_username="root",
+            ssh_port=2200,
+            python_path="/usr/bin/python",
+            root_dir="/root/app",
+            ssh_host_key=FAKE_SSH_HOST_KEY,
+        ),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert not isinstance(result, FailedContainerRequest), result
+    assert [step for step, _, _ in order] == ["seed", "mkdir"]
+    _, seed_args, _ = order[0]
+    assert client.run_specs[-1].image == image_id
+    if existing:
+        assert seed_args[1] == existing
+    assert image_id in seed_args and ("/data",) in seed_args
+
+
 @pytest.mark.asyncio
 async def test_create_container_encrypted_local_volume_docker_run_flags(
     docker_service,
@@ -9767,6 +9904,36 @@ def test_a_start_command_on_the_encrypted_volume_waits_for_the_mount(tmp_path, o
     assert started.communicate(timeout=10)[0] == "started\n"
 
 
+@pytest.mark.parametrize("start", ["", "serve {cache}", "sh {volume}/launch.sh"])
+def test_an_encrypted_pod_with_image_volumes_starts_once_their_directories_are_in_the_mount(tmp_path, start):
+    volume, mounts = tmp_path / "root", tmp_path / "mounts"
+    cache = volume / "cache"
+    cache.mkdir(parents=True)  # the tmpfs the mount will cover
+    (volume / "launch.sh").write_text("")  # the image's own: also a start that names a path already there waits
+    mounts.write_text("")
+    environment = {"discovery.type": "single-node", "LIUM_ENV_0": "the renter's", "PATH": os.environ["PATH"]}
+    image_environment = {"discovery.type": "zen", "node.name": "a b=c", "LIUM_ENV_1": "the image's"}
+    start = start.format(cache=cache, volume=volume)
+    prefix = docker_service_module._start_after_mount(str(volume), start, str(mounts), (str(cache),))
+    prefix += docker_service_module._carry_dotted_variables(environment, image_environment)
+    assert "single-node" not in " ".join(prefix)  # the run spec's entrypoint is logged
+    environment = {**image_environment, **environment}  # as Docker does
+    started = subprocess.Popen([*prefix, "env"], env=environment, stdout=subprocess.PIPE, text=True)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        started.wait(timeout=1.5)
+    cache.rmdir()
+    mounts.write_text(f"{_LIUM_CIPHER_MOUNT} {volume} fuse.gocryptfs rw 0 0\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        started.wait(timeout=1.5)
+    cache.mkdir()
+
+    names = started.communicate(timeout=10)[0]
+    assert "discovery.type=single-node\n" in names and "node.name=a b=c\n" in names
+    assert "LIUM_ENV_0=the renter's\n" in names and "LIUM_ENV_1=the image's\n" in names
+    assert names.count("LIUM_ENV") == 2
+
+
 def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path):
     slept = tmp_path / "slept"
     sleep = tmp_path / "sleep"  # takes whole seconds only, as in some images
@@ -9787,25 +9954,34 @@ def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image_environment", [{}, {"node.name": "a"}])
 @pytest.mark.parametrize(
-    ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error"),
+    ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error", "image_volumes"),
     [
-        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None),
-        ("/root/app/launch.sh", "bash", {}, ("bash",), None),
-        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None, None),
-        ("bash /opt/launch.sh", None, {}, None, None),
-        ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed")),
+        ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None, ()),
+        ("/root/app/launch.sh", "bash", {}, ("bash",), None, ()),
+        ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, ("/entry.sh",), None, ()),
+        ("bash /opt/launch.sh", None, {}, None, None, ()),
+        ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed"), ()),
+        ("bash /opt/launch.sh", None, {}, ("/entry.sh",), None, ("/root/cache",)),
+        # no start command: the image's own, which Docker drops with an entrypoint of ours
+        (None, None, {}, ("/entry.sh",), None, ("/root/cache",)),
     ],
 )
 async def test_create_container_holds_only_a_start_command_on_the_encrypted_volume(
-    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error
+    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error, image_volumes,
+    image_environment,
 ):
     monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
     monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
     client = docker_service.rental_docker_client_factory.client
-    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("bash",)), side_effect=inspect_error)
+    client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("serve",)), side_effect=inspect_error)
+    client.image_environment = AsyncMock(return_value=image_environment)
+    image_id = "sha256:" + "5" * 64
+    client.image_volume_targets = AsyncMock(return_value=(image_id, image_volumes))
+    monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
         executor_id=str(uuid4()),
@@ -9850,12 +10026,17 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
         assert result.failure_step == "encrypted_volume_image_inspect"
         return
     run_spec = client.run_specs[-1]
-    assert run_spec.command == tuple(startup_commands.split())
+    assert run_spec.command == tuple((startup_commands or "serve").split())
     if wrapped is None:
         assert run_spec.entrypoint == entrypoint
     else:
         assert run_spec.entrypoint[:2] == ("sh", "-c")
-        assert run_spec.entrypoint[3:] == ("sh", *wrapped)
+        assert run_spec.entrypoint[3] == "sh" and run_spec.entrypoint[-len(wrapped):] == wrapped
+        assert (len(run_spec.entrypoint) > 4 + len(wrapped)) is bool(environment or image_environment)
+        assert client.image_environment.await_args.kwargs == {"image": image_id}
+        assert all(f"[ -d {path} ]" in run_spec.entrypoint[2] for path in image_volumes)
+        if not entrypoint:  # the image the create runs, not the tag
+            assert client.image_default_command.await_args.kwargs == {"image": image_id}
 
 
 @pytest.mark.asyncio
@@ -10335,27 +10516,46 @@ async def test_create_container_encrypted_setup_failure_cleans_up(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("local_volume", "removed"), [(None, True), ("volume_kept", False)], ids=["fresh", "edit"])
+@pytest.mark.parametrize("local_volume,removed,failure,filler", [
+    (None, True, "clock", False), ("volume_kept", False, "clock", False),
+    (None, True, "clock", True), (None, True, "seed", True), (None, True, "mkdir", True),
+])
 async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cleanup(
-    docker_service, monkeypatch, local_volume, removed
+    docker_service, monkeypatch, local_volume, removed, failure, filler
 ):
     # DAH-4663 (review): refused after the volume was made; the cleanup removes a fresh create's volume only
     ssh_client = _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_driver_of_reused_volume", AsyncMock(return_value="local"))
+    monkeypatch.setattr(docker_service, "_reused_volume_is_capped", AsyncMock(return_value=True))
+    restore = AsyncMock()
+    monkeypatch.setattr(docker_service_module, "restore_filler_pod_gpu_power_limits", restore)
+    # the customer's create comes during the failing step
     monkeypatch.setattr(
-        docker_service,
-        "_reset_leftover_clock_locks_before_create",
-        AsyncMock(side_effect=RuntimeError("GPU clocks a previous rental locked could not be reset: GPU-test")),
+        docker_service_module.customer_creates,
+        "ran_since_filler_started",
+        lambda payload: getattr(docker_service, steps[failure]).await_count > 0,
     )
+    client = docker_service.rental_docker_client_factory.client
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=("sha256:" + "4" * 64, ("/data",))))
+    monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
+    steps = {
+        "clock": "_reset_leftover_clock_locks_before_create",
+        "seed": "_seed_fresh_workspace",
+        "mkdir": "_make_image_volume_dirs",
+    }
+    for step, method in steps.items():
+        monkeypatch.setattr(docker_service, method, AsyncMock(side_effect=RuntimeError(step) if step == failure else None))
     cleanup_spy = AsyncMock()
-    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup_spy)
-    docker_run = AsyncMock()
-    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", docker_run)
+    # the image's volumes are prepared inside the run step, after the network guard: its cleanup covers them
+    in_run_step = failure != "clock"
+    cleanup = "cleanup_failed_container_creation" if in_run_step else "_remove_host_volumes_of_refused_create"
+    monkeypatch.setattr(docker_service, cleanup, cleanup_spy)
     pod_id = str(uuid4())
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
         executor_id=str(uuid4()),
         pod_id=pod_id,
-        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        workload_kind=WorkloadKind.FILLER if filler else WorkloadKind.CUSTOMER_RENTAL,
         docker_image="custom/with-label:1",
         user_public_keys=["ssh-ed25519 test-key"],
         gpu_uuids=["GPU-test"],
@@ -10380,18 +10580,32 @@ async def test_create_container_a_clock_reset_refusal_runs_the_failed_create_cle
         ssh_host_key=FAKE_SSH_HOST_KEY,
     )
 
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=Mock(ss58_address="validator-hotkey"),
-        private_key="encrypted",
-    )
+    with docker_service_module.inflight_creates.track(pod_id, docker_service_module.executor_key(payload)):
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=Mock(ss58_address="validator-hotkey"),
+            private_key="encrypted",
+        )
 
     assert isinstance(result, FailedContainerRequest)
-    cleanup_spy.assert_awaited_once()
-    assert cleanup_spy.await_args.kwargs["ssh_client"] is ssh_client
-    assert cleanup_spy.await_args.kwargs["remove_volume"] is removed
-    docker_run.assert_not_awaited()
+    getattr(docker_service, steps[failure]).assert_awaited_once()
+    if filler:
+        restore.assert_awaited_once()
+        assert result.failure_step == "customer_create_in_flight"
+    else:
+        restore.assert_not_awaited()
+    if removed:
+        cleanup_spy.assert_awaited_once()
+        if in_run_step:
+            assert cleanup_spy.await_args.kwargs["volume_name"] == f"volume_{pod_id}"
+            assert cleanup_spy.await_args.kwargs["remove_volume"] is True
+        else:
+            assert cleanup_spy.await_args.args[0] is ssh_client
+            assert cleanup_spy.await_args.kwargs["local_volume"] == f"volume_{pod_id}"
+    else:
+        cleanup_spy.assert_not_awaited()
+    assert client.run_specs == []
 
 
 @pytest.mark.asyncio
@@ -10577,8 +10791,8 @@ async def test_run_jupyter_with_encrypted_volume_installs_into_plaintext_mount(
     ("setup_opens_second", "inspect_error", "raised", "commands_run"),
     [
         # an sshd with MaxSessions=1 refuses whichever channel opens second: it runs again alone
-        (False, None, contextlib.nullcontext(), ["setup", "inspect"]),
-        (True, None, contextlib.nullcontext(), ["inspect", "setup"]),
+        (False, None, contextlib.nullcontext(), ["setup", "inspect", "dirs"]),
+        (True, None, contextlib.nullcontext(), ["inspect", "setup", "dirs"]),
         (False, asyncssh.ConnectionLost("lost"), pytest.raises(asyncssh.ConnectionLost), ["setup"]),
         # the inspect failed: the create fails, the refused setup never runs
         (True, 1, pytest.raises(asyncssh.ChannelOpenError), ["inspect"]),
@@ -10594,7 +10808,8 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
 
     async def one_session_host(cmd, *args, **kwargs):
         nonlocal session_in_use
-        command = "setup" if kwargs.get("input") is not None else "inspect"
+        # "dirs": the image's VOLUME paths, made as the image user once both settled (the workspace is theirs)
+        command = "setup" if kwargs.get("input") is not None else "dirs" if "tmpfs" in cmd else "inspect"
         if command == "setup" and setup_opens_second and not commands:
             await asyncio.sleep(0)
         if command == "inspect" and isinstance(inspect_error, Exception):
@@ -10638,29 +10853,41 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
             "fusermount3: fuse device not found",
             1,
             ["setup", "put"],
-            pytest.raises(RuntimeError, match="back failed: not permitted .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+            pytest.raises(RuntimeError, match="back failed .step=restore_fuse_device, exit_status=91, failure=fuse device not found.$"),
         ),
         (
             "fusermount3: fuse device not found",
             TimeoutError(),
             ["setup", "put"],
-            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, failure=fuse device not found.$"),
         ),
         (
             "fusermount3: fuse device not found",
             124,
             ["setup", "put"],
-            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, failure=fuse device not found.$"),
         ),
         (
             "fusermount3: fuse device not found",
             137,
             ["setup", "put"],
-            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, stderr=fusermount3"),
+            pytest.raises(RuntimeError, match="back did not finish in time .step=restore_fuse_device, exit_status=91, failure=fuse device not found.$"),
         ),
         ("Password incorrect.", 0, ["setup"], pytest.raises(RuntimeError, match="incorrect")),
+        # the container's own words never reach the reply, only the phrases we know
+        ("their words", 0, ["setup"], pytest.raises(RuntimeError, match="exit_status=91.$")),
+        (
+            "their words; gocryptfs.conf missing under /lium-cipher; refusing to re-initialise an existing rental volume",
+            0,
+            ["setup"],
+            pytest.raises(
+                RuntimeError,
+                match="=91, failure=gocryptfs.conf missing under /lium-cipher; refusing to re-initialise.$",
+            ),
+        ),
     ],
-    ids=["device_put_back", "host_has_none", "host_never_answers", "host_ends_it", "host_kills_it", "other_failure"],
+    ids=["device_put_back", "host_has_none", "host_never_answers", "host_ends_it", "host_kills_it", "other_failure",
+         "unknown_words", "volume_not_initialised"],
 )
 async def test_a_pod_that_lost_dev_fuse_gets_it_back_and_mounts(
     docker_service, caplog, monkeypatch, mount_error, put_exit, commands_run, raised

@@ -85,6 +85,8 @@ async def _run(svc, payload):
 def _removed_names(ssh_client) -> list[str]:
     # the containers and volumes every `docker rm` / `docker volume rm` the create sent targeted, in order
     commands = [c.args[0] for c in ssh_client.run.await_args_list if c.args]
+    # a host-bounded command is `timeout -k 5 <s> sh -c '<command>'`
+    commands = [shlex.split(cmd)[-1] if cmd.startswith("timeout ") else cmd for cmd in commands]
     removals = [cmd for cmd in commands if cmd.startswith(("/usr/bin/docker rm", "/usr/bin/docker volume rm"))]
     # the created container by its ID ("filler-container"), never by a name a successor may hold
     return [

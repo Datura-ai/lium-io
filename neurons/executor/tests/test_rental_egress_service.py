@@ -278,4 +278,6 @@ def test_version_advertises_that_the_executor_applies_the_rules():
     from routes import apis
 
     body = asyncio.run(apis.get_version())
-    assert rules.RENTAL_EGRESS_CAPABILITY in body["capabilities"]
+    assert rules.RENTAL_EGRESS_CAPABILITY == "rental_egress/2" and rules.RENTAL_EGRESS_CAPABILITY in body["capabilities"]
+    # a validator not yet updated looks for /1: it reads this executor's full set and never rewrites it smaller
+    assert rules.RENTAL_EGRESS_CAPABILITY_V1 in body["capabilities"]

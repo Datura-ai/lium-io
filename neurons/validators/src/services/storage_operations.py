@@ -33,6 +33,7 @@ REMOTE_RUNNER_PATH = "/root/app/src/storage_runner.py"
 # Helpers with this label run storage_runner.py as their entrypoint: they run restic, retry and report by themselves
 # and outlive the executor container, so their docker state is the operation's state.
 WRAPPER_LABEL = "lium.storage-wrapper"
+WORKSPACE_SEED_LABEL = "lium.workspace-seed"
 KILLED_EXIT = 137
 
 # DAH-6148: an operation runs restic in a `lium-storage-<operation id[:12]>` helper container on
@@ -825,6 +826,17 @@ async def remove_finished_helpers_mounting(
     )
     await ssh_client.run(
         f'ids=$({listing}); test -z "$ids" || /usr/bin/docker rm -f $ids >/dev/null 2>&1 || true',
+        check=False,
+    )
+    # A workspace seed never starts. A failed rm leaves it in created state, pinning the
+    # named workspace. Drop its anonymous mounts too, without forcing a running container.
+    volume = shlex.quote(volume_name)
+    seeds = (
+        f"/usr/bin/docker ps -aq --filter label={WORKSPACE_SEED_LABEL}={volume}"
+        f" --filter status=created --filter volume={volume} --filter 'name=_seed$'"
+    )
+    await ssh_client.run(
+        f'ids=$({seeds}); test -z "$ids" || /usr/bin/docker rm -v $ids >/dev/null 2>&1 || true',
         check=False,
     )
 

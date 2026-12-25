@@ -112,6 +112,16 @@ def quote_socket_pod_mount() -> VolumeMount:
     return VolumeMount(source=QUOTE_BROKER_SOCKET_PATH, target=DSTACK_GUEST_SOCKET_PATH, read_only=True)
 
 
+async def quote_broker_ready(docker_client: RentalDockerSdkClient, ssh_client: asyncssh.SSHClientConnection) -> bool:
+    # only reads: a pod that still runs may use the broker, so nothing here replaces or starts it
+    if not await _broker_running_at_revision(ssh_client, quote_broker_revision()):
+        return False
+    try:
+        return await asyncio.wait_for(_broker_socket_exists(docker_client), QUOTE_BROKER_SOCKET_WAIT_SECONDS)
+    except TimeoutError:
+        return False
+
+
 async def ensure_quote_broker(
     docker_client: RentalDockerSdkClient,
     ssh_client: asyncssh.SSHClientConnection,
@@ -161,12 +171,16 @@ async def _broker_running_at_revision(ssh_client: asyncssh.SSHClientConnection, 
     return output.startswith("true ") and f"{QUOTE_BROKER_REV_ENV}={revision}" in output
 
 
-async def _wait_for_broker_socket(docker_client: RentalDockerSdkClient) -> None:
-    # nginx creates the listening socket a moment after the container starts; a pod bind
-    # issued before that would make dockerd create a directory at the socket path instead
+async def _broker_socket_exists(docker_client: RentalDockerSdkClient) -> bool:
     probe = ContainerExecSpec(
         container_name=QUOTE_BROKER_CONTAINER_NAME,
         argv=("test", "-S", QUOTE_BROKER_SOCKET_PATH),
     )
-    while (await docker_client.exec_in_container(probe)).exit_status != 0:
+    return (await docker_client.exec_in_container(probe)).exit_status == 0
+
+
+async def _wait_for_broker_socket(docker_client: RentalDockerSdkClient) -> None:
+    # nginx creates the listening socket a moment after the container starts; a pod bind
+    # issued before that would make dockerd create a directory at the socket path instead
+    while not await _broker_socket_exists(docker_client):
         await asyncio.sleep(0.5)

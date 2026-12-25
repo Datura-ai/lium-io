@@ -4,7 +4,9 @@ import asyncio
 import http.client
 import ipaddress
 import logging
+import posixpath
 import socket as socket_module
+import tarfile
 import tempfile
 import threading
 import time
@@ -160,6 +162,33 @@ class ContainerCreateRefused(Exception):
 
 class RentalDockerOperationError(RuntimeError):
     """Raised when Docker SDK reports a rental Docker operation failure."""
+
+
+class UnplannedContainerVolume(RentalDockerOperationError):
+    """The created container holds a volume its run spec did not size (the image changed since its VOLUME paths
+    were read): it is left unstarted. Fixed text, since the paths are the image's."""
+
+    def __init__(self) -> None:
+        super().__init__("the image's VOLUME paths changed during the create; the pod was not started")
+
+
+class ImageFilesUnderTmpfs(RentalDockerOperationError):
+    """The image ships files at a VOLUME path the run spec mounts as a tmpfs (inside an encrypted pod's workspace): the
+    empty tmpfs would hide them from the pod's start, so the container is left unstarted. Fixed text, as above."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This image keeps files in a VOLUME path inside the pod's encrypted volume, where the pod would start "
+            "without them; deploy it with volume encryption off"
+        )
+
+
+class ImageVolumePathUnreadable(RentalDockerOperationError):
+    """Docker could not read a VOLUME path of the image. Fixed text, as above: Docker's own names the image's paths,
+    and the backend reads host faults from the detail."""
+
+    def __init__(self) -> None:
+        super().__init__("a VOLUME path of the image could not be read; the pod was not started")
 
 
 class RentalDockerPullStalled(RentalDockerOperationError):
@@ -414,6 +443,8 @@ class VolumeMount:
     source: str
     target: str
     read_only: bool = False
+    # a directory inside the volume, mounted instead of its root (Docker 26+, API 1.45)
+    subpath: str | None = None
 
 
 @dataclass(slots=True)
@@ -460,6 +491,8 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
+    # tmpfs mount targets: on the pod's memory cgroup, never on disk
+    tmpfs: tuple[str, ...] = ()
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
@@ -498,6 +531,9 @@ class ContainerRunSpec:
     # runs in the Docker thread right before the start call, on every path (created or adopted); may raise
     # ContainerCreateRefused, and the container is then left unstarted
     before_start_call: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # a capped pod: once created, a volume mount at a target not in `volumes`/`driver_volumes` (one Docker made for
+    # an image VOLUME, with no size) raises UnplannedContainerVolume and the container is left unstarted
+    refuse_unplanned_volumes: bool = False
     # a pod_layer_keep.KeptLayer: the create and the start call go through the layer helper on the node (DAH-8672)
     keep_layer: Any = field(default=None, repr=False, compare=False)
     # stamped on this spec's create as RENTAL_CREATE_TOKEN_LABEL: a transport retry adopts only the container it made
@@ -721,14 +757,42 @@ class RentalDockerSdkClient:
 
     async def image_default_command(self, *, image: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """The local image's (Entrypoint, Cmd) as `docker run` would use them with no override."""
+        config = (await self._image_attrs(image)).get("Config") or {}
+        return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
+
+    async def image_environment(self, *, image: str) -> dict[str, str]:
+        """The variables the local image sets itself (its ENV lines)."""
+        config = (await self._image_attrs(image)).get("Config") or {}
+        return {key: value for key, _, value in (line.partition("=") for line in config.get("Env") or ())}
+
+    async def _image_attrs(self, image: str) -> dict[str, Any]:
+        return await self._retry_once_on_transport_drop(
+            operation="inspect image", attempt=lambda: self._image_attrs_once(image)
+        )
+
+    async def _image_attrs_once(self, image: str) -> dict[str, Any]:
         try:
-            image_attrs = await _in_docker_thread(self._api_client.inspect_image, image)
-            config = image_attrs.get("Config") or {}
+            return await _in_docker_thread(self._api_client.inspect_image, image)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
-        return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
+
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        """The local image's immutable Id and its declared VOLUME paths (Config.Volumes), read in one inspection:
+        the create runs that Id, so a tag moved since cannot bring paths the run spec did not plan."""
+        image_attrs = await self._image_attrs(image)
+        image_id = image_attrs.get("Id")
+        if not isinstance(image_id, str) or not image_id:
+            raise RentalDockerOperationError("Docker SDK inspect image returned no Id")
+        return image_id, _image_volume_destinations(image_attrs.get("Config") or {})
+
+    def supports_volume_subpath(self) -> bool:
+        """The daemon mounts a volume subpath (API 1.45, Docker 26): the client speaks the daemon's own version."""
+        try:
+            return tuple(int(part) for part in str(self._api_client.api_version).split(".")[:2]) >= (1, 45)
+        except (AttributeError, ValueError):
+            return False
 
     async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
         """The digest the registry gives this rent for the image; raises when the registry does not answer it.
@@ -1425,6 +1489,12 @@ class RentalDockerSdkClient:
         # Started by ID, never a same-name successor (a restored container that took the name since the create); a
         # failure carries the ID (created_container_id), so its cleanup removes this container, never the successor.
         try:
+            if spec.refuse_unplanned_volumes and unplanned_volume_targets(
+                spec, self._api_client.inspect_container(container_id or spec.name)
+            ):
+                raise UnplannedContainerVolume()
+            if spec.tmpfs:
+                self._check_image_tmpfs_sync(spec)
             if spec.before_start is not None:
                 spec.before_start(
                     [
@@ -1449,6 +1519,60 @@ class RentalDockerSdkClient:
                 exc.container_id = container_id
             raise
         return container_id
+
+    def _check_image_tmpfs_sync(self, spec: ContainerRunSpec) -> None:
+        # Docker opens volume mounts for get_archive even before start. Inspect the pinned
+        # image separately so the rental's DinD and workspace mounts are never opened here.
+        # Suppress anonymous volumes for every image VOLUME. A tmpfs only mounts at start.
+        config = self._api_client.inspect_image(spec.image)["Config"]
+        tmpfs = dict.fromkeys(_image_volume_destinations(config), "")
+        probe = self._api_client.create_container(
+            image=spec.image,
+            command=["/bin/true"],
+            host_config=self._api_client.create_host_config(tmpfs=tmpfs),
+        )["Id"]
+        inspected = False
+        try:
+            try:
+                has_files = any(self._image_has_files_at_sync(probe, target) for target in spec.tmpfs)
+            except Exception as exc:
+                logger.warning("Cannot read an image VOLUME path: %s", str(exc)[:2000])
+                raise ImageVolumePathUnreadable() from exc
+            if has_files:
+                raise ImageFilesUnderTmpfs()
+            inspected = True
+        finally:
+            for attempt in range(2):
+                try:
+                    self._api_client.remove_container(probe, v=True)
+                    break
+                except Exception as exc:
+                    if _is_docker_not_found_error(exc):
+                        break
+                    logger.warning("Cannot remove image probe %s (attempt %d)", probe, attempt + 1)
+                    # Fail closed on a leaked probe, preserving an earlier inspection refusal.
+                    if attempt and inspected:
+                        raise
+
+    def _image_has_files_at_sync(self, container: str, target: str) -> bool:
+        """Check the image tree through the never-started probe.
+        Only a missing path or an empty directory is free to mount over: a symlink's archive holds just the link, so
+        its target's files never show as a second entry, and a file at the path is content too."""
+        try:
+            stream, _ = self._api_client.get_archive(container, target)
+        except Exception as exc:
+            if _is_docker_not_found_error(exc):
+                return False  # the image has no such path; Docker makes the mount point
+            raise
+        try:
+            with tarfile.open(fileobj=_ChunkReader(stream), mode="r|") as archive:
+                entries = iter(archive)
+                first = next(entries, None)
+                return first is None or not first.isdir() or next(entries, None) is not None
+        finally:
+            close = getattr(stream, "close", None)
+            if close:
+                close()
 
     def _adopt_container_by_name_sync(self, spec: ContainerRunSpec) -> str | None:
         """The idempotency check before a retried `containers/create`.
@@ -2347,7 +2471,9 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec.driver_volumes),
+        "mounts": _mounts(spec.volumes, spec.driver_volumes),
+        # exec: Docker's --tmpfs default is noexec, which an entrypoint's own files there may need
+        "tmpfs": {target: "exec" for target in spec.tmpfs} or None,
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2451,24 +2577,55 @@ def _port_key(port: PortBinding) -> str:
 
 
 def _container_volumes(volumes: tuple[VolumeMount, ...]) -> list[str]:
-    return [volume.target for volume in volumes]
+    return [volume.target for volume in volumes if not volume.subpath]
 
 
 def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     return [
         f"{volume.source}:{volume.target}:{'ro' if volume.read_only else 'rw'}"
         for volume in volumes
+        if not volume.subpath
     ]
 
 
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
-    if not volumes:
+def _mounts(volumes: tuple[VolumeMount, ...], driver_volumes: tuple[DriverVolumeMount, ...]) -> list | None:
+    """HostConfig.Mounts: the subpath volumes (a bind string cannot carry one) and the driver volumes."""
+    subpath_volumes = [volume for volume in volumes if volume.subpath]
+    if not subpath_volumes and not driver_volumes:
         return None
     from docker.types import DriverConfig, Mount
 
-    return [
+    mounts = []
+    for volume in subpath_volumes:
+        mount = Mount(target=volume.target, source=volume.source, read_only=volume.read_only)
+        # docker-py's Mount has no subpath argument. The image's files are there already, copied whole
+        # (_make_image_volume_dirs): a copy here, cut off, would leave a part of them that counts as the renter's
+        mount["VolumeOptions"] = {"Subpath": volume.subpath, "NoCopy": True}
+        mounts.append(mount)
+    mounts.extend(
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
-        for volume in volumes
+        for volume in driver_volumes
+    )
+    return mounts
+
+
+def _image_volume_destinations(config: dict) -> tuple[str, ...]:
+    # Docker cleans destinations before matching mounts. Unlike Go's filepath.Clean,
+    # posixpath.normpath preserves exactly two leading slashes.
+    paths = config.get("Volumes") or ()
+    if any(not posixpath.isabs(path) for path in paths):
+        raise RentalDockerOperationError("Image volume destination must be absolute")
+    return tuple(dict.fromkeys(posixpath.normpath("/" + path.lstrip("/")) for path in paths))
+
+
+def unplanned_volume_targets(spec: ContainerRunSpec, container_info: dict) -> list[str]:
+    """The created container's volume mounts at a target the spec did not mount: Docker's own anonymous volumes for
+    image VOLUME paths, which carry no size."""
+    planned = {posixpath.normpath(volume.target) for volume in (*spec.volumes, *spec.driver_volumes)}
+    return [
+        str(mount.get("Destination"))
+        for mount in (container_info.get("Mounts") or ())
+        if mount.get("Type") == "volume" and posixpath.normpath(str(mount.get("Destination") or "/")) not in planned
     ]
 
 
@@ -2683,6 +2840,23 @@ def _pull_moved(progress: dict[str, list]) -> tuple[int, int]:
 
 def _with_default_tag(driver: str) -> str:
     return driver if ":" in driver else f"{driver}:latest"
+
+
+class _ChunkReader:
+    """A file-like read() over docker-py's archive chunks, for tarfile's stream mode: reads only what it parses."""
+
+    def __init__(self, chunks) -> None:
+        self._chunks, self._buffer = iter(chunks), b""
+
+    def read(self, size: int = -1) -> bytes:
+        while size < 0 or len(self._buffer) < size:
+            chunk = next(self._chunks, None)
+            if chunk is None:
+                break
+            self._buffer += chunk
+        size = len(self._buffer) if size < 0 else size
+        out, self._buffer = self._buffer[:size], self._buffer[size:]
+        return out
 
 
 def _is_docker_not_found_error(exc: Exception) -> bool:

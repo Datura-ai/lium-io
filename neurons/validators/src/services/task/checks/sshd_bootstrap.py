@@ -23,7 +23,7 @@ from services.redis_service import (
     sshd_bootstrap_failed_stamp,
 )
 
-from ...const import DEFAULT_JOB_OWNER_LIUM, FILLER_CONTAINER_PREFIX
+from ...const import DEFAULT_JOB_OWNER_LIUM, FILLER_CONTAINER_PREFIX, LIUM_IMAGE_LABEL
 from ..messages import SshdBootstrapMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
@@ -52,13 +52,15 @@ def running_filler_sshd_bootstrap_command(name: str) -> str:
     quoted = shlex.quote(name)
     # DAH-6634: no exec into an Engy filler (its image, any tag or digest): no verdict, as for a young filler
     no_verdict_for_a_no_exec_image = ""
+    image = "{{.Config.Image}}"
     if settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED:
+        image = f'{{{{or (and .Config.Labels (index .Config.Labels "{LIUM_IMAGE_LABEL}")) .Config.Image}}}}'
         no_exec_image_patterns = "|".join(
             f"{repository}|{repository}:*|{repository}@*" for repository in NO_EXEC_FILLER_IMAGE_REPOSITORIES
         )
         no_verdict_for_a_no_exec_image = f'case "$3" in {no_exec_image_patterns}) exit 3;; esac; '
     return (
-        f"s=$(/usr/bin/docker inspect -f '{{{{.State.Running}}}} {{{{.State.StartedAt}}}} {{{{.Config.Image}}}}' "
+        f"s=$(/usr/bin/docker inspect -f '{{{{.State.Running}}}} {{{{.State.StartedAt}}}} {image}' "
         f"{quoted}) || exit 3; "
         f"set -- $s; {no_verdict_for_a_no_exec_image}"
         '[ "$1" = true ] || exit 3; t=$(date -d "$2" +%s) || exit 3; '

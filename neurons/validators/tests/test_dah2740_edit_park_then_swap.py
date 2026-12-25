@@ -371,6 +371,81 @@ async def test_a_second_edit_cancelled_by_a_delete_while_it_waits_never_parks(sv
 
 
 @pytest.mark.asyncio
+async def test_failed_run_with_incomplete_cleanup_retries_by_created_id_before_rename(svc, monkeypatch):
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    error = RuntimeError("start failed")
+    error.container_id = "a" * 64
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=error))
+    cleanup = AsyncMock(return_value=False)
+    monkeypatch.setattr(svc, "cleanup_failed_container_creation", cleanup)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert cleanup.await_args.kwargs["container_id"] == error.container_id
+    assert ssh.commands[-2:] == [
+        f"/usr/bin/docker rm -fv {error.container_id}",
+        f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["ours", "other", "missing", "short_id", "failed", "timeout", "late", "late_sibling"])
+async def test_edit_lost_create_reply_checks_attempt_before_rollback(svc, monkeypatch, reply):
+    from services.rental_docker_sdk import RENTAL_CREATE_TOKEN_LABEL
+
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    cleanup = AsyncMock(return_value=False)
+    monkeypatch.setattr(svc, "cleanup_failed_container_creation", cleanup)
+    original = ssh.run.side_effect
+    replacement = "b" * 64
+    inspected = []
+    rename = f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}"
+    late = reply in ("late", "late_sibling")
+
+    async def lost_reply(*, run_spec, **kwargs):
+        def inspect(cmd, *args, **kwargs):
+            if late and cmd == rename and rename not in ssh.commands:
+                ssh.commands.append(cmd)
+                return _ssh_result(exit_status=1, stderr="name already in use")
+            if RENTAL_CREATE_TOKEN_LABEL not in cmd:
+                return original(cmd, *args, **kwargs)
+            inspected.append(cmd)
+            if late and rename not in ssh.commands:
+                return _ssh_result(exit_status=1, stderr="no such container")
+            if reply == "timeout":
+                raise TimeoutError
+            token = {"other": "c" * 32, "late_sibling": "c" * 32, "missing": ""}.get(reply, run_spec.create_token)
+            cid = replacement[:12] if reply == "short_id" else replacement
+            return _ssh_result(exit_status=int(reply == "failed"), stdout=f"{cid} {token}\n")
+
+        ssh.run.side_effect = inspect
+        raise ConnectionError("create reply and SDK inspection lost")
+
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", lost_reply)
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert len(inspected) == (2 if late else 1)
+    assert all(cmd.endswith(" " + _pod_name(payload)) for cmd in inspected)
+    assert cleanup.await_args.kwargs["container_id"] == (replacement if reply == "ours" else None)
+    remove = f"/usr/bin/docker rm -fv {replacement}"
+    assert _docker(ssh.commands, "rm -fv") == ([remove] if reply in ("ours", "late") else [])
+    assert ssh.commands.count(rename) == (2 if reply == "late" else 1)
+    if reply == "late":
+        assert ssh.commands[-3:] == [rename, remove, rename]
+        svc._bring_up_existing_container.assert_awaited_once()
+    if reply == "late_sibling":
+        svc._bring_up_existing_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
     payload = _edit_payload()
     ssh = _ssh_recording()
@@ -383,11 +458,8 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
 
     assert isinstance(result, FailedContainerRequest)
     assert result.failure_step == "docker_run" and "gocryptfs: EPERM" in result.detail
-    tail = ssh.commands[-2:]
-    assert tail == [
-        f"/usr/bin/docker rm -fv {name} 2>/dev/null || true",
-        f"/usr/bin/docker rename {parked} {name}",
-    ]
+    assert f"/usr/bin/docker rm -fv {name} 2>/dev/null || true" not in ssh.commands
+    assert ssh.commands[-1] == f"/usr/bin/docker rename {parked} {name}"
     # park stopped the container, so the restore goes through start + gocryptfs remount + sshd — the
     # start_existing_container steps — at the pod's volume path, never a bare `docker start`
     assert f"/usr/bin/docker start {name}" not in ssh.commands
@@ -613,9 +685,14 @@ async def test_a_release_that_stalls_near_the_undos_deadline_keeps_the_undos_res
     payload = _edit_payload()
     ssh = _ssh_recording(after_undo=after_undo)
     _patch_happy(svc, monkeypatch, ssh)
-    monkeypatch.setattr(
-        svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=RuntimeError("gocryptfs: EPERM"))
-    )
+    undo_start = None
+
+    async def fail_run(*args, **kwargs):
+        nonlocal undo_start
+        undo_start = len(ssh.commands)
+        raise RuntimeError("gocryptfs: EPERM")
+
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", fail_run)
 
     @contextlib.asynccontextmanager
     async def own_ssh(*args):
@@ -661,8 +738,8 @@ async def test_a_release_that_stalls_near_the_undos_deadline_keeps_the_undos_res
     assert isinstance(result, FailedContainerRequest)
     assert result.error_code == getattr(FailedContainerErrorCodes, code)
     assert released  # the release was tried, inside the undo's deadline
-    # the undo opens by removing the replacement; the park's own stop of the kept copy comes before it
-    undo = ssh.commands[next(i for i, c in enumerate(ssh.commands) if c.startswith("/usr/bin/docker rm -fv")):]
+    assert undo_start is not None
+    undo = ssh.commands[undo_start:]
     if start == "ok":
         # the restored original keeps running and gets the pod's name back
         assert any(c.startswith("/usr/bin/docker rename kept_unmounted_") for c in undo)
@@ -1763,7 +1840,7 @@ async def test_an_undo_whose_ssh_session_died_keeps_the_creates_own_error(svc, m
     inner = ssh.run.side_effect
 
     def _dies_after_park(cmd, *args, **kwargs):
-        if "docker rm -fv" in cmd and cmd.endswith("2>/dev/null || true") and "__prev" not in cmd:
+        if "docker rename " in cmd and cmd.endswith(f" {_pod_name(payload)}"):
             raise ConnectionResetError("Connection lost")  # the undo's first command on a dead session
         return inner(cmd, *args, **kwargs)
 
@@ -2029,17 +2106,19 @@ def test_the_volume_check_reads_both_files_only_on_a_pod_with_the_cipher_mount()
 
 
 @pytest.mark.asyncio
-async def test_the_undo_removes_the_replacement_by_its_id_so_a_sibling_retry_under_the_pod_name_survives():
+@pytest.mark.parametrize("replacement_id", [None, "a" * 64])
+async def test_the_undo_only_removes_a_known_replacement(replacement_id):
     from services.docker_service import _EditSwap
 
     ssh = _ssh_recording()
     swap = _EditSwap(ssh, "pod_abc", {})
     swap.parked_name = "pod_abc" + EDIT_PARKED_SUFFIX
-    swap.replacement_id = "a" * 64
+    swap.replacement_id = replacement_id
 
     await swap.restore()
 
-    assert _docker(ssh.commands, "rm -fv") == [f"/usr/bin/docker rm -fv {'a' * 64}"]
+    expected = [f"/usr/bin/docker rm -fv {replacement_id}"] if replacement_id else []
+    assert _docker(ssh.commands, "rm -fv") == expected
     assert "/usr/bin/docker rm -fv pod_abc 2>/dev/null || true" not in ssh.commands
 
 
@@ -2111,7 +2190,6 @@ async def test_park_renames_back_only_when_a_last_read_says_it_still_runs(svc, m
     else:
         assert after_last_read == [
             f"/usr/bin/docker inspect -f '{{{{json .HostConfig.DeviceRequests}}}}' id-{name}",  # the undo's GPU read
-            f"/usr/bin/docker rm -fv {name} 2>/dev/null || true",
             f"/usr/bin/docker rename {parked} {name}",
         ]
         svc._bring_up_existing_container.assert_awaited_once()

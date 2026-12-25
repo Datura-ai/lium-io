@@ -19,10 +19,12 @@ from payload_models.payloads import (
     ContainerCreated,
     ContainerWarningCode,
     CustomOptions,
+    ExternalVolumeInfo,
     FailedContainerErrorCodes,
     FailedContainerRequest,
 )
 from services import docker_service, pod_layer_keep, rental_docker_sdk
+from services.const import LIUM_IMAGE_LABEL
 from services.container_cleanup import ContainerCleanup
 from services.docker_service import DockerService, _CreateCancelledByDelete
 from services.nvidia_devices import COUNTED_HOST_GPU_LIST_CMD
@@ -105,7 +107,7 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, volume_read=None, rented_since=None, **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), mounts=(), guard_refusal=None, capped=True, subpaths=True, volume_read=None, rented_since=None, **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
@@ -138,7 +140,7 @@ def recreate(monkeypatch):
         run_with_retries = svc._run_rental_docker_create_with_port_retry
         _patch_happy(svc, monkeypatch, ssh)
         monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", run_with_retries)
-        monkeypatch.setattr(svc, "_guard_pod_network_before_start", AsyncMock(return_value="net-id"))
+        monkeypatch.setattr(svc, "_guard_pod_network_before_start", AsyncMock(return_value="net-id", side_effect=guard_refusal))
         monkeypatch.setattr(svc, "hold_node_until_probe_passes", AsyncMock())
         monkeypatch.setattr(svc, "_driver_of_reused_volume", AsyncMock(return_value=volume_driver))
 
@@ -166,6 +168,7 @@ def recreate(monkeypatch):
         api = Mock(
             api_version="1.45",
             create_host_config=dict,
+            inspect_container=lambda container: {"Mounts": list(mounts)},
             create_container_config=lambda **config: {"Labels": config["labels"], **config},
         )
         sdk = RentalDockerSdkClient(api)
@@ -174,6 +177,12 @@ def recreate(monkeypatch):
         client = svc.rental_docker_client_factory.client
         client.run_container = sdk.run_container
         client.image_default_command = AsyncMock(return_value=((), ("sleep", "infinity")))
+        client.image_volume_targets = AsyncMock(side_effect=lambda image: (image, image_volumes))
+        client.supports_volume_subpath = lambda: subpaths
+        monkeypatch.setattr(svc, "_reused_volume_is_capped", AsyncMock(return_value=capped))
+        for step in ("_seed_fresh_workspace", "_make_image_volume_dirs"):
+            monkeypatch.setattr(svc, step, AsyncMock())
+        requested_image = payload.docker_image
 
         @contextlib.asynccontextmanager
         async def own_ssh(*args, **kwargs):
@@ -191,6 +200,7 @@ def recreate(monkeypatch):
             result=result,
             svc=svc,
             payload=payload,
+            requested_image=requested_image,
             pod=f"pod_{payload.pod_id}",
             executor_id=payload.executor_id,
             restart_on_record=restart_on_record(),
@@ -238,6 +248,124 @@ async def test_the_reply_has_the_disk_limit_the_pod_kept(recreate, requested, ke
     assert done.result.storage_limit_gb == reported
     sent = helper.requests["create"]["config"]["host_config"].get("storage_opt")
     assert sent == ({"size": kept} if kept else None)
+
+
+@pytest.mark.parametrize("requested", [2, None])  # None: only the kept container has a limit
+@pytest.mark.asyncio
+async def test_a_kept_pod_has_its_image_volumes_inside_the_workspace_volume(recreate, requested):
+    helper = Helper()
+    done = await recreate(helper, storage_limit_gb=requested, image_volumes=("/data",))
+
+    assert isinstance(done.result, ContainerCreated)
+    (mount,) = helper.requests["create"]["config"]["host_config"]["mounts"]
+    assert (mount["Target"], mount["Source"]) == ("/data", "volume_x")
+    # no copy at the pod's own create: the image's files are in the directory already, or none of them
+    assert mount["VolumeOptions"] == {"Subpath": docker_service.image_volume_subpath("/data"), "NoCopy": True}
+
+
+@pytest.mark.parametrize("refusal", ["uncapped workspace", "docker without subpaths"])
+@pytest.mark.asyncio
+async def test_a_recreate_its_image_volumes_refuse_never_stops_the_pod(recreate, refusal):
+    helper = Helper()
+    done = await recreate(
+        helper, image_volumes=("/data",), capped=refusal != "uncapped workspace",
+        subpaths=refusal != "docker without subpaths",
+    )
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.failure_step == "image_volumes"
+    assert "prepare" in helper.events and "park" not in helper.events
+
+
+@pytest.fixture
+def recreate_with_a_volume_at_the_quote_socket(recreate, monkeypatch):
+    async def go(*, ready, started, **options):
+        monkeypatch.setattr(docker_service, "_wants_quote_socket", lambda payload, in_cvm: True)
+        monkeypatch.setattr(docker_service, "quote_broker_ready", AsyncMock(return_value=ready))
+        start = AsyncMock(return_value=started)
+        monkeypatch.setattr(docker_service.DockerService, "_ensure_pod_quote_socket", start)
+        helper = Helper()
+        socket = docker_service.quote_socket_pod_mount().target
+        return helper, start, await recreate(helper, image_volumes=(socket,), capped=False, **options)
+
+    return go
+
+
+@pytest.mark.asyncio
+async def test_an_image_volume_the_quote_socket_covers_does_not_refuse_the_recreate(
+    recreate_with_a_volume_at_the_quote_socket,
+):
+    helper, _, done = await recreate_with_a_volume_at_the_quote_socket(ready=True, started=True, subpaths=False)
+
+    assert isinstance(done.result, ContainerCreated)
+    assert "commit" in helper.events
+
+
+@pytest.mark.asyncio
+async def test_a_recreate_without_a_ready_quote_broker_is_refused_and_leaves_pod_and_broker_alone(
+    recreate_with_a_volume_at_the_quote_socket,
+):
+    helper, start, done = await recreate_with_a_volume_at_the_quote_socket(ready=False, started=True)
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.msg == docker_service.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
+    assert "park" not in helper.events
+    start.assert_not_awaited()  # it replaces a broker of another revision, which the running pod may use
+
+
+@pytest.mark.asyncio
+async def test_a_quote_broker_lost_after_the_park_refuses_the_recreate_and_the_pod_comes_back(
+    recreate_with_a_volume_at_the_quote_socket,
+):
+    helper, _, done = await recreate_with_a_volume_at_the_quote_socket(ready=True, started=False)
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.msg == docker_service.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
+    assert done.result.failure_step == "image_volumes"
+    assert "undo" in helper.events and "create" not in helper.events
+
+
+@pytest.mark.asyncio
+async def test_an_s3_volume_lost_after_the_park_leaves_no_image_volume_in_an_uncapped_workspace(recreate, monkeypatch):
+    monkeypatch.setattr(docker_service.DockerService, "create_s3fs_volume", AsyncMock(return_value=(False, "no mount")))
+    helper = Helper()
+    s3 = ExternalVolumeInfo(name="s3-data", plugin="s3fs", iam_user_access_key="a", iam_user_secret_key="b")
+    done = await recreate(helper, image_volumes=("/mnt",), capped=False, external_volume_info=s3)
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.msg == docker_service.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
+    assert done.result.failure_step == "image_volumes"
+    assert "park" in helper.events and "undo" in helper.events and "create" not in helper.events
+
+
+@pytest.mark.asyncio
+async def test_a_kept_pod_keeps_its_image_name_on_the_label(recreate):
+    helper = Helper()
+    done = await recreate(helper, dockerfile_content=None)
+    config = helper.requests["create"]["config"]
+    assert (config["image"], config["Labels"][LIUM_IMAGE_LABEL]) == (IMAGE, done.requested_image)
+
+
+@pytest.mark.asyncio
+async def test_a_kept_limit_refuses_a_volume_docker_added_when_the_request_has_no_limit(recreate):
+    helper = Helper()
+    added = {"Type": "volume", "Destination": "/data", "Name": "f" * 64}
+    done = await recreate(helper, storage_limit_gb=None, mounts=(added,))
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert "undo" in helper.events and "commit" not in helper.events
+    assert "start" not in helper.events  # the replacement never ran
+
+
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.asyncio
+async def test_the_workspace_is_written_only_after_the_network_guard_passed(recreate, refused):
+    refusal = docker_service.RentalEgressGuardRefused("rules not applied") if refused else None
+    done = await recreate(Helper(), image_volumes=("/data",), guard_refusal=refusal)
+
+    assert isinstance(done.result, FailedContainerRequest if refused else ContainerCreated)
+    assert done.svc._seed_fresh_workspace.await_count == (0 if refused else 1)
+    assert done.svc._make_image_volume_dirs.await_count == (0 if refused else 1)
 
 
 @pytest.mark.parametrize("after_undo, code", [
