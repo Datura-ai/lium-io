@@ -1368,6 +1368,9 @@ class ResetRunCheck:
     container_running: bool
     stopped_by_reset: bool = False
     mount_missing: bool = False
+    # up with its encrypted mount: its SSH and Jupyter come from the validator's start alone, which may have been cut off
+    # after the mount (the executor brings back a plain pod's)
+    encrypted: bool = False
 
 
 # a stop dockerd accepted before the run was cut off ends within its grace plus the kill: a read past it must agree

@@ -907,7 +907,7 @@ async def test_an_interrupted_reset_check_answers_the_container_state_the_host_s
 
     result = await _check_interrupted(AsyncMock(return_value=running), mount=mount, return_value=connection)
 
-    assert result == ResetRunCheck(container_running=running)
+    assert result == ResetRunCheck(container_running=running, encrypted=running and mount == 0)
 
 
 @pytest.mark.asyncio
@@ -971,7 +971,7 @@ async def test_a_conclusive_check_whose_mark_removal_fails_answers_nothing_and_t
     with patch.object(service, "remove_pending_pod", remove):
         checked = await _check_interrupted(AsyncMock(return_value=running), service=service, return_value=connection)
 
-    assert checked == ResetRunCheck(container_running=running)
+    assert checked == ResetRunCheck(container_running=running, encrypted=running)
     assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID) is False
 
 
@@ -1751,7 +1751,7 @@ async def test_interrupted_reset_preserves_score_only_during_confirmed_gpu_redis
             AsyncMock(return_value=True), service=service, gpu_uuids=H200_UUIDS,
             command_id="cmd", return_value=MagicMock(),
         )
-    assert result == ResetRunCheck(container_running=True, stopped_by_reset=confirmed)
+    assert result == ResetRunCheck(container_running=True, stopped_by_reset=confirmed, encrypted=True)
     assert not await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, POD_ID)
     _, event, ctx, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
     if not confirmed:
@@ -1793,7 +1793,7 @@ async def test_interrupted_check_without_matching_mark(context_factory, other_po
     result = await _check_interrupted(
         AsyncMock(return_value=True), service=service, gpu_uuids=H200_UUIDS, return_value=connection
     )
-    assert result == ResetRunCheck(container_running=True)
+    assert result == ResetRunCheck(container_running=True, encrypted=True)
     assert await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR) is None
     if other_pod:
         assert await service.renting_in_progress(RENTAL_OWNER, EXECUTOR, other_pod)

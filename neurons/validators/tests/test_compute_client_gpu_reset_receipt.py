@@ -630,13 +630,16 @@ async def test_interrupted_stopped_pod_replays_recorded_outcome(client, outcome)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcomes, finished", [(["reset", "reset"], True), (["reset", "failed"], False), ([], False)])
-async def test_an_interrupted_reset_that_had_finished_is_answered_as_finished(client, outcomes, finished):
+@pytest.mark.parametrize("outcomes, encrypted, finished", [
+    (["reset", "reset"], False, True), (["reset", "reset"], True, False), (["reset", "failed"], False, False),
+    ([], False, False),
+])
+async def test_an_interrupted_reset_that_had_finished_is_answered_as_finished(client, outcomes, encrypted, finished):
     await cut_off(client, reset().model_dump_json())
     service = client.container_service.redis_service
     gpus = [dict(index=i, uuid=f"GPU-{i}", result=result) for i, result in enumerate(outcomes)]
     await service.set("reset_progress:reset", json.dumps(gpus))
-    client.container_service.handle_container.side_effect = host_shows(True)
+    client.container_service.handle_container.return_value = ResetRunCheck(container_running=True, encrypted=encrypted)
     await client.check_interrupted_resets()
     await checks_done(client)
     [answer] = client.message_queue

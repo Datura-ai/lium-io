@@ -1556,8 +1556,9 @@ class ComputeClient:
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         stopped = progress is not None or (result is not None and result.stopped_by_reset)
         gpus = json.loads(progress) if progress is not None else []
-        # every GPU reset and the pod up again: only the run's answer was cut off
-        finished = bool(gpus and result and result.container_running) and all(gpu["result"] == "reset" for gpu in gpus)
+        # every GPU reset and the pod up again: only the run's answer was cut off. Not known of an encrypted pod's start
+        up = result is not None and result.container_running and not result.encrypted
+        finished = bool(gpus) and up and all(gpu["result"] == "reset" for gpu in gpus)
         answer = PodGpuResetResult(
             miner_hotkey=request.miner_hotkey,
             executor_id=request.executor_id,
