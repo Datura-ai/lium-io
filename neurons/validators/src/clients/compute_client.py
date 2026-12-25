@@ -248,7 +248,7 @@ class ComputeClient:
         self.compute_app_rest_api_uri = compute_app_uri.replace("wss", "https").replace("ws", "http")
         self.miner_drivers = asyncio.Queue()
         # the drivers not yet done, which a rollout's SIGTERM lets finish
-        self.in_flight_drivers: set[asyncio.Task] = set()
+        self.in_flight_drivers: set[asyncio.Future] = set()
         # command_id -> when this process accepted it (kept after it finishes, for the answer's lifetime): during the
         # drain, a command accepted here is answered only by its own run, whether still queued, running or done
         self.accepted_command_ids: dict[str, tuple[int, float]] = {}  # command id -> (runs still going, last end)
@@ -1038,8 +1038,15 @@ class ComputeClient:
             pass
         else:
             # past the lease another connector may lead: the renewal under way decides who runs this command
-            while not self.draining and asyncio.get_running_loop().time() >= self._lease_ends:
-                await asyncio.sleep(0.05)
+            loop = asyncio.get_running_loop()
+            if not self.draining and loop.time() >= self._lease_ends:
+                lead_settled = loop.create_future()
+                self.track_in_flight_driver(lead_settled)  # a drain waits for this command, so the exit never drops it
+                try:
+                    while not self.draining and loop.time() >= self._lease_ends:
+                        await asyncio.sleep(0.05)
+                finally:
+                    lead_settled.set_result(None)  # no await from here to the hand-back's own tracking
             if self.draining and isinstance(job_request, (BackupContainerRequest, RestoreContainerRequest)):
                 # DAH-7696: a storage dispatch (SSH, then the helper start) may outlast what is left of the drain and be
                 # cut halfway; left unstarted, the backend sends it again once the new leader authenticates
@@ -1638,7 +1645,7 @@ class ComputeClient:
         logger.info(_m("Leading the backend connection", extra=extra))
         self._lead_task = asyncio.create_task(self._keep_connector_lead(lock))
 
-    def track_in_flight_driver(self, task: asyncio.Task) -> None:
+    def track_in_flight_driver(self, task: asyncio.Future) -> None:
         self.in_flight_drivers.add(task)
         task.add_done_callback(self.in_flight_drivers.discard)
 
@@ -1747,7 +1754,7 @@ class ComputeClient:
         try:
             await lock.reacquire()
         except redis.exceptions.LockNotOwnedError:
-            # the same token: commands already running prove the lead with it
+            # the same token: this lock's later renewals and its release check it
             if not await lock.acquire(blocking=False, token=lock.local.token):
                 raise
             logger.warning(

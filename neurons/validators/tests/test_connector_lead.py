@@ -404,7 +404,7 @@ async def test_a_command_after_a_lapsed_lease_waits_until_the_lead_is_settled(tm
     client.miner_drivers = asyncio.Queue()
     client.resumed_creates_report = None
     client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace(command_id="cmd-new"))
-    client._hand_back_during_drain = AsyncMock()
+    client._hand_back_during_drain = AsyncMock(side_effect=lambda job_request: codes.append("handed back"))
     client.miner_driver = MagicMock(side_effect=lambda job_request: asyncio.sleep(0))  # a run here
     await client.take_connector_lead()
     await asyncio.sleep(0.1)
@@ -418,7 +418,7 @@ async def test_a_command_after_a_lapsed_lease_waits_until_the_lead_is_settled(tm
         client.miner_driver.assert_not_called()
         await asyncio.wait_for(exited.wait(), 3)
         client._hand_back_during_drain.assert_awaited_once_with(SimpleNamespace(command_id="cmd-new"))
-        assert codes == [compute_client.LEAD_LOST_EXIT_CODE]
+        assert codes == ["handed back", compute_client.LEAD_LOST_EXIT_CODE]  # never lost to the exit
     else:
         client.miner_driver.assert_called_once()
         assert not client.draining and not codes
