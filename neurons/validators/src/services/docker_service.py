@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cache, partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Any, NamedTuple, TypeVar
 from uuid import UUID, uuid4
 
@@ -10703,10 +10704,14 @@ class DockerService:
     ) -> None:
         """Remove what a create made before refusing itself: the local volume it created and
         the external volume with its plugin instance. Best effort; the refusal goes out anyway."""
+        # the refusal waits for this: the host ends each command, so a Docker that hangs does not hold it back
+        bounded = SimpleNamespace(
+            run=lambda command, check=False: _run_with_host_timeout(ssh_client, command, _PARK_COMMAND_TIMEOUT_SECONDS)
+        )
         try:
             if external_volume_name:
                 quoted = shlex.quote(external_volume_name)
-                holders = await ssh_client.run(f"/usr/bin/docker ps -aq --filter volume={quoted}")
+                holders = await bounded.run(f"/usr/bin/docker ps -aq --filter volume={quoted}")
                 if holders.exit_status != 0:
                     raise RuntimeError(f"which containers use the volume is not readable: {(holders.stderr or '').strip()}")
                 # a container that references the volume, running or stopped, keeps it and its plugin
@@ -10714,19 +10719,20 @@ class DockerService:
                     # The plugin goes only once the volume is gone, as in delete_container: a volume still in use
                     # keeps its mount. The rm raises here (so the plugin stays) unless the volume no longer exists.
                     await retry_ssh_command(
-                        ssh_client,
+                        bounded,
                         f"/usr/bin/docker volume rm {quoted} 2>/dev/null"
                         f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1",
                         "drop_refused_create_volumes",
                         max_attempts=1,
                     )
-                    await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
+                    await self.remove_s3fs_volume_plugin(bounded, external_volume_name)
             if local_volume:
-                await remove_finished_helpers_mounting(ssh_client, local_volume)
+                await remove_finished_helpers_mounting(bounded, local_volume)
                 await retry_ssh_command(
-                    ssh_client,
+                    bounded,
                     f"/usr/bin/docker volume rm {shlex.quote(local_volume)} 2>/dev/null || true",
                     "drop_refused_create_volumes",
+                    max_attempts=1,
                 )
         except asyncio.CancelledError:
             raise

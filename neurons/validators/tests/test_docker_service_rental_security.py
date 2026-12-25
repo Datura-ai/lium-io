@@ -87,7 +87,10 @@ class RecordingSSHClient:
         )
 
     async def create_process(self, command, *args, **kwargs):
-        # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
+        # only the bounded host commands open a channel here; other channel users stay unmodelled, as before
+        inner = shlex.split(command)[-1] if command.startswith("timeout -k 5 60 sh -c ") else ""
+        if inner.startswith(("/usr/bin/docker volume rm ", "/usr/bin/docker plugin ", "/usr/bin/docker ps -aq --filter volume=", "ids=$(")):
+            return await create_process_answering_through(self.run)(inner)
         if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
@@ -746,7 +749,7 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     assert "rent another node" in result.msg
     assert docker_service.rental_docker_client_factory.client.run_specs == []
     assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
-    plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
+    assert plugin_spy.await_args.args[1:] == ("celium-volume-safe",)
 
 
 @pytest.mark.asyncio
@@ -813,7 +816,7 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
     assert "mount error" not in result.msg
     assert "Volume could not be mounted" in result.msg
     # the plugin holding the Volume's keys does not outlive the refused create
-    plugin_spy.assert_awaited_once_with(ssh_client, "celium-volume-safe")
+    assert plugin_spy.await_args.args[1:] == ("celium-volume-safe",)
     assert docker_service.rental_docker_client_factory.client.run_specs == []
 
 
@@ -1844,6 +1847,20 @@ async def test_a_volume_a_container_uses_stays_and_only_an_unreadable_list_warns
 
     assert not any("docker volume rm" in c or "docker plugin" in c for c in ssh_client.commands)
     assert ("Failed to remove the volumes of a refused create" in caplog.text) is warned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_status, commands", [(0, 6), (124, 1)])  # 124: the host ended a `docker ps` that hung
+async def test_the_host_ends_every_cleanup_command_of_a_refused_create(docker_service, exit_status, commands):
+    answer = AsyncMock(return_value=SimpleNamespace(stdout="", stderr="", exit_status=exit_status))
+    # no `run`: a command without a limit would fail the test
+    ssh_client = Mock(spec=["create_process"], create_process=AsyncMock(side_effect=create_process_answering_through(answer)))
+
+    await docker_service._remove_host_volumes_of_refused_create(ssh_client, {}, "volume_pod", "celium-volume-safe")
+
+    sent = [call.args[0] for call in ssh_client.create_process.await_args_list]
+    assert len(sent) == commands
+    assert all(command.startswith("timeout -k 5 60 sh -c ") for command in sent)
 
 
 def test_create_request_str_leaves_out_renter_supplied_values():
