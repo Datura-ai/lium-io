@@ -36,8 +36,8 @@ PENDING_PODS_PREFIX = "pending_pods_prefix"
 # the probe's create, cleared only once the container is gone; no TTL and kept across a restart (unlike
 # PENDING_PODS_PREFIX), so the stale sweep can remove a probe container a killed teardown left behind
 RENTAL_PROBE_PODS_PREFIX = "rental_probe_pods:"
-# epoch seconds of the node's latest create (add_pending_pod); outlives VERIFYX_COMMAND_TIMEOUT_SECONDS (600) so a
-# VerifyX cold retry sees a create whose pending-pod marker came and went between two of its reads
+# epoch seconds of the node's latest create (add_pending_pod), so a check sees a create whose pending-pod marker
+# came and went between two of its reads
 CREATE_STARTED_AT_PREFIX = "create_started_at"
 CREATE_STARTED_AT_TTL_SECONDS = 900
 # set on the pending-pod entry of a renter's create (not a filler's, a probe's or a GPU operation's)
@@ -88,6 +88,11 @@ FILLER_IMAGE_REPOSITORY_PREFIX = "filler_image_repository:"
 EDIT_PARKED_CONTAINER_PREFIX = "edit_parked_container:"
 EDIT_PARKED_CONTAINER_TTL_SECONDS = 30 * 60
 EDIT_PARKED_CONTAINER_AFTER_EDIT_SECONDS = 5 * 60
+# executor uuid:pod id -> this validator began a kept-layer recreate of the pod there (DAH-8672). Only with it does a
+# journal found on the node mean that our own recreate stopped the pod. Deleted when that recreate or the
+# node check ends it; else it expires
+KEPT_LAYER_SWAP_PREFIX = "kept_layer_swap:"
+KEPT_LAYER_SWAP_TTL_SECONDS = 7 * 24 * 3600
 # pod id -> set by the rented-pod recovery when it stops a pod or before it renames one back, cleared
 # once the pod is started again (no expiry: it is the only evidence the stop was ours): a stopped
 # pod_<id> it marked is its own to start next cycle, even when the rename's reply and its cleanup
@@ -806,7 +811,9 @@ class RedisService:
             )
             raise
 
-    def executor_create_lock(self, executor_id: str) -> aioredis.lock.Lock:
+    def executor_create_lock(
+        self, executor_id: str, ttl_seconds: float = EXECUTOR_CREATE_LOCK_TIMEOUT
+    ) -> aioredis.lock.Lock:
         """The per-executor create lock (DAH-3436, review); see EXECUTOR_CREATE_LOCK_TIMEOUT.
 
         Not taken here: a renter's create takes it through `executor_create_exclusion`, the rental probe
@@ -815,7 +822,7 @@ class RedisService:
         return aioredis.lock.Lock(
             self.redis,
             _executor_create_lock_key(executor_id),
-            timeout=EXECUTOR_CREATE_LOCK_TIMEOUT,
+            timeout=ttl_seconds,
             blocking_timeout=EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT,
         )
 
@@ -1133,12 +1140,15 @@ class RedisService:
         await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
         await self.redis.expire(key, ttl_seconds)
 
-    async def pending_pod_ports(self, executor_id: str, exclude_pod: str = "") -> set[int]:
+    async def pending_pod_ports(self, executor_id: str) -> set[int]:
+        return {port for port, _ in await self.pending_pod_port_claims(executor_id)}
+
+    async def pending_pod_port_claims(self, executor_id: str) -> list[tuple[int, str]]:
+        """(port, pod id) of every claim that has not expired."""
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         now = time.time()
         await self.redis.zremrangebyscore(key, "-inf", now)
-        members = map(_parse_pending_port_member, await self.redis.zrangebyscore(key, now, "+inf"))
-        return {port for port, pod in members if not (exclude_pod and pod == exclude_pod)}
+        return [_parse_pending_port_member(m) for m in await self.redis.zrangebyscore(key, now, "+inf")]
 
     async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
         """Release ports from a failed create."""
@@ -1347,6 +1357,15 @@ class RedisService:
 
     async def smembers(self, key: str):
         return await self.redis.smembers(key)
+
+    async def smembers_many(self, keys: list[str]) -> list:
+        """Several SMEMBERS in one round trip, in the order of `keys`."""
+        if not keys:
+            return []
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for key in keys:
+                pipe.smembers(key)
+            return await pipe.execute()
 
     async def lpush(self, key: str, element: bytes):
         """Add an element to a list in Redis."""

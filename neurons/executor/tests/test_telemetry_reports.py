@@ -82,35 +82,33 @@ def write_host_key(path):
     return public_key
 
 
-def test_a_host_reports_when_its_key_falls_into_the_percent(monkeypatch, tmp_path):
+def test_the_host_number_comes_from_the_host_key(monkeypatch, tmp_path):
     path = tmp_path / "host.pub"
     monkeypatch.setattr(telemetry_reports.settings, "SSH_HOST_KEY_PATH", str(path))
-    slot = int(key_id(write_host_key(path)), 16) % 100
 
-    monkeypatch.setattr(telemetry_reports, "REPORTING_HOSTS_PERCENT", slot)
-    below = telemetry_reports.is_reporting_host()
-    monkeypatch.setattr(telemetry_reports, "REPORTING_HOSTS_PERCENT", slot + 1)
-    included = telemetry_reports.is_reporting_host()
+    public_key = write_host_key(path)
 
-    assert (below, included) == (False, True)
+    assert telemetry_reports.read_host_number() == int(key_id(public_key), 16)
 
 
-def test_about_a_tenth_of_hosts_report(monkeypatch, tmp_path):
+@pytest.mark.parametrize("now, pause", [(1_800_000_000.0, 12.345), (1_800_000_012.345, 0), (1_800_000_020.0, 22.345)])
+def test_a_host_waits_for_its_own_send_time(now, pause):
+    host_number = 12_345 * 100 + 7
+
+    assert telemetry_reports.seconds_until_host_send_time(host_number, now) == pytest.approx(pause, abs=1e-3)
+
+
+def test_send_times_of_hosts_spread_over_the_interval(monkeypatch, tmp_path):
     path = tmp_path / "host.pub"
     monkeypatch.setattr(telemetry_reports.settings, "SSH_HOST_KEY_PATH", str(path))
-    reporting = 0
+    hosts_per_second = [0] * telemetry_reports.REPORT_INTERVAL_SECONDS
 
-    for _ in range(2000):
+    for _ in range(3000):
         write_host_key(path)
-        reporting += telemetry_reports.is_reporting_host()
+        send_time = telemetry_reports.seconds_until_host_send_time(telemetry_reports.read_host_number(), now=0)
+        hosts_per_second[int(send_time)] += 1
 
-    assert 120 < reporting < 280
-
-
-def test_a_host_outside_the_percent_sends_nothing(monkeypatch):
-    monkeypatch.setattr(telemetry_reports, "is_reporting_host", lambda: False)
-
-    asyncio.run(asyncio.wait_for(telemetry_reports.run_telemetry_reports(), timeout=1))
+    assert 50 < min(hosts_per_second) and max(hosts_per_second) < 160
 
 
 def test_a_host_without_a_readable_key_sends_nothing(monkeypatch, tmp_path):
@@ -134,16 +132,16 @@ def test_loop_backs_off_while_refused_and_survives_errors(monkeypatch):
         if len(pauses) == 6:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(telemetry_reports, "is_reporting_host", lambda: True)
+    monkeypatch.setattr(telemetry_reports, "read_host_number", lambda: 0)
     monkeypatch.setattr(telemetry_reports, "send_report", fake_send)
-    monkeypatch.setattr(telemetry_reports.random, "uniform", lambda low, high: high)
+    monkeypatch.setattr(telemetry_reports, "seconds_until_host_send_time", lambda host_number, now: 7)
     monkeypatch.setattr(telemetry_reports.asyncio, "sleep", fake_sleep)
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(telemetry_reports.run_telemetry_reports())
 
-    # the first pause spreads the fleet; an error is not an answer and keeps the last back-off
-    assert pauses == [30, 30, 60, 120, 120, 30]
+    # every pause ends at the host's send time; an error is not an answer and keeps the last back-off
+    assert pauses == [7, 7, 37, 97, 97, 7]
 
 
 @pytest.mark.parametrize("name, value", [("TELEMETRY_REPORTS_ENABLED", False), ("COMPUTE_REST_API_URL", "")])

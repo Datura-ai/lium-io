@@ -23,6 +23,7 @@ class ScoringPolicy(BaseModel, frozen=True):
     driver: DriverPolicy
     executor_image_ref: str
     min_free_disk_gb: int
+    enforce_min_kernel: bool = False  # a cycle saved before this rule replays without it
 
     @classmethod
     def current(cls) -> "ScoringPolicy":
@@ -49,4 +50,5 @@ class ScoringPolicy(BaseModel, frozen=True):
             driver=DriverPolicy.current(),
             executor_image_ref=settings.EXECUTOR_IMAGE_REF,
             min_free_disk_gb=settings.MIN_FREE_DISK_GB,
+            enforce_min_kernel=settings.OLD_KERNEL_IDLE_PAY_GATE_ENABLED,
         )

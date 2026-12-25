@@ -84,6 +84,7 @@ from .checks import (
     PostRentalGpuRecheckCheck,
     ProviderMaintenanceCheck,
     ProviderSideLoadCheck,
+    ReclaimableSecureCheck,
     RegistryPullCheck,
     RentalEgressGuardCheck,
     RentalNetworkCheck,
@@ -115,7 +116,6 @@ from .checks import (
     TdxHostCheck,
     TenantEnforcementCheck,
     VerifyXCheck,
-    VerifyXColdRetryCheck,
 )
 from .pipeline import (
     Check,
@@ -470,6 +470,8 @@ class PipelineFactory:
                 RentalNetworkCheck(),
                 # a host with IPv4 forwarding off gives every pod a network that reaches nothing; same place
                 HostIpForwardCheck(),
+                # fatal, so after the stale container cleanup too, and before the rented short-circuit
+                ReclaimableSecureCheck(),
                 PortConnectivityCheck(),
                 PortCountCheck(),
                 # Before the rented short-circuit; it leaves a rented node alone itself (no pull beside a
@@ -543,8 +545,6 @@ class PipelineFactory:
                 RentalProbeCheck(),
                 # DAH-5320: the idle node's disk write with fsync, shadow only; last so it never takes the checks' time.
                 IdleDiskWriteCheck(),
-                # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
-                VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
                 *_liumd_checks("shadow"),
                 ScoreCheck(),
@@ -657,6 +657,7 @@ class PipelineFactory:
                 HostPidMaxCheck(),
                 RentalNetworkCheck(),
                 HostIpForwardCheck(),
+                ReclaimableSecureCheck(),
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
@@ -716,8 +717,6 @@ class PipelineFactory:
                 RentalProbeCheck(),
                 # DAH-5320: the idle node's disk write with fsync, shadow only; last so it never takes the checks' time.
                 IdleDiskWriteCheck(),
-                # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
-                VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
                 *_liumd_checks("shadow"),
                 ScoreCheck(),
@@ -778,6 +777,7 @@ class PipelineFactory:
                 GpuVramPrecheck(),
                 GraceHostArchCheck(),
                 SpecFloorCheck(),
+                ReclaimableSecureCheck(),
                 # DAH-2928: pure-data report on specs.disk_health, same place as in build_checks.
                 DiskHealthCheck(),
                 # one NVML read, no CUDA: safe in dry run, and a broken card is not rented out

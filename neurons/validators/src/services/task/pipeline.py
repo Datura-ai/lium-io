@@ -310,8 +310,6 @@ class ContextState:
     # and VerifyX checks consume a result when present and run over SSH otherwise.
     liumd_matmul: ValidationResult | None = None
     liumd_verifyx: VerifyXResponse | None = None
-    # DAH-5462: VerifyX's cold first sample, re-measured by VerifyXColdRetryCheck just before scoring
-    verifyx_cold_retry: Any = None
 
 
 class CheckResult(BaseModel):
@@ -1146,7 +1144,7 @@ class Pipeline:
                 )
                 last_of_run = index == last_index and position == len(ran_checks) - 1
                 if failed or res.halt or last_of_run:
-                    # the failed event's own check: a composite check (the cold retry's disk judgement) fails
+                    # the failed event's own check: a composite check (the rental probe's deferred proofs) fails
                     # with another check's event, and the provider timeline names the step from this
                     res.event.what_we_saw.update(
                         summarize_steps(

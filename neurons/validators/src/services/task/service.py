@@ -245,6 +245,9 @@ async def finish_pipeline_result(
         event.reason_code in (NodeAccountMessages.MATCH.reason, NodeAccountMessages.SKIPPED.reason)
         for event in events
     )
+    result.node_account_mismatched = any(
+        event.reason_code == NodeAccountMessages.MISMATCH.reason for event in events
+    )
     await settle_availability_errors(result, ok, events, last_context, checks, executor_info.uuid)
     last_event = events[-1]
     success = False if not ok else last_context.success

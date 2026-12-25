@@ -218,3 +218,17 @@ async def test_the_connectors_redial_to_a_hanging_endpoint_does_not_stall_the_ev
     _, stall = await _longest_loop_stall(warm_up_until_dialled())
 
     assert stall < CALL_SECONDS / 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_update, due", [(640, True), (641, False), (ConnectionError("chain read failed"), False)])
+async def test_weights_are_due_a_tempo_after_the_last_ones_and_never_on_a_failed_read(monkeypatch, last_update, due):
+    client = _validator_client(monkeypatch, _SlowChain([], call_seconds=0), [])
+    client.get_current_block = MagicMock(return_value=1000)
+    client.get_weights_rate_limit = MagicMock(return_value=100)
+    client.get_my_uid = MagicMock(return_value=0)
+    node = MagicMock()
+    node.query.side_effect = [last_update if isinstance(last_update, Exception) else SimpleNamespace(value=[last_update])]
+    client.get_node = MagicMock(return_value=node)
+
+    assert await client.should_set_weights() is due

@@ -106,7 +106,8 @@ async def test_pinned_key_keeps_the_account_verdict(rented, accepted, monkeypatc
 
     assert result.ssh_host_key_verified
     assert result.node_account_passed is accepted
-    assert "node_account_passed" not in result.model_dump()
+    assert result.node_account_mismatched is not accepted
+    assert not {"node_account_passed", "node_account_mismatched"} & result.model_dump().keys()
 
 
 @pytest.mark.asyncio

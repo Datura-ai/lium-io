@@ -534,7 +534,7 @@ def test_check_asks_for_the_disk_limit_where_rentals_get_none(tmp_path, seed):
     )
     assert rc == 1 and fix == 1
     assert "FIX  Docker here cannot limit a container's disk" in out
-    assert "sudo lium gpu-splitting setup --device" in out
+    assert 'sudo "$HOME/.local/bin/lium" gpu-splitting setup --device' in out
     assert not [call for call in _docker_calls(tmp_path) if call.startswith(("volume ", "plugin "))]
 
 
@@ -743,6 +743,25 @@ def test_install_mode_keeps_a_default_job_that_was_already_stopped(tmp_path):
     calls = (tmp_path / "root/.stub-docker/calls").read_text().splitlines()
     assert "stop filler_abc" in calls
     assert not [c for c in calls if c.startswith("rm")]
+
+
+def test_install_keeps_a_held_toolkit_and_goes_on(tmp_path):
+    # the docs tell providers to `apt-mark hold` nvidia-*; apt then refuses to upgrade the toolkit
+    stubs = _bin_dir(tmp_path, with_jq=False)
+    (stubs / "mktemp").symlink_to(shutil.which("mktemp"))
+    apt_get = stubs / "apt-get"
+    apt_get.write_text(
+        '#!/bin/bash\n[ "$1" = update ] || [[ " $* " = *" --no-upgrade "* ]] && exit 0\n'
+        'echo "E: Held packages were changed and -y was used without --allow-change-held-packages."\nexit 100\n'
+    )
+    apt_get.chmod(0o755)
+    proc = run_script(
+        tmp_path,
+        env={"STUB_SYSBOX_VERSION": "0.6.6", "APT_ROOT": str(tmp_path / "root")},
+        files={"etc/apt/sources.list.d/nvidia.list": "deb https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /\n"},
+    )
+    assert "Kept the installed versions of these packages." in proc.stdout, proc.stdout + proc.stderr
+    assert "Downloading sysbox" in proc.stdout
 
 
 def test_install_mode_loads_the_iptables_modules_itself(tmp_path):

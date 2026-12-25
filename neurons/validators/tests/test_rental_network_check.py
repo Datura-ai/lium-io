@@ -273,6 +273,23 @@ async def test_a_hanging_inspect_whose_close_is_not_confirmed_ends_the_run(monke
     process.close.assert_called_once()
 
 
+@pytest.mark.parametrize("rented", [False, True])
+@pytest.mark.asyncio
+async def test_a_held_refusal_on_a_dropped_session_is_read_again_on_a_new_one(rented):
+    services = build_services()
+    await RentalNetworkCheck().run(_ctx(_inspect(REFUSED[0]), services=services))
+    dropped, fresh = _ssh(1, "", ""), _inspect(ACCEPTED[0])
+    dropped.is_closed, fresh.is_closed = Mock(return_value=True), Mock(return_value=False)
+    reconnect = AsyncMock(return_value=fresh)
+
+    ok, events, _ = await Pipeline([RentalNetworkCheck()], LoggerSink(_Log()), reconnect=reconnect).run(
+        _ctx(dropped, rented=rented, services=services)
+    )
+
+    assert reconnect.await_count == 1
+    assert ok and events[-1].reason_code == "RENTAL_NETWORK_OK"
+
+
 @pytest.mark.asyncio
 async def test_an_older_clean_read_does_not_delete_a_newer_refusal():
     """Follow-up of lio#2529: cycle A read an isolated bridge and paused; the network was replaced with an ICC-on
