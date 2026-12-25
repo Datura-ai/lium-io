@@ -699,11 +699,11 @@ def test_counting_and_copying_share_one_deadline(tmp_path, monkeypatch, export_f
     limits = [int(n) for n in (tmp_path / "limits").read_text().split()] if (tmp_path / "limits").exists() else []
     if export_factor:
         # the count used 1.5 of the 2 seconds: the copy gets at most what is left, or does not start
-        assert limits[0] == 2 and all(n <= 1 for n in limits[1:]) and rc in (0, 98)
+        assert limits[0] in (1, 2) and all(n <= 1 for n in limits[1:]) and rc in (0, 98)
     else:
         # the shared deadline is whole seconds (`date +%s`): a second boundary between the two calls leaves 1 s
-        # instead of 2, and both passes still get that same budget
-        assert limits and limits == [limits[0], limits[0]] and 1 <= limits[0] <= 2 and rc == 0
+        # instead of 2, both passes still get that same budget, and the 1.5 s export then ends at the limit
+        assert limits in ([1, 1], [2, 2]) and rc == (0 if limits[0] == 2 else 98)
     assert "rm -fv cid1" in _calls(tmp_path)
 
 
