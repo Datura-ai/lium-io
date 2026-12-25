@@ -29,7 +29,7 @@ MARK="$HOST/run/lium-dirty-limit"
 MB=1000000
 # Release in steps: each host is in one of 8 groups by its machine id; groups 0..ALLOWED_GROUP get the limit
 # (the same sha256 split as the validator's Sysbox upgrade). -1 = no host, 7 = each host.
-ALLOWED_GROUP=3
+ALLOWED_GROUP=${DIRTY_LIMIT_ALLOWED_GROUP:-7}   # the variable is test-only
 # 1 = only kernel 6.16+, where the limit removes the Docker wait in full; 2 = the older kernels too.
 RELEASE_STEP=${DIRTY_LIMIT_RELEASE_STEP:-1}
 
