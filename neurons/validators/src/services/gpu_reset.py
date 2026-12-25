@@ -946,8 +946,6 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
 
 # the receipt's stop: dockerd's answer was lost, so it may have stopped the container, still be stopping it, or neither
 _STOP_UNANSWERED_EXIT = 3
-# the same, without proof that dockerd ever read the request: only curl's 52 (closed after reading it) gives that
-_STOP_UNPROVEN_EXIT = 4
 
 
 @dataclass(frozen=True)
@@ -1121,8 +1119,10 @@ async def reset_pod_gpus(
         command = f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}"
         if stop_receipt:
             command = (
+                # curl's 7 (no connection), 56 (closed with the request unread) and 127 (no curl) prove that dockerd
+                # never took the stop: not attempted. After any other failure dockerd may have it
                 f"(code=$({stop_receipt.stop_request(container_name)}) || "
-                f"{{ [ $? = 52 ] && exit {_STOP_UNANSWERED_EXIT}; exit {_STOP_UNPROVEN_EXIT}; }}; "
+                f"case $? in 7|56|127) exit 125;; *) exit {_STOP_UNANSWERED_EXIT};; esac; "
                 '[ "$code" = 204 ])'
             )
             command = stop_receipt.stop(command)
@@ -1135,11 +1135,9 @@ async def reset_pod_gpus(
         if stop_receipt and stopped.exit_code == 125:
             preparation_failed = True
             report.stopped_during_reset = bool(report.stopped_during_reset)
-            raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not prepare stop receipt")
+            raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not send the stop")
         stop_taken = stop_receipt is not None and stopped.exit_code == _STOP_UNANSWERED_EXIT
-        stop_unanswered = stop_taken or stopped.exit_code < 0 or (
-            stop_receipt is not None and stopped.exit_code == _STOP_UNPROVEN_EXIT
-        )
+        stop_unanswered = stop_taken or stopped.exit_code < 0
         if not stop_unanswered:  # docker ran the stop, even one that then failed
             report.stopped_during_reset = True
         receipt_failed = stop_receipt is not None and stopped.exit_code == 126
@@ -1290,7 +1288,8 @@ async def reset_pod_gpus(
                     if stop_failed or attempt:
                         exit_seen |= await _wait_exited(connect or (lambda: contextlib.nullcontext(runner)), container_name)
                     if exit_seen and stop_taken and not report.pod_stopped:
-                        # dockerd took this command's stop: the exit is its result. Any other needs the receipt below
+                        # nothing shows that dockerd did not take this stop: the exit is its result. A lost session needs the
+                        # receipt below, which its command still writes
                         report.pod_stopped = report.stopped_during_reset = True
                         if save_progress:
                             try:
