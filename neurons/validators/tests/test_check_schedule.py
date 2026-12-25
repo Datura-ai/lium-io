@@ -734,3 +734,17 @@ async def test_verified_ports_are_not_saved_when_sysbox_is_unavailable() -> None
 
     assert port_check.passed
     assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_verified_ports_are_not_saved_when_the_probe_measured_sysbox_broken() -> None:
+    # the connectivity service keeps a rented node's known sysbox_runtime over the probe's own measurement
+    store = SnapshotStore()
+    ctx = port_context()
+    ctx.services.connectivity.sysbox_measured = False
+
+    port_check = await CheckRunner(store).run(PortConnectivityCheck(), ctx)
+
+    assert port_check.passed
+    assert port_check.updates["state"].sysbox_runtime
+    assert not store.snapshots

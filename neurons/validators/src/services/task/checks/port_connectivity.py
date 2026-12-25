@@ -538,7 +538,10 @@ class PortConnectivityCheck:
                 "state": updated_state,
             },
             measurement=(
-                None if short_of_ports else PortsMeasurement.of_clean_pass(updated_state, held_pairs)
+                None
+                # a rented node keeps its known Sysbox value even when the probe measured Sysbox broken
+                if short_of_ports or result.sysbox_measured is False
+                else PortsMeasurement.of_clean_pass(updated_state, held_pairs)
             ),
         )
 
