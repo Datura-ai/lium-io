@@ -1,0 +1,343 @@
+"""DAH-8886: an express recheck and the wave meet on one node; real MinerService, ExpressLane and publisher,
+only the node's check itself is held open and answered by the test."""
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from core.miner_wave import MinerWave, WaveResults
+from payload_models.payloads import MinerJobRequestPayload
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from services.miner_service import MinerService
+from services.node_check_locks import CheckOwner, NodeOfMiner
+from services.redis_service import MACHINE_SPEC_CHANNEL
+from services.task.availability import RunningOutageTally
+from services.task.checks import rental_probe
+from services.task.models import JobResult
+from services.task.service import HeldReset, TaskService
+from test_express_lane import _cycle_inputs, _Harness, _job_result, _Neuron, _portal_executor, _rented_executor
+
+pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]
+
+EARLIER_BATCH = "2026-12-24 11:00:00"
+WAVE_BATCH = "2026-12-24 15:00:00"
+NOTHING_RENTED = RentedExecutorsResponse(executors={})
+
+
+@dataclass
+class _RunningCheck:
+    executor_id: str
+    job_batch_id: str
+    first_pass: bool
+    deadline_monotonic: float | None
+    result: asyncio.Future[JobResult]
+
+    def finish(self, *, passed: bool, failure_reason_code: str | None = None) -> None:
+        job_result = _job_result(self.executor_id, score=1.0 if passed else 0.0, job_batch_id=self.job_batch_id)
+        job_result.failure_reason_code = failure_reason_code
+        job_result.availability_errors = [] if passed else [{"reason_code": "EXECUTOR_UNREACHABLE"}]
+        self.result.set_result(job_result)
+
+
+@pytest.fixture
+def miner_task_result():
+    return _job_result
+
+
+class _Stand:
+    def __init__(self, service: MinerService, monkeypatch: pytest.MonkeyPatch, *nodes: str) -> None:
+        self.service = service
+        self.checks: list[_RunningCheck] = []
+        service.miner_returns(*nodes)
+        service.spec_publisher.redis_service.publish = AsyncMock(return_value=1)
+        service.task_service.create_task = self._create_task
+        service.task_service.held_resets = {}
+        service.task_service.drop_held_resets_of_node = lambda *args: TaskService.drop_held_resets_of_node(
+            service.task_service, *args
+        )
+        request_job_to_miner = service.request_job_to_miner
+        self.harness = _Harness(
+            monkeypatch,
+            {"miner-a": [_portal_executor(node, registered_seconds_ago=7 * 86400) for node in nodes]},
+            [_Neuron("miner-a")],
+            miner_service=service,
+        )
+        service.request_job_to_miner = request_job_to_miner
+        self.harness.inputs = _cycle_inputs(job_batch_id=EARLIER_BATCH)
+        self.wave_job: asyncio.Task | None = None
+
+    async def _create_task(self, miner_info, executor_info, first_pass=False, deadline_monotonic=None, **_) -> JobResult:
+        check = _RunningCheck(
+            executor_info.uuid,
+            miner_info.job_batch_id,
+            first_pass,
+            deadline_monotonic,
+            asyncio.get_running_loop().create_future(),
+        )
+        self.checks.append(check)
+        return await check.result
+
+    async def request_recheck(self, node: str) -> int:
+        await self.harness.redis_service.mark_executors_validated([node])
+        await self.harness.redis_service.request_executor_recheck(node)
+        return await self.harness.lane.tick()
+
+    async def settle_express(self) -> None:
+        await asyncio.gather(*self.harness.lane._tasks)
+
+    def start_wave(self, rented: RentedExecutorsResponse = NOTHING_RENTED) -> None:
+        self.service.wave_results.open(WAVE_BATCH, rented)
+        self.service.outage_tally = RunningOutageTally(WAVE_BATCH)
+        self.wave_job = asyncio.create_task(
+            self.service.request_job_to_miner(
+                payload=MinerJobRequestPayload(
+                    job_batch_id=WAVE_BATCH,
+                    miner_hotkey="miner-a",
+                    miner_coldkey="miner-coldkey",
+                    miner_address="192.0.2.10",
+                    miner_port=8091,
+                ),
+                encrypted_files=self.harness.inputs.encrypted_files,
+                rented_data=rented,
+                default_docker_image_digests={},
+            )
+        )
+
+    async def end_wave(self) -> WaveResults:
+        start = SimpleNamespace(
+            inputs=SimpleNamespace(job_batch_id=WAVE_BATCH), miners=[SimpleNamespace(hotkey="miner-a", coldkey="c")]
+        )
+        return await MinerWave(self.service, {}).collect_results({self.wave_job: "miner-a"}, start)
+
+    async def until(self, is_true: Callable[[], bool]) -> None:
+        async with asyncio.timeout(5):
+            while not is_true():
+                await asyncio.sleep(0)
+
+    async def until_checks_started(self, count: int) -> None:
+        await self.until(lambda: len(self.checks) == count)
+
+    async def let_the_wave_reach_the_lock(self) -> None:
+        listings = self.service.wave_results._listings
+        await self.until(lambda: bool(listings))
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    def published(self) -> list[tuple[str, float]]:
+        return [
+            (call.args[1]["job_batch_id"], call.args[1]["score"])
+            for call in self.service.spec_publisher.redis_service.publish.await_args_list
+            if call.args[0] == MACHINE_SPEC_CHANNEL
+        ]
+
+
+@pytest.fixture
+def stand(rest_miner_service: MinerService, monkeypatch: pytest.MonkeyPatch) -> Callable[..., _Stand]:
+    return lambda *nodes: _Stand(rest_miner_service, monkeypatch, *nodes)
+
+
+@pytest.mark.asyncio
+async def test_a_recheck_that_ended_between_two_waves_is_published_and_the_next_wave_checks_afresh(stand) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    assert await recheck.request_recheck(node) == 1
+    await recheck.until_checks_started(1)
+    recheck.checks[0].finish(passed=True)
+    await recheck.settle_express()
+    assert recheck.published() == [(EARLIER_BATCH, 1.0)]
+
+    recheck.start_wave()
+    await recheck.until_checks_started(2)
+    recheck.checks[1].finish(passed=False)
+    wave = await recheck.end_wave()
+
+    assert [row.score for row in wave.results_by_hotkey["miner-a"]] == [0.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passed", [True, False])
+async def test_a_recheck_that_crosses_the_wave_start_is_the_waves_check_of_the_node(stand, passed: bool) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    published_availability = recheck.service.spec_publisher.cycle_published_availability
+    published_availability["miner-a", node] = []
+    await recheck.request_recheck(node)
+    await recheck.until_checks_started(1)
+
+    recheck.start_wave()
+    await recheck.let_the_wave_reach_the_lock()
+    recheck.checks[0].finish(passed=passed)
+    await recheck.settle_express()
+    wave = await recheck.end_wave()
+
+    assert len(recheck.checks) == 1
+    [row] = wave.results_by_hotkey["miner-a"]
+    assert (row.job_batch_id, row.is_successful) == (WAVE_BATCH, passed)
+    assert recheck.published() == [(WAVE_BATCH, 1.0 if passed else 0.0)]
+    # a failure is an early report of the cycle, which its outage check can still undo
+    published_early = set() if passed else {NodeOfMiner.of("miner-a", node)}
+    assert recheck.service.outage_tally.published_early == published_early
+    assert published_availability["miner-a", node] == []  # the list from before the cycle, for that undo
+
+
+@pytest.mark.asyncio
+async def test_a_recheck_right_after_the_waves_failure_replaces_it_while_the_miners_other_node_is_checked(stand) -> None:
+    node, slow_node = str(uuid4()), str(uuid4())
+    node_of_miner = NodeOfMiner.of("miner-a", node)
+    recheck = stand(node, slow_node)
+    recheck.start_wave()
+    await recheck.until_checks_started(2)
+    checks = {check.executor_id: check for check in recheck.checks}
+    checks[node].finish(passed=False)
+    await recheck.until(lambda: not recheck.service.node_locks.is_held(node))
+    recheck.service.outage_tally.published_early.add(node_of_miner)
+    held_of_slow_node = HeldReset(slow_node, {"miner_hotkey": "miner-a"})
+    recheck.service.task_service.held_resets[WAVE_BATCH] = [
+        HeldReset(node, {"miner_hotkey": "miner-a"}),
+        held_of_slow_node,
+    ]
+
+    assert await recheck.request_recheck(node) == 1
+    await recheck.until_checks_started(3)
+    recheck.checks[2].finish(passed=True)
+    await recheck.settle_express()
+    checks[slow_node].finish(passed=True)
+    wave = await recheck.end_wave()
+
+    assert recheck.checks[2].first_pass is False
+    assert recheck.published() == [(WAVE_BATCH, 1.0)]
+    assert {row.executor_info.uuid: row.score for row in wave.results_by_hotkey["miner-a"]} == {node: 1.0, slow_node: 1.0}
+    assert recheck.service.task_service.held_resets[WAVE_BATCH] == [held_of_slow_node]
+    assert recheck.service.outage_tally.published_early == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["rented", "no-verdict"])
+async def test_the_wave_checks_a_node_itself_after_a_recheck_that_cannot_count_for_it(stand, why: str) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    await recheck.request_recheck(node)
+    await recheck.until_checks_started(1)
+    rented = RentedExecutorsResponse(executors={node: _rented_executor()}) if why == "rented" else NOTHING_RENTED
+    recheck.start_wave(rented)
+    await recheck.let_the_wave_reach_the_lock()
+
+    recheck_ended_at = datetime.now(UTC)
+    if why == "rented":
+        recheck.checks[0].finish(passed=True)
+    else:
+        recheck.checks[0].finish(passed=False, failure_reason_code="GPU_POWER_TIER_STATE_UNKNOWN")
+    await recheck.settle_express()
+    await recheck.until_checks_started(2)
+    recheck.checks[1].finish(passed=True)
+    wave = await recheck.end_wave()
+
+    assert recheck.checks[1].deadline_monotonic is not None  # what is left of the node's time after the wait
+    assert recheck.published() == []  # the cycle publishes the wave's own row
+    [row] = wave.results_by_hotkey["miner-a"]
+    assert row.job_batch_id == WAVE_BATCH
+    assert row.check_started_at >= recheck_ended_at  # the wait for the lock is not part of the check
+
+
+@pytest.mark.asyncio
+async def test_a_recheck_that_ends_after_the_wave_was_collected_is_only_published(stand, monkeypatch) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    await recheck.request_recheck(node)
+    await recheck.until_checks_started(1)
+    recheck.start_wave()
+    await recheck.let_the_wave_reach_the_lock()
+    monkeypatch.setattr(recheck.harness.settings, "JOB_TIME_OUT", 50.05)  # the wave stops waiting 50 s before it
+    wave = await recheck.end_wave()
+
+    recheck.checks[0].finish(passed=True)
+    await recheck.settle_express()
+
+    assert wave.results_by_hotkey == {}
+    assert recheck.published() == [(EARLIER_BATCH, 1.0)]
+
+
+@pytest.mark.asyncio
+async def test_a_rented_node_is_not_rechecked_beside_an_open_wave(stand) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    recheck.service.wave_results.open(WAVE_BATCH, RentedExecutorsResponse(executors={node: _rented_executor()}))
+
+    assert await recheck.request_recheck(node) == 0
+    recheck.service.wave_results.close()
+    assert await recheck.harness.lane.tick() == 0  # the cycle has not recorded its nodes yet
+    recheck.service.wave_results.note_cycle_recorded()
+
+    assert await recheck.harness.lane.tick() == 1
+    await recheck.until_checks_started(1)
+    recheck.checks[0].finish(passed=True)
+    await recheck.settle_express()
+
+
+@pytest.mark.asyncio
+async def test_a_new_node_the_wave_checked_gets_no_first_pass_before_the_cycle_records_it(stand) -> None:
+    new_node, validated_node = str(uuid4()), str(uuid4())
+    recheck = stand(new_node)
+    await recheck.harness.redis_service.mark_executors_validated([validated_node])
+    recheck.start_wave()
+    await recheck.until_checks_started(1)
+    recheck.checks[0].finish(passed=False)
+    await recheck.end_wave()
+    recheck.harness.portal_api.get_all_executors.return_value = {"miner-a": [_portal_executor(new_node)]}
+
+    assert await recheck.harness.lane.tick() == 0
+
+    recheck.service.wave_results.note_cycle_recorded()
+    assert await recheck.harness.lane.tick() == 1
+    await recheck.until_checks_started(2)
+    recheck.checks[1].finish(passed=True)
+    await recheck.settle_express()
+    assert recheck.checks[1].first_pass is True
+
+
+@pytest.mark.asyncio
+async def test_a_node_stays_locked_until_its_probe_container_is_removed_and_other_nodes_do_not_wait(
+    stand, monkeypatch
+) -> None:
+    node, other_node = str(uuid4()), str(uuid4())
+    recheck = stand(node, other_node)
+    is_removed = asyncio.Event()
+    lease = recheck.service.node_locks.take(NodeOfMiner.of("miner-a", node), CheckOwner.WAVE)
+    teardown = asyncio.create_task(is_removed.wait(), name=rental_probe._teardown_task_name(lease.node))
+    monkeypatch.setattr(rental_probe, "_TEARDOWNS_AFTER_VERDICT", {teardown})
+
+    recheck.service.release_node_check(lease)
+    recheck.start_wave()
+    await recheck.until_checks_started(1)
+
+    assert recheck.checks[0].executor_id == other_node
+    assert recheck.service.node_locks.is_held(node)
+    is_removed.set()
+    await recheck.until_checks_started(2)
+    assert recheck.checks[1].executor_id == node
+    for check in recheck.checks:
+        check.finish(passed=True)
+    assert len((await recheck.end_wave()).results_by_hotkey["miner-a"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_node_whose_lock_is_never_freed_costs_the_wave_only_that_node(stand, monkeypatch) -> None:
+    node, other_node = str(uuid4()), str(uuid4())
+    recheck = stand(node, other_node)
+    recheck.service.node_locks.take(NodeOfMiner.of("miner-a", node), CheckOwner.EXPRESS)
+    monkeypatch.setattr(recheck.harness.settings, "JOB_TIME_OUT", 120.2)
+    started = time.monotonic()
+
+    recheck.start_wave()
+    await recheck.until_checks_started(1)
+    recheck.checks[0].finish(passed=True)
+    wave = await recheck.end_wave()
+
+    assert [row.executor_info.uuid for row in wave.results_by_hotkey["miner-a"] if row.is_successful] == [other_node]
+    assert time.monotonic() - started < 5

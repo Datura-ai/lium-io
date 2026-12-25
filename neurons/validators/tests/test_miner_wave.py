@@ -1,15 +1,25 @@
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import sentinel
 
 import pytest
 
 from core.config import settings
 from core.miner_wave import MinerWave
+from services.wave_node_results import WaveNodeResults
+
+
+def _miner_wave() -> MinerWave:
+    return MinerWave(SimpleNamespace(wave_results=WaveNodeResults({})), {})
+
+
+def _wave_start() -> SimpleNamespace:
+    return SimpleNamespace(inputs=SimpleNamespace(job_batch_id="batch"), miners=[])
 
 
 @pytest.mark.asyncio
 async def test_empty_wave_returns_without_waiting_for_jobs():
-    wave = await MinerWave(sentinel.miner_service, {}).collect_results({}, "batch")
+    wave = await _miner_wave().collect_results({}, _wave_start())
 
     assert wave.results_by_hotkey == {}
     assert wave.coldkeys == {}
@@ -29,7 +39,7 @@ async def test_wave_keeps_completed_answers_when_other_miners_fail_or_time_out(m
     pending = loop.create_future()
     jobs = {answered: "ready", missing: "missing", failed: "failed", pending: "slow"}
 
-    wave = await MinerWave(sentinel.miner_service, {}).collect_results(jobs, "batch")
+    wave = await _miner_wave().collect_results(jobs, _wave_start())
 
     assert wave.results_by_hotkey == {"ready": [sentinel.executor]}
     assert wave.coldkeys == {"ready": "owner"}

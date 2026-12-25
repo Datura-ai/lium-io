@@ -13,11 +13,13 @@ from core.miner_wave import MinerWave
 from core.wave_rollout import WaveRollout
 from services.machine_spec_publisher import MachineSpecPublisher
 from services.miner_service import MinerService
+from services.node_check_locks import NodeOfMiner
 from services.task.availability import (
     RunningOutageTally,
     silence_availability_errors_on_our_own_outage,
 )
 from services.task.models import JobResult, ValidationEvent
+from services.wave_node_results import WaveNodeResults
 
 BATCH = "2026-11-03 13:20:00"
 SSH = {"reason_code": "EXECUTOR_SSH_UNREACHABLE", "reach_source": "validator"}
@@ -90,7 +92,7 @@ async def test_only_an_unrented_validator_reading_that_failed_is_published_early
         assert args == ([candidate], "miner-hotkey", "miner-coldkey")
         assert kwargs == {"is_whole_miner_batch": False, "published_early": True}
         assert candidate.scored_at is None
-        assert service.outage_tally.published_early == {candidate.executor_info.uuid}
+        assert service.outage_tally.published_early == {NodeOfMiner.of("miner-hotkey", candidate.executor_info.uuid)}
     else:
         service.spec_publisher.publish_machine_specs.assert_not_awaited()
 
@@ -135,7 +137,7 @@ def test_the_cycle_end_silencer_gives_nodes_published_early_their_state_from_bef
     as does every node not published early: the backend leaves their stored errors alone."""
     tally = RunningOutageTally(BATCH)
     listed, hidden, gpu, unknown = _result([SSH]), _result([SSH]), _result([SSH, GPU_LOST]), _result([SSH])
-    tally.published_early = {r.executor_info.uuid for r in (listed, hidden, gpu, unknown)}
+    tally.published_early = {NodeOfMiner.of("miner-hotkey", r.executor_info.uuid) for r in (listed, hidden, gpu, unknown)}
     before = {
         str(listed.executor_info.uuid).lower(): [],
         str(hidden.executor_info.uuid).lower(): [BY_MINER],
@@ -145,7 +147,7 @@ def test_the_cycle_end_silencer_gives_nodes_published_early_their_state_from_bef
     cycle = [listed, hidden, gpu, unknown, *later]
 
     assert silence_availability_errors_on_our_own_outage(cycle) == 10
-    tally.restore_published_early(cycle, before)
+    tally.restore_published_early(cycle, before, "miner-hotkey")
 
     assert listed.availability_errors == []
     assert hidden.availability_errors == [BY_MINER]
@@ -407,6 +409,7 @@ async def test_the_early_publish_runs_off_the_miner_jobs_path():
         request_job_to_miner=AsyncMock(return_value=job),
         publish_new_executors_at_pass=AsyncMock(),
         publish_unreachable_early=publish,
+        wave_results=WaveNodeResults({}),
     )
 
     wave = MinerWave(miner_service, {})
@@ -414,7 +417,7 @@ async def test_the_early_publish_runs_off_the_miner_jobs_path():
     assert await asyncio.wait_for(wave.request_wave_job(payload="p"), timeout=1) is job
     miner_service.request_job_to_miner.assert_awaited_once_with(payload="p", hold_rollout_resets=True)
     [running] = wave.early_publishes
-    await wave.collect_results({}, BATCH)
+    await wave.collect_results({}, SimpleNamespace(inputs=SimpleNamespace(job_batch_id=BATCH), miners=[]))
     assert running.cancelled() and not wave.early_publishes
 
 
@@ -425,6 +428,6 @@ def test_dah8541_a_list_holding_only_a_hold_taken_once_free_is_not_published_ear
     tally = RunningOutageTally(BATCH)
     deferred, failing = _result([marked]), _result([SSH])
 
-    published = tally.add([deferred, failing] + [_result([], passed=True) for _ in range(8)])
+    published = tally.add([deferred, failing] + [_result([], passed=True) for _ in range(8)], "miner-hotkey")
 
     assert published == [failing]

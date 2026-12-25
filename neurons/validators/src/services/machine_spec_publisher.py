@@ -1,9 +1,12 @@
+import asyncio
 import logging
 import time
+from weakref import WeakValueDictionary
 
 from core.config import settings
 from core.log_message import StructuredLogger
 from protocol.vc_protocol.validator_requests import bound_pod_states, chunk_pod_states
+from services.node_check_locks import NodeOfMiner
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.task.availability import (
     AvailabilityErrorCode,
@@ -122,6 +125,11 @@ class MachineSpecPublisher:
         # DAH-5635: (miner hotkey, executor uuid) -> the availability errors this process's last cycle publish sent for
         # it; two miners can report one uuid, and the backend tells their nodes apart by hotkey (review 4491025362)
         self.cycle_published_availability: dict[tuple[str, str], list[dict]] = {}
+        # DAH-8886: JobResult.run_id of the newest delivered check of each node, and of the newest delivered with a score
+        self.newest_published_run_id: dict[NodeOfMiner, int] = {}
+        self.newest_scored_run_id: dict[NodeOfMiner, int] = {}
+        # one report of a node at a time; a lock nobody holds or waits for is dropped
+        self._publish_locks: WeakValueDictionary[NodeOfMiner, asyncio.Lock] = WeakValueDictionary()
 
     def express_passed(self, executor_uuid: str, job_batch_id: str, miner_hotkey: str) -> bool:
         uuid = str(executor_uuid).lower()
@@ -139,6 +147,18 @@ class MachineSpecPublisher:
             and self.express_passed_at.get(uuid, float("-inf")) > result.observed_at
         )
 
+    def is_outdated(self, result: JobResult, miner_hotkey: str) -> bool:
+        # an unscored report of an older check than the backend has, or of one it already has with its score
+        node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+        return (
+            result.run_id is not None
+            and result.scored_at is None
+            and (
+                result.run_id < self.newest_published_run_id.get(node, 0)
+                or result.run_id <= self.newest_scored_run_id.get(node, 0)
+            )
+        )
+
     async def publish_machine_specs(
         self,
         results: list[JobResult],
@@ -148,6 +168,7 @@ class MachineSpecPublisher:
         is_whole_miner_batch: bool = True,
         remember_availability: bool = False,
         published_early: bool = False,
+        is_express_run: bool = False,
     ):
         """Publish machine specs to compute app connector process.
 
@@ -155,6 +176,7 @@ class MachineSpecPublisher:
         restore, as the whole batch's is. Any other partial publish with a finding forgets the recorded list: the
         backend merges it, so the copy is stale, and the restore then leaves the stored list alone (review
         4523252162). `published_early` is the early unreachable publish, the one the restore undoes: it keeps it.
+        `is_express_run`: a delivered pass is recorded as the express lane's (`express_passed`).
 
         `is_whole_miner_batch` False leaves `batch_total` unset: the backend's delivery metrics
         (DAH-2792) take a miner's expected spec count from the first spec per (validator,
@@ -175,6 +197,41 @@ class MachineSpecPublisher:
         batch_log.info("Publishing machine specs to compute app connector process")
         batch_total = len(results) if is_whole_miner_batch else None
         for result in results:
+            await self._publish_machine_spec(
+                result,
+                miner_hotkey,
+                miner_coldkey,
+                batch_total=batch_total,
+                remember_availability=is_whole_miner_batch or remember_availability,
+                published_early=published_early,
+                is_express_run=is_express_run,
+                miner_log=miner_log,
+            )
+
+    async def _publish_machine_spec(
+        self,
+        result: JobResult,
+        miner_hotkey: str,
+        miner_coldkey: str,
+        *,
+        batch_total: int | None,
+        remember_availability: bool,
+        published_early: bool,
+        is_express_run: bool,
+        miner_log: StructuredLogger,
+    ) -> None:
+        # one node's report, sent and recorded with no other report of the node in between
+        node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+        async with self._publish_locks.setdefault(node, asyncio.Lock()):
+            if self._express_passed_after_miner_answer(result, miner_hotkey):
+                return
+            if batch_total is None and self.is_outdated(result, miner_hotkey):
+                miner_log.info(
+                    "Report not published: a newer check of the node is already out",
+                    executor_uuid=result.executor_info.uuid,
+                    job_batch_id=result.job_batch_id,
+                )
+                return
             try:
                 spec = build_machine_spec(
                     result,
@@ -192,10 +249,26 @@ class MachineSpecPublisher:
                     error=str(e),
                     exc_info=True,
                 )
-                continue
+                return
+            newest_published_run_id = self.newest_published_run_id.get(node, 0)
+            # a run whose session was lost has only findings: a full check from before it is still news
+            if receivers and result.run_id is not None and not result.session_lost_in_port_check:
+                self.newest_published_run_id[node] = max(result.run_id, newest_published_run_id)
+                if result.scored_at is not None:
+                    self.newest_scored_run_id[node] = max(result.run_id, self.newest_scored_run_id.get(node, 0))
+            if result.run_id is not None and result.run_id < newest_published_run_id:
+                # the backend keeps the newer check, and so does the state below
+                await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, miner_log=miner_log)
+                return
+            if receivers and is_express_run and (result.score > 0 or result.job_score > 0):
+                # Only a pass has the pod check billing needs; a failed or lost run leaves the cycle's
+                # result-missing fallback in place (review 4558671509).
+                self.express_published[node.executor_id] = result.job_batch_id
+                self.express_published_miner[node.executor_id] = miner_hotkey
+                self.express_passed_at[node.executor_id] = time.monotonic()
             # review 4510532986: recorded only once published, so a failed publish leaves the backend's list in place
-            published_key = (miner_hotkey, str(result.executor_info.uuid).lower())
-            if (is_whole_miner_batch or remember_availability) and result.availability_errors is not None:
+            published_key = (miner_hotkey, node.executor_id)
+            if remember_availability and result.availability_errors is not None:
                 after = list_after_report(
                     result.availability_errors,
                     self.cycle_published_availability.get(published_key),
@@ -213,8 +286,8 @@ class MachineSpecPublisher:
                 self.cycle_published_availability.pop(published_key, None)
             # only a passed spec moves the backend to these UUIDs; a failed one must not hide the recovery
             # a withheld spec sent no cards, so the backend did not move to these UUIDs
-            if result.is_successful and not result.specs_withheld and (gpu_uuids := _gpu_uuids(result)):
-                self.published_gpu_uuids[str(result.executor_info.uuid).lower()] = set(gpu_uuids)
+            if receivers and result.is_successful and not result.specs_withheld and (gpu_uuids := _gpu_uuids(result)):
+                self.published_gpu_uuids[node.executor_id] = set(gpu_uuids)
             await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, miner_log=miner_log)
 
     @staticmethod
