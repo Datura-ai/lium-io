@@ -14,6 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+from services.node_check_locks import NodeOfMiner
 from services.task.messages import GpuAttestationIdentityMessages
 from services.task.models import AVAILABILITY_CATEGORY, JobResult, ValidationEvent, build_msg
 
@@ -455,18 +456,27 @@ class RunningOutageTally:
         self.rollout_began = False
         # the backend's rented list at cycle start: a failure is built before the result knows its rentals
         self.rented_executor_ids = rented_executor_ids
-        self.checked_count = 0
-        self.unreachable_count = 0
+        # each node's newest reading, so a recheck of a node the wave has counted replaces it
+        self._is_unreachable_by_checked_node: dict[NodeOfMiner, bool] = {}
         # executor uuids published early this cycle
         self.published_early: set[str] = set()
 
-    def add(self, job_results: list[JobResult]) -> list[JobResult]:
+    @property
+    def checked_count(self) -> int:
+        return len(self._is_unreachable_by_checked_node)
+
+    @property
+    def unreachable_count(self) -> int:
+        return sum(self._is_unreachable_by_checked_node.values())
+
+    def add(self, job_results: list[JobResult], miner_hotkey: str) -> list[JobResult]:
         """Count one miner's results; return those that may be published now (none while the share is untrusted)."""
         checked, unreachable = _checked_and_unreachable(
             [result for result in job_results if result.job_batch_id == self.job_batch_id]
         )
-        self.checked_count += len(checked)
-        self.unreachable_count += len(unreachable)
+        for result in checked:
+            node = NodeOfMiner.of(miner_hotkey, result.executor_info.uuid)
+            self._is_unreachable_by_checked_node[node] = any(result is failed for failed in unreachable)
         if self.checked_count < SMALLEST_FLEET_THAT_CAN_SHOW_AN_OUTAGE or is_our_own_outage(
             self.unreachable_count, self.checked_count
         ):

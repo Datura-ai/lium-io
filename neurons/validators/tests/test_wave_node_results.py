@@ -1,15 +1,21 @@
 """DAH-8886: the newest check of a node counts for the cycle, the wave's own or a recheck's."""
 
+import asyncio
 import time
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.node_check_locks import NodeOfMiner
-from services.task.models import JobResult
+from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
 from services.task.service import HeldReset, TaskService
 
-from core.wave_node_results import VERDICT_BETWEEN_WAVES_MAX_AGE_SECONDS, RecheckVerdicts, WaveNodeResults
+from core.wave_node_results import (
+    VERDICT_BETWEEN_WAVES_MAX_AGE_SECONDS,
+    RecheckVerdicts,
+    RecordedVerdict,
+    WaveNodeResults,
+)
 
 BATCH = "2026-12-24 11:00:00"
 NEXT_BATCH = "2026-12-24 11:15:00"
@@ -46,7 +52,7 @@ def _recheck_verdicts() -> RecheckVerdicts:
 def _rows_counted_for_the_cycle(wave_results: WaveNodeResults, wave_rows: list[JobResult]) -> list[JobResult]:
     results_by_hotkey: dict[str, list[JobResult]] = {"miner-a": wave_rows} if wave_rows else {}
     wave_results.close()
-    wave_results.merge_into(results_by_hotkey, {})
+    wave_results.merge_into(results_by_hotkey, {}, {"miner-a"})
     return results_by_hotkey.get("miner-a", [])
 
 
@@ -82,7 +88,7 @@ def test_a_node_the_wave_left_to_its_recheck_gets_the_rechecks_row_under_the_wav
     results_by_hotkey: dict[str, list[JobResult]] = {}
     coldkeys: dict[str, str | None] = {}
     wave_results.close()
-    wave_results.merge_into(results_by_hotkey, coldkeys)
+    wave_results.merge_into(results_by_hotkey, coldkeys, {"miner-a"})
     [counted] = results_by_hotkey["miner-a"]
     assert counted.job_batch_id == NEXT_BATCH and recheck_result.job_batch_id == BATCH
     assert coldkeys == {"miner-a": "coldkey-a"}
@@ -267,3 +273,82 @@ def test_a_recheck_of_a_rented_node_never_replaces_the_waves_row() -> None:
     verdicts.record(_result(run_id=1, rented=True), "miner-a", "coldkey-a")
 
     assert not wave_results.has_verdict("miner-a", NODE)
+
+
+def test_a_verdict_from_an_earlier_cycle_is_not_paid_to_a_provider_the_wave_it_counts_for_finds_banned() -> None:
+    verdicts = _recheck_verdicts()
+    wave_results = verdicts.open_wave_results(NEXT_BATCH, _rented_list(banned_hotkeys=["miner-a"]))
+
+    verdicts.record(_result(run_id=1, batch=BATCH), "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_results, [])
+    assert counted.is_provider_banned is True
+
+
+def test_a_verdict_from_an_earlier_cycle_takes_its_filler_averages_from_the_wave_it_counts_for() -> None:
+    verdicts = _recheck_verdicts()
+    recheck_result = _result(run_id=1, batch=BATCH)
+    recheck_result.filler_revenue_per_gpu_hour = 0.5
+    recheck_result.filler_revenue_usd_per_hour = 12.0
+    wave_whose_list_has_no_filler_average = verdicts.open_wave_results(NEXT_BATCH, _rented_list(spot_executor_ids=[NODE]))
+
+    verdicts.record(recheck_result, "miner-a", "coldkey-a")
+
+    [counted] = _rows_counted_for_the_cycle(wave_whose_list_has_no_filler_average, [])
+    assert (counted.filler_revenue_per_gpu_hour, counted.filler_revenue_usd_per_hour) == (None, None)
+
+
+def test_a_verdict_of_a_miner_the_wave_did_not_ask_adds_no_row_to_the_cycle() -> None:
+    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+    wave_results.accept(RecordedVerdict(_result(run_id=1), "miner-left-the-wave", "coldkey", 0.0))
+    results_by_hotkey: dict[str, list[JobResult]] = {}
+    wave_results.close()
+
+    wave_results.merge_into(results_by_hotkey, {}, {"miner-a"})
+
+    assert results_by_hotkey == {}
+
+
+def test_a_wave_check_without_a_verdict_does_not_count_as_the_waves_check_of_the_node() -> None:
+    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+    lost_session = _result(passed=False)
+    lost_session.session_lost_in_port_check = True
+    ended_by_the_validators_redis = _result(passed=False)
+    ended_by_the_validators_redis.failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
+
+    wave_results.record_node_checked_by_wave(lost_session, "miner-a")
+    wave_results.record_node_checked_by_wave(ended_by_the_validators_redis, "miner-a")
+
+    assert not wave_results.was_checked_by_wave("miner-a", NODE)
+
+
+def test_the_waves_check_of_one_miners_node_is_not_the_check_of_another_miners_node_with_that_id() -> None:
+    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+
+    wave_results.record_node_checked_by_wave(_result(), "miner-a")
+
+    assert wave_results.was_checked_by_wave("miner-a", NODE)
+    assert not wave_results.was_checked_by_wave("miner-b", NODE)
+
+
+@pytest.mark.asyncio
+async def test_the_wave_waits_for_the_recheck_of_a_node_it_yielded() -> None:
+    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+    yielded_node = NodeOfMiner.of("miner-a", NODE)
+    wave_results.note_node_yielded_to_recheck(yielded_node)
+    wait = asyncio.create_task(wave_results.wait_for_rechecks_of_yielded_nodes(max_seconds=60))
+    await asyncio.sleep(0)
+    waited_while_the_recheck_ran = not wait.done()
+
+    wave_results.note_recheck_of_node_ended(yielded_node)
+    await asyncio.wait_for(wait, timeout=1)
+
+    assert waited_while_the_recheck_ran
+
+
+@pytest.mark.asyncio
+async def test_the_wait_for_a_yielded_nodes_recheck_ends_at_its_limit() -> None:
+    wave_results = _recheck_verdicts().open_wave_results(BATCH, None)
+    wave_results.note_node_yielded_to_recheck(NodeOfMiner.of("miner-a", NODE))
+
+    await asyncio.wait_for(wave_results.wait_for_rechecks_of_yielded_nodes(max_seconds=0.01), timeout=1)

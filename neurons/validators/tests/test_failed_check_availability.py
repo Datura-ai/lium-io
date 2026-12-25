@@ -430,7 +430,11 @@ def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() 
 
     # the early tally leaves the kept result out: four readings are too few to trust, so nothing is published early
     tally = RunningOutageTally(results[0].job_batch_id)
-    assert tally.add([r.model_copy() for r in results]) == [] and tally.checked_count == 4
+    readings_of_five_nodes = [
+        r.model_copy(update={"executor_info": r.executor_info.model_copy(update={"uuid": f"node-{position}"})})
+        for position, r in enumerate(results)
+    ]
+    assert tally.add(readings_of_five_nodes, "miner-a") == [] and tally.checked_count == 4
 
     assert silence_availability_errors_on_our_own_outage(results) == 5
     assert all(r.availability_errors is None for r in results)
@@ -606,3 +610,17 @@ async def test_a_node_no_probe_has_proven_stays_held_after_a_fatal_failure_befor
     result = await _create_task(service)
 
     assert [e["what_we_saw"]["failed_reason"] for e in result.availability_errors] == ["RENTAL_PROBE_NOT_YET_PROVEN"]
+
+
+def test_a_second_reading_of_a_node_replaces_its_first_in_the_outage_share() -> None:
+    unreachable = build_ssh_unreachable_event(executor_uuid="n", host="192.0.2.10", port=2200, error="refused")
+    failed = _result(_errors_the_service_sends(False, [unreachable]))
+    tally = RunningOutageTally(failed.job_batch_id)
+    tally.add([failed], "miner-a")
+
+    tally.add([failed.model_copy()], "miner-a")
+    counted_after_the_second_failure = (tally.checked_count, tally.unreachable_count)
+    tally.add([_result([])], "miner-a")
+
+    assert counted_after_the_second_failure == (1, 1)
+    assert (tally.checked_count, tally.unreachable_count) == (1, 0)

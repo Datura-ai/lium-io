@@ -42,7 +42,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutor
 from services.machine_spec_publisher import MachineSpecPublisher
 from clients.miner_rest import MinerRestClient
 from services.miner_service import MinerService
-from services.node_check_locks import NodeCheckLocks
+from services.node_check_locks import NodeCheckLocks, NodeOfMiner
 from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock
 from services.task.availability import RunningOutageTally
 from services.task.models import JobResult
@@ -179,7 +179,7 @@ async def test_the_cycle_asks_for_every_executor(rest_miner_service):
     assert {r.executor_info.uuid for r in job["results"]} == {first, second}
     # each check ended, so the node is free again, and the wave remembers it checked it
     assert rest_miner_service.locks.owner_of(first) is None and rest_miner_service.locks.owner_of(second) is None
-    assert wave_results.was_checked_by_wave(first) and wave_results.was_checked_by_wave(second)
+    assert all(wave_results.was_checked_by_wave("miner-a", node) for node in (first, second))
 
 
 @pytest.mark.asyncio
@@ -1267,7 +1267,7 @@ async def test_a_recheck_verdict_counts_for_the_wave_open_when_the_recheck_ends(
     results_by_hotkey: dict[str, list[JobResult]] = {}
     coldkeys: dict[str, str | None] = {}
     wave_results.close()
-    wave_results.merge_into(results_by_hotkey, coldkeys)
+    wave_results.merge_into(results_by_hotkey, coldkeys, {"miner-a"})
     [counted_for_the_cycle] = results_by_hotkey["miner-a"]
     assert counted_for_the_cycle.executor_info.uuid == node
     assert counted_for_the_cycle.job_batch_id == next_cycle_batch_id
@@ -1349,7 +1349,7 @@ async def test_a_new_request_is_not_ended_by_the_waves_check_that_ran_before_it(
     harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
     await harness.tick_and_settle()
     later_wave_results = harness.miner_service.recheck_verdicts.open_wave_results("2026-09-22 19:16:12", None)
-    later_wave_results.record_node_checked_by_wave(_job_result(node))
+    later_wave_results.record_node_checked_by_wave(_job_result(node), "miner-a")
     await harness.redis_service.request_executor_recheck(node)
 
     await harness.tick_and_settle()
@@ -1362,9 +1362,8 @@ async def test_a_failed_recheck_that_crossed_into_the_next_wave_goes_out_by_that
     monkeypatch, wallet
 ) -> None:
     node = str(uuid4())
-    harness = _harness_whose_wave_counts_outages(monkeypatch, node, checked_count=1000)
-    harness.miner_service.outage_tally = RunningOutageTally("2026-09-22 19:16:12")
-    harness.miner_service.outage_tally.checked_count = 1000
+    harness = _harness_whose_wave_counts_outages(monkeypatch, node, checked_count=100)
+    harness.miner_service.outage_tally = _outage_tally_with_reachable_nodes("2026-09-22 19:16:12", 100)
     await _request_recheck_of_validated_node(harness, node)
     harness.miner_service.recheck_verdicts.open_wave_results("2026-09-22 19:16:12", None)
     harness.job_for = _unreachable_job
@@ -1418,6 +1417,59 @@ async def test_a_passed_recheck_with_other_gpus_than_published_waits_for_the_ope
 
 
 @pytest.mark.asyncio
+async def test_a_passed_recheck_takes_the_node_out_of_the_waves_unreachable_share(monkeypatch, wallet) -> None:
+    node = str(uuid4())
+    harness = _harness_whose_wave_counts_outages(monkeypatch, node, checked_count=100)
+    await _request_recheck_of_validated_node(harness, node)
+    harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
+    tally = harness.miner_service.outage_tally
+    tally.add(_unreachable_job(_payload().model_copy(update={"job_batch_id": CYCLE_BATCH_ID}), node)["results"], "miner-a")
+    unreachable_before_the_recheck = tally.unreachable_count
+
+    def reachable_job(payload: MinerJobRequestPayload, executor_id: str) -> dict:
+        reachable = _job_result(executor_id, job_batch_id=payload.job_batch_id)
+        reachable.availability_errors = []
+        return {"results": [reachable]}
+
+    harness.job_for = reachable_job
+
+    await harness.tick_and_settle()
+
+    assert (unreachable_before_the_recheck, tally.unreachable_count) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_the_wave_stops_waiting_for_a_yielded_node_once_its_recheck_ends(monkeypatch, wallet) -> None:
+    node = str(uuid4())
+    harness = _harness_with_a_requested_recheck_of_a_validated_node(monkeypatch, node)
+    await _request_recheck_of_validated_node(harness, node)
+    wave_results = harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
+    wave_results.note_node_yielded_to_recheck(NodeOfMiner.of("miner-a", node))
+
+    await harness.tick_and_settle()
+
+    await asyncio.wait_for(wave_results.wait_for_rechecks_of_yielded_nodes(max_seconds=60), timeout=1)
+    assert wave_results.has_verdict("miner-a", node)
+
+
+@pytest.mark.asyncio
+async def test_a_slot_reserved_for_a_yielded_node_ends_with_the_waves_check_of_it(monkeypatch, wallet) -> None:
+    node = str(uuid4())
+    harness = _harness_with_a_requested_recheck_of_a_validated_node(monkeypatch, node)
+    await _request_recheck_of_validated_node(harness, node)
+    wave_lease = harness.miner_service.locks.take_for_wave(node, "miner-a")
+    await harness.tick_and_settle()
+    harness.miner_service.locks.release(wave_lease)
+    harness.miner_service.roce_or_efa_host_executor_ids.add(node)
+    harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
+
+    launched = await harness.tick_and_settle()
+
+    assert launched == 0
+    assert harness.lane._recheck_pending[node].asked_wave_to_yield is False
+
+
+@pytest.mark.asyncio
 async def test_a_new_node_the_wave_is_checking_is_left_to_the_wave(monkeypatch, wallet):
     node = str(uuid4())
     harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(node)]}, [_Neuron("miner-a")])
@@ -1434,7 +1486,7 @@ async def test_a_new_node_the_wave_checked_is_not_run_again_before_the_cycle_rec
     node = str(uuid4())
     harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(node)]}, [_Neuron("miner-a")])
     wave_results = harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
-    wave_results.record_node_checked_by_wave(_job_result(node))
+    wave_results.record_node_checked_by_wave(_job_result(node), "miner-a")
     wave_results.close()
 
     launched_before_the_cycle_recorded_it = await harness.tick_and_settle()
@@ -1453,9 +1505,17 @@ def _unreachable_job(payload: MinerJobRequestPayload, executor_id: str) -> dict:
 def _harness_whose_wave_counts_outages(monkeypatch, node: str, checked_count: int) -> _Harness:
     harness = _harness_with_a_requested_recheck_of_a_validated_node(monkeypatch, node)
     harness.miner_service.task_service = SimpleNamespace(held_resets={})
-    harness.miner_service.outage_tally = RunningOutageTally(CYCLE_BATCH_ID)
-    harness.miner_service.outage_tally.checked_count = checked_count
+    harness.miner_service.outage_tally = _outage_tally_with_reachable_nodes(CYCLE_BATCH_ID, checked_count)
     return harness
+
+
+def _outage_tally_with_reachable_nodes(job_batch_id: str, checked_count: int) -> RunningOutageTally:
+    tally = RunningOutageTally(job_batch_id)
+    reachable_nodes = [_job_result(str(uuid4()), job_batch_id=job_batch_id) for _ in range(checked_count)]
+    for reachable in reachable_nodes:
+        reachable.availability_errors = []
+    tally.add(reachable_nodes, "miner-b")
+    return tally
 
 
 @pytest.mark.asyncio
@@ -1479,7 +1539,7 @@ async def test_a_failed_recheck_waits_for_the_cycles_report_while_too_few_nodes_
 @pytest.mark.asyncio
 async def test_a_failed_recheck_goes_out_as_an_early_availability_failure_of_the_wave(monkeypatch, wallet) -> None:
     node = str(uuid4())
-    harness = _harness_whose_wave_counts_outages(monkeypatch, node, checked_count=1000)
+    harness = _harness_whose_wave_counts_outages(monkeypatch, node, checked_count=100)
     await _request_recheck_of_validated_node(harness, node)
     harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
     harness.job_for = _unreachable_job
@@ -1494,7 +1554,7 @@ async def test_a_failed_recheck_goes_out_as_an_early_availability_failure_of_the
 @pytest.mark.asyncio
 async def test_a_passed_recheck_ends_the_nodes_earlier_early_availability_failure(monkeypatch, wallet) -> None:
     node = str(uuid4())
-    harness = _harness_whose_wave_counts_outages(monkeypatch, node, checked_count=1000)
+    harness = _harness_whose_wave_counts_outages(monkeypatch, node, checked_count=100)
     await _request_recheck_of_validated_node(harness, node)
     harness.miner_service.outage_tally.published_early.add(node)
 
@@ -1548,7 +1608,7 @@ async def test_a_recheck_the_wave_must_run_itself_ends_once_a_later_wave_checked
     harness.miner_service.recheck_verdicts.open_wave_results(CYCLE_BATCH_ID, None)
     await harness.tick_and_settle()
     later_wave_results = harness.miner_service.recheck_verdicts.open_wave_results("2026-09-22 19:16:12", None)
-    later_wave_results.record_node_checked_by_wave(_job_result(node))
+    later_wave_results.record_node_checked_by_wave(_job_result(node), "miner-a")
 
     launched = await harness.tick_and_settle()
 

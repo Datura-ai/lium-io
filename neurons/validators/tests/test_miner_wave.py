@@ -6,6 +6,7 @@ import pytest
 from core.config import settings
 from core.miner_wave import MinerWave
 from core.wave_node_results import WaveNodeResults
+from services.node_check_locks import NodeOfMiner
 
 
 @pytest.mark.asyncio
@@ -40,3 +41,19 @@ async def test_wave_keeps_completed_answers_when_other_miners_fail_or_time_out(m
     assert wave.coldkeys == {"ready": "owner"}
     assert wave.timed_out_miners == 1
     assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_the_wave_closes_only_once_the_recheck_of_a_node_it_yielded_has_ended() -> None:
+    node_results = WaveNodeResults("batch", None, lambda node: None)
+    yielded_node = NodeOfMiner.of("miner-a", "node")
+    node_results.note_node_yielded_to_recheck(yielded_node)
+    collect = asyncio.create_task(MinerWave(sentinel.miner_service, {}).collect_results({}, "batch", node_results))
+    await asyncio.sleep(0)
+    closed_while_the_recheck_ran = node_results.is_closed
+
+    node_results.note_recheck_of_node_ended(yielded_node)
+    await asyncio.wait_for(collect, timeout=1)
+
+    assert not closed_while_the_recheck_ran
+    assert node_results.is_closed

@@ -154,10 +154,12 @@ class MinerService:
         executors: list[ExecutorSSHInfo],
         default_extra: dict,
         wave_results: WaveNodeResults | None,
+        rented_data: RentedExecutorsResponse | None,
     ) -> list[ExecutorSSHInfo]:
         """The wave takes every executor the miner returned, minus those the express lane is
         verifying or has queued, so a node's hardware tests never run twice concurrently
         (DAH-2958), and minus those a full recheck already gave this wave a verdict for (DAH-8886).
+        A node under a recheck that the wave must still check itself is taken: its check waits for the recheck.
 
         An executor uuid the miner lists more than once is kept once (its first entry): each entry
         starts its own pipeline, and a repeat would be validated, and counted in its idle tier,
@@ -168,15 +170,21 @@ class MinerService:
         job_log = StructuredLogger(logger, default_extra)
         claimed: list[ExecutorSSHInfo] = []
         for executor in executors:
+            recheck_lease = self.locks.recheck_lease_of(executor.uuid)
+            wave_checks_node_after_its_recheck = recheck_lease is not None and self._wave_checks_node_after_its_recheck(
+                recheck_lease, payload.miner_hotkey, rented_data
+            )
             if (
-                self.locks.owner_of(executor.uuid) is CheckOwner.RECHECK
-                or executor.uuid in self.express_queued
-            ):
+                recheck_lease is not None and not wave_checks_node_after_its_recheck
+            ) or executor.uuid in self.express_queued:
                 job_log.info(
                     "Executor left to the express lane this cycle", executor_uuid=executor.uuid
                 )
                 continue
-            if wave_results is not None:
+            if wave_checks_node_after_its_recheck:
+                if wave_results is not None:
+                    wave_results.keep_node_for_the_wave(executor.uuid)
+            elif wave_results is not None:
                 if wave_results.has_verdict(payload.miner_hotkey, executor.uuid):
                     job_log.info("Executor has a recheck verdict for this cycle", executor_uuid=executor.uuid)
                     continue
@@ -185,6 +193,16 @@ class MinerService:
                     wave_results.keep_node_for_the_wave(executor.uuid)
             claimed.append(executor)
         return claimed
+
+    @staticmethod
+    def _wave_checks_node_after_its_recheck(
+        recheck_lease: NodeCheckLease, miner_hotkey: str, rented_data: RentedExecutorsResponse | None
+    ) -> bool:
+        # a rented node needs the wave's pod checks, and another miner's copy its own row for the duplicate pass
+        is_rented = bool(rented_data) and recheck_lease.executor_id.lower() in {
+            str(rented_id).lower() for rented_id in rented_data.executors
+        }
+        return is_rented or recheck_lease.miner_hotkey != miner_hotkey
 
     @staticmethod
     def _first_entry_per_uuid(
@@ -312,6 +330,13 @@ class MinerService:
         """DAH-8886: the open wave's copy of an availability failure a recheck found: it goes out by the wave's own
         rule (publish_unreachable_early), which counts it and may hold it for the cycle's report. None between two
         waves and for a verdict the wave did not take: nothing would publish it later."""
+        if not failed_recheck.availability_errors:
+            return None
+        return self._recheck_result_the_open_waves_outage_share_counts(failed_recheck, miner_hotkey)
+
+    def _recheck_result_the_open_waves_outage_share_counts(
+        self, recheck_result: JobResult, miner_hotkey: str
+    ) -> JobResult | None:
         tally = self.outage_tally
         wave_results = self.recheck_verdicts.wave_results
         if (
@@ -319,10 +344,9 @@ class MinerService:
             or wave_results is None
             or wave_results.is_closed
             or tally.job_batch_id != wave_results.job_batch_id
-            or not failed_recheck.availability_errors
         ):
             return None
-        return wave_results.accepted_result_of_run(miner_hotkey, failed_recheck)
+        return wave_results.accepted_result_of_run(miner_hotkey, recheck_result)
 
     def open_wave_decides_who_holds_the_gpus_of(self, passed_recheck: JobResult, miner_hotkey: str) -> bool:
         # other cards than published, found while a wave is open: its duplicate pass must see them before any report
@@ -337,25 +361,41 @@ class MinerService:
         wave_results.keep_node_for_the_wave(passed_recheck.executor_info.uuid)
         return True
 
-    def forget_early_unreachable_publish_of(self, passed_recheck: JobResult) -> None:
-        # the node passed since: the cycle-end outage restore must not put its earlier list back
-        if self.outage_tally is not None:
-            self.outage_tally.published_early.discard(str(passed_recheck.executor_info.uuid))
+    def count_passed_recheck_in_the_waves_outage_share(self, passed_recheck: JobResult, miner_hotkey: str) -> None:
+        # the node passed since: it is no longer unreachable in the share, and the cycle-end outage restore must
+        # not put its earlier list back
+        if self.outage_tally is None:
+            return
+        self.outage_tally.published_early.discard(str(passed_recheck.executor_info.uuid))
+        counted = self._recheck_result_the_open_waves_outage_share_counts(passed_recheck, miner_hotkey)
+        if counted is not None:
+            self.outage_tally.add([counted], miner_hotkey)
 
-    def _take_lease_for_check(
+    async def _take_lease_for_check(
         self,
         executor_id: str,
         miner_hotkey: str,
         express_lease: NodeCheckLease | None,
         wave_leases_kept_until_the_job_ends: dict[str, NodeCheckLease],
+        rented_data: RentedExecutorsResponse | None,
+        max_seconds_for_a_running_recheck: float,
     ) -> NodeCheckLease:
-        lease = (
-            express_lease
-            or wave_leases_kept_until_the_job_ends.get(executor_id)
-            or self.locks.take_for_wave(executor_id, miner_hotkey)
-        )
+        # the wave's own lease, taken after a recheck the wave must still check the node after
+        lease = express_lease or wave_leases_kept_until_the_job_ends.get(executor_id)
+        wait_ends_at = time.monotonic() + max_seconds_for_a_running_recheck
+        while lease is None:
+            lease = self.locks.take_for_wave(executor_id, miner_hotkey)
+            recheck_lease = self.locks.recheck_lease_of(executor_id)
+            if lease is not None or recheck_lease is None:
+                break
+            if not self._wave_checks_node_after_its_recheck(recheck_lease, miner_hotkey, rented_data):
+                break
+            try:
+                await asyncio.wait_for(recheck_lease.released.wait(), wait_ends_at - time.monotonic())
+            except TimeoutError:
+                break
         if lease is None:
-            # a recheck took the node after the wave listed it
+            # a recheck holds the node: its verdict is the node's row
             raise YieldedToRecheck
         return lease
 
@@ -371,8 +411,10 @@ class MinerService:
         published_gpu_uuids = self.spec_publisher.published_gpu_uuids.get(str(checked.executor_info.uuid).lower())
         return bool(published_gpu_uuids) and checked.is_successful and published_gpu_uuids != set(_gpu_uuids(checked))
 
-    def _record_node_checked_by_wave(self, checked: JobResult, wave_results: WaveNodeResults) -> None:
-        wave_results.record_node_checked_by_wave(checked)
+    def _record_node_checked_by_wave(
+        self, checked: JobResult, miner_hotkey: str, wave_results: WaveNodeResults
+    ) -> None:
+        wave_results.record_node_checked_by_wave(checked, miner_hotkey)
         if self._has_other_gpus_than_last_published(checked):
             # the cycle's duplicate pass decides who holds the new cards
             wave_results.keep_node_for_the_wave(checked.executor_info.uuid)
@@ -554,10 +596,8 @@ class MinerService:
         tally = self.outage_tally
         if not job or tally is None:
             return
-        verdicts = getattr(self, "recheck_verdicts", None)
-        active_wave = wave_results if wave_results is not None else (verdicts.wave_results if verdicts is not None else None)
         try:
-            early = tally.add(self._rows_without_a_newer_recheck_verdict(job, active_wave))
+            early = tally.add(self._rows_without_a_newer_recheck_verdict(job, wave_results), job["miner_hotkey"])
             # DAH-6951: a run whose verified-job reset is still held waits for the cycle end, which decides the reset
             # first: a reset Redis refuses withholds the run, so it must not have hidden the node already
             held = {id(h.result) for h in self.task_service.held_resets.get(tally.job_batch_id, [])}
@@ -567,7 +607,8 @@ class MinerService:
             if await self._rollout_window_may_open(tally):
                 # DAH-6951: held for the cycle end, which publishes these only if the rollout withhold lets them stand
                 return
-            if active_wave is not None and active_wave.is_closed:
+            if wave_results is not None and wave_results.is_closed:
+                # the cycle's scored report of the node is on its way: no early one may land after it
                 return
             # recorded before the publish: a node hidden by a partial publish must be re-listable too
             tally.published_early.update(str(result.executor_info.uuid) for result in early)
@@ -734,7 +775,7 @@ class MinerService:
                         "Miner returned zero executors in AcceptSSHKeyRequest",
                     )
                 executors = (
-                    self._claim_for_cycle(payload, msg.executors, default_extra, wave_results)
+                    self._claim_for_cycle(payload, msg.executors, default_extra, wave_results, rented_data)
                     if executor_id is None
                     else self._only_requested(msg.executors, executor_id, default_extra)
                 )
@@ -747,9 +788,23 @@ class MinerService:
                     # each node check's own start dates its published result; the filler re-check inside the run keeps
                     # the answer time, the newest moment the node's address is known
                     check_started_at = datetime.now(UTC)
-                    lease = self._take_lease_for_check(
-                        executor_info.uuid, payload.miner_hotkey, express_lease, wave_leases_kept_until_the_job_ends
-                    )
+                    node = NodeOfMiner.of(payload.miner_hotkey, executor_info.uuid)
+                    wave_gives_node_up_to_recheck = executor_id is None and wave_results is not None
+                    run_started_at = time.monotonic()
+                    try:
+                        lease = await self._take_lease_for_check(
+                            executor_info.uuid,
+                            payload.miner_hotkey,
+                            express_lease,
+                            wave_leases_kept_until_the_job_ends,
+                            rented_data,
+                            max_seconds_for_a_running_recheck=timeout,
+                        )
+                    except YieldedToRecheck:
+                        if wave_gives_node_up_to_recheck and self.locks.recheck_lease_of(executor_info.uuid):
+                            wave_results.note_node_yielded_to_recheck(node)
+                        raise
+                    timeout -= time.monotonic() - run_started_at
                     is_wave_check = lease.owner is CheckOwner.WAVE
                     keeps_lease_until_the_job_ends = False
                     recheck_yield_request = self._yield_request_of_wave_check(lease)
@@ -784,8 +839,12 @@ class MinerService:
                                     result
                                 ) or _pod_left_on_old_gpus(result)
                                 if wave_results is not None:
-                                    self._record_node_checked_by_wave(result, wave_results)
+                                    self._record_node_checked_by_wave(result, payload.miner_hotkey, wave_results)
                         return result
+                    except YieldedToRecheck:
+                        if wave_gives_node_up_to_recheck:
+                            wave_results.note_node_yielded_to_recheck(node)
+                        raise
                     finally:
                         if is_wave_check and keeps_lease_until_the_job_ends:
                             wave_leases_kept_until_the_job_ends[executor_info.uuid] = lease

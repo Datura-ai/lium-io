@@ -429,6 +429,6 @@ def test_dah8541_a_list_holding_only_a_hold_taken_once_free_is_not_published_ear
     tally = RunningOutageTally(BATCH)
     deferred, failing = _result([marked]), _result([SSH])
 
-    published = tally.add([deferred, failing] + [_result([], passed=True) for _ in range(8)])
+    published = tally.add([deferred, failing] + [_result([], passed=True) for _ in range(8)], "miner-a")
 
     assert published == [failing]

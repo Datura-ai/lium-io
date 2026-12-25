@@ -6,6 +6,7 @@ from collections.abc import Callable
 from uuid import uuid4
 
 import pytest
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.node_check_locks import NodeOfMiner
 from services.redis_service import gpu_uuid_key
 from services.task.checks import rental_probe
@@ -15,7 +16,7 @@ from services.task.pipeline import CheckResult, Context, Pipeline, RecheckYieldR
 
 from core.wave_node_results import RecordedVerdict, WaveNodeResults
 from tests.helpers import build_state
-from tests.test_express_lane import _job_result, _request, job_files_root  # noqa: F401
+from tests.test_express_lane import _cycle_inputs, _job_result, _payload, _request, job_files_root  # noqa: F401
 
 pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]
 
@@ -148,7 +149,7 @@ async def test_a_node_whose_wave_check_yielded_has_no_row_and_is_free_for_the_re
     job = await _request(rest_miner_service, wave_results=wave_results)
 
     assert {row.executor_info.uuid for row in job["results"]} == {checked}
-    assert not wave_results.was_checked_by_wave(yielded)
+    assert not wave_results.was_checked_by_wave("miner-a", yielded)
     assert rest_miner_service.locks.take_for_recheck(yielded, "miner-a") is not None
 
 
@@ -271,3 +272,70 @@ async def test_a_checked_node_with_other_gpus_than_published_is_kept_for_the_wav
     await _request(rest_miner_service, wave_results=wave_results)
 
     assert wave_results.keeps_node_for_the_wave(node)
+
+
+async def _wave_job_started_while_a_recheck_holds_the_node(rest_miner_service, wave_results: WaveNodeResults):
+    wave_job = asyncio.create_task(_request(rest_miner_service, wave_results=wave_results))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    return wave_job
+
+
+@pytest.mark.asyncio
+async def test_the_wave_checks_another_miners_copy_of_a_node_once_its_recheck_ends(rest_miner_service) -> None:
+    node = str(uuid4())
+    rest_miner_service.miner_returns(node)
+    recheck_of_the_other_miner = rest_miner_service.locks.take_for_recheck(node, "miner-b")
+    wave_results = _wave_results()
+    wave_job = await _wave_job_started_while_a_recheck_holds_the_node(rest_miner_service, wave_results)
+    waited_for_the_recheck = not wave_job.done()
+
+    rest_miner_service.locks.release(recheck_of_the_other_miner)
+    job = await wave_job
+
+    assert waited_for_the_recheck
+    assert {row.executor_info.uuid for row in job["results"]} == {node}
+    assert wave_results.keeps_node_for_the_wave(node)
+
+
+@pytest.mark.asyncio
+async def test_the_wave_leaves_its_own_miners_idle_node_to_the_recheck_without_waiting(rest_miner_service) -> None:
+    node = str(uuid4())
+    rest_miner_service.miner_returns(node)
+    rest_miner_service.locks.take_for_recheck(node, "miner-a")
+
+    job = await _request(rest_miner_service, wave_results=_wave_results())
+
+    assert job["results"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_wave_checks_a_node_rented_since_its_recheck_began_once_the_recheck_ends(rest_miner_service) -> None:
+    node = str(uuid4())
+    rest_miner_service.miner_returns(node)
+    recheck_lease = rest_miner_service.locks.take_for_recheck(node, "miner-a")
+    rented_at_wave_start = RentedExecutorsResponse(
+        executors={
+            node: RentedExecutor(
+                miner_hotkey="miner-a", executor_ip_address="192.0.2.20", executor_ip_port="8080", pods=[]
+            )
+        }
+    )
+    wave_job = asyncio.create_task(
+        rest_miner_service.request_job_to_miner(
+            payload=_payload(),
+            encrypted_files=_cycle_inputs().encrypted_files,
+            rented_data=rented_at_wave_start,
+            default_docker_image_digests={},
+            wave_results=WaveNodeResults(BATCH, rented_at_wave_start, lambda node: None),
+        )
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+    waited_for_the_recheck = not wave_job.done()
+
+    rest_miner_service.locks.release(recheck_lease)
+    job = await wave_job
+
+    assert waited_for_the_recheck
+    assert {row.executor_info.uuid for row in job["results"]} == {node}

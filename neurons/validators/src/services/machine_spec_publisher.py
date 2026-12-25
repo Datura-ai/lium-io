@@ -274,6 +274,18 @@ class MachineSpecPublisher:
         if is_from_older_check:
             # the backend orders reports itself; what this process holds stays the newer check's
             return
+        self._remember_newest_published_check(result, node, receivers, is_express_lane_run)
+        self._remember_what_the_backend_now_holds_for_node(
+            result,
+            node,
+            receivers,
+            keeps_availability_list=is_whole_miner_batch or remember_availability,
+            published_early=published_early,
+        )
+
+    def _remember_newest_published_check(
+        self, result: JobResult, node: NodeOfMiner, receivers: int, is_express_lane_run: bool
+    ) -> None:
         # no connector took the report: the node stays open to an older check's report and the missing-result row
         if receivers and result.run_id is not None:
             self.newest_published_run_id[node] = result.run_id
@@ -281,11 +293,21 @@ class MachineSpecPublisher:
             # Only a pass has the pod check billing needs; a failed or lost run leaves the cycle's
             # result-missing fallback in place (review 4558671509).
             self.express_published[node.executor_id] = result.job_batch_id
-            self.express_published_miner[node.executor_id] = miner_hotkey
+            self.express_published_miner[node.executor_id] = node.miner_hotkey
             self.express_passed_at[node.executor_id] = time.monotonic()
+
+    def _remember_what_the_backend_now_holds_for_node(
+        self,
+        result: JobResult,
+        node: NodeOfMiner,
+        receivers: int,
+        *,
+        keeps_availability_list: bool,
+        published_early: bool,
+    ) -> None:
         # review 4510532986: recorded only once published, so a failed publish leaves the backend's list in place
-        published_key = (miner_hotkey, node.executor_id)
-        if (is_whole_miner_batch or remember_availability) and result.availability_errors is not None:
+        published_key = (node.miner_hotkey, node.executor_id)
+        if keeps_availability_list and result.availability_errors is not None:
             after = list_after_report(
                 result.availability_errors,
                 self.cycle_published_availability.get(published_key),

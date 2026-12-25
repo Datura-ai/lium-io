@@ -9,6 +9,7 @@ from core.config import settings
 from core.miner_wave import MinerWave
 from core.settlement_service import SettlementService
 from core.validator import Validator
+from core.wave_node_results import RecheckVerdicts
 from core.wave_rollout import WaveRollout
 from services.executor_rollout import ExecutorRolloutTracker
 from incentive.config import IncentiveConfig
@@ -154,6 +155,7 @@ def validator_with_mocks(incentive_redis_service, mock_subtensor_client, mock_se
     validator.file_encrypt_service = MagicMock()
     validator.file_encrypt_service.prepare_cycle_job_files = MagicMock(return_value={})
     validator.miner_service = MagicMock()
+    validator.miner_service.recheck_verdicts = RecheckVerdicts(lambda job_batch_id, node: None)
     validator.snapshot_backup = AsyncMock()
     validator.rollout = WaveRollout(
         ExecutorRolloutTracker(validator.redis_service), validator.miner_service.task_service, validator.default_extra

@@ -31,6 +31,7 @@ class NodeCheckLease:
     # grows with every lease taken, so the later of two checks of a node has the larger one
     run_id: int
     yield_requested: asyncio.Event = field(default_factory=asyncio.Event)
+    released: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class NodeCheckLocks:
@@ -76,6 +77,10 @@ class NodeCheckLocks:
             leases[0] for leases in self._leases_by_executor.values() if leases[0].owner is CheckOwner.RECHECK
         ]
 
+    def recheck_lease_of(self, executor_id: str) -> NodeCheckLease | None:
+        leases = self._leases_by_executor.get(executor_id)
+        return leases[0] if leases and leases[0].owner is CheckOwner.RECHECK else None
+
     def ask_wave_to_yield(self, executor_id: str) -> None:
         for lease in self._leases_by_executor.get(executor_id, []):
             if lease.owner is CheckOwner.WAVE:
@@ -83,6 +88,7 @@ class NodeCheckLocks:
 
     def release(self, lease: NodeCheckLease) -> None:
         # by identity: a late release of an ended run never frees the lease of a newer one
+        lease.released.set()
         leases = self._leases_by_executor.get(lease.executor_id, [])
         remaining = [held for held in leases if held is not lease]
         if remaining:

@@ -1,5 +1,6 @@
 """DAH-8886: the full recheck verdicts that count for a wave in place of the wave's own check of the node."""
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -9,8 +10,9 @@ from services.efa_link_probe import has_live_efa_port
 from services.node_check_locks import NodeOfMiner
 from services.roce_link_probe import roce_fabric_host_of
 from services.task.checks.duplicate_executor import _gpu_uuids
-from services.task.models import JobResult
-from services.task.result_handler import rental_pay_flags
+from services.executor_rollout import _carried_row
+from services.task.messages import CYCLE_END_READ_REASONS
+from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
 
 from core.config import settings
 
@@ -21,6 +23,13 @@ VERDICT_BETWEEN_WAVES_MAX_AGE_SECONDS = settings.BLOCKS_FOR_JOB * SECONDS_PER_BL
 
 def is_roce_or_efa_host(result: JobResult) -> bool:
     return roce_fabric_host_of(result) is not None or has_live_efa_port(result)
+
+
+def has_verdict_of_a_full_check(result: JobResult) -> bool:
+    return not result.session_lost_in_port_check and result.failure_reason_code not in (
+        *CYCLE_END_READ_REASONS,
+        VALIDATOR_REDIS_UNAVAILABLE,
+    )
 
 
 def keep_idle_checks_of_earlier_pass(later_pass: JobResult, earlier_result: JobResult) -> None:
@@ -69,7 +78,10 @@ class WaveNodeResults:
         self._rented_at_wave_start = rented_at_wave_start
         self._drop_held_resets_of_node = drop_held_resets_of_node
         self._recheck_verdicts: dict[NodeOfMiner, RecordedVerdict] = {}
-        self._executor_ids_checked_by_wave: set[str] = set()
+        self._nodes_checked_by_wave: set[NodeOfMiner] = set()
+        self._nodes_yielded_to_a_running_recheck: set[NodeOfMiner] = set()
+        self._no_yielded_node_is_being_rechecked = asyncio.Event()
+        self._no_yielded_node_is_being_rechecked.set()
         self._cycle_recorded_checked_nodes_as_validated = False
         # rented, a RoCE or EFA host, other GPUs than published, listed by two miners: no recheck runs on these
         # while the wave is open
@@ -86,9 +98,7 @@ class WaveNodeResults:
             or (accepted is not None and accepted.result.run_id > verdict.result.run_id)
         ):
             return
-        result_for_this_wave = verdict.result.model_copy(
-            deep=True, update=self._fields_bound_to_this_wave(verdict.result)
-        )
+        result_for_this_wave = self._result_as_this_wave_pays_it(verdict)
         if accepted is not None:
             keep_idle_checks_of_earlier_pass(result_for_this_wave, accepted.result)
         self._recheck_verdicts[verdict.node] = RecordedVerdict(
@@ -102,12 +112,20 @@ class WaveNodeResults:
         rented = self._rented_at_wave_start
         return bool(rented) and str(executor_id).lower() in {str(rented_id).lower() for rented_id in rented.executors}
 
-    def _fields_bound_to_this_wave(self, recheck_result: JobResult) -> dict[str, object]:
+    def _result_as_this_wave_pays_it(self, verdict: RecordedVerdict) -> JobResult:
+        recheck_result = verdict.result.model_copy(deep=True)
         rented = self._rented_at_wave_start
         if not rented or recheck_result.job_batch_id == self.job_batch_id:
-            return {"job_batch_id": self.job_batch_id}
-        # a recheck started under an earlier cycle read its pay flags from that cycle's list
-        return {"job_batch_id": self.job_batch_id, **rental_pay_flags(rented, recheck_result.executor_info.uuid)}
+            return recheck_result.model_copy(update={"job_batch_id": self.job_batch_id})
+        # a recheck started under an earlier cycle read its pay flags, ban and filler averages from that cycle's list
+        return _carried_row(
+            recheck_result,
+            recheck_result,
+            rented,
+            verdict.miner_hotkey,
+            verdict.miner_coldkey,
+            job_batch_id=self.job_batch_id,
+        )
 
     def accepted_result_of_run(self, miner_hotkey: str, recheck_result: JobResult) -> JobResult | None:
         accepted = self._recheck_verdicts.get(NodeOfMiner.of(miner_hotkey, recheck_result.executor_info.uuid))
@@ -118,17 +136,36 @@ class WaveNodeResults:
     def has_verdict(self, miner_hotkey: str, executor_id: str) -> bool:
         return NodeOfMiner.of(miner_hotkey, executor_id) in self._recheck_verdicts
 
-    def record_node_checked_by_wave(self, result: JobResult) -> None:
-        executor_id = str(result.executor_info.uuid).lower()
-        self._executor_ids_checked_by_wave.add(executor_id)
+    def record_node_checked_by_wave(self, result: JobResult, miner_hotkey: str) -> None:
+        if has_verdict_of_a_full_check(result):
+            self._nodes_checked_by_wave.add(NodeOfMiner.of(miner_hotkey, result.executor_info.uuid))
         if result.is_rented or is_roce_or_efa_host(result):
-            self._executor_ids_kept_for_the_wave.add(executor_id)
+            self.keep_node_for_the_wave(result.executor_info.uuid)
 
-    def was_checked_by_wave(self, executor_id: str) -> bool:
-        return str(executor_id).lower() in self._executor_ids_checked_by_wave
+    def was_checked_by_wave(self, miner_hotkey: str, executor_id: str) -> bool:
+        return NodeOfMiner.of(miner_hotkey, executor_id) in self._nodes_checked_by_wave
 
-    def has_check_the_cycle_has_not_recorded_as_validated(self, executor_id: str) -> bool:
-        return not self._cycle_recorded_checked_nodes_as_validated and self.was_checked_by_wave(executor_id)
+    def has_check_the_cycle_has_not_recorded_as_validated(self, miner_hotkey: str, executor_id: str) -> bool:
+        return not self._cycle_recorded_checked_nodes_as_validated and self.was_checked_by_wave(
+            miner_hotkey, executor_id
+        )
+
+    def note_node_yielded_to_recheck(self, node: NodeOfMiner) -> None:
+        self._nodes_yielded_to_a_running_recheck.add(node)
+        self._no_yielded_node_is_being_rechecked.clear()
+
+    def note_recheck_of_node_ended(self, node: NodeOfMiner) -> None:
+        self._nodes_yielded_to_a_running_recheck.discard(node)
+        if not self._nodes_yielded_to_a_running_recheck:
+            self._no_yielded_node_is_being_rechecked.set()
+
+    async def wait_for_rechecks_of_yielded_nodes(self, max_seconds: float) -> None:
+        # a node the wave gave up has no row until its recheck ends; closing before that costs it the cycle
+        if max_seconds <= 0:
+            return
+        waiting = asyncio.ensure_future(self._no_yielded_node_is_being_rechecked.wait())
+        await asyncio.wait([waiting], timeout=max_seconds)
+        waiting.cancel()
 
     def note_cycle_recorded_checked_nodes_as_validated(self) -> None:
         self._cycle_recorded_checked_nodes_as_validated = True
@@ -170,15 +207,24 @@ class WaveNodeResults:
             if node.miner_hotkey == miner_hotkey and node not in nodes_with_a_wave_row
         ]
 
-    def merge_into(self, results_by_hotkey: dict[str, list[JobResult]], coldkeys: dict[str, str | None]) -> None:
-        # a miner whose job timed out still gets the rows of its rechecked nodes
-        for verdict in list(self._recheck_verdicts.values()):
-            miner_hotkey = verdict.miner_hotkey
+    def merge_into(
+        self,
+        results_by_hotkey: dict[str, list[JobResult]],
+        coldkeys: dict[str, str | None],
+        miner_hotkeys_of_the_wave: set[str],
+    ) -> None:
+        # a miner whose job timed out still gets the rows of its rechecked nodes; one the wave did not ask gets none
+        coldkey_by_rechecked_miner: dict[str, str] = {
+            verdict.miner_hotkey: verdict.miner_coldkey
+            for verdict in self._recheck_verdicts.values()
+            if verdict.miner_hotkey in miner_hotkeys_of_the_wave
+        }
+        for miner_hotkey, miner_coldkey in coldkey_by_rechecked_miner.items():
             results_by_hotkey[miner_hotkey] = self.rows_counted_for_the_cycle(
                 miner_hotkey, results_by_hotkey.get(miner_hotkey, [])
             )
             if not coldkeys.get(miner_hotkey):
-                coldkeys[miner_hotkey] = verdict.miner_coldkey
+                coldkeys[miner_hotkey] = miner_coldkey
 
     def close(self) -> None:
         self.is_closed = True
@@ -223,3 +269,7 @@ class RecheckVerdicts:
     def note_cycle_recorded_checked_nodes_as_validated(self) -> None:
         if self.wave_results is not None:
             self.wave_results.note_cycle_recorded_checked_nodes_as_validated()
+
+    def note_recheck_of_node_ended(self, node: NodeOfMiner) -> None:
+        if self.wave_results is not None:
+            self.wave_results.note_recheck_of_node_ended(node)

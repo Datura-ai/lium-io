@@ -1,6 +1,6 @@
 import logging
 import pytest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from constants import TOTAL_BURN_EMISSION
 
@@ -1753,6 +1753,7 @@ async def test_wave_finish_line_carries_the_wave_duration_cpu_and_miner_counts(
 async def test_cycle_claims_survive_a_failed_validation_marker_write(validator_with_mocks):
     validator = validator_with_mocks
     validator.redis_service.mark_executors_validated = AsyncMock(side_effect=ConnectionError("redis down"))
+    validator.miner_service.recheck_verdicts = Mock()
 
     await validator.mark_executors_validated(["node"])
 

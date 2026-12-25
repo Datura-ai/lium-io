@@ -97,4 +97,4 @@ async def test_an_executor_listed_twice_is_one_gpu_in_its_idle_tier(rest_miner_s
 def test_a_list_without_repeats_is_handed_on_unchanged(rest_miner_service):
     listed = [_executor_info("exec-a"), _executor_info("exec-b")]
 
-    assert rest_miner_service._claim_for_cycle(_payload(), listed, {}, None) == listed
+    assert rest_miner_service._claim_for_cycle(_payload(), listed, {}, None, None) == listed

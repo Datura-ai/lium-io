@@ -36,7 +36,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
 from services.executor_rollout import RolloutWindow, rollout_grace_reason
 from services.miner_service import MinerService
-from services.node_check_locks import CheckOwner, NodeCheckLease
+from services.node_check_locks import CheckOwner, NodeCheckLease, NodeOfMiner
 from services.redis_service import EXPRESS_REDIS_SLOT
 from services.task.messages import CYCLE_END_READ_REASONS, RENTED_AFTER_START_REASONS, ExecutorImageMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
@@ -471,7 +471,7 @@ class ExpressLane:
                     or (
                         wave_results is not None
                         and (
-                            wave_results.has_check_the_cycle_has_not_recorded_as_validated(executor.id)
+                            wave_results.has_check_the_cycle_has_not_recorded_as_validated(miner_hotkey, executor.id)
                             or wave_results.has_verdict(miner_hotkey, executor.id)
                         )
                     )
@@ -516,19 +516,8 @@ class ExpressLane:
         # The validator's prep is synchronous and there is no await between here and the holds
         # below, so the directory these inputs name is the current one and each hold keeps it
         # until its verification ends.
-        inputs = self.cycle_inputs()
+        inputs = self._cycle_inputs_whose_job_files_exist()
         if inputs is None:
-            return 0
-        directory = inputs.encrypted_files.tmp_directory
-        if not os.path.isdir(directory):
-            # Something outside the validator removed the current cycle's files. A verification
-            # without them fails as if the node had; skip the tick instead.
-            logger.warning(
-                _m(
-                    "[express] Job files directory is missing, skipping this tick",
-                    extra=get_extra_info({"directory": directory}),
-                )
-            )
             return 0
 
         running_rechecks = locks.recheck_leases()
@@ -552,6 +541,8 @@ class ExpressLane:
         for pending in sorted(candidates, key=lambda candidate: not candidate.asked_wave_to_yield):
             if pending in waiting_for_the_wave_to_yield:
                 continue
+            # the wave let go of the node, or was replaced by a new one: the reservation ended with it
+            pending.asked_wave_to_yield = False
             if room <= 0:
                 break
             if (
@@ -591,21 +582,48 @@ class ExpressLane:
             lease = locks.take_for_recheck(pending.executor.id, pending.miner_hotkey)
             if lease is None:
                 continue
-            pending.asked_wave_to_yield = False
             room -= 1
             per_miner[pending.miner_hotkey] += 1
-            if pending.requested:
-                self._recheck_runs[pending.executor.id] += 1
-            self._directories_in_use[directory] += 1
-            task = asyncio.create_task(self._verify(pending, miner, inputs, rented_data, lease))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+            self._start_verification(pending, miner, inputs, rented_data, lease)
             launched += 1
         # only here: an await inside the loop would let a new cycle remove the job files the runs above start on
         for pending in rechecks_a_later_wave_served:
             with suppress(Exception):
                 await self._end_recheck(pending)
         return launched
+
+    def _cycle_inputs_whose_job_files_exist(self) -> CycleInputs | None:
+        inputs = self.cycle_inputs()
+        if inputs is None:
+            return None
+        directory = inputs.encrypted_files.tmp_directory
+        if not os.path.isdir(directory):
+            # Something outside the validator removed the current cycle's files. A verification
+            # without them fails as if the node had; skip the tick instead.
+            logger.warning(
+                _m(
+                    "[express] Job files directory is missing, skipping this tick",
+                    extra=get_extra_info({"directory": directory}),
+                )
+            )
+            return None
+        return inputs
+
+    def _start_verification(
+        self,
+        pending: _Pending,
+        miner: bittensor.NeuronInfo,
+        inputs: CycleInputs,
+        rented_data: RentedExecutorsResponse,
+        lease: NodeCheckLease,
+    ) -> None:
+        # no await here: the hold on the job files directory is taken before a new cycle can remove it
+        if pending.requested:
+            self._recheck_runs[pending.executor.id] += 1
+        self._directories_in_use[inputs.encrypted_files.tmp_directory] += 1
+        task = asyncio.create_task(self._verify(pending, miner, inputs, rented_data, lease))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     def _current_wave_job_batch_id(self) -> str | None:
         wave_results = self.miner_service.recheck_verdicts.wave_results
@@ -626,7 +644,7 @@ class ExpressLane:
         return (
             wave_results is not None
             and wave_results.job_batch_id != pending.wave_at_first_sight
-            and wave_results.was_checked_by_wave(pending.executor.id)
+            and wave_results.was_checked_by_wave(pending.miner_hotkey, pending.executor.id)
         )
 
     def _cycle_bound_recheck_deadline(self, inputs: CycleInputs) -> float | None:
@@ -733,6 +751,9 @@ class ExpressLane:
             if pending.requested and self._recheck_runs.get(executor_id, 0) >= RECHECK_MAX_RUNS:
                 with suppress(Exception):
                     await self._end_recheck(pending)
+            self.miner_service.recheck_verdicts.note_recheck_of_node_ended(
+                NodeOfMiner.of(pending.miner_hotkey, executor_id)
+            )
             self.miner_service.release_lease_once_probe_container_is_gone(lease)
             self._directories_in_use[directory] -= 1
             if self._directories_in_use[directory] <= 0:
@@ -865,7 +886,7 @@ class ExpressLane:
             is_express_lane_run=True,
         )
         if passed:
-            self.miner_service.forget_early_unreachable_publish_of(result)
+            self.miner_service.count_passed_recheck_in_the_waves_outage_share(result, miner.hotkey)
         pending.recheck_deadline = None
         if not should_run_first_pass_again:
             # A failed first pass that runs again keeps the request: the next tick selects it.

@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import logging
+import time
 
 import bittensor
 from payload_models.payloads import MinerJobRequestPayload
@@ -83,6 +84,7 @@ class MinerWave:
         # the miners' answers that came in before the cycle's wait ran out, with each node's newest recheck verdict
         # in place; the rest are cancelled
         wave = WaveResults(results_by_hotkey={}, coldkeys={}, timed_out_miners=0)
+        wait_ends_at = time.monotonic() + settings.JOB_TIME_OUT - 50
 
         # asyncio.wait rejects an empty set.
         if jobs:
@@ -98,11 +100,12 @@ class MinerWave:
             task.cancel()
         wave.timed_out_miners = len(pending)
 
+        await node_results.wait_for_rechecks_of_yielded_nodes(wait_ends_at - time.monotonic())
         # DAH-6951: no early publish may land after the cycle publishes its final results.
         await self.stop_early_publishes()
         # DAH-8886: closed and merged with no await between, so no verdict is accepted and then left out
         node_results.close()
-        node_results.merge_into(wave.results_by_hotkey, wave.coldkeys)
+        node_results.merge_into(wave.results_by_hotkey, wave.coldkeys, set(jobs.values()))
         return wave
 
     def _record_job_result(
