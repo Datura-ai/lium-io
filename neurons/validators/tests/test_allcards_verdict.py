@@ -455,9 +455,8 @@ async def test_a_skipped_cycle_still_fails_a_failed_single_card_run(context_fact
             raise single_card
         return single_card
 
-    result, _ = await _cycle(
-        context_factory, svc, SimpleNamespace(run=run), redis=_proven(FakeRedis()), rented_data=_live_rental()
-    )
+    ssh = SimpleNamespace(run=run, is_closed=lambda: False)
+    result, _ = await _cycle(context_factory, svc, ssh, redis=_proven(FakeRedis()), rented_data=_live_rental())
 
     assert result.passed is False
     assert result.event.reason_code == Msg.VERIFY_FAILED.reason

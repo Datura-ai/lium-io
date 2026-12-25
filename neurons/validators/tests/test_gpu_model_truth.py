@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -1483,7 +1483,8 @@ async def test_a_wrong_uuid_after_the_stop_fails_the_node_and_removes_the_filler
         return _DueCardService(answer) if card else SamplingValidationService(result=answer)
 
     def without_filler(service):
-        return context_factory(services=build_services(validation=service, redis=redis), state=build_state(specs=TWO_H100))
+        services = build_services(validation=service, redis=redis)
+        return context_factory(services=services, state=build_state(specs=TWO_H100), ssh=MagicMock())
 
     ctx = _two_card_filler_ctx(context_factory, redis, service_answering(WRONG_UUID))
     await redis.set(capability._full_check_due_key(ctx), str(card))

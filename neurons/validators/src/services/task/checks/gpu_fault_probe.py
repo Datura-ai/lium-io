@@ -95,9 +95,11 @@ class GpuFaultProbeCheck:
     replays_after_session_drop = False
     fatal = True
 
-    def __init__(self, is_post_rental_recheck: bool = False):
+    def __init__(self, is_post_rental_recheck: bool = False, heat_seconds: int = 0):
         # is_post_rental_recheck: probe even beside an active filler (the post-rental recheck, DAH-4482)
         self.is_post_rental_recheck = is_post_rental_recheck
+        # DAH-8759: dense load on every card at once after the fault rounds
+        self.heat_seconds = heat_seconds
 
     async def run(self, ctx: Context) -> CheckResult:
         filler_container = get_filler_only_container(ctx)
@@ -116,9 +118,10 @@ class GpuFaultProbeCheck:
         if self.is_post_rental_recheck:
             # the recheck after a rental: a card that hangs its kernels every cycle must not list again
             command += " --hang-in-kernels-is-fault"
-        run = await ctx.runner.run(
-            command, timeout=PROBE_TIMEOUT_SECONDS, retryable=False, stdin_text=probe_source()
-        )
+        if self.heat_seconds:
+            command += f" --heat-seconds {self.heat_seconds}"
+        timeout = PROBE_TIMEOUT_SECONDS + self.heat_seconds
+        run = await ctx.runner.run(command, timeout=timeout, retryable=False, stdin_text=probe_source())
         report = _parse_report(run.stdout)
         what: dict[str, Any] = {
             "executor_uuid": ctx.executor.uuid,
@@ -130,7 +133,7 @@ class GpuFaultProbeCheck:
             # no verdict came back: the SSH channel stalled or the interpreter hung outside its workers.
             # A card that hangs its worker is reported by the probe itself, so this is not a GPU fault.
             what.update(
-                error=f"probe did not finish in {PROBE_TIMEOUT_SECONDS}s (SSH timeout, no verdict)",
+                error=f"probe did not finish in {timeout}s (SSH timeout, no verdict)",
                 stdout_tail=run.stdout[-OUTPUT_TAIL_CHARS:],
                 stderr_tail=run.stderr[-OUTPUT_TAIL_CHARS:],
             )
@@ -155,6 +158,9 @@ class GpuFaultProbeCheck:
                 event=render_message(Msg.PROBE_OK, ctx=ctx, check_id=self.check_id, what=what),
             )
         if status == "fault":
+            from .post_rental_gpu_recheck import restart_gpu_loss_load  # it imports this module
+
+            await restart_gpu_loss_load(ctx)
             faults = _cap(report.get("faults"))
             error = (
                 "; ".join(str(fault) for fault in faults if fault is not None)
@@ -280,6 +286,8 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
                     "elapsed_s",
                     "working_set_mb",
                     "jit_ms",
+                    "heat_s",
+                    "heat_error",
                 )
                 if key in device
             }

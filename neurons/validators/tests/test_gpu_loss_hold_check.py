@@ -241,6 +241,12 @@ async def test_a_dropout_keeps_the_node_hidden_while_cards_are_missing_with_no_t
     assert RECHECK_KEY not in redis.store  # the load test is owed once the cards are back
 
 
+@pytest.fixture(autouse=True)
+def _no_load_owed(monkeypatch):
+    # the load summed over cycles has its own tests in test_post_rental_gpu_recheck.py
+    monkeypatch.setattr(post_rental_gpu_recheck, "GPU_LOSS_LOAD_SECONDS", 0)
+
+
 def _hold_then_load_test_pipeline(context_factory, redis, *, all_cards, probe):
     ctx = _ctx(context_factory, redis, pods=())
     validation = FakeValidation(all_cards)

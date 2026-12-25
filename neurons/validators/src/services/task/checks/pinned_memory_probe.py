@@ -13,6 +13,7 @@ from ..messages import PinnedMemoryProbeMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from .capability import get_filler_only_container, lium_workload_live_now
+from .post_rental_gpu_recheck import restart_gpu_loss_load
 
 # Stdlib-only, shipped over stdin like the kernel-fault probe (DAH-3035): nothing to upload or update.
 PROBE_SOURCE_PATH = Path(__file__).resolve().parents[3] / "miner_jobs" / "pinned_memory_probe.py"
@@ -134,6 +135,7 @@ class PinnedMemoryProbeCheck:
                         event=event,
                         updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)},
                     )
+            await restart_gpu_loss_load(ctx)
             event = render_message(Msg.PROBE_FAILED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=False, event=event)
         what["error"] = _cap(report.get("error")) or f"probe status {_cap(status)!r}"

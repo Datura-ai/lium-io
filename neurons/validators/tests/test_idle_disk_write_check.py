@@ -13,9 +13,11 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.redis_service import create_started_at_key
+from services.task.availability import run_availability_errors
 from services.task.checks import idle_disk_write as module
 from services.task.checks import task_time
 from services.task.checks.idle_disk_write import IdleDiskWriteCheck
+from services.task.pipeline import Pipeline
 from services.task.runner import SSHCommandResult
 
 from tests.helpers import build_services, build_state, default_executor, make_context
@@ -94,9 +96,10 @@ class Clock:
 
 
 @contextmanager
-def flags(enabled=True):
+def flags(enabled=True, enforce=True):
     fake = SimpleNamespace(
         IDLE_DISK_WRITE_CHECK_ENABLED=enabled,
+        IDLE_DISK_WRITE_ENFORCE_ENABLED=enforce,
         RENTED_THROUGHPUT_DISK_MIN_MB_PER_S=50.0,
         RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S=200.0,
         IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S=5.0,
@@ -131,14 +134,62 @@ def writes(runner) -> int:
 
 
 @pytest.mark.parametrize(("mb_per_s", "verdict"), [(12.8, "fail"), (400, "pass")])
-async def test_logs_the_write_speed_card_and_provider_and_always_passes(caplog, mb_per_s, verdict):
+async def test_logs_the_write_speed_card_and_provider_and_one_reading_passes(caplog, mb_per_s, verdict):
     with flags() as clock, caplog.at_level("INFO"):
         ctx, runner, _ = make_ctx(clock, IDLE, write(mb_per_s))
         res = await IdleDiskWriteCheck().run(ctx)
     assert res.passed and not IdleDiskWriteCheck.fatal and writes(runner) == 1
     extra = next(r for r in caplog.records if r.getMessage() == "IDLE_DISK_WRITE").msg.extra
     assert extra["shadow_verdict"] == verdict and extra["mb_per_s"] == pytest.approx(mb_per_s, rel=0.01)
-    assert extra["gpu_model"] == "NVIDIA B200" and extra["miner_hotkey"] == "miner-hotkey" and not extra["enforced"]
+    assert extra["gpu_model"] == "NVIDIA B200" and extra["miner_hotkey"] == "miner-hotkey" and extra["enforced"]
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+async def test_the_second_slow_reading_an_hour_later_hides_the_node_until_one_passes(enforce):
+    with flags(enforce=enforce) as clock:
+        ctx, runner, _ = make_ctx(clock, IDLE, write(13))
+        assert (await IdleDiskWriteCheck().run(ctx)).passed
+        clock.now += module.SLOW_RETRY_SECONDS - 1
+        assert (await IdleDiskWriteCheck().run(ctx)).passed and writes(runner) == 1
+
+        clock.now += 1
+        runner.answers = [IDLE, write(13)]
+        slow = await IdleDiskWriteCheck().run(ctx)
+        assert writes(runner) == 2
+        clock.now += 900  # not due: the last reading still holds
+        held = await IdleDiskWriteCheck().run(ctx)
+        assert writes(runner) == 2
+        for res in (slow, held):
+            assert res.passed and res.event.is_availability_error == enforce
+            assert not res.fatal and res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(13, rel=0.01)
+
+        clock.now += module.SLOW_RETRY_SECONDS
+        runner.answers = [IDLE, write(400)]
+        res = await IdleDiskWriteCheck().run(ctx)
+        assert writes(runner) == 3 and res.passed and not res.event.is_availability_error
+        clock.now += module.SLOW_RETRY_SECONDS
+        await IdleDiskWriteCheck().run(ctx)
+        assert writes(runner) == 3  # back to once a day
+
+
+async def test_a_session_that_drops_does_not_make_the_slow_disk_fail_the_run():
+    with flags() as clock:
+        ctx, _, redis = make_ctx(clock, IDLE, write(13))
+        redis.store[module._reading_key(ctx)] = f"13.0:{clock.now}:1"
+        ctx = ctx.model_copy(update={"ssh": SimpleNamespace(is_closed=lambda: True)})
+        ok, events, _ = await Pipeline([IdleDiskWriteCheck()], AsyncMock(), reconnect=AsyncMock()).run(ctx)
+    assert ok and [e.reason_code for e in events] == ["IDLE_DISK_WRITE_SLOW"]
+    assert [e["reason_code"] for e in run_availability_errors(ok, events)] == ["IDLE_DISK_WRITE_SLOW"]
+
+
+async def test_a_fast_reading_between_two_slow_ones_starts_the_count_again():
+    with flags() as clock:
+        ctx, runner, _ = make_ctx(clock)
+        for mb_per_s, wait in ((13, 3600), (400, 86400), (13, 3600)):
+            runner.answers = [IDLE, write(mb_per_s)]
+            assert (await IdleDiskWriteCheck().run(ctx)).passed
+            clock.now += wait
+    assert writes(runner) == 3
 
 
 async def test_measures_a_filler_node_but_not_while_its_docker_root_disk_is_busy():
@@ -318,7 +369,7 @@ def sustained_writes(runner) -> int:
     return sum(module.SUSTAINED_MARKER in c for c in runner.commands)
 
 
-async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_short_write(caplog):
+async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_the_short_write_when_it_passes(caplog):
     with flags() as clock, caplog.at_level("INFO"):
         ctx, runner, _ = make_ctx(clock, IDLE, write(2982), SUSTAINED, rented_data=NO_RENTS)
         res = await IdleDiskWriteCheck().run(ctx)
@@ -327,6 +378,39 @@ async def test_logs_the_sustained_write_past_the_drive_cache_and_sends_only_the_
     assert extra["sustained_tail_mb_per_s"] == pytest.approx(1.35 * GIB / 15 / 1e6, rel=0.01)
     assert extra["sustained_mb_per_s"] == pytest.approx(4 * GIB / 30 / 1e6, rel=0.01)
     assert res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(2982, rel=0.01)
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+async def test_a_disk_that_is_slow_only_past_its_cache_hides_the_node_on_the_second_reading(enforce):
+    slow_tail = f"lium_disk_sustained bytes={4 * GIB} start=10 end=40 rc=124 mid=25 mid_bytes={4 * GIB - 300_000_000}\n"
+    with flags(enforce=enforce) as clock:
+        ctx, runner, _ = make_ctx(clock, IDLE, write(2982), slow_tail, rented_data=NO_RENTS)
+        first = await IdleDiskWriteCheck().run(ctx)
+        clock.now += module.SLOW_RETRY_SECONDS
+        runner.answers = [IDLE, write(2982), slow_tail]
+        second = await IdleDiskWriteCheck().run(ctx)
+        clock.now += module.SLOW_RETRY_SECONDS
+        runner.answers = [IDLE, write(2982), SUSTAINED]
+        third = await IdleDiskWriteCheck().run(ctx)
+    assert sustained_writes(runner) == 3
+    assert [r.event.is_availability_error for r in (first, second, third)] == [False, enforce, False]
+    assert second.updates["state"].specs[module.SPECS_KEY] == pytest.approx(20 if enforce else 2982, rel=0.01)
+
+
+@pytest.mark.parametrize(("slow_write", "held"), [("short", False), ("long", True)])
+async def test_a_short_pass_ends_the_count_of_a_slow_long_write_only_with_a_long_pass(slow_write, held):
+    slow_tail = f"lium_disk_sustained bytes={4 * GIB} start=10 end=40 rc=124 mid=25 mid_bytes={4 * GIB - 300_000_000}\n"
+    slow = [IDLE, write(2982), slow_tail] if slow_write == "long" else [IDLE, write(13), SUSTAINED]
+    no_long = "lium_disk_sustained skipped=low_space\n"
+    with flags() as clock:
+        ctx, runner, _ = make_ctx(clock, rented_data=NO_RENTS)
+        hidden = []
+        for answers in (slow, slow, [IDLE, write(2982), no_long], [IDLE, write(2982), SUSTAINED]):
+            runner.answers = list(answers)
+            hidden.append((await IdleDiskWriteCheck().run(ctx)).event.is_availability_error)
+            clock.now += module.SLOW_RETRY_SECONDS if len(hidden) < 3 or held else module.INTERVAL_SECONDS
+    assert sustained_writes(runner) == 4
+    assert hidden == [False, True, held, False]
 
 
 async def test_a_sustained_write_that_fails_keeps_the_short_reading():
@@ -397,6 +481,19 @@ def test_a_write_done_before_the_half_way_sample_logs_its_own_speed_and_no_tail(
 def test_a_disk_that_stalls_after_the_half_way_sample_logs_a_zero_tail():
     line = f"lium_disk_sustained bytes={GIB} start=0 end=30 rc=124 mid=15 mid_bytes={GIB}\n"
     assert module.parse_sustained(line)["sustained_tail_mb_per_s"] == 0
+
+
+@pytest.mark.parametrize(
+    ("chunks", "full", "tail"),
+    [
+        (11, 29.0, 52.7),  # a chunk cut after 1 s: 53 MB/s, not the 49 its lost bytes would read
+        (1, 15.1, 8.9),  # one more chunk and then a stall: at most two chunks in 15 s, never 671
+    ],
+)
+def test_the_tail_rate_stops_at_the_last_whole_chunk(chunks, full, tail):
+    n = GIB + chunks * 64 * 1024**2
+    line = f"lium_disk_sustained bytes={n} start=0 end=30 rc=124 mid=15 mid_bytes={GIB} full={full}\n"
+    assert module.parse_sustained(line)["sustained_tail_mb_per_s"] == pytest.approx(tail, rel=0.01)
 
 
 @pytest.mark.parametrize(("free_kib", "error"), [(4 * 1024**2, None), (4 * 1024**2 - 1024, "low_space")])

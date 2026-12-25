@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock
+
 import pytest
 
 from neurons.validators.src.services.task.checks.capability import (
@@ -112,7 +114,7 @@ async def test_capability_check(
     state = build_state(specs=specs)
 
     # Create context with our mocked services
-    ctx = context_factory(services=services, config=config, state=state)
+    ctx = context_factory(services=services, config=config, state=state, ssh=MagicMock())
 
     # Run the check
     result = await CapabilityCheck().run(ctx)

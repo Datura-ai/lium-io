@@ -664,6 +664,13 @@ class PostRentalGpuRecheckMessages:
         category="env",
         impact="Proceed",
     )
+    LOAD_MEASURED = MessageTemplate(
+        event="GPU load after a dropout: measured only",
+        reason="GPU_LOSS_LOAD_MEASURED",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
     FAILED = MessageTemplate(
         event="Post-rental GPU recheck failed",
         reason="POST_RENTAL_GPU_RECHECK_FAILED",
@@ -2560,13 +2567,25 @@ class ContainerOutboundMessages:
 
 
 class IdleDiskWriteMessages:
-    # DAH-5320: shadow only; the reading itself is the IDLE_DISK_WRITE log line
+    # DAH-5320: the reading itself is the IDLE_DISK_WRITE log line
     LOGGED = MessageTemplate(
-        event="Idle node disk write speed logged (not enforced)",
+        event="Idle node disk write speed logged",
         reason="IDLE_DISK_WRITE_LOGGED",
         severity="info",
         category="runtime",
         impact="Proceed",
+    )
+    SLOW = MessageTemplate(
+        event="The disk under the Docker data directory writes too slowly for rentals",
+        reason="IDLE_DISK_WRITE_SLOW",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Hidden and takes no new rentals until a write test passes; the score is not changed",
+        remediation=(
+            "Two write tests in a row were below the minimum. Move the Docker data directory to an SSD or NVMe disk, "
+            "or stop what else writes to that disk. The test repeats about every hour while the node is idle, and the "
+            "node is listed again after the first one that passes"
+        ),
     )
 
 

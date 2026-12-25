@@ -143,6 +143,7 @@ async def test_first_pass_capability_call_sizes_the_matmul_from_the_budget(conte
         services=build_services(validation=failing),
         config=build_context_config(first_pass=True),
         state=build_state(specs={"gpu": {"count": 1}}),
+        ssh=MagicMock(),
     )
     assert (await CapabilityCheck().run(ctx)).passed is False
 

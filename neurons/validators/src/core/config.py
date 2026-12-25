@@ -636,6 +636,9 @@ class Settings(BaseSettings):
     GPU_MEMORY_HEALTH_ENFORCEMENT_ENABLED: bool = Field(
         env="GPU_MEMORY_HEALTH_ENFORCEMENT_ENABLED", default=True
     )
+    # DAH-8759: a node back from a GPU dropout lists only after 30 minutes of load on every card
+    # (PostRentalGpuRecheckCheck). Off: it lists after the short probes, and one cycle's load is only logged.
+    GPU_LOSS_LOAD_ENFORCE_ENABLED: bool = Field(env="GPU_LOSS_LOAD_ENFORCE_ENABLED", default=False)
     # F-1599 — a 64 MB pinned-host-memory H2D/D2H round trip on every GPU of an idle node, compared on the host.
     # A TDX guest whose GPUs are not in CC mode passed every check yet could not DMA pinned memory (8x H200,
     # 13 Oct). CHECK runs it; wrong data, a copy error or a hung copy fails the node (enforced since the shadow
@@ -748,8 +751,8 @@ class Settings(BaseSettings):
 
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
     # once a day per node (skipped while the docker root disk already moves DISK_BUSY_MB_PER_S) and logs
-    # IDLE_DISK_WRITE with a shadow verdict against DISK_MIN_MB_PER_S. Logged only; ENFORCE_ENABLED is read by nothing
-    # yet (the follow-up zeroes the score on a slow disk).
+    # IDLE_DISK_WRITE with a verdict against DISK_MIN_MB_PER_S. With ENFORCE_ENABLED two slow readings in a row, an hour
+    # apart, hide the node from new rentals until a reading passes. Off: measured and logged only.
     IDLE_DISK_WRITE_CHECK_ENABLED: bool = Field(env="IDLE_DISK_WRITE_CHECK_ENABLED", default=True)
     IDLE_DISK_WRITE_ENFORCE_ENABLED: bool = Field(
         env="IDLE_DISK_WRITE_ENFORCE_ENABLED", default=False
