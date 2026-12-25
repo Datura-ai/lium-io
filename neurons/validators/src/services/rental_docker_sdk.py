@@ -757,17 +757,22 @@ class RentalDockerSdkClient:
 
     async def image_default_command(self, *, image: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """The local image's (Entrypoint, Cmd) as `docker run` would use them with no override."""
-        config = await self._image_config(image)
+        config = (await self._image_attrs(image)).get("Config") or {}
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
     async def image_environment(self, *, image: str) -> dict[str, str]:
         """The variables the local image sets itself (its ENV lines)."""
-        config = await self._image_config(image)
+        config = (await self._image_attrs(image)).get("Config") or {}
         return {key: value for key, _, value in (line.partition("=") for line in config.get("Env") or ())}
 
-    async def _image_config(self, image: str) -> dict[str, Any]:
+    async def _image_attrs(self, image: str) -> dict[str, Any]:
+        return await self._retry_once_on_transport_drop(
+            operation="inspect image", attempt=lambda: self._image_attrs_once(image)
+        )
+
+    async def _image_attrs_once(self, image: str) -> dict[str, Any]:
         try:
-            return (await _in_docker_thread(self._api_client.inspect_image, image)).get("Config") or {}
+            return await _in_docker_thread(self._api_client.inspect_image, image)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect image failed", exc)
@@ -776,18 +781,7 @@ class RentalDockerSdkClient:
     async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
         """The local image's immutable Id and its declared VOLUME paths (Config.Volumes), read in one inspection:
         the create runs that Id, so a tag moved since cannot bring paths the run spec did not plan."""
-        return await self._retry_once_on_transport_drop(
-            operation="inspect image volumes",
-            attempt=lambda: self._image_volume_targets_once(image=image),
-        )
-
-    async def _image_volume_targets_once(self, *, image: str) -> tuple[str, tuple[str, ...]]:
-        try:
-            image_attrs = await _in_docker_thread(self._api_client.inspect_image, image)
-        except Exception as exc:
-            raise RentalDockerOperationError(
-                _wrap_error_message("Docker SDK inspect image failed", exc)
-            ) from exc
+        image_attrs = await self._image_attrs(image)
         image_id = image_attrs.get("Id")
         if not isinstance(image_id, str) or not image_id:
             raise RentalDockerOperationError("Docker SDK inspect image returned no Id")

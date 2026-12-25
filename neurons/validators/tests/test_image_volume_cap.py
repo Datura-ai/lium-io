@@ -354,8 +354,14 @@ async def test_a_cut_off_copy_of_the_images_files_never_counts_as_the_volumes_da
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drops", [1, 2])
-async def test_the_image_volume_read_retries_once_after_a_dropped_ssh_session(drops):
-    image = {"Id": "sha256:" + "2" * 64, "Config": {"Volumes": {"/data": {}}}}
+@pytest.mark.parametrize(("read", "answer"), [
+    ("image_volume_targets", ("sha256:" + "2" * 64, ("/data",))),
+    ("image_environment", {"node.name": "a"}),
+    ("image_default_command", (("/entry.sh",), ("serve",))),
+])
+async def test_an_image_read_retries_once_after_a_dropped_ssh_session(drops, read, answer):
+    config = {"Volumes": {"/data": {}}, "Env": ["node.name=a"], "Entrypoint": ["/entry.sh"], "Cmd": ["serve"]}
+    image = {"Id": "sha256:" + "2" * 64, "Config": config}
     reads, reopened = [], []
 
     def inspect_image(name):
@@ -367,10 +373,10 @@ async def test_the_image_volume_read_retries_once_after_a_dropped_ssh_session(dr
     adapter = SimpleNamespace(reopen_transport=lambda: reopened.append(True))
     client = RentalDockerSdkClient(SimpleNamespace(inspect_image=inspect_image, _custom_adapter=adapter))
     if drops == 1:
-        assert await client.image_volume_targets(image="repo:tag") == (image["Id"], ("/data",))
+        assert await getattr(client, read)(image="repo:tag") == answer
     else:
         with pytest.raises(RentalDockerTransportError):  # named as the connection's failure, not the image's
-            await client.image_volume_targets(image="repo:tag")
+            await getattr(client, read)(image="repo:tag")
     assert len(reads) == 2 and reopened == [True]
 
 
