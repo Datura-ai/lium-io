@@ -26,6 +26,7 @@ import contextlib
 import logging
 import os
 import re
+import shlex
 import subprocess
 from unittest.mock import AsyncMock, Mock
 
@@ -1167,7 +1168,7 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
     exports = [c for c in esl.seen if "docker save" in c]
     assert (ok, len(exports)) == ((True, 1) if loaded else (False, 0))
     if loaded:  # the mark read before the grants is what the export compares under the lock
-        assert "= '2026-12-04 10:00:00.000000000 +0000' ]" in exports[0]
+        assert "= '2026-12-04 10:00:00.000000000 +0000' ]" in shlex.split(exports[0])[-1]
     else:  # refused before the build container exists: no build volume is ever sized on an unreadable node
         assert step == "build_volume_unmeasured"
         assert not any("--runtime=sysbox-runc" in c for c in esl.seen + ssh_client.calls)
