@@ -48,6 +48,7 @@ from .port_count import PortCountCheck
 from .post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from .provider_maintenance import ProviderMaintenanceCheck
 from .provider_side_load import ProviderSideLoadCheck
+from .reclaimable_secure import ReclaimableSecureCheck
 from .registry_pull import RegistryPullCheck
 from .rental_egress_guard import RentalEgressGuardCheck
 from .rental_network import RentalNetworkCheck
@@ -108,6 +109,7 @@ __all__ = [
     "GpuUsageCheck",
     "GpuVramPrecheck",
     "GraceHostArchCheck",
+    "ReclaimableSecureCheck",
     "SpecFloorCheck",
     "GpuModelVerdictCheck",
     "HardwareIdentityCheck",

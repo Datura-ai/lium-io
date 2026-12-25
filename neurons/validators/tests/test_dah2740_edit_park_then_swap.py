@@ -808,7 +808,8 @@ async def test_a_failed_edit_outliving_its_ssh_key_still_restores_the_pod_under_
     assert isinstance(result, FailedContainerRequest)
     assert key["purged"]
     client.start.assert_awaited_once()  # the original pod was started again
-    assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id)]  # under the pod's host start lock
+    # under the pod's host start lock, a GB10's GPU page pool emptied before the start
+    assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id), docker_service.EMPTY_GPU_PAGE_POOL]
     assert True not in dials  # nothing authenticated after the purge
     assert len(dials) == 2  # the guard's connection and the start lock's, both at the edit's start
     assert all(p.close.called for p in holders if p.stdout.readline.await_count)  # the lock went with its hold

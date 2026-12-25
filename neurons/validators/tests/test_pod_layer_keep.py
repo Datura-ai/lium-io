@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -17,6 +18,7 @@ from miner_jobs import pod_layer_swap
 from payload_models.payloads import (
     ContainerCreated,
     ContainerWarningCode,
+    CustomOptions,
     ExternalVolumeInfo,
     FailedContainerErrorCodes,
     FailedContainerRequest,
@@ -105,15 +107,21 @@ def recreate(monkeypatch):
     monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
     monkeypatch.setattr("services.docker_service._PORT_ALLOCATED_RETRY_SLEEP_SEC", 0)
 
-    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), mounts=(), guard_refusal=None, capped=True, subpaths=True, **payload):
+    async def go(helper, after_undo="running", on_node="", start_error=None, start_takes=0, redis_set=None, volume_driver=None, stopped_pod_gpus=None, image_volumes=(), mounts=(), guard_refusal=None, capped=True, subpaths=True, volume_read=None, rented_since=None, **payload):
         svc.redis_service.set.side_effect = redis_set
         # a custom build: with the pod's container there, neither its build nor its tag is used
         defaults = {"local_volume": "volume_x", "keep_container_layer": True, "dockerfile_content": "FROM scratch"}
         payload = _payload(**{**defaults, **payload})
         ssh = _ssh_recording(after_undo=after_undo)
         answer = ssh.run.side_effect
+        listed = SimpleNamespace(pod_id=payload.pod_id, created_at=rented_since)
+        rented = SimpleNamespace(executors={payload.executor_id: SimpleNamespace(pods=[listed])})
+        svc.backend_client = Mock(get_rented_executors_now=AsyncMock(return_value=rented))
 
         def run(cmd, *args, **kwargs):
+            if "ls -A /v" in cmd:
+                ssh.commands.append(cmd)
+                return volume_read or _ssh_result(exit_status=125, stderr="docker: no answer")
             if cmd == f"/usr/bin/docker inspect -f '{{{{.Id}}}}' {NEW}":
                 return _ssh_result(stdout=on_node, exit_status=0 if on_node else 1)
             if stopped_pod_gpus is not None:
@@ -553,6 +561,89 @@ async def test_with_no_container_left_the_pod_starts_from_its_image_and_the_rent
     assert helper.events == ["open", "prepare", "close"]
     spec = plain.await_args.kwargs["run_spec"]
     assert spec.keep_layer is None and spec.image == done.payload.docker_image
+
+
+BOOT, NOW, HOUR = 1_700_000_000, int(time.time()), 3600
+BEFORE_BOOT, HOURS_BEFORE, HOURS_AFTER, AFTER_BOOT = (
+    datetime.fromtimestamp(BOOT + hours * HOUR, timezone.utc) for hours in (-24, -3, 3, 24)
+)
+
+
+@pytest.mark.parametrize(
+    "path, read, rented_since, starts",
+    [
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT + 60} {BOOT} {NOW}\n"), BEFORE_BOOT, False),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT + 60} {BOOT} {NOW}\n"), BEFORE_BOOT, False),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT + 60} {BOOT} {NOW}\n"), BEFORE_BOOT.replace(tzinfo=None), False),
+        # the host's clock is 7 h behind ours: the pod is older than the boot
+        ("/root", _ssh_result(stdout=f"empty {BOOT - 7 * HOUR + 60} {BOOT - 7 * HOUR + 60} {BOOT - 7 * HOUR} {NOW - 7 * HOUR}\n"), HOURS_BEFORE, False),
+        # the kept volume, with files, never used, or emptied by the renter
+        ("/root", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT - 60} {BOOT} {NOW}\n"), BEFORE_BOOT, True),
+        ("/root", _ssh_result(stdout=""), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout=""), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT - 60} {BOOT - 60} {BOOT} {NOW}\n"), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT + 60} {BOOT} {NOW}\n"), AFTER_BOOT, True),
+        # 7 h ahead: the pod was rented after the boot, and its volume never used
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 7 * HOUR + 60} {BOOT + 7 * HOUR + 60} {BOOT + 7 * HOUR} {NOW + 7 * HOUR}\n"), HOURS_AFTER, True),
+        # not certain: the pod starts as before
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT + 60} {BOOT} {NOW}\n"), None, True),
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 60} {BOOT + 60} {BOOT} {NOW}\n"), None, True),
+        ("/workspace", _ssh_result(stdout=f"empty 0 {BOOT + 60} {BOOT} {NOW}\n"), BEFORE_BOOT, True),
+        # the host's clock went back after the volume was made
+        ("/workspace", _ssh_result(stdout=f"empty {NOW} {NOW} {BOOT - 7 * HOUR} {NOW - 7 * HOUR}\n"), BEFORE_BOOT, True),
+        # made while the host's clock was ahead, which was set right before the boot, and emptied later
+        ("/workspace", _ssh_result(stdout=f"empty {BOOT + 90} {BOOT + 400} {BOOT} {NOW}\n"), BEFORE_BOOT, True),
+        ("/root", _ssh_result(stdout=f"empty {BOOT + 90} {BOOT + 30} {BOOT} {NOW}\n"), BEFORE_BOOT, True),
+        ("/workspace", _ssh_result(stdout="empty\n"), BEFORE_BOOT, True),
+        ("/root", _ssh_result(exit_status=125, stderr="cannot pull"), BEFORE_BOOT, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_with_no_container_left_a_new_empty_volume_under_the_pods_name_is_refused(
+    recreate, monkeypatch, path, read, rented_since, starts
+):
+    plain = AsyncMock(return_value="cid")
+    monkeypatch.setattr(DockerService, "_run_rental_docker_create_with_port_retry", plain)
+    done = await recreate(
+        Helper(container=None),
+        dockerfile_content=None,
+        volume_read=read,
+        rented_since=rented_since,
+        custom_options=CustomOptions(volumes=[f"volume_x:{path}"]),
+    )
+
+    if starts:
+        assert isinstance(done.result, ContainerCreated)
+        assert ContainerWarningCode.ContainerLayerGone in done.result.warnings
+    else:
+        assert isinstance(done.result, FailedContainerRequest)
+        assert done.result.failure_step == "workspace_volume_missing"
+        plain.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_volumes_age_is_read_as_its_birth_time_with_a_stat_that_knows_it(recreate, monkeypatch):
+    # QA of #2995: a file deleted after the reboot moved the change time, and the kept volume was refused as new
+    monkeypatch.setattr(DockerService, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
+    done = await recreate(Helper(container=None), dockerfile_content=None)
+
+    [read] = [command for command in done.commands if "ls -A /v" in command]
+    assert "stat -c %W /v" in read and "daturaai/compute-subnet-executor:latest" in read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asked", [{}, {"container": None, "encrypted": True}])
+async def test_a_kept_container_or_an_encrypted_volume_is_not_asked_whether_it_is_new(recreate, monkeypatch, asked):
+    asked = dict(asked)
+    if encrypted := asked.pop("encrypted", False):
+        monkeypatch.setattr(DockerService, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
+        monkeypatch.setattr(DockerService, "_volume_holds_gocryptfs", AsyncMock(return_value=False))
+    done = await recreate(
+        Helper(**asked), enable_volume_encryption=encrypted, volume_read=_ssh_result(stdout=f"empty {BOOT + 60} {BOOT + 60} {BOOT} {NOW}\n")
+    )
+
+    assert getattr(done.result, "failure_step", None) != "workspace_volume_missing"
+    assert not [command for command in done.commands if "ls -A /v" in command]
 
 
 @pytest.mark.asyncio

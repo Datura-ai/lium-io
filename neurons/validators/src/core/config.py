@@ -2,6 +2,7 @@ import functools
 import logging
 import pathlib
 import re
+from datetime import UTC, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
@@ -13,7 +14,7 @@ from datura.chain import (
     ChainEndpoint,
     chain_endpoint_candidates,
 )
-from pydantic import Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 if TYPE_CHECKING:
@@ -252,6 +253,10 @@ class Settings(BaseSettings):
         pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$",
     )
 
+    # DAH-7683: on = a free node whose Linux kernel is older than MIN_IDLE_PAY_KERNEL (services/const.py) earns no idle
+    # incentive. Off by default: turned on only after providers got the announcement and the deadline passed.
+    OLD_KERNEL_IDLE_PAY_GATE_ENABLED: bool = Field(env="OLD_KERNEL_IDLE_PAY_GATE_ENABLED", default=False)
+
     TIME_DELTA_FOR_EMISSION: float = 0.01
 
     # Read version from version.txt
@@ -338,7 +343,8 @@ class Settings(BaseSettings):
         env="POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", default=False
     )
     # A rental container with a memory limit runs with swap off (--memory-swap = --memory) and
-    # RENTAL_CONTAINER_OOM_SCORE_ADJ, so a host-wide OOM picks its processes before the executor. The
+    # at most RENTAL_CONTAINER_OOM_SCORE_ADJ (docker_service._rental_oom_score_adj), so a host-wide OOM prefers
+    # its processes to the executor and a storage helper to both. The
     # memory limit stays the backend's memory_gb. 0 or below would protect the renter over host services, and Docker
     # refuses anything past 1000, which would fail every rental create.
     RENTAL_CONTAINER_OOM_SCORE_ADJ: int = Field(
@@ -732,6 +738,12 @@ class Settings(BaseSettings):
     DISK_PRESSURE_CHECK_ENABLED: bool = Field(env="DISK_PRESSURE_CHECK_ENABLED", default=True)
     DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED: bool = Field(
         env="DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", default=False
+    )
+
+    # DAH-8895: ReclaimableSecureCheck fails a free Secure node on a machine its cloud can take back from this time on,
+    # the one announced to providers. Before it: logged only.
+    RECLAIMABLE_SECURE_ENFORCE_FROM: AwareDatetime = Field(
+        env="RECLAIMABLE_SECURE_ENFORCE_FROM", default=datetime(2026, 12, 26, 12, tzinfo=UTC)
     )
 
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes

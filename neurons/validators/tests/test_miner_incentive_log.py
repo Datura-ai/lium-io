@@ -51,6 +51,7 @@ def test_reason_enum_pins_the_stable_code_contract():
         "insufficient_ram_for_vram",
         "filler_low_output",
         "rented_score_zeroed",
+        "kernel_below_minimum",
     }
 
 
