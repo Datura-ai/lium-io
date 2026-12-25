@@ -349,7 +349,7 @@ async def test_a_lead_that_lapsed_during_a_slow_loop_and_that_nobody_took_is_kep
     token = client._lead_lock.local.token
     await asyncio.sleep(0.1)
 
-    time.sleep(1.5)  # the loop stalls past the lease
+    time.sleep(1.5)  # noqa: ASYNC251 - the loop stalls past the lease
     await asyncio.sleep(0.5)
 
     assert not client.draining and not client._lead_task.done()
