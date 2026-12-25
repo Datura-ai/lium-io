@@ -5110,7 +5110,8 @@ def _start_after_mount(
     The volume is mounted after the container starts. Without the wait such a command exits first, and the mount
     then meets a container Docker restarted. A named path the image itself has starts at once: the mount hides it.
     Bounded, so a restart nobody remounts still runs its command. ``volume_dirs``, the image's VOLUME paths inside the
-    workspace: any command waits for them, without a bound, since the mount would hide what it wrote there before.
+    workspace: every command waits for them, also one whose named path is there already, and without a bound, since
+    the mount would hide what it wrote there before.
     """
     named = set(re.findall(rf"(?<![\w./-]){re.escape(plaintext_path.rstrip('/'))}/[\w./+@-]*\w", start))
     if not named and not volume_dirs:
@@ -5123,7 +5124,7 @@ def _start_after_mount(
             (ready, f"[ -w {shlex.quote(plaintext_path)} ]", *(f"[ -d {shlex.quote(path)} ]" for path in volume_dirs))
         )
         bound = ""
-    in_image = "".join(f"[ -e {shlex.quote(path)} ] || " for path in sorted(named))
+    in_image = "" if volume_dirs else "".join(f"[ -e {shlex.quote(path)} ] || " for path in sorted(named))
     return (
         "sh",
         "-c",
@@ -5141,7 +5142,8 @@ def _carry_dotted_variables(environment: dict[str, str]) -> tuple[str, ...]:
     dotted = [key for key in environment if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
     if not dotted:
         return ()
-    carriers = {f"LIUM_ENV_{i}": f"{key}={environment[key]}" for i, key in enumerate(dotted)}
+    free = [name for i in range(len(environment) + len(dotted)) if (name := f"LIUM_ENV_{i}") not in environment]
+    carriers = {name: f"{key}={environment[key]}" for name, key in zip(free, dotted)}
     environment.update(carriers)
     unset = " ".join(f"-u {name}" for name in carriers)
     values = " ".join(f'"${name}"' for name in carriers)
@@ -7461,8 +7463,10 @@ class DockerService:
         raise_exception: bool = True,
         stdin_data: str | None = None,
         check_exit_status: bool = False,
+        stream_output: bool = True,
     ) -> tuple[bool, str]:
-        """Run `command` over ssh, streaming its output to the pod log.
+        """Run `command` over ssh, streaming its output to the pod log unless `stream_output` is off (host output
+        the renter must not read: it is only returned).
 
         A step fails on stderr output or on the streamer's `timeout`. With
         `check_exit_status=True` it also fails on any non-zero exit status,
@@ -7492,7 +7496,7 @@ class DockerService:
                     process.stdin.write(stdin_data)
                     process.stdin.write_eof()
                 streamed = self._stream_process_output(
-                    process, log_tag, check_exit_status=check_exit_status
+                    process, log_tag, check_exit_status=check_exit_status, stream_output=stream_output
                 )
                 if timeout != 0:
                     status, error = await asyncio.wait_for(streamed, timeout=timeout)
@@ -7519,17 +7523,21 @@ class DockerService:
 
         return status, error
 
-    async def _stream_process_output(self, process, log_tag, check_exit_status: bool = False):
+    async def _stream_process_output(self, process, log_tag, check_exit_status: bool = False, stream_output: bool = True):
         status = True
         error = ''
 
+        async def stream(text: str, log_status: str) -> None:
+            if stream_output:
+                await self.stream_log(text, log_status, log_tag)
+
         async for line in process.stdout:
-            await self.stream_log(line.strip(), "success", log_tag)
+            await stream(line.strip(), "success")
 
         async for line in process.stderr:
             status = False
             error += line.strip() + "\n"
-            await self.stream_log(line.strip(), "error", log_tag)
+            await stream(line.strip(), "error")
 
         if check_exit_status:
             # Both streams are at EOF; the exit status arrives with the
@@ -7544,7 +7552,7 @@ class DockerService:
                 else:
                     detail = f"Process exited with status {exit_status}"
                 error += detail + "\n"
-                await self.stream_log(detail, "error", log_tag)
+                await stream(detail, "error")
 
         return status, error
 
@@ -12982,14 +12990,12 @@ class DockerService:
                         raise_exception=False,
                         # the lock wait ends silently (exit 96): only the exit status says nothing was loaded
                         check_exit_status=True,
+                        stream_output=False,
                     ),
                 )
             finally:
                 export_reporter.cancel()
             if not ok:
-                # 124: the host's own `timeout` ended it before the streamer's did
-                if stream_timed_out(err) or (err or "").rstrip().endswith("Process exited with status 124"):
-                    return CustomBuildOutcome(False, "build_timeout", f"image export exceeded {export_timeout_s} s")
                 # The stderr here is the HOST daemon's `docker load` (paths, disk state), not the
                 # renter's build: it goes to ops, the renter gets a fixed reason.
                 logger.error(
@@ -13000,9 +13006,14 @@ class DockerService:
                         ),
                     )
                 )
-                if CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER in (err or ""):
-                    return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
-                return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON)
+                failed_step, reason = "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON
+                # 124: the host's own `timeout` ended it before the streamer's did
+                if stream_timed_out(err) or (err or "").rstrip().endswith("Process exited with status 124"):
+                    failed_step, reason = "build_timeout", f"image export exceeded {export_timeout_s} s"
+                elif CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER in (err or ""):
+                    reason = CUSTOM_BUILD_EXPORT_NO_ROOM_REASON
+                await self.stream_log(reason, "error", log_tag)
+                return CustomBuildOutcome(False, failed_step, reason)
 
             return CustomBuildOutcome(True, None, None)
         finally:
@@ -14709,6 +14720,8 @@ class DockerService:
                             taken.update(mount.target for mount in _build_cache_volume_mounts(payload, set(taken)))
                             if payload.is_sysbox and payload.storage_limit_gb and _is_vloopback_driver(reused_driver or ""):
                                 taken.add(_DEFAULT_DOCKER_ROOT_DIR)
+                            if _wants_quote_socket(payload, in_cvm=bool(executor_info.tdx_quote)):
+                                taken.add(quote_socket_pod_mount().target)
                             inside_workspace = _keepable_image_volumes(
                                 image_volume_targets,
                                 taken,

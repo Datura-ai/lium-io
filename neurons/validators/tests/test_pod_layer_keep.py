@@ -269,6 +269,18 @@ async def test_a_recreate_its_image_volumes_refuse_never_stops_the_pod(recreate,
 
 
 @pytest.mark.asyncio
+async def test_an_image_volume_the_quote_socket_covers_does_not_refuse_the_recreate(recreate, monkeypatch):
+    monkeypatch.setattr(docker_service, "_wants_quote_socket", lambda payload, in_cvm: True)
+    monkeypatch.setattr(docker_service.DockerService, "_ensure_pod_quote_socket", AsyncMock(return_value=True))
+    helper = Helper()
+    socket = docker_service.quote_socket_pod_mount().target
+    done = await recreate(helper, image_volumes=(socket,), capped=False, subpaths=False)
+
+    assert isinstance(done.result, ContainerCreated)
+    assert "commit" in helper.events
+
+
+@pytest.mark.asyncio
 async def test_a_kept_pod_keeps_its_image_name_on_the_label(recreate):
     helper = Helper()
     done = await recreate(helper, dockerfile_content=None)

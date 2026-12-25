@@ -9904,13 +9904,16 @@ def test_a_start_command_on_the_encrypted_volume_waits_for_the_mount(tmp_path, o
     assert started.communicate(timeout=10)[0] == "started\n"
 
 
-def test_an_encrypted_pod_with_image_volumes_starts_once_their_directories_are_in_the_mount(tmp_path):
+@pytest.mark.parametrize("start", ["", "serve {cache}", "sh {volume}/launch.sh"])
+def test_an_encrypted_pod_with_image_volumes_starts_once_their_directories_are_in_the_mount(tmp_path, start):
     volume, mounts = tmp_path / "root", tmp_path / "mounts"
     cache = volume / "cache"
     cache.mkdir(parents=True)  # the tmpfs the mount will cover
+    (volume / "launch.sh").write_text("")  # the image's own: also a start that names a path already there waits
     mounts.write_text("")
-    environment = {"discovery.type": "single-node", "PATH": os.environ["PATH"]}
-    prefix = docker_service_module._start_after_mount(str(volume), "", str(mounts), (str(cache),))
+    environment = {"discovery.type": "single-node", "LIUM_ENV_0": "the renter's", "PATH": os.environ["PATH"]}
+    start = start.format(cache=cache, volume=volume)
+    prefix = docker_service_module._start_after_mount(str(volume), start, str(mounts), (str(cache),))
     prefix += docker_service_module._carry_dotted_variables(environment)
     assert "single-node" not in " ".join(prefix)  # the run spec's entrypoint is logged
     started = subprocess.Popen([*prefix, "env"], env=environment, stdout=subprocess.PIPE, text=True)
@@ -9924,7 +9927,8 @@ def test_an_encrypted_pod_with_image_volumes_starts_once_their_directories_are_i
     cache.mkdir()
 
     names = started.communicate(timeout=10)[0]
-    assert "discovery.type=single-node\n" in names and "LIUM_ENV" not in names
+    assert "discovery.type=single-node\n" in names
+    assert "LIUM_ENV_0=the renter's\n" in names and names.count("LIUM_ENV") == 1
 
 
 def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path):

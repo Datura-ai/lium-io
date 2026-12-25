@@ -1435,6 +1435,44 @@ async def test_an_export_that_never_got_the_node_disk_lock_is_no_built_image(svc
 
 
 @pytest.mark.asyncio
+async def test_the_renter_never_reads_what_the_host_printed_during_the_export(svc, monkeypatch, caplog):
+    from services.docker_service import CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER, CUSTOM_BUILD_EXPORT_NO_ROOM_REASON
+
+    async def lines(*texts):
+        for text in texts:
+            yield text
+
+    printed = f"{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=123456 /var/lib/docker"
+    process = AsyncMock(stdout=lines("Loaded /var/lib/docker\n"), stderr=lines(printed + "\n"), exit_status=97)
+    real = svc.execute_and_stream_logs
+
+    @contextlib.asynccontextmanager
+    async def opened(command):
+        yield process
+
+    async def esl(**kwargs):
+        if "docker save" not in kwargs["command"]:
+            return (True, "")
+        return await real(**{**kwargs, "ssh_client": Mock(create_process=opened)})
+
+    streamed = AsyncMock()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", streamed)
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    with caplog.at_level("ERROR"):
+        outcome = await svc._custom_build_image(
+            ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+        )
+
+    assert tuple(outcome) == (False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
+    texts = [call.args[0] for call in streamed.await_args_list]
+    assert texts[-1] == CUSTOM_BUILD_EXPORT_NO_ROOM_REASON
+    assert not [text for text in texts if "/var/lib/docker" in text or "status 97" in text]
+    assert [text for text in _log_record_texts(caplog) if printed in text]  # ops still read it
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "host_driver, containerd_refusal, loaded",
     [
