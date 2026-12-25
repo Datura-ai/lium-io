@@ -6611,7 +6611,7 @@ class DockerService:
             booted_at += asked_at - host_now
             if created_at is None or created_at.replace(tzinfo=created_at.tzinfo or timezone.utc) >= booted_at:
                 return False
-            times = {"volume_made_at": made_at + asked_at - host_now, "host_booted_at": booted_at, "pod_created_at": created_at}
+            times = {"volume_made_at": made_at + (asked_at - host_now), "host_booted_at": booted_at, "pod_created_at": created_at}
             logger.warning(
                 _m(
                     "The volume under the pod's name is new and empty; refusing the pod",
