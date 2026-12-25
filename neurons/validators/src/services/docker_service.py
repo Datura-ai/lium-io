@@ -5160,14 +5160,15 @@ def _start_after_mount(
     )
 
 
-def _carry_dotted_variables(environment: dict[str, str]) -> tuple[str, ...]:
-    """`env` arguments that give the command the variables `sh` drops (`discovery.type`): each rides in a variable of a
-    plain name, so its value is in no logged command."""
-    dotted = [key for key in environment if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
+def _carry_dotted_variables(environment: dict[str, str], image_environment: dict[str, str]) -> tuple[str, ...]:
+    """`env` arguments that give the command the variables `sh` drops (`discovery.type`), the image's own too: each
+    rides in a variable of a plain name, so its value is in no logged command."""
+    every = {**image_environment, **environment}
+    dotted = [key for key in every if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)]
     if not dotted:
         return ()
-    free = [name for i in range(len(environment) + len(dotted)) if (name := f"LIUM_ENV_{i}") not in environment]
-    carriers = {name: f"{key}={environment[key]}" for name, key in zip(free, dotted)}
+    free = [name for i in range(len(every) + len(dotted)) if (name := f"LIUM_ENV_{i}") not in every]
+    carriers = {name: f"{key}={every[key]}" for name, key in zip(free, dotted)}
     environment.update(carriers)
     unset = " ".join(f"-u {name}" for name in carriers)
     values = " ".join(f'"${name}"' for name in carriers)
@@ -15545,9 +15546,10 @@ class DockerService:
                         if wait := _start_after_mount(local_volume_path, start, volume_dirs=run_spec.tmpfs):
                             if not entrypoint and not run_spec.tmpfs:
                                 entrypoint = (await docker_client.image_default_command(image=run_spec.image))[0]
+                            image_environment = await docker_client.image_environment(image=run_spec.image)
                             run_spec.command = command
                             run_spec.entrypoint = (
-                                *wait, *_carry_dotted_variables(run_spec.environment), *entrypoint
+                                *wait, *_carry_dotted_variables(run_spec.environment, image_environment), *entrypoint
                             )
 
                 logger.info(

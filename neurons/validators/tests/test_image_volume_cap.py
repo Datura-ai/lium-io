@@ -375,6 +375,13 @@ async def test_the_image_volume_read_retries_once_after_a_dropped_ssh_session(dr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("env", "read"), [(None, {}), (["PATH=/bin", "node.name=a=b"], {"PATH": "/bin", "node.name": "a=b"})])
+async def test_the_images_own_variables_are_read(env, read):
+    client = RentalDockerSdkClient(_Api([], image={"Config": {"Env": env}}))
+    assert await client.image_environment(image="repo:tag") == read
+
+
+@pytest.mark.asyncio
 async def test_an_image_inspection_without_an_id_is_refused():
     with pytest.raises(RentalDockerOperationError):
         await RentalDockerSdkClient(_Api([], image={"Config": {}})).image_volume_targets(image="repo:tag")

@@ -9912,10 +9912,12 @@ def test_an_encrypted_pod_with_image_volumes_starts_once_their_directories_are_i
     (volume / "launch.sh").write_text("")  # the image's own: also a start that names a path already there waits
     mounts.write_text("")
     environment = {"discovery.type": "single-node", "LIUM_ENV_0": "the renter's", "PATH": os.environ["PATH"]}
+    image_environment = {"discovery.type": "zen", "node.name": "a b=c", "LIUM_ENV_1": "the image's"}
     start = start.format(cache=cache, volume=volume)
     prefix = docker_service_module._start_after_mount(str(volume), start, str(mounts), (str(cache),))
-    prefix += docker_service_module._carry_dotted_variables(environment)
+    prefix += docker_service_module._carry_dotted_variables(environment, image_environment)
     assert "single-node" not in " ".join(prefix)  # the run spec's entrypoint is logged
+    environment = {**image_environment, **environment}  # as Docker does
     started = subprocess.Popen([*prefix, "env"], env=environment, stdout=subprocess.PIPE, text=True)
 
     with pytest.raises(subprocess.TimeoutExpired):
@@ -9927,8 +9929,9 @@ def test_an_encrypted_pod_with_image_volumes_starts_once_their_directories_are_i
     cache.mkdir()
 
     names = started.communicate(timeout=10)[0]
-    assert "discovery.type=single-node\n" in names
-    assert "LIUM_ENV_0=the renter's\n" in names and names.count("LIUM_ENV") == 1
+    assert "discovery.type=single-node\n" in names and "node.name=a b=c\n" in names
+    assert "LIUM_ENV_0=the renter's\n" in names and "LIUM_ENV_1=the image's\n" in names
+    assert names.count("LIUM_ENV") == 2
 
 
 def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path):
@@ -9951,6 +9954,7 @@ def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("image_environment", [{}, {"node.name": "a"}])
 @pytest.mark.parametrize(
     ("startup_commands", "entrypoint", "environment", "wrapped", "inspect_error", "image_volumes"),
     [
@@ -9965,7 +9969,8 @@ def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path)
     ],
 )
 async def test_create_container_holds_only_a_start_command_on_the_encrypted_volume(
-    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error, image_volumes
+    docker_service, monkeypatch, startup_commands, entrypoint, environment, wrapped, inspect_error, image_volumes,
+    image_environment,
 ):
     monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
     _patch_create_container_happy_path(docker_service, monkeypatch)
@@ -9973,6 +9978,7 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
     monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock())
     client = docker_service.rental_docker_client_factory.client
     client.image_default_command = AsyncMock(return_value=(("/entry.sh",), ("serve",)), side_effect=inspect_error)
+    client.image_environment = AsyncMock(return_value=image_environment)
     image_id = "sha256:" + "5" * 64
     client.image_volume_targets = AsyncMock(return_value=(image_id, image_volumes))
     monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
@@ -10026,7 +10032,8 @@ async def test_create_container_holds_only_a_start_command_on_the_encrypted_volu
     else:
         assert run_spec.entrypoint[:2] == ("sh", "-c")
         assert run_spec.entrypoint[3] == "sh" and run_spec.entrypoint[-len(wrapped):] == wrapped
-        assert (len(run_spec.entrypoint) > 4 + len(wrapped)) is bool(environment)
+        assert (len(run_spec.entrypoint) > 4 + len(wrapped)) is bool(environment or image_environment)
+        assert client.image_environment.await_args.kwargs == {"image": image_id}
         assert all(f"[ -d {path} ]" in run_spec.entrypoint[2] for path in image_volumes)
         if not entrypoint:  # the image the create runs, not the tag
             assert client.image_default_command.await_args.kwargs == {"image": image_id}

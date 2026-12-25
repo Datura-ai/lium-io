@@ -757,14 +757,21 @@ class RentalDockerSdkClient:
 
     async def image_default_command(self, *, image: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """The local image's (Entrypoint, Cmd) as `docker run` would use them with no override."""
+        config = await self._image_config(image)
+        return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
+
+    async def image_environment(self, *, image: str) -> dict[str, str]:
+        """The variables the local image sets itself (its ENV lines)."""
+        config = await self._image_config(image)
+        return {key: value for key, _, value in (line.partition("=") for line in config.get("Env") or ())}
+
+    async def _image_config(self, image: str) -> dict[str, Any]:
         try:
-            image_attrs = await _in_docker_thread(self._api_client.inspect_image, image)
-            config = image_attrs.get("Config") or {}
+            return (await _in_docker_thread(self._api_client.inspect_image, image)).get("Config") or {}
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
-        return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
     async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
         """The local image's immutable Id and its declared VOLUME paths (Config.Volumes), read in one inspection:
