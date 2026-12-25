@@ -229,6 +229,24 @@ async def test_the_same_cards_under_another_model_name_are_reset_once_then_verif
 
 
 @pytest.mark.asyncio
+async def test_cards_added_to_an_idle_node_are_reset_once_then_verified_under_the_same_node(context_factory):
+    """Regression: an idle node with GPUs added failed every cycle until its provider added it again as a new node."""
+    service = _redis_service()
+    service.publish = AsyncMock()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002")
+    grown = "gpu-001,gpu-002,gpu-003,gpu-004"
+
+    ok, _, record = await _cycle(service, handler, context_factory, uuids=grown)
+    assert ok is False and record["uuids"] == "gpu-001,gpu-002" and record["spec"].endswith(":4")
+
+    for count in (1, 2):
+        ok, _, record = await _cycle(service, handler, context_factory, uuids=grown)
+        assert ok is True and record["uuids"] == grown and record["count"] == count
+    assert service.publish.await_count == 1  # one reset for the whole change
+
+
+@pytest.mark.asyncio
 async def test_other_cards_of_another_model_never_verify_under_the_node(context_factory):
     """Another machine behind the node (a full set of other cards, another model) fails every cycle: the record
     keeps the node's model and cards, so it is never verified, listed or billed as the other model under this id."""

@@ -26,6 +26,11 @@ def full_set_changed(anchor: list[str], current: list[str]) -> bool:
     return bool(anchor) and len(current) == len(anchor) and set(current) != set(anchor)
 
 
+def cards_added(anchor: list[str], current: list[str]) -> bool:
+    """Every anchored card is still listed, with more cards beside them: the owner put GPUs into the same machine."""
+    return bool(anchor) and set(anchor) < set(current)
+
+
 # DAH-6546: the same GPU under two datacenter names, one explicit pair as the backend's GPU-set move treats it
 # (executor_gpu.py _swap_model); never a broad grouping, which could let a node swap to a weaker GPU without a reset
 _SAME_MODEL = {H100_SXM: H100_PCIE, "NVIDIA B300 SXM6 PC": "NVIDIA B300 SXM6 AC"}
@@ -76,7 +81,10 @@ class GpuFingerprintCheck:
     SpecChangeCheck fails them. The same
     GPU UUIDs listed by two nodes at once is judged by DuplicateExecutorCheck, not here.
 
-    Any other difference (cards missing, or a card count that changed) is fatal with a verification reset and
+    Cards added beside every anchored one (`cards_added`) on a node with no live rental take the same path, so the
+    node keeps its ID: SpecChangeCheck resets it once for the new count, the next cycle anchors and verifies the set.
+
+    Any other difference (cards missing, or cards added under a live rental) is fatal with a verification reset and
     keeps the anchor: GPU_MISSING (DAH-3457) when only anchored cards are missing, GPU_UUID_CHANGED otherwise. The node passes again on the first cycle that shows the full set. This check runs
     before SpecChangeCheck (pipeline_factory), so every such change is filed here, and SpecChangeCheck only fires
     when the UUIDs match but the model:count string differs. Added cards another node's anchor holds fail it the same
@@ -115,7 +123,7 @@ class GpuFingerprintCheck:
             )
         seen = {"duplicate_uuid": True} if duplicated else {}
 
-        if full_set_changed(anchor, current):
+        if full_set_changed(anchor, current) or (cards_added(anchor, current) and not has_live_rental(ctx)):
             prev_spec = verified.get("spec") or ""
             current_spec = ctx.state.gpu_model_count or ""
             if prev_spec and current_spec and listed_model(prev_spec) != listed_model(current_spec):
@@ -129,9 +137,9 @@ class GpuFingerprintCheck:
                 )
                 return CheckResult(passed=True, event=event)
             # not a fault (owner decision, 29 Oct): anchor the new set and verify it now, rented or idle
-            logger.info("GPU set of executor %s changed in full; re-anchored: %s", ctx.executor.uuid, current_uuids)
+            logger.info("GPU set of executor %s changed; re-anchored: %s", ctx.executor.uuid, current_uuids)
             # other cards: the last probe proved the old ones, so the node is listed again on a probe of these
-            await revoke_rental_probe_pass(ctx, "full GPU set changed")
+            await revoke_rental_probe_pass(ctx, "GPU set changed")
             event = render_message(
                 Msg.UUID_OK,
                 ctx=ctx,
