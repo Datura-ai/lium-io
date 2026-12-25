@@ -2622,7 +2622,7 @@ async def test_the_key_removal_waits_for_this_miners_teardowns_only():
         done.append(name)
 
     for hotkey, seconds in (("miner-a", 0.05), ("miner-b", 5)):
-        task = asyncio.create_task(teardown(hotkey, seconds), name=f"{module._TEARDOWN_TASK_PREFIX}{hotkey}")
+        task = asyncio.create_task(teardown(hotkey, seconds), name=f"{module._TEARDOWN_TASK_PREFIX}{hotkey}:node")
         module._TEARDOWNS_AFTER_VERDICT.add(task)
         task.add_done_callback(module._TEARDOWNS_AFTER_VERDICT.discard)
 
@@ -2640,7 +2640,7 @@ async def test_the_teardown_wait_never_outlasts_the_job():
     async def stuck():
         await asyncio.Event().wait()
 
-    task = asyncio.create_task(stuck(), name=f"{module._TEARDOWN_TASK_PREFIX}miner-a")
+    task = asyncio.create_task(stuck(), name=f"{module._TEARDOWN_TASK_PREFIX}miner-a:node")
     module._TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(module._TEARDOWNS_AFTER_VERDICT.discard)
 

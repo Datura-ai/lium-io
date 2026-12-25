@@ -107,7 +107,7 @@ class WavePublisher:
             published = self.spec_publisher.cycle_published_availability
             for miner_hotkey, results in publication.items():
                 mine = {uuid: e for (hotkey, uuid), e in published.items() if hotkey == miner_hotkey}
-                outage_tally.restore_published_early(results, mine)
+                outage_tally.restore_published_early(results, mine, miner_hotkey)
 
     async def publish_cycle_specs(self, publication: dict[str, list[JobResult]], miner_coldkeys: dict[str, str | None]) -> list[str]:
         # the scored specs of every miner that answered; returns the executor ids the cycle handled

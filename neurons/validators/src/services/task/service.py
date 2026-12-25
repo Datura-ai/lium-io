@@ -19,6 +19,7 @@ from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExpectedImageSnapshot
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationService
+from services.node_check_locks import NodeOfMiner
 from services.redis_service import ReadChanged, RedisService
 from services.verifyx_validation_service import VerifyXValidationService
 
@@ -415,6 +416,13 @@ class TaskService:
         if self.open_hold_batch == job_batch_id:
             self.open_hold_batch = None
         return self.held_resets.pop(job_batch_id, [])
+
+    def drop_held_resets_of_node(self, job_batch_id: str, node: NodeOfMiner) -> None:
+        # the node passed a later check this cycle: the failure its reset was held for no longer stands
+        held_resets = self.held_resets.get(job_batch_id, [])
+        held_resets[:] = [
+            held for held in held_resets if NodeOfMiner.of(held.reset["miner_hotkey"], held.executor_id) != node
+        ]
 
     async def create_task(
         self,
