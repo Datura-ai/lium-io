@@ -137,7 +137,7 @@ from services.container_cleanup import (
     image_repository,
     rented_list_unknown_reason,
 )
-from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
+from services.cvm_quote_broker import ensure_quote_broker, quote_broker_ready, quote_socket_pod_mount
 from services.node_host import node_owner, node_ssh_connect
 from services.default_docker_image_digest_service import fetch_docker_hub_digest
 from services.gpu_power_limit import (
@@ -14703,7 +14703,7 @@ class DockerService:
 
                 image_volume_targets: tuple[str, ...] = ()
                 inspected_image_id: str | None = None
-                quote_socket: bool | None = None  # None: the broker was not asked for yet
+                counts_on_quote_socket = False
                 is_fresh_create = not payload.local_volume
                 # a kept layer keeps its limit also when this request names none
                 if local_volume and (
@@ -14728,17 +14728,15 @@ class DockerService:
                             taken.update(mount.target for mount in _build_cache_volume_mounts(payload, set(taken)))
                             if payload.is_sysbox and payload.storage_limit_gb and _is_vloopback_driver(reused_driver or ""):
                                 taken.add(_DEFAULT_DOCKER_ROOT_DIR)
-                            if _wants_quote_socket(payload, in_cvm=bool(executor_info.tdx_quote)):
-                                # started here, not after the park: without it the pod gets no socket mount, and an
-                                # image VOLUME at that path would need the workspace
-                                quote_socket = await self._ensure_pod_quote_socket(
-                                    docker_client=docker_client,
-                                    ssh_client=ssh_client,
-                                    default_extra=default_extra,
-                                    log_tag=log_tag,
-                                )
-                                if quote_socket:
-                                    taken.add(quote_socket_pod_mount().target)
+                            socket_path = quote_socket_pod_mount().target
+                            # only read: the pod still runs and may use the broker, which is replaced after the park
+                            counts_on_quote_socket = (
+                                socket_path in map(posixpath.normpath, image_volume_targets)
+                                and _wants_quote_socket(payload, in_cvm=bool(executor_info.tdx_quote))
+                                and await quote_broker_ready(docker_client, ssh_client)
+                            )
+                            if counts_on_quote_socket:
+                                taken.add(socket_path)
                             inside_workspace = _keepable_image_volumes(
                                 image_volume_targets,
                                 taken,
@@ -15301,7 +15299,8 @@ class DockerService:
                 in_cvm = bool(executor_info.tdx_quote)
                 cpu_count = None if in_cvm else payload.cpu_count
 
-                if quote_socket is None and _wants_quote_socket(payload, in_cvm=in_cvm):
+                quote_socket = False
+                if _wants_quote_socket(payload, in_cvm=in_cvm):
                     current_step = "cvm_quote_broker"
                     quote_socket = await self._ensure_pod_quote_socket(
                         docker_client=docker_client,
@@ -15311,6 +15310,15 @@ class DockerService:
                     )
                     # the broker cold start (image pull, socket wait) must not read as port-check wait
                     prev_timestamp = now_ms()
+                    if (
+                        counts_on_quote_socket
+                        and not quote_socket
+                        and not use_encrypted_volume
+                        and not await self._reused_volume_is_capped(ssh_client, local_volume)
+                    ):
+                        # the broker went away since the check before the park
+                        current_step = "image_volumes"
+                        raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
                 image_command_fallback: tuple[str, ...] = ()
                 if not build_container_command_argv(custom_options.startup_commands) and not (
                     custom_options.entrypoint and custom_options.entrypoint.strip()
@@ -15382,7 +15390,7 @@ class DockerService:
                         host_pid_max=host_pid_max,
                         host_ram_kib=host_ram_kib,
                         gpu_share=rental_gpu_share,
-                        quote_socket=bool(quote_socket),
+                        quote_socket=quote_socket,
                         image_command_fallback=image_command_fallback,
                         docker_data_volume_driver=local_volume_driver,
                         image_volume_targets=image_volume_targets,

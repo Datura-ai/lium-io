@@ -268,30 +268,52 @@ async def test_a_recreate_its_image_volumes_refuse_never_stops_the_pod(recreate,
     assert "prepare" in helper.events and "park" not in helper.events
 
 
+@pytest.fixture
+def recreate_with_a_volume_at_the_quote_socket(recreate, monkeypatch):
+    async def go(*, ready, started, **options):
+        monkeypatch.setattr(docker_service, "_wants_quote_socket", lambda payload, in_cvm: True)
+        monkeypatch.setattr(docker_service, "quote_broker_ready", AsyncMock(return_value=ready))
+        start = AsyncMock(return_value=started)
+        monkeypatch.setattr(docker_service.DockerService, "_ensure_pod_quote_socket", start)
+        helper = Helper()
+        socket = docker_service.quote_socket_pod_mount().target
+        return helper, start, await recreate(helper, image_volumes=(socket,), capped=False, **options)
+
+    return go
+
+
 @pytest.mark.asyncio
-async def test_an_image_volume_the_quote_socket_covers_does_not_refuse_the_recreate(recreate, monkeypatch):
-    monkeypatch.setattr(docker_service, "_wants_quote_socket", lambda payload, in_cvm: True)
-    monkeypatch.setattr(docker_service.DockerService, "_ensure_pod_quote_socket", AsyncMock(return_value=True))
-    helper = Helper()
-    socket = docker_service.quote_socket_pod_mount().target
-    done = await recreate(helper, image_volumes=(socket,), capped=False, subpaths=False)
+async def test_an_image_volume_the_quote_socket_covers_does_not_refuse_the_recreate(
+    recreate_with_a_volume_at_the_quote_socket,
+):
+    helper, _, done = await recreate_with_a_volume_at_the_quote_socket(ready=True, started=True, subpaths=False)
 
     assert isinstance(done.result, ContainerCreated)
     assert "commit" in helper.events
-    docker_service.DockerService._ensure_pod_quote_socket.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_a_recreate_whose_quote_broker_fails_is_refused_while_the_pod_still_runs(recreate, monkeypatch):
-    monkeypatch.setattr(docker_service, "_wants_quote_socket", lambda payload, in_cvm: True)
-    monkeypatch.setattr(docker_service.DockerService, "_ensure_pod_quote_socket", AsyncMock(return_value=False))
-    helper = Helper()
-    socket = docker_service.quote_socket_pod_mount().target
-    done = await recreate(helper, image_volumes=(socket,), capped=False)
+async def test_a_recreate_without_a_ready_quote_broker_is_refused_and_leaves_pod_and_broker_alone(
+    recreate_with_a_volume_at_the_quote_socket,
+):
+    helper, start, done = await recreate_with_a_volume_at_the_quote_socket(ready=False, started=True)
 
     assert isinstance(done.result, FailedContainerRequest)
     assert done.result.msg == docker_service.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
     assert "park" not in helper.events
+    start.assert_not_awaited()  # it replaces a broker of another revision, which the running pod may use
+
+
+@pytest.mark.asyncio
+async def test_a_quote_broker_lost_after_the_park_refuses_the_recreate_and_the_pod_comes_back(
+    recreate_with_a_volume_at_the_quote_socket,
+):
+    helper, _, done = await recreate_with_a_volume_at_the_quote_socket(ready=True, started=False)
+
+    assert isinstance(done.result, FailedContainerRequest)
+    assert done.result.msg == docker_service.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
+    assert done.result.failure_step == "image_volumes"
+    assert "undo" in helper.events and "create" not in helper.events
 
 
 @pytest.mark.asyncio
