@@ -26,7 +26,7 @@ DAH-8759: with GPU_LOSS_LOAD_ENFORCE_ENABLED a pass there needs GPU_LOSS_LOAD_SE
 once: a card that drops out under a renter's load passes the short probes (15-22 Dec: 22 of 47 nodes lost a card
 again after they listed). One cycle has no room for it, so each cycle adds what fits and the marker keeps the sum. It starts again from zero when a card fails
 here or in an earlier GPU check (`restart_gpu_loss_load`), or when the node lists other cards.
-With the switch off the node lists as before, and one cycle's load is run after the pass and only logged.
+With the switch off the node lists as before, and GpuLossLoadCheck runs one cycle's load after the scored checks.
 """
 
 from __future__ import annotations
@@ -192,7 +192,7 @@ async def _all_cards_no_verdict(ctx: Context, probe: AllCardsProbe, *, removed_f
     )
 
 
-def _load_that_fits(ctx: Context, wanted: int) -> int:
+def load_that_fits(ctx: Context, wanted: int) -> int:
     return max(0, min(wanted, int(task_seconds_left(ctx)) - PROBE_TIMEOUT_SECONDS - LOAD_RESERVE_SECONDS))
 
 
@@ -260,7 +260,8 @@ class PostRentalGpuRecheckCheck:
             await self._refresh_marker(ctx, key, what)
             self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
             return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
-        if probes.load_seconds < load_owed:
+        if load_owed:
+            # also when this run finished it: the node lists next cycle, with task time for RentalProbeCheck
             loaded = load_passed + probes.load_seconds
             await record_marker(ctx, replace(marker, load_seconds=loaded, loaded_gpu_uuids=gpu_uuids))
             what["load_seconds"] = loaded
@@ -270,12 +271,11 @@ class PostRentalGpuRecheckCheck:
                 progress += f"; the load did not start: {heat_errors[0]}"
             return CheckResult(passed=False, event=self._unlisted(ctx, progress))
         await self._clear_marker(ctx, key, what)
-        if after_gpu_loss and not enforced:
-            what["load_measured"] = await self._measure_load(ctx)
         self._log(ctx, "POST_RENTAL_GPU_RECHECK_PASSED", what, logging.INFO)
         return CheckResult(
             passed=True,
             event=render_message(Msg.PASSED, ctx=ctx, check_id=self.check_id, what=what),
+            updates={"state": replace(ctx.state, gpu_loss_load_due=True)} if after_gpu_loss and not enforced else {},
         )
 
     def _not_run(self, ctx: Context, marker: RecheckMarker, msg, what: dict[str, Any]) -> CheckResult:
@@ -360,18 +360,6 @@ class PostRentalGpuRecheckCheck:
             what["marker_refresh_error"] = str(exc)
 
     @staticmethod
-    async def _measure_load(ctx: Context) -> dict[str, Any] | None:
-        """One cycle's load on every card, only logged: how often a card fails it is not known yet."""
-        seconds = _load_that_fits(ctx, GPU_LOSS_LOAD_SECONDS)
-        if not seconds:
-            return None
-        try:
-            probe = await GpuFaultProbeCheck(is_post_rental_recheck=True, heat_seconds=seconds).run(ctx)
-        except Exception as exc:  # noqa: BLE001 — only a measurement: the pass stands
-            return {"seconds": seconds, "error": str(exc)}
-        return {"seconds": seconds, "reason": probe.event.reason_code, **probe.event.what_we_saw}
-
-    @staticmethod
     async def _run_every_card_probes(ctx: Context, what: dict[str, Any], load_owed: int) -> CardProbes:
         """The all-cards matmul and the kernel-fault probe, whatever their own flags say, then as much of the owed
         load as the cycle has room for."""
@@ -417,7 +405,7 @@ class PostRentalGpuRecheckCheck:
                 what["gpu_model_mismatch"] = mismatches[0].as_dict()
                 failures.append(f"gpu model: card {mismatches[0].card_index} is below {mismatches[0].reported_gpu_model}")
         # a run that already cannot pass spends no minutes on the load
-        heat_seconds = 0 if failures or inconclusive else _load_that_fits(ctx, load_owed)
+        heat_seconds = 0 if failures or inconclusive else load_that_fits(ctx, load_owed)
         probe = await GpuFaultProbeCheck(is_post_rental_recheck=True, heat_seconds=heat_seconds).run(ctx)
         devices = (probe.event.what_we_saw.get("probe") or {}).get("devices") or []
         # a card reports heat_s only after the whole load; heat_error is a card the load never ran on

@@ -398,6 +398,22 @@ async def test_a_disk_that_is_slow_only_past_its_cache_hides_the_node_on_the_sec
     assert second.updates["state"].specs[module.SPECS_KEY] == pytest.approx(20 if enforce else 2982, rel=0.01)
 
 
+@pytest.mark.parametrize(("slow_write", "held"), [("short", False), ("long", True)])
+async def test_a_short_pass_ends_the_count_of_a_slow_long_write_only_with_a_long_pass(slow_write, held):
+    slow_tail = f"lium_disk_sustained bytes={4 * GIB} start=10 end=40 rc=124 mid=25 mid_bytes={4 * GIB - 300_000_000}\n"
+    slow = [IDLE, write(2982), slow_tail] if slow_write == "long" else [IDLE, write(13), SUSTAINED]
+    no_long = "lium_disk_sustained skipped=low_space\n"
+    with flags() as clock:
+        ctx, runner, _ = make_ctx(clock, rented_data=NO_RENTS)
+        hidden = []
+        for answers in (slow, slow, [IDLE, write(2982), no_long], [IDLE, write(2982), SUSTAINED]):
+            runner.answers = list(answers)
+            hidden.append((await IdleDiskWriteCheck().run(ctx)).event.is_availability_error)
+            clock.now += module.SLOW_RETRY_SECONDS if len(hidden) < 3 or held else module.INTERVAL_SECONDS
+    assert sustained_writes(runner) == 4
+    assert hidden == [False, True, held, False]
+
+
 async def test_a_sustained_write_that_fails_keeps_the_short_reading():
     with flags() as clock:
         ctx, runner, redis = make_ctx(clock, IDLE, write(400), rented_data=NO_RENTS)
@@ -474,6 +490,19 @@ def test_a_write_done_before_the_half_way_sample_logs_its_own_speed_and_no_tail(
 def test_a_disk_that_stalls_after_the_half_way_sample_logs_a_zero_tail():
     line = f"lium_disk_sustained bytes={GIB} start=0 end=30 rc=124 mid=15 mid_bytes={GIB}\n"
     assert module.parse_sustained(line)["sustained_tail_mb_per_s"] == 0
+
+
+@pytest.mark.parametrize(
+    ("chunks", "full", "tail"),
+    [
+        (11, 29.0, 52.7),  # a chunk cut after 1 s: 53 MB/s, not the 49 its lost bytes would read
+        (1, 15.1, 8.9),  # one more chunk and then a stall: at most two chunks in 15 s, never 671
+    ],
+)
+def test_the_tail_rate_stops_at_the_last_whole_chunk(chunks, full, tail):
+    n = GIB + chunks * 64 * 1024**2
+    line = f"lium_disk_sustained bytes={n} start=0 end=30 rc=124 mid=15 mid_bytes={GIB} full={full}\n"
+    assert module.parse_sustained(line)["sustained_tail_mb_per_s"] == pytest.approx(tail, rel=0.01)
 
 
 @pytest.mark.parametrize(("free_kib", "error"), [(4 * 1024**2, None), (4 * 1024**2 - 1024, "low_space")])

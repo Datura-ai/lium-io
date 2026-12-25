@@ -664,6 +664,13 @@ class PostRentalGpuRecheckMessages:
         category="env",
         impact="Proceed",
     )
+    LOAD_MEASURED = MessageTemplate(
+        event="GPU load after a dropout: measured only",
+        reason="GPU_LOSS_LOAD_MEASURED",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
     FAILED = MessageTemplate(
         event="Post-rental GPU recheck failed",
         reason="POST_RENTAL_GPU_RECHECK_FAILED",

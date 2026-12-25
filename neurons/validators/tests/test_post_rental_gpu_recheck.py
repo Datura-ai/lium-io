@@ -15,6 +15,7 @@ from neurons.validators.src.services.matrix_validation_service import (
 from neurons.validators.src.services.task.checks import (
     CapabilityCheck,
     GpuFaultProbeCheck,
+    GpuLossLoadCheck,
     GpuModelValidCheck,
     PinnedMemoryProbeCheck,
     PostRentalGpuRecheckCheck,
@@ -603,18 +604,19 @@ async def test_a_node_back_from_a_gpu_loss_lists_only_after_the_whole_load(conte
         while KEY in services.redis.store:
             ctx = context_factory(services=services, config=build_context_config(), state=state, runner=runner)
             results.append(await PostRentalGpuRecheckCheck().run(ctx))
-            loads.append(int(runner.calls[-1]["cmd"].split("--heat-seconds ")[1]))
+            loads.append(int((runner.calls[-1]["cmd"] + " --heat-seconds 0").split("--heat-seconds ")[1]))
             assert runner.calls[-1]["timeout"] == probe_module.PROBE_TIMEOUT_SECONDS + loads[-1]
 
-    assert loads == [500, 500, 500, 300]
-    assert [r.passed for r in results] == [False, False, False, True]
+    # the last cycle runs no load, so RentalProbeCheck has its time in the cycle that lists the node
+    assert loads == [500, 500, 500, 300, 0]
+    assert [r.passed for r in results] == [False, False, False, False, True]
     assert results[0].event.reason_code == "GPU_LOST"
     assert results[0].event.what_we_saw["load_test"] == "passed 8 of 30 minutes"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("load", ["ok", "fault"])
-async def test_with_the_load_not_enforced_the_node_lists_at_once_and_the_load_is_only_logged(
+async def test_with_the_load_not_enforced_the_node_lists_at_once_and_the_load_is_only_logged_after_the_scored_checks(
     context_factory, monkeypatch, load
 ):
     monkeypatch.setattr(module.settings, "GPU_LOSS_LOAD_ENFORCE_ENABLED", False)
@@ -629,13 +631,41 @@ async def test_with_the_load_not_enforced_the_node_lists_at_once_and_the_load_is
 
     with patch.object(module, "task_seconds_left", return_value=755.0):  # room for 500 s of load
         result = await PostRentalGpuRecheckCheck().run(ctx)
+        assert result.passed and result.event.reason_code == Msg.PASSED.reason and not result.extra_events
+        assert KEY not in ctx.services.redis.store
+        # no load here: it would leave RentalProbeCheck no time in this cycle
+        assert ["--heat-seconds" in call["cmd"] for call in runner.calls] == [False]
 
-    assert result.passed and result.event.reason_code == Msg.PASSED.reason and not result.extra_events
-    assert KEY not in ctx.services.redis.store
-    assert ["--heat-seconds 500" in call["cmd"] for call in runner.calls] == [False, True]
-    measured = result.event.what_we_saw["load_measured"]
-    assert measured["seconds"] == 500
-    assert measured["reason"] == (Probe.PROBE_OK if load == "ok" else Probe.PROBE_FAILED).reason
+        ctx = ctx.model_copy(update=result.updates)
+        ctx.services.backend.get_rented_executors_now.return_value = RentedExecutorsResponse(executors={})
+        ctx.services.redis.renting_in_progress = AsyncMock(return_value=False)
+        measured = await GpuLossLoadCheck().run(ctx)
+
+    assert "--heat-seconds 500" in runner.calls[-1]["cmd"] and measured.passed
+    assert measured.event.what_we_saw["reason"] == (Probe.PROBE_OK if load == "ok" else Probe.PROBE_FAILED).reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("due", "left", "renting", "skipped"),
+    [
+        (False, 755.0, False, "not due"),
+        (True, 200.0, False, "no time left"),
+        (True, 755.0, True, "rental_create_in_progress"),
+    ],
+)
+async def test_the_logged_load_stays_off_a_node_that_is_not_due_late_or_being_rented(
+    context_factory, due, left, renting, skipped
+):
+    runner = FakeRunner(_loaded())
+    ctx = _idle_ctx(context_factory, runner, None, marker=None)
+    ctx = ctx.model_copy(update={"state": replace(ctx.state, gpu_loss_load_due=due)})
+    ctx.services.redis.renting_in_progress = AsyncMock(return_value=renting)
+
+    with patch.object(module, "task_seconds_left", return_value=left):
+        result = await GpuLossLoadCheck().run(ctx)
+
+    assert result.passed and result.event.what_we_saw["skipped"] == skipped and runner.calls == []
 
 
 @pytest.mark.asyncio

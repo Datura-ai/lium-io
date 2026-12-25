@@ -55,6 +55,7 @@ from .checks import (
     GpuFingerprintCheck,
     GpuKernelCountCheck,
     GpuLossHoldCheck,
+    GpuLossLoadCheck,
     GpuMemoryHealthCheck,
     GpuModelValidCheck,
     GpuModelVerdictCheck,
@@ -560,6 +561,7 @@ class PipelineFactory:
                 VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
                 *_liumd_checks("shadow"),
+                GpuLossLoadCheck(),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,
@@ -734,6 +736,7 @@ class PipelineFactory:
                 VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
                 *_liumd_checks("shadow"),
+                GpuLossLoadCheck(),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,

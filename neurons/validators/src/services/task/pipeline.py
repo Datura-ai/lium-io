@@ -321,6 +321,8 @@ class ContextState:
     # and VerifyX checks consume a result when present and run over SSH otherwise.
     liumd_matmul: ValidationResult | None = None
     liumd_verifyx: VerifyXResponse | None = None
+    # the node passed its recheck after a GPU dropout this cycle: GpuLossLoadCheck measures it under load
+    gpu_loss_load_due: bool = False
     # DAH-5462: VerifyX's cold first sample, re-measured by VerifyXColdRetryCheck just before scoring
     verifyx_cold_retry: Any = None
 

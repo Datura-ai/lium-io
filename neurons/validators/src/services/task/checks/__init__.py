@@ -20,6 +20,7 @@ from .gpu_fault_probe import GpuFaultProbeCheck
 from .gpu_fingerprint import GpuFingerprintCheck
 from .gpu_kernel_count import GpuKernelCountCheck
 from .gpu_loss_hold import GpuLossHoldCheck
+from .gpu_loss_load import GpuLossLoadCheck
 from .gpu_memory_health import GpuMemoryHealthCheck
 from .gpu_model_valid import GpuModelValidCheck
 from .gpu_model_verdict import GpuModelVerdictCheck
@@ -101,6 +102,7 @@ __all__ = [
     "GpuFingerprintCheck",
     "GpuKernelCountCheck",
     "GpuLossHoldCheck",
+    "GpuLossLoadCheck",
     "GpuModelValidCheck",
     "GpuClockLockCheck",
     "GpuPowerLimitCheck",

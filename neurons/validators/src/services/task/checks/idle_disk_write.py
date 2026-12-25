@@ -64,7 +64,8 @@ _SUSTAINED_SCRIPT = (
     f"left=$(( ${{s%.*}} + {SUSTAINED_SECONDS} - ${{e%.*}} )); [ $left -gt 0 ] || break; "
     f"timeout $left dd if=/dev/zero of=$f bs=1M count={SUSTAINED_CHUNK_MIB} "
     f"seek=$(( i % {SUSTAINED_FILE_MIB // SUSTAINED_CHUNK_MIB} * {SUSTAINED_CHUNK_MIB} )) conv=notrunc oflag=direct 2>/dev/null; "
-    "rc=$?; e=$(up); [ $rc = 0 ] || break; i=$(( i + 1 )); "
+    # full: the end of the last whole chunk, printed only when the next one was cut
+    'rc=$?; l=$e; e=$(up); [ $rc = 0 ] || { m="$m full=$l"; break; }; i=$(( i + 1 )); '
     f'if [ -z "$m" ] && [ $(( ${{e%.*}} - ${{s%.*}} )) -ge {SUSTAINED_SECONDS // 2} ]; then '
     f'm="mid=$e mid_bytes=$(( i * {SUSTAINED_CHUNK_MIB * 1024 * 1024} ))"; fi; done; '
     f'echo "{SUSTAINED_MARKER} bytes=$(( i * {SUSTAINED_CHUNK_MIB * 1024 * 1024} )) start=$s end=$e rc=$rc $m"; rm -f $f; fi; '
@@ -89,6 +90,7 @@ class DiskReading(NamedTuple):
     mb_per_s: float
     measured_at: float  # epoch seconds
     slow_in_a_row: int
+    slow_past_cache: bool = False  # the long write was the slow one: only a long write that passes ends the count
 
 
 class IdleDiskWriteCheck:
@@ -144,13 +146,15 @@ class IdleDiskWriteCheck:
         disk = parse_disk(result.stdout or "")
         last = await _last_reading(ctx)
         slow_before = last.slow_in_a_row if last else 0
+        held = last is not None and last.slow_past_cache
         # a write that timed out with nothing written parses as 0.0 MB/s: no measurement, not a slow disk
         measured = disk.mb_per_s is not None and disk.bytes > 0
         verdict = None
         if measured:
             verdict = "fail" if disk.mb_per_s < settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S else "pass"
             # sent this cycle even if Redis then fails to keep it
-            what["reading"] = DiskReading(disk.mb_per_s, time.time(), slow_before + 1 if verdict == "fail" else 0)
+            slow_in_a_row = slow_before + 1 if verdict == "fail" else slow_before if held else 0
+            what["reading"] = DiskReading(disk.mb_per_s, time.time(), slow_in_a_row, held)
         gpu_details = ctx.state.gpu_details or ctx.state.specs.get("gpu", {}).get("details", [])
         logger.info(
             _m(
@@ -174,17 +178,22 @@ class IdleDiskWriteCheck:
         )
         if measured:
             await _store_reading(ctx, what["reading"])
-            tail = await self._sustained_write(ctx, started_at)
-            if verdict == "pass" and tail is not None and tail < settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S:
-                verdict = "fail"
-                # not enforced: the backend picks default jobs by the MB/s it gets, so it still gets the short reading
-                sent = tail if settings.IDLE_DISK_WRITE_ENFORCE_ENABLED else disk.mb_per_s
-                what["reading"] = DiskReading(sent, time.time(), slow_before + 1)
+            sustained = await self._sustained_write(ctx, started_at)
+            if sustained is not None:
+                slow_past_cache = sustained < settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S
+                sent = disk.mb_per_s
+                if slow_past_cache and verdict == "pass":
+                    verdict = "fail"
+                    # not enforced: the backend picks default jobs by the MB/s it gets: it still gets the short reading
+                    sent = sustained if settings.IDLE_DISK_WRITE_ENFORCE_ENABLED else sent
+                slow_in_a_row = slow_before + 1 if verdict == "fail" else 0
+                what["reading"] = DiskReading(sent, time.time(), slow_in_a_row, slow_past_cache)
                 await _store_reading(ctx, what["reading"])
         return f"measured: {verdict or 'no verdict'}"
 
     async def _sustained_write(self, ctx: Context, idle_since: float) -> float | None:
-        """MB/s past the drive's own cache; None when not measured or written too fast to have a second half."""
+        """MB/s past the drive's own cache (over the whole write when it ended too fast for a second half); None when
+        not measured."""
         # a container of its own, after the short reading is stored: a disk that stalls here cannot lose that reading
         if ctx.state.verifyx_cold_retry is not None:
             # the retry decides whether the node passes, so the task's last minutes belong to it
@@ -204,7 +213,8 @@ class IdleDiskWriteCheck:
         logger.info(
             _m("IDLE_DISK_WRITE_SUSTAINED", extra=get_extra_info({**ctx.default_extra, **sustained}))
         )
-        return sustained.get("sustained_tail_mb_per_s")
+        tail = sustained.get("sustained_tail_mb_per_s")
+        return tail if tail is not None else sustained.get("sustained_mb_per_s")
 
     async def _skip_reason(self, ctx: Context, key: str, what: dict) -> str | None:
         """Why not now: not due, too little task time, or the node not idle. None = write now."""
@@ -251,7 +261,7 @@ class IdleDiskWriteCheck:
     def _result(self, ctx: Context, what: dict, reading: DiskReading | None) -> CheckResult:
         if reading is None:
             return CheckResult(passed=True, event=render_message(Msg.LOGGED, ctx=ctx, check_id=self.check_id, what=what))
-        what["mb_per_s_sent"], what["measured_at"], what["slow_in_a_row"] = reading
+        what["mb_per_s_sent"], what["measured_at"], what["slow_in_a_row"], what["slow_past_cache"] = reading
         specs = {**ctx.state.specs, SPECS_KEY: reading.mb_per_s, SPECS_MEASURED_AT_KEY: reading.measured_at}
         slow = settings.IDLE_DISK_WRITE_ENFORCE_ENABLED and reading.slow_in_a_row >= SLOW_READINGS_BEFORE_VERDICT
         if slow:
@@ -276,6 +286,7 @@ def parse_sustained(stdout: str) -> dict:
         start, end = float(t["start"]), float(t["end"])
         # a write that ended before the half-way sample prints no mid
         h, mid = int(t.get("mid_bytes", n)), float(t.get("mid", end))
+        full = float(t.get("full", end))
     except (KeyError, ValueError):
         return {"sustained_error": "no_output"}
     timed_out = rc in (124, 137, 143)
@@ -283,13 +294,20 @@ def parse_sustained(stdout: str) -> dict:
         return {"sustained_error": "stalled" if timed_out else "direct_refused"}
     if rc != 0 and not timed_out:
         return {"sustained_error": "write_failed"}
-    tail = (n - h) / (end - mid) / 1e6 if end - mid > 1 else None
+    tail = _rate(n - h, full - mid, end - mid) if end - mid > 1 else None
     return {
-        "sustained_mb_per_s": n / max(end - start, 0.01) / 1e6,
+        "sustained_mb_per_s": _rate(n, full - start, end - start),
         "sustained_tail_mb_per_s": tail,
         "sustained_bytes": n,
         "sustained_seconds": end - start,
     }
+
+
+def _rate(whole_bytes: int, whole_seconds: float, seconds: float) -> float:
+    """MB/s over the whole chunks. A chunk cut after them bounds it: the disk wrote less than that chunk in the time
+    it had, so a disk that stalls there is not as fast as its last whole chunk."""
+    with_cut_chunk = (whole_bytes + SUSTAINED_CHUNK_MIB * 1024 * 1024) / max(seconds, 0.01)
+    return min(whole_bytes / max(whole_seconds, 0.01), with_cut_chunk) / 1e6
 
 
 def _reading_key(ctx: Context) -> str:
@@ -311,7 +329,7 @@ async def _last_reading(ctx: Context) -> DiskReading | None:
             return None
         # a reading stored before the count has two fields
         mb_per_s, measured_at, *slow = str(raw if isinstance(raw, str) else raw.decode()).split(":")
-        return DiskReading(float(mb_per_s), float(measured_at), int(slow[0]) if slow else 0)
+        return DiskReading(float(mb_per_s), float(measured_at), int(slow[0]) if slow else 0, slow[1:] == ["True"])
     except Exception:  # noqa: BLE001 — no reading is sent as none: the backend then allows every filler
         return None
 
