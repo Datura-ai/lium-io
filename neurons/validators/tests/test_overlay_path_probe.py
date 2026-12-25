@@ -103,6 +103,20 @@ def test_both_containers_publish_the_overlay_port_and_end_by_themselves(monkeypa
         assert "--entrypoint timeout" in run and "-p 51820:51820/udp" in run
 
 
+def test_an_arm_pair_runs_the_image_the_link_probe_pulled_there(monkeypatch):
+    hosts = {uuid: roce_host(uuid, address) for uuid, address in (("a", "10.0.1.1"), ("b", "10.0.1.2"))}
+    connections = {"a": FakeSSH(), "b": FakeSSH(client_output="replies=5\n")}
+    for host in hosts.values():
+        host.spec["machine_arch"] = "aarch64"
+    monkeypatch.setattr(overlay_path_probe, "_connected", lambda info, pkey: connections[info.uuid])
+
+    asyncio.run(overlay_path_probe._probe_pair(hosts["a"], hosts["b"], "10.0.1.1", None, FakeRedis(), "miner"))
+
+    for ssh in connections.values():
+        [run] = [command for command in ssh.commands if " run --rm " in command]
+        assert " daturaai/lium-rdma-probe:0.0.2-arm64 " in run
+
+
 def _container_starts(ssh: FakeSSH) -> int:
     return sum(" run --rm " in command for command in ssh.commands)
 
@@ -116,6 +130,16 @@ def test_a_held_overlay_port_is_left_alone(monkeypatch, busy_side):
 
     assert path.replies is None
     assert _container_starts(server) == _container_starts(client) == 0
+
+
+def test_our_own_container_of_a_failed_round_does_not_hold_the_port(monkeypatch):
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+
+    _probe(monkeypatch, server, client)
+
+    for ssh in (server, client):
+        first = ssh.commands[0]
+        assert first.index(overlay_path_probe.REMOVE_CONTAINER_AND_WAIT) < first.index("/proc/1/net/udp")
 
 
 @pytest.mark.parametrize("taken_by", ["renting", "just_rented", "locked"])
@@ -259,34 +283,138 @@ def _measured(hosts: list, gigabits_per_second: float | None) -> list:
     return hosts
 
 
-async def _probed_by_a_sweep(monkeypatch, hosts: list) -> list[str]:
+async def _swept(monkeypatch, hosts: list, path_of=None, redis: FakeRedis | None = None) -> list[str]:
+    """The hosts of every probed pair; `path_of(server, client)` is what the pair shows, by default no answer at all."""
     probed: list[str] = []
 
     async def probe(server, client, *_):
-        probed.extend([server.executor_info.uuid, client.executor_info.uuid])
-        raise OSError("unreachable")
+        pair = (server.executor_info.uuid, client.executor_info.uuid)
+        probed.extend(pair)
+        if path_of is None:
+            raise OSError("unreachable")
+        return OverlayPath(**{"server_overlay_port": "free", "client_overlay_port": "free", "error": "", **path_of(*pair)})
 
     monkeypatch.setattr(overlay_path_probe, "_probe_pair", probe)
     monkeypatch.setattr(overlay_path_probe.asyncssh, "import_private_key", lambda key: None)
-    await overlay_path_probe.probe_and_log(hosts, "key", {}, time.monotonic(), FakeRedis(), "miner")
+    await overlay_path_probe.probe_and_log(hosts, "key", {}, time.monotonic(), redis or FakeRedis(), "miner")
     return sorted(probed)
 
 
+def _measured_pairs(hosts: list) -> set[str]:
+    return {
+        "-".join(sorted((host.executor_info.uuid, link["peer_executor_uuid"])))
+        for host in hosts
+        for link in host.spec["roce_link_measurements"]
+        if link["gigabits_per_second"] is not None
+    }
+
+
+def _segment(size: int) -> list:
+    return _measured([roce_host(f"h{index}", f"10.0.1.{index + 1}") for index in range(size)], 97.8)
+
+
 @pytest.mark.asyncio
-async def test_each_host_meets_two_peers_and_the_specs_stay_unchanged(monkeypatch):
-    hosts = _measured([roce_host(f"h{index}", f"10.0.1.{index + 1}") for index in range(6)], 97.8)
+@pytest.mark.parametrize("path", [None, {"replies": 5}, {"replies": None, "error": "taken by a renter"}])
+async def test_each_host_meets_three_peers_and_keeps_its_links_without_a_failure(monkeypatch, path):
+    hosts = _segment(6)
+    before = _measured_pairs(hosts)
 
-    probed = await _probed_by_a_sweep(monkeypatch, hosts)
+    probed = await _swept(monkeypatch, hosts, path and (lambda *_: path))
 
-    assert probed == sorted([host.executor_info.uuid for host in hosts] * 2)
-    assert all(set(host.spec) == {"infiniband_ports", "roce_link_measurements"} for host in hosts)
+    assert probed == sorted([host.executor_info.uuid for host in hosts] * 3)
+    assert _measured_pairs(hosts) == before and len(before) == 15
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [5, 6])
+@pytest.mark.parametrize("busy", [False, True])
+async def test_a_host_without_an_overlay_loses_every_link_and_its_peers_keep_theirs(monkeypatch, size, busy):
+    hosts = _segment(size)
+
+    def path_of(server, client):
+        if "h2" not in (server, client):
+            return {"replies": 5}
+        if busy:
+            return {"replies": None, "server_overlay_port" if server == "h2" else "client_overlay_port": "busy"}
+        return {"replies": 0}
+
+    await _swept(monkeypatch, hosts, path_of)
+
+    names = [host.executor_info.uuid for host in hosts if host.executor_info.uuid != "h2"]
+    assert _measured_pairs(hosts) == {f"{a}-{b}" for a in names for b in names if a < b}
+
+
+@pytest.mark.asyncio
+async def test_a_good_host_that_met_only_the_two_failing_hosts_keeps_its_links(monkeypatch):
+    hosts = _segment(5)
+    failing = {"h0", "h2"}
+    met_by_h3 = set()
+
+    def path_of(*pair):
+        if "h3" in pair:
+            met_by_h3.update(set(pair) - {"h3"})
+        return {"replies": 0 if failing & set(pair) else 5}
+
+    await _swept(monkeypatch, hosts, path_of)
+
+    assert met_by_h3 == failing
+    good = sorted({host.executor_info.uuid for host in hosts} - failing)
+    assert _measured_pairs(hosts) == {f"{a}-{b}" for a in good for b in good if a < b}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken_by", ["renting", "just_rented"])
+@pytest.mark.parametrize("path", [{"replies": 0}, {"replies": None, "server_overlay_port": "busy"}])
+async def test_a_host_a_renter_took_during_the_cycle_costs_no_link(monkeypatch, taken_by, path):
+    hosts = _segment(2)
+
+    await _swept(monkeypatch, hosts, lambda *_: path, FakeRedis(**{taken_by: "h0"}))
+
+    assert _measured_pairs(hosts) == {"h0-h1"}
+
+
+def test_the_echo_server_outlives_the_slowest_client_start(monkeypatch):
+    server, client = FakeSSH(), FakeSSH(client_output="replies=5\n")
+
+    _probe(monkeypatch, server, client)
+
+    [run] = [command for command in server.commands if " run --rm -d " in command]
+    lifetime = int(run.split("--entrypoint timeout ")[1].split()[1])
+    assert lifetime > overlay_path_probe.COMMAND_TIMEOUT_SECONDS + 2 * overlay_path_probe.REDIS_TIMEOUT_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_one_silent_pair_costs_only_its_own_link(monkeypatch):
+    hosts = _segment(4)
+
+    await _swept(monkeypatch, hosts, lambda *pair: {"replies": 0 if set(pair) == {"h0", "h1"} else 5})
+
+    assert _measured_pairs(hosts) == {"h0-h2", "h0-h3", "h1-h2", "h1-h3", "h2-h3"}
+
+
+@pytest.mark.asyncio
+async def test_what_was_seen_counts_when_the_cycle_ends_the_sweep(monkeypatch):
+    hosts = _segment(2)
+    monkeypatch.setattr(overlay_path_probe, "budget_left_for_probe", lambda started: 0.05)
+    monkeypatch.setattr(overlay_path_probe, "PROBE_MINIMUM_BUDGET_SECONDS", 0)
+    probe_every_round = overlay_path_probe._probe_every_round
+
+    async def then_hang(*args):
+        await probe_every_round(*args)
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(overlay_path_probe, "_probe_every_round", then_hang)
+
+    await _swept(monkeypatch, hosts, lambda *_: {"replies": 0})
+
+    assert _measured_pairs(hosts) == set()
 
 
 @pytest.mark.asyncio
 async def test_a_pair_with_no_measured_rdma_link_is_not_probed(monkeypatch):
     hosts = [roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2")]
 
-    assert await _probed_by_a_sweep(monkeypatch, _measured(hosts, None)) == []
+    assert await _swept(monkeypatch, _measured(hosts, None)) == []
 
 
 @pytest.mark.asyncio
