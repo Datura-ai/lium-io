@@ -39,6 +39,7 @@ from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, STOPPED_UNITS_RE
 from services.host_memory_guard import host_memory_guard_script
 from services.hung_gpu_reset import HUNG_GPU_QUERY_COMMAND, HungGpuResult
 from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD
+from services.pod_layer_keep import journal_check_command
 from services.redis_service import GPU_RESET_PENDING_KIND
 from services.rental_docker_sdk import build_gpu_docker_config
 from services.prerun_host_probe import prerun_host_probe_command
@@ -227,6 +228,8 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
         prerun_host_probe_command(
             docker_image=payload.docker_image, image_label=None, with_power=True, miner_hotkey=payload.miner_hotkey
         ),
+        # it first says whether a kept-layer recreate of the pod was cut off (DAH-8672): none here
+        f"{journal_check_command(payload.pod_id)}; "
         f'/usr/bin/docker ps -a --no-trunc --format "{{{{.Names}}}} {{{{.ID}}}}" --filter name=^{name}$ --filter name=^{name}{EDIT_PARKED_SUFFIX}$ '
         f"--filter name=^kept_unmounted_{payload.pod_id}_",
         # the layer read: renter files under the volume path keep it after the edit
@@ -728,7 +731,8 @@ async def test_a_failed_edit_outliving_its_ssh_key_still_restores_the_pod_under_
     assert isinstance(result, FailedContainerRequest)
     assert key["purged"]
     client.start.assert_awaited_once()  # the original pod was started again
-    assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id)]  # under the pod's host start lock
+    # under the pod's host start lock, a GB10's GPU page pool emptied before the start
+    assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id), docker_service.EMPTY_GPU_PAGE_POOL]
     assert True not in dials  # nothing authenticated after the purge
     assert len(dials) == 2  # the guard's connection and the start lock's, both at the edit's start
     assert all(p.close.called for p in holders if p.stdout.readline.await_count)  # the lock went with its hold

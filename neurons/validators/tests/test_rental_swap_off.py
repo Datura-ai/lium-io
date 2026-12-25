@@ -32,7 +32,7 @@ def test_host_config_never_sends_memory_swap_without_memory():
     assert "mem_limit" not in kwargs and "memswap_limit" not in kwargs
 
 
-def _run_spec(docker_service, memory_gb, cpu_count=None, command_id=""):
+def _run_spec(docker_service, memory_gb, cpu_count=None, command_id="", host_ram_kib=None):
     from payload_models.payloads import ContainerCreateRequest, CustomOptions
     from services.rental_docker_sdk import GpuDockerConfig
 
@@ -57,17 +57,37 @@ def _run_spec(docker_service, memory_gb, cpu_count=None, command_id=""):
         gpu_devices=GpuDockerConfig(),
         effective_storage_limit_gb=None,
         cpu_count=cpu_count,
+        host_ram_kib=host_ram_kib,
     )
 
 
 @pytest.mark.parametrize(
     "memory_gb, expected",
-    [(30, (30, 30, 500)), (0, (None, None, None))],
+    [(30, (30, 30, 1)), (0, (None, None, None))],
 )
 def test_run_spec_swap_off_follows_the_memory_limit(svc, memory_gb, expected):  # noqa: F811
     run_spec = _run_spec(svc, memory_gb)
 
     assert (run_spec.memory_gb or None, run_spec.memory_swap_gb, run_spec.oom_score_adj) == expected
+
+
+@pytest.mark.parametrize("page_kib", [4, 64])
+@pytest.mark.parametrize("host_gib, memory_gb", [(32, 24), (62.3, 54), (64, 56), (1024, 921), (64, 7)])
+def test_a_renter_scores_below_a_storage_helper_and_above_the_host(svc, host_gib, memory_gb, page_kib):  # noqa: F811
+    host_ram_kib = int(host_gib * 1024 * 1024)
+    run_spec = _run_spec(svc, memory_gb, host_ram_kib=host_ram_kib)
+
+    # the kernel's oom_badness: adj * (total pages // 1000) + the process's own pages
+    point = host_ram_kib // page_kib // 1000
+    adj_pages, limit_pages = run_spec.oom_score_adj * point, run_spec.memory_gb * 1024 * 1024 // page_kib
+    host_process_of_4_gib = 4 * 1024 * 1024 // page_kib
+    assert run_spec.memory_gb == memory_gb
+    assert host_process_of_4_gib < adj_pages
+    assert adj_pages + limit_pages <= 1000 * point
+
+
+def test_two_pods_of_one_host_get_the_same_oom_score(svc):  # noqa: F811
+    assert len({_run_spec(svc, memory_gb, host_ram_kib=64 << 20).oom_score_adj for memory_gb in (49, 7)}) == 1
 
 
 def test_run_spec_labels_the_container_with_its_pod_id_and_create(svc):  # noqa: F811
