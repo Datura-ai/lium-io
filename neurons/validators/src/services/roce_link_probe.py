@@ -71,6 +71,10 @@ PROBE_TAIL_MARGIN_SECONDS = 30
 # Below this there is no room for even one pair, so the sweep is skipped rather than started and
 # cut off halfway.
 PROBE_MINIMUM_BUDGET_SECONDS = 20
+# What the link sweep leaves for `overlay_path_probe`, which runs after it and takes up to 35 s for a large miner.
+OVERLAY_PROBE_SECONDS = 40
+# What the early sweep leaves: the end-of-job sweep takes its minimum before the overlay probe runs.
+EARLY_SWEEP_RESERVE_SECONDS = OVERLAY_PROBE_SECONDS + PROBE_MINIMUM_BUDGET_SECONDS
 # How many pairs one sweep measures at once. A pair costs two SSH sessions and about 8 s, nearly all
 # of it connection and container start, so one pair at a time fits about 21 pairs in the budget.
 PROBE_CONCURRENT_PAIRS = 16
@@ -420,22 +424,28 @@ async def _connected(
         yield connection
 
 
-def budget_left_for_probe(job_started_at: float) -> float:
-    """How long the sweep may run: its own ceiling, or the time this job has left if that is less.
+def seconds_left_for_probes(job_started_at: float) -> float:
+    """The time this job has left for all its probes together.
 
     A miner whose executor tasks took most of the cycle has no room for a full sweep, and taking it
     anyway would push the job past the wait in `core/validator.py` — which cancels it and scores
     that miner zero. Fewer measured pairs is the cheap failure; a lost cycle is not.
     """
     seconds_spent: float = time.monotonic() - job_started_at
-    seconds_left: float = (
-        settings.JOB_TIME_OUT - CYCLE_JOB_WAIT_SECONDS - seconds_spent - PROBE_TAIL_MARGIN_SECONDS
-    )
-    return min(float(PROBE_BUDGET_SECONDS), seconds_left)
+    return settings.JOB_TIME_OUT - CYCLE_JOB_WAIT_SECONDS - seconds_spent - PROBE_TAIL_MARGIN_SECONDS
+
+
+def budget_left_for_probe(job_started_at: float, reserved_seconds: float = 0) -> float:
+    """How long the sweep may run: its own ceiling, or the time this job has left after the reserve if that is less."""
+    return min(float(PROBE_BUDGET_SECONDS), seconds_left_for_probes(job_started_at) - reserved_seconds)
 
 
 async def measure_and_attach(
-    results: list[JobResult], decrypted_private_key: str, log_extra: dict, job_started_at: float
+    results: list[JobResult],
+    decrypted_private_key: str,
+    log_extra: dict,
+    job_started_at: float,
+    reserved_seconds: float = OVERLAY_PROBE_SECONDS,
 ) -> None:
     """Measure every free RoCE pair of this miner and record each result in both hosts' specs.
 
@@ -455,7 +465,7 @@ async def measure_and_attach(
         if not rounds:
             return
 
-        budget_seconds = budget_left_for_probe(job_started_at)
+        budget_seconds = seconds_left_for_probes(job_started_at)
         if budget_seconds < PROBE_MINIMUM_BUDGET_SECONDS:
             logger.info(
                 _m(
@@ -465,6 +475,8 @@ async def measure_and_attach(
             )
             return
 
+        # A pair without a reply loses its link only in the overlay probe: a sweep that takes all the time sells it.
+        budget_seconds = min(PROBE_BUDGET_SECONDS, max(budget_seconds - reserved_seconds, PROBE_MINIMUM_BUDGET_SECONDS))
         logger.info(
             _m(
                 "Measuring RoCE links before the backend sells them",
@@ -502,7 +514,7 @@ async def gather_with_early_sweep(
     few slow tasks still run.
 
     Waiting for every task let a few slow hosts of a large miner leave the end-of-job sweep a
-    fraction of its budget. So once only the sweep's full budget is left, the finished hosts are
+    fraction of its budget. So once only the sweep's full budget and its reserve are left, the finished hosts are
     measured; the other tasks keep running, and the end-of-job sweep takes only the pairs still
     unmeasured. Awaited in place: a cancel of the job stops the sweep and the tasks together.
     """
@@ -513,6 +525,7 @@ async def gather_with_early_sweep(
         - CYCLE_JOB_WAIT_SECONDS
         - PROBE_TAIL_MARGIN_SECONDS
         - PROBE_BUDGET_SECONDS
+        - EARLY_SWEEP_RESERVE_SECONDS
     )
     try:
         await asyncio.wait([gathered], timeout=max(0.0, sweep_at - time.monotonic()))
@@ -526,7 +539,11 @@ async def gather_with_early_sweep(
                 and isinstance(task.result(), JobResult)
             ]
             await measure_and_attach(
-                finished, decrypted_private_key, {**log_extra, "sweep": "early"}, job_started_at
+                finished,
+                decrypted_private_key,
+                {**log_extra, "sweep": "early"},
+                job_started_at,
+                reserved_seconds=EARLY_SWEEP_RESERVE_SECONDS,
             )
         return await gathered
     except BaseException:

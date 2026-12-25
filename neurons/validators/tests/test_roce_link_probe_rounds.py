@@ -295,3 +295,20 @@ def test_a_pair_both_hosts_already_carry_is_not_measured_again():
 
     assert {uuids_of(pair) for one_round in rounds for pair in one_round} == {frozenset("ac"), frozenset("bc")}
     assert all(rounds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_left, seconds_for_links", [(300.0, 180.0), (220.0, 180.0), (180.0, 140.0), (25.0, 20.0)])
+async def test_the_link_sweep_leaves_time_for_the_overlay_probe(monkeypatch, seconds_left, seconds_for_links):
+    timeouts: list[float] = []
+
+    async def wait_for(sweep, timeout):
+        sweep.close()
+        timeouts.append(timeout)
+
+    monkeypatch.setattr(roce_link_probe.asyncio, "wait_for", wait_for)
+    monkeypatch.setattr(roce_link_probe, "seconds_left_for_probes", lambda started: seconds_left)
+
+    await roce_link_probe.measure_and_attach(twelve_host_segment_and_a_two_host_segment(), "key", {}, 0.0)
+
+    assert timeouts == [seconds_for_links]
