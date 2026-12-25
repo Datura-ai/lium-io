@@ -4,6 +4,7 @@
 RDMA link measured 98 Gbit/s while no IP packet of a pod reached the other host, so WireGuard never connected.
 This probe sends UDP the way the overlay does: from a bridge container to the WireGuard port the other host
 publishes. It must be that port: providers open only UDP 51820 between their hosts, as our docs ask.
+Both ends send, as two WireGuard peers do: on a host that takes only replies, the pod's own packets let the peer's in.
 A pair whose overlay does not connect loses its measured link in the specs (DAH-8657): the backend sells a cluster only
 on measured links.
 """
@@ -24,6 +25,7 @@ from core.utils import _m, get_extra_info
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT
 from services.const import PROBE_CONTAINER_NAME
 from services.redis_service import RedisService, create_started_at_key
+from services.rental_docker_sdk import RENTAL_NETWORK_NAME
 from services.roce_link_probe import (
     PROBE_CONCURRENT_PAIRS,
     PROBE_MINIMUM_BUDGET_SECONDS,
@@ -54,12 +56,20 @@ REDIS_TIMEOUT_SECONDS = 5
 SERVER_LIFETIME_SECONDS = COMMAND_TIMEOUT_SECONDS + 2 * REDIS_TIMEOUT_SECONDS + 5
 
 _ECHO_SERVER = f"""
-import socket
+import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("0.0.0.0", {WIREGUARD_LISTEN_PORT}))
+s.settimeout(0.5)
 while True:
-    data, sender = s.recvfrom(64)
-    s.sendto(data, sender)
+    data, receiver = b"lium-peer", (sys.argv[1], {WIREGUARD_LISTEN_PORT})
+    try:
+        data, receiver = s.recvfrom(64)
+    except OSError:
+        pass
+    try:
+        s.sendto(data, receiver)
+    except OSError:
+        pass
 """
 _ECHO_CLIENT = f"""
 import socket, sys
@@ -108,9 +118,11 @@ class ProbedPair(BaseModel):
 
 def _container_command(probe_image: str, lifetime_seconds: int, options: str, script: str, *arguments: str) -> str:
     # `--pull never`: the RoCE probe has just used this image, and a pull here would eat the cycle.
-    return shlex.join(
+    # A pod runs on a bridge made from the rental network, never on docker0, and a host's firewall can tell them apart.
+    network = f"net=bridge; docker network inspect {RENTAL_NETWORK_NAME} >/dev/null 2>&1 && net={RENTAL_NETWORK_NAME}; "
+    return network + f"docker run --rm {options} --network $net " + shlex.join(
         [
-            *("docker", "run", "--rm", *options.split(), "--pull", "never"),
+            *("--pull", "never"),
             *("--name", OVERLAY_PROBE_CONTAINER_NAME),
             *("-p", f"{WIREGUARD_LISTEN_PORT}:{WIREGUARD_LISTEN_PORT}/udp"),
             *("--entrypoint", "timeout", probe_image, str(lifetime_seconds)),
@@ -168,6 +180,7 @@ async def _probe_pair(
     server: JobResult,
     client: JobResult,
     server_address: str,
+    client_address: str,
     pkey: asyncssh.SSHKey,
     redis_service: RedisService,
     miner_hotkey: str,
@@ -186,7 +199,7 @@ async def _probe_pair(
         started = await _start(
             server_ssh,
             server.executor_info.uuid,
-            _container_command(probe_image_of(server), SERVER_LIFETIME_SECONDS, "-d", _ECHO_SERVER),
+            _container_command(probe_image_of(server), SERVER_LIFETIME_SECONDS, "-d", _ECHO_SERVER, client_address),
             redis_service,
             miner_hotkey,
         )
@@ -230,8 +243,8 @@ async def _probe_and_log_pair(
     miner_hotkey: str,
     paths: list[ProbedPair],
 ) -> None:
-    server_host = roce_fabric_host_of(server)
-    if server_host is None or not _has_a_measured_rdma_link(server, client):
+    server_host, client_host = roce_fabric_host_of(server), roce_fabric_host_of(client)
+    if server_host is None or client_host is None or not _has_a_measured_rdma_link(server, client):
         return
     pair_extra = {
         **log_extra,
@@ -239,7 +252,9 @@ async def _probe_and_log_pair(
         "client_executor": client.executor_info.uuid,
     }
     try:
-        path = await _probe_pair(server, client, server_host.roce_address, pkey, redis_service, miner_hotkey)
+        path = await _probe_pair(
+            server, client, server_host.roce_address, client_host.roce_address, pkey, redis_service, miner_hotkey
+        )
         taken = False
         if path.replies == 0 or "busy" in (path.server_overlay_port, path.client_overlay_port):
             # A renter who came after the cycle began holds the port, and their create removes the echo server.

@@ -1,5 +1,7 @@
 import asyncio
+import socket
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -74,7 +76,13 @@ def _probe(monkeypatch, server: FakeSSH, client: FakeSSH, redis: FakeRedis | Non
     monkeypatch.setattr(overlay_path_probe, "_connected", lambda info, pkey: connections[info.uuid])
     return asyncio.run(
         overlay_path_probe._probe_pair(
-            roce_host("a", "10.0.1.1"), roce_host("b", "10.0.1.2"), "10.0.1.1", None, redis or FakeRedis(), "miner"
+            roce_host("a", "10.0.1.1"),
+            roce_host("b", "10.0.1.2"),
+            "10.0.1.1",
+            "10.0.1.2",
+            None,
+            redis or FakeRedis(),
+            "miner",
         )
     )
 
@@ -101,6 +109,7 @@ def test_both_containers_publish_the_overlay_port_and_end_by_themselves(monkeypa
     for ssh in (server, client):
         [run] = [command for command in ssh.commands if " run --rm " in command]
         assert "--entrypoint timeout" in run and "-p 51820:51820/udp" in run
+        assert "&& net=lium-rentals; " in run and " --network $net " in run
 
 
 def test_an_arm_pair_runs_the_image_the_link_probe_pulled_there(monkeypatch):
@@ -110,11 +119,33 @@ def test_an_arm_pair_runs_the_image_the_link_probe_pulled_there(monkeypatch):
         host.spec["machine_arch"] = "aarch64"
     monkeypatch.setattr(overlay_path_probe, "_connected", lambda info, pkey: connections[info.uuid])
 
-    asyncio.run(overlay_path_probe._probe_pair(hosts["a"], hosts["b"], "10.0.1.1", None, FakeRedis(), "miner"))
+    asyncio.run(
+        overlay_path_probe._probe_pair(
+            hosts["a"], hosts["b"], "10.0.1.1", "10.0.1.2", None, FakeRedis(), "miner"
+        )
+    )
 
     for ssh in connections.values():
         [run] = [command for command in ssh.commands if " run --rm " in command]
         assert " daturaai/lium-rdma-probe:0.0.2-arm64 " in run
+
+
+def test_the_server_sends_to_the_client_before_it_hears_from_it():
+    """A host that takes only replies drops the client's datagrams until its own container has sent one."""
+    script = overlay_path_probe._ECHO_SERVER.replace("0.0.0.0", "127.0.0.2")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.bind(("127.0.0.3", 51820))
+        client.settimeout(10)
+        server = subprocess.Popen([sys.executable, "-c", script, "127.0.0.3"])
+        try:
+            data, address = client.recvfrom(64)
+            assert (data, address) == (b"lium-peer", ("127.0.0.2", 51820))
+            client.sendto(b"lium-overlay-0", address)
+            while data == b"lium-peer":
+                data = client.recv(64)
+        finally:
+            server.kill()
+    assert data == b"lium-overlay-0"
 
 
 def _container_starts(ssh: FakeSSH) -> int:
