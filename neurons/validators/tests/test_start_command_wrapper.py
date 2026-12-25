@@ -3,6 +3,7 @@ import asyncio
 import ctypes
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -83,6 +84,22 @@ def test_wrapper_outlives_the_command_and_records_its_exit_code(tmp_path):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_an_image_without_sleep_idles_after_its_command(tmp_path, monkeypatch, capfd):
+    # review lio#2768: `while :; do sleep 86400; done` spun on one CPU core and logged `sleep: not found` for ever
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("sh", "rm"):
+        (bin_dir / name).symlink_to(shutil.which(name))
+    monkeypatch.setenv("PATH", str(bin_dir))
+    code_file, proc = _wrapper(tmp_path, "sh", "-c", "exit 1")
+    assert _wait_for(code_file.exists)
+    time.sleep(1)
+    assert proc.poll() is None
+    assert len(capfd.readouterr().err.splitlines()) <= 2
+    _docker_stop(proc)
+    assert proc.wait(timeout=5) == 0
 
 
 def test_the_command_keeps_the_default_sigint_handler(tmp_path):

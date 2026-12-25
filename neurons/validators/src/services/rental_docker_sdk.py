@@ -2023,7 +2023,8 @@ START_COMMAND_WRAPPER_SCRIPT = (
     f'f={START_COMMAND_EXIT_CODE_FILE}; rm -f "$f"; '
     "trap 'exit 0' TERM INT; "
     '"$@"; echo "$?" > "$f"; '
-    "while :; do sleep 86400; done"
+    # an image may have no `sleep`: then wait on a child that stopped itself, both shell builtins, never a busy loop
+    "while sleep 86400; do :; done; sh -c 'kill -STOP $$' & wait"
 )
 START_COMMAND_WRAPPER_ENVIRONMENT = {"TINI_KILL_PROCESS_GROUP": "1"}
 # `sh` from the image's PATH, as the key-setup exec finds it: an image may keep its shell outside /bin, or have none
