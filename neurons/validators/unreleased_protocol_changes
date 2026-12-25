@@ -1,2 +1,2 @@
-host-ram-reserve.md
-keep-container-layer.md
+host-ram-reserve.md validator-first
+keep-container-layer.md validator-first
