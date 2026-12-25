@@ -103,6 +103,8 @@ from services.redis_service import (
     DUPLICATED_MACHINE_SET,
     EXECUTORS_UPTIME_PREFIX,
     GPU_ESTIMATES_CHANNEL,
+    GPUS_TAKEN_OUT_PREFIX,
+    GPUS_TAKEN_OUT_TTL_SECONDS,
     InflightBackendCreate,
     INSPECTOR_EVENT_CHANNEL,
     RENTAL_SUCCEED_MACHINE_SET,
@@ -1174,7 +1176,10 @@ class ComputeClient:
         except ValueError:
             logger.warning(_m("Recheck request with an invalid executor id", extra=get_extra_info(extra)))
             return
-        await self.container_service.redis_service.request_executor_recheck(executor_id)
+        redis = self.container_service.redis_service
+        if req.keep_current_gpus:
+            await redis.set(f"{GPUS_TAKEN_OUT_PREFIX}:{executor_id}", "1", ex=GPUS_TAKEN_OUT_TTL_SECONDS)
+        await redis.request_executor_recheck(executor_id)
         logger.info(_m("Executor recheck queued", extra=get_extra_info(extra)))
 
     async def get_miner_axon_info(self, hotkey: str) -> bittensor.AxonInfo:

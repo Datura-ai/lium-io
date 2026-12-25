@@ -228,6 +228,22 @@ async def test_after_the_rental_ends_the_first_clean_read_ends_the_hold_and_owes
 
 
 @pytest.mark.asyncio
+async def test_cards_the_provider_took_out_end_the_hold_of_an_idle_node_and_the_rest_are_load_tested(context_factory):
+    redis = FakeRedis()
+    fewer = {"listed": UUIDS[:3], "count": 3}
+    assert _hidden(await _cycle(context_factory, redis, pods=(), **fewer))
+
+    redis.store[f"gpu_set:taken_out:{default_executor().uuid}"] = "1"
+    result = await _cycle(context_factory, redis, pods=(), **fewer)
+    assert result.passed and not _hidden(result)
+    assert json.loads(redis.store[RECHECK_KEY])["source"] == "gpu_loss_hold"
+
+    # never under a rental, and never over a card the driver still counts
+    assert _hidden(await _cycle(context_factory, redis, pods=(3,), **fewer))
+    assert _hidden(await _cycle(context_factory, redis, pods=(), listed=UUIDS[:3], count=4))
+
+
+@pytest.mark.asyncio
 async def test_a_dropout_keeps_the_node_hidden_while_cards_are_missing_with_no_timer(context_factory):
     """Regression: a node hidden for a fixed window, or listed again because a window ran out while a card was
     still missing."""

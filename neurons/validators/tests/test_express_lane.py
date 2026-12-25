@@ -980,6 +980,11 @@ async def test_a_recheck_request_is_queued_and_a_bad_id_is_ignored():
 
     assert await redis_service.get_executor_recheck_requests() == {node}
     assert await redis_service.redis.ttl("express_lane:recheck_requests") > 0
+    assert await redis_service.redis.get(f"gpu_set:taken_out:{node}") is None
+
+    req = RecheckExecutorRequest(message_type="RecheckExecutorRequest", executor_id=node, keep_current_gpus=True)
+    await ComputeClient.handle_recheck_executor(client, req)
+    assert await redis_service.redis.ttl(f"gpu_set:taken_out:{node}") > 0
 
 
 @pytest.mark.asyncio

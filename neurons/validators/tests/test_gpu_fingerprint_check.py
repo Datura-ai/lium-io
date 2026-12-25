@@ -1,7 +1,7 @@
 """GpuFingerprintCheck: the anchored GPU UUID set of a listed node (DAH-3457).
 
-A full set of other cards (same count) is re-anchored and passes; a set that lost or gained cards
-resets verification (GPU_MISSING when only anchored cards are missing). Nothing breaks the
+A full set of other cards (same count) is re-anchored and passes, and so are cards added beside every anchored one
+while no pod runs; any other change resets verification (GPU_MISSING when only anchored cards are missing). Nothing breaks the
 anchor for good.
 """
 
@@ -60,16 +60,17 @@ async def _run(context_factory, **kwargs):
         ("gpu-002,gpu-001", "gpu-001,gpu-002", True, Msg.UUID_OK.reason, False),  # sorted comparison
         ("gpu-001,gpu-002", "gpu-001,gpu-003", True, Msg.UUID_OK.reason, False),  # same count: re-anchored, no move
         ("gpu-001,gpu-002", "gpu-003,gpu-004", True, Msg.UUID_OK.reason, False),  # whole set other cards
-        ("gpu-001", "gpu-001,gpu-002", False, Msg.UUID_CHANGED.reason, True),  # a card added
+        ("gpu-001", "gpu-001,gpu-002", True, Msg.UUID_OK.reason, False),  # a card added, no rental: re-anchored
+        ("gpu-001,gpu-002", "gpu-001,gpu-003,gpu-004", False, Msg.UUID_CHANGED.reason, True),  # more cards, one gone
         ("gpu-001,gpu-002", "gpu-003", False, Msg.UUID_CHANGED.reason, True),  # fewer cards, one foreign
     ],
 )
 @pytest.mark.asyncio
-async def test_a_full_set_change_passes_and_a_count_change_fails(
+async def test_a_full_set_change_or_added_cards_pass_and_any_other_change_fails(
     prev_uuids, current_uuids, expected_pass, expected_reason, expect_clear, context_factory
 ):
-    """Regression: a full set of other cards fails or is held instead of re-verifying, a set that lost or gained cards
-    passes, or a first verification (no anchor yet) fails."""
+    """Regression: a full set of other cards or added cards fail or are held instead of re-verifying, a set that
+    lost cards passes, or a first verification (no anchor yet) fails."""
     result = await _run(context_factory, prev_uuids=prev_uuids, current_uuids=current_uuids)
 
     assert result.passed is expected_pass
@@ -111,7 +112,7 @@ async def test_only_missing_cards_are_gpu_missing_and_an_old_broken_mark_is_igno
     "kwargs",
     [
         {"prev_uuids": "gpu-001,gpu-002", "current_uuids": "gpu-001"},
-        {"prev_uuids": "gpu-001", "current_uuids": "gpu-001,gpu-002"},
+        {"prev_uuids": "gpu-001,gpu-002", "current_uuids": "gpu-001,gpu-003,gpu-004"},
     ],
 )
 @pytest.mark.asyncio
@@ -127,6 +128,16 @@ async def test_a_changed_set_under_a_live_rental_fails_without_stopping_the_rent
     assert "gpu_fingerprint_passed" not in idle.updates
     assert (rented.passed, rented.fatal) == (False, False)
     assert rented.updates == {**idle.updates, "gpu_fingerprint_passed": False}
+
+
+@pytest.mark.asyncio
+async def test_cards_added_under_a_live_rental_are_not_re_anchored(context_factory):
+    result = await _run(
+        context_factory, prev_uuids="gpu-001", current_uuids="gpu-001,gpu-002", rented=_live_rental()
+    )
+    assert (result.passed, result.fatal) == (False, False)
+    assert result.event.reason_code == Msg.UUID_CHANGED.reason
+    assert "gpu_reanchor" not in result.updates
 
 
 class _RentedHalt:
