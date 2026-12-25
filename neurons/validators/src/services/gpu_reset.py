@@ -141,7 +141,9 @@ def device_holders_command(bus_ids: list[str]) -> str:
         's="$s$p "; p=$(sed -n \'s/^PPid:[[:space:]]*//p\' /proc/$p/status 2>/dev/null); done; '
         # the device number (hex major, minor) and the raw mode (hex) of what every open file of every process is
         'LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c "%t %T %f %n" {} + >"$d/o" 2>"$d/e"; r=$?; '
-        f'w=0; if [ "$r" = 0 ] || {{ [ -s "$d/e" ] && {VANISHED_PROC_ONLY}; }}; then w=1; fi; '
+        f'w=0; if [ "$r" = 0 ] || {{ [ -s "$d/e" ] && {VANISHED_PROC_ONLY}; }}; then w=1; '
+        # why the reading is not whole, for the log
+        f'else echo "find exit $r" >&2; grep -m 1 {_OTHER_SCAN_ERRORS} >&2; fi; '
         f"for b in {buses}; do "
         "m=$(sed -n 's/^Device Minor:[[:space:]]*//p' /proc/driver/nvidia/gpus/$b/information 2>/dev/null); "
         'case "$m" in ""|*[!0-9]*) continue;; esac; '
@@ -930,6 +932,10 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
                 seen[int(key)] = value.strip() or "unknown"
         unread = [plan.index_by_uuid[uuid] for uuid, bus in buses.items() if not bus or bus not in read]
         if unread:
+            logger.warning(
+                "GPU reset refused, the holders of GPU %s were not read (exit %s): %s",
+                unread, listed.exit_code, _head(listed.stderr),
+            )
             raise GpuResetRefused(
                 GpuResetErrorCode.ResetNotSupported,
                 f"could not read which host processes hold GPU {', '.join(map(str, sorted(unread)))}. "

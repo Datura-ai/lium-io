@@ -57,8 +57,8 @@ class FakeRedis:
         if script == CLAIM_BACKEND_COMMAND:
             key, lead_key, *index = args[:numkeys]
             claim, lead_token, *member = args[numkeys:]
-            if await self.get(lead_key) != lead_token:
-                return -1
+            if (lead := await self.get(lead_key)) != lead_token:
+                return -1 if lead else -2
             held = await self.get(key)
             if held is None:
                 if index:
@@ -73,12 +73,14 @@ class FakeRedis:
             return
         if numkeys == 2 and len(args) == 4:  # the check right before a run: lead and claim both still held
             key, lead_key, claim, lead_token = args
-            return int(await self.get(lead_key) == lead_token and await self.get(key) == claim)
+            if (lead := await self.get(lead_key)) is None:
+                return -2
+            return int(lead == lead_token and await self.get(key) == claim)
         if numkeys == 2:
             key, lead_key, claim, value, lead_token = args
             ttl = 0
-            if await self.get(lead_key) != lead_token:
-                return -1
+            if (lead := await self.get(lead_key)) != lead_token:
+                return -1 if lead else -2
         else:
             key, claim, value, ttl = args
         if await self.get(key) == claim:
@@ -449,6 +451,36 @@ async def test_a_command_not_run_after_its_lead_was_taken_leaves_no_running_clai
     await client.miner_driver(request())
 
     assert await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lapsed_at", ["claim_backend_command", "holds_backend_command"])
+@pytest.mark.parametrize("retaken", [True, False])
+async def test_a_command_in_a_lapsed_lead_runs_once_it_is_retaken_and_not_after_it_is_handed_back(
+    client, monkeypatch, lapsed_at, retaken
+):
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    service = client.container_service.redis_service
+    step, calls = getattr(service, lapsed_at), []
+
+    async def lapsed_once(*args):
+        calls.append(args)
+        if len(calls) > 1:
+            return await step(*args)
+        await service.redis.delete(LEAD_KEY)
+        try:
+            return await step(*args)
+        finally:  # the lead keeper settles it right after this answer
+            if retaken:
+                await service.redis.set(LEAD_KEY, LEAD_TOKEN)
+            else:
+                client.draining = True
+
+    setattr(service, lapsed_at, lapsed_once)
+    await asyncio.wait_for(client.miner_driver(request()), 30)  # hang guard only
+
+    assert client.container_service.handle_container.await_count == int(retaken)
+    assert (await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is not None) is retaken
 
 
 def first_ownership_reply_stale(service, then_held: bool):

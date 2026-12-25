@@ -439,6 +439,10 @@ class ConnectorLeadLost(Exception):
     """A start-up write found the lead key no longer holding this connector's token."""
 
 
+class ConnectorLeadLapsed(ConnectorLeadLost):
+    """The lead key expired and nobody took it: the lead keeper may still take it again (_renew_or_retake_lead)."""
+
+
 class BackendCommand(BaseModel):
     state: Literal["running", "finished"]
     owner: str = ""
@@ -463,18 +467,25 @@ CUT_OFF_OWNER = "cut-off"
 
 # KEYS: the command, the connector lead; ARGV: the claim, the lead token. The lead's remaining ms while both still hold,
 # else 0
+# KEYS: the command, the connector lead; ARGV: the claim, the lead token. The lead's ms left while both are held, else 0;
+# -2: nobody leads
 HOLDS_BACKEND_COMMAND = """
-if redis.call('GET', KEYS[2]) == ARGV[2] and redis.call('GET', KEYS[1]) == ARGV[1] then
+local lead = redis.call('GET', KEYS[2])
+if not lead then
+    return -2
+end
+if lead == ARGV[2] and redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('PTTL', KEYS[2])
 end
 return 0
 """
 
-# KEYS: the command, the connector lead; ARGV: the claim, the lead token. -1: the lead is another connector's; 0: claimed;
+# KEYS: the command, the connector lead; ARGV: the claim, the lead token. -1: the lead is another connector's; -2: nobody's; 0: claimed;
 # else the value already held (this claim itself when an earlier try's reply was lost)
 CLAIM_BACKEND_COMMAND = """
-if redis.call('GET', KEYS[2]) ~= ARGV[2] then
-    return -1
+local lead = redis.call('GET', KEYS[2])
+if lead ~= ARGV[2] then
+    return lead and -1 or -2
 end
 local held = redis.call('GET', KEYS[1])
 if not held then
@@ -1884,7 +1895,9 @@ class RedisService:
         await pipe.watch(key)
         current = await pipe.get(key)
         encode = self.redis.get_encoder().encode
-        if not token or current is None or encode(current) != encode(token):
+        if token and current is None:
+            raise ConnectorLeadLapsed(key)
+        if not token or encode(current) != encode(token):
             raise ConnectorLeadLost(key)
 
     async def _remove_under_lead(
@@ -2011,6 +2024,8 @@ class RedisService:
             )
         else:
             held = await self.redis.eval(CLAIM_BACKEND_COMMAND, 2, key, lead_key, claim, lead_token)
+        if held == -2:
+            raise ConnectorLeadLapsed(lead_key)
         if held == -1:
             raise ConnectorLeadLost(lead_key)
         if held == 0:
@@ -2028,13 +2043,16 @@ class RedisService:
         lead_ms = await self.redis.eval(
             HOLDS_BACKEND_COMMAND, 2, f"{BACKEND_COMMAND_PREFIX}{command_id}", lead_key, claim, lead_token
         )
+        if lead_ms == -2:
+            raise ConnectorLeadLapsed(lead_key)
         return asked_at + lead_ms / 1000 if lead_ms > 0 else None
 
     async def _replace_under_lead(self, command_id, expected, replacement, lead_key, lead_token):
-        return await self.redis.eval(
+        written = await self.redis.eval(
             """
-            if redis.call('GET', KEYS[2]) ~= ARGV[3] then
-                return -1
+            local lead = redis.call('GET', KEYS[2])
+            if lead ~= ARGV[3] then
+                return lead and -1 or -2
             end
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 if ARGV[2] == '' then
@@ -2050,6 +2068,9 @@ class RedisService:
             replacement,
             lead_token,
         )
+        if written == -2:
+            raise ConnectorLeadLapsed(lead_key)
+        return written
 
     async def answer_cut_off_reset(
         self, command_id: str, answer: str, lead_key: str, lead_token: bytes | str

@@ -803,6 +803,27 @@ async def test_recovery_cannot_answer_under_another_leader(client, already_lost)
 
 
 @pytest.mark.asyncio
+async def test_recovery_answers_after_a_lapsed_lead_is_retaken(client, monkeypatch):
+    service = client.container_service.redis_service
+    await cut_off(client, reset().model_dump_json())
+    sleep = asyncio.sleep
+
+    async def lapses(check):
+        await service.redis.delete(LEAD_KEY)
+        return ResetRunCheck(container_running=False)
+
+    async def retaken(_delay):
+        await service.redis.set(LEAD_KEY, LEAD_TOKEN)
+        await sleep(0)
+
+    client.container_service.handle_container.side_effect = lapses
+    monkeypatch.setattr("clients.compute_client.asyncio.sleep", retaken)
+    await asyncio.wait_for(client._answer_interrupted_reset("reset", reset()), 30)  # hang guard only
+    client.container_service.handle_container.assert_awaited_once()
+    assert len(client.message_queue) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("still_leads", [True, False])
 async def test_delayed_publication_check_rechecks_without_repeating_recovery(client, still_leads):
     await cut_off(client, reset().model_dump_json())
