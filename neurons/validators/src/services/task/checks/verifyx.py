@@ -531,7 +531,7 @@ class VerifyXCheck:
                 updates={
                     "state": updated_state,
                 },
-                measurement=None if unavailable_readings else VerifyxMeasurement(),
+                measurement=None if ctx.config.first_pass or unavailable_readings else VerifyxMeasurement(),
             )
 
         NETWORK_GATE_TALLY.record_probe_failed()
