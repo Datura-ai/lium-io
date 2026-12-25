@@ -13713,9 +13713,18 @@ async def test_a_filler_that_exits_at_start_sends_its_log_tail_as_its_own_detail
 
 @pytest.mark.asyncio
 async def test_a_renters_container_output_travels_in_build_log_tail_alone(docker_service, monkeypatch, caplog) -> None:
-    """DAH-8874: the output can hold the renter's secrets: not in the detail, the headline, the repr or a log line."""
+    """DAH-8874: the output can hold the renter's secrets: not in the detail, the headline, the repr or a log line of
+    the create itself. The cleanup, mocked here, logs a failed container's last output in its diagnostics as before."""
+    build_run_spec = docker_service._build_rental_container_run_spec
+
+    def with_a_group_key(**kwargs):  # what only the run spec adds, as the keys of a group rental
+        run_spec = build_run_spec(**kwargs)
+        run_spec.environment["GROUP_KEY"] = "group-key-123"
+        return run_spec
+
+    monkeypatch.setattr(docker_service, "_build_rental_container_run_spec", with_a_group_key)
     docker_service.rental_docker_client_factory.client.container_log_tail = AsyncMock(
-        return_value="Traceback\nKeyError: 'renter output'\n"
+        return_value="Traceback\ngroup-key-123\nKeyError: 'renter output'\n"
     )
 
     with caplog.at_level(logging.DEBUG):
@@ -13727,7 +13736,7 @@ async def test_a_renters_container_output_travels_in_build_log_tail_alone(docker
             workload_kind=WorkloadKind.CUSTOMER_RENTAL,
         )
 
-    assert result.build_log_tail == "Traceback\nKeyError: 'renter output'"
+    assert result.build_log_tail == "Traceback\n***\nKeyError: 'renter output'"
     logged = [f"{record.getMessage()} {getattr(record.msg, 'extra', '')}" for record in caplog.records]
     assert not [text for text in [result.msg, result.detail, str(result), *logged] if "renter output" in text]
 

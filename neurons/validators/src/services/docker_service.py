@@ -2072,7 +2072,8 @@ class VolumeSetupExecFailed(RuntimeError):
 
 # DAH-5037: a default job's own last output rides as `container_logs_tail` in the failure detail, so a
 # provider whose image exits at start sees why; the backend's GPU-fault check skips that field.
-# DAH-8874: a renter's can hold their secrets, so it rides in `build_log_tail` alone, never in the detail or a log.
+# DAH-8874: a renter's can hold their secrets, so it rides in `build_log_tail`, never in the detail.
+# The diagnostics line cleanup logs for every failed container (DAH-2395) holds that container's last output as before.
 CONTAINER_LOG_TAIL_LINES = 20
 CONTAINER_LOG_TAIL_MAX_CHARS = 1500
 # shorter env values ('1', 'yes') are not secrets, and masking them would garble every number in the log
@@ -14534,7 +14535,7 @@ class DockerService:
                                 explained,
                                 docker_client,
                                 container_name=container_name,
-                                environment=custom_options.environment,
+                                environment=run_spec.environment,
                                 log_extra=default_extra,
                             )
                             raise explained from setup_exc
@@ -14627,7 +14628,7 @@ class DockerService:
                             explained,
                             docker_client,
                             container_name=container_name,
-                            environment=custom_options.environment,
+                            environment=run_spec.environment,
                             log_extra=default_extra,
                         )
                         raise explained from keys_exc
@@ -14820,7 +14821,7 @@ class DockerService:
                         post_run_exc,
                         docker_client,
                         container_name=container_id or container_name,
-                        environment=custom_options.environment if custom_options else None,
+                        environment=run_spec.environment,
                         log_extra=default_extra,
                     )
                     container_missing = await self.cleanup_failed_container_creation(
