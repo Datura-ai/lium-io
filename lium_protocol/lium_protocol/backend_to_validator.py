@@ -417,6 +417,8 @@ class RecheckExecutorRequest(BackendMessage):
 
     message_type: BackendMessageType = BackendMessageType.RecheckExecutorRequest
     executor_id: str
+    # the provider says the GPUs missing from an idle node were taken out: verify it with the ones it has now
+    keep_current_gpus: bool = False
 
 
 @BACKEND_MESSAGES.register
