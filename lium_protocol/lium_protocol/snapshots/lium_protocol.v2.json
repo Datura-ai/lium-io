@@ -4911,6 +4911,31 @@
           "default": null,
           "title": "Cleanup Rental Id"
         },
+        "container_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Id"
+        },
+        "container_started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Started At"
+        },
         "container_state": {
           "$ref": "#/$defs/ContainerState"
         },
@@ -4922,6 +4947,18 @@
         "pod_id": {
           "title": "Pod Id",
           "type": "string"
+        },
+        "start_command_exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start Command Exit Code"
         }
       },
       "required": [

@@ -220,6 +220,9 @@ class _FakeRentalDockerClient:
         self.inspected_images.append(image)
         return image in self.existing_images
 
+    async def image_runs_shell(self, *, image: str) -> bool:
+        return True
+
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         return (f"{image}@sha256:current",) if await self.image_exists(image=image) else None
 
@@ -9792,6 +9795,8 @@ def test_a_start_command_waits_90_seconds_for_a_mount_that_never_comes(tmp_path)
     [
         ("bash /root/app/launch.sh", None, {}, ("/entry.sh",), None),
         ("/root/app/launch.sh", "bash", {}, ("bash",), None),
+        # CustomOptions.sanitize keeps the first word of a custom entrypoint
+        ("/root/app/launch.sh", "bash -e", {}, ("bash",), None),
         ("bash /root/app/launch.sh", None, {"discovery.type": "single-node"}, None, None),
         ("bash /opt/launch.sh", None, {}, None, None),
         ("bash /root/app/launch.sh", None, {}, None, RentalDockerOperationError("Docker SDK inspect image failed")),

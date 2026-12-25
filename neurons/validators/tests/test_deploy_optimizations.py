@@ -116,6 +116,9 @@ class _FakeRentalDockerClient:
             raise self.image_exists_error
         return self.image_exists_result
 
+    async def image_runs_shell(self, *, image: str) -> bool:
+        return True
+
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         return self.repo_digests if await self.image_exists(image=image) else None
 
@@ -264,6 +267,27 @@ def _created_run_spec(svc):
     """The ContainerRunSpec handed to _run_rental_docker_create_with_port_retry
     (carries the create-time `docker run` environment)."""
     return svc._run_rental_docker_create_with_port_retry.await_args.kwargs["run_spec"]
+
+
+@pytest.mark.parametrize(
+    ("image_default", "probes"),
+    [(((), ("/sbin/init",)), 0), ((("/lib/systemd/systemd",), ()), 0), (None, 0), (((), ("python", "app.py")), 1)],
+    ids=["init", "systemd", "image_not_read", "wrapped"],
+)
+@pytest.mark.asyncio
+async def test_the_shell_probe_runs_only_for_a_command_that_gets_wrapped(svc, monkeypatch, image_default, probes):
+    # review lio#2768: the probe costs a container start in the create path
+    _patch_happy(svc, monkeypatch, _ssh_client())
+    client = _docker_client(svc)
+    client.image_default_command = AsyncMock(
+        return_value=image_default, side_effect=None if image_default else RuntimeError("inspect failed")
+    )
+    client.image_runs_shell = AsyncMock(return_value=True)
+
+    await _run(svc, _payload())
+
+    assert client.image_runs_shell.await_count == probes
+    assert _created_run_spec(svc).init is bool(probes)
 
 
 # ------------------------------------------------------------------
