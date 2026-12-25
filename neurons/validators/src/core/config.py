@@ -253,6 +253,10 @@ class Settings(BaseSettings):
         pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$",
     )
 
+    # DAH-7683: on = a free node whose Linux kernel is older than MIN_IDLE_PAY_KERNEL (services/const.py) earns no idle
+    # incentive. Off by default: turned on only after providers got the announcement and the deadline passed.
+    OLD_KERNEL_IDLE_PAY_GATE_ENABLED: bool = Field(env="OLD_KERNEL_IDLE_PAY_GATE_ENABLED", default=False)
+
     TIME_DELTA_FOR_EMISSION: float = 0.01
 
     # Read version from version.txt
