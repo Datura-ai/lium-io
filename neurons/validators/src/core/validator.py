@@ -768,7 +768,7 @@ class Validator:
                 update={
                     "tao_price": await cycle_prices.get_tao_price(self.redis_service),
                     "alpha_rate": await cycle_prices.get_alpha_rate(),
-                    "miner_pool_ratio": await cycle_prices.get_miner_pool_ratio(),
+                    "miner_pool_ratio": await cycle_prices.get_miner_pool_ratio(self.redis_service),
                 }
             )
             inputs = inputs.model_copy(update={"rates": rates})

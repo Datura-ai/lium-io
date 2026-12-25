@@ -7,6 +7,7 @@ a time-based caching mechanism (15-minute TTL) to minimize API calls and reduce 
 external services.
 """
 
+import json
 import time
 import logging
 from typing import Optional
@@ -25,6 +26,8 @@ DEFAULT_ALPHA_RATE = 0.001  # TAO emission rate per block
 LAST_GOOD_TAO_PRICE_KEY = "validator:last_good_tao_price_usd"
 # A failed miner pool read reuses the last good value this long, then the cycle is not scored
 MINER_POOL_KEEP_SECONDS = 2 * 3600
+# That value with its read time, so a restarted validator whose first read fails still has it
+LAST_GOOD_MINER_POOL_KEY = "validator:last_good_miner_pool"
 
 logger = get_logger(__name__)
 
@@ -294,17 +297,20 @@ class PriceProvider:
             )
             return DEFAULT_ALPHA_RATE
 
-    async def get_miner_pool_ratio(self) -> Optional[float]:
+    async def get_miner_pool_ratio(self, redis_service=None) -> Optional[float]:
         """The alpha per block the chain pays miners (USD pay converts to weight through it).
 
-        Read every 15 minutes. A failed or refused read reuses the last good value for at most 2 hours, then returns
-        None and the cycle is not scored (price_missing): a made-up constant never moves pay.
+        Read every 15 minutes. A failed or refused read reuses the last good value (saved in Redis, so also after a
+        restart) for at most 2 hours, then returns None and the cycle is not scored (price_missing): a made-up
+        constant never moves pay.
         """
         if self._is_cache_valid(self._miner_pool_timestamp):
             return self._cached_miner_pool_ratio
         try:
             ratio = await self.subtensor_client.run_chain_read(self.subtensor_client.get_miner_alpha_per_block)
         except Exception as e:
+            if self._miner_pool_timestamp is None and redis_service is not None:
+                await self._load_saved_miner_pool(redis_service)
             age = time.time() - self._miner_pool_timestamp if self._miner_pool_timestamp else None
             extra = {"error": str(e), "error_type": type(e).__name__, "cache_age_seconds": age}
             if age is not None and age < MINER_POOL_KEEP_SECONDS:
@@ -315,7 +321,25 @@ class PriceProvider:
         self._cached_miner_pool_ratio = ratio
         self._miner_pool_timestamp = time.time()
         logger.info(_m("Read the miner pool from subnet emission weights", extra={"miner_pool_ratio": ratio}))
+        if redis_service is not None:
+            try:
+                saved = json.dumps({"ratio": ratio, "read_at": self._miner_pool_timestamp})
+                await redis_service.set(LAST_GOOD_MINER_POOL_KEY, saved)
+            except Exception as e:
+                logger.warning(_m("Could not save the last good miner pool", extra={"error": str(e)}))
         return ratio
+
+    async def _load_saved_miner_pool(self, redis_service) -> None:
+        try:
+            raw = await redis_service.get(LAST_GOOD_MINER_POOL_KEY)
+            if raw is None:
+                return
+            saved = json.loads(raw)
+            ratio, read_at = float(saved["ratio"]), float(saved["read_at"])
+        except Exception as e:
+            logger.warning(_m("Could not read the last good miner pool", extra={"error": str(e)}))
+            return
+        self._cached_miner_pool_ratio, self._miner_pool_timestamp = ratio, read_at
 
     async def refresh_cache(self) -> None:
         """

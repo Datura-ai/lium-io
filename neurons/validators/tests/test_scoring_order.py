@@ -31,7 +31,7 @@ async def test_referral_epoch_follows_estimates_and_feed_follows_burn(
     prices.get_tao_price.return_value = 500.0
     prices.get_alpha_rate.return_value = 0.5
 
-    async def read_pool():
+    async def read_pool(redis_service):
         order.append("pool")
         return pool
 
@@ -100,7 +100,7 @@ async def test_price_cache_can_expire_while_preparing_rental_cost(
         order.append("alpha")
         return 0.5
 
-    async def read_cached_pool():
+    async def read_cached_pool(redis_service):
         order.append("pool")
         return None if "cost" in order else 0.45
 
