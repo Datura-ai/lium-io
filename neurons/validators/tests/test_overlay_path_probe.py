@@ -103,6 +103,20 @@ def test_both_containers_publish_the_overlay_port_and_end_by_themselves(monkeypa
         assert "--entrypoint timeout" in run and "-p 51820:51820/udp" in run
 
 
+def test_an_arm_pair_runs_the_image_the_link_probe_pulled_there(monkeypatch):
+    hosts = {uuid: roce_host(uuid, address) for uuid, address in (("a", "10.0.1.1"), ("b", "10.0.1.2"))}
+    connections = {"a": FakeSSH(), "b": FakeSSH(client_output="replies=5\n")}
+    for host in hosts.values():
+        host.spec["machine_arch"] = "aarch64"
+    monkeypatch.setattr(overlay_path_probe, "_connected", lambda info, pkey: connections[info.uuid])
+
+    asyncio.run(overlay_path_probe._probe_pair(hosts["a"], hosts["b"], "10.0.1.1", None, FakeRedis(), "miner"))
+
+    for ssh in connections.values():
+        [run] = [command for command in ssh.commands if " run --rm " in command]
+        assert " daturaai/lium-rdma-probe:0.0.2-arm64 " in run
+
+
 def _container_starts(ssh: FakeSSH) -> int:
     return sum(" run --rm " in command for command in ssh.commands)
 

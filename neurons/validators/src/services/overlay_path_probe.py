@@ -24,11 +24,11 @@ from services.const import PROBE_CONTAINER_NAME
 from services.redis_service import RedisService, create_started_at_key
 from services.roce_link_probe import (
     PROBE_CONCURRENT_PAIRS,
-    PROBE_IMAGE,
     PROBE_MINIMUM_BUDGET_SECONDS,
     SPEC_KEY as ROCE_MEASUREMENTS_KEY,
     _connected,
     budget_left_for_probe,
+    probe_image_of,
     roce_fabric_host_of,
     rounds_to_measure,
 )
@@ -95,14 +95,14 @@ class OverlayPath(BaseModel):
     error: str
 
 
-def _container_command(options: str, script: str, *arguments: str) -> str:
+def _container_command(probe_image: str, options: str, script: str, *arguments: str) -> str:
     # `--pull never`: the RoCE probe has just used this image, and a pull here would eat the cycle.
     return shlex.join(
         [
             *("docker", "run", "--rm", *options.split(), "--pull", "never"),
             *("--name", OVERLAY_PROBE_CONTAINER_NAME),
             *("-p", f"{WIREGUARD_LISTEN_PORT}:{WIREGUARD_LISTEN_PORT}/udp"),
-            *("--entrypoint", "timeout", PROBE_IMAGE, str(CONTAINER_LIFETIME_SECONDS)),
+            *("--entrypoint", "timeout", probe_image, str(CONTAINER_LIFETIME_SECONDS)),
             *("python3", "-c", script, *arguments),
         ]
     )
@@ -171,7 +171,11 @@ async def _probe_pair(
         if "busy" in (server_port, client_port):
             return path
         started = await _start(
-            server_ssh, server.executor_info.uuid, _container_command("-d", _ECHO_SERVER), redis_service, miner_hotkey
+            server_ssh,
+            server.executor_info.uuid,
+            _container_command(probe_image_of(server), "-d", _ECHO_SERVER),
+            redis_service,
+            miner_hotkey,
         )
         if started is None:
             return path
@@ -180,7 +184,7 @@ async def _probe_pair(
         completed = await _start(
             client_ssh,
             client.executor_info.uuid,
-            _container_command("", _ECHO_CLIENT, server_address),
+            _container_command(probe_image_of(client), "", _ECHO_CLIENT, server_address),
             redis_service,
             miner_hotkey,
         )

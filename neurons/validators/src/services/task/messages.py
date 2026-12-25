@@ -1988,11 +1988,12 @@ class TenantEnforcementMessages:
         reason="EXECUTOR_TRANSPORT_UNREACHABLE",
         severity="warning",
         category="transport",
-        impact="No verdict for this cycle - pod state unknown",
+        impact="The node could not be checked, so this cycle scores 0",
         remediation=(
-            "The validator's SSH session to the node dropped mid-check (`transport_error` names how), so this "
-            "cycle has no verdict and the next one retries. If it repeats, check that the node's SSH port answers "
-            "from outside and that the executor container is running."
+            "The validator's SSH session to the node dropped mid-check (`transport_error` names how). The next cycle "
+            "checks again. A drop in the port check or during an executor release is left out instead of scored 0. "
+            "If it repeats, check that the node's SSH port answers from outside and that the executor container is "
+            "running."
         ),
     )
     GPU_OUTSIDE_TENANT = MessageTemplate(
@@ -2304,16 +2305,18 @@ class OutboundInternetMessages:
 
 
 REGISTRY_PULL_REMEDIATION = (
-    "this node's Docker daemon could not pull a small Docker Hub image, so a renter's template that is not "
-    "cached fails to start; check the registry mirrors in /etc/docker/daemon.json (`docker info`, Registry "
-    "Mirrors) resolve and answer from the host, or remove the broken mirror and restart docker, then "
-    "`docker pull hello-world` on the host must finish"
+    "this node's Docker daemon could not pull a small public image (the registry is in the pull's image), so a "
+    "renter's image that is not cached fails to start; check the registry mirrors in /etc/docker/daemon.json "
+    "(`docker info`, Registry Mirrors) resolve and answer from the host, or remove the broken mirror and restart "
+    "docker; on a TLS error (x509), the host's DNS or a proxy answers for the registry with another certificate: "
+    "fix the resolver or the daemon's proxy settings; then `docker pull hello-world` and "
+    "`docker pull ghcr.io/containerd/busybox:1.36` on the host must finish"
 )
 
 
 class RegistryPullMessages:
     REGISTRY_PULL_FAILED = MessageTemplate(
-        event="Docker Hub image pull fails through this node's registry path",
+        event="Public registry image pull fails through this node's registry path",
         reason="REGISTRY_PULL_FAILED",
         severity="warning",
         category="runtime",
@@ -2322,7 +2325,7 @@ class RegistryPullMessages:
     )
     # one failed pull: a finding only once the next pull fails too
     REGISTRY_PULL_FAILED_ONCE = MessageTemplate(
-        event="Docker Hub image pull failed once; the next pull decides",
+        event="Public registry image pull failed once; the next pull decides",
         reason="REGISTRY_PULL_FAILED_ONCE",
         severity="info",
         category="runtime",
@@ -2330,7 +2333,7 @@ class RegistryPullMessages:
         remediation=REGISTRY_PULL_REMEDIATION,
     )
     REGISTRY_PULL_OK = MessageTemplate(
-        event="Docker Hub image pull verified",
+        event="Public registry image pulls verified",
         reason="REGISTRY_PULL_OK",
         severity="info",
         category="runtime",
@@ -2338,7 +2341,7 @@ class RegistryPullMessages:
     )
     # the pull failed, but the validator's own GET of Docker Hub failed too: an outage, not this node
     REGISTRY_PULL_NO_VERDICT_HUB_DOWN = MessageTemplate(
-        event="Docker Hub image pull failed while Docker Hub was unreachable from the validator; no verdict",
+        event="Public registry image pull failed while that registry was unreachable from the validator; no verdict",
         reason="REGISTRY_PULL_NO_VERDICT_HUB_DOWN",
         severity="info",
         category="runtime",
@@ -2347,7 +2350,7 @@ class RegistryPullMessages:
     # the pull ran but says nothing about the path: Docker Hub's 429, an auth or unclassified error, or
     # the probe itself did not run
     REGISTRY_PULL_UNMEASURED = MessageTemplate(
-        event="Docker Hub image pull reached no verdict",
+        event="Public registry image pull reached no verdict",
         reason="REGISTRY_PULL_UNMEASURED",
         severity="info",
         category="runtime",
