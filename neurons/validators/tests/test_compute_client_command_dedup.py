@@ -77,8 +77,8 @@ class FakeRedis:
                 return -2
             return int(lead == lead_token and await self.get(key) == claim)
         if numkeys == 2:
-            key, lead_key, claim, value, lead_token = args
-            ttl = 0
+            key, lead_key, claim, value, lead_token, ttl = args
+            ttl = ttl or None
             if (lead := await self.get(lead_key)) != lead_token:
                 return -1 if lead else -2
         else:

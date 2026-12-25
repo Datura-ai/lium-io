@@ -392,6 +392,28 @@ async def test_a_failed_create_record_write_is_retried_until_it_lands(monkeypatc
         assert await _settle(lambda: _no_record(redis_service, "pod-4"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draining", [False, True])
+async def test_a_record_retried_in_a_lapsed_lead_goes_once_the_lead_is_retaken(monkeypatch, draining):
+    service = _redis_service()
+    client = _client(service)
+    client.draining = draining  # the lead keeper gave the lead up: the record is the next leader's
+    await service.add_inflight_backend_create("pod-4", "miner-hk", "exec-4", WorkloadKind.FILLER, "create:cmd")
+    await service.redis.delete(CONNECTOR_LEAD_LOCK_KEY)
+
+    async def retaken(_delay):
+        await service.redis.set(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
+
+    monkeypatch.setattr("clients.compute_client.asyncio.sleep", retaken)
+    await client._retry_backend_create_record(
+        "pod-4", lambda: service.remove_inflight_backend_create(
+            "pod-4", "create:cmd", lead=(CONNECTOR_LEAD_LOCK_KEY, LEAD_TOKEN)
+        ),
+    )
+
+    assert await service.backend_create_inflight("pod-4") is draining
+
+
 async def _no_record(redis_service: RedisService, pod_id: str) -> bool:
     return not await redis_service.backend_create_inflight(pod_id)
 

@@ -323,6 +323,21 @@ def awaited(*ids):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lead", ["another connector", None])
+async def test_a_superseded_connectors_list_leaves_its_successors_reset_alone(client, lead):
+    await cut_off(client, reset().model_dump_json())
+    redis = client.container_service.redis_service.redis
+    await redis.sadd("kept_reset_answers:pod", "reset")
+    before = await kept_answer(client)
+    redis.values[LEAD_KEY] = (lead, float("inf"))
+
+    await client.handle_message(awaited())
+
+    assert await kept_answer(client) == before
+    assert await redis.smembers("kept_reset_answers:pod") == {"reset"}
+
+
+@pytest.mark.asyncio
 async def test_a_node_moved_while_the_validator_was_offline_loses_its_answer_on_the_reconnect_list(client):
     await client.miner_driver(reset())
 
@@ -724,7 +739,7 @@ async def test_retirement_after_takeover_fences_queued_resend(client, delete):
     if delete:
         await service.drop_kept_reset_answers_of_pod("pod")
     else:
-        await service.keep_only_awaited_reset_answers(frozenset())
+        await service.keep_only_awaited_reset_answers(frozenset(), LEAD_KEY, LEAD_TOKEN)
     await client.miner_driver(reset())
     await checks_done(client)
     client.container_service.handle_container.assert_not_awaited()

@@ -2061,7 +2061,7 @@ class RedisService:
             raise ConnectorLeadLapsed(lead_key)
         return asked_at + lead_ms / 1000 if lead_ms > 0 else None
 
-    async def _replace_under_lead(self, command_id, expected, replacement, lead_key, lead_token):
+    async def _replace_under_lead(self, command_id, expected, replacement, lead_key, lead_token, ttl=0):
         written = await self.redis.eval(
             """
             local lead = redis.call('GET', KEYS[2])
@@ -2072,6 +2072,9 @@ class RedisService:
                 if ARGV[2] == '' then
                     return redis.call('DEL', KEYS[1])
                 end
+                if ARGV[4] ~= '0' then
+                    return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[4])
+                end
                 return redis.call('SET', KEYS[1], ARGV[2])
             end
             """,
@@ -2081,6 +2084,7 @@ class RedisService:
             expected,
             replacement,
             lead_token,
+            ttl,
         )
         if written == -2:
             raise ConnectorLeadLapsed(lead_key)
@@ -2170,7 +2174,9 @@ class RedisService:
         """A receipt: the backend has the result, a resend would only replay it."""
         await self._retire_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
 
-    async def _retire_reset_answer(self, index_key: str, command_id: str, *, deleted: bool = False) -> None:
+    async def _retire_reset_answer(
+        self, index_key: str, command_id: str, *, deleted: bool = False, lead: tuple[str, bytes | str] | None = None
+    ) -> None:
         """Kept on for queued resends (RETIRED_RESET_ANSWER_TTL_SECONDS). A delete or an abandoned check needs only an
         empty answer."""
         while (value := await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")) is not None:
@@ -2181,7 +2187,15 @@ class RedisService:
             retired = value
             if deleted or (command.owner == CUT_OFF_OWNER and not command.responses):
                 retired = BackendCommand(state="finished").model_dump_json()
-            if await self.update_backend_command(command_id, value, retired, RETIRED_RESET_ANSWER_TTL_SECONDS):
+            if lead is None:
+                written = await self.update_backend_command(command_id, value, retired, RETIRED_RESET_ANSWER_TTL_SECONDS)
+            else:
+                written = await self._replace_under_lead(
+                    command_id, value, retired, *lead, ttl=RETIRED_RESET_ANSWER_TTL_SECONDS
+                )
+                if written == -1:
+                    raise ConnectorLeadLost(lead[0])
+            if written:
                 break
         self.retired_resets.add(command_id)
         await self.redis.delete(f"reset_progress:{command_id}")
@@ -2195,14 +2209,17 @@ class RedisService:
                 command_id = command_id.decode()
             await self._retire_reset_answer(key, command_id, deleted=True)
 
-    async def keep_only_awaited_reset_answers(self, awaited: frozenset[str]) -> None:
-        """The backend's list on connect: an answer it no longer awaits is never resent, so it goes."""
+    async def keep_only_awaited_reset_answers(
+        self, awaited: frozenset[str], lead_key: str, lead_token: bytes | str
+    ) -> None:
+        """The backend's list on connect: an answer it no longer awaits is never resent, so it goes. Only while this
+        connector leads: a superseded one's list is older than the resets its successor took."""
         async for key in self.redis.scan_iter(match=f"{KEPT_RESET_ANSWERS_PREFIX}*", count=100):
             for command_id in await self.redis.smembers(key):
                 if isinstance(command_id, bytes):
                     command_id = command_id.decode()
                 if command_id not in awaited:
-                    await self._retire_reset_answer(key, command_id)
+                    await self._retire_reset_answer(key, command_id, lead=(lead_key, lead_token))
 
     async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> dict[str, str]:
         """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be

@@ -1089,7 +1089,10 @@ class ComputeClient:
             pass
         else:
             # awaited here, not in a task: the backend sends it before any reset on this socket, so it never races one
-            await self.container_service.redis_service.keep_only_awaited_reset_answers(frozenset(awaited.reset_command_ids))
+            with suppress(ConnectorLeadLost):  # what is left goes with the next connect's list
+                await self.container_service.redis_service.keep_only_awaited_reset_answers(
+                    frozenset(awaited.reset_command_ids), CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+                )
             return
 
         try:
@@ -1966,9 +1969,14 @@ class ComputeClient:
         # a Redis error never holds up the create, but the record must land and then go: besides the
         # restart report, the rented-pod recovery reads it to stay off a pod whose create still runs
         # after its pending mark and create lock expired, and a leftover one would veto it for good
-        with suppress(ConnectorLeadLost):  # the record is the new leader's now
-            while not await self._write_backend_create_record(pod_id, write):
-                await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
+        while True:
+            try:
+                if await self._write_backend_create_record(pod_id, write):
+                    return
+            except ConnectorLeadLost as exc:
+                if not self._may_retake_lead(exc):
+                    return  # the record is the new leader's now
+            await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
 
     def _log_backend_create_tracking_error(self, pod_id: str, exc: Exception) -> None:
         logger.error(
