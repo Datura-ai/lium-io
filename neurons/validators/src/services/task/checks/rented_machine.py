@@ -126,17 +126,12 @@ def _pod_exec_host_bound(deadline: float | None) -> int:
 
 
 def _deleting_containers(ctx: Context, deleting_pods: list[dict[str, str]]) -> list[str]:
-    """The scanned containers of the node's pods being deleted, by recorded id."""
-    if not deleting_pods:
-        return []
-    pod_ids = {pod.get("pod_id") for pod in deleting_pods}
+    """The scanned containers of the node's pods being deleted, by recorded id (an older backend sends none)."""
     scraped = _scraped_container_ids(ctx)
     return [
-        entry["container_name"]
-        for entry in ctx.state.rented_data.cleanup_pending_by_executor.get(ctx.executor.uuid, [])
-        if entry["pod_id"] in pod_ids
-        and entry["container_id"]
-        and scraped.get(entry["container_name"]) == entry["container_id"]
+        pod["container_name"]
+        for pod in deleting_pods
+        if pod.get("container_id") and scraped.get(pod["container_name"]) == pod["container_id"]
     ]
 
 

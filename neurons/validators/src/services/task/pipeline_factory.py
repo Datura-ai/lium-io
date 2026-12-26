@@ -834,7 +834,7 @@ class PipelineFactory:
                 # DAH-2313: require sysbox before an unrented executor is allowed on the network.
                 # Runs after PortConnectivityCheck, which overwrites ctx.state.sysbox_runtime with
                 # the authoritative probe result used for scoring (not the earlier scrape hint).
-                SysboxRequiredCheck(),
+                SysboxRequiredCheck(write=False),
                 PidHostRequiredCheck(),
                 DockerCpuCheck(),
                 ExecutorImageCheck(),

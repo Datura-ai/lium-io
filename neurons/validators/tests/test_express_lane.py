@@ -238,6 +238,7 @@ class _Harness:
             miner_service = MinerService.__new__(MinerService)
             miner_service.spec_publisher = MachineSpecPublisher(AsyncMock())
             miner_service.in_flight = {}
+            miner_service.cleaning_up = set()
             miner_service.miners_awaiting_wave_list = {}
             miner_service.express_queued = frozenset()
             miner_service.spec_publisher.express_published = {}
@@ -320,20 +321,30 @@ async def test_nothing_runs_before_the_first_cycle_has_started(monkeypatch, wall
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "central,opted_in",
-    [(True, ["miner-a"]), (False, []), (True, []), (True, None)],
-    ids=["removed", "self-hosted", "just-left-the-central-miner", "portal-read-failed"],
+    "central,registered,removed",
+    [
+        (True, ["other"], True),
+        (False, ["other"], False),
+        (True, ["old", "other"], False),
+        (True, [], False),
+        (True, None, False),
+    ],
+    ids=["removed", "self-hosted", "only-left-out-of-the-snapshot", "older-backend", "backend-read-failed"],
 )
-async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(monkeypatch, wallet, central, opted_in):
-    old, other, new = str(uuid4()), str(uuid4()), str(uuid4())
+async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(
+    monkeypatch, wallet, central, registered, removed
+):
+    ids = {"old": str(uuid4()), "other": str(uuid4())}
+    old, other, new = ids["old"], ids["other"], str(uuid4())
     kept = _portal_executor(other, registered_seconds_ago=None)
     harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(old, None), kept]}, [_Neuron("miner-a")])
     if central:
         harness.lane.subtensor_client.hotkeys_routed_via_central_miner = frozenset({"miner-a"})
-    harness.portal_api.get_opted_in_miners = AsyncMock(
-        return_value=opted_in and [Mock(miner_hotkey=hotkey) for hotkey in opted_in]
+    harness.lane.backend_client.get_rented_executors_now = backend_read = AsyncMock(
+        return_value=None
+        if registered is None
+        else RentedExecutorsResponse(executors={}, executor_owner_hotkeys={ids[name]: "miner-a" for name in registered})
     )
-    removed = opted_in == ["miner-a"]
     redis_service = harness.redis_service
 
     async def passes(executor_id: str, gpu: str) -> bool:
@@ -354,6 +365,8 @@ async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(mon
     if removed:
         assert await passes(old, "gpu-1")  # a check that was running at the removal ends after it
         await harness.tick_and_settle()
+        await harness.tick_and_settle()
+        assert backend_read.await_count == 2  # the backend is asked only while the node holds its GPUs
     assert await passes(new, "gpu-1") is removed  # any other missing node can still be there
     assert not await passes(str(uuid4()), "gpu-2")  # a node still listed keeps its GPU
     assert (await redis_service.get_verified_job_info("miner-a", old))["uuids"] == "gpu-1"  # as after a lapse
@@ -361,12 +374,17 @@ async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(mon
         await harness.tick_and_settle()
         await passes(old, "gpu-1")
         assert await redis_service.redis.get(gpu_anchor_holder_key("gpu-1")) == f"miner-a:{new}".encode()
-    if central and opted_in == []:
-        # the portal also leaves out a miner without nodes: it is back once the host is, here after 20 minutes
-        harness.lane._missing_since = {node: since - 1200 for node, since in harness.lane._missing_since.items()}
-        harness.portal_api.get_opted_in_miners.return_value = [Mock(miner_hotkey="miner-a")]
-        await harness.tick_and_settle()
-        assert await passes(new, "gpu-1")
+
+
+@pytest.mark.asyncio
+async def test_a_node_whose_stopped_check_still_cleans_up_gets_no_new_check(monkeypatch, wallet):
+    node = str(uuid4())
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(node)]}, [_Neuron("miner-a")])
+    harness.miner_service.cleaning_up = {node}
+
+    assert await harness.tick_and_settle() == 0
+    harness.miner_service.cleaning_up = set()
+    assert await harness.tick_and_settle() == 1
 
 
 @pytest.mark.asyncio

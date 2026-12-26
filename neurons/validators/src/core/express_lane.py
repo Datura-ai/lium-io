@@ -314,10 +314,10 @@ class ExpressLane:
         return await self._launch(chosen)
 
     async def _release_removed_nodes(self, snapshot: dict[str, list[PortalExecutor]]) -> None:
-        """A node its provider removed lets its GPUs go. Repeated for as long as its hold could last: a check that was
-        running at the removal can take them again, and the portal names a miner that removed its only node as opted in
-        only once a node is back. Only for miners routed through the central miner: of the others the portal lists new
-        nodes only, so a node missing there is not a removed one."""
+        """A node its provider removed lets its GPUs go. The snapshot also leaves out nodes that are still registered, so
+        the backend's list of every registered node decides. Repeated for as long as a hold could last: a check that was
+        running at the removal can take the GPUs again. Only for miners routed through the central miner: of the others
+        the portal lists new nodes only, and each of theirs would cost a backend read an hour after its registration."""
         now = time.monotonic()
         listed = {(hotkey, e.id) for hotkey, executors in snapshot.items() for e in executors}
         self._missing_since = {
@@ -328,12 +328,16 @@ class ExpressLane:
         self._listed = listed
         central = self.subtensor_client.hotkeys_routed_via_central_miner
         missing = [node for node in self._missing_since if node[0] in central]
-        # that set can be older than the snapshot: a miner that just left the central miner has removed no node
-        opted_in = await self.portal_api.get_opted_in_miners() if missing else None
-        still_central = {miner.miner_hotkey for miner in opted_in or []}
-        for node in missing:
-            if node[0] in still_central:
-                await self.redis_service.release_gpus_of_removed_node(*node)
+        holding = [node for node in missing if await self.redis_service.node_holds_its_gpus(*node)]
+        if not holding:
+            return
+        rented_data = await self.backend_client.get_rented_executors_now()
+        registered = rented_data.executor_owner_hotkeys if rented_data else None
+        if not registered:  # no answer, or an older backend that does not send the list
+            return
+        for miner_hotkey, executor_id in holding:
+            if executor_id not in registered:
+                await self.redis_service.release_gpus_of_removed_node(miner_hotkey, executor_id)
 
     async def _restore_first_seen(self) -> None:
         """Newly queued executors take their first sighting from Redis (written now when there is none),
@@ -485,7 +489,11 @@ class ExpressLane:
                         self._pending[executor.id] = pending
                     else:
                         self._recheck_pending[executor.id] = pending
-                if executor.id in in_flight or pending.not_before > now:
+                if (
+                    executor.id in in_flight
+                    or executor.id in self.miner_service.cleaning_up
+                    or pending.not_before > now
+                ):
                     continue
                 # The wave has not received this miner's list yet (a cycle started seconds ago):
                 # wait a tick, no attempt spent. See MinerService.miners_awaiting_wave_list.
@@ -564,8 +572,8 @@ class ExpressLane:
 
         launched = 0
         for pending in chosen:
-            if pending.executor.id in in_flight:
-                # The wave accepted it during the awaits above; it publishes it at the wave's end.
+            if pending.executor.id in in_flight or pending.executor.id in self.miner_service.cleaning_up:
+                # The wave accepted it during the awaits above (it publishes it at the wave's end), or stopped its check.
                 continue
             if pending.miner_hotkey in self.miner_service.miners_awaiting_wave_list:
                 # A cycle started during the awaits above and its wave has not listed this miner.

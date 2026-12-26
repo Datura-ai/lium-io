@@ -32,7 +32,11 @@ _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE: dict[str, MessageTemplate] = {
     Msg.NVIDIA_HOOK_SPEC_UNREADABLE.reason: Msg.NVIDIA_HOOK_SPEC_UNREADABLE,
 }
 
-SYSBOX_DOWN_REMEDIATION = "Sysbox is installed but not running. Run `sudo systemctl restart sysbox docker` on the host."
+SYSBOX_DOWN_REMEDIATION = (
+    "Sysbox does not answer. Run `sudo systemctl restart sysbox docker` on the host; if it still fails, run the Sysbox "
+    "installer again."
+)
+SYSBOX_DOWN_IMPACT = "Score set to 0; an idle node is off the listing until a check passes"
 START_SYSBOX_COMMAND = f"{HOST_SYSTEMCTL} start --no-block sysbox-mgr sysbox-fs sysbox"
 
 logger = logging.getLogger(__name__)
@@ -55,6 +59,9 @@ class SysboxRequiredCheck:
     check_id = "executor.validate.sysbox_required"
     fatal = True
 
+    def __init__(self, write: bool = True):
+        self.write = write
+
     async def run(self, ctx: Context) -> CheckResult:
         # Determine rental status the same way as port_count.py / rented_machine.py.
         rented_executor = rental_of_this_node(ctx)
@@ -67,7 +74,7 @@ class SysboxRequiredCheck:
             # DAH-8839: the node's own test naming a dead sysbox daemon is no miss: no pod can start there, so the
             # node leaves the listing now, not after the cycle's report. The reset spares a rental placed since.
             down = scrape_measured_sysbox_down(ctx.state.specs)
-            if down and not host_may_be_rented(ctx):
+            if down and self.write and not host_may_be_rented(ctx):
                 await self._start_sysbox(ctx)
             return CheckResult(
                 passed=False,
@@ -155,6 +162,7 @@ class SysboxRequiredCheck:
         scrape_error = (ctx.state.specs or {}).get("sysbox_runtime_scrape_error")
         if scrape_error:
             what["sysbox_scrape_error"] = scrape_error
+        down = scrape_measured_sysbox_down(ctx.state.specs)
         cause = ctx.state.dind_probe_error
         if (
             cause is not None
@@ -197,12 +205,13 @@ class SysboxRequiredCheck:
                 template = Msg.DIND_IMAGE_PULL_UNFINISHED
                 remediation += f" {template.remediation}"
         elif scrape_error:
-            fix = SYSBOX_DOWN_REMEDIATION if scrape_measured_sysbox_down(ctx.state.specs) else template.remediation
+            fix = SYSBOX_DOWN_REMEDIATION if down else template.remediation
             remediation = f"The node's sysbox GPU test failed: {scrape_error} {fix}"
         return render_message(
             template,
             ctx=ctx,
             check_id=self.check_id,
             what=what,
+            impact=SYSBOX_DOWN_IMPACT if down else None,
             remediation=remediation,
         )

@@ -2352,6 +2352,9 @@ class RedisService:
         )
         return lost
 
+    async def node_holds_its_gpus(self, miner_hotkey: str, executor_id: str) -> bool:
+        return bool(await self.redis.exists(gpu_identity_pass_key(_verified_job_field(miner_hotkey, executor_id))))
+
     async def release_gpus_of_removed_node(self, miner_hotkey: str, executor_id: str) -> None:
         """The provider removed the node: its pass mark ends now instead of after GPU_HOLDER_RELEASE_SECONDS, so the
         same host added again under a new id is listed by its first check. The record keeps its GPUs, as after a lapse."""

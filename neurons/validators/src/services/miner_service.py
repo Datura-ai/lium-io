@@ -93,22 +93,6 @@ POD_GPUS_GONE_RERUN_MIN_SECONDS = 240
 CANCELLED_CHECK_GRACE_SECONDS = 10
 
 
-async def _run_node_check(check: Coroutine, timeout: float):
-    """asyncio.wait_for, except that a check past its limit gets CANCELLED_CHECK_GRACE_SECONDS to clean up:
-    wait_for waits for as long as the cleanup takes, and one dead SSH session then cost every node of the miner
-    its result."""
-    task = asyncio.create_task(check)
-    try:
-        done, _ = await asyncio.wait({task}, timeout=timeout)
-    finally:
-        if not task.done():
-            task.cancel()
-            await asyncio.wait({task}, timeout=CANCELLED_CHECK_GRACE_SECONDS)
-    if not done:
-        raise TimeoutError
-    return task.result()
-
-
 def _pod_left_on_old_gpus(result) -> bool:
     """The result failed because a rented pod still runs on GPUs the node no longer has, or its container could not
     be read right after the node's GPUs changed (DAH-6546: the backend is often recreating it then)."""
@@ -144,6 +128,9 @@ class MinerService:
         # this one process, so a plain dict is the whole coordination: each lane skips what the
         # other holds.
         self.in_flight: dict[str, str] = {}
+        # Nodes whose check was stopped at its limit and still cleans up: both lanes leave them out until it ends, or
+        # that cleanup would release the ports of the next check.
+        self.cleaning_up: set[str] = set()
         # miner hotkey -> job_batch_id of the wave that has not received that miner's executor
         # list yet. The express lane publishes under the cycle's job_batch_id; it waits for the
         # wave's list of the node's miner, or the wave could verify and publish the node again
@@ -186,6 +173,9 @@ class MinerService:
         job_log = StructuredLogger(logger, default_extra)
         claimed: list[ExecutorSSHInfo] = []
         for executor in executors:
+            if executor.uuid in self.cleaning_up:
+                job_log.info("Executor's last check still cleans up, left out", executor_uuid=executor.uuid)
+                continue
             if (
                 self.in_flight.get(executor.uuid) == EXPRESS_LANE
                 or executor.uuid in self.express_queued
@@ -235,6 +225,23 @@ class MinerService:
                 ignored=[e.uuid for e in executors if e.uuid != executor_id],
             )
         return self._first_entry_per_uuid(requested, default_extra)
+
+    async def _run_node_check(self, executor_uuid: str, check: Coroutine, timeout: float):
+        """asyncio.wait_for, except that a check past its limit gets CANCELLED_CHECK_GRACE_SECONDS to clean up:
+        wait_for waits for as long as the cleanup takes, and one dead SSH session then cost every node of the miner
+        its result. The node stays in `cleaning_up` until its cleanup ends."""
+        task = asyncio.create_task(check)
+        try:
+            await asyncio.wait({task}, timeout=timeout)
+        finally:
+            if not task.done():
+                self.cleaning_up.add(executor_uuid)
+                task.add_done_callback(lambda _: self.cleaning_up.discard(executor_uuid))
+                task.cancel()
+                await asyncio.wait({task}, timeout=CANCELLED_CHECK_GRACE_SECONDS)
+        if not task.done() or task.cancelled():
+            raise TimeoutError
+        return task.result()
 
     async def _rerun_pods_left_on_old_gpus(
         self,
@@ -651,7 +658,8 @@ class MinerService:
                     # each node check's own start dates its published result; the filler re-check inside the run keeps
                     # the answer time, the newest moment the node's address is known
                     check_started_at = datetime.now(UTC)
-                    result = await _run_node_check(
+                    result = await self._run_node_check(
+                        executor_info.uuid,
                         self.task_service.create_task(
                             miner_info=payload,
                             executor_info=executor_info,
