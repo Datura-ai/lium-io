@@ -96,6 +96,7 @@ class StorageEventReporter:
         if event_type == "rerun":
             self._restic_failure_detail = self._diagnostic_detail = self._restore_counts = None
             self._failed_items = {}
+            self._state = ProgressState(stage=self._state.stage)
             return
         if event_type == "heartbeat":
             self._put(self._progress_payload(status="IN_PROGRESS"), terminal=False)

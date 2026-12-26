@@ -1244,6 +1244,26 @@ def test_reporter_preserves_zero_counters_and_receives_cancellation() -> None:
     assert payload["processed_bytes"] == 0
 
 
+def test_a_rerun_reports_its_own_progress() -> None:
+    session = _ReporterSession()
+    clock = _ManualClock()
+    reporter = StorageEventReporter(
+        OPERATION_ID,
+        StorageAction.BACKUP,
+        ReporterSpec(api_url="https://api.example", auth_token="token", resource=ReporterResource.BACKUP),
+        session=session,
+        clock=clock,
+    )
+
+    reporter.send({"event": "restic", "payload": {"message_type": "status", "percent_done": 1}})
+    reporter.send({"event": "rerun"})
+    clock.now += 10
+    reporter.send({"event": "restic", "payload": {"message_type": "status", "percent_done": 0.25}})
+
+    assert [request["json"]["progress"] for request in session.requests] == [99.9, 25.0]
+    assert session.requests[-1]["json"]["stage"] == "BACKUP"
+
+
 def test_restore_reporter_surfaces_scan_then_restore_stages() -> None:
     session = _ReporterSession()
     clock = _ManualClock()
