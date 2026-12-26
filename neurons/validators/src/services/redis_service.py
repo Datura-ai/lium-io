@@ -6,7 +6,7 @@ import re
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Callable, Iterable, Literal, NamedTuple
+from typing import Awaitable, Callable, Iterable, Literal, NamedTuple
 
 import redis.asyncio as aioredis
 import redis.exceptions
@@ -43,6 +43,7 @@ CREATE_STARTED_AT_TTL_SECONDS = 900
 # set on the pending-pod entry of a renter's create (not a filler's, a probe's or a GPU operation's)
 PENDING_RENTER_CREATE = "renter"
 GPU_RESET_PENDING_KIND = "gpu_reset"
+GPU_RESET_RECOVERY_PREFIX = "recovery:"
 # DAH-4663: a renter's own GPU clock lock in progress (a second lock, reset or create is declined meanwhile)
 GPU_CLOCKS_PENDING_KIND = "gpu_clocks"
 # DAH-4658: the pod of a renter GPU reset that ended a moment ago, per node, for a short TTL
@@ -434,10 +435,80 @@ class _CommandLock:
 
 
 
+class ConnectorLeadLost(Exception):
+    """A start-up write found the lead key no longer holding this connector's token."""
+
+
+class ConnectorLeadLapsed(ConnectorLeadLost):
+    """The lead key expired and nobody took it: the lead keeper may still take it again (_renew_or_retake_lead)."""
+
+
 class BackendCommand(BaseModel):
     state: Literal["running", "finished"]
     owner: str = ""
     responses: list[str] = []
+    kept: bool = False  # a reset whose answer is kept until the backend's receipt
+    # Older connectors discard every "running" record at startup. They must
+    # see an empty finished answer until the current connector settles the run.
+    active_reset: bool = False
+
+    # a kept reset's request JSON: what an interrupted run's host check needs to reach the pod
+    request: str | None = None
+
+    @property
+    def running(self) -> bool:
+        return self.state == "running" or self.active_reset
+
+
+# A kept reset's run a connector start found running: its result is unknown, so it is never run again. Stored as a
+# finished command of this owner, keeping the run's request, with no responses until the host shows no step of the run
+# still active; then a failed answer with the container state the host shows is stored here and replayed (compute_client).
+CUT_OFF_OWNER = "cut-off"
+# A copy of an acknowledged reset that waited for its claim replays the answer for this long; one that waited longer is
+# dropped by RedisService.retired_resets
+RETIRED_RESET_ANSWER_TTL_SECONDS = 7 * 24 * 3600
+
+# KEYS: the command, the connector lead; ARGV: the claim, the lead token. The lead's ms left while both are held, else 0;
+# -2: nobody leads
+HOLDS_BACKEND_COMMAND = """
+local lead = redis.call('GET', KEYS[2])
+if not lead then
+    return -2
+end
+if lead == ARGV[2] and redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('PTTL', KEYS[2])
+end
+return 0
+"""
+
+# KEYS: the command, the connector lead; ARGV: the claim, the lead token. -1: the lead is another connector's; -2: nobody's; 0: claimed;
+# else the value already held (this claim itself when an earlier try's reply was lost)
+CLAIM_BACKEND_COMMAND = """
+local lead = redis.call('GET', KEYS[2])
+if lead ~= ARGV[2] then
+    return lead and -1 or -2
+end
+local held = redis.call('GET', KEYS[1])
+if not held then
+    if KEYS[3] then
+        redis.call('SADD', KEYS[3], ARGV[3])
+    end
+    redis.call('SET', KEYS[1], ARGV[1])
+    return 0
+end
+return held
+"""
+
+
+# KEYS: the connector lead, who led last; ARGV: the lead token, the lease in ms. Takes the vacant lead again only when no
+# other connector led since: that one's claims and records need the full startup sweep
+RETAKE_CONNECTOR_LEAD = """
+local last = redis.call('GET', KEYS[2])
+if last and last ~= ARGV[1] then
+    return 0
+end
+return redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) and 1 or 0
+"""
 
 
 class InflightBackendCreate(BaseModel):
@@ -450,6 +521,13 @@ class InflightBackendCreate(BaseModel):
     # DAH-5437: how many connector restarts this create has already been resumed after. The request itself is never
     # stored (it carries the renter's environment and credentials); the backend re-sends it from its own records.
     resumes: int = 0
+    resume_on_restart: bool | None = None
+    declined: bool = False
+    completed: bool = False
+
+    @property
+    def reboot_command(self) -> str:
+        return self.create_id.removeprefix("reboot:") if self.create_id.startswith("reboot:") else ""
 
 
 def _inflight_create_field(pod_id: str, create_id: str) -> str:
@@ -461,6 +539,15 @@ def _pod_of_inflight_create_field(field: str | bytes) -> str:
     if isinstance(field, bytes):
         field = field.decode()
     return field.split("|", 1)[0]
+
+
+def _completed_reboot_command(raw: str | bytes) -> str:
+    """The command of a recorded reboot that completed; "" for any other record, an unreadable one included."""
+    try:
+        record = InflightBackendCreate.model_validate_json(raw)
+    except ValidationError:
+        return ""
+    return record.reboot_command if record.completed else ""
 
 
 class RedisWrite(NamedTuple):
@@ -702,12 +789,25 @@ def _current_dispatch(order: list[list]) -> str:
     return order[-1][0] if order else ""
 
 
-def _saved_command_id(saved: str) -> str:
-    """the command_id of a saved ContainerCreated report; "" when unreadable (never resent anyway)"""
+def _kept_failure(raw: str | bytes) -> dict | None:
+    """a kept host-fault failure entry, or None when it is not one ({"at": seconds, "responses": [str, ...]})"""
     try:
-        return json.loads(saved).get("command_id", "")
+        entry = json.loads(raw)
+        at, responses = float(entry["at"]), entry["responses"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(responses, list) or not all(isinstance(r, str) for r in responses):
+        return None
+    return {"at": at, "responses": responses}
+
+
+def _saved_command_id(saved: str) -> str:
+    """the command_id of a saved ContainerCreated report; "" when unreadable or not a string (never resent anyway)"""
+    try:
+        command_id = json.loads(saved).get("command_id")
     except (ValueError, AttributeError):
         return ""
+    return command_id if isinstance(command_id, str) else ""
 
 
 def _parse_pending_pods(data) -> list[dict]:
@@ -783,6 +883,8 @@ class RedisService:
         # then GET, SCAN then DEL). A single command is atomic on the server; locking each one queued every Redis
         # call of the process behind one another, 5-12 s per call during a wave.
         self.lock = _CommandLock()
+        # resets whose answer this process let go (_retire_reset_answer), kept until it exits; resets are few
+        self.retired_resets: set[str] = set()
 
     @asynccontextmanager
     async def acquire_executor_lock(
@@ -919,7 +1021,9 @@ class RedisService:
                 with suppress(redis.exceptions.RedisError, OSError):  # past its TTL the lock is no longer ours
                     await lock.release()
 
-    async def release_cut_off_create_lock(self, executor_id: str, pod_id: str, create_id: str = "") -> None:
+    async def release_cut_off_create_lock(
+        self, executor_id: str, pod_id: str, create_id: str, lead_key: str, lead_token: bytes | str
+    ) -> None:
         """The create lock a create cut off by a connector restart still holds, released if it is that create's.
 
         The connector that held it is gone, so nothing releases it before its TTL: the backend's re-send of the
@@ -930,14 +1034,22 @@ class RedisService:
         key = _executor_create_lock_key(executor_id)
         try:
             async with self.redis.pipeline(transaction=True) as pipe:
-                await pipe.watch(key)
-                if await pipe.get(key) != _renter_create_lock_token(pod_id, create_id).encode():
-                    return
-                pipe.multi()
-                pipe.delete(key)
-                await pipe.execute()
-        except redis.exceptions.WatchError:
-            pass  # released or taken by someone else meanwhile: no longer the cut-off create's
+                while True:
+                    try:
+                        await self._watch_connector_lead(pipe, lead_key, lead_token)
+                        await pipe.watch(key)
+                        token = _renter_create_lock_token(pod_id, create_id)
+                        if await pipe.get(key) not in (token, token.encode()):
+                            return
+                        pipe.multi()
+                        pipe.delete(key)
+                        await pipe.execute()
+                        return
+                    except redis.exceptions.WatchError:
+                        # Renewal changes the lead key too. Recheck both owners.
+                        continue
+        except ConnectorLeadLost:
+            raise
         except Exception as e:
             # the lock lapses at its TTL as before; the re-send only waits longer
             logger.warning(_m("Could not release a cut-off create's lock", extra={"pod_id": pod_id, "error": str(e)}))
@@ -1150,11 +1262,18 @@ class RedisService:
         await self.redis.zremrangebyscore(key, "-inf", now)
         return [_parse_pending_port_member(m) for m in await self.redis.zrangebyscore(key, now, "+inf")]
 
-    async def release_pending_pod_ports(self, executor_id: str, pod_id: str) -> None:
+    async def release_pending_pod_ports(
+        self, executor_id: str, pod_id: str, lead: tuple[str, bytes | str] | None = None
+    ) -> None:
         """Release ports from a failed create."""
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
-        mine = [m for m in await self.redis.zrange(key, 0, -1) if _parse_pending_port_member(m)[1] == pod_id]
-        if mine:
+
+        async def claimed() -> list:
+            return [m for m in await self.redis.zrange(key, 0, -1) if _parse_pending_port_member(m)[1] == pod_id]
+
+        if lead is not None:
+            await self._remove_under_lead(lead, "zrem", key, claimed)
+        elif mine := await claimed():
             await self.redis.zrem(key, *mine)
 
     @staticmethod
@@ -1413,6 +1532,15 @@ class RedisService:
     async def hdel(self, key: str, *fields: str):
         await self.redis.hdel(key, *fields)
 
+    async def _hdel_if_unchanged(self, key: str, field: str | bytes, value: str | bytes) -> None:
+        await self.redis.eval(
+            "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('HDEL', KEYS[1], ARGV[1]) end return 0",
+            1,
+            key,
+            field,
+            value,
+        )
+
     async def mark_half_started_stop(self, executor_uuid: str, field: str, record: str) -> None:
         """The pending stop's record and its executor's entry in the pending set, in one MULTI/EXEC."""
         await self.write_atomically(
@@ -1496,24 +1624,42 @@ class RedisService:
     async def keep_host_fault_failure(self, command_id: str, responses: list[str]) -> None:
         await self.hset(HOST_FAULT_FAILURES_KEY, command_id, json.dumps({"at": time.time(), "responses": responses}))
 
+    async def saved_command_failures(self, command_id: str, max_age_seconds: float) -> list[str]:
+        raw = await self.hget(HOST_FAULT_FAILURES_KEY, command_id)
+        entry = _kept_failure(raw) if raw else None
+        if entry is None:
+            return []
+        return entry["responses"] if time.time() - entry["at"] <= max_age_seconds else []
+
     async def recent_host_fault_failures(self, max_age_seconds: float) -> list[str]:
-        """The kept replies younger than `max_age_seconds`, oldest command first; older ones are dropped."""
+        """The kept replies younger than `max_age_seconds`, oldest command first; older ones are dropped, and so is
+        an unreadable one: left in place it would fail every read and hold back every valid one with it. Only the
+        entry that was read goes: a reply saved for the command meanwhile stays for the next read."""
         kept, now = [], time.time()
         for command_id, raw in (await self.hgetall(HOST_FAULT_FAILURES_KEY)).items():
-            entry = json.loads(raw)
-            if now - entry["at"] > max_age_seconds:
-                await self.hdel(HOST_FAULT_FAILURES_KEY, command_id)
+            entry = _kept_failure(raw)
+            if entry is None:
+                logger.error(_m("Dropping an unreadable kept host-fault create failure", extra={"command_id": str(command_id)}))
+                await self._hdel_if_unchanged(HOST_FAULT_FAILURES_KEY, command_id, raw)
+            elif now - entry["at"] > max_age_seconds:
+                await self._hdel_if_unchanged(HOST_FAULT_FAILURES_KEY, command_id, raw)
             else:
                 kept.append(entry)
         return [response for entry in sorted(kept, key=lambda e: e["at"]) for response in entry["responses"]]
 
-    async def add_rented_pod(self, executor: ExecutorSSHInfo, pod_id: str, container_name: str):
+    async def add_rented_pod(self, executor: ExecutorSSHInfo, pod_id: str, container_name: str, miner_hotkey: str = ""):
+        # The rental's identity goes on its own container: writing it on the entry would re-attribute the
+        # entry's other pods (and legacy containers that carry none) to this one's executor and miner.
+        container = {"name": container_name, "pod_id": pod_id, "executor_id": str(executor.uuid)}
+        if miner_hotkey:
+            container["miner_hotkey"] = miner_hotkey
         rented_machine = await self.get_rented_machine(executor)
         if not rented_machine:
-            rented_machine = {"owner_flag": False, "containers": [{"name": container_name, "pod_id": pod_id}]}
+            rented_machine = {"owner_flag": False, "containers": [container], "executor_id": container["executor_id"]}
+            if miner_hotkey:
+                rented_machine["miner_hotkey"] = miner_hotkey
         else:
-            rented_machine["containers"].append({"name": container_name, "pod_id": pod_id})
-        
+            rented_machine["containers"].append(container)
         await self.hset(RENTED_MACHINE_PREFIX, f"{executor.address}:{executor.port}", json.dumps(rented_machine))
 
     async def remove_rented_machine(self, executor: ExecutorSSHInfo, container_name: str | None = None):
@@ -1554,7 +1700,7 @@ class RedisService:
             containers = [container for container in containers if container.get("name", "").strip()]
             if not containers:
                 return None
-            return {"owner_flag": data.get("owner_flag", False), "containers": containers}
+            return {**data, "owner_flag": data.get("owner_flag", False), "containers": containers}
         
         # check if the data is old structure
         container_name: str = data.get("container_name", "")
@@ -1565,18 +1711,26 @@ class RedisService:
 
     async def rented_pod_ids(self) -> frozenset[str]:
         """pods whose container the rented-machine cache lists, i.e. a create that finished"""
-        pod_ids: set[str] = set()
+        return frozenset(await self.rented_pod_executors())
+
+    async def rented_pod_executors(self) -> "dict[str, set[tuple[str, str]]]":
+        locations: dict[str, set[tuple[str, str]]] = {}
         for raw in (await self.hgetall(RENTED_MACHINE_PREFIX)).values():
             try:
-                containers = json.loads(raw).get("containers") or []
+                machine = json.loads(raw)
+                containers = machine.get("containers") or []
             except (ValueError, AttributeError):
                 continue
             for container in containers:
                 if not isinstance(container, dict):
                     continue
                 if container.get("pod_id") and str(container.get("name", "")).strip():
-                    pod_ids.add(container["pod_id"])
-        return frozenset(pod_ids)
+                    # a container's own identity (add_rented_pod) wins; the entry's is only for ones that carry none
+                    source = container if "executor_id" in container else machine
+                    locations.setdefault(container["pod_id"], set()).add(
+                        (str(source.get("miner_hotkey") or ""), str(source.get("executor_id") or ""))
+                    )
+        return locations
 
     async def add_executor_uptime(self, machine: ExecutorUptimeResponse):
         await self.hset(EXECUTORS_UPTIME_PREFIX, f"{machine.executor_ip_address}:{machine.executor_ip_port}", str(machine.uptime_in_minutes))
@@ -1591,6 +1745,27 @@ class RedisService:
             logger.error(_m("Error getting executor uptime: {e}", extra={"error": e}), exc_info=True)
             return 0
 
+    async def hold_reset_recovery(
+        self, miner_hotkey: str, executor_id: str, pod_id: str, recovery_id: str, gpu_uuids: list[str],
+        recorded_at: str = "",
+    ) -> None:
+        """Refresh one delete guard across retries without replacing the original reset's mark."""
+        def refresh(marks: list[dict]) -> list[dict]:
+            guard = {"pod_id": pod_id, "kind": GPU_RESET_PENDING_KIND, "request_id": recovery_id}
+            others = [mark for mark in marks if not guard.items() <= mark.items()]
+            return [*others, {**guard, "time": int(time.time()), "gpu_uuids": gpu_uuids, "recorded_at": recorded_at}]
+
+        await self._update_pending_pods(miner_hotkey, executor_id, refresh)
+
+    async def release_reset_recovery(
+        self, miner: str, executor: str, pod: str, request: str, recorded_at: str
+    ) -> None:
+        """A delayed retry must never clear the guard of a newer stop."""
+        match = {"pod_id": pod, "kind": GPU_RESET_PENDING_KIND, "request_id": request, "recorded_at": recorded_at}
+        await self._update_pending_pods(
+            miner, executor, lambda marks: [mark for mark in marks if not match.items() <= mark.items()]
+        )
+
     async def add_pending_pod(
         self,
         miner_hotkey: str,
@@ -1601,6 +1776,7 @@ class RedisService:
         command_id: str = "",
         synthetic_probe: bool = False,
         is_filler_create: bool = False,
+        request_id: str | None = None,
     ):
         now = int(time.time())
         # a renter's pod being created: the validation cycle on the node stops its GPU and network tests for it
@@ -1617,6 +1793,8 @@ class RedisService:
             item["gpu_uuids"] = list(gpu_uuids)
         if command_id:
             item["command_id"] = command_id
+        if request_id is not None:
+            item["request_id"] = request_id
 
         def stamp() -> RedisWrites:
             # read at each try: a retry after a newer create's EXEC must not write an older time over its stamp
@@ -1644,6 +1822,17 @@ class RedisService:
         if superseded is not None and _saved_command_id(superseded) != command_id:
             await self.remove_unacked_container_created(pod_id, superseded)
 
+    async def clear_failed_reboot_marker(
+        self, miner_hotkey: str, executor_id: str, pod_id: str, command_id: str, lead_key: str, lead_token: bytes | str
+    ) -> None:
+        # No rent receipt here. Leave other dispatches, port reservations and reset marks alone.
+        def keep(item: dict) -> bool:
+            return item.get("pod_id") != pod_id or item.get("command_id") != command_id or bool(item.get("kind"))
+
+        await self._update_pending_pods(
+            miner_hotkey, executor_id, lambda items: [i for i in items if keep(i)], lead=(lead_key, lead_token)
+        )
+
     async def remove_pending_pod(
         self,
         miner_hotkey: str,
@@ -1653,10 +1842,13 @@ class RedisService:
         kind: str | None = None,
         *,
         created: bool = False,
+        request_id: str | None = None,
+        lead: tuple[str, bytes | str] | None = None,
     ):
         """Every pending mark of the pod, or only its marks of `kind` when given. command_id given (a rent-finished
         bound to one dispatch): only that dispatch's flag and saved report go, and ones that carry no id (written
-        before ids); a reboot's own create keeps its flag and report"""
+        before ids); a reboot's own create keeps its flag and report. `lead` given (the startup sweep): each write
+        holds only while that connector still leads, else ConnectorLeadLost"""
 
         def other_dispatch(item_command_id: str) -> bool:
             return bool(command_id and item_command_id and item_command_id != command_id)
@@ -1668,20 +1860,23 @@ class RedisService:
                 or other_dispatch(item.get("command_id", ""))
                 or bool(command_id and item.get("kind"))
                 or (kind is not None and item.get("kind") != kind)
+                or (kind == GPU_RESET_PENDING_KIND and item.get("request_id") != request_id)
             )
 
         await self._update_pending_pods(
-            miner_hotkey, executor_id, lambda pending_pods: [item for item in pending_pods if keep(item)]
+            miner_hotkey, executor_id, lambda pending_pods: [item for item in pending_pods if keep(item)],
+            receipt=(pod_id, command_id) if created and kind is None else None, lead=lead,
         )
-        if kind is None:  # clearing one kind of mark (a GPU reset's) is no create's receipt
-            # rent-finished is the ContainerCreated's receipt; nothing is resent for a pod no longer pending
-            await self._remove_unacked_container_created_unless(pod_id, other_dispatch)
-            # A queued create still has the offer from before the acknowledgement. Keep successful
-            # allocations until their existing expiry so that offer cannot reuse the ports.
-            if not created:
-                await self.release_pending_pod_ports(executor_id, pod_id)
+        # Receipts already retired the saved result atomically above. Successful
+        # allocations keep their ports until expiry for offers queued before the receipt.
+        if kind is None and not created:
+            await self._remove_unacked_container_created_unless(pod_id, other_dispatch, lead)
+            await self.release_pending_pod_ports(executor_id, pod_id, lead)
 
-    async def accept_create_dispatch(self, pod_id: str, command_id: str, accepted_ns: int) -> None:
+    async def accept_create_dispatch(
+        self, pod_id: str, command_id: str, accepted_ns: int, create: InflightBackendCreate | None = None,
+        lead: tuple[str, bytes | str] | None = None,
+    ) -> None:
         """Records a create the backend sent, placed by `accepted_ns`, the time the receive loop took its message: the
         latest acceptance is the pod's current dispatch, however late its record lands (a write retried after a Redis
         error cannot put an older dispatch above a newer one). A command id seen before (a redelivery) keeps its
@@ -1690,11 +1885,16 @@ class RedisService:
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
+                    if lead is not None:
+                        await self._watch_connector_lead(pipe, *lead)
                     await pipe.watch(key)
                     order = _dispatch_order(await pipe.get(key))
-                    if command_id not in (e[0] for e in order):
+                    first = command_id not in (e[0] for e in order)
+                    if first:
                         order = sorted([*order, [command_id, accepted_ns]], key=lambda e: e[1])
                     pipe.multi()
+                    if first and create:
+                        pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create.create_id), create.model_dump_json())
                     pipe.set(key, json.dumps(order[-CREATE_DISPATCH_ORDER_KEPT:]), ex=CREATE_DISPATCH_ORDER_TTL_SECONDS)
                     await pipe.execute()
                     return
@@ -1705,12 +1905,45 @@ class RedisService:
         """The command id of the pod's create the backend sent last; "" when none was recorded."""
         return _current_dispatch(_dispatch_order(await self.get(f"{CREATE_DISPATCH_ORDER_PREFIX}{pod_id}")))
 
+    async def _watch_connector_lead(self, pipe, key: str, token: bytes | str) -> None:
+        await pipe.watch(key)
+        current = await pipe.get(key)
+        encode = self.redis.get_encoder().encode
+        if token and current is None:
+            raise ConnectorLeadLapsed(key)
+        if not token or encode(current) != encode(token):
+            raise ConnectorLeadLost(key)
+
+    async def _remove_under_lead(
+        self, lead: tuple[str, bytes | str], command: str, key: str, members: Callable[[], Awaitable[list]]
+    ) -> None:
+        """Removes what `members` reads from `key` in one transaction with the lead check: after a handoff it can be
+        the new leader's."""
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await self._watch_connector_lead(pipe, *lead)
+                    await pipe.watch(key)
+                    found = await members()
+                    pipe.multi()
+                    if found:
+                        getattr(pipe, command)(key, *found)
+                    else:
+                        pipe.ping()  # the lead is checked at EXEC on an empty read too
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
+
     async def _update_pending_pods(
         self,
         miner_hotkey: str,
         executor_id: str,
         change: Callable[[list[dict]], list[dict]],
         also: Callable[[], RedisWrites] | None = None,
+        *,
+        receipt: tuple[str, str] | None = None,
+        lead: tuple[str, bytes | str] | None = None,
     ) -> None:
         """Read, change and write one executor's pending list as one WATCH/MULTI transaction: a concurrent add or
         remove makes EXEC fail and the change rerun on the new list, so neither write is lost (lium-io#1952).
@@ -1720,8 +1953,42 @@ class RedisService:
             while True:
                 try:
                     await pipe.watch(PENDING_PODS_PREFIX)
+                    if lead is not None:
+                        await self._watch_connector_lead(pipe, *lead)
                     pending_pods = change(_parse_pending_pods(await pipe.hget(PENDING_PODS_PREFIX, field)))
+                    # A second startup must see either the replayable success and its
+                    # reboot record or neither, even if the receipt loses its EXEC reply.
+                    retire = RedisWrites()
+                    if receipt:
+                        pod, command = receipt
+                        await pipe.watch(UNACKED_CONTAINER_CREATED_KEY)
+                        saved = await pipe.hget(UNACKED_CONTAINER_CREATED_KEY, pod)
+                        saved_id = _saved_command_id(saved) if saved else ""
+                        if saved and (not command or not saved_id or command == saved_id):
+                            retire.hdel(UNACKED_CONTAINER_CREATED_KEY, pod)
+                        completed = {
+                            _completed_reboot_command(record)
+                            for f, record in (await pipe.hgetall(INFLIGHT_BACKEND_CREATES_KEY)).items()
+                            if _pod_of_inflight_create_field(f) == pod
+                        }
+                        if command:
+                            reboot_ids = {command}
+                            # a completed reboot whose success a later one replaced has nothing left to deliver: no
+                            # receipt of its own comes, and its mark would hold the pod's repair off until it expires
+                            replaced = completed - {saved_id, ""}
+                            pending_pods = [
+                                item for item in pending_pods
+                                if item.get("pod_id") != pod or item.get("kind") or item.get("command_id") not in replaced
+                            ]
+                        else:
+                            # an id-less receipt answers the pod's finished reboots, not only the one a saved success
+                            # names (it may be gone or carry no id); one accepted and still running keeps its record
+                            reboot_ids = {saved_id} | completed
+                        for reboot_id in sorted(reboot_ids - {""}):
+                            retire.hdel(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod, f"reboot:{reboot_id}"))
                     pipe.multi()
+                    for write in retire.ops:
+                        getattr(pipe, write.command)(*write.args, **write.kwargs)
                     if pending_pods:
                         pipe.hset(PENDING_PODS_PREFIX, field, json.dumps(pending_pods))
                     else:
@@ -1733,26 +2000,116 @@ class RedisService:
                 except redis.exceptions.WatchError:
                     continue
 
-    async def _remove_unacked_container_created_unless(self, pod_id: str, keep: Callable[[str], bool]) -> None:
+    async def _remove_unacked_container_created_unless(
+        self, pod_id: str, keep: Callable[[str], bool], lead: tuple[str, bytes | str] | None = None
+    ) -> None:
         """keep: called with the saved report's command_id. The delete compares the whole saved report, so one a
         newer dispatch saved after the read is never the one deleted."""
-        saved = await self.hget(UNACKED_CONTAINER_CREATED_KEY, pod_id)
-        if saved is None or keep(_saved_command_id(saved)):
+
+        async def removable() -> str | bytes | None:
+            saved = await self.hget(UNACKED_CONTAINER_CREATED_KEY, pod_id)
+            return None if saved is None or keep(_saved_command_id(saved)) else saved
+
+        if lead is not None:
+
+            async def field() -> list[str]:
+                return [pod_id] if await removable() is not None else []
+
+            await self._remove_under_lead(lead, "hdel", UNACKED_CONTAINER_CREATED_KEY, field)
+            return
+        if (saved := await removable()) is None:
             return
         await self.remove_unacked_container_created(pod_id, saved)
 
-    async def claim_backend_command(self, command_id: str, claim: str) -> BackendCommand | None:
+    async def claim_backend_command(
+        self, command_id: str, claim: str, lead_key: str, lead_token: bytes | str,
+        kept_pod_id: str | None = None,
+    ) -> BackendCommand | None:
+        """None: claimed (by this call, or by an earlier try of it whose reply was lost). Raises ConnectorLeadLost when
+        lead_key no longer holds lead_token: a superseded connector never leaves a claim after the new leader's sweep."""
+        # no expiry: a run outlasting any TTL (a frozen process) must never let a resend start a second run; a dead
+        # process's claim is cleared on the next connector start
         key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
-        while True:
-            if await self.redis.set(
-                key, claim, nx=True, ex=settings.BACKEND_COMMAND_CLAIM_TTL_SECONDS
-            ):
+        # A restart must never find a kept claim without the pod index used to retire it.
+        if kept_pod_id is not None:
+            held = await self.redis.eval(
+                CLAIM_BACKEND_COMMAND, 3, key, lead_key, f"{KEPT_RESET_ANSWERS_PREFIX}{kept_pod_id}",
+                claim, lead_token, command_id,
+            )
+        else:
+            held = await self.redis.eval(CLAIM_BACKEND_COMMAND, 2, key, lead_key, claim, lead_token)
+        if held == -2:
+            raise ConnectorLeadLapsed(lead_key)
+        if held == -1:
+            raise ConnectorLeadLost(lead_key)
+        if held == 0:
+            return None
+        existing = BackendCommand.model_validate_json(held)
+        return None if existing == BackendCommand.model_validate_json(claim) else existing
+
+    async def holds_backend_command(
+        self, command_id: str, claim: str, lead_key: str, lead_token: bytes | str
+    ) -> float | None:
+        """Right before a run: while this connector still leads and the command still holds this run's claim (a new
+        leader's start may have cut it off), the time.monotonic() until which that lead surely lasts, else None."""
+        # taken before the call: a reply delayed past the lead's expiry then reads as expired, never as still held
+        asked_at = time.monotonic()
+        lead_ms = await self.redis.eval(
+            HOLDS_BACKEND_COMMAND, 2, f"{BACKEND_COMMAND_PREFIX}{command_id}", lead_key, claim, lead_token
+        )
+        if lead_ms == -2:
+            raise ConnectorLeadLapsed(lead_key)
+        return asked_at + lead_ms / 1000 if lead_ms > 0 else None
+
+    async def _replace_under_lead(self, command_id, expected, replacement, lead_key, lead_token, ttl=0):
+        written = await self.redis.eval(
+            """
+            local lead = redis.call('GET', KEYS[2])
+            if lead ~= ARGV[3] then
+                return lead and -1 or -2
+            end
+            if redis.call('GET', KEYS[1]) == ARGV[1] then
+                if ARGV[2] == '' then
+                    return redis.call('DEL', KEYS[1])
+                end
+                if ARGV[4] ~= '0' then
+                    return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[4])
+                end
+                return redis.call('SET', KEYS[1], ARGV[2])
+            end
+            """,
+            2,
+            f"{BACKEND_COMMAND_PREFIX}{command_id}",
+            lead_key,
+            expected,
+            replacement,
+            lead_token,
+            ttl,
+        )
+        if written == -2:
+            raise ConnectorLeadLapsed(lead_key)
+        return written
+
+    async def answer_cut_off_reset(
+        self, command_id: str, answer: str, lead_key: str, lead_token: bytes | str
+    ) -> BackendCommand | None:
+        """Stores answer as the only response of a cut-off reset that has none; the command as stored afterwards (None:
+        dropped meanwhile). A concurrent resend's answer, stored first, is the one kept."""
+        raw = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        if raw is None:
+            return None
+        held = BackendCommand.model_validate_json(raw)
+        if held.owner == CUT_OFF_OWNER and not held.responses:
+            value = held.model_copy(update={"responses": [answer]}).model_dump_json()
+            # compared with the raw value read: written only while nothing changed it
+            written = await self._replace_under_lead(command_id, raw, value, lead_key, lead_token)
+            if written == -1:
                 return None
-            existing = await self.redis.get(key)
-            if existing is not None:
-                existing = BackendCommand.model_validate_json(existing)
-                # Redis may retry SET NX after storing our claim but losing the reply.
-                return None if existing == BackendCommand.model_validate_json(claim) else existing
+            if written:
+                return BackendCommand.model_validate_json(value)
+            raw = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+            return None if raw is None else BackendCommand.model_validate_json(raw)
+        return held
 
     async def get_backend_command(self, command_id: str) -> BackendCommand | None:
         """the command's claim or cached answer, read without claiming it"""
@@ -1761,10 +2118,11 @@ class RedisService:
 
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
-    ) -> None:
-        """ttl 0 keeps the value until it is deleted."""
+    ) -> bool:
+        """ttl 0 keeps the value until it is deleted. False: the claim was no longer this one, nothing was written. A
+        repeat of a write that landed (its reply lost) finds its own value and counts as written."""
         # Compare ownership atomically: a stale job must not touch a retry's claim.
-        await self.redis.eval(
+        written = await self.redis.eval(
             """
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 if ARGV[2] == '' then
@@ -1774,6 +2132,8 @@ class RedisService:
                     return redis.call('SET', KEYS[1], ARGV[2])
                 end
                 return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+            elseif ARGV[2] ~= '' and redis.call('GET', KEYS[1]) == ARGV[2] then
+                return 1
             end
             """,
             1,
@@ -1782,47 +2142,145 @@ class RedisService:
             value,
             ttl,
         )
+        return written is not None  # no match returns nil; a DEL or SET returns its reply
 
-    async def index_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
-        await self.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+    async def save_reset_progress(self, command_id: str, outcomes: str | None, targets: list[str] | None = None) -> None:
+        """Keep evidence for exactly the lifetime of the unanswered command, including a lead change."""
+        key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    command = BackendCommand.model_validate_json(raw) if raw else None
+                    if not command or not command.kept or command.responses:
+                        if outcomes is None:
+                            raise RuntimeError("Reset no longer pending")
+                        return
+                    if outcomes is None and not command.running:
+                        raise RuntimeError("Reset no longer running")
+                    pipe.multi()
+                    if outcomes is None:
+                        # The host may be the only witness if the connector exits before saving progress.
+                        pipe.set(f"reset_stop_pending:{command_id}", json.dumps(targets) if targets else "1")
+                    else:
+                        pipe.set(f"reset_progress:{command_id}", outcomes)
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
 
     async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
         """A receipt: the backend has the result, a resend would only replay it."""
-        await self._drop_finished_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+        await self._retire_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
 
-    async def _drop_finished_reset_answer(self, index_key: str, command_id: str) -> None:
-        """Only a finished answer goes, compared and deleted in one step: a reset still running keeps its claim, so a
-        resend of it can never start a second run."""
-        value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
-        if value is not None:
-            if BackendCommand.model_validate_json(value).state == "running":
+    async def _retire_reset_answer(
+        self, index_key: str, command_id: str, *, deleted: bool = False, lead: tuple[str, bytes | str] | None = None
+    ) -> None:
+        """Kept on for queued resends (RETIRED_RESET_ANSWER_TTL_SECONDS). A delete or an abandoned check needs only an
+        empty answer."""
+        while (value := await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")) is not None:
+            command = BackendCommand.model_validate_json(value)
+            if not deleted and command.running:
                 return
-            await self.update_backend_command(command_id, value, "", 0)
+            self.retired_resets.add(command_id)  # before the write: it can land with its reply lost
+            retired = value
+            if deleted or (command.owner == CUT_OFF_OWNER and not command.responses):
+                retired = BackendCommand(state="finished").model_dump_json()
+            if lead is None:
+                written = await self.update_backend_command(command_id, value, retired, RETIRED_RESET_ANSWER_TTL_SECONDS)
+            else:
+                written = await self._replace_under_lead(
+                    command_id, value, retired, *lead, ttl=RETIRED_RESET_ANSWER_TTL_SECONDS
+                )
+                if written == -1:
+                    raise ConnectorLeadLost(lead[0])
+            if written:
+                break
+        self.retired_resets.add(command_id)
+        await self.redis.delete(f"reset_progress:{command_id}")
+        await self.redis.delete(f"reset_stop_pending:{command_id}")
         await self.redis.srem(index_key, command_id)
 
     async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:
-        """The pod's delete: no reset of it is resent any more."""
         key = f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}"
         for command_id in await self.redis.smembers(key):
             if isinstance(command_id, bytes):
                 command_id = command_id.decode()
-            await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
-        await self.redis.delete(key)
+            await self._retire_reset_answer(key, command_id, deleted=True)
 
-    async def keep_only_awaited_reset_answers(self, awaited: frozenset[str]) -> None:
-        """The backend's list on connect: an answer it no longer awaits is never resent, so it goes."""
+    async def keep_only_awaited_reset_answers(
+        self, awaited: frozenset[str], lead_key: str, lead_token: bytes | str
+    ) -> None:
+        """The backend's list on connect: an answer it no longer awaits is never resent, so it goes. Only while this
+        connector leads: a superseded one's list is older than the resets its successor took."""
         async for key in self.redis.scan_iter(match=f"{KEPT_RESET_ANSWERS_PREFIX}*", count=100):
             for command_id in await self.redis.smembers(key):
                 if isinstance(command_id, bytes):
                     command_id = command_id.decode()
                 if command_id not in awaited:
-                    await self._drop_finished_reset_answer(key, command_id)
+                    await self._retire_reset_answer(key, command_id, lead=(lead_key, lead_token))
 
-    async def clear_running_backend_commands(self) -> None:
+    async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> dict[str, str]:
+        """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be
+        going in a frozen process the lead passed from, so it is marked cut off (finished, no responses, its request
+        kept): it is never rerun, and it is answered once the host shows no step of it still active.
+
+        Each write holds only while lead_key still holds lead_token: a start that lost the lead mid-way (a retry after
+        a stall) never touches the claims of the connector leading now. A refused write raises ConnectorLeadLost, so
+        the start is retried under the current lead and never counts as done with claims left behind."""
+        interrupted = {}
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
             value = await self.redis.get(key)
-            if value is not None and BackendCommand.model_validate_json(value).state == "running":
-                await self.redis.delete(key)
+            if value is None:
+                continue
+            command = BackendCommand.model_validate_json(value)
+            command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
+            if not command.running:
+                if command.owner == CUT_OFF_OWNER and not command.responses and command.request:
+                    interrupted[command_id] = command.request
+                continue
+            cut_off = (
+                BackendCommand(
+                    state="finished", owner=CUT_OFF_OWNER, kept=True, request=command.request
+                ).model_dump_json()
+                if command.kept
+                else ""
+            )
+            written = await self._replace_under_lead(command_id, value, cut_off, lead_key, lead_token)
+            if written == -1:
+                raise ConnectorLeadLost(lead_key)
+            if written and command.kept and command.request:
+                interrupted[command_id] = command.request
+        return interrupted
+
+    async def expire_declined_reboot(self, pod_id: str, command_id: str) -> None:
+        """Recheck the order after renewal. On connector restart the startup sweep owns the record."""
+        field = _inflight_create_field(pod_id, f"reboot:{command_id}")
+        key = f"{CREATE_DISPATCH_ORDER_PREFIX}{pod_id}"
+        # Check expiry and remove the matching field atomically, including on Redis 6.
+        while True:
+            remaining = await self.redis.eval(
+                """
+                local raw = redis.call('HGET', KEYS[1], ARGV[1])
+                if not raw then return -2 end
+                local record = cjson.decode(raw)
+                if not record.declined then
+                    record.declined = true
+                    redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(record))
+                end
+                local ttl = redis.call('PTTL', KEYS[2])
+                if ttl == -2 then redis.call('HDEL', KEYS[1], ARGV[1]) end
+                return ttl
+                """,
+                2, INFLIGHT_BACKEND_CREATES_KEY, key, field,
+            )
+            if remaining < 0:
+                return
+            await asyncio.sleep((remaining + 1) / 1000)
+
+    async def accepted_reboot(self, pod_id: str, command_id: str) -> bool:
+        return bool(await self.redis.hexists(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, f"reboot:{command_id}")))
 
     async def add_inflight_backend_create(
         self,
@@ -1832,6 +2290,7 @@ class RedisService:
         workload_kind: WorkloadKind,
         create_id: str = "",
         resumes: int = 0,
+        resume_on_restart: bool | None = None,
     ) -> None:
         create = InflightBackendCreate(
             miner_hotkey=miner_hotkey,
@@ -1840,15 +2299,124 @@ class RedisService:
             started_at_unix_seconds=int(time.time()),
             create_id=create_id,
             resumes=resumes,
+            resume_on_restart=resume_on_restart,
         )
         await self.hset(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create_id), create.model_dump_json())
 
-    async def remove_inflight_backend_create(self, pod_id: str, create_id: str = "") -> None:
+    async def resume_backend_create(
+        self, pod_id: str, create: InflightBackendCreate, lead_key: str, lead_token: bytes | str
+    ) -> bool:
+        field = _inflight_create_field(pod_id, create.create_id)
+        attempted = None
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await self._watch_connector_lead(pipe, lead_key, lead_token)
+                    await pipe.watch(INFLIGHT_BACKEND_CREATES_KEY)
+                    raw = await pipe.hget(INFLIGHT_BACKEND_CREATES_KEY, field)
+                    if not raw:
+                        return False
+                    current = InflightBackendCreate.model_validate_json(raw)
+                    # EXEC can commit and lose its reply. Recheck the lead above
+                    # and recognize precisely the record this retry attempted.
+                    if current == attempted:
+                        # Validate both watches even on the read-only retry.
+                        pipe.multi()
+                        pipe.ping()
+                        await pipe.execute()
+                        return True
+                    if current != create:
+                        return False
+                    if attempted is None:
+                        attempted = create.model_copy(update={
+                            "resumes": create.resumes + 1, "started_at_unix_seconds": int(time.time())
+                        })
+                    pipe.multi()
+                    pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, field, attempted.model_dump_json())
+                    await pipe.execute()
+                    return True
+                except redis.exceptions.WatchError:
+                    continue
+
+    async def remove_inflight_backend_create(
+        self, pod_id: str, create_id: str = "", lead: tuple[str, bytes | str] | None = None
+    ) -> None:
         """Remove one execution's record; the pod's other executions keep theirs."""
-        await self.hdel(INFLIGHT_BACKEND_CREATES_KEY, _inflight_create_field(pod_id, create_id))
+        field = _inflight_create_field(pod_id, create_id)
+        if lead is None:
+            await self.hdel(INFLIGHT_BACKEND_CREATES_KEY, field)
+            return
+
+        async def record() -> list[str]:
+            return [field]
+
+        await self._remove_under_lead(lead, "hdel", INFLIGHT_BACKEND_CREATES_KEY, record)
 
     async def add_unacked_container_created(self, pod_id: str, message_json: str) -> None:
         await self.hset(UNACKED_CONTAINER_CREATED_KEY, pod_id, message_json)
+
+    async def retire_unsaved_reboot(self, pod_id: str, command_id: str) -> None:
+        saved = await self.hget(UNACKED_CONTAINER_CREATED_KEY, pod_id)
+        if not saved or _saved_command_id(saved) != command_id:
+            await self.remove_inflight_backend_create(pod_id, f"reboot:{command_id}")
+
+    async def _completed_reboot(self, pipe, pod: str, command: str):
+        """Prepare the replay-only record under the same watch as the saved report."""
+        if not command:
+            return None
+        field = _inflight_create_field(pod, f"reboot:{command}")
+        await pipe.watch(INFLIGHT_BACKEND_CREATES_KEY)
+        raw = await pipe.hget(INFLIGHT_BACKEND_CREATES_KEY, field)
+        if raw:
+            record = InflightBackendCreate.model_validate_json(raw)
+            record.completed = True
+            return field, record.model_dump_json()
+        return None
+
+    async def restore_reboot_pending(
+        self, miner: str, executor: str, pod: str, command: str, saved: str, lead: tuple[str, bytes | str]
+    ) -> bool:
+        """Restore only an unanswered current reboot, never resurrect a receipt or a superseded result."""
+        field = f"{miner}:{executor}"
+        order = f"{CREATE_DISPATCH_ORDER_PREFIX}{pod}"
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    if not lead[1]:
+                        raise ConnectorLeadLost(lead[0])
+                    await pipe.watch(order, PENDING_PODS_PREFIX, UNACKED_CONTAINER_CREATED_KEY)
+                    raw = await pipe.hget(UNACKED_CONTAINER_CREATED_KEY, pod)
+                    if isinstance(raw, bytes):
+                        raw = raw.decode()
+                    if raw != saved or _current_dispatch(_dispatch_order(await pipe.get(order))) != command:
+                        return False
+                    marks = _parse_pending_pods(await pipe.hget(PENDING_PODS_PREFIX, field))
+                    for mark in marks:
+                        if mark.get("pod_id") == pod and mark.get("command_id") == command and not mark.get("kind"):
+                            now = int(time.time())
+                            if now - mark.get("time", 0) >= 30 * 60:
+                                mark["time"] = now
+                            break
+                    else:
+                        marks.append({"pod_id": pod, "command_id": command, "time": int(time.time())})
+                    completed = await self._completed_reboot(pipe, pod, command)
+                    pipe.multi()
+                    # Compare ownership at commit without watching routine lease extensions.
+                    pipe.eval(
+                        """
+                        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+                        if ARGV[4] ~= '' then redis.call('HSET', KEYS[3], ARGV[4], ARGV[5]) end
+                        redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+                        return 1
+                        """,
+                        3, lead[0], PENDING_PODS_PREFIX, INFLIGHT_BACKEND_CREATES_KEY,
+                        lead[1], field, json.dumps(marks), *(completed or ("", "")),
+                    )
+                    if not (await pipe.execute())[0]:
+                        raise ConnectorLeadLost(lead[0])
+                    return True
+                except redis.exceptions.WatchError:
+                    continue
 
     async def save_container_created_of_current_dispatch(
         self, miner_hotkey: str, executor_id: str, pod_id: str, command_id: str, message_json: str
@@ -1878,7 +2446,10 @@ class RedisService:
                     if not order and command_id and newest and newest != command_id:
                         await pipe.reset()
                         return False
+                    completed = await self._completed_reboot(pipe, pod_id, command_id)
                     pipe.multi()
+                    if completed:
+                        pipe.hset(INFLIGHT_BACKEND_CREATES_KEY, *completed)
                     pipe.hset(UNACKED_CONTAINER_CREATED_KEY, pod_id, message_json)
                     await pipe.execute()
                     return True
@@ -1889,13 +2460,7 @@ class RedisService:
         """Deletes the pod's saved report only while it is still `saved`, the one the caller read: a newer
         dispatch's report saved meanwhile stays (lium-io#1952)."""
         async with self.lock:
-            await self.redis.eval(
-                "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('HDEL', KEYS[1], ARGV[1]) end return 0",
-                1,
-                UNACKED_CONTAINER_CREATED_KEY,
-                pod_id,
-                saved,
-            )
+            await self._hdel_if_unchanged(UNACKED_CONTAINER_CREATED_KEY, pod_id, saved)
 
     async def unacked_container_created(self) -> dict[str, str]:
         """pod id -> the ContainerCreated JSON the backend has not answered yet"""
@@ -1908,7 +2473,14 @@ class RedisService:
     async def backend_create_inflight(self, pod_id: str) -> bool:
         """Whether the connector is running any create, reboot or edit of the pod (another process)."""
         fields = await self.hgetall(INFLIGHT_BACKEND_CREATES_KEY)
-        return any(_pod_of_inflight_create_field(field) == pod_id for field in fields)
+        for field, raw in fields.items():
+            if _pod_of_inflight_create_field(field) != pod_id:
+                continue
+            # Keep a declined or completed reboot for restart reporting, without vetoing repair.
+            record = InflightBackendCreate.model_validate_json(raw)
+            if not (record.reboot_command and (record.declined or record.completed)):
+                return True
+        return False
 
     async def inflight_backend_creates(self) -> dict[str, list[InflightBackendCreate]]:
         """pod id -> every create the backend sent for it that is still recorded"""
@@ -1949,14 +2521,50 @@ class RedisService:
 
     async def gpu_reset_marks(self, miner_hotkey: str, executor_id: str) -> list[dict]:
         pending_pods: list[dict] = await self.get_pending_pods(miner_hotkey, executor_id)
-        return [item for item in pending_pods if item.get("kind") == GPU_RESET_PENDING_KIND]
+        # A cleanup guard blocks deletes but is not evidence of an active GPU reset.
+        return [
+            item for item in pending_pods
+            if item.get("kind") == GPU_RESET_PENDING_KIND
+            and not str(item.get("request_id")).startswith(GPU_RESET_RECOVERY_PREFIX)
+        ]
 
     async def mark_gpu_reset_recent(
         self, miner_hotkey: str, executor_id: str, pod_id: str, gpu_uuids: list[str], seconds: int
     ) -> None:
-        # ponytail: one pod per node; a second pod's reset in the same window replaces the first
         mark = RecentGpuReset(pod_id=pod_id, gpu_uuids=gpu_uuids)
-        await self.set(f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}", mark.model_dump_json(), ex=seconds)
+        key = f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}"
+        # Keep the last mark readable by older validators. Each member has its own deadline.
+        now = time.time()
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.set(key, mark.model_dump_json(), ex=seconds)
+            pipe.zremrangebyscore(key + ":window", "-inf", now)
+            pipe.zadd(key + ":window", {mark.model_dump_json(): now + seconds})
+            pipe.expire(key + ":window", seconds)
+            await pipe.execute()
+
+    async def recent_gpu_resets(self, miner_hotkey: str, executor_id: str) -> list[RecentGpuReset]:
+        key = f"{GPU_RESET_RECENT_PREFIX}:{miner_hotkey}:{executor_id}:window"
+        marks = []
+        try:
+            values = await self.redis.zrangebyscore(key, f"({time.time()}", "+inf")
+        except (redis.exceptions.RedisError, TimeoutError, ConnectionError):
+            logger.warning("GPU reset window unavailable, checking legacy mark", exc_info=True)
+        else:
+            for value in values:
+                try:
+                    marks.append(RecentGpuReset.model_validate_json(value))
+                except ValidationError:
+                    logger.warning("Skipping malformed GPU reset window entry")
+        try:
+            legacy = await self.gpu_reset_recent(miner_hotkey, executor_id)
+        except (redis.exceptions.RedisError, TimeoutError, ConnectionError):
+            if not marks:
+                raise
+            logger.warning("Legacy GPU reset mark unavailable, keeping active window", exc_info=True)
+            return marks
+        if legacy and legacy not in marks:
+            marks.append(legacy)
+        return marks
 
     async def gpu_reset_recent(self, miner_hotkey: str, executor_id: str) -> RecentGpuReset | None:
         """The node's renter GPU reset that ended within the mark's TTL, if any."""
@@ -1970,9 +2578,30 @@ class RedisService:
             # a mark written before it named its GPUs: the bare pod id
             return RecentGpuReset(pod_id=raw)
 
-    async def renting_in_progress(self, miner_hotkey: str, executor_id: str, pod_id: str | None = None) -> bool:
+    @staticmethod
+    def _recovery_guard(mark: dict) -> bool:
+        return mark.get("kind") == GPU_RESET_PENDING_KIND and str(mark.get("request_id")).startswith(
+            GPU_RESET_RECOVERY_PREFIX
+        )
+
+    async def rental_probe_pending(self, miner_hotkey: str, executor_id: str) -> str:
+        """Distinguish a deferred probe from a new rental in one pending-list read."""
+        marks = await self.get_pending_pods(miner_hotkey, executor_id)
+        if any(not self._recovery_guard(mark) for mark in marks):
+            return "rented"
+        return "recovering" if marks else ""
+
+    async def renting_in_progress(
+        self, miner_hotkey: str, executor_id: str, pod_id: str | None = None, except_kind: str | None = None,
+        *, exclude_recovery: bool = False,
+    ) -> bool:
+        """`except_kind`: marks of that kind do not count."""
         pending_pods: list[dict] = await self.get_pending_pods(miner_hotkey, executor_id)
-        
+        if exclude_recovery:
+            pending_pods = [mark for mark in pending_pods if not self._recovery_guard(mark)]
+        if except_kind:
+            pending_pods = [item for item in pending_pods if item.get("kind") != except_kind]
+
         if pod_id:
             pending_pods = [item for item in pending_pods if item.get('pod_id', '') == pod_id]
         

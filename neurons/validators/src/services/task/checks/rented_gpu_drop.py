@@ -85,7 +85,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedGpuDropResponse,
     RentedPod,
 )
-from services.gpu_reset import renter_gpu_reset_recent_mark, renter_gpu_resets
+from services.gpu_reset import renter_gpu_reset_recent_marks, renter_gpu_resets
 from clients.backend_client import BackendClient
 from services.redis_service import GPU_ANCHOR_KEY, RedisService
 
@@ -398,9 +398,8 @@ async def missing_gpus_under_reset(ctx: Context, gpu_details: list[dict]) -> boo
     if settings.DRY_RUN:
         return False
     resets = await renter_gpu_resets(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid)
-    recent = await renter_gpu_reset_recent_mark(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid)
-    if recent is not None and recent.gpu_uuids:
-        resets = [*resets, {"pod_id": recent.pod_id, "gpu_uuids": recent.gpu_uuids}]
+    recent = await renter_gpu_reset_recent_marks(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid)
+    resets = [*resets, *(mark.model_dump() for mark in recent if mark.gpu_uuids)]
     if not resets:
         return False
     missing = set(split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")) - set(_listed_uuids(gpu_details))

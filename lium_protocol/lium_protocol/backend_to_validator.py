@@ -156,6 +156,8 @@ class ContainerCreateRequest(ContainerRequest):
     memory_gb: int | None = None
     custom_options: CustomOptions | None = None
     debug: bool | None = None
+    # Pending creates (including moves) can resume. Edits and reboots cannot.
+    resume_on_restart: bool | None = None
     local_volume: str | None = None
     volume_limit_gb: int | None = None
     storage_limit_gb: int | None = None

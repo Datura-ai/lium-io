@@ -35,6 +35,7 @@
           "initial_port_count": 4
         },
         "debug": false,
+        "resume_on_restart": true,
         "local_volume": "volume_0b1c2d3e",
         "volume_limit_gb": 400,
         "storage_limit_gb": 100,

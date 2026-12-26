@@ -5,12 +5,14 @@ DeviceRequests and the backend's GPUs, `nvidia-smi -r` never runs without `-i`, 
 inside the pod, and a stopped container is always started again.
 """
 
+import contextlib
 import json
 import os
 import re
 import shlex
 import subprocess
 import time
+from shutil import which as shutil_which
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -25,7 +27,7 @@ from services.gpu_reset import (
 )
 from services.redis_service import RedisService
 
-from services import gpu_reset
+from services import gpu_reset, gpu_wedge
 from tests.helpers import FakeRedis, build_services, build_state
 from tests.test_machine_spec_scrape_check import make_command_result
 
@@ -313,7 +315,9 @@ async def test_resets_the_pods_gpus_and_starts_the_container_again():
 @pytest.mark.asyncio
 async def test_one_index_resets_only_that_gpu():
     host = FakeHost()
-    report, _ = await _reset(host, indices=[1])
+    before = AsyncMock()
+    report, _ = await _reset(host, indices=[1], before_stop=before)
+    before.assert_awaited_once_with([U[0]])
     assert report.ok and [g.uuid for g in report.gpus] == [U[0]]
 
 
@@ -1569,8 +1573,9 @@ async def test_the_container_is_started_even_when_the_reset_raises():
 
 
 @pytest.mark.asyncio
-async def test_a_failed_start_is_reported():
+async def test_a_failed_start_is_reported(caplog):
     report, _ = await _reset(FakeHost(), start=AsyncMock(side_effect=RuntimeError("no start")))
+    assert "no start" in caplog.text and "no start" not in report.detail
     assert not report.ok and not report.container_restarted and "did not start" in report.detail
     assert report.error_code is None and [g.result for g in report.gpus] == ["reset"] * 2
 
@@ -1683,7 +1688,7 @@ class PendingRedis(FakeRedis):
     remove_unacked_container_created = RedisService.remove_unacked_container_created
     _remove_unacked_container_created_unless = RedisService._remove_unacked_container_created_unless
 
-    async def release_pending_pod_ports(self, executor_id, pod_id):  # no port claims in this fake
+    async def release_pending_pod_ports(self, executor_id, pod_id, lead=None):  # no port claims in this fake
         pass
 
 
@@ -1955,6 +1960,33 @@ async def test_a_stop_without_an_exit_event_waits_for_the_exit_then_starts():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wait_exit, restarted",
+    [(0, True), (124, False), (-1, False), (None, False)],  # exited, still up after the whole wait, dropped, no session
+)
+async def test_a_restart_counts_only_when_the_container_runs(wait_exit, restarted):
+    # the stop's session drops while docker may still be stopping: a start is then accepted and undone seconds later
+    commands = []
+
+    class Fresh:
+        async def run(self, cmd, **_):
+            commands.append(cmd)
+            return make_command_result(wait_exit == 0, exit_code=wait_exit)
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        if wait_exit is None:
+            raise RuntimeError("no session")
+        yield Fresh()
+
+    host = FakeHost(stop_exit=-1)
+    report, start = await _reset(host, connect=connect)
+    assert not report.ok and report.container_restarted is restarted
+    assert not _waited(host) and len(commands) == (wait_exit is not None)
+    start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_failed_start_waits_for_the_exit_and_starts_once_more():
     # the remount's exec into the dying container failed on setns: the second start after the exit brings it up
     start = AsyncMock(side_effect=[RuntimeError("OCI runtime exec failed: setns"), None])
@@ -1985,9 +2017,10 @@ async def test_a_reset_of_a_stopped_container_starts_it_then_resets():
 
 
 @pytest.mark.asyncio
-async def test_a_stopped_container_that_does_not_start_changes_nothing_else():
+async def test_a_stopped_container_that_does_not_start_changes_nothing_else(caplog):
     host = FakeHost(main_pid=0)
     report, start = await _reset(host, start=AsyncMock(side_effect=RuntimeError("no start")))
+    assert "no start" in caplog.text and "no start" not in report.detail
     assert not report.ok and not report.container_restarted and "did not start" in report.detail
     assert report.stopped_during_reset is True  # DAH-6741 review: it is down, so the answer must not say it runs
     assert not any(cmd.startswith(("/usr/bin/docker stop", "nvidia-smi -r")) for cmd in host.commands)
@@ -2314,3 +2347,337 @@ async def test_an_executor_container_process_holding_the_gpu_refuses_the_reset()
     # Assert
     assert report.error_code == GpuResetErrorCode.GpuInUseOutsidePod and "python (pid 1700)" in report.detail
     _no_change(host, start)
+
+
+class InterruptedRunHost:
+    """Answers an interrupted reset's host reads: unit processes, the step probe's exit, then each read's status."""
+
+    def __init__(self, *, unit_procs="0", steps_exit=1, statuses=("exited", "exited")):
+        self.unit_procs, self.steps_exit, self.statuses = unit_procs, steps_exit, list(statuses)
+        self.commands: list[str] = []
+
+    async def run(self, cmd: str, *, timeout: int = 60, retryable: bool = True, **_):
+        self.commands.append(cmd)
+        if cmd == gpu_reset.FABRIC_RESET_UNIT_PROCS:
+            return make_command_result(True, f"{self.unit_procs}\n")
+        if cmd.startswith("pgrep -f"):
+            assert cmd.startswith(f"pgrep -f {gpu_reset.SAME_MOUNT_NS} -- ")
+            return make_command_result(self.steps_exit == 0, exit_code=self.steps_exit)
+        if "inspect -f '{{.State.Status}}'" in cmd:
+            status = self.statuses.pop(0)
+            if status.startswith("Error"):
+                return make_command_result(False, stderr=status, exit_code=1)
+            return make_command_result(True, f"{status}\n")
+        raise AssertionError(f"an interrupted reset check sent a step: {cmd}")
+
+
+async def _interrupted_state(host):
+    with patch.object(gpu_reset.asyncio, "sleep", AsyncMock()) as sleep:
+        return await gpu_reset.interrupted_reset_state(host, NAME, U[:2]), sleep
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_the_container_state_once_two_reads_past_a_stops_grace_agree():
+    host = InterruptedRunHost(statuses=("exited", "exited"))
+
+    running, sleep = await _interrupted_state(host)
+
+    assert running is False
+    assert sleep.await_args.args[0] > gpu_reset.STOP_GRACE_SECONDS
+    assert all(c.startswith(("pgrep", "nsenter", "/usr/bin/docker inspect")) for c in host.commands)
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_nothing_while_a_step_process_of_it_runs():
+    running, _ = await _interrupted_state(InterruptedRunHost(steps_exit=0))
+
+    assert running is None
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_nothing_while_its_host_unit_runs():
+    running, _ = await _interrupted_state(InterruptedRunHost(unit_procs="2"))
+
+    assert running is None
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_nothing_when_the_container_changed_between_the_reads():
+    # a stop dockerd accepted before the cut: still running at the first read, exited at the second
+    running, _ = await _interrupted_state(InterruptedRunHost(statuses=("running", "exited")))
+
+    assert running is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("following,expected", [("paused", True), ("exited", None)])
+async def test_an_interrupted_reset_does_not_count_a_pause_as_a_stop(following, expected):
+    running, _ = await _interrupted_state(InterruptedRunHost(statuses=("paused", following)))
+
+    assert running is expected
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_reads_nothing_while_the_container_restarts():
+    running, _ = await _interrupted_state(InterruptedRunHost(statuses=("restarting", "restarting")))
+
+    assert running is None
+
+
+@pytest.mark.skipif(not shutil_which("pgrep"), reason="no pgrep")
+@pytest.mark.parametrize(
+    "step, expected",
+    [
+        (["docker", "stop", "-t", "10", NAME], 0),
+        (["timeout", "90", "/usr/bin/docker", "wait", NAME], 0),
+        (["nvidia-smi", "-r"], 0),
+        (["nvidia-smi", "-r", "-i", U[0]], 0),
+        (["nvidia-smi", "-r", "-i", ",".join([U[2], U[1], U[3]])], 0),
+        (["nvidia-smi", "-r", "-i", ",".join(U[2:])], 1),
+        (shlex.split(gpu_reset.ResetStopReceipt.stop_request(NAME)), 0),
+        (["nvidia-smi", "-r", "-i", U[0] + "1"], 1),
+        (shlex.split(gpu_wedge.build_cuda_context_cycle_command(U[0]))[1:], 0),
+        (shlex.split(gpu_wedge.build_cuda_context_cycle_command(U[2]))[1:], 1),
+    ],
+)
+def test_the_step_probe_finds_only_its_own_steps_and_never_itself(step, expected):
+    probe = f"pgrep -f {gpu_reset.SAME_MOUNT_NS} -- {shlex.quote(gpu_reset.run_steps_pattern(NAME, U[:2]))}"
+    assert subprocess.run(["sh", "-c", probe]).returncode == 1  # nothing running: the probe did not match itself
+    # a process whose command line is the step's
+    process = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)", *step])
+    try:
+        time.sleep(0.3)
+        assert subprocess.run(["sh", "-c", probe], capture_output=True).returncode == expected
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, expected", [(NAME, False), (NAME + "-other", None)])
+async def test_interrupted_missing_container_requires_the_exact_name(name, expected):
+    missing = f"Error: No such object: {name}"
+    state, _ = await _interrupted_state(InterruptedRunHost(statuses=(missing, missing)))
+    assert state is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found_stopped", [False, True])
+async def test_stop_and_gpu_outcomes_are_saved_before_start_and_the_restart_after_it(found_stopped):
+    running, snapshots = FakeHost(), []
+    host = FakeHost(main_pid=0) if found_stopped else running
+    saves = [(True, [], False), (True, ["failed", "failed"], False), (True, ["reset", "reset"], False)]
+
+    async def save(report, restarted=False):
+        snapshots.append((report.pod_stopped, [gpu.result for gpu in report.gpus], restarted))
+        if restarted:
+            raise ConnectionError("down")  # unsaved, the finished reset is still answered as one
+
+    async def start_it():
+        if snapshots:
+            assert snapshots == saves
+        host.inspect, host.cgroups = running.inspect, running.cgroups
+
+    start = AsyncMock(side_effect=start_it)
+    report, _ = await _reset(host, start=start, save_progress=save)
+    assert report.ok and report.container_restarted and start.await_count == 1 + found_stopped
+    assert snapshots == [*saves, (True, ["reset", "reset"], True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rename_ok, status", [(True, 204), (False, 204), (True, 304)])
+async def test_stop_receipt_survives_connector_loss_before_progress(tmp_path, rename_ok, status):
+    from dataclasses import replace
+
+    def receipt(request):
+        marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", request, "cmd")
+        return replace(marker, path=str(tmp_path / "receipt"))
+
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            stop = gpu_reset.ResetStopReceipt.stop_request(NAME)
+            if stop in cmd or cmd.startswith("for slot in "):
+                # Execute only the receipt logic locally, substituting the daemon's result.
+                shell = cmd.replace(stop, f"touch {tmp_path / 'stopped'}; printf {status}")
+                if not rename_ok:
+                    shell = shell.replace("mv -f", "false")
+                result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
+                return make_command_result(result.returncode == 0, result.stdout, exit_code=result.returncode)
+            return await super().run(cmd, **kwargs)
+
+    host = Host()
+    marker = receipt("first")
+    assert not await marker.confirmed(host)
+    progress = AsyncMock(side_effect=gpu_reset.asyncio.CancelledError)
+    credited = rename_ok and status == 204
+    if credited:
+        with pytest.raises(gpu_reset.asyncio.CancelledError):
+            await _reset(host, stop_receipt=marker, save_progress=progress)
+    else:
+        report, start = await _reset(host, stop_receipt=marker, save_progress=progress)
+        assert start.await_count == int(rename_ok)
+        assert not report.ok and not report.pod_stopped
+        progress.assert_not_awaited()
+    assert (tmp_path / "stopped").exists() is rename_ok
+    assert await receipt("first").confirmed(host) is credited
+    assert not await receipt("second").confirmed(host)
+    assert subprocess.run(["sh", "-c", receipt("second").stop("false")]).returncode != 0
+    assert not await receipt("second").confirmed(host)
+    assert await receipt("first").confirmed(host) is credited
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("curl_exit, wait_exit, restarted, stopped", [
+    (52, 0, True, True),  # the answer was lost, then the exit was seen
+    (137, 0, True, True),  # curl was killed while dockerd had the stop
+    (56, 0, False, False),  # dockerd never read the request: no stop of ours, and no exit credited to it
+    (7, 0, False, False),  # nor was there a connection
+    (52, 1, False, None),  # and dockerd did not answer the wait either
+    (52, 124, False, None),
+    (0, 1, True, True),  # dockerd answered 500: the stop failed for good
+])
+async def test_a_lost_answer_to_the_stop_is_no_restart_until_the_exit_is_seen(
+    tmp_path, curl_exit, wait_exit, restarted, stopped
+):
+    marker = gpu_reset.ResetStopReceipt(str(tmp_path / "receipt"), "0" * 64)
+
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            stop = gpu_reset.ResetStopReceipt.stop_request(NAME)
+            if stop in cmd or marker.path in cmd:
+                shell = cmd.replace(stop, f"printf 500; (exit {curl_exit})")
+                done = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
+                return make_command_result(done.returncode == 0, done.stdout, exit_code=done.returncode)
+            if f"docker wait {NAME}" in cmd:
+                return make_command_result(wait_exit == 0, exit_code=wait_exit)
+            return await super().run(cmd, **kwargs)
+
+    report, start = await _reset(Host(), stop_receipt=marker)
+    assert not report.ok and report.pod_stopped is (curl_exit in (52, 137) and wait_exit == 0)
+    assert report.container_restarted is restarted and report.stopped_during_reset is stopped
+    assert start.await_count == int(stopped is not False)
+
+
+@pytest.mark.asyncio
+async def test_unbuilt_stop_does_not_restart_running_container(monkeypatch):
+    def fail(*_):
+        raise ValueError("cannot build stop")
+
+    monkeypatch.setattr(gpu_reset.ResetStopReceipt, "stop_request", fail)
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+    before = AsyncMock()
+    report, start = await _reset(FakeHost(), stop_receipt=marker, before_stop=before)
+    before.assert_not_awaited()
+    start.assert_not_awaited()
+    assert not report.ok and not report.container_restarted and report.stopped_during_reset is False
+
+
+@pytest.mark.asyncio
+async def test_receipt_write_failure_preserves_progress_and_restarts():
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            if "/stop?t=" in cmd:
+                return make_command_result(False, exit_code=126)
+            return await super().run(cmd, **kwargs)
+
+    progress = AsyncMock()
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+    report, start = await _reset(Host(), stop_receipt=marker, save_progress=progress)
+    assert not report.ok and report.pod_stopped and not report.gpus
+    progress.assert_awaited_once()
+    start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matches", [True, False])  # False: the container exits, but not known by this stop
+async def test_reconcile_stop_receipt_after_transport_error(matches):
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            if "/stop?t=" in cmd:
+                return make_command_result(False, exit_code=-1)
+            if marker.path in cmd:
+                return make_command_result(True, marker.token if matches else "different")
+            return await super().run(cmd, **kwargs)
+
+    start = AsyncMock(side_effect=RuntimeError("start failed"))
+    dropped = Host()
+
+    async def run(cmd, **kwargs):  # the reset's own session is gone after the stop: only a fresh one reads the receipt
+        if marker.path in cmd and "/stop?t=" not in cmd:
+            raise ConnectionError("session dropped")
+        return await Host.run(dropped, cmd, **kwargs)
+
+    dropped.run = run
+    report, _ = await _reset(
+        dropped, stop_receipt=marker, start=start, connect=lambda: contextlib.nullcontext(Host())
+    )
+    assert not report.ok and not report.container_restarted and start.await_count == 2
+    assert report.pod_stopped is matches
+    assert report.stopped_during_reset is (True if matches else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waits, starts, saved, restarted, stopped", [
+    ([0, 124], [RuntimeError, RuntimeError], None, False, True),  # exit seen, both starts failed: left down by us
+    ([0, 124], [RuntimeError, RuntimeError], ConnectionError, False, True),  # an unsaved stop still starts the pod
+    ([0, 124], [RuntimeError, None], None, True, True),  # the exit seen before the first start still counts
+    ([124], [None], None, False, False),  # stop unsettled, start accepted: the receipt alone must not say left down
+])
+async def test_a_stop_without_an_answer_is_ours_once_its_exit_is_seen(waits, starts, saved, restarted, stopped):
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+    exits = iter(waits)
+
+    class Host(FakeHost):
+        async def run(self, cmd, **kwargs):
+            if "/stop?t=" in cmd:
+                return make_command_result(False, exit_code=gpu_reset._STOP_UNANSWERED_EXIT)
+            if "docker wait" in cmd:
+                code = next(exits)
+                return make_command_result(code == 0, exit_code=code)
+            if marker.path in cmd:
+                return make_command_result(True, marker.token)
+            return await super().run(cmd, **kwargs)
+
+    start, progress = AsyncMock(side_effect=starts), AsyncMock(side_effect=saved)
+    report, _ = await _reset(Host(), stop_receipt=marker, start=start, save_progress=progress)
+    assert not report.ok and report.container_restarted is restarted and report.pod_stopped is stopped
+    assert start.await_count == len(starts) and progress.await_count == int(stopped)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["before_stop", "save_progress"])
+async def test_reset_bookkeeping_errors_stay_private(step, caplog):
+    failure = AsyncMock(side_effect=ConnectionError("internal-endpoint"))
+    report, start = await _reset(FakeHost(), **{step: failure})
+    assert not report.ok and "internal-endpoint" not in report.detail
+    assert "internal-endpoint" in caplog.text
+    assert start.await_count == int(step == "save_progress")
+    assert report.stopped_during_reset is (step == "save_progress")
+
+
+@pytest.mark.asyncio
+async def test_stop_receipt_survives_executor_recreation(tmp_path):
+    marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
+    assert marker.path.startswith("/var/lium-reserve/")
+    persistent, transient = tmp_path / "volume" / "slot", tmp_path / "run"
+
+    class Host:
+        async def run(self, cmd, **kwargs):
+            shell = cmd.replace(marker.path, str(persistent)).replace("/run/" + marker.path.split("/")[-1], str(transient))
+            result = subprocess.run(["sh", "-c", shell], text=True, capture_output=True)
+            assert not result.stderr
+            return make_command_result(result.returncode == 0, result.stdout, exit_code=result.returncode)
+
+    # Older executor without the reserve volume.
+    assert (await Host().run(marker.stop("true"))).exit_code == 0
+    assert transient.read_text() == marker.token
+    persistent.parent.mkdir()
+    persistent.write_text("other")
+    assert await marker.confirmed(Host())
+    transient.write_text("other")
+    assert not await marker.confirmed(Host())
+    await Host().run(marker.stop("true"))
+    transient.unlink()
+    assert await marker.confirmed(Host())

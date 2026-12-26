@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import asyncssh
 import pytest
+from clients.compute_client import CONNECTOR_LEAD_LOCK_KEY
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import (
     ContainerCreated,
@@ -103,7 +104,10 @@ class Pod:
     async def recorded(self):
         """The platform has the reply; or the next connector found the create its killed predecessor was running."""
         await ioc["RedisService"].remove_pending_pod(lib.MINER_HOTKEY, lib.EXECUTOR_UUID, self.id)
-        await ioc["RedisService"].release_cut_off_create_lock(lib.EXECUTOR_UUID, self.id)
+        # these creates run without a connector: no create id, and the lead a starting connector would hold
+        lead = (CONNECTOR_LEAD_LOCK_KEY, "recreate-test")
+        await ioc["RedisService"].redis.set(*lead, ex=60)
+        await ioc["RedisService"].release_cut_off_create_lock(lib.EXECUTOR_UUID, self.id, "", *lead)
 
     def sh(self, script):
         return on_node(f"docker exec {self.name} bash -c {shlex.quote(script)}")

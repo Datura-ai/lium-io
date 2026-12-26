@@ -175,7 +175,10 @@ from services.gpu_reset import (
     RECENT_RENTER_GPU_RESET_SECONDS,
     GpuResetRefused,
     GpuResetReport,
+    ResetRunCheck,
+    ResetStopReceipt,
     container_gpu_uuids,
+    interrupted_reset_state,
     reset_pod_gpus,
 )
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
@@ -225,6 +228,7 @@ from services.overlay_path_probe import REMOVE_CONTAINER_AND_WAIT as REMOVE_OVER
 from services.redis_service import (
     GPU_CLOCKS_PENDING_KIND,
     GPU_RESET_PENDING_KIND,
+    GPU_RESET_RECOVERY_PREFIX,
     HALF_STARTED_STOP_INDEX_PREFIX,
     EDIT_PARKED_CONTAINER_AFTER_EDIT_SECONDS,
     EDIT_PARKED_CONTAINER_PREFIX,
@@ -3393,6 +3397,7 @@ class _InflightCreate:
     # A retried rent can put a second create on the same pod while the first still runs, so the
     # entry outlives any single one of them and only the last to leave clears it.
     running: int = 0
+    attempts: Counter[object] = field(default_factory=Counter)
     cancelled_by_delete: bool = False
     # attempts in their run step, which removes its own container after a delete (`removes_own_container`)
     removing_own: int = 0
@@ -3456,7 +3461,7 @@ class _InflightCreateRegistry:
                 del self._start_watches[key]
 
     @contextlib.contextmanager
-    def track(self, pod_id: str, executor: ExecutorKey) -> Iterator[None]:
+    def track(self, pod_id: str, executor: ExecutorKey, command_id: str | None = None) -> Iterator[None]:
         held = self._held.get()
         if held.get(pod_id) == executor:
             yield
@@ -3467,12 +3472,17 @@ class _InflightCreateRegistry:
             started.append(True)
         create = self._creates.setdefault(key, _InflightCreate())
         create.running += 1
+        attempt = command_id or object()
+        create.attempts[attempt] += 1
         create.settle()
         try:
             yield
         finally:
             self._held.reset(token)
             create.running -= 1
+            create.attempts[attempt] -= 1
+            if not create.attempts[attempt]:
+                del create.attempts[attempt]
             if create.running <= 0:
                 self._creates.pop(key, None)
             create.settle()
@@ -3524,7 +3534,8 @@ class _InflightCreateRegistry:
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
-        return sum(create.running for create in self._matching(pod_id, executor)) == 1
+        # Every delivery stays cancellable, but resends share the original attempt's artifacts.
+        return sum(len(create.attempts) for create in self._matching(pod_id, executor)) == 1
 
     async def wait_until_done(self, pod_id: str, timeout: float, executor: ExecutorKey | None = None) -> bool:
         """Wait for the create(s) on this pod to leave, or to be in the run step that removes its own container
@@ -4217,6 +4228,10 @@ def _pod_start_fence_hold_command(pod_id: str) -> str:
     )
 
 
+# A recovery stop also persists its guard owner and request for the periodic retry.
+_StopRecord = tuple[str, str, str, str] | tuple[str, str, str, str, str, str]
+
+
 def _fenced_stop_command(
     pod_id: str, container_id: str, started_at: str, plaintext_path: str, expected_mount: int
 ) -> str:
@@ -4225,28 +4240,58 @@ def _fenced_stop_command(
     and remount holds it shared from before its `docker start` until its remount or its own stop is done, whether or
     not it got the Redis pod lock, so a start in progress fails the fence. The container is then paused (a frozen
     container takes no `docker start` or `docker exec`), its StartedAt and mount table re-read, and it is killed only
-    when both still match; otherwise it is unpaused.
+    when both still match. Before kill, only a pause taken here is undone on failure.
     Exit 0: stopped (or not running); 4: a start is in progress or landed since the read; 10: now holds its encrypted
     mount; anything else: not proven, nothing stopped."""
+    paused_run = (
+        'state=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || exit 3; '
+        f'[ "$state" = {shlex.quote("true " + started_at)} ] || exit 4; '
+    )
     running = '"{{.State.Running}}"'
     return (
         f"l={_pod_start_fence_lock(pod_id)}; "
         'command -v flock >/dev/null 2>&1 && touch "$l" 2>/dev/null || exit 3; '
         'exec 9>>"$l"; flock -n -x 9 || exit 4; '
         f"d=/usr/bin/docker; id={shlex.quote(container_id)}; "
-        # a pause fails on a stopped container: not running is nothing to stop, unreadable is unknown
-        f'$d pause "$id" >/dev/null 2>&1 || {{ r=$($d inspect -f {running} "$id") || exit 3; '
-        '[ "$r" = false ] && exit 0; exit 3; }; '
-        # the host timeout's TERM must unpause too, not leave the pod frozen
-        "trap '$d unpause \"$id\" >/dev/null 2>&1' EXIT; trap 'exit 3' HUP INT TERM; "
-        's=$($d inspect -f "{{.State.StartedAt}}" "$id") || exit 3; '
-        f'[ "$s" = {shlex.quote(started_at)} ] || exit 4; '
+        # Check before taking a pause and again when unwinding a failed stop.
+        f"expected={shlex.quote(started_at)}; "
+        'started=$($d inspect -f "{{.State.StartedAt}}" "$id") || exit 3; '
+        '[ "$started" = "$expected" ] || exit 4; '
+        # An unreadable state still unpauses: our pause is the likely one (the fence lock excludes our other
+        # pauses) and leaving it would freeze the pod; unpausing a running container is a no-op.
+        'restore_pause() { '
+        'if state=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id"); then '
+        '[ "$state" = "$acquired" ] || return 0; fi; '
+        '$d unpause "$id" >/dev/null 2>&1 || :; }; '
+        "trap 'exit 3' HUP INT TERM; "
+        'if $d pause "$id" >/dev/null 2>&1; then '
+        # A restart can land between the initial inspect and pause. Undo our
+        # pause on that run only, even when it is not the requested stop target.
+        'acquired="true $expected"; trap restore_pause EXIT; '
+        'observed=$($d inspect -f "{{.State.Paused}} {{.State.StartedAt}}" "$id") || exit 3; '
+        'case "$observed" in "true "?*) acquired=$observed ;; *) exit 4 ;; esac; '
+        '[ "$acquired" = "true $expected" ] || exit 4; '
+        'else '
+        f'r=$($d inspect -f {running} "$id") || exit 3; '
+        '[ "$r" = false ] && exit 0; '
+        '[ "$r" = true ] || exit 3; '
+        "fi; "
+        f"{paused_run}"
         f"( {_encrypted_mount_probe(container_id, plaintext_path)} ); c=$?; "
         '[ "$c" = 0 ] && exit 10; '
         f'[ "$c" = {expected_mount} ] || exit 3; '
+        f"{paused_run}"
         '$d kill "$id" >/dev/null || exit 3; '
-        # the SIGKILL lands on thaw: the trap unpauses unless Docker already reports it stopped
-        f'for i in 1 2 3 4 5 6 7 8 9 10; do [ "$($d inspect -f {running} "$id")" = false ] && {{ trap - EXIT; exit 0; }}; '
+        # A pending SIGKILL may need a thaw. Never thaw a replacement run.
+        'trap - EXIT; '
+        'for i in 1 2 3 4 5 6 7 8 9 10; do '
+        'state=$($d inspect -f "{{.State.Running}} {{.State.Paused}} {{.State.StartedAt}}" "$id") || exit 3; '
+        f'[ "${{state#* * }}" = {shlex.quote(started_at)} ] || exit 4; '
+        'case "$state" in '
+        '"false "*) exit 0 ;; '
+        '"true true "*) $d unpause "$id" >/dev/null 2>&1 || : ;; '
+        '"true false "*) : ;; '
+        '*) exit 3 ;; esac; '
         "sleep 1; done; exit 3"
     )
 
@@ -8405,6 +8450,7 @@ class DockerService:
     async def _cache_rented_pod_best_effort(
         self,
         executor_info: ExecutorSSHInfo,
+        miner_hotkey: str,
         pod_id: str,
         container_name: str,
         default_extra: dict,
@@ -8421,7 +8467,7 @@ class DockerService:
         the container's.
         """
         try:
-            await self.redis_service.add_rented_pod(executor_info, pod_id, container_name)
+            await self.redis_service.add_rented_pod(executor_info, pod_id, container_name, miner_hotkey)
         except Exception as exc:
             logger.warning(
                 _m(
@@ -15183,6 +15229,7 @@ class DockerService:
 
                     current_step = "finalize"
                     await self._cache_rented_pod_best_effort(
+                        miner_hotkey=payload.miner_hotkey,
                         executor_info=executor_info,
                         pod_id=payload.pod_id,
                         container_name=container_name,
@@ -15974,6 +16021,7 @@ class DockerService:
         default_extra: dict[str, Any],
         miner_hotkey: str,
         expected_id: str | None = None,
+        confirm_reset_stop: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         # start a container that already exists and restore the two things a bare `docker start`
         # drops: the gocryptfs plaintext mount of an encrypted rental volume, and the sshd the
@@ -16043,6 +16091,22 @@ class DockerService:
                 except (RentalEgressGuardRefused, _RentalEgressRulesMissing) as refused:
                     refused.pod_running = running_before
                     raise
+                if stopped_before and confirm_reset_stop and await self._encrypted_local_volume_name(
+                    docker_client, container_id
+                ):
+                    # A precheck start can be interrupted before there is any stop receipt.
+                    # Persist the immutable id under the start lock until remount succeeds.
+                    try:
+                        await self._mark_half_started_stop_pending(
+                            executor_info, pod_id,
+                            (container_name, container_id, datetime.now(timezone.utc).isoformat(), local_volume_path or ""),
+                            default_extra, required=True,
+                        )
+                    except Exception:
+                        # Interrupted recovery also checks this command's host receipt
+                        # before reconciling the mount. A precheck start has no receipt.
+                        if not await confirm_reset_stop():
+                            raise
                 stale_mount_error: Exception | None = None
                 try:
                     # inside the cleanup: the SDK call runs in a thread, so a cancel can land after Docker started the pod
@@ -16183,7 +16247,7 @@ class DockerService:
         self,
         executor_info: ExecutorSSHInfo,
         private_key: str,
-        recorded: tuple[str, str, str, str],
+        recorded: _StopRecord,
         pod_id: str,
         default_extra: dict[str, Any],
     ) -> None:
@@ -16213,10 +16277,12 @@ class DockerService:
         self,
         executor_info: ExecutorSSHInfo,
         pod_id: str,
-        recorded: tuple[str, str, str, str],
+        recorded: _StopRecord,
         default_extra: dict[str, Any],
+        *,
+        required: bool = False,
     ) -> None:
-        container_name, identity, recorded_at, plaintext_path = recorded
+        container_name, identity, recorded_at, plaintext_path, *guard = recorded
         slot = _half_started_stop_slot(executor_info, pod_id)
         try:
             # one MULTI/EXEC with its pending-set entry: both or neither, never a record the check misses
@@ -16229,6 +16295,7 @@ class DockerService:
                             "container_name": container_name,
                             "identity": identity,
                             "recorded_at": recorded_at,
+                            **({"reset_guard": guard} if guard else {}),
                             "plaintext_path": plaintext_path,
                         }
                     ),
@@ -16236,6 +16303,8 @@ class DockerService:
                 timeout=_STOPPED_BY_RECOVERY_MARK_TIMEOUT_SEC,
             )
         except Exception as exc:  # noqa: BLE001 — the background retry still runs; only a restart loses it
+            if required:
+                raise
             logger.error(
                 _m(
                     "POD_HALF_STARTED_STOP_MARK_FAILED",
@@ -16271,7 +16340,7 @@ class DockerService:
         private_key: str | None,
         pod_id: str,
         default_extra: dict[str, Any],
-        recorded: tuple[str, str, str, str] | None = None,
+        recorded: _StopRecord | None = None,
         container_id: str = "",
     ) -> bool | None:
         """The pending stop of one container of the pod: ``recorded``, or the record read under the lock for
@@ -16422,7 +16491,7 @@ class DockerService:
         private_key: str | None,
         pod_id: str,
         default_extra: dict[str, Any],
-        recorded: tuple[str, str, str, str] | None,
+        recorded: _StopRecord | None,
         container_id: str = "",
     ) -> bool | None:
         """Stop a pod whose failed start left it possibly running without its mount (F-31/F-37/F-15).
@@ -16450,6 +16519,7 @@ class DockerService:
                     record["identity"],
                     record["recorded_at"],
                     record.get("plaintext_path", ""),
+                    *record.get("reset_guard", []),
                 )
             except Exception as exc:  # noqa: BLE001
                 # an unread record is not an absent one: still pending, retried next check
@@ -16457,7 +16527,7 @@ class DockerService:
                     _m("POD_HALF_STARTED_STOP_MARK_UNREADABLE", extra=get_extra_info({**extra, "error": str(exc)}))
                 )
                 return False
-        container_name, identity, recorded_at, plaintext_path = recorded
+        container_name, identity, recorded_at, plaintext_path, *guard = recorded
         extra["container_name"] = container_name
         recorded_id = identity.partition("@")[0]
         try:
@@ -16498,6 +16568,9 @@ class DockerService:
                     logger.info(_m("POD_HALF_STARTED_STOP_CONFIRMED", extra=get_extra_info(extra)))
                 else:
                     logger.info(_m("POD_HALF_STARTED_STOP_DROPPED_MOUNTED", extra=get_extra_info(extra)))
+            if guard:
+                miner, request = guard
+                await self.redis_service.release_reset_recovery(miner, executor_info.uuid, pod_id, request, recorded_at)
         except Exception as exc:  # noqa: BLE001
             logger.error(_m("POD_HALF_STARTED_STOP_STILL_PENDING", extra=get_extra_info({**extra, "error": str(exc)})))
             return False
@@ -18745,7 +18818,7 @@ class DockerService:
         private_key: str,
         *,
         label: str,
-        kind: str,
+        kind: str | None,
         operate: Callable[[SSHCommandRunner, str, Any, dict], Awaitable[_PodGpuReport]],
         failed: Callable[[str], _PodGpuReport],
         gpu_uuids: list[str] | None = None,
@@ -18794,7 +18867,7 @@ class DockerService:
         keypair: bittensor.Keypair,
         private_key: str,
         label: str,
-        kind: str,
+        kind: str | None,
         operate: Callable[[SSHCommandRunner, str, Any, dict], Awaitable[_PodGpuReport]],
         failed: Callable[[str], _PodGpuReport],
         gpu_uuids: list[str] | None,
@@ -18812,9 +18885,12 @@ class DockerService:
             logger.error(_m(f"{label}: executor not trusted", extra=get_extra_info({**default_extra, "error": str(exc)})))
             return failed(str(exc))
 
-        await self.redis_service.add_pending_pod(
-            payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind, gpu_uuids=gpu_uuids
-        )
+        request_id = payload.request_id if kind == GPU_RESET_PENDING_KIND else None
+        if kind:
+            await self.redis_service.add_pending_pod(
+                payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind, gpu_uuids=gpu_uuids,
+                request_id=request_id,
+            )
         report: _PodGpuReport | None = None
         try:
             async with node_ssh_connect(
@@ -18835,10 +18911,11 @@ class DockerService:
             if after is not None:
                 await after(report, default_extra)
             try:
-                # only this operation's mark: the pod's create mark and saved report are not its to clear
-                await self.redis_service.remove_pending_pod(
-                    payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind
-                )
+                if kind:
+                    # only this operation's mark: the pod's create mark and saved report are not its to clear
+                    await self.redis_service.remove_pending_pod(
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=kind, request_id=request_id
+                    )
             except Exception as exc:
                 logger.warning(
                     _m(f"{label}: pending mark not removed", extra=get_extra_info({**default_extra, "error": str(exc)}))
@@ -18871,6 +18948,14 @@ class DockerService:
         and no verified-job reset it can cause is sent: a renter's reset is never a provider fault. A short
         recent-reset mark then covers the scrape that ends just after it."""
 
+        recent_targets = payload.gpu_uuids
+
+        async def before_stop(targets: list[str]) -> None:
+            nonlocal recent_targets
+            recent_targets = list(targets)
+            if payload.answer_until_receipt and payload.command_id:
+                await self.redis_service.save_reset_progress(payload.command_id, None, targets)
+
         async def mark_recent(report: GpuResetReport | None, default_extra: dict) -> None:
             # a scrape that ends just after the reset can still miss cards: keep a short mark past the pending one;
             # a reset refused before the pod stopped never took the cards out (None: cancelled mid-reset)
@@ -18880,7 +18965,7 @@ class DockerService:
                         payload.miner_hotkey,
                         payload.executor_id,
                         payload.pod_id,
-                        payload.gpu_uuids,
+                        recent_targets,
                         RECENT_RENTER_GPU_RESET_SECONDS,
                     )
             except Exception as exc:
@@ -18899,9 +18984,40 @@ class DockerService:
                 )
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
+            receipt = ResetStopReceipt.for_reset(
+                payload.container_name, payload.pod_id, payload.request_id, payload.command_id
+            ) if payload.answer_until_receipt and payload.command_id else None
+
+            @contextlib.asynccontextmanager
+            async def connect():
+                async with _connect_own_ssh(
+                    executor_info, asyncssh.import_private_key(private_key), known_hosts_policy,
+                    connect_timeout=POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS,
+                ) as fresh:
+                    yield SSHCommandRunner(fresh, max_retries=0)
+
+            async def confirm_reset_stop() -> bool:
+                assert receipt is not None
+                # Even an empty outcome list records a confirmed stop of this command.
+                try:
+                    if await asyncio.wait_for(
+                        self.redis_service.get(f"reset_progress:{payload.command_id}"),
+                        timeout=_STOPPED_BY_RECOVERY_MARK_TIMEOUT_SEC,
+                    ) is not None:
+                        return True
+                except Exception:
+                    logger.warning("Reset progress unavailable, checking the host receipt")
+                try:
+                    return await receipt.confirmed(runner)
+                except Exception:
+                    # A long reset can outlive the original SSH session. Retry only the read.
+                    async with connect() as fresh:
+                        return await receipt.confirmed(fresh)
+
             async def start_container() -> None:
                 try:
                     await self.start_existing_container(
+                        confirm_reset_stop=confirm_reset_stop if receipt else None,
                         executor_info=executor_info,
                         private_key=private_key,
                         known_hosts_policy=known_hosts_policy,
@@ -18918,8 +19034,21 @@ class DockerService:
                     # a pod this start brought up
                     raise GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, str(refused)) from refused
 
+            async def save_progress(progress: GpuResetReport, restarted: bool = False) -> None:
+                await self.redis_service.save_reset_progress(
+                    payload.command_id,
+                    json.dumps({
+                        "gpus": [gpu.model_dump(mode="json") for gpu in progress.gpus],
+                        "restarted": restarted,
+                    }),
+                )
+
             return await reset_pod_gpus(
                 runner,
+                stop_receipt=receipt,
+                connect=connect,
+                before_stop=before_stop,
+                save_progress=save_progress if payload.answer_until_receipt and payload.command_id else None,
                 container_name=payload.container_name,
                 pod_gpu_uuids=payload.gpu_uuids,
                 gpu_indices=payload.gpu_indices,
@@ -18959,6 +19088,130 @@ class DockerService:
             detail=report.detail,
             pod_stopped=report.stopped_during_reset,
             stopped_by_reset=report.pod_stopped,
+        )
+
+    async def check_interrupted_reset(
+        self,
+        payload: ResetPodGpuRequest,
+        executor_info: ExecutorSSHInfo,
+        keypair: bittensor.Keypair,
+        private_key: str,
+    ) -> ResetRunCheck | None:
+        """A kept reset a connector start cut off: the container's state once the host shows no step of that run still
+        active, else None. Reads only, under the same pod lock as a reset; only a conclusive check removes the run's
+        gpu_reset mark."""
+
+        # The original reset's finally can still clear its own request during handoff.
+        recovery_id = f"{GPU_RESET_RECOVERY_PREFIX}{payload.command_id}"
+        mount_missing = False
+
+        async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
+            nonlocal mount_missing
+            running = await interrupted_reset_state(runner, payload.container_name, payload.gpu_uuids)
+            if running is None:
+                return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
+            stopped = False
+            if payload.command_id:
+                # Even an empty outcome list confirms this stop. Only earlier interruptions need the host receipt.
+                progress = await self.redis_service.get(f"reset_progress:{payload.command_id}")
+                stopped = progress is not None or await ResetStopReceipt.for_reset(
+                    payload.container_name, payload.pod_id, payload.request_id, payload.command_id
+                ).confirmed(runner)
+            # a run cut off between its start and its remount leaves the pod up without its encrypted mount: never
+            # answered as restarted; the start's pending half-started stop puts it down and the next check reads that
+            if running:
+                path = payload.local_volume_path or ""
+                mount = await self._holds_its_encrypted_mount(executor_info, private_key, payload.container_name, path)
+                if mount == 1 and payload.command_id:
+                    async with self.rental_docker_client_factory.connect(
+                        executor_info=executor_info, private_key=private_key
+                    ) as client:
+                        identity = await client.container_identity(container_name=payload.container_name)
+                    if not stopped:
+                        # Reconcile only a recorded start, by id under the pod lock. Re-read
+                        # after cleanup without attributing the stop to this reset.
+                        if not identity or await self.retry_half_started_stop(
+                            executor_info=executor_info, private_key=private_key, pod_id=payload.pod_id,
+                            default_extra=default_extra, container_id=identity.partition("@")[0],
+                        ) is not None:
+                            return GpuResetReport(ok=False, detail="checking the interrupted container start")
+                    elif identity:
+                        if progress is not None:
+                            # the stop below puts the pod down: its saved restart no longer counts, so it is not billed
+                            await self.redis_service.save_reset_progress(
+                                payload.command_id, json.dumps({**json.loads(progress), "restarted": False})
+                            )
+                        recorded = (
+                            payload.container_name, identity, datetime.now(timezone.utc).isoformat(), path,
+                            payload.miner_hotkey, recovery_id,
+                        )
+                        # Protect the renter delete guard before publishing either retry.
+                        await self.redis_service.hold_reset_recovery(
+                            payload.miner_hotkey, payload.executor_id, payload.pod_id, recovery_id, payload.gpu_uuids, recorded[2]
+                        )
+                        await self._mark_half_started_stop_pending(executor_info, payload.pod_id, recorded, default_extra)
+                        self._stop_half_started_container_later(
+                            executor_info, private_key, recorded, payload.pod_id, default_extra
+                        )
+                # A confirmed missing mount without a matching stop is not
+                # this reset's partial restart. Release its mark without cleanup.
+                mount_missing = mount == 1 and bool(payload.command_id) and not stopped
+                if mount not in (0, 2) and not mount_missing:
+                    return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
+            # no step of the run is active, so its leftover mark would only decline the pod's delete. Removed before the
+            # check is conclusive: a removal that fails leaves the check inconclusive, and the answering loop checks again
+            try:
+                marks = await self.redis_service.gpu_reset_marks(payload.miner_hotkey, payload.executor_id)
+                pending = next(
+                    (mark for mark in marks
+                     if mark.get("pod_id") == payload.pod_id and mark.get("request_id") == payload.request_id),
+                    None,
+                )
+                # The original run may have removed its mark before stop confirmation.
+                recent_gpus = (pending or {}).get("gpu_uuids") or payload.gpu_uuids
+                if stopped:
+                    # New stops persist the resolved UUIDs. Older stops only stored a sentinel.
+                    evidence = await self.redis_service.get(f"reset_stop_pending:{payload.command_id}")
+                    targets = json.loads(evidence) if evidence else None
+                    if isinstance(targets, list):
+                        recent_gpus = [uuid for uuid in targets if uuid in payload.gpu_uuids]
+                if stopped and recent_gpus:
+                    await self.redis_service.mark_gpu_reset_recent(
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, recent_gpus,
+                        RECENT_RENTER_GPU_RESET_SECONDS,
+                    )
+                await self.redis_service.remove_pending_pod(
+                    payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND,
+                    request_id=payload.request_id,
+                )
+                if payload.command_id:
+                    await self.redis_service.remove_pending_pod(
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, kind=GPU_RESET_PENDING_KIND,
+                        request_id=recovery_id,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    _m("Interrupted GPU reset mark handoff failed", extra=get_extra_info({**default_extra, "error": str(exc)}))
+                )
+                return GpuResetReport(ok=False, detail="the interrupted reset mark handoff failed")
+            return GpuResetReport(ok=True, container_restarted=running, pod_stopped=stopped)
+
+        report: GpuResetReport = await self._pod_gpu_operation(
+            payload,
+            executor_info,
+            keypair,
+            private_key,
+            label="Check interrupted pod GPU reset",
+            # Recovery manages its own mark until the host check settles.
+            kind=None,
+            operate=operate,
+            failed=lambda detail: GpuResetReport(ok=False, detail=detail),
+            gpu_uuids=payload.gpu_uuids,
+        )
+        if not report.ok:
+            return None
+        return ResetRunCheck(
+            container_running=report.container_restarted, stopped_by_reset=report.pod_stopped, mount_missing=mount_missing
         )
 
     async def lock_pod_gpu_clocks(

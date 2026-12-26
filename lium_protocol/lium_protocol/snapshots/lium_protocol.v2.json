@@ -131,6 +131,11 @@
     },
     "AuthenticateRequest": {
       "properties": {
+        "answers_until_receipt": {
+          "default": false,
+          "title": "Answers Until Receipt",
+          "type": "boolean"
+        },
         "forwarded_at": {
           "anyOf": [
             {
@@ -1028,6 +1033,18 @@
           ],
           "default": null,
           "title": "Restore Path"
+        },
+        "resume_on_restart": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resume On Restart"
         },
         "ships_sshd": {
           "anyOf": [

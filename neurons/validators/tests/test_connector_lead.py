@@ -74,6 +74,7 @@ async def test_a_redis_error_while_taking_the_lead_unreadies_the_pod_and_retries
     attempts = []
 
     async def acquire(self, *args, **kwargs):
+        self.local.token = "this-connector"
         attempts.append(ready.exists())
         if len(attempts) == 1:
             raise redis.exceptions.ConnectionError("failover")
@@ -330,8 +331,12 @@ async def test_a_lead_it_cannot_renew_takes_no_new_command_and_lets_the_running_
 
 
 @pytest.mark.asyncio
-async def test_a_lead_that_lapsed_during_a_slow_loop_and_that_nobody_took_is_kept(tmp_path, monkeypatch) -> None:
-    """A chain redial slows the loop past the lease; the restart that followed stopped rents for up to two minutes."""
+@pytest.mark.parametrize("another_led", [False, True])
+async def test_a_lead_that_lapsed_during_a_slow_loop_is_kept_only_if_nobody_led_meanwhile(
+    tmp_path, monkeypatch, another_led
+) -> None:
+    """A chain redial slows the loop past the lease; the restart that followed stopped rents for up to two minutes.
+    A connector that led and died during the stall leaves commands only a restart's sweep settles."""
     monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
     monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
     monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
@@ -349,7 +354,15 @@ async def test_a_lead_that_lapsed_during_a_slow_loop_and_that_nobody_took_is_kep
     token = client._lead_lock.local.token
     await asyncio.sleep(0.1)
 
+    if another_led:
+        monkeypatch.setattr(client, "_hand_back_lead", MagicMock())
+        await FakeRedis(server=server).set(compute_client.CONNECTOR_LAST_LEAD_KEY, "another connector")
     time.sleep(1.5)  # noqa: ASYNC251 - the loop stalls past the lease
+    if another_led:
+        await asyncio.wait_for(client._lead_task, 3)
+        client._hand_back_lead.assert_called_once()
+        assert await FakeRedis(server=server).get(compute_client.CONNECTOR_LEAD_LOCK_KEY) is None
+        return
     await asyncio.sleep(0.5)
 
     assert not client.draining and not client._lead_task.done()

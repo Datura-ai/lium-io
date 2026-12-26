@@ -3935,8 +3935,35 @@ async def test_a_start_cancelled_during_the_remount_stops_the_container(docker_s
     assert docker_service.rental_docker_client_factory.client.stopped_containers == ["cid"]
 
 
-def _start_existing(docker_service, executor_uuid="exec-1"):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [True, False])
+@pytest.mark.parametrize("path", ["/workspace", None])
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_reset_start_requires_durable_identity_before_start(docker_service, monkeypatch, encrypted, path, confirmed):
+    monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock(return_value="pkey"))
+    client = docker_service.rental_docker_client_factory.client
+    client.running = False
+    mark = docker_service.redis_service.mark_half_started_stop = AsyncMock(side_effect=TimeoutError)
+    client.mount_source_for_destination = AsyncMock(return_value="cipher" if encrypted else None)
+    monkeypatch.setattr("services.docker_service.node_ssh_connect", MagicMock())
+    docker_service._restore_mount_and_sshd_after_start = AsyncMock()
+    check = AsyncMock(return_value=confirmed)
+    start = _start_existing(docker_service, confirm_reset_stop=check, path=path)
+    if encrypted and not confirmed:
+        with pytest.raises(TimeoutError):
+            await start
+        assert not client.started_containers
+    else:
+        await start
+        assert client.started_containers == ["cid"]
+    assert mark.await_count == check.await_count == int(encrypted)
+    if encrypted:
+        assert mark.await_args.args[1].startswith("pod-id:")
+
+
+def _start_existing(docker_service, executor_uuid="exec-1", confirm_reset_stop=None, path="/workspace"):
     return docker_service.start_existing_container(
+        confirm_reset_stop=confirm_reset_stop,
         executor_info=ExecutorSSHInfo(
             uuid=executor_uuid,
             address="127.0.0.1",
@@ -3950,7 +3977,7 @@ def _start_existing(docker_service, executor_uuid="exec-1"):
         private_key="private-key",
         known_hosts_policy=None,
         container_name="pod_test",
-        local_volume_path="/workspace",
+        local_volume_path=path,
         pod_id="pod-id",
         default_extra={},
         miner_hotkey="miner-hotkey",
@@ -15677,10 +15704,22 @@ _FAKE_DOCKER = """#!/bin/sh
 s={state}
 echo "$*" >> "$s/calls"
 case "$1" in
-  pause) [ "$(cat "$s/running")" = true ] || exit 1; echo true > "$s/paused" ;;
-  unpause) echo false > "$s/paused" ;;
-  kill) echo false > "$s/running" ;;
+  pause) if [ "{kill_mode}" = restart_before_pause ]; then echo T2 > "$s/started_at"; fi
+    [ "$(cat "$s/running")" = true ] && [ "$(cat "$s/paused")" = false ] || exit 1; echo true > "$s/paused" ;;
+  unpause) echo false > "$s/paused"; if [ -f "$s/pending" ]; then echo false > "$s/running"; fi ;;
+  kill) case "{kill_mode}" in
+    delayed) touch "$s/pending" ;;
+    replaced) echo T2 > "$s/started_at" ;;
+    refused) exit 1 ;;
+    *) echo false > "$s/running" ;;
+  esac ;;
   inspect) case "$3" in
+    *Running*Paused*StartedAt*) echo "$(cat "$s/running") $(cat "$s/paused") $(cat "$s/started_at")" ;;
+    *Paused*StartedAt*)
+      if [ "{kill_mode}" = interrupt ] && [ ! -f "$s/missed" ]; then touch "$s/missed"; kill -TERM "$PPID"; exit 1; fi
+      if [ "{kill_mode}" = inspect_once ] && [ ! -f "$s/missed" ]; then touch "$s/missed"; exit 1; fi
+      if [ "{kill_mode}" = inspect_down ] && [ "$(cat "$s/paused")" = true ]; then exit 1; fi
+      echo "$(cat "$s/paused") $(cat "$s/started_at")" ;;
     *Running*) cat "$s/running" ;;
     *StartedAt*) cat "$s/started_at" ;;
     *Pid*) echo {pid} ;;
@@ -15689,14 +15728,14 @@ esac
 """
 
 
-def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true"):
+def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true", paused="false", kill_mode="immediate"):
     state = tmp_path / "state"
     state.mkdir(parents=True)
     (state / "running").write_text(running + "\n")
     (state / "started_at").write_text("T1\n")
-    (state / "paused").write_text("false\n")
+    (state / "paused").write_text(paused + "\n")
     docker = tmp_path / "docker"
-    docker.write_text(_FAKE_DOCKER.format(state=state, pid=os.getpid()))  # this process: no /lium-cipher mount (2)
+    docker.write_text(_FAKE_DOCKER.format(state=state, pid=os.getpid(), kill_mode=kill_mode))  # this process: no /lium-cipher mount (2)
     docker.chmod(0o755)
     command = docker_service_module._fenced_stop_command("pod-id", "cid", started_at, "/workspace", expected_mount)
     command = command.replace("/usr/bin/docker", str(docker)).replace("/proc/1/root/run/lock/", f"{tmp_path.parent}/")
@@ -15705,10 +15744,71 @@ def _run_fence(tmp_path, *, expected_mount, started_at="T1", running="true"):
     return exit_code, calls, (state / "paused").read_text().strip(), (state / "running").read_text().strip()
 
 
+@pytest.mark.parametrize(
+    ("started_at", "mount", "expected"), [("T1", 1, 0), ("T0", 1, 4), ("T1", 0, 10), ("T1", 3, 3)]
+)
+def test_fenced_stop_respects_an_existing_pause(tmp_path, monkeypatch, started_at, mount, expected):
+    monkeypatch.setattr(docker_service_module, "_encrypted_mount_probe", lambda *_: f"exit {mount}")
+    code, calls, _, running = _run_fence(
+        tmp_path / "paused", expected_mount=1, started_at=started_at, paused="true"
+    )
+    assert code == expected
+    assert "unpause cid" not in calls
+    assert ("kill cid" in calls) == (expected == 0)
+    assert running == ("false" if expected == 0 else "true")
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("delayed", 0), ("replaced", 4), ("refused", 3)])
+def test_fenced_stop_thaws_only_a_killed_run(tmp_path, monkeypatch, mode, expected):
+    monkeypatch.setattr(docker_service_module, "_encrypted_mount_probe", lambda *_: "exit 1")
+    code, calls, paused, running = _run_fence(
+        tmp_path / "paused", expected_mount=1, paused="true", kill_mode=mode
+    )
+    assert code == expected
+    if mode == "delayed":
+        assert calls.index("kill cid") < calls.index("unpause cid")
+        assert running == "false"
+    else:
+        assert "unpause cid" not in calls and paused == "true" and running == "true"
+
+
+# inspect_down: every state read after our pause fails, the cleanup's included; our pause is still undone
+@pytest.mark.parametrize("mode", ["inspect_once", "interrupt", "inspect_down"])
+def test_fenced_stop_restores_pause_after_first_inspection_fails(tmp_path, mode):
+    code, calls, paused, running = _run_fence(tmp_path, expected_mount=1, kill_mode=mode)
+    assert code == 3 and running == "true" and paused == "false"
+    assert "kill cid" not in calls and calls.count("unpause cid") == 1
+
+
+def test_fenced_stop_undoes_pause_acquired_on_restarted_run(tmp_path):
+    code, calls, paused, running = _run_fence(tmp_path, expected_mount=1, kill_mode="restart_before_pause")
+    assert code == 4 and running == "true" and paused == "false"
+    assert "kill cid" not in calls and calls.count("unpause cid") == 1
+
+
+def test_fenced_stop_leaves_replacement_paused_on_exit(tmp_path, monkeypatch):
+    def replace_run(*_):
+        return f'echo T2 > "{tmp_path}/replacement/state/started_at"; exit 1'
+
+    monkeypatch.setattr(docker_service_module, "_encrypted_mount_probe", replace_run)
+    code, calls, paused, running = _run_fence(tmp_path / "replacement", expected_mount=1)
+    assert code == 4 and paused == running == "true"
+    assert "pause cid" in calls and "unpause cid" not in calls and "kill cid" not in calls
+
+
+def test_fenced_stop_rechecks_pause_after_mount_probe(tmp_path, monkeypatch):
+    def thaw(*_):
+        return f'echo false > "{tmp_path}/paused/state/paused"; exit 1'
+
+    monkeypatch.setattr(docker_service_module, "_encrypted_mount_probe", thaw)
+    code, calls, _, running = _run_fence(tmp_path / "paused", expected_mount=1, paused="true")
+    assert code == 4 and "kill cid" not in calls and running == "true"
+
+
 def test_the_fenced_stop_kills_only_the_same_paused_run_and_otherwise_leaves_it_running(tmp_path):
     # same run, same mount class: paused, re-read, killed
     code, calls, _, running = _run_fence(tmp_path / "same", expected_mount=2)
-    assert code == 0 and calls[0] == "pause cid" and "kill cid" in calls and running == "false"
+    assert code == 0 and calls.index("pause cid") < calls.index("kill cid") and running == "false"
 
     # a start landed after the retry's read (lock lapsed or never taken): StartedAt differs, nothing killed, unpaused
     code, calls, paused, running = _run_fence(tmp_path / "restarted", expected_mount=2, started_at="T0")
