@@ -451,6 +451,7 @@ class Context(BaseModel):
     # False only once RentedThroughputCheck reads two slow readings among a side's last three on a rented node;
     # non-fatal, so the score gate lives in calculate_scores.
     rented_throughput_passed: bool = True
+    rented_outbound_failed: bool = False
     # True when that failure is RENTED_THROUGHPUT_NOT_RUN (no reading ran), not a slow reading.
     rented_throughput_not_run: bool = False
     # which side failed and its measured vs required value (slow_detail), for the score warning

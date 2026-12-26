@@ -2557,6 +2557,14 @@ class ContainerOutboundMessages:
         category="runtime",
         impact="Proceed",
     )
+    # the stored readings could not be read: no hold is known, so the run keeps the backend's stored one
+    STATE_UNREAD = MessageTemplate(
+        event="Container outbound internet check skipped: its stored readings could not be read",
+        reason="CONTAINER_OUTBOUND_STATE_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
 
 
 class IdleDiskWriteMessages:

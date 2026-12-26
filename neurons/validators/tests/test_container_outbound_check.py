@@ -86,6 +86,13 @@ class FakeRunner:
         return answer if isinstance(answer, SSHCommandResult) else result(answer)
 
 
+@pytest.fixture(autouse=True)
+def _no_unsaved_readings():
+    module._UNSAVED.clear()
+    yield
+    module._UNSAVED.clear()
+
+
 class FleetRedis:
     """Redis with the fleet window, preloaded with `bad` failing nodes out of `total` other providers' nodes."""
 
@@ -406,7 +413,7 @@ async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_s
     assert not second.passed and second.fatal is None and not ContainerOutboundCheck.fatal
     assert second.event.reason_code == NO_OUTBOUND_INTERNET
     assert second.updates["rented_throughput_passed"] is False
-    assert "no outbound" in second.updates["rented_throughput_slow_detail"]
+    assert second.updates["rented_outbound_failed"]
     # hidden from new rentals too, while the running rental is kept
     errors = availability_errors([second.event])
     assert [(e.reason_code, e.reach_target) for e in errors] == [(NO_OUTBOUND_INTERNET, "internet")]
@@ -557,3 +564,280 @@ async def test_off_switch_runs_nothing():
     with patch.object(module, "settings", SimpleNamespace(NO_OUTBOUND_INTERNET_CHECK_ENABLED=False)):
         res = await ContainerOutboundCheck().run(make_ctx(runner, FleetRedis()))
     assert res.passed and res.event.reason_code == Msg.SKIPPED.reason and not runner.commands
+
+
+async def test_unreadable_after_outage_keeps_only_the_listing_hold_until_own_pass():
+    from services.task.availability import run_availability_errors
+
+    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
+    unread = "lium_net i=0 name=lium-rentals-pod_a\n" + network(1, "lium-rentals-pod_b")
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(_A_DOWN, _A_DOWN, unread, _A_UP_B_UNREAD), FleetRedis(), rented_data=rented(*pods))
+        _, down, unknown, recovered = await cycles(clock, ctx, 4)
+    assert not down.passed and down.updates["rented_outbound_failed"]
+    assert unknown.passed and not unknown.fatal and not unknown.updates
+    held = run_availability_errors(True, [*unknown.extra_events, unknown.event])
+    assert [error["reason_code"] for error in held] == [NO_OUTBOUND_INTERNET]
+    assert run_availability_errors(True, [*recovered.extra_events, recovered.event]) == []
+
+
+async def test_a_stopped_pod_keeps_its_confirmed_hold_until_its_own_network_passes():
+    from services.task.availability import run_availability_errors
+
+    def pod(status):
+        return rented(RentedPod(pod_id="p1", container_name="pod_p1", status=status))
+
+    down = network(0, "lium-rentals-pod_p1", pypi="dns", hf="000", cf="000")
+    unread = "lium_net i=0 name=lium-rentals-pod_p1\n"
+    redis = FleetRedis()
+    with flags() as clock:
+        runner = FakeRunner(down, down, unread, network(0, "lium-rentals-pod_p1"))
+        await cycles(clock, make_ctx(runner, redis, rented_data=pod("RUNNING")), 2)  # the outage is confirmed
+        stopped = await cycles(clock, make_ctx(runner, redis, rented_data=pod("STOPPED")), 2)
+        unknown, passed = await cycles(clock, make_ctx(runner, redis, rented_data=pod("RUNNING")), 2)
+    for result in (*stopped, unknown):
+        held = run_availability_errors(True, [*result.extra_events, result.event])
+        assert [error["reason_code"] for error in held] == [NO_OUTBOUND_INTERNET]
+    assert run_availability_errors(True, [*passed.extra_events, passed.event]) == []
+    assert len(runner.commands) == 4  # the stopped cycles probe nothing
+
+
+# None: a backend that predates the status field; DELETING: the renter can still cancel, so its rental is open
+@pytest.mark.parametrize("status", ["STOPPED", "RUNNING", "BROKEN", "DELETING", None])
+async def test_an_open_rental_missing_from_the_rented_list_keeps_its_stored_hold_unprobed(status):
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+    from services.task.availability import run_availability_errors
+
+    # the rented list leaves these pods out (RUNNING: started again after the list was read), so the node looks idle;
+    # only the stored outage and the backend's record of the pod's rental know about it
+    pod_id = "9b49c020-6d25-43bf-8b08-c8d23ec74b4a"
+    own = f"lium-rentals-pod_{pod_id}"
+    redis, runner = FleetRedis(), FakeRunner(UP)
+    with flags() as clock:
+        ctx = make_ctx(runner, redis)
+        key = f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        stored = {"at": clock.now, "networks": {own: 2}, "seen": {own: clock.now}}
+        redis.store[key] = json.dumps(stored)
+        ctx.services.backend.get_pod_rental_active.return_value = PodRentalActiveResponse(
+            active=status != "DELETING", status=status, executor_id=str(ctx.executor.uuid)
+        )
+        result = await ContainerOutboundCheck().run(ctx)
+    errors = run_availability_errors(True, [*result.extra_events, result.event])
+    assert result.passed and not result.fatal
+    assert [error["reason_code"] for error in errors] == [NO_OUTBOUND_INTERNET]
+    assert runner.commands == []  # no probe on a node that is still rented
+    assert json.loads(redis.store[key])["networks"] == {own: 2}
+
+
+_STOPPED_ID = "9b49c020-6d25-43bf-8b08-c8d23ec74b4a"
+_STOPPED_NET = f"lium-rentals-pod_{_STOPPED_ID}"
+
+
+async def run_with_a_stored_outage(redis, runner, *, lookup, pods=(), spare=10_000.0, down=(_STOPPED_NET,)):
+    """One cycle on a node whose stopped pod, missing from the rented list, has a confirmed outage stored.
+    Returns the result and the availability errors the run sends."""
+    import asyncio
+
+    from services.task.availability import run_availability_errors
+
+    budget = module.command_timeout_seconds(max(1, len(pods))) + module._RESERVE_SECONDS + spare
+    with flags() as clock, patch.object(module, "task_seconds_left", lambda ctx: budget):
+        ctx = make_ctx(runner, redis, rented(*pods) if pods else None)
+        key = f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        stored = {"at": clock.now, "networks": dict.fromkeys(down, 2), "seen": dict.fromkeys(down, clock.now)}
+        redis.store.setdefault(key, json.dumps(stored))
+        ctx.services.backend.get_pod_rental_active.side_effect = lookup
+        result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
+    errors = run_availability_errors(True, [*result.extra_events, result.event])
+    return result, [error["reason_code"] for error in errors], json.loads(redis.store[key])["networks"]
+
+
+async def _slow_lookup(pod_id):
+    import asyncio
+
+    await asyncio.sleep(30)
+
+
+async def _failed_lookup(pod_id):
+    raise ConnectionError("backend down")
+
+
+async def _unanswered_lookup(pod_id):  # what the client returns for any failed request
+    return None
+
+
+async def _stopped_lookup(pod_id):
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+
+    return PodRentalActiveResponse(active=True, status="STOPPED")
+
+
+async def _closed_lookup(pod_id):
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+
+    return PodRentalActiveResponse(active=False, rental_closed_at=datetime.now(UTC))
+
+
+@pytest.mark.parametrize(
+    "lookup, spare",
+    [(_slow_lookup, 0.2), (_failed_lookup, 0.2), (_unanswered_lookup, 0.2), (_stopped_lookup, -1.0)],
+    ids=["slow", "error", "no-answer", "no-time-to-ask"],
+)
+async def test_a_rental_lookup_without_an_answer_keeps_the_stored_hold_unprobed(lookup, spare):
+    runner = FakeRunner(UP)
+    result, errors, networks = await run_with_a_stored_outage(FleetRedis(), runner, lookup=lookup, spare=spare)
+    assert result.passed and not result.fatal and runner.commands == []
+    assert errors == [NO_OUTBOUND_INTERNET] and networks == {_STOPPED_NET: 2}
+
+
+@pytest.mark.parametrize("lookup", [_stopped_lookup, _unanswered_lookup])
+async def test_a_stopped_pods_hold_outlives_a_pass_of_the_pod_running_beside_it(lookup):
+    runner = FakeRunner(network(0, "lium-rentals-pod_b"))
+    running = RentedPod(pod_id="b", container_name="pod_b", status="RUNNING")
+    result, errors, networks = await run_with_a_stored_outage(FleetRedis(), runner, lookup=lookup, pods=(running,))
+    # pod b is still read, and its score is not touched
+    assert result.passed and not result.updates and len(runner.commands) == 1
+    assert errors == [NO_OUTBOUND_INTERNET] and networks == {_STOPPED_NET: 2}
+
+
+async def _deleted_lookup(pod_id):  # neither a pod nor a rental record is left
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+
+    return PodRentalActiveResponse(active=False)
+
+
+async def _moved_lookup(pod_id):
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+
+    return PodRentalActiveResponse(active=True, status="STOPPED", executor_id="another-node")
+
+
+_REBOOTING = RentedPod(pod_id="b", container_name="pod_b", status="REBOOT_PENDING")
+
+
+# fleet-wide and unprobed cycles judge nobody and save no reading, and the count must go all the same
+@pytest.mark.parametrize(
+    "bad, idle, pods, probes",
+    [(0, UP, (), 2), (30, DOWN, (), 2), (0, UP, (_REBOOTING,), 0)],
+    ids=["passing", "fleet-wide", "unprobed"],
+)
+@pytest.mark.parametrize("lookup", [_closed_lookup, _deleted_lookup, _moved_lookup])
+async def test_a_rental_no_longer_on_the_node_loses_its_outage_for_good(lookup, bad, idle, pods, probes):
+    redis, runner = FleetRedis(bad=bad), FakeRunner(idle, UP)
+    _, errors, networks = await run_with_a_stored_outage(redis, runner, lookup=lookup, pods=pods)
+    assert errors == [] and networks == {}
+    # with the count gone, a cycle whose lookup would give no answer has nothing to hold
+    _, errors, _ = await run_with_a_stored_outage(redis, runner, lookup=_unanswered_lookup, pods=pods)
+    assert errors == [] and len(runner.commands) == probes
+
+
+async def test_a_slow_lookup_never_discards_another_rentals_answer():
+    other_id = "5d1f3c1e-0f0b-4c55-9f7a-2f6f0f6f7a11"
+    other = f"lium-rentals-pod_{other_id}"
+    redis, runner = FleetRedis(), FakeRunner(UP)
+
+    async def first(pod_id):
+        return await (_closed_lookup if pod_id == _STOPPED_ID else _slow_lookup)(pod_id)
+
+    async def then(pod_id):
+        return await (_closed_lookup if pod_id == other_id else _unanswered_lookup)(pod_id)
+
+    nets = (_STOPPED_NET, other)
+    result, errors, networks = await run_with_a_stored_outage(redis, runner, lookup=first, spare=0.2, down=nets)
+    assert errors == [NO_OUTBOUND_INTERNET] and networks == {other: 2}
+    assert result.extra_events[0].what_we_saw["held_networks"] == [other]
+    _, errors, networks = await run_with_a_stored_outage(redis, runner, lookup=then, spare=0.2, down=nets)
+    assert errors == [] and networks == {}
+
+
+async def test_a_slow_state_read_never_runs_past_the_task_budget():
+    import asyncio
+
+    class SlowRedis(FleetRedis):
+        async def get(self, key):
+            await asyncio.sleep(30)
+
+    redis, runner = SlowRedis(), FakeRunner(UP)
+    with flags(), patch.object(module, "task_seconds_left", lambda ctx: module._RESERVE_SECONDS + 0.2):
+        ctx = make_ctx(runner, redis)
+        # the state read gets only the time above the reserve; then too little is left to probe
+        result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
+    assert result.passed and runner.commands == []
+
+
+async def test_a_pass_whose_save_failed_still_ends_the_failure_streak():
+    class Redis(FleetRedis):
+        down = False
+
+        async def set(self, key, value, ex=None):
+            if self.down:
+                raise ConnectionError("redis down")
+            await super().set(key, value, ex)
+
+    redis = Redis()
+    with flags():
+        async def cycle(reading):
+            return await ContainerOutboundCheck().run(make_ctx(FakeRunner(reading), redis))
+
+        await cycle(DOWN)
+        assert not (await cycle(DOWN)).passed
+        redis.down = True
+        assert (await cycle(UP)).passed
+        redis.down = False
+        assert (await cycle(DOWN)).passed  # the first failure after the pass, never the third in a row
+        assert module._UNSAVED == {}
+        assert not (await cycle(DOWN)).passed
+
+
+async def test_a_stalled_save_of_a_dropped_count_never_runs_past_the_task_budget():
+    import asyncio
+
+    class StalledRedis(FleetRedis):
+        async def set(self, key, value, ex=None):
+            await asyncio.sleep(30)
+
+    left = [10_000.0]
+
+    async def closed_after_a_long_wait(pod_id):
+        left[0] = module._RESERVE_SECONDS / 2 + 0.2
+        return await _closed_lookup(pod_id)
+
+    redis, runner = StalledRedis(), FakeRunner(UP)
+    with flags() as clock, patch.object(module, "task_seconds_left", lambda ctx: left[0]):
+        ctx = make_ctx(runner, redis)
+        stored = {"at": clock.now, "networks": {_STOPPED_NET: 2}, "seen": {_STOPPED_NET: clock.now}}
+        redis.store[f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"] = json.dumps(stored)
+        ctx.services.backend.get_pod_rental_active.side_effect = closed_after_a_long_wait
+        result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
+    assert result.passed and runner.commands == []  # too little time is left to probe
+
+
+@pytest.mark.parametrize("unread", ["slow", "error"])
+@pytest.mark.parametrize("stopped_in_list", [True, False])
+async def test_a_state_read_that_gives_nothing_keeps_the_stored_hold(unread, stopped_in_list):
+    import asyncio
+
+    from services.task.availability import run_availability_errors
+
+    pod_id = "9b49c020-6d25-43bf-8b08-c8d23ec74b4a"
+    own = f"lium-rentals-pod_{pod_id}"
+
+    class UnreadRedis(FleetRedis):
+        async def get(self, key):
+            if unread == "slow":
+                await asyncio.sleep(30)
+            raise ConnectionError("redis down")
+
+    redis, runner = UnreadRedis(), FakeRunner(UP)
+    pod = RentedPod(pod_id=pod_id, container_name=f"pod_{pod_id}", status="STOPPED")
+    with flags() as clock, patch.object(module, "task_seconds_left", lambda ctx: module._RESERVE_SECONDS + 0.2):
+        ctx = make_ctx(runner, redis, rented(pod) if stopped_in_list else None)
+        key = f"container_outbound:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        stored = json.dumps({"at": clock.now, "networks": {own: 2}, "seen": {own: clock.now}})
+        redis.store[key] = stored
+        result = await asyncio.wait_for(ContainerOutboundCheck().run(ctx), timeout=5)
+    # no state known: nothing probed or written, and the run sends no list, so the backend keeps the stored hold
+    assert result.passed and not result.fatal and runner.commands == []
+    assert redis.store[key] == stored
+    assert run_availability_errors(True, [*result.extra_events, result.event]) is None
+    ctx.services.backend.get_pod_rental_active.assert_not_called()

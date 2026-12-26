@@ -538,12 +538,20 @@ REASONS_THAT_KEEP_STORED = frozenset(
 )
 
 
+# A check that could not read the state its availability error depends on: an empty list would clear an error it may
+# still hold, so a run with one of these and no error of its own keeps what the backend stored, passing or not.
+REASONS_STATE_UNREAD = frozenset({"CONTAINER_OUTBOUND_STATE_UNREAD"})
+
+
 def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
-    REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored."""
+    REASONS_THAT_KEEP_STORED, or with an event in REASONS_STATE_UNREAD, sends None when it found none, so the backend
+    keeps what it stored."""
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
+        return errors or None
+    if any(e.reason_code in REASONS_STATE_UNREAD for e in events):
         return errors or None
     return errors
 
