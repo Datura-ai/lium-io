@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import IO
 
 from storage.models import (
+    AWS_S3_ENDPOINT,
     OperationResultQuality,
     StorageAction,
     StorageEngine,
@@ -38,7 +39,9 @@ RESTORE_CHECKPOINT_PREFIX = "LIUM_RESTORE_CHECKPOINT_"
 TAR_RECORD_SIZE_BYTES = 20 * 512
 TAR_CHECKPOINT_RECORDS = 1024
 MEBIBYTE = 1024 * 1024
-RESTIC_TMPFS_BYTES = 512 * MEBIBYTE
+# Holds the restore's cache too: about 190 bytes per file for folder lists and index, and restic fails when it is full.
+RESTIC_TMPFS_BYTES = 2048 * MEBIBYTE
+RESTIC_CACHE_DIR = "/tmp/restic-cache"
 # DAH-2002: bound the helper so a backup cannot OOM the rental. Measured restic 0.19.1 peak RSS: 0.41 GiB at
 # 2M files, ~125 B per extra file; bytes barely matter (20 GiB file: 0.17 GiB). 4g covers ~30M files.
 # restic sizes its worker pools from GOMAXPROCS (~7.5 MiB per CPU); unpinned, 192+ CPU hosts hit 4g in seconds.
@@ -54,6 +57,7 @@ MEMINFO_PATH = "/proc/meminfo"
 # Highest OOM score: the kernel kills the helper before the rental.
 RESTIC_HELPER_OOM_SCORE_ADJ = "1000"
 RESTIC_HELPER_GOGC = "50"
+RESTIC_RESTORE_CONNECTIONS = 16
 SIGKILL_EXIT = 137
 HELPER_LABEL = "lium.backup-helper"
 # Set on helpers whose entrypoint is storage_runner.py: they report for themselves and outlive the executor.
@@ -189,6 +193,9 @@ class CredentialsExpired(ResticOperationError):
 CREDENTIAL_RENEWALS = 3
 # one rerun after an S3 network timeout: restic keeps the packs it already uploaded, so the rerun sends only the rest
 TRANSIENT_UPLOAD_RERUNS = 1
+# ...and at Hippius over its American servers, which serve the same data. The default host sends Europe and Asia to the
+# European ones: 23 to 26 Dec 14 uploads failed there beside 387 good ones over 200 MB, on the American none beside 485.
+RERUN_ENDPOINTS = {"https://s3.hippius.com": "https://us-east-1.hippius.com"}
 
 
 @dataclass(frozen=True)
@@ -584,6 +591,11 @@ class ResticStorageRunner:
             ):
                 reruns += 1
                 self._events.rerun()
+                repository = self._operation.repository
+                endpoint = RERUN_ENDPOINTS.get(repository.endpoint.rstrip("/"), repository.endpoint)
+                self._operation = replace(self._operation, repository=replace(repository, endpoint=endpoint))
+                self._environment = self._build_environment()
+                self._events.log(f"The upload failed; running the backup again at {endpoint}")
                 continue
             break
         snapshot_id = _snapshot_id(summary)
@@ -980,6 +992,9 @@ class ResticStorageRunner:
             *arguments,
         ]
         started = subprocess.run(command, capture_output=True, text=True)
+        if started.returncode != 0 and f'"/{self._helper_container_name()}" is already in use' in (started.stderr or ""):
+            # the operation was dispatched twice within seconds: the helper that started first runs it and reports
+            return
         if started.returncode == 0:
             started = subprocess.run(
                 [self._docker_binary, "exec", "-i", self._helper_container_name(), python, "-I", "-c",
@@ -1054,13 +1069,14 @@ class ResticStorageRunner:
         return f"lium-storage-{str(self._operation.operation_id)[:12]}"
 
     def _restic_command(self, arguments: list[str]) -> list[str]:
-        # Restic's native concurrency avoided the intermittent S3 transfer tails
-        # observed when Lium forced 64 connections.
-        return [
-            self._restic_binary,
-            "--no-cache",
-            *arguments,
-        ]
+        # A restore reads the folder tree twice, one folder at a time: uncached, each read is its own S3 request.
+        # 64 connections gave intermittent S3 transfer tails; restic's default of 5 is slow far from the storage.
+        restore = self._operation.action is StorageAction.RESTORE
+        options = ["-o", f"s3.connections={RESTIC_RESTORE_CONNECTIONS}"] if restore else ["--no-cache"]
+        if restore and self._operation.repository.endpoint != AWS_S3_ENDPOINT:
+            # needs read access only; the backend runs one operation at a time on a repository
+            options.append("--no-lock")
+        return [self._restic_binary, *options, *arguments]
 
     def _workspace_path(self) -> str:
         return str(self._workspace.path)
@@ -1080,6 +1096,7 @@ class ResticStorageRunner:
                 "AWS_SECRET_ACCESS_KEY": repository.secret_access_key,
                 "AWS_DEFAULT_REGION": repository.region,
                 "RESTIC_REPOSITORY": repository.url_for_pod(self._operation.repository_pod_id),
+                "RESTIC_CACHE_DIR": RESTIC_CACHE_DIR,
             }
         )
         if repository.password:
@@ -1118,10 +1135,11 @@ def _connection_closed(failure_detail: str) -> bool:
 
 def _transient_upload_failure(error_text: str) -> bool:
     # restic gives up on an S3 upload after its own retries; 24h on 27 Oct: 11 auto backups failed on
-    # "Fatal: unable to save snapshot: client.PutObject: Put ...: request timeout"
+    # "Fatal: unable to save snapshot: client.PutObject: Put ...: request timeout", 26 Dec: 16 on other texts
     text = error_text.casefold()
     return "unable to save snapshot" in text and any(
-        marker in text for marker in ("request timeout", "i/o timeout", "connection reset", "tls handshake timeout")
+        marker in text
+        for marker in ("client.putobject", "request timeout", "i/o timeout", "connection reset", "tls handshake timeout")
     )
 
 
