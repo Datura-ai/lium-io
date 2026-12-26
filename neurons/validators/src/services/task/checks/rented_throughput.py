@@ -701,9 +701,11 @@ class RentedThroughputCheck:
         off_rentals = not endpoints or any(r.network != RENTAL_NETWORK_NAME for r in endpoints)
         net_unsure = net_busy or net_mbps is None or off_rentals
         # DAH-7387: quiet = nothing else is known to have used the link, so a slow download is the link's own speed
+        path_reading = parse_path(stdout) if path else None
         record_download(
             ctx,
             [r for r in endpoints if r.network == RENTAL_NETWORK_NAME],
+            path_reading,
             link_quiet=not (net_unsure or net_incomplete)
             and net_mbps < DURING_NET_MBPS
             and during_net is not None
@@ -789,7 +791,7 @@ class RentedThroughputCheck:
             "min_upload_mbps": settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS,
             "disk_min_mb_per_s": settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S,
             # DAH-7387: this reading's own path read; recorded only (None: the cycle had no time for it)
-            "path": parse_path(stdout) if path else None,
+            "path": path_reading,
         }
         if net == "fail":
             # what _judge confirmed, reused: no second control request to any endpoint

@@ -650,7 +650,7 @@ async def test_the_rented_reading_records_the_path_read():
 
 # DAH-7387 review: the record-only path read never turns a due reading into a late skip; with only the reading's own
 # budget left the reading runs without it
-@pytest.mark.parametrize("extra, with_path", [(1, False), (download_module.PING_SECONDS, True)])
+@pytest.mark.parametrize("extra, with_path", [(1, False), (download_module.path_seconds(), True)])
 async def test_the_path_read_runs_only_when_the_cycle_has_its_seconds_too(extra, with_path):
     with flags():
         ctx, runner = make_ctx(GOOD)

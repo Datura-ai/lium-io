@@ -459,7 +459,7 @@ def test_parse_path_reads_each_targets_loss_and_the_long_rtt_rate():
     refused = module.parse_path("lium_path_rtt bytes=0 seconds=8\nlium_path_rtt_err nc: can't connect\n")
     # a refused connection measured no rate, so it is not a 0 Mbps flow
     assert refused["long_rtt_upload"]["mbps"] is None and refused["long_rtt_upload"]["detail"] == "nc: can't connect"
-    assert module.parse_path("") == {"loss": [], "long_rtt_upload": None}
+    assert module.parse_path("") == {"loss": [], "long_download": None, "long_rtt_upload": None}
 
 
 def test_the_path_read_pings_alongside_the_fetches_and_flows_to_the_sink_only_when_one_is_set():
@@ -521,6 +521,57 @@ def test_a_flow_that_failed_without_a_word_still_reports_an_error(tmp_path, rc, 
     path = module.parse_path("lium_path_rtt bytes=0 seconds=8\n" + out)
     assert path["long_rtt_upload"]["detail"] == err
     assert (path["long_rtt_upload"]["mbps"] is None) == (err is not None)
+
+
+# DAH-7387: a slow Hugging Face fetch is read again over several connections, and that speed is the listing's
+LONG_64 = "lium_path_long bytes=80000000 start=100.0 end=110.0\n"
+HF_SLOW = RENTALS + line("pypi", CAP_BYTES, 1.4, 0) + line("hf", CAP_BYTES, 4.2, 0)
+HF_FAST = RENTALS + line("pypi", CAP_BYTES, 30.0, 0) + line("hf", CAP_BYTES, 0.9, 0)
+
+
+@pytest.mark.parametrize(
+    "stdout, sent",
+    [
+        (HF_SLOW + UP + LONG_64, 64.0),
+        (HF_SLOW + UP, 12.0),  # no time for the longer read: the fast PyPI fetch does not clear the last one
+        (HF_SLOW + UP + "lium_path_long bytes=0 start=1.0 end=11.0\n", 12.0),
+        (HF_SLOW + UP + "lium_path_long bytes=268435456 start=1.0 end=4.0\n", None),  # fast over several connections
+        (HF_FAST + UP, None),
+    ],
+    ids=["long", "no_long", "long_read_nothing", "long_fast", "hf_fast"],
+)
+async def test_the_listing_gets_the_long_hugging_face_download(stdout, sent):
+    with flags(), patch.dict(module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, _, _ = make_ctx(stdout)
+        module._UNSAVED_DOWNLOADS[module._download_key(ctx.miner_hotkey, ctx.executor.uuid)] = (12.0, 11.0)
+        await ContainerDownloadSpeedCheck().run(ctx)
+        assert await module.slow_download_mbps(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid) == sent
+
+
+@pytest.mark.parametrize("hf_seconds, long", [(0.0, False), (2.2, True)])
+def test_the_script_reads_hugging_face_again_only_after_a_slow_fetch(tmp_path, hf_seconds, long):
+    # the real script against a wget that answers at once, or slowly for the first Hugging Face fetch
+    import subprocess
+
+    (tmp_path / "wget").write_text(
+        "#!/bin/sh\n"
+        f'case "$*" in *huggingface*) [ -e {tmp_path}/seen ] || {{ touch {tmp_path}/seen; sleep {hf_seconds}; }};; esac\n'
+        "echo data\n"
+    )
+    (tmp_path / "ping").write_text("#!/bin/sh\necho '50 packets transmitted, 50 packets received, 0% packet loss'\n")
+    for name in ("wget", "ping"):
+        (tmp_path / name).chmod(0o755)
+    out = subprocess.run(
+        ["sh", "-c", module.network_script(upload=False)],
+        capture_output=True,
+        text=True,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+    )
+    path = module.parse_path(out.stdout)
+    assert [r["received"] for r in path["loss"]] == [50, 50]
+    assert (path["long_download"] is not None) is long
+    if long:
+        assert path["long_download"]["bytes"] == 5 * module.LONG_READ_STREAMS
 
 
 async def test_the_idle_check_runs_the_path_read_and_logs_it():

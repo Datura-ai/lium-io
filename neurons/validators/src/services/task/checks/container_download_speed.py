@@ -48,6 +48,12 @@ _UPLOAD_NAMES = frozenset(name for name, _ in UPLOAD_ENDPOINTS)
 SPECS_KEYS = {"download": "container_download_mbps", "upload": "container_upload_mbps"}
 # a fetch this long is mostly transfer; in a shorter one the lookup and the connection setup make a fast node read slow
 SLOW_DOWNLOAD_SECONDS = 5
+# A 16 MiB fetch far from the endpoint is mostly ramp-up: one connection read 74 to 100 Mbps where four over 12 s read
+# 420 to 600 (two pods, 26 Dec). So a slow Hugging Face fetch is read again, longer and over several connections.
+LONG_READ_FROM_SECONDS = 2
+LONG_READ_SECONDS = 10
+LONG_READ_STREAMS = 4
+LONG_READ_STREAM_BYTES = 64 * 1024 * 1024
 # Redis key -> (Mbps, seconds) of a node's last usable download or upload, until slow_download_mbps has saved it
 _UNSAVED_DOWNLOADS: dict[str, tuple[float, float]] = {}
 CAP_BYTES = 16 * 1024 * 1024
@@ -136,18 +142,34 @@ def _sink() -> tuple[str, str] | None:
 
 
 def path_seconds() -> int:
-    """What the path read adds to a reading: the pings, and the flow (its warm-up included) only when a sink is set."""
-    return PING_SECONDS + (LONG_RTT_SECONDS if _sink() else 0)
+    """What the path read adds to a reading: the pings, the long download with its kill grace, and the flow (its warm-up
+    included) only when a sink is set."""
+    return PING_SECONDS + LONG_READ_SECONDS + 2 + (LONG_RTT_SECONDS if _sink() else 0)
+
+
+def _long_read() -> str:
+    """The Hugging Face file over LONG_READ_STREAMS connections, when its short fetch ($long, set after it) was slow."""
+    url = shlex.quote(dict(ENDPOINTS)["hf"])
+    return (
+        '; if [ "$long" = 1 ]; then s=$(up); '
+        f"for i in $(seq {LONG_READ_STREAMS}); do timeout {LONG_READ_SECONDS} wget -q -O - {url} 2>/dev/null "
+        f"| head -c {LONG_READ_STREAM_BYTES} | wc -c >/tmp/l$i & done; wait; e=$(up); "
+        f"echo \"{PATH_MARKER}_long bytes=$(cat /tmp/l[0-9]* | awk '{{b+=$1}} END {{print b+0}}') start=$s end=$e\"; fi"
+    )
 
 
 def network_script(upload: bool = True, path: bool = True) -> str:
     """The fetches (and the upload), with the pings to LOSS_TARGETS running alongside them, then each target's loss and,
     when CONTAINER_LONG_RTT_SINK (host:port) is set, one TCP flow to it for LONG_RTT_SECONDS. Its rate is the container's
     own namespace tx counter over the last seconds of the flow (busybox has no client that reports what it sent).
+    A Hugging Face fetch of LONG_READ_FROM_SECONDS or more is then read again over several connections.
     path=False: the fetches alone."""
-    fetches = _DOWNLOAD_PROBES + (_UPLOAD_PROBES if upload else "")
+    uploads = _UPLOAD_PROBES if upload else ""
     if not path:
-        return fetches + "; exit 0"
+        return _DOWNLOAD_PROBES + uploads + "; exit 0"
+    # s, e and n are still those of the last download, Hugging Face's
+    was_slow = f'; long=$(awk "BEGIN {{ print ($n > 0 && $e - $s >= {LONG_READ_FROM_SECONDS}) }}")'
+    fetches = _DOWNLOAD_PROBES + was_slow + uploads
     pings = "".join(
         f"ping -q -c {LOSS_PACKETS} -i 0.2 {t} >/tmp/p{i} 2>&1 & " for i, t in enumerate(LOSS_TARGETS)
     )
@@ -169,13 +191,15 @@ def network_script(upload: bool = True, path: bool = True) -> str:
             f'echo "{PATH_MARKER}_rtt bytes=$((b-a)) seconds={LONG_RTT_SECONDS - warm}"; '
             + _rtt_err_cmd()
         )
-    return pings + fetches + f'; echo "{PATH_BEGIN}"; wait; ' + loss + flow + "; exit 0"
+    return pings + fetches + f'; echo "{PATH_BEGIN}"; wait; ' + loss + _long_read() + flow + "; exit 0"
 
 
 def parse_path(stdout: str) -> dict[str, Any]:
-    """Each target's loss (None with the ping's own last line when it gave no count) and the long-RTT flow's rate."""
+    """Each target's loss (None with the ping's own last line when it gave no count), the long download (None when the
+    short one was fast) and the long-RTT flow's rate."""
     loss: list[dict[str, Any]] = []
     flow: dict[str, Any] | None = None
+    long: dict[str, Any] | None = None
     err = None
     for line in (stdout or "").splitlines():
         if line.startswith(f"{PATH_MARKER}_loss target="):
@@ -191,6 +215,15 @@ def parse_path(stdout: str) -> dict[str, Any]:
                     "detail": None if sent else text.strip()[:_TAIL_CHARS] or None,
                 }
             )
+        elif line.startswith(f"{PATH_MARKER}_long "):
+            tokens = dict(t.partition("=")[::2] for t in line[len(f"{PATH_MARKER}_long") :].split())
+            try:
+                got, seconds = int(tokens["bytes"]), float(tokens["end"]) - float(tokens["start"])
+            except (KeyError, ValueError):
+                continue
+            if got > 0:
+                mbps = round(got * 8 / max(seconds, 0.01) / 1e6, 1)
+                long = {"bytes": got, "seconds": round(seconds, 2), "mbps": mbps}
         elif line.startswith(f"{PATH_MARKER}_rtt_err"):
             err = line[len(f"{PATH_MARKER}_rtt_err") :].strip() or None
         elif line.startswith(f"{PATH_MARKER}_rtt "):
@@ -205,7 +238,7 @@ def parse_path(stdout: str) -> dict[str, Any]:
         if err:
             # the client failed (a refused or dropped connection): no rate was measured
             flow["mbps"] = None
-    return {"loss": loss, "long_rtt_upload": flow}
+    return {"loss": loss, "long_download": long, "long_rtt_upload": flow}
 
 
 def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT) -> str:
@@ -401,19 +434,25 @@ def _download_key(miner_hotkey: str, executor_uuid: str, direction: str = "downl
     return f"container_{direction}:{miner_hotkey}:{executor_uuid}"
 
 
-def record_download(ctx: Context, readings: list[EndpointReading], *, link_quiet: bool = True) -> None:
-    """Keep the reading's best download and its upload; a reading without a usable one leaves the last one standing.
-    An unfinished upload counts as the most it could have run at. Other traffic can only lower a speed, so beside it
-    (`link_quiet` False) a fast one still counts and a slow one does not."""
-    for direction in SPECS_KEYS:
-        speeds = [
-            (r.judged_mbps, r.seconds)
-            for r in readings
-            if r.judged_mbps is not None and (r.endpoint in _UPLOAD_NAMES) == (direction == "upload")
-        ]
-        best = max(speeds, default=None)
-        if best is not None and (link_quiet or best[1] < SLOW_DOWNLOAD_SECONDS):
-            _UNSAVED_DOWNLOADS[_download_key(ctx.miner_hotkey, ctx.executor.uuid, direction)] = best
+def record_download(
+    ctx: Context, readings: list[EndpointReading], path: dict[str, Any] | None, *, link_quiet: bool = True
+) -> None:
+    """Keep the reading's long Hugging Face download, else its best short one, and its upload; a reading without a
+    usable one leaves the last one standing. An unfinished upload counts as the most it could have run at. Other traffic
+    can only lower a speed, so beside it (`link_quiet` False) a fast one still counts and a slow one does not."""
+    downloads = {r.endpoint: (r.mbps, r.seconds) for r in readings if r.mbps is not None}
+    uploads = [
+        (r.judged_mbps, r.seconds) for r in readings if r.endpoint in _UPLOAD_NAMES and r.judged_mbps is not None
+    ]
+    hf = downloads.get("hf")
+    best = max((d for name, d in downloads.items() if name not in _UPLOAD_NAMES), default=None)
+    if long := (path or {}).get("long_download"):
+        best = (long["mbps"], long["seconds"])
+    elif hf and best and hf[1] >= LONG_READ_FROM_SECONDS and best[1] < SLOW_DOWNLOAD_SECONDS:
+        best = None  # Hugging Face was slow and was not read again: a fast PyPI says nothing about it
+    for direction, speed in (("download", best), ("upload", max(uploads, default=None))):
+        if speed is not None and (link_quiet or speed[1] < SLOW_DOWNLOAD_SECONDS):
+            _UNSAVED_DOWNLOADS[_download_key(ctx.miner_hotkey, ctx.executor.uuid, direction)] = speed
 
 
 async def slow_download_mbps(
@@ -564,7 +603,7 @@ class ContainerDownloadSpeedCheck:
         keep_schedule = not due or (state.failures_in_a_row > 0 and anchor < state.at)
 
         readings, path = await self._measure(ctx)
-        record_download(ctx, readings)
+        record_download(ctx, readings, path)
         judgement = await self._judge(ctx, readings)
         failing, no_verdict = judgement.is_failing, judgement.has_no_verdict
         unmeasured = [r for r in readings if r.judged_mbps is None]
