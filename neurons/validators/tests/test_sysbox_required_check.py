@@ -178,6 +178,39 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rental_list", ["idle", "rented", "unread"])
+async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_started(
+    context_factory, mock_ssh_client, rental_list
+):
+    rented = rental_list == "rented"
+    rented_data = {"idle": RentedExecutorsResponse(executors={}), "rented": _rented_data(), "unread": None}[rental_list]
+    error = (
+        "Sysbox runtime does not support GPU access. docker: OCI runtime create failed: failed to get config from "
+        "sysbox-fs: failed to get sysbox-fs mountpoint: dial unix /run/sysbox/sysfs.sock: connect: connection refused"
+    )
+    state = build_state(
+        sysbox_runtime=False,
+        specs={"sysbox_runtime_scrape_error": error},
+        rented_data=rented_data,
+    )
+
+    result = await SysboxRequiredCheck().run(context_factory(state=state, ssh=mock_ssh_client))
+
+    # only a node this cycle's list shows idle is touched, and a daemon that still runs is never restarted
+    commands = [call.args[0] for call in mock_ssh_client.run.await_args_list]
+    assert commands == (
+        ["nsenter -t 1 -m -- systemctl start --no-block sysbox-mgr sysbox-fs sysbox"] if rental_list == "idle" else []
+    )
+    assert result.passed is rented
+    if rented:
+        assert result.updates == {}
+    else:
+        assert result.updates == {"clear_verified_job_info": True, "clear_verified_job_unrented_only": True}
+        assert "systemctl restart sysbox" in result.event.remediation
+        assert Msg.SYSBOX_MISSING.remediation not in result.event.remediation
+
+
+@pytest.mark.asyncio
 async def test_unreadable_spec_in_the_nodes_own_sysbox_test_gets_its_own_code_not_sysbox_missing(context_factory):
     """The node's own sysbox GPU test was refused by the NVIDIA hook because it cannot read config.json: sysbox
     and the GPUs are there, so the event names the spec read, not "install sysbox" nor "make nvidia-smi work"."""

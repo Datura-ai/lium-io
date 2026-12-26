@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import logging
 import re
 
 from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY, diagnose_docker_run_error
 from services.executor_connectivity.models import DIND_INNER_DOCKERD_CODES
+from services.gpu_reset import HOST_SYSTEMCTL
 
 from core.config import settings
+from core.utils import _m, get_extra_info
 
 from ..availability import ReachSource, ReachTarget
 from ..messages import MessageTemplate, render_message
 from ..messages import SysboxRequiredMessages as Msg
 from ..models import ValidationEvent
 from ..pipeline import CheckResult, Context
+from .port_connectivity import scrape_measured_sysbox_down
 from .rental_owner import rental_of_this_node
+from .sysbox_layer_reset import host_may_be_rented
 
 # DAH-3634: probe causes that get their own reason code instead of SYSBOX_REQUIRED_MISSING, keyed
 # by `ContextState.dind_probe_error.code`, written by dind_probe.diagnose_docker_run_error.
@@ -23,6 +28,10 @@ _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE: dict[str, MessageTemplate] = {
     Msg.NVIDIA_HOOK_SPEC_UNREADABLE.reason: Msg.NVIDIA_HOOK_SPEC_UNREADABLE,
 }
 
+SYSBOX_DOWN_REMEDIATION = "Sysbox is installed but not running. Run `sudo systemctl restart sysbox docker` on the host."
+START_SYSBOX_COMMAND = f"{HOST_SYSTEMCTL} start --no-block sysbox-mgr sysbox-fs sysbox"
+
+logger = logging.getLogger(__name__)
 
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
@@ -51,7 +60,16 @@ class SysboxRequiredCheck:
             # DAH-2742: the verification is deliberately kept. ConnectivityOrchestrator.verify
             # forces sysbox_runtime=False whenever the DinD probe fails at all, not only on a
             # genuinely missing runtime, so a transient miss must not flip the executor instantly.
-            return CheckResult(passed=False, event=self._render_missing_sysbox_event(ctx, is_rented))
+            # DAH-8839: the node's own test naming a dead sysbox daemon is no miss: no pod can start there, so the
+            # node leaves the listing now, not after the cycle's report. The reset spares a rental placed since.
+            down = scrape_measured_sysbox_down(ctx.state.specs)
+            if down and not host_may_be_rented(ctx):
+                await self._start_sysbox(ctx)
+            return CheckResult(
+                passed=False,
+                event=self._render_missing_sysbox_event(ctx, is_rented),
+                updates={"clear_verified_job_info": True, "clear_verified_job_unrented_only": True} if down else {},
+            )
 
         what: dict[str, bool | str] = {"sysbox_runtime": ctx.state.sysbox_runtime, "is_rented": is_rented}
         outdated = self._version_below_minimum(ctx)
@@ -93,6 +111,18 @@ class SysboxRequiredCheck:
 
         event = render_message(Msg.SYSBOX_OK, ctx=ctx, check_id=self.check_id, what=what)
         return CheckResult(passed=True, event=event)
+
+    @staticmethod
+    async def _start_sysbox(ctx: Context) -> None:
+        """`start`, not `restart`: it leaves a daemon that still runs alone. The next cycle's scrape shows the result."""
+        try:
+            res = await ctx.ssh.run(START_SYSBOX_COMMAND, timeout=30, check=False)
+            outcome = f"exit {res.exit_status} {res.stderr or ''}".strip()[:200]
+        except Exception as exc:  # noqa: BLE001
+            outcome = repr(exc)[:200]
+        logger.info(
+            _m("Sysbox start requested on an idle node", extra=get_extra_info({**ctx.default_extra, "outcome": outcome}))
+        )
 
     @staticmethod
     def _version_below_minimum(ctx: Context) -> str | None:
@@ -153,7 +183,8 @@ class SysboxRequiredCheck:
                 template = Msg.DIND_PROBE_UNREACHABLE
                 remediation += f" {template.remediation}"
         elif scrape_error:
-            remediation = f"The node's sysbox GPU test failed: {scrape_error} {template.remediation}"
+            fix = SYSBOX_DOWN_REMEDIATION if scrape_measured_sysbox_down(ctx.state.specs) else template.remediation
+            remediation = f"The node's sysbox GPU test failed: {scrape_error} {fix}"
         return render_message(
             template,
             ctx=ctx,
