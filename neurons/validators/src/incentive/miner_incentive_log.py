@@ -985,10 +985,15 @@ class MinerLogLine(BaseModel):
         floor_factor: float,
     ) -> MinerLogLine:
         # report line, not a zero reason: the node is paid more than its listed or diluted rate
+        floor: str = (
+            f"the {floored_rate:g} USD per GPU-hour Lium guarantees it while it is idle"
+            if floored_rate == result.idle_pay_floor_per_gpu_hour
+            else f"{floor_factor:g} x the average filler revenue for its GPU configuration"
+        )
         return MinerLogLine(
             message=(
-                f"Unrented incentive: this executor's listed or diluted rate is below {floor_factor:g} x the "
-                "average filler revenue for its GPU configuration, so the difference is paid on top "
+                f"Unrented incentive: this executor's listed or diluted rate is below {floor}, "
+                "so the difference is paid on top "
                 "of the line above. Formula: unbucketed_share * gpu_count * floor_top_up_rate / "
                 "unbucketed_rental_cost (paid_fraction < 1: the pool had room for only that part of "
                 "spot pay and floor top-ups)."

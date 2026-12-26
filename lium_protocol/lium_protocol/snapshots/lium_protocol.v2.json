@@ -5945,6 +5945,14 @@
           "title": "Gpu Splitting Config",
           "type": "object"
         },
+        "idle_pay_floor_by_executor": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "default": {},
+          "title": "Idle Pay Floor By Executor",
+          "type": "object"
+        },
         "maintenance_executor_ids": {
           "default": [],
           "items": {

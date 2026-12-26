@@ -142,6 +142,8 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     manual_rental_executors: dict[str, ManualRentalInfo] = {}
     # average filler revenue per GPU configuration, read by the spot-node pay and the secure floor
     filler_revenue_by_gpu_config: list[FillerRevenueByGpuConfig] = []
+    # executor_id → the least USD per GPU-hour an idle secure node is paid this cycle
+    idle_pay_floor_by_executor: dict[str, float] = {}
     # executor_id → the hotkey its node is listed under (pool hotkey for a custodied account), for
     # every listed executor; the validator's verified record treats a write by any other hotkey as foreign
     executor_owner_hotkeys: dict[str, str] = {}

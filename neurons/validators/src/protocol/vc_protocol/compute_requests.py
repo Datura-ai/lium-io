@@ -253,6 +253,9 @@ class RentedExecutorsResponse(BaseModel):
     # Average filler revenue per GPU configuration: what the spot-node pay and the secure floor are
     # measured against. Defaults to empty so an older backend pays spot nodes nothing, as before.
     filler_revenue_by_gpu_config: list[FillerRevenueByGpuConfig] = []
+    # executor_id → the least USD per GPU-hour an idle secure node is paid this cycle, above its listed rate and
+    # outside the bucket cap. Defaults to empty so an older backend raises nobody.
+    idle_pay_floor_by_executor: dict[str, float] = {}
     # executor_id → the hotkey the backend lists the executor under. Only that hotkey may take over a
     # verified record stored under the bare executor id (RedisService.get_verified_job_info).
     executor_owner_hotkeys: dict[str, str] = {}
@@ -342,6 +345,18 @@ class RentedExecutorsResponse(BaseModel):
                     e.errors(include_url=False, include_input=False),
                 )
         return entries
+
+    @field_validator("idle_pay_floor_by_executor", mode="before")
+    @classmethod
+    def drop_unusable_idle_pay_floors(cls, value: Any) -> dict[str, float]:
+        # A malformed floor must never fail the whole reply: without the reply a cycle cannot start.
+        if not isinstance(value, dict):
+            return {}
+        return {
+            str(executor_id): float(rate)
+            for executor_id, rate in value.items()
+            if isinstance(rate, int | float) and rate > 0 and math.isfinite(rate)
+        }
 
     @field_validator("executor_configs", mode="before")
     @classmethod
