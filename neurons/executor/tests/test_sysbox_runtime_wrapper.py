@@ -343,6 +343,18 @@ def test_a_second_install_keeps_the_real_runtime_not_the_wrapper(tmp_path):
     assert (tmp_path / "etc/lium/sysbox-runc.real").read_text() == "/usr/bin/sysbox-runc\n"
 
 
+def test_old_containers_at_the_fixed_path_do_not_stop_the_wrapper_install(tmp_path):
+    cfg = _daemon_json(tmp_path)
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "data-root": "/data/docker"}))
+    (tmp_path / "var/lib/docker/containers/aaaa").mkdir(parents=True)
+
+    out = _bash(tmp_path, "install_sysbox_runtime_wrapper\n")
+
+    assert out.returncode == 0, out.stderr
+    assert json.loads(cfg.read_text())["runtimes"]["sysbox-runc"]["path"] == WRAPPER
+    assert (tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").exists()  # the program the wrapper runs
+
+
 def test_an_install_without_a_sysbox_runtime_entry_fails_and_writes_no_runtime(tmp_path):
     _daemon_json(tmp_path, runtimes={"nvidia": {}})
     out = _bash(tmp_path, 'install_sysbox_runtime_wrapper; echo "rc=$? step=$LAYER_RESET_FAILED_STEP"\n')

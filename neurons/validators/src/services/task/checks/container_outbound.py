@@ -189,7 +189,7 @@ class ContainerOutboundCheck:
         # confirmed outages on networks this cycle does not read: only their own pass or their rental's end clears them
         counted_before = len(before)
         stopped = await self._stopped_pod_networks(ctx, before, {*networks, *own}, spare)
-        if len(before) < counted_before:  # saved now: a cycle that judges nothing saves no reading below
+        if counted_before:  # saved now: a cycle that judges nothing saves no reading below, and a carried hold would expire
             await self._save(ctx, key, {**state, "networks": before})
             spare = task_seconds_left(ctx) - timeout - _RESERVE_SECONDS  # a slow save leaves no time for the probe
         if networks == [RENTAL_NETWORK_NAME] and pods:
@@ -205,12 +205,6 @@ class ContainerOutboundCheck:
         if spare < 0:
             skipped = self._result(ctx, Msg.SKIPPED, {"reason": "too little cycle time left"})
             return self._keep_hold(ctx, skipped, hold_on, before)
-        if networks == [RENTAL_NETWORK_NAME] and stopped:
-            # such a pod (a stopped one, say) is not in the rented list, so the node looks idle; its rental is still open,
-            # and a pass on the idle bridge says nothing about the pod's own network, so its confirmed outage stays held
-            no_verdict = f"an open rental's pod network keeps its confirmed outage: {stopped}"
-            unmeasured = self._result(ctx, Msg.UNMEASURED, {"no_verdict": no_verdict})
-            return self._keep_hold(ctx, unmeasured, hold_on, before)
 
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False

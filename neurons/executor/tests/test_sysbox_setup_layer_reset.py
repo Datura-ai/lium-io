@@ -124,7 +124,7 @@ def test_the_unit_carries_the_version_the_validator_compares(tmp_path):
         ("/data/docker", None, "/data/docker/containers"),
         ("/data/docker", "empty", "/data/docker/containers"),
         ("/data/docker", "old link", "/data/docker/containers"),
-        ("/data/docker", "filled", None),  # the provider's old containers
+        ("/data/docker", "filled", None),  # the provider's old containers: kept, and the step fails
         ("/var/lib/docker", None, None),
     ],
 )
@@ -137,11 +137,14 @@ def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_
         os.symlink("/old/containers", seen) if before == "old link" else seen.mkdir()
     if before == "filled":
         (seen / "aaaa").mkdir()
+        with pytest.raises(subprocess.CalledProcessError):
+            _install(tmp_path)
+        assert (seen / "aaaa").is_dir()
+        return
 
     _install(tmp_path)
 
     assert (os.readlink(seen) if seen.is_symlink() else None) == link
-    assert before != "filled" or (seen / "aaaa").is_dir()
 
 
 def _install_on_a_live_host(
@@ -182,25 +185,31 @@ def test_a_failed_enable_leaves_no_docker_dependency_and_no_new_version(tmp_path
     assert not unit.startswith("# lium-layer-reset-version=")
 
 
-@pytest.mark.parametrize("data_root", ["", "/data/docker"], ids=["root unknown", "link fails"])
-def test_without_the_containers_link_no_version_is_recorded(tmp_path, data_root):
-    (tmp_path / "var/lib").mkdir(parents=True)
-    (tmp_path / "var/lib/docker").write_text("")  # a file: the link cannot be made below it
-
-    result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root=data_root)
+def test_with_the_data_root_unknown_nothing_is_installed(tmp_path):
+    result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="")
 
     assert result.returncode != 0
     assert not (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()
 
 
-def test_an_empty_containers_folder_that_cannot_be_removed_records_no_version(tmp_path):
-    (tmp_path / "var/lib/docker/containers").mkdir(parents=True)
-    busy = 'rmdir() { echo "rmdir: Device or resource busy" >&2; return 1; }\n'
+@pytest.mark.parametrize("why", ["old containers", "a file above it", "a folder that stays"])
+def test_without_the_containers_link_the_reset_is_installed_but_no_version_is_recorded(tmp_path, why):
+    seen = tmp_path / "var/lib/docker/containers"
+    if why == "a file above it":
+        seen.parent.parent.mkdir(parents=True)
+        seen.parent.write_text("")
+    else:
+        (seen / "aaaa" if why == "old containers" else seen).mkdir(parents=True)
+    busy = 'rmdir() { echo "rmdir: Device or resource busy" >&2; return 1; }\n' if why == "a folder that stays" else ""
 
     result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker", stand_ins=busy)
 
     assert result.returncode != 0
-    assert not (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()
+    assert "move it away, then run this step again" in result.stderr.splitlines()[-1]
+    assert (tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").exists()
+    assert (tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf").exists()
+    unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+    assert unit.startswith("[Unit]")  # the validator reads no version line, so it runs the step again
 
 
 def test_once_enable_works_the_next_install_adds_the_dependency_and_the_version(tmp_path):

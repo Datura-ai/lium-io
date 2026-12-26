@@ -971,7 +971,7 @@ shift_sysbox_layers_back_at_boot() {
     # stop (power loss, hard reset) the layer stays shifted, and the restart-policy start at boot mounts the image
     # layers unmapped: every image file is host uid 0, nobody inside the pod, so sudo and apt break (DAH-6503;
     # reproduced: a hard reset always, a clean reboot never). A boot oneshot before Docker shifts such a layer back.
-    local bin unit dropin address mounts seen root=""
+    local bin unit dropin address mounts seen root="" no_link=""
     address=$(docker_containerd_address)
     # Docker's effective data-root (its --data-root flag or --config-file included), as check_total_disk_for_vram reads it
     if [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ]; then
@@ -986,16 +986,9 @@ shift_sysbox_layers_back_at_boot() {
     # With Docker's data elsewhere, each stop then deleted what Sysbox keeps for the pod (its containerd, k3s, BuildKit)
     seen=$(host_path /var/lib/docker/containers)
     if [ -n "$mounts" ] && [ "${mounts%/}" != /var/lib/docker ] && ! [ "$seen" -ef "$mounts/containers" ]; then
-        # empty, from an earlier data-root; a filled one is the provider's and stays
-        if [ -d "$seen" ] && [ ! -L "$seen" ] && [ -z "$(ls -A "$seen")" ]; then
-            rmdir "$seen" || layer_reset_step containers-link || return 1
-        fi
-        if [ -L "$seen" ] || [ ! -e "$seen" ]; then
-            { mkdir -p "$(dirname "$seen")" && ln -sfn "$mounts/containers" "$seen"; } \
-                || layer_reset_step containers-link || return 1
-        else
-            warn "$seen holds old containers, so Sysbox deletes pod data at each stop: move it away, then run this step again"
-        fi
+        # rmdir takes an empty folder from an earlier data-root; a filled one is the provider's and stays
+        { [ -L "$seen" ] || [ ! -e "$seen" ] || rmdir "$seen"; } && mkdir -p "$(dirname "$seen")" \
+            && ln -sfn "$mounts/containers" "$seen" || no_link=1
     fi
     bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
     unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
@@ -1044,10 +1037,13 @@ UNIT
     if ! printf '[Unit]\nWants=lium-sysbox-layer-reset.service\nAfter=lium-sysbox-layer-reset.service\n[Service]\nExecStartPost=/bin/touch /run/lium-docker-started\n' \
         > "$dropin"; then
         layer_reset_step drop-in
-    elif ! sed -i "1i # lium-layer-reset-version=$LAYER_RESET_VERSION" "$unit"; then
+    elif [ -z "$no_link" ] && ! sed -i "1i # lium-layer-reset-version=$LAYER_RESET_VERSION" "$unit"; then
         layer_reset_step version-line
     fi || { rm -f "$dropin"; [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload >/dev/null 2>&1; return 1; }
-    [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload || layer_reset_step daemon-reload
+    [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload || layer_reset_step daemon-reload || return 1
+    # the reset is in place, but with no version line: the validator runs this step again until the link is made
+    [ -z "$no_link" ] || { echo "$seen cannot become a link to Docker's containers: move it away, then run this step again" >&2
+        layer_reset_step containers-link; }
 }
 
 sysbox_runtime_path() {
@@ -1104,7 +1100,8 @@ install_sysbox_runtime_wrapper() {
     local wrapper exec="" cfg real_file was
     wrapper=/usr/local/sbin/lium-sysbox-runc
     real_file=$(host_path /etc/lium/sysbox-runc.real)
-    shift_sysbox_layers_back_at_boot || return 1  # the reset program the wrapper runs
+    # the reset program the wrapper runs; it is in place also when only the containers link is missing
+    shift_sysbox_layers_back_at_boot || [ "$LAYER_RESET_FAILED_STEP" = containers-link ] || return 1
     [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && exec=$(systemctl show -p ExecStart --value docker 2>/dev/null)
     # dockerd refuses to start when one runtime name is set both by flag and in daemon.json
     if grep -q -- '--add-runtime[= ]sysbox-runc=' <<<"$exec"; then layer_reset_step runtime-flag; return 1; fi
@@ -2259,7 +2256,7 @@ keep_needrestart_off_the_container_runtime && ok "apt (needrestart) never restar
     || warn "Could not write /etc/needrestart/conf.d/lium-container-runtime.conf; apt upgrades may restart sysbox under pods."
 
 shift_sysbox_layers_back_at_boot && ok "After an unclean stop, each pod's files are shifted back at boot before Docker starts it." \
-    || warn "Could not install lium-sysbox-layer-reset.service; after a power loss rented pods may lose sudo and apt."
+    || [ "$LAYER_RESET_FAILED_STEP" = containers-link ] || warn "Could not install lium-sysbox-layer-reset.service; after a power loss rented pods may lose sudo and apt."
 
 create_nvidia_device_nodes_before_docker && ok "At boot the NVIDIA device nodes are made before Docker starts the pods." \
     || warn "Could not install lium-nvidia-device-nodes.service; after a reboot a pod may fail to start (missing /dev/nvidiaN)."
