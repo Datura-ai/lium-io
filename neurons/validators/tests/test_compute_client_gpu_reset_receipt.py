@@ -142,6 +142,49 @@ async def test_a_copy_that_waited_for_its_claim_never_repeats_an_acknowledged_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["after the copy", "during the copy's read"])
+async def test_a_copy_during_the_drain_is_never_refused_while_the_accepted_reset_retries_its_claim(
+    client, monkeypatch, ends
+):
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    service = client.container_service.redis_service
+    claim, read, redis_back = service.claim_backend_command, service.get_backend_command, asyncio.Event()
+
+    async def claim_once_redis_is_back(*args):
+        if not redis_back.is_set():
+            raise ConnectionError("redis down")
+        return await claim(*args)
+
+    async def accepted_run():
+        await client.miner_driver(reset())
+        client._end_accepted_command("reset")
+
+    async def read_while_the_run_ends(command_id):
+        found = await read(command_id)
+        redis_back.set()
+        await original
+        return found
+
+    service.claim_backend_command = claim_once_redis_is_back
+    client._note_accepted_command("reset")  # as handle_message does when it accepts the original
+    original = asyncio.create_task(accepted_run())
+    await asyncio.sleep(0.01)
+    client.draining = True
+    if ends == "during the copy's read":
+        service.get_backend_command = read_while_the_run_ends
+
+    await client._handle_during_drain(reset())
+    if ends == "after the copy":
+        assert client.message_queue == []
+        redis_back.set()
+        await original
+
+    assert client.container_service.handle_container.await_count == 1
+    client.container_service.container_error_reply.assert_not_called()
+    assert client.message_queue == [client.container_service.handle_container.return_value]
+
+
+@pytest.mark.asyncio
 async def test_node_left_cleanup_preserves_the_current_reset_answer(client):
     await client.miner_driver(reset())
     client._drive_miner_job = AsyncMock()

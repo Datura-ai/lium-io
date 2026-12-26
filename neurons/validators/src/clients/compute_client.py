@@ -2345,6 +2345,8 @@ class ComputeClient:
         whether still being accepted, running or already answered, is answered only by that run and this copy is
         dropped; any other is a first delivery and is handed back (the backend never resends a dropped reboot)."""
         existing = None
+        # taken before the read: a run that ends while it is pending has answered too
+        running_here = self.accepted_command_ids.get(job_request.command_id, (0, 0.0))[0] > 0
         if job_request.command_id:
             try:
                 existing = await self.container_service.redis_service.get_backend_command(job_request.command_id)
@@ -2360,6 +2362,8 @@ class ComputeClient:
         if existing is not None:
             await self._handle_backend_command_duplicate(job_request, existing)
             return
+        if running_here:
+            return  # its claim is not stored yet, and it may still run
         await self._hand_back_during_drain(job_request)
 
     async def _hand_back_during_drain(self, job_request: BaseServerRequest) -> None:
