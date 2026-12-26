@@ -13,12 +13,18 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason, ValidationEvent
+from services.efa_link_probe import SPEC_KEY as EFA_LINK_SPEC_KEY
 from services.gpu_spec_table import (
     classify_gpu_model,
     list_sxm_on_pcie_adapter_as_pcie,
     reference_gpu_model,
 )
-from services.redis_service import GPU_ANCHOR_KEY, INSPECTOR_EVENT_CHANNEL, RedisService
+from services.redis_service import (
+    GPU_ANCHOR_KEY,
+    INSPECTOR_EVENT_CHANNEL,
+    RedisService,
+)
+from services.roce_link_probe import SPEC_KEY as ROCE_LINK_SPEC_KEY
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -169,17 +175,62 @@ class ResultHandler:
         logger.info(log_text)
 
         # Persist verification data to Redis (unless in DRY_RUN mode)
+        claim_lost = False
         if not self.dry_run:
-            await self._persist_verification_data(
-                miner_hotkey=miner_info.miner_hotkey,
-                executor_id=executor_info.uuid,
-                verified_job_info=verified_job_info,
-                context=context,
-                success=success,
-                hold_reset=hold_reset,
+            claim_lost = (
+                await self._persist_verification_data(
+                    miner_hotkey=miner_info.miner_hotkey,
+                    executor_id=executor_info.uuid,
+                    verified_job_info=verified_job_info,
+                    context=context,
+                    success=success,
+                    hold_reset=hold_reset,
+                )
+                is True
             )
         else:
             logger.info("DRY_RUN: Skipping Redis persistence")
+        # a set the anchor did not take (an identity check refused it, or the write lost the claim, a first anchor's
+        # too): in every mode the specs are published as None, so the backend's GPU sync never takes the refused set.
+        # The result's own spec stays the scrape, for scoring and the checks that read it.
+        specs_withheld = (
+            context.gpu_set_refused
+            or claim_lost
+            or (
+                bool(context.gpu_reanchor)
+                and not (context.gpu_reanchor_identity_cleared and context.gpu_reanchor_hardware_cleared)
+            )
+            # a first anchor: the anchor write's own test (an identity pass that read the cards, both verdicts positive);
+            # a failed scrape lists no cards, so it has no set to hold back and its other fields (Spot) still publish
+            or (
+                bool(context.state.specs)
+                and not context.gpu_reanchor
+                and not ((verified_job_info or {}).get(GPU_ANCHOR_KEY) or "").strip()
+                and not (
+                    context.gpu_anchor_holders_seen is not None
+                    and context.gpu_attestation_identity_passed
+                    and context.hardware_identity_passed
+                )
+            )
+        )
+        if claim_lost and not settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED:
+            # shadow: the anchor stayed on its old cards; the refusal is only logged
+            logger.warning(
+                _m(
+                    "shadow, score not changed: GPU anchor claim lost, another node holds a card of this set",
+                    extra={"miner_hotkey": miner_info.miner_hotkey, "executor_id": executor_info.uuid},
+                )
+            )
+            claim_lost = False
+        if claim_lost:
+            # another node's anchor holds a card this cycle's set claimed: the set was not anchored, so it is not scored
+            log_status = "warning"
+            logger.warning(
+                _m(
+                    "GPU anchor claim lost: another node holds a card of this set, the result is scored 0",
+                    extra={"miner_hotkey": miner_info.miner_hotkey, "executor_id": executor_info.uuid},
+                )
+            )
 
         if not self.dry_run and context.state.inspector_event:
             await self._publish_inspector_event(
@@ -223,6 +274,15 @@ class ResultHandler:
             if pay_flags["is_flex"]
             else None
         )
+        filler_revenue_per_gpu_hour_at_secure_sample = (
+            rented_data.get_filler_revenue_per_gpu_hour(
+                BASE_GPU_MAP.get(gpu_model or ""),
+                gpu_count,
+                settings.get_filler_revenue_min_gpu_hours(is_spot=False),
+            )
+            if rented_data and is_spot
+            else None
+        )
         filler_revenue_usd_per_hour = (
             rented_data.get_filler_revenue_usd_per_hour(
                 BASE_GPU_MAP.get(gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -235,7 +295,12 @@ class ResultHandler:
         # via MACHINE_SPEC_CHANNEL → executor.specs)
         specs = _canonicalize_published_gpu_names(
             {
-                **(context.state.specs or {}),
+                # only the validator's own link probes may write link measurements
+                **{
+                    key: value
+                    for key, value in (context.state.specs or {}).items()
+                    if key not in (ROCE_LINK_SPEC_KEY, EFA_LINK_SPEC_KEY)
+                },
                 "tdx_attestation_passed": context.tdx_attestation_passed,
                 # the raw Spot list: FLEX pay does not change the tier the backend stores and shows
                 "is_spot": bool(rented_data and executor_info.uuid in rented_data.spot_executor_ids),
@@ -289,8 +354,9 @@ class ResultHandler:
         return JobResult(
             spec=specs,
             executor_info=executor_info,
-            score=context.score,
-            job_score=context.job_score,
+            score=0.0 if claim_lost else context.score,
+            job_score=0.0 if claim_lost else context.job_score,
+            specs_withheld=specs_withheld,
             collateral_deposited=context.collateral_deposited,
             job_batch_id=miner_info.job_batch_id,
             log_status=log_status,
@@ -311,6 +377,7 @@ class ResultHandler:
             rental_created_at=self._get_rental_created_at(context),
             filler_revenue_per_gpu_hour=filler_revenue_per_gpu_hour,
             filler_revenue_per_gpu_hour_at_spot_sample=filler_revenue_per_gpu_hour_at_spot_sample,
+            filler_revenue_per_gpu_hour_at_secure_sample=filler_revenue_per_gpu_hour_at_secure_sample,
             filler_revenue_usd_per_hour=filler_revenue_usd_per_hour,
             tdx_attestation_passed=context.tdx_attestation_passed,
             gpu_attestation_passed=context.gpu_attestation_passed,
@@ -320,6 +387,7 @@ class ResultHandler:
             # and cuts the PodStatesReport chunks.
             pod_states=list(context.state.pod_states) or None,
             host_runtime_fault=context.state.host_runtime_fault,
+            kernel_gpu_uuids_read=context.state.kernel_gpu_uuids,
             sysbox_daemon_down=context.state.sysbox_daemon_down,
             rented_pod_faults=context.state.rented_pod_faults,
             rental_held_failures=list(context.state.rental_held_failures),
@@ -407,8 +475,9 @@ class ResultHandler:
         context: Context,
         success: bool,
         hold_reset: Callable[[dict], bool] | None = None,
-    ) -> None:
-        """Persist verification data to Redis based on validation outcome.
+    ) -> bool:
+        """Persist verification data to Redis based on validation outcome; True when the write kept the old GPU anchor
+        because another node holds a card of the set this cycle claimed (the claim was lost).
 
         Args:
             miner_hotkey: Miner's hotkey
@@ -418,20 +487,39 @@ class ResultHandler:
             success: Whether validation succeeded
             hold_reset: see handle_result
         """
+        # a full set of other cards becomes the anchor only once both identity checks passed it this cycle
+        reanchor = (
+            context.gpu_reanchor
+            and context.gpu_reanchor_identity_cleared
+            and context.gpu_reanchor_hardware_cleared
+        )
+        holders_seen = context.gpu_anchor_holders_seen
+        lost = None
         if success:
             # On success, update verification data if we have GPU info
             gpu_model_count = context.state.gpu_model_count or ""
             gpu_uuids = context.state.gpu_uuids or ""
 
             if gpu_model_count and gpu_uuids:
-                await self.redis_service.set_verified_job_info(
+                # a first anchor and a renewed hold need this cycle's identity pass (holders_seen) and both identity
+                # verdicts positive: a rented cycle ends as a success after a refusal that is not fatal while rented
+                seen = (
+                    holders_seen
+                    if context.gpu_attestation_identity_passed and context.hardware_identity_passed
+                    else None
+                )
+                lost = await self.redis_service.set_verified_job_info(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
                     # a full set of other cards: this cycle's set becomes the anchor
-                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if context.gpu_reanchor else verified_job_info,
+                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor else verified_job_info,
                     success=True,
                     spec=gpu_model_count,
-                    uuids=gpu_uuids,
+                    uuids=gpu_uuids if seen is not None else "",
+                    holders_seen=seen,
+                    attested=context.gpu_attested_identities,
+                    claimed=context.gpu_claimed_identities,
+                    pins=context.gpu_identity_pins if seen is not None else None,
                 )
         else:
             # On failure, either clear or mark as failed
@@ -452,23 +540,33 @@ class ResultHandler:
                     reason=reason,
                     evidence=evidence,
                     unrented_only=context.clear_verified_job_unrented_only,
-                    reanchor_uuids=(context.state.gpu_uuids or '') if context.gpu_reanchor else '',
+                    reanchor_uuids=(context.state.gpu_uuids or '') if reanchor else '',
                     respec=(context.state.gpu_model_count or '') if context.gpu_respec else '',
+                    holders_seen=holders_seen,
+                    attested=context.gpu_attested_identities,
+                    claimed=context.gpu_claimed_identities,
+                    # a re-anchor rechecks the binding pins its identity check read, as a passing write does
+                    pins=context.gpu_identity_pins if reanchor else None,
                 )
                 if hold_reset is not None and hold_reset(reset):
-                    return
-                await self.redis_service.clear_verified_job_info(**reset)
+                    return False
+                lost = await self.redis_service.clear_verified_job_info(**reset)
             else:
                 # a full set of other cards stays anchored when a later check failed, or it re-anchors every cycle
-                reanchor_uuids = (context.state.gpu_uuids or '') if context.gpu_reanchor else ''
-                await self.redis_service.set_verified_job_info(
+                reanchor_uuids = (context.state.gpu_uuids or '') if reanchor else ''
+                lost = await self.redis_service.set_verified_job_info(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
                     # a cleared anchor marks the re-anchor as this pass's own change (kept over a concurrent write)
                     prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor_uuids else verified_job_info,
                     success=False,
                     uuids=reanchor_uuids,
+                    holders_seen=holders_seen,
+                    attested=context.gpu_attested_identities,
+                    claimed=context.gpu_claimed_identities,
+                    pins=context.gpu_identity_pins if reanchor_uuids else None,
                 )
+        return lost is True
 
     @staticmethod
     def _resolve_clear_reason(reason_value: Optional[str]) -> ResetVerifiedJobReason:

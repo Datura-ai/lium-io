@@ -20,6 +20,7 @@ from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UU
 
 from ..availability import ReachSource, ReachTarget
 from ..check_schedule import CheckSchedule, Measurement
+from ..invalidation import CAPABILITY_RULE
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .gpu_model_truth import (
@@ -40,6 +41,7 @@ from .matmul_speed_log import log_matmul_speed
 from .rental_probe import has_standing_failure, revoke_rental_probe_pass_for_card_refusal
 from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
 from .sshd_bootstrap import remove_lium_fillers
+from .task_time import log_allcards_task_time
 
 if TYPE_CHECKING:
     from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
@@ -86,7 +88,7 @@ class CapabilityCheck:
 
     check_id = "gpu.validate.capability"
     fatal = True
-    schedule = CheckSchedule(interval=timedelta(hours=2))
+    schedule = CheckSchedule(interval=timedelta(hours=2), invalidate_rule=CAPABILITY_RULE)
 
     def updates_from_measurement(self, ctx: Context, measurement: CapabilityMeasurement) -> dict[str, Any]:
         if measurement.gpu_metrics is None:
@@ -266,6 +268,8 @@ class CapabilityCheck:
                 allcards_skip = await _allcards_skip_reason(ctx)
         else:
             allcards_skip = await _allcards_skip_reason(ctx)
+            if allcards_skip is None and ((specs.get("gpu") or {}).get("count") or 0) > 1:
+                log_allcards_task_time(ctx, "ssh")
             try:
                 result = await validation_service.validate_gpu_model_and_process_job(
                     ssh_client=ctx.ssh,
@@ -346,7 +350,9 @@ class CapabilityCheck:
                 passed=True,
                 event=event,
                 updates=updates,
-                measurement=CapabilityMeasurement(result.metrics) if all_cards_proven else None,
+                measurement=(
+                    CapabilityMeasurement(result.metrics) if all_cards_proven and not ctx.config.first_pass else None
+                ),
             )
 
         # Build detailed failure information

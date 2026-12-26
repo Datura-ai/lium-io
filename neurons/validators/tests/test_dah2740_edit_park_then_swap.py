@@ -22,6 +22,8 @@ import pytest
 from payload_models.payloads import ContainerCreated, ContainerWarningCode, FailedContainerRequest
 from test_deploy_optimizations import _executor_info, _patch_happy, _payload, _ssh_result
 
+from datura import rental_egress
+
 from core.docker_utils import DockerCommand
 from core.utils import retry_ssh_command
 from services import docker_service
@@ -37,6 +39,7 @@ from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, STOPPED_UNITS_RE
 from services.host_memory_guard import host_memory_guard_script
 from services.hung_gpu_reset import HUNG_GPU_QUERY_COMMAND, HungGpuResult
 from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD
+from services.pod_layer_keep import journal_check_command
 from services.redis_service import GPU_RESET_PENDING_KIND
 from services.rental_docker_sdk import build_gpu_docker_config
 from services.prerun_host_probe import prerun_host_probe_command
@@ -71,6 +74,12 @@ _PARKED_AT = 1700000123
 def _parked_at(monkeypatch):
     # every edit parks under kept_unmounted_<pod id>_<time>: one fixed time names it
     monkeypatch.setattr("services.docker_service.time", SimpleNamespace(time=lambda: _PARKED_AT, monotonic=time.monotonic))
+
+
+@pytest.fixture(autouse=True)
+def _rules_in_place_before_the_park(monkeypatch):
+    # the create's first rules check runs on its own connection before the park; test_rental_egress_guard.py covers it
+    monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
 
 
 def _kept(payload) -> str:
@@ -219,6 +228,8 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
         prerun_host_probe_command(
             docker_image=payload.docker_image, image_label=None, with_power=True, miner_hotkey=payload.miner_hotkey
         ),
+        # it first says whether a kept-layer recreate of the pod was cut off (DAH-8672): none here
+        f"{journal_check_command(payload.pod_id)}; "
         f'/usr/bin/docker ps -a --no-trunc --format "{{{{.Names}}}} {{{{.ID}}}}" --filter name=^{name}$ --filter name=^{name}{EDIT_PARKED_SUFFIX}$ '
         f"--filter name=^kept_unmounted_{payload.pod_id}_",
         # the layer read: renter files under the volume path keep it after the edit
@@ -720,7 +731,8 @@ async def test_a_failed_edit_outliving_its_ssh_key_still_restores_the_pod_under_
     assert isinstance(result, FailedContainerRequest)
     assert key["purged"]
     client.start.assert_awaited_once()  # the original pod was started again
-    assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id)]  # under the pod's host start lock
+    # under the pod's host start lock, a GB10's GPU page pool emptied before the start
+    assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id), docker_service.EMPTY_GPU_PAGE_POOL]
     assert True not in dials  # nothing authenticated after the purge
     assert len(dials) == 2  # the guard's connection and the start lock's, both at the edit's start
     assert all(p.close.called for p in holders if p.stdout.readline.await_count)  # the lock went with its hold
@@ -3309,6 +3321,42 @@ async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on
     svc.clean_existing_containers.assert_not_awaited()
     assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_edit_on_a_host_whose_rules_cannot_be_read_leaves_the_running_pod_untouched(svc, monkeypatch):
+    # review on lio#2759: the executor answered its write, the read did not run; a parked pod is started again only
+    # after a read-back, so the edit is refused before the park
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", _REAL_FIRST_RULES_CHECK)
+
+    class Executor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def advertised(self, executor_info):
+            return SimpleNamespace(capabilities={rental_egress.RENTAL_EGRESS_CAPABILITY})
+
+        async def apply_rental_egress(self, executor_info, miner_hotkey):
+            return True
+
+    @contextlib.asynccontextmanager
+    async def unreadable(*args, **kwargs):
+        raise OSError("connection refused")
+        yield
+
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", Executor)
+    monkeypatch.setattr(docker_service, "_connect_own_ssh", unreadable)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
+
+
+_REAL_FIRST_RULES_CHECK = docker_service.require_rental_egress_rules
 
 
 @pytest.mark.asyncio

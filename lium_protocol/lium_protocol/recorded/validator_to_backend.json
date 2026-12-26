@@ -131,6 +131,29 @@
     },
     {
       "expect": "ExecutorSpecRequest",
+      "note": "the validator's own kernel GPU read travels in its own report field, kernel_gpu_uuids_read, next to the specs",
+      "message": {
+        "message_type": "ExecutorSpecRequest",
+        "miner_hotkey": "miner-hotkey",
+        "miner_coldkey": "miner-coldkey",
+        "validator_hotkey": "validator-hotkey",
+        "executor_uuid": "6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c",
+        "executor_ip": "203.0.113.10",
+        "executor_port": 8001,
+        "specs": {
+          "kernel_gpu_uuids": ["GPU-00000000-0000-0000-0000-00000000000a"]
+        },
+        "score": 0.0,
+        "synthetic_job_score": 0.0,
+        "log_text": "ok",
+        "log_status": "info",
+        "job_batch_id": "2026-09-08T20:30:00+00:00",
+        "collateral_deposited": false,
+        "kernel_gpu_uuids_read": ["GPU-00000000-0000-0000-0000-00000000000a"]
+      }
+    },
+    {
+      "expect": "ExecutorSpecRequest",
       "note": "a rented node whose scrape saw sysbox-fs down: it keeps its last verified sysbox_runtime and passes, with sysbox_daemon_down and no host_runtime_fault",
       "message": {
         "message_type": "ExecutorSpecRequest",
@@ -192,12 +215,14 @@
           {
             "pod_id": "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f",
             "result": "banner",
+            "observed_at": "2026-09-25T10:15:12Z",
             "errno": null,
             "fleet_ok": true
           },
           {
             "pod_id": "9a8b7c6d-5e4f-4302-b1a0-f9e8d7c6b5a4",
             "result": "timeout",
+            "observed_at": "2026-09-25T10:15:15Z",
             "errno": 110,
             "fleet_ok": true
           }
@@ -242,6 +267,7 @@
           {
             "pod_id": "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f",
             "result": "refused",
+            "observed_at": "2026-09-25T10:15:11Z",
             "errno": 111,
             "fleet_ok": false
           }
@@ -459,7 +485,9 @@
         "volume_limit_gb": 400,
         "local_volume_path": "/root",
         "volume_encryption_status": "DISABLED",
-        "container_id": "4f2a9c1e7b3d5a6c8e0f1b2d3c4a5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d"
+        "container_id": "4f2a9c1e7b3d5a6c8e0f1b2d3c4a5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d",
+        "image_layers": 42,
+        "image_size_bytes": 25769803776
       }
     },
     {
@@ -580,6 +608,23 @@
         "error_code": "UnknownError",
         "failure_step": "volume_creation",
         "step_detail": "500 Server Error: Internal Server Error (\"create lium-vol-0b1c2d3e: error while creating volume: no space left on device\")"
+      }
+    },
+    {
+      "expect": "FailedContainerRequest",
+      "note": "the flatten's disk check refused a many-layer image after the pull; image_layers and image_size_bytes are what the sizing read of it",
+      "message": {
+        "message_type": "FailedRequest",
+        "miner_hotkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+        "executor_id": "6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c",
+        "pod_id": "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9",
+        "workload_kind": "CUSTOMER_RENTAL",
+        "error_type": "ContainerCreationFailed",
+        "msg": "not enough free disk on this node to prepare this image beside this pod's disk (12 GB short); use a smaller image or one with fewer layers",
+        "error_code": "UnknownError",
+        "failure_step": "docker_run",
+        "image_layers": 42,
+        "image_size_bytes": 25769803776
       }
     },
     {

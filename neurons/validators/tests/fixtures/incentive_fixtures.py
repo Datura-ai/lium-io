@@ -154,6 +154,7 @@ def validator_with_mocks(incentive_redis_service, mock_subtensor_client, mock_se
     validator.file_encrypt_service = MagicMock()
     validator.file_encrypt_service.prepare_cycle_job_files = MagicMock(return_value={})
     validator.miner_service = MagicMock()
+    validator.snapshot_backup = AsyncMock()
     validator.rollout = WaveRollout(
         ExecutorRolloutTracker(validator.redis_service), validator.miner_service.task_service, validator.default_extra
     )

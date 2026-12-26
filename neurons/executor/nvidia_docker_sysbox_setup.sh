@@ -26,7 +26,7 @@ SYSBOX_VERSION="0.7.2"
 # 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
 # second carries both programs at a number above both (the validator also compares the program itself at equal numbers).
 # 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear.
-LAYER_RESET_VERSION=7
+LAYER_RESET_VERSION=8
 # DAH-7354: lium-sysbox-runc's version, written into it; the validator installs it (--install-runtime-wrapper) where it is
 # missing or older, as SYSBOX_RUNTIME_WRAPPER_INSTALL rolls it out. Bump it whenever install_sysbox_runtime_wrapper's
 # output changes.
@@ -126,6 +126,16 @@ version3_ge() {
         split(a, x, "."); split(b, y, ".")
         for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 }
         exit 0 }'
+}
+
+driver_required_version() {
+    # the validators' rule (core/nvidia_driver.py): the floor of the lowest listed branch at or above the driver's own,
+    # the highest floor above them all, and never below MIN_NVIDIA_DRIVER
+    local major=${1%%.*} floor
+    for floor in $NVIDIA_DRIVER_BRANCH_FLOORS; do
+        [ "${floor%%.*}" -ge "$major" ] && break
+    done
+    if version3_ge "$floor" "$MIN_NVIDIA_DRIVER"; then echo "$floor"; else echo "$MIN_NVIDIA_DRIVER"; fi
 }
 
 kernel_supports_idmapped() {
@@ -294,7 +304,8 @@ fail_no_idmapped() {
 # sysbox. `--check` runs them all plus the checks on what this script installs. Paths under
 # SYSBOX_SETUP_HOST_ROOT so tests can point them at a fixture tree; commands are stubbed on PATH.
 
-MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: an idle node below it earns nothing after the cutoff
+MIN_NVIDIA_DRIVER="580.65.06"   # validators' MIN_NVIDIA_DRIVER_VERSION: a node below this minimum already fails the listing check
+NVIDIA_DRIVER_BRANCH_FLOORS="580.178.04 595.91.07 610.57.04 615.71.09"   # validators' NVIDIA_DRIVER_BRANCH_FLOORS (ascending)
 MIN_DISK_TO_VRAM_RATE="1.5"     # validators' MIN_DISK_TO_VRAM_RATE (rental_price.py): idle pay needs total disk >= 1.5x total VRAM
 MIN_FREE_STORAGE_GB=100         # VerifyX storage challenge: "Insufficient storage: N GB allocated, 100 GB required"
 NODE_IMAGES_GB=40               # what the node's images take once pulled; a 100 GB disk passes the 1.5x rule and still fails VerifyX
@@ -370,7 +381,7 @@ layer_reset_program() {
 #!/usr/bin/python3 -I
 # Lium (nvidia_docker_sysbox_setup.sh): shift back the writable layer a sysbox pod kept after an unclean stop, the way
 # sysbox's own stop does. Runs at boot before Docker; --dry-run only prints. Setuid bits and file capabilities kept.
-import atexit, errno, hashlib, json, os, re, stat, struct, subprocess, sys, time
+import atexit, contextlib, errno, hashlib, itertools, json, os, re, resource, stat, struct, subprocess, sys, time
 
 DRY = "--dry-run" in sys.argv
 ROOT = os.environ.get("LIUM_LAYER_RESET_ROOT", "")
@@ -381,6 +392,7 @@ ADDRESS = os.environ.get("LIUM_CONTAINERD_ADDRESS", "/run/containerd/containerd.
 _socket = None
 # mode and file capabilities of each entry of a batch whose chown clears them, written before its chowns, replayed first
 JOURNAL = ROOT + "/var/lib/lium-sysbox-layer-reset/pending.jsonl"
+SHORT = 4000  # bytes of a path a system call still takes (PATH_MAX is 4096)
 BATCH = 512  # entries per journal write: bounds its size and the fsyncs a layer with many files costs
 ACLS = ("system.posix_acl_access", "system.posix_acl_default")
 # set on tmpfs each time Docker starts (unit drop-in): a reset belongs only before Docker's first start of a boot
@@ -468,6 +480,21 @@ def pod_base(i, ids):
     return start + (i - start) // RANGE * RANGE if start <= i < start + count else None
 
 
+@contextlib.contextmanager
+def reach(path):
+    # a renter's path can pass PATH_MAX on the host: its folders are then opened piece by piece, the rest goes by /proc
+    fds = []
+    try:
+        while len(os.fsencode(path)) > SHORT:
+            cut = path.rindex("/", 0, SHORT // 4)  # a character is at most 4 bytes
+            fds.append(os.open(path[:cut], os.O_PATH | os.O_DIRECTORY))
+            path = f"/proc/self/fd/{fds[-1]}{path[cut:]}"
+        yield path
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
 def xattr(path, name):
     # None only when the attribute is absent or the filesystem has none; any other read error must stop the reset
     # before a chown drops what could not be read
@@ -550,36 +577,32 @@ def shift_batch(paths, base):
     n = 0
     todo = []
     for path in paths:
-        try:
-            st = os.lstat(path)
+        with reach(path) as p:
+            st = os.lstat(p)
             link = stat.S_ISLNK(st.st_mode)
-            changed = 0 if link else shift_acls(path, base)
-        except OSError as e:
-            # a renter's path past PATH_MAX on the host (ENAMETOOLONG) stays as it is in that pod and must not fail
-            # the reset for every pod; any other error fails the unit, so the next boot retries the layer
-            if e.errno != errno.ENAMETOOLONG:
-                raise
-            print(f"skipped ...{path[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
-            continue
-        uid, gid = back(st.st_uid, base[0]), back(st.st_gid, base[1])
-        if (uid, gid) != (st.st_uid, st.st_gid):
-            changed = 1
-            if not DRY:
-                caps = None if link else xattr(path, "security.capability")
-                todo.append((path, uid, gid, link, stat.S_IMODE(st.st_mode), caps))
+            changed = 0 if link else shift_acls(p, base)
+            uid, gid = back(st.st_uid, base[0]), back(st.st_gid, base[1])
+            if (uid, gid) != (st.st_uid, st.st_gid):
+                changed = 1
+                if not DRY:
+                    caps = None if link else xattr(p, "security.capability")
+                    todo.append((path, uid, gid, link, stat.S_IMODE(st.st_mode), caps))
         n += changed
     # journaled resolved (Docker is down now), so replay's check holds for a data root behind a link and for layers
     # outside it (containerd's image store)
     entries = [{"p": os.path.realpath(p), "m": m, "c": c.hex() if c else None}
                for p, _, _, link, m, c in todo if not link and (c or m & (stat.S_ISUID | stat.S_ISGID))]
+    # shortcut: restore() cannot check a longer path for links, so a power cut in this batch loses that file's setuid bit
+    entries = [e for e in entries if len(os.fsencode(e["p"])) <= SHORT]
     if entries:
         journal(entries)
     for path, uid, gid, link, mode, caps in todo:
-        os.lchown(path, uid, gid)
-        if not link:
-            os.chmod(path, mode)  # chown clears setuid/setgid
-            if caps:
-                os.setxattr(path, "security.capability", caps, follow_symlinks=False)
+        with reach(path) as p:
+            os.lchown(p, uid, gid)
+            if not link:
+                os.chmod(p, mode)  # chown clears setuid/setgid
+                if caps:
+                    os.setxattr(p, "security.capability", caps, follow_symlinks=False)
     if entries:
         os.sync()  # the batch's restored metadata is on disk before its journal goes
         os.remove(JOURNAL)
@@ -616,40 +639,32 @@ def save_point(cursor, key, n, last):
     os.replace(tmp, cursor)
 
 
-def unreadable(e):
-    if e.errno != errno.ENAMETOOLONG:
-        raise e
-    print(f"skipped ...{(e.filename or '')[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
-
-
 def walk(top):
     # every entry under top, a directory before its contents. One open directory per level, read entry by entry:
     # memory stays at the depth, however many entries a directory holds, and no recursion (os.walk before Python 3.12
     # recursed once per level). Unchanged directories list in the same order, which resume_point relies on
     dirs = []
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # the usual 1024 ends a tree deeper than that
 
     def enter(path):
-        try:
-            dirs.append(os.scandir(path))
-        except OSError as e:
-            unreadable(e)
+        with reach(path) as p:
+            dirs.append((path, os.scandir(p)))
 
     enter(top)
     try:
         while dirs:
-            try:
-                entry = next(dirs[-1], None)
-            except OSError as e:
-                unreadable(e)
-                entry = None
+            path, it = dirs[-1]
+            entry = next(it, None)
             if entry is None:
-                dirs.pop().close()
+                dirs.pop()[1].close()
                 continue
-            yield entry.path
+            path += "/" + entry.name
+            yield path
             if entry.is_dir(follow_symlinks=False):
-                enter(entry.path)
+                enter(path)
     finally:
-        for it in dirs:
+        for _, it in dirs:
             it.close()
 
 
@@ -906,6 +921,37 @@ def bundle_mode(bundle):
     return SHIFTED_BACK
 
 
+def layer_mode(upper):
+    # DAH-8672: --layer DIR is one stopped, unmounted layer while Docker runs; the validator runs it before it gives the
+    # layer to another container. Every entry is looked at: Sysbox changes the top first, so a clean top proves nothing.
+    global JOURNAL
+    if os.path.exists(JOURNAL):
+        print("refused: the whole-host repair is unfinished")
+        return 1
+    JOURNAL = ROOT + "/var/lib/lium-sysbox-layer-reset/pending-" + hashlib.sha256(upper.encode()).hexdigest()[:16] + ".jsonl"
+    replay_journal()  # finishes a repair that was cut off at this path
+    uids, gids = subid("/etc/subuid"), subid("/etc/subgid")
+    if not uids or not gids:
+        return CLEAN  # no sysbox range: no layer can be in one
+    slices = set()
+    for path in itertools.chain([ROOT + upper], walk(ROOT + upper)):
+        with reach(path) as p:
+            owner = os.lstat(p)
+        for base, first in ((pod_base(owner.st_uid, uids), uids[0]), (pod_base(owner.st_gid, gids), gids[0])):
+            if base is not None:
+                slices.add(base - first)
+    if not slices:
+        return CLEAN
+    if len(slices) > 1:
+        print(f"refused: owners from several slices {sorted(slices)}")
+        return 1
+    offset = slices.pop()
+    shift_layer(ROOT + upper, (uids[0] + offset, gids[0] + offset))
+    return SHIFTED_BACK
+
+
+if "--layer" in sys.argv:
+    sys.exit(layer_mode(sys.argv[sys.argv.index("--layer") + 1]))
 if "--bundle" in sys.argv:
     try:
         sys.exit(bundle_mode(sys.argv[sys.argv.index("--bundle") + 1]))
@@ -1510,11 +1556,29 @@ nvidia_driver_package() {
     fi
 }
 
+driver_fix_lines() {
+    # $1 the validators' minimum. A newer driver of another branch can still be below its own branch's floor, so the fix
+    # names the minimum's branch, and offers apt's package only when the version apt would install reaches the minimum.
+    local required=$1 branch=${1%%.*} pkg candidate
+    pkg=$(nvidia_driver_package)
+    pkg=${pkg/580/$branch}
+    # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
+    # empty string, not a failure that set -e would turn into an exit before the fix lines print.
+    candidate=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null \
+        | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }')
+    if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
+        echo "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; apt installs $candidate"
+    else
+        echo "Install NVIDIA's $branch-branch driver $required or later from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+    fi
+    echo "After the reboot: $(self_cmd --check)"
+}
+
 check_nvidia_driver() {
-    local driver
+    local driver required fix
     if ! command -v nvidia-smi &>/dev/null; then
-        pf_fix "nvidia-smi not found — no NVIDIA driver installed." \
-            "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # Ubuntu; or your vendor's driver package"
+        mapfile -t fix < <(driver_fix_lines "$(driver_required_version 0)")
+        pf_fix "nvidia-smi not found — no NVIDIA driver installed." "${fix[@]}"
         return 1
     fi
     # nvidia-smi prints its errors on stdout ("Failed to initialize NVML: Driver/library version mismatch"), so only a
@@ -1525,12 +1589,14 @@ check_nvidia_driver() {
             "sudo reboot   # then check 'nvidia-smi'; if it still fails: sudo dkms autoinstall && sudo reboot"
         return 1
     fi
-    if version3_ge "$driver" "$MIN_NVIDIA_DRIVER"; then
+    required=$(driver_required_version "$driver")
+    if version3_ge "$driver" "$required"; then
         pf_pass "NVIDIA driver $driver ($(nvidia-smi --list-gpus 2>/dev/null | grep -c '^GPU') GPU(s))."
         return 0
     fi
-    pf_fix "NVIDIA driver $driver is below $MIN_NVIDIA_DRIVER, the validators' minimum — an idle node below it earns nothing." \
-        "sudo apt-get install -y $(nvidia_driver_package) && sudo reboot   # stop rentals first"
+    mapfile -t fix < <(driver_fix_lines "$required")
+    pf_fix "NVIDIA driver $driver is below $required, the validators' minimum for its branch — an idle node below it is held and earns nothing." \
+        "${fix[@]}"
 }
 
 check_nvidia_toolkit() {
@@ -1929,7 +1995,8 @@ vloopback_storage_opt_unsupported() {
 VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so rentals run without a disk limit and never use the plugin."
 # a renter filling an uncapped disk fills the Docker data-root and takes the host down; validators score such a node 0
 STORAGE_LIMIT_MISSING="Docker here cannot limit a container's disk (needs overlay2 on xfs mounted with pquota, not the containerd image store; a size=1g container must see a root of about 1 GiB in df -kP /); one renter can fill it and take the node down."
-STORAGE_LIMIT_FIX="sudo lium gpu-splitting setup --device <spare disk>   # guide: https://docs.lium.io/providers/nodes/docker-storage"
+# the portal install puts lium in ~/.local/bin, which sudo does not search
+STORAGE_LIMIT_FIX='sudo "$HOME/.local/bin/lium" gpu-splitting setup --device <spare disk>   # guide: https://docs.lium.io/providers/nodes/docker-storage'
 
 check_vloopback() {
     # --check: report the plugin, change nothing but the test volume the mount test creates and removes
@@ -2348,7 +2415,12 @@ step 3 7 "Installing packages"
 ensure_nvidia_container_toolkit_repo || exit 1
 apt_install update -qq || exit 1
 # fuse3 before the .deb: its postinst starts sysbox-fs, which needs fusermount3 (see check_fuse3)
-apt_install install -y -qq nvidia-container-toolkit jq fuse3 || exit 1
+if ! apt_install install -y -qq nvidia-container-toolkit jq fuse3; then
+    # the docs tell providers to hold nvidia-*, and apt refuses to upgrade a held package
+    apt_install install -y -qq --no-upgrade nvidia-container-toolkit jq fuse3 || exit 1
+    LAST_FAIL=""
+    warn "Kept the installed versions of these packages."
+fi
 ok "nvidia-container-toolkit, jq, fuse3"
 allow_sysboxfs_in_fusermount3_apparmor || exit 1
 

@@ -34,7 +34,13 @@ from services.node_host import (
 )
 from services.redis_service import RedisService
 from services.efa_link_probe import measure_and_attach as measure_and_attach_efa
-from services.roce_link_probe import CYCLE_JOB_WAIT_SECONDS, PROBE_TAIL_MARGIN_SECONDS, measure_and_attach
+from services.overlay_path_probe import probe_and_log as probe_and_log_overlay_path
+from services.roce_link_probe import (
+    CYCLE_JOB_WAIT_SECONDS,
+    PROBE_TAIL_MARGIN_SECONDS,
+    gather_with_early_sweep,
+    measure_and_attach,
+)
 from services.ssh_service import SSHService
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.task.checks.rental_probe import wait_for_teardowns_after_verdict
@@ -623,8 +629,11 @@ class MinerService:
                 )
                 # DAH-3019: one start report for the whole miner, as its executors are launched.
                 self.task_service.report_verification_started(payload, executors)
-                def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
-                    return asyncio.wait_for(
+                async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
+                    # each node check's own start dates its published result; the filler re-check inside the run keeps
+                    # the answer time, the newest moment the node's address is known
+                    check_started_at = datetime.now(UTC)
+                    result = await asyncio.wait_for(
                         self.task_service.create_task(
                             miner_info=payload,
                             executor_info=executor_info,
@@ -644,10 +653,18 @@ class MinerService:
                         ),
                         timeout=timeout,
                     )
+                    if isinstance(result, JobResult):
+                        result.check_started_at = check_started_at
+                    return result
 
+                decrypted_key = self.ssh_service.decrypt_payload(
+                    my_key.ss58_address, private_key.decode("utf-8")
+                )
                 try:
                     tasks = [asyncio.create_task(run(executor_info)) for executor_info in executors]
-                    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+                    raw_results = await gather_with_early_sweep(
+                        tasks, decrypted_key, default_extra, job_started_at
+                    )
                     # the wave holds its claim (the express lane cannot run these nodes meanwhile); an express
                     # run (a provider's recheck) waits in place too, so its one result is the moved pod's
                     await self._rerun_pods_left_on_old_gpus(
@@ -667,13 +684,14 @@ class MinerService:
 
                 # DAH-2667: while the miner's key is still installed and its idle hosts are free,
                 # measure every RoCE pair. Best effort — an unmeasured pair is simply not sold as a
-                # cluster.
-                decrypted_key = self.ssh_service.decrypt_payload(
-                    my_key.ss58_address, private_key.decode("utf-8")
-                )
+                # cluster. DAH-8456: only the pairs the early sweep did not answer are left here.
                 await measure_and_attach(results, decrypted_key, default_extra, job_started_at)
                 # DAH-5932: EFA pairs the same way, in whatever budget the RoCE sweep left.
                 await measure_and_attach_efa(results, decrypted_key, default_extra, job_started_at)
+                # DAH-8578: a pair whose pods cannot reach each other loses its measured link.
+                await probe_and_log_overlay_path(
+                    results, decrypted_key, default_extra, job_started_at, self.redis_service, payload.miner_hotkey
+                )
 
                 job_log.info("Finished running tasks for executors", executors=len(results))
 

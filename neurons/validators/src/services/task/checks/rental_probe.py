@@ -41,7 +41,7 @@ from services.redis_service import (
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
 from ...node_host import node_ssh_connect, open_public_connection
-from ..availability import failed_check_event
+from ..availability import APPLIES_WHEN_FREE, availability_errors, failed_check_event
 from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, NO_TASK_TIME_REASONS, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
 from ..messages import render_message
@@ -843,6 +843,33 @@ async def _driver_hold(ctx: Context) -> str | None:
     return None if created else minimum
 
 
+def with_the_hold_when_free(ctx: Context, checks: list, errors: list[dict] | None) -> list[dict] | None:
+    """The list a run sends, plus the driver hold a node below the minimum takes once free, marked APPLIES_WHEN_FREE
+    (DAH-8541), when the run did not hold it: a rented node is never held by the probe (its rental would score zero).
+    The entry
+    rides only on a list the run sends: None (an early stop) keeps the stored list, which holds the entry from the
+    last run that sent one, and every hold only a later check re-reads."""
+    if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
+        return errors
+    driver = _node_driver(ctx)
+    if not branch_floor_hold_started() or not (minimum := driver_below_minimum(driver)):
+        return errors
+    # not the cycle-start snapshot: a node found idle on the fresh re-read already carries the hold itself, and one
+    # rented since the snapshot carries none, so whatever lacks it takes the marked entry
+    held = Msg.DRIVER_BELOW_MINIMUM.reason
+    if any((error.get("what_we_saw") or {}).get("failed_reason") == held for error in errors):
+        return errors
+    event = _driver_below_minimum_event(ctx, driver, minimum)
+    hold = availability_errors([failed_check_event(False, [event])])[0].model_dump(mode="json")
+    # the probe event a free node gets is never sent for a rented one: the entry carries its version and fix
+    hold["what_we_saw"] |= {"driver": driver, "required": minimum}
+    hold["remediation"] = (
+        f"Wait until every rental on the node ends: the reboot a driver upgrade needs stops every pod on the host. "
+        f"{event.remediation}"
+    )
+    return [*errors, {**hold, APPLIES_WHEN_FREE: True}]
+
+
 def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
     """The hold of a free node whose NVIDIA driver is below the minimum; the remediation names the version needed."""
     return render_message(
@@ -1070,17 +1097,17 @@ def _seconds_beyond(ctx: Context, check) -> float:
         MATRIX_VERIFY_TIMEOUT_SECONDS,
     )
 
-    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS, VerifyXCheck  # these import this module
+    from .verifyx import MIN_RUN_SECONDS, SCORING_MARGIN_SECONDS, VerifyXCheck  # these import this module
 
     if isinstance(check, VerifyXCheck):
-        needed = MIN_COLD_RETRY_SECONDS
+        needed = MIN_RUN_SECONDS
     else:
         cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
         waves = -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
         all_cards = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS * waves + MATMUL_KILL_TIMEOUT_SECONDS
         # CapabilityCheck then runs the single-card matmul too, killed when it times out
         needed = all_cards + MATRIX_VERIFY_TIMEOUT_SECONDS + MATMUL_KILL_TIMEOUT_SECONDS
-    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - needed
+    return task_seconds_left(ctx) - SCORING_MARGIN_SECONDS - needed
 
 
 async def _probe_container_removed(ctx: Context, first) -> bool:

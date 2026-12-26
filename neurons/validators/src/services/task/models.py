@@ -116,6 +116,9 @@ class IncentiveFields(BaseModel):
 
 class JobResult(IncentiveFields):
     spec: dict | None = None
+    # the GPU anchor refused the scraped set: specs are published as None (the backend keeps the stored node and its
+    # rentals, and no GPU sync runs on the refused set); `spec` stays the scrape for scoring and the checks that read it
+    specs_withheld: bool = False
     executor_info: ExecutorSSHInfo
     score: float
     job_score: float
@@ -127,8 +130,8 @@ class JobResult(IncentiveFields):
     # One timestamp shared by every executor finalized in this validator cycle.
     # It is assigned after final weights are calculated and is the accounting/day key.
     scored_at: datetime | None = None
-    # Set by the express lane: when its run outside the cycle started (the backend reads it, not job_batch_id,
-    # against a maintenance window's end).
+    # When this node check started, set by the run every check goes through (wave, rerun, express lane): the backend
+    # dates the check's look by it, not by job_batch_id.
     check_started_at: datetime | None = None
     gpu_model: str | None = None
     gpu_count: int = 0
@@ -175,6 +178,8 @@ class JobResult(IncentiveFields):
     filler_revenue_per_gpu_hour: float | None = None
     # the same average at the Spot sample size, read for an is_flex node only: the spot half of its pay
     filler_revenue_per_gpu_hour_at_spot_sample: float | None = None
+    # the same average at the Secure sample size, read for an is_spot node only: the floor part of its ceiling
+    filler_revenue_per_gpu_hour_at_secure_sample: float | None = None
     # DAH-5128: what Lium's fillers earn per hour in total on the node's GPU model; the most all its
     # idle spot nodes are paid together. None = no usable sample
     filler_revenue_usd_per_hour: float | None = None
@@ -194,6 +199,8 @@ class JobResult(IncentiveFields):
     pod_ssh: list[PodSshObservation] | None = None
     # DAH-5651: ContextState.host_runtime_fault, this cycle's DinD test container on the host never answered
     host_runtime_fault: bool = False
+    # ContextState.kernel_gpu_uuids: this cycle's own kernel GPU read, None when none was made or it failed
+    kernel_gpu_uuids_read: list[str] | None = None
     # ContextState.sysbox_daemon_down: a rented node whose scrape saw sysbox-fs or sysbox-mgr down
     sysbox_daemon_down: bool = False
     # ContextState.rented_pod_faults: {pod_id: [host-side fault codes]} for the rented pods this cycle judged
@@ -205,6 +212,9 @@ class JobResult(IncentiveFields):
     # True only when this cycle opened the shell with known_hosts pinned to executor_info.ssh_host_key,
     # so the node proved it holds that key. Results for nodes the cycle never reached stay False.
     ssh_host_key_verified: bool = False
+    # False also for a run that ended before the account check; node_account_mismatched is the proven refusal
+    node_account_passed: bool = Field(default=False, exclude=True)
+    node_account_mismatched: bool = Field(default=False, exclude=True)
 
     inspector_outcome: str = "SKIPPED"
 

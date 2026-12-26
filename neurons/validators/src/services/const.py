@@ -134,7 +134,7 @@ JOB_TAKEN_TIME_WEIGHT = 0.9
 UPLOAD_SPEED_WEIGHT = 0.05
 DOWNLOAD_SPEED_WEIGHT = 0.05
 
-MAX_GPU_COUNT = 14
+MAX_GPU_COUNT = 16
 
 GPU_UTILIZATION_LIMIT = 5  # percent
 GPU_MEMORY_UTILIZATION_LIMIT = 5  # percent
@@ -157,6 +157,9 @@ GPU_WEDGE_SWEEP_SETTLE_SECONDS = 5  # let GPU state settle after a container is 
 # DAH-3698: the listing, rent and idle-pay port floor (PortCountCheck, the split-remainder idle pay). Kept at 3
 # until the platform's one-port-per-split rent path (lium-platform DAH-3698) is live, then dropped to 1.
 MIN_PORT_COUNT = 3
+
+# DAH-7683: the first Linux kernel (major, minor) on which a write limit keeps Docker responsive during large writes.
+MIN_IDLE_PAY_KERNEL: tuple[int, int] = (6, 16)
 # DAH-3698: a pod needs only its SSH port (plus one for Jupyter); generate_portMappings creates it from that many.
 MIN_POD_PORT_COUNT = 1
 # the most port mappings a create may ask for besides SSH and Jupyter; more is refused, not cut
@@ -185,6 +188,8 @@ BATCH_HEALTH_CHECK_TIMEOUT = 10  # seconds to wait for batch verifier to become 
 # Rental Price Incentive Constants
 TEMPO = 360  # blocks per epoch (from subtensor)
 SECONDS_PER_BLOCK = 12  # seconds per block
+# the most cycles a rollout may withhold an executor's verdict (why 2: services/executor_rollout.py)
+MAX_ROLLOUT_GRACE_CYCLES = 2
 
 DOCKER_DIND_IMAGE = "daturaai/dind:0.0.3"
 # DAH-5863: 0.0.3 is amd64 only. 0.0.4 holds the same amd64 image plus an arm64 one; only an aarch64 host takes it,

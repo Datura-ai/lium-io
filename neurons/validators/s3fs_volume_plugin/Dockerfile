@@ -15,10 +15,12 @@ COPY go.mod go.sum ./
 RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /s3fs-volume-plugin ./s3fs-volume-plugin
 
 FROM ubuntu:26.04
+# cryptsetup-bin: services/s3fs_cache_disk.py runs it from this image on a node that has none (DAH-8752)
 RUN apt-get update \
- && apt-get install -y --no-install-recommends s3fs rsyslog tini ca-certificates \
+ && apt-get install -y --no-install-recommends s3fs rsyslog tini ca-certificates cryptsetup-bin \
  && mkdir -p /var/lib/rsyslog /var/lib/docker-volumes \
  && rm -rf /var/lib/apt/lists/*
 COPY rsyslog.conf /etc/rsyslog.conf
 COPY fuse.conf /etc/fuse.conf
 COPY --from=driver /s3fs-volume-plugin /
+COPY s3fs /usr/local/bin/s3fs

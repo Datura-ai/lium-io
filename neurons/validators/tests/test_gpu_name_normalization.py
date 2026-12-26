@@ -48,8 +48,13 @@ def test_every_tesla_board_name_is_its_rate_key(raw, canonical):
     assert normalize_gpu_model(raw) == canonical
 
 
-@pytest.mark.parametrize("raw", ["Tesla K80", "Tesla P4", "Tesla P100-PCIE-16GB-extra"])
-def test_a_tesla_with_no_rate_key_passes_through(raw):
+@pytest.mark.parametrize("raw", ["Quadro P4000", "Quadro RTX 5000", "Quadro RTX 6000", "Quadro RTX 8000"])
+def test_a_quadro_named_without_the_nvidia_prefix_is_its_rate_key(raw):
+    assert normalize_gpu_model(raw) == f"NVIDIA {raw}"
+
+
+@pytest.mark.parametrize("raw", ["Quadro P2000", "Tesla K80", "Tesla P4", "Tesla P100-PCIE-16GB-extra"])
+def test_a_card_with_no_rate_key_passes_through(raw):
     assert normalize_gpu_model(raw) == raw
 
 

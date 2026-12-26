@@ -14,6 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+from services.task.messages import GpuAttestationIdentityMessages
 from services.task.models import AVAILABILITY_CATEGORY, JobResult, ValidationEvent, build_msg
 
 
@@ -117,6 +118,11 @@ NODE_GPU_FAULT_CODES = frozenset(
         AvailabilityErrorCode.VERIFICATION_FAILED,
     }
 )
+
+
+# DAH-8541: the driver hold of a rented node below the floor. The backend refuses new rentals on it at once and leaves
+# the running ones, their score and the node's heartbeat alone.
+APPLIES_WHEN_FREE = "applies_when_free"
 
 
 def _is_the_nodes_own_fault(error: dict[str, Any]) -> bool:
@@ -326,7 +332,10 @@ def build_executor_unreachable_by_miner_event(
                 "that `timedatectl status` shows the clock synchronized."
             )
         else:
-            remediation = "Check the executor's log for why it refused the /upload_ssh_key request."
+            remediation = (
+                f"The executor answered: {refusal}. Its log has the cause: run "
+                "`docker logs --tail 200 executor-executor-1` on the machine and look for /upload_ssh_key."
+            )
         return build_availability_event(
             code=AvailabilityErrorCode.EXECUTOR_UNREACHABLE_BY_MINER,
             reach_source=ReachSource.MINER,
@@ -343,8 +352,11 @@ def build_executor_unreachable_by_miner_event(
         event_text="Miner could not reach this node to install the validator's key",
         impact="Score 0 for this cycle; the node is hidden from the market until a cycle reaches it.",
         remediation=(
-            "Check that the executor is running and that its API port accepts the miner's "
-            "/upload_ssh_key request."
+            "Nothing answered at the IP and port registered for this node. On the machine, `docker ps` must show the "
+            "executor container up and publishing the registered port (`EXTERNAL_PORT` in `.env`). Then run "
+            "`curl -i http://<registered IP>:<registered port>/` from another machine: any HTTP answer, even an "
+            "error, means the port is open; no answer means the IP is wrong, or a firewall or a missing router port "
+            "forward blocks it."
         ),
         what_we_saw={"executor_uuid": executor_uuid, "miner_hotkey": miner_hotkey},
     )
@@ -397,6 +409,12 @@ def _checked_and_unreachable(
     return checked_results, unreachable_results
 
 
+def _has_a_finding(errors: list[dict] | None) -> bool:
+    """An entry the node takes only once free is no finding of this cycle: a list of only those must never replace the
+    stored list (DAH-8541)."""
+    return any(error.get(APPLIES_WHEN_FREE) is not True for error in errors or [])
+
+
 def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) -> int:
     """Report nothing about reachability when the cycle looks like our own outage.
 
@@ -413,7 +431,7 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
         own_fault_entries = [
             error for error in result.availability_errors or [] if _is_the_nodes_own_fault(error)
         ]
-        result.availability_errors = own_fault_entries or None
+        result.availability_errors = own_fault_entries if _has_a_finding(own_fault_entries) else None
     return len(checked_results)
 
 
@@ -457,7 +475,7 @@ class RunningOutageTally:
         return [
             result
             for result in checked
-            if result.availability_errors
+            if _has_a_finding(result.availability_errors)
             and not result.is_successful
             and not result.is_rented
             and str(result.executor_info.uuid).lower() not in self.rented_executor_ids
@@ -494,6 +512,7 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
         "LOGIN_USER_NOT_ROOT",
         "NVLINK_FAULT",
         "NVIDIA_DRIVER_BELOW_MINIMUM",
+        "RECLAIMABLE_SECURE_REJECTED",
         "RENTAL_PROBE_NOT_YET_PROVEN",
     }
 )
@@ -505,9 +524,11 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
 # (DAH-7044: an unreadable rental-probe record, or a probe the validator cannot run for a reason on its own side,
 # neither lists an unproven node nor hides a proven one)
 # (GPU_FOREIGN_PROCESS: the GPU usage check is fatal and runs before the later checks re-read the stored holds)
+# (GPU_LOST_CARDS_WITHHELD: a pod's new cards withheld stops the run where an unread pod does)
 REASONS_THAT_KEEP_STORED = frozenset(
     {
         "GPU_FOREIGN_PROCESS",
+        "GPU_LOST_CARDS_WITHHELD",
         "GPU_LOST_POD_UNREAD",
         "NVML_DIGEST_UNREAD",
         "RENTAL_PROBE_PROOF_UNREADABLE",
@@ -519,11 +540,40 @@ REASONS_THAT_KEEP_STORED = frozenset(
 def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
     REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored."""
+    # Until the backend merges re-anchor refusals, any list would replace restrictions we never rechecked.
+    if not ok and events and events[-1].reason_code == GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason:
+        return None
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
         return errors or None
     return errors
+
+
+def is_partial_report(result: JobResult) -> bool:
+    """The backend's test for a report whose list replaces only the reason codes it carries (its
+    is_partial_availability_report): a run ended by a reason in REASONS_THAT_KEEP_STORED, or an unscored run whose
+    own session closed in the port check."""
+    event = result.validation_event
+    if event is None:
+        return False
+    return event.reason_code in REASONS_THAT_KEEP_STORED or (
+        result.scored_at is None
+        and event.check_id == "executor.validate.port_connectivity"
+        and event.reason_code == "EXECUTOR_TRANSPORT_UNREACHABLE"
+    )
+
+
+def list_after_report(sent: list[dict], before: list[dict] | None, partial: bool) -> list[dict] | None:
+    """The node's list on the backend after this report, which is what the outage restore puts back. A partial
+    report keeps the last list's entries for every reason code it does not carry; with no last list known, the
+    backend's list is unknown (None)."""
+    if not partial:
+        return list(sent)
+    if before is None:
+        return None
+    codes = {error.get("reason_code") for error in sent}
+    return list(sent) + [error for error in before if error.get("reason_code") not in codes]
 
 
 def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEvent | None:
@@ -543,7 +593,6 @@ def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEve
         reach_target=ReachTarget.NODE,
         event_text="The node failed a verification check",
         impact="Hidden and takes no new rentals until a check passes; a rental already on it is not touched",
-        remediation="See the failed check's message for the cause. The node is listed again on the first check "
-        "that passes.",
+        remediation=f"{last_event.remediation} The node is listed again on the first check that passes.".lstrip(),
         what_we_saw={"failed_check": last_event.check_id, "failed_reason": last_event.reason_code},
     )

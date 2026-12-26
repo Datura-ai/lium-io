@@ -123,6 +123,7 @@ Optional, commented out in the template (`src/core/config.py` has the defaults):
 - **LIUM_POOL_HOTKEY**: the Lium pool hotkey, also accepted for validator SSH keys and `/verify` intents because a provider on Lium-held (USDT) payouts is served under it (default: the Lium pool hotkey; empty accepts only `MINER_HOTKEY_SS58_ADDRESS`). Written at start to `/etc/liumd/pool_hotkey` for liumd. A TEE (dstack) node cannot set it and always uses the default
 - **NODE_HEARTBEAT_ENABLED**: send a signed heartbeat to `{COMPUTE_REST_API_URL}/v1/node-heartbeat` every interval, signed with this host's SSH ed25519 host key, so the backend sees uptime between validator checks (default `false`; a failed send is logged and retried, and repeated 401/404 answers back off up to one hour). A new container makes a new host key at start, so the backend refuses its heartbeats until the next validator check has connected to the node and passed on the new key
 - **NODE_HEARTBEAT_INTERVAL_SECONDS**: seconds between heartbeats (default `60`; a value below `10` is used as `10` with a warning)
+- **TELEMETRY_REPORTS_ENABLED**: send CPU, memory, disk, network and GPU readings of this host every 30 seconds to `/v1/liumd-reports` on the host of `COMPUTE_REST_API_URL`, signed with this host's SSH ed25519 host key (default `true`). They also hold the name, state, start or stop time and exit code of `pod_*` and `filler_*` containers, but no other container, process or file names. After a network error or a temporary refusal (408, 429, 5xx) the same report is sent again every 5 seconds for up to 25 seconds, and repeated 401/404 answers back off up to two minutes. A TEE (dstack) node cannot set it and always uses the default
 
 
 * Run project
@@ -218,7 +219,7 @@ sudo systemctl restart docker
 
 A rental with a disk limit gets its volume from the `vloopback` Docker volume plugin ([`ashald/docker-volume-loopback`](https://github.com/ashald/docker-volume-loopback)), mounted into the pod's Sysbox container. Once Sysbox runs a GPU container, `nvidia_docker_sysbox_setup.sh` does this itself, and re-running it on a working host changes nothing.
 
-If Docker cannot limit a container's disk (it needs overlay2 on xfs mounted with pquota, not the containerd image store), one renter can fill the disk and take the node down. The installer and `--check` then skip all three steps below, count it as a `FIX` and point to `sudo lium gpu-splitting setup --device <spare disk>` ([Docker Storage Setup](https://docs.lium.io/providers/nodes/docker-storage)).
+If Docker cannot limit a container's disk (it needs overlay2 on xfs mounted with pquota, not the containerd image store), one renter can fill the disk and take the node down. The installer and `--check` then skip all three steps below, count it as a `FIX` and point to `sudo "$HOME/.local/bin/lium" gpu-splitting setup --device <spare disk>` ([Docker Storage Setup](https://docs.lium.io/providers/nodes/docker-storage)).
 
 Otherwise the installer:
 

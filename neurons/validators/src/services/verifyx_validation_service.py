@@ -319,7 +319,7 @@ class VerifyXValidationService:
             "storage_throughput_test_gb": settings.verifyx.STORAGE_THROUGHPUT_TEST_GB,
             "network_timeout_seconds": settings.verifyx.NETWORK_TIMEOUT_SECONDS,
             # every run, not only the first pass: without the floor each speed-test direction waits the whole
-            # timeout and one slow leg stretches the test far past it (package tries keep the full timeout)
+            # timeout and one slow leg stretches the test far past it (all package tries share one full timeout)
             "network_floor_mbps": min(
                 settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
             ),
@@ -558,7 +558,7 @@ class VerifyXValidationService:
                 # (review r4656251199)
                 cut = remaining if remaining < VERIFYX_COMMAND_TIMEOUT_SECONDS + VERIFYX_KILL_TIMEOUT_SECONDS else None
             command = self._verifyx_command(
-                executor_info, challenge, lib_name, run_dir, deadline_monotonic is not None, seconds
+                executor_info, challenge, lib_name, run_dir, seconds
             )
 
             logger.info(_m("VerifyX Python Script Command", extra=get_extra_info(challenge.log_extra)))
@@ -712,7 +712,6 @@ class VerifyXValidationService:
         challenge: "VerifyXChallenge",
         lib_name: str,
         run_dir: str | None = None,
-        python_watchdog: bool = False,
         seconds: int = VERIFYX_COMMAND_TIMEOUT_SECONDS,
     ) -> str:
         # the script and interpreter are the validator's (services.executor_payload), not the executor's reported paths
@@ -729,24 +728,17 @@ class VerifyXValidationService:
         d = shlex.quote(run_dir)
         # inside the run's dir, so the removal below and kill_remote_verifyx's take the script with it
         install = executor_payload.install("verifyx", executor_payload.VERIFYX, parent=".")
-        if python_watchdog:
-            # DAH-5933 review F-29/F-32: the bounded first sample runs under the executor's own Python watchdog, the
-            # backstop that stops it after the validator's own cut if that cut's kill never landed. Its marker,
-            # written right before its kill, is a diagnostic in the stderr tail only: nothing decides on it.
-            # the watchdog runs under the validator's interpreter, never the executor's reported python_path (DAH-6681).
-            # -I: a `-c` program puts its working dir first on sys.path, so a look-alike stdlib module there would run
-            start = (
-                f"mkdir {d} && cd {d} || exit 1; "
-                f"{install}; "
-                f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -c {shlex.quote(_PYTHON_WATCHDOG)} "
-                f"{int(seconds)} {command} & "
-            )
-        else:
-            # a host whose `timeout` lacks -k (busybox) skips the retry, so the first sample stands
-            start = (
-                f"timeout -k 1 1 true 2>/dev/null || {{ echo 'no timeout -k' >&2; exit 1; }}; "
-                f"mkdir {d} && cd {d} || exit 1; {install}; timeout -k 10 {int(seconds)} {command} & "
-            )
+        # DAH-5933 review F-29/F-32: the run is under the executor's own Python watchdog, the
+        # backstop that stops it after the validator's own cut if that cut's kill never landed. Its marker,
+        # written right before its kill, is a diagnostic in the stderr tail only: nothing decides on it.
+        # the watchdog runs under the validator's interpreter, never the executor's reported python_path (DAH-6681).
+        # -I: a `-c` program puts its working dir first on sys.path, so a look-alike stdlib module there would run
+        start = (
+            f"mkdir {d} && cd {d} || exit 1; "
+            f"{install}; "
+            f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -c {shlex.quote(_PYTHON_WATCHDOG)} "
+            f"{int(seconds)} {command} & "
+        )
         # a remote deadline of its own: the run cannot outlive its budget even if the kill never lands
         # the pid appears whole (mv), then the run reads the cleanup's `gone` mark: a cleanup writes that mark before
         # it reads the pid, so either it reads this pid and kills the run, or the run reads its mark and stops itself.
@@ -1257,6 +1249,9 @@ def _perform_verification_checks(payload: dict, *, record_tally: bool = True) ->
     network_stats, network_errors = _verify_network_test(
         challenge_data, response_data, record_tally=record_tally
     )
+    speedtest = response_data["network_execution"].get("speedtest") or {}
+    if "partial_download_mbps" in speedtest:
+        network_stats["partial_download_speed"] = speedtest["partial_download_mbps"]
     memory_stats, memory_errors = _verify_memory_test(challenge_data, response_data)
     storage_stats, storage_errors = _verify_storage_test(challenge_data, response_data)
     all_errors = network_errors + memory_errors + storage_errors

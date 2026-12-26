@@ -411,6 +411,19 @@ def test_a_cycle_that_reached_almost_nothing_reports_nothing() -> None:
     assert all(result.availability_errors is None for result in results)
 
 
+def test_dah8541_an_outage_cycle_keeps_the_stored_list_under_a_hold_taken_once_free() -> None:
+    """Review: the marked entry alone is no finding of this cycle; sent as a list it replaced the stored holds."""
+    marked = {"reason_code": "VERIFICATION_FAILED", "applies_when_free": True}
+    own = {"reason_code": "GPU_LOST"}
+    unreachable = [{"reason_code": "EXECUTOR_SSH_UNREACHABLE"}]
+    results = [_result_with([marked]), _result_with([own, marked])] + [_result_with(unreachable) for _ in range(8)]
+
+    assert silence_availability_errors_on_our_own_outage(results) == 10
+
+    assert results[0].availability_errors is None
+    assert results[1].availability_errors == [own, marked]
+
+
 def test_results_that_never_checked_are_not_counted() -> None:
     """A cycle that failed before the connect says nothing, so it cannot tip the share."""
     # Arrange - two real failures, four real successes, eight that never checked

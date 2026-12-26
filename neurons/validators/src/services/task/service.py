@@ -19,7 +19,7 @@ from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExpectedImageSnapshot
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationService
-from services.redis_service import RedisService
+from services.redis_service import ReadChanged, RedisService
 from services.verifyx_validation_service import VerifyXValidationService
 
 from core.config import settings
@@ -29,9 +29,10 @@ from services.ssh_service import SSHService
 from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
-from .checks.rental_probe import with_the_unproven_hold
+from .checks.rental_probe import with_the_hold_when_free, with_the_unproven_hold
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
+    REASONS_THAT_KEEP_STORED,
     AvailabilityErrorCode,
     ReachSource,
     ReachTarget,
@@ -43,7 +44,9 @@ from .messages import (
     CYCLE_END_READ_REASONS,
     REASON_CODE_DOCS_URL,
     ZEROED_BEFORE_THE_BUDGET_STOP,
+    GpuAttestationIdentityMessages,
     GpuLossHoldMessages,
+    NodeAccountMessages,
     PostRentalGpuRecheckMessages,
     TenantEnforcementMessages,
     render_message,
@@ -185,8 +188,9 @@ def run_error_failure(
     if has_reached_the_node and _is_ssh_transport_failure(error):
         event = _transport_unreachable_event(executor_uuid=executor_info.uuid, error=error)
         failure_reason_code = event.reason_code
-    elif isinstance(error, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
-        # DAH-5805: the validator's own Redis ended the run; the cycle withholds it instead of scoring 0
+    elif isinstance(error, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, ReadChanged)):
+        # the validator's own Redis ended the run, also a watched write whose keys kept changing
+        # past its retries; the cycle withholds it instead of scoring 0
         failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
     log_text = _m(
         "Pipeline validation error",
@@ -237,6 +241,13 @@ async def finish_pipeline_result(
     result.tee_type = host_policy.tee_type
     result.gpu_attestation_passed = host_policy.gpu_attestation_passed
     result.ssh_host_key_verified = host_policy.known_hosts is not None
+    result.node_account_passed = last_context.node_account_passed and any(
+        event.reason_code in (NodeAccountMessages.MATCH.reason, NodeAccountMessages.SKIPPED.reason)
+        for event in events
+    )
+    result.node_account_mismatched = any(
+        event.reason_code == NodeAccountMessages.MISMATCH.reason for event in events
+    )
     await settle_availability_errors(result, ok, events, last_context, checks, executor_info.uuid)
     last_event = events[-1]
     success = False if not ok else last_context.success
@@ -294,6 +305,10 @@ async def settle_availability_errors(
         result.availability_errors = await with_the_unproven_hold(
             last_context, checks, events, result.availability_errors
         )
+    # only on a full report: a partial one (a lost session, an early stop, a keep-stored ending) replaces just the codes
+    # it names, so the marked entry would replace a stored hold of its code, and an early stop's None must stay None
+    if not (session_lost or stopped_before_the_rereads or last_event.reason_code in REASONS_THAT_KEEP_STORED):
+        result.availability_errors = with_the_hold_when_free(last_context, checks, result.availability_errors)
     # the validator reached the node and its run ended on a check of its own: a None here still counts as
     # a reading in the cycle's outage share. A lost session is left out, as it may be the outage itself
     result.reached_the_node = not session_lost
@@ -312,6 +327,7 @@ def with_gpu_loss_wait(
     # failed already reported the GPU loss with its result
     if not (
         GpuLossHoldMessages.CLEAN_AGAIN.reason in reasons
+        and events[-1].reason_code != GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason
         and PostRentalGpuRecheckMessages.PASSED.reason not in reasons
         and not any(error.get("reason_code") == AvailabilityErrorCode.GPU_LOST for error in errors or [])
     ):

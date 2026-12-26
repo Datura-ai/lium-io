@@ -840,10 +840,11 @@ async def _after_the_cleanup_removed(ctx, removed: list[str], confirmed: bool = 
         cleanup_services.backend.get_pod_rental_active.return_value = PodRentalActiveResponse(
             active=False, rental_closed_at=datetime.now(timezone.utc), executor_id=owner
         )
-    services = ctx.services
-    ctx = ctx.model_copy(update={"services": cleanup_services})
+    services, ssh = ctx.services, ctx.ssh
+    reachable = AsyncMock(run=AsyncMock(return_value=MagicMock(exit_status=0, stdout="")))
+    ctx = ctx.model_copy(update={"services": cleanup_services, "ssh": reachable})
     result = await StaleContainerCleanupCheck().run(ctx)
-    return ctx.model_copy(update={**result.updates, "services": services})
+    return ctx.model_copy(update={**result.updates, "services": services, "ssh": ssh})
 
 
 @pytest.mark.asyncio
@@ -2095,6 +2096,7 @@ async def test_unlisted_process_in_a_filler_on_its_own_image(context_factory, ca
     [
         ("daturaai/pearl-miner", "peakminer --coin pearl --url prl.kryptex.network:7048 --user w.x"),
         ("daturaai/pearl-miner", "/var/lib/pearl/bin/peakminer --coin pearl"),
+        ("daturaai/pearl-miner", "/opt/krig/krig-miner --no-tui --api-port 4068 --coin pearl"),
         ("daturaai/dolphin", "/opt/dolphinpod/dolphinpod-worker start"),
         ("daturaai/dolphin", "/root/.venv/bin/python3 /root/.venv/bin/vllm serve model --uds /tmp/e.sock"),
         ("daturaai/dolphin", "VLLM::EngineCore"),

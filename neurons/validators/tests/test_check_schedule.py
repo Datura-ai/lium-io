@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from dataclasses import replace
 from datetime import timedelta
@@ -17,18 +18,25 @@ from neurons.validators.src.services.task.checks.capability import (
     CapabilityCheck,
     CapabilityMeasurement,
 )
+from neurons.validators.src.services.task.checks.machine_spec_scrape import MachineSpecScrapeCheck
 from neurons.validators.src.services.task.checks.port_connectivity import (
     PortConnectivityCheck,
     PortsMeasurement,
 )
 from neurons.validators.src.services.task.checks.port_count import PortCountCheck
 from neurons.validators.src.services.task.checks.verifyx import VerifyXCheck
+from neurons.validators.src.services.task.invalidation import InvalidationReason
 from neurons.validators.src.services.task.messages import CheckScheduleMessages
-from neurons.validators.src.services.task.pipeline import ParallelStage, Pipeline
+from neurons.validators.src.services.task.pipeline import Context, ParallelStage, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
 from core.config import settings
-from protocol.vc_protocol.compute_requests import NetworkEMA, RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import (
+    NetworkEMA,
+    RentedExecutor,
+    RentedExecutorsResponse,
+    RentedPod,
+)
 from services.const import MIN_PORT_COUNT
 from services.matrix_validation_service import ValidationResult
 from tests.helpers import build_services, make_context
@@ -42,22 +50,36 @@ from tests.test_verifyx_check import DummyVerifyXService
 
 def idle_context(services):
     ctx = make_context(services=services)
-    state = replace(ctx.state, rented_data=RentedExecutorsResponse(executors={}))
+    state = replace(ctx.state, specs={"boot_id": "boot-1"}, rented_data=RentedExecutorsResponse(executors={}))
     return ctx.model_copy(update={"state": state})
 
 
-def port_context(count=MIN_PORT_COUNT):
-    return idle_context(services=build_services(
+def port_context(count: int = MIN_PORT_COUNT) -> Context:
+    ctx = idle_context(services=build_services(
         redis=DummyRedis(), backend=DummyBackendService(),
-        connectivity=DummyConnectivityService(success=True, verified_port_count=count),
+        connectivity=DummyConnectivityService(success=True, verified_port_count=count, sysbox_runtime=True),
     ))
+    # declares the ports the dummy probe answers on (8000 up) and the pod and filler ports below
+    return ctx.model_copy(update={"executor": ctx.executor.model_copy(update={"port_range": "8000-40099"})})
 
 
 def ports(store):
     return Pipeline([PortConnectivityCheck(), PortCountCheck()], AsyncMock(), check_runner=CheckRunner(store))
 
 
+def scrape_node(runner, ctx):
+    # what a passed scrape of a new cycle leaves behind for the scheduled checks
+    services = replace(ctx.services, node_states=runner.store.node_states)
+    MachineSpecScrapeCheck._remember_node(ctx.model_copy(update={"services": services}), ctx.state)
+
+
+async def run_check_in_new_cycle(runner, check, ctx):
+    scrape_node(runner, ctx)
+    return await runner.run(check, ctx)
+
+
 async def run_pipeline(pipeline, ctx):
+    scrape_node(pipeline.check_runner, ctx)
     return await pipeline.run(ctx)
 
 
@@ -132,9 +154,11 @@ def test_a_pass_stands_until_its_interval_ends_or_the_check_cannot_publish_it():
     previous = saved_pass(100)
 
     for check in (PortConnectivityCheck, VerifyXCheck, CapabilityCheck):
-        assert check.schedule.decide(previous, 100 + 60, reusable=True).action == Action.SKIP
-        assert check.schedule.decide(previous, 100 + 7200, reusable=True).reason == Reason.INTERVAL_EXPIRED
-        assert check.schedule.decide(previous, 100 + 60, reusable=False).reason == Reason.NOT_REUSABLE_THIS_CYCLE
+        assert check.schedule.decide(previous, 100 + 60, None, reusable=True).action == Action.SKIP
+        assert check.schedule.decide(previous, 100 + 7200, None, reusable=True).reason == Reason.INTERVAL_EXPIRED
+        assert check.schedule.decide(previous, 100 + 60, None, reusable=False).reason == Reason.NOT_REUSABLE_THIS_CYCLE
+        invalidated = check.schedule.decide(previous, 100 + 60, InvalidationReason.GPUS_CHANGED, reusable=True)
+        assert (invalidated.action, invalidated.reason) == (Action.RUN, InvalidationReason.GPUS_CHANGED)
 
 
 def verifyx_context(network_ema):
@@ -151,10 +175,10 @@ async def test_verifyx_skip_would_publish_the_ema_the_backend_holds(caplog):
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context(lambda uuid: {uuid: NetworkEMA(ema_verifyx_download_speed=900, ema_verifyx_upload_speed=50)})
-    await runner.run(VerifyXCheck(), ctx)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), ctx)
 
     reused_updates = VerifyXCheck().updates_from_measurement(ctx, None)
-    await runner.run(VerifyXCheck(), ctx)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), ctx)
 
     assert reused_updates["state"].specs["network"]["ema_verifyx_download_speed"] == 900
     assert reused_updates["state"].specs["gpu"] == {"count": 2}
@@ -167,12 +191,80 @@ async def test_verifyx_runs_live_while_the_backend_holds_no_ema(caplog):
     caplog.set_level(logging.INFO)
     runner = CheckRunner(SnapshotStore())
     ctx = verifyx_context(lambda uuid: {})
-    await runner.run(VerifyXCheck(), ctx)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), ctx)
 
-    await runner.run(VerifyXCheck(), ctx)
+    await run_check_in_new_cycle(runner, VerifyXCheck(), ctx)
 
     assert decisions(caplog)[-1]["action"] == Action.RUN
-    assert decisions(caplog)[-1]["reason"] == Reason.NOT_REUSABLE_THIS_CYCLE
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.NO_SAVED_DOWNLOAD_SPEED
+
+
+def with_gpus(ctx, gpu_uuids):
+    return ctx.model_copy(update={"state": replace(ctx.state, gpu_uuids=gpu_uuids)})
+
+
+def verifyx_context_with_saved_speed():
+    return verifyx_context(lambda uuid: {uuid: NetworkEMA(ema_verifyx_download_speed=900, ema_verifyx_upload_speed=50)})
+
+
+@pytest.mark.asyncio
+async def test_verifyx_runs_live_once_the_node_reports_other_gpus_and_then_skips_again(caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = verifyx_context_with_saved_speed()
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-b"))
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-b"))
+
+    assert [line["reason"] for line in decisions(caplog)] == [
+        Reason.NOTHING_TO_REUSE, InvalidationReason.GPUS_CHANGED, Reason.FRESH_SUCCESS,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_card_read_twice_or_in_another_order_is_no_change_of_gpus(caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = verifyx_context_with_saved_speed()
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a,GPU-b"))
+
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-b,GPU-a,GPU-a"))
+
+    assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
+
+
+@pytest.mark.asyncio
+async def test_a_change_seen_by_a_cycle_that_stopped_after_the_scrape_voids_the_measurement(caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = verifyx_context_with_saved_speed()
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+    scrape_node(runner, with_gpus(ctx, "GPU-b"))
+
+    await run_check_in_new_cycle(runner, VerifyXCheck(), with_gpus(ctx, "GPU-a"))
+
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.GPUS_CHANGED
+
+
+@pytest.mark.parametrize("broken_step", ["check_runner.invalidation_reason", "check_schedule.updated_node_state"])
+@pytest.mark.asyncio
+async def test_invalidation_that_fails_runs_the_check_live(monkeypatch, caplog, broken_step):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    ctx.services.connectivity.called_with = None
+    monkeypatch.setattr(
+        f"neurons.validators.src.services.task.{broken_step}", MagicMock(side_effect=TypeError("broken")),
+    )
+
+    passed = (await run_pipeline(ports(store), ctx))[0]
+
+    assert passed
+    assert ctx.services.connectivity.called_with is not None
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.RULE_FAILED
 
 
 def capability_context(gpu_count):
@@ -267,6 +359,23 @@ async def test_enabled_skip_publishes_the_saved_ports_without_probing(monkeypatc
     assert events[0].pipeline_id == "later-cycle"
     assert stored_snapshot(store) == saved
     assert decisions(caplog)[-1]["skipped"] is True
+
+
+@pytest.mark.parametrize("changed_setup", [{"address": "203.0.113.7"}, {"port_range": "8000-40050"}])
+@pytest.mark.asyncio
+async def test_enabled_skip_probes_the_ports_again_once_their_setup_changes(monkeypatch, caplog, changed_setup):
+    caplog.set_level(logging.INFO)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    ctx.services.connectivity.called_with = None
+    changed = ctx.model_copy(update={"executor": ctx.executor.model_copy(update=changed_setup)})
+
+    await run_pipeline(ports(store), changed)
+
+    assert ctx.services.connectivity.called_with is not None
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.PORTS_CHANGED
 
 
 
@@ -413,3 +522,229 @@ async def test_comparison_that_fails_still_returns_the_live_result(monkeypatch, 
     assert passed
     assert decisions(caplog)[-1]["reason"] == Reason.FRESH_SUCCESS
     assert any(record.getMessage() == "Check schedule failed" for record in caplog.records)
+
+
+def rented_port_context(pod_ports=(40010, 40011)):
+    ctx = port_context()
+    rental = RentedExecutor(
+        miner_hotkey="miner-hotkey",
+        executor_ip_address="127.0.0.1",
+        executor_ip_port="22",
+        pods=[RentedPod(pod_id="pod-1", container_name="container_pod-1", rented_ports=list(pod_ports))],
+    )
+    state = replace(ctx.state, rented_data=RentedExecutorsResponse(executors={"executor-123": rental}))
+    return ctx.model_copy(update={"state": state})
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_lists_and_saves_the_pod_ports_but_counts_only_the_free_ones():
+    store = SnapshotStore()
+
+    live = await CheckRunner(store).run(PortConnectivityCheck(), rented_port_context())
+
+    state = live.updates["state"]
+    assert state.specs["verified_ports"][-2:] == [40010, 40011]
+    assert state.verified_port_count == MIN_PORT_COUNT
+    assert (40010, 40010) not in state.verified_port_pairs
+    assert (40010, 40010) in stored_snapshot(store).measurement.verified_port_pairs
+
+
+@pytest.mark.asyncio
+async def test_measurement_saved_during_a_rental_publishes_the_pod_ports_as_free_once_it_ends():
+    store = SnapshotStore()
+    await CheckRunner(store).run(PortConnectivityCheck(), rented_port_context())
+
+    updates = PortConnectivityCheck().updates_from_measurement(port_context(), stored_snapshot(store).measurement)
+
+    assert updates["state"].verified_port_count == MIN_PORT_COUNT + 2
+    assert (40011, 40011) in updates["state"].verified_port_pairs
+    assert updates["state"].specs["verified_ports"][-2:] == [40010, 40011]
+
+
+def test_measurement_publishes_its_list_as_is_and_keeps_a_later_pods_ports_out_of_the_free_ones():
+    measurement = PortsMeasurement(((8000, 8000), (40010, 40010)), 2, 2, False)
+
+    updates = PortConnectivityCheck().updates_from_measurement(rented_port_context(), measurement)
+
+    assert updates["state"].verified_port_pairs == [(8000, 8000)]
+    assert updates["state"].verified_port_count == 1
+    assert updates["state"].specs["verified_ports"] == [8000, 40010]
+
+
+@pytest.mark.asyncio
+async def test_idle_pass_short_of_the_port_floor_is_not_saved():
+    store = SnapshotStore()
+
+    live = await CheckRunner(store).run(PortConnectivityCheck(), port_context(count=MIN_PORT_COUNT - 1))
+
+    assert live.passed
+    assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_measurement_saved_beside_a_filler_publishes_its_ports_as_free_once_it_ends():
+    store = SnapshotStore()
+    ctx = port_context()
+    with_filler = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={}, filler_ports_by_executor={"executor-123": [40020, 40021]},
+    ))
+    live = await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"state": with_filler}))
+
+    updates = PortConnectivityCheck().updates_from_measurement(ctx, stored_snapshot(store).measurement)
+
+    assert 40020 not in live.updates["state"].specs["verified_ports"]
+    assert updates["state"].verified_port_count == MIN_PORT_COUNT + 2
+    assert updates["state"].specs["verified_ports"][-2:] == [40020, 40021]
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_on_a_nat_node_saves_the_pod_ports_with_their_mapped_internal_ports():
+    store = SnapshotStore()
+    ctx = rented_port_context()
+    nat = ctx.executor.model_copy(update={"port_mappings": json.dumps([[9010, 40010], [9011, 40011]])})
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"executor": nat}))
+
+    saved = stored_snapshot(store).measurement.verified_port_pairs
+    assert (9010, 40010) in saved and (9011, 40011) in saved
+
+
+@pytest.mark.asyncio
+async def test_rented_pass_short_of_free_ports_is_saved_when_the_pod_ports_make_up_the_floor():
+    store = SnapshotStore()
+    ctx = rented_port_context()
+    ctx.services.connectivity.verified_port_count = MIN_PORT_COUNT - 2
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx)
+
+    assert len(stored_snapshot(store).measurement.verified_port_pairs) == MIN_PORT_COUNT
+
+
+@pytest.mark.asyncio
+async def test_a_filler_listed_under_another_miner_neither_joins_the_measurement_nor_lifts_it_over_the_floor():
+    store = SnapshotStore()
+    ctx = port_context(count=MIN_PORT_COUNT - 1)
+    foreign = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={},
+        filler_ports_by_executor={"executor-123": [40020, 40021]},
+        executor_owner_hotkeys={"executor-123": "another-miner"},
+    ))
+
+    await CheckRunner(store).run(PortConnectivityCheck(), ctx.model_copy(update={"state": foreign}))
+
+    assert not store.snapshots
+
+
+def test_measurement_counts_a_filler_held_port_as_free_but_keeps_it_from_the_rental_probe():
+    ctx = port_context()
+    with_filler = replace(ctx.state, rented_data=RentedExecutorsResponse(
+        executors={}, filler_ports_by_executor={"executor-123": [8001]},
+    ))
+    measurement = PortsMeasurement(((8000, 8000), (8001, 8001)), 2, 2, False)
+
+    updates = PortConnectivityCheck().updates_from_measurement(
+        ctx.model_copy(update={"state": with_filler}), measurement
+    )
+
+    assert updates["state"].specs["verified_ports"] == [8000, 8001]
+    assert updates["state"].verified_port_count == 2
+    assert updates["state"].verified_port_pairs == [(8000, 8000)]
+
+
+@pytest.mark.parametrize("context", [port_context, rented_port_context])
+@pytest.mark.asyncio
+async def test_ports_run_live_while_the_scrape_sees_sysbox_down(context, caplog):
+    caplog.set_level(logging.INFO)
+    runner = CheckRunner(SnapshotStore())
+    ctx = context()
+    await run_check_in_new_cycle(runner, PortConnectivityCheck(), ctx)
+    specs = {**ctx.state.specs, "sysbox_runtime_scrape_error": "sysbox-fs is not running"}
+    sysbox_down = ctx.model_copy(update={"state": replace(ctx.state, specs=specs)})
+
+    await run_check_in_new_cycle(runner, PortConnectivityCheck(), sysbox_down)
+
+    assert decisions(caplog)[-1]["reason"] == InvalidationReason.SYSBOX_DOWN
+    assert not runner.store.snapshots
+
+
+def first_pass_of(ctx: Context) -> Context:
+    return ctx.model_copy(update={"config": replace(ctx.config, first_pass=True)})
+
+
+@pytest.mark.asyncio
+async def test_express_publishes_the_measurement_an_earlier_cycle_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), ctx)
+    saved_by_the_wave = stored_snapshot(store)
+    ctx.services.connectivity.called_with = None
+
+    passed, _, final = await run_pipeline(ports(store), first_pass_of(ctx))
+
+    assert passed
+    assert ctx.services.connectivity.called_with is None
+    assert final.port_count == MIN_PORT_COUNT
+    assert stored_snapshot(store) == saved_by_the_wave
+
+
+@pytest.mark.asyncio
+async def test_the_wave_publishes_the_measurement_express_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "CHECK_SCHEDULE_SKIP_ENABLED", True)
+    store = SnapshotStore()
+    ctx = port_context()
+    await run_pipeline(ports(store), first_pass_of(ctx))
+    ctx.services.connectivity.called_with = None
+
+    passed, _, _ = await run_pipeline(ports(store), ctx)
+
+    assert passed
+    assert ctx.services.connectivity.called_with is None
+
+
+@pytest.mark.asyncio
+async def test_first_pass_gpu_measurement_is_not_saved() -> None:
+    store = SnapshotStore()
+    ctx = first_pass_of(capability_context(gpu_count=1))
+
+    gpu_check = await CheckRunner(store).run(CapabilityCheck(), ctx)
+
+    assert gpu_check.passed
+    assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_first_pass_verifyx_measurement_is_not_saved() -> None:
+    store = SnapshotStore()
+    ctx = first_pass_of(verifyx_context_with_saved_speed())
+
+    network_check = await CheckRunner(store).run(VerifyXCheck(), ctx)
+
+    assert network_check.passed
+    assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_verified_ports_are_not_saved_when_sysbox_is_unavailable() -> None:
+    store = SnapshotStore()
+    ctx = port_context()
+    ctx.services.connectivity.sysbox_runtime = False
+
+    port_check = await CheckRunner(store).run(PortConnectivityCheck(), ctx)
+
+    assert port_check.passed
+    assert not store.snapshots
+
+
+@pytest.mark.asyncio
+async def test_verified_ports_are_not_saved_when_the_probe_measured_sysbox_broken() -> None:
+    # the connectivity service keeps a rented node's known sysbox_runtime over the probe's own measurement
+    store = SnapshotStore()
+    ctx = port_context()
+    ctx.services.connectivity.sysbox_measured = False
+
+    port_check = await CheckRunner(store).run(PortConnectivityCheck(), ctx)
+
+    assert port_check.passed
+    assert port_check.updates["state"].sysbox_runtime
+    assert not store.snapshots

@@ -55,7 +55,7 @@ from .capability import (
     get_filler_only_container,
 )
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
-from .task_time import task_seconds_left
+from .task_time import log_allcards_task_time, task_seconds_left
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +232,8 @@ class LiumdVerifyCheck:
                 )
 
             margin = 60.0 if self.mode == "shadow" else 30.0
+            if cards is not None and cards.challenges:
+                log_allcards_task_time(ctx, "liumd")
             left = float(task_seconds_left(ctx)) - margin
             rest_floor = _MIN_MATMUL_SECONDS + (_MIN_VERIFYX_SECONDS if want_verifyx else 0)
             while True:

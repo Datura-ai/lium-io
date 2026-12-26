@@ -84,7 +84,8 @@ DOCKER_PS_COMMAND = (
 )
 # The one error that leaves a scan whole: a /proc entry that went away mid-scan. Any other line (a missing stat,
 # "find: 'stat': No such file or directory", included) leaves it not whole
-VANISHED_PROC_ONLY = "! grep -qv \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" \"$d/e\""
+_OTHER_SCAN_ERRORS = "-v \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" \"$d/e\""
+VANISHED_PROC_ONLY = f"! grep -q {_OTHER_SCAN_ERRORS}"
 # reads "<pid> <fd>" lines and prints the pid of each that really opened the device: a descriptor opened O_PATH
 # (octal 010000000 in its fdinfo flags) only names the node, the driver never saw an open. An unreadable fdinfo counts
 # as a holder (fail closed)
@@ -106,7 +107,7 @@ GPU_HOLDER_PIDS_SCRIPT = (
     "LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c '%t %f %n' {} + >\"$d/o\" 2>\"$d/e\"; r=$?; "
     "awk -v m=\"$m\" 'index(m, \" \" $1 \" \") && $2 ~ /^2...$/ { n = $3; "
     f"{_AWK_PID_FD} }}' \"$d/o\" | {OPENED_NOT_O_PATH} | sort -u; "
-    f"[ \"$r\" = 0 ] || {{ [ -s \"$d/e\" ] && {VANISHED_PROC_ONLY}; }} || exit 3 )"
+    f"[ \"$r\" = 0 ] || {{ [ -s \"$d/e\" ] && {VANISHED_PROC_ONLY}; }} || {{ grep -m 1 {_OTHER_SCAN_ERRORS} >&2; exit 3; }} )"
 )
 # the process names still holding a /dev/nvidia* node (host PID view): what blocked a refused `nvidia-smi -r`. Only
 # readlink on /proc, which never touches the file's filesystem, so it cannot block the unit before its restore; text
@@ -136,7 +137,9 @@ def device_holders_command(bus_ids: list[str]) -> str:
         's="$s$p "; p=$(sed -n \'s/^PPid:[[:space:]]*//p\' /proc/$p/status 2>/dev/null); done; '
         # the device number (hex major, minor) and the raw mode (hex) of what every open file of every process is
         'LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c "%t %T %f %n" {} + >"$d/o" 2>"$d/e"; r=$?; '
-        f'w=0; if [ "$r" = 0 ] || {{ [ -s "$d/e" ] && {VANISHED_PROC_ONLY}; }}; then w=1; fi; '
+        f'w=0; if [ "$r" = 0 ] || {{ [ -s "$d/e" ] && {VANISHED_PROC_ONLY}; }}; then w=1; '
+        # why the reading is not whole, for the log
+        f'else echo "find exit $r" >&2; grep -m 1 {_OTHER_SCAN_ERRORS} >&2; fi; '
         f"for b in {buses}; do "
         "m=$(sed -n 's/^Device Minor:[[:space:]]*//p' /proc/driver/nvidia/gpus/$b/information 2>/dev/null); "
         'case "$m" in ""|*[!0-9]*) continue;; esac; '
@@ -247,6 +250,10 @@ EXIT_WAIT_SECONDS = 90
 KILL_WAIT_SECONDS = 30
 _QUERY_TIMEOUT_SECONDS = 30
 _RESET_TIMEOUT_SECONDS = 120
+# nvidia-smi's words for a GPU another process has open; any other failure is not tried again
+_GPU_IN_USE = "in use by another|being used by"
+# a process that only reads the GPUs (nvidia-smi, a liumd report) has closed them again by then
+_GPU_IN_USE_RETRY_SECONDS = 2
 # how often the validator reads a host unit that outlived the reset's wait
 UNIT_POLL_SECONDS = 10
 _DETAIL_TAIL_CHARS = 300
@@ -395,7 +402,8 @@ def build_reset_command(
     """The one place `nvidia-smi -r` is spelled: with `-i`, only on the pod's own GPUs.
 
     whole_fabric (the pod owns every host GPU and the host unit stops Fabric Manager): no `-i`, so the NVSwitches
-    reset with the GPUs, as NVIDIA's Fabric Manager guide resets an HGX H100-or-later baseboard."""
+    reset with the GPUs, as NVIDIA's Fabric Manager guide resets an HGX H100-or-later baseboard.
+    A reset refused because a GPU is in use is tried once more; the output is the last attempt's."""
     if not uuids:
         raise ValueError("refusing nvidia-smi -r without -i: no GPU to reset")
     if not set(uuids) <= set(container_uuids) or not set(uuids) <= set(pod_gpu_uuids):
@@ -403,8 +411,15 @@ def build_reset_command(
     if whole_fabric:
         if not set(uuids) == set(container_uuids) == set(pod_gpu_uuids):
             raise ValueError("refusing nvidia-smi -r without -i: the pod does not reset every GPU")
-        return "nvidia-smi -r"
-    return f"nvidia-smi -r -i {shlex.quote(','.join(uuids))}"
+        reset = "nvidia-smi -r"
+    else:
+        reset = f"nvidia-smi -r -i {shlex.quote(','.join(uuids))}"
+    return (
+        f"( o=$({reset} 2>&1); r=$?; "
+        f"if [ $r -ne 0 ] && printf '%s' \"$o\" | grep -qiE '{_GPU_IN_USE}'; then "
+        f"sleep {_GPU_IN_USE_RETRY_SECONDS}; o=$({reset} 2>&1); r=$?; fi; "
+        "printf '%s\\n' \"$o\"; exit $r )"
+    )
 
 
 def resets_whole_fabric(owns_host: bool, host_services: list[str]) -> bool:
@@ -588,6 +603,7 @@ async def plan_host_holders(
     # its stops and its starts. They stop first and start last (they may need the listed ones)
     scan = await _run(runner, HOST_GPU_HOLDER_UNITS_COMMAND, timeout=_HOLDER_SCAN_TIMEOUT_SECONDS)
     if scan.exit_code == 3:
+        logger.warning("GPU reset refused, the host's GPU holders were not read: %s", (scan.stderr or "").strip())
         raise GpuResetRefused(
             GpuResetErrorCode.ResetNotSupported,
             "could not read which host processes hold the GPUs; nothing was stopped",
@@ -912,6 +928,10 @@ async def _holders_outside(runner: SSHCommandRunner, plan: _Plan, settle_seconds
                 seen[int(key)] = value.strip() or "unknown"
         unread = [plan.index_by_uuid[uuid] for uuid, bus in buses.items() if not bus or bus not in read]
         if unread:
+            logger.warning(
+                "GPU reset refused, the holders of GPU %s were not read (exit %s): %s",
+                unread, listed.exit_code, _head(listed.stderr),
+            )
             raise GpuResetRefused(
                 GpuResetErrorCode.ResetNotSupported,
                 f"could not read which host processes hold GPU {', '.join(map(str, sorted(unread)))}. "

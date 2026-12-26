@@ -477,6 +477,9 @@ class ContainerCreateRequest(ContainerBaseRequest):
     # protocol 1.18.0: False when the backend rents the pod part of its host, so it gets no host-wide devices
     # (RDMA, nvidia-caps) even when every GPU the host shows is requested. None from an older backend.
     whole_host: bool | None = None
+    # True on a recreate the platform started itself: the replacement gets the writable layer of the pod's current
+    # container (services/pod_layer_keep.py) or the recreate is refused. None from an older backend.
+    keep_container_layer: bool | None = None
 
 
 class ExecutorRentFinishedRequest(ContainerBaseRequest):
@@ -677,6 +680,8 @@ class ContainerWarningCode(enum.Enum):
     HungGpuNotResetNvlinkShared = "HungGpuNotResetNvlinkShared"
     HungGpuNotResetInUse = "HungGpuNotResetInUse"
     HungGpuNotResetUnsupported = "HungGpuNotResetUnsupported"
+    # a create with `keep_container_layer` found no container of the pod on the node: it started from the image
+    ContainerLayerGone = "ContainerLayerGone"
 
 
 class VolumeEncryptionStatus(str, enum.Enum):
@@ -839,6 +844,10 @@ class ContainerCreated(ContainerBaseResponse):
     # the id Docker gave the container this create made; the backend lists it with the pod so a later
     # cycle checks it is still that container
     container_id: str | None = None
+    # the pulled image's layer count and size on this node's store, as the flatten sizing read them (None: not read);
+    # the backend keeps them per image so the next placement leaves room for a one-layer copy
+    image_layers: int | None = None
+    image_size_bytes: int | None = None
 
 
 class ContainerStarted(ContainerBaseResponse):
@@ -935,6 +944,9 @@ class FailedContainerRequest(ContainerBaseResponse):
     # failed flatten_wait timed out on the node's disk lock, or the fixed dead-SSH-session hint for any other
     # step. Never executor host data; None otherwise.
     step_detail: str | None = None
+    # as on ContainerCreated: read before a later step (the flatten's disk check) refused the create
+    image_layers: int | None = None
+    image_size_bytes: int | None = None
 
 
 class DuplicateExecutorsResponse(BaseModel):
