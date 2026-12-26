@@ -492,7 +492,7 @@ class ExpressLane:
                         self._recheck_pending[executor.id] = pending
                 if (
                     executor.id in in_flight
-                    or executor.id in self.miner_service.cleaning_up
+                    or executor.id in self.miner_service.cleaning_up.values()
                     or pending.not_before > now
                 ):
                     continue
@@ -573,7 +573,7 @@ class ExpressLane:
 
         launched = 0
         for pending in chosen:
-            if pending.executor.id in in_flight or pending.executor.id in self.miner_service.cleaning_up:
+            if pending.executor.id in in_flight or pending.executor.id in self.miner_service.cleaning_up.values():
                 # The wave accepted it during the awaits above (it publishes it at the wave's end), or stopped its check.
                 continue
             if pending.miner_hotkey in self.miner_service.miners_awaiting_wave_list:

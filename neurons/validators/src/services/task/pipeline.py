@@ -347,7 +347,7 @@ class Context(BaseModel):
     # time.monotonic() at the executor task's start; a best-effort step budgets against
     # the executor task's timeout from here.
     started_at_monotonic: float = Field(default_factory=time.monotonic)
-    # an express recheck's own deadline (time.monotonic()), when it cancels the task before its timeout does
+    # when the miner's job stops the task (time.monotonic()), when that is before its own timeout; None outside a miner job
     deadline_monotonic: float | None = None
     # when the miner's answer this check connects from arrived (wall clock); None outside a miner job
     check_started_at: datetime | None = None

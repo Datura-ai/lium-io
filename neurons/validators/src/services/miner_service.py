@@ -89,7 +89,7 @@ CYCLE_DONE = "cycle-done"
 POD_GPUS_GONE_RERUN_DELAY_SECONDS = 60
 # A rerun starts only with at least this much of the miner's job budget left.
 POD_GPUS_GONE_RERUN_MIN_SECONDS = 240
-# with the slowest key submit (30 s) and the node's limit this still ends PROBE_TAIL_MARGIN_SECONDS before the job's
+# How long a check stopped at its limit may clean up before its miner's results go on without it.
 CANCELLED_CHECK_GRACE_SECONDS = 10
 
 
@@ -130,7 +130,7 @@ class MinerService:
         self.in_flight: dict[str, str] = {}
         # Nodes whose check was stopped at its limit and still cleans up: both lanes leave them out until it ends, or
         # that cleanup would release the ports of the next check.
-        self.cleaning_up: set[str] = set()
+        self.cleaning_up: dict[asyncio.Task, str] = {}
         # miner hotkey -> job_batch_id of the wave that has not received that miner's executor
         # list yet. The express lane publishes under the cycle's job_batch_id; it waits for the
         # wave's list of the node's miner, or the wave could verify and publish the node again
@@ -173,7 +173,7 @@ class MinerService:
         job_log = StructuredLogger(logger, default_extra)
         claimed: list[ExecutorSSHInfo] = []
         for executor in executors:
-            if executor.uuid in self.cleaning_up:
+            if executor.uuid in self.cleaning_up.values():
                 job_log.info("Executor's last check still cleans up, left out", executor_uuid=executor.uuid)
                 continue
             if (
@@ -235,8 +235,8 @@ class MinerService:
             await asyncio.wait({task}, timeout=timeout)
         finally:
             if not task.done():
-                self.cleaning_up.add(executor_uuid)
-                task.add_done_callback(lambda _: self.cleaning_up.discard(executor_uuid))
+                self.cleaning_up[task] = executor_uuid
+                task.add_done_callback(self.cleaning_up.pop)
                 task.cancel()
                 await asyncio.wait({task}, timeout=CANCELLED_CHECK_GRACE_SECONDS)
         if not task.done() or task.cancelled():
@@ -654,6 +654,17 @@ class MinerService:
                 )
                 # DAH-3019: one start report for the whole miner, as its executors are launched.
                 self.task_service.report_verification_started(payload, executors)
+                # a wave's checks and the cleanup of a stopped one end inside the wave's wait, however long the miner
+                # took to answer; an express recheck's end with the caller's wait (DAH-5933 review)
+                deadline = job_started_at + (
+                    job_timeout
+                    if job_timeout is not None
+                    else settings.JOB_TIME_OUT
+                    - CYCLE_JOB_WAIT_SECONDS
+                    - PROBE_TAIL_MARGIN_SECONDS
+                    - CANCELLED_CHECK_GRACE_SECONDS
+                )
+
                 async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
                     # each node check's own start dates its published result; the filler re-check inside the run keeps
                     # the answer time, the newest moment the node's address is known
@@ -673,11 +684,10 @@ class MinerService:
                             attestation_nonce=attestation_nonce,
                             first_pass=first_pass,
                             hold_rollout_resets=hold_rollout_resets,
-                            # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
-                            deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
+                            deadline_monotonic=deadline,
                             check_started_at=answered_wall_at,
                         ),
-                        timeout=timeout,
+                        timeout=min(timeout, deadline - time.monotonic()),
                     )
                     if isinstance(result, JobResult):
                         result.check_started_at = check_started_at

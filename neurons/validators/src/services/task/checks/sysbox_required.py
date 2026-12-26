@@ -164,7 +164,7 @@ class SysboxRequiredCheck:
             what["sysbox_scrape_error"] = scrape_error
         down = scrape_measured_sysbox_down(ctx.state.specs)
         cause = ctx.state.dind_probe_error
-        if (
+        if down or (
             cause is not None
             and cause.code == DIND_IMAGE_PULL_UNFINISHED
             and scrape_error

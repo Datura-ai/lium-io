@@ -178,9 +178,10 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("probe_error", [None, DindLogCause("DIND_SSHD_NOT_READY", DIND_SSHD_NOT_READY_MESSAGE)])
 @pytest.mark.parametrize("rental_list", ["idle", "rented", "unread", "idle, dry run"])
 async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_started(
-    context_factory, mock_ssh_client, rental_list
+    context_factory, mock_ssh_client, rental_list, probe_error
 ):
     rented = rental_list == "rented"
     idle = RentedExecutorsResponse(executors={})
@@ -193,6 +194,7 @@ async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_st
         sysbox_runtime=False,
         specs={"sysbox_runtime_scrape_error": error},
         rented_data=rented_data,
+        dind_probe_error=probe_error,
     )
 
     check = SysboxRequiredCheck(write=rental_list != "idle, dry run")

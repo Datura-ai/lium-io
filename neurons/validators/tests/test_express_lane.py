@@ -238,7 +238,7 @@ class _Harness:
             miner_service = MinerService.__new__(MinerService)
             miner_service.spec_publisher = MachineSpecPublisher(AsyncMock())
             miner_service.in_flight = {}
-            miner_service.cleaning_up = set()
+            miner_service.cleaning_up = {}
             miner_service.miners_awaiting_wave_list = {}
             miner_service.express_queued = frozenset()
             miner_service.spec_publisher.express_published = {}
@@ -382,10 +382,10 @@ async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(
 async def test_a_node_whose_stopped_check_still_cleans_up_gets_no_new_check(monkeypatch, wallet):
     node = str(uuid4())
     harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(node)]}, [_Neuron("miner-a")])
-    harness.miner_service.cleaning_up = {node}
+    harness.miner_service.cleaning_up = {object(): node}
 
     assert await harness.tick_and_settle() == 0
-    harness.miner_service.cleaning_up = set()
+    harness.miner_service.cleaning_up = {}
     assert await harness.tick_and_settle() == 1
 
 
