@@ -15,7 +15,7 @@ from core.config import settings
 from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
 from services.redis_service import get_or_adopt_legacy
-from services.rental_docker_sdk import RENTAL_NETWORK_NAME
+from services.rental_docker_sdk import RENTAL_NETWORK_LABELS, RENTAL_NETWORK_NAME, RENTAL_NETWORK_OPTIONS
 from services.node_host import trusted_session
 
 from ..messages import ContainerDownloadSpeedMessages as Msg
@@ -44,6 +44,18 @@ ENDPOINTS: tuple[tuple[str, str], ...] = (
 # the in-pod upload reads against the same reference as the host's. Its outcomes are judged by the fleet comparison.
 UPLOAD_ENDPOINTS: tuple[tuple[str, str], ...] = (("cf_up", "https://speed.cloudflare.com/__up"),)
 _UPLOAD_NAMES = frozenset(name for name, _ in UPLOAD_ENDPOINTS)
+# DAH-7387: the specs keys that carry the node's last slow download and upload inside a container, for the listing
+SPECS_KEYS = {"download": "container_download_mbps", "upload": "container_upload_mbps"}
+# a fetch this long is mostly transfer; in a shorter one the lookup and the connection setup make a fast node read slow
+SLOW_DOWNLOAD_SECONDS = 5
+# A 16 MiB fetch far from the endpoint is mostly ramp-up: one connection read 74 to 100 Mbps where four over 12 s read
+# 420 to 600 (two pods, 26 Dec). So a slow Hugging Face fetch is read again, longer and over several connections.
+LONG_READ_FROM_SECONDS = 2
+LONG_READ_SECONDS = 10
+LONG_READ_STREAMS = 4
+LONG_READ_STREAM_BYTES = 64 * 1024 * 1024
+# Redis key -> (Mbps, seconds) of a node's last usable download or upload, until slow_download_mbps has saved it
+_UNSAVED_DOWNLOADS: dict[str, tuple[float, float]] = {}
 CAP_BYTES = 16 * 1024 * 1024
 FETCH_TIMEOUT_SECONDS = 30
 # container start plus both fetches and the upload, each with its timeout's grace
@@ -102,6 +114,8 @@ PING_SECONDS = LOSS_PACKETS // 5 + 5
 PATH_MARKER = "lium_path"
 # printed once the fetches are done, before the path read waits on the pings and runs the flow
 PATH_BEGIN = f"{PATH_MARKER}_begin"
+# starts the long download's result line
+LONG_MARK = f"{PATH_MARKER}_long"
 _LOSS_RX = re.compile(r"(\d+) packets transmitted, (\d+) (?:packets )?received")
 # exit codes of a flow that ran its full time: timeout's kill (busybox 143, coreutils 124) or the sink closing it (0)
 _FLOW_RAN_RCS = ("0", "124", "143")
@@ -130,18 +144,38 @@ def _sink() -> tuple[str, str] | None:
 
 
 def path_seconds() -> int:
-    """What the path read adds to a reading: the pings, and the flow (its warm-up included) only when a sink is set."""
-    return PING_SECONDS + (LONG_RTT_SECONDS if _sink() else 0)
+    """What the path read adds to a reading: the pings, the long download with its kill grace, and the flow (its warm-up
+    included) only when a sink is set."""
+    return PING_SECONDS + LONG_READ_SECONDS + 2 + (LONG_RTT_SECONDS if _sink() else 0)
+
+
+def _long_read() -> str:
+    """The Hugging Face file over LONG_READ_STREAMS connections, when its short fetch ($long, set after it) was slow. No
+    byte count when a connection failed, that is, neither read its part nor ran the full time."""
+    url = shlex.quote(dict(ENDPOINTS)["hf"])
+    ran_full_time = "|".join(f'*" {rc}"' for rc in sorted(_TIMEOUT_EXITS))
+    return (
+        f'; if [ "$long" = 1 ]; then s=$(up); for i in $(seq {LONG_READ_STREAMS}); do '
+        f"{{ timeout {LONG_READ_SECONDS} wget -q -O - {url} 2>/dev/null; echo $? >/tmp/r$i; }} "
+        f"| head -c {LONG_READ_STREAM_BYTES} | wc -c >/tmp/l$i & done; wait; e=$(up); b=0; "
+        f'for i in $(seq {LONG_READ_STREAMS}); do n=$(cat /tmp/l$i); case "$n $(cat /tmp/r$i)" in '
+        f'"{LONG_READ_STREAM_BYTES} "*|{ran_full_time}) b=$((b+n));; *) b=; break;; esac; done; '
+        f'echo "{LONG_MARK} bytes=$b start=$s end=$e"; fi'
+    )
 
 
 def network_script(upload: bool = True, path: bool = True) -> str:
     """The fetches (and the upload), with the pings to LOSS_TARGETS running alongside them, then each target's loss and,
     when CONTAINER_LONG_RTT_SINK (host:port) is set, one TCP flow to it for LONG_RTT_SECONDS. Its rate is the container's
     own namespace tx counter over the last seconds of the flow (busybox has no client that reports what it sent).
+    A Hugging Face fetch of LONG_READ_FROM_SECONDS or more is then read again over several connections.
     path=False: the fetches alone."""
-    fetches = _DOWNLOAD_PROBES + (_UPLOAD_PROBES if upload else "")
+    uploads = _UPLOAD_PROBES if upload else ""
     if not path:
-        return fetches + "; exit 0"
+        return _DOWNLOAD_PROBES + uploads + "; exit 0"
+    # s, e and n are still those of the last download, Hugging Face's
+    was_slow = f'; long=$(awk "BEGIN {{ print ($n > 0 && $e - $s >= {LONG_READ_FROM_SECONDS}) }}")'
+    fetches = _DOWNLOAD_PROBES + was_slow + uploads
     pings = "".join(
         f"ping -q -c {LOSS_PACKETS} -i 0.2 {t} >/tmp/p{i} 2>&1 & " for i, t in enumerate(LOSS_TARGETS)
     )
@@ -163,13 +197,15 @@ def network_script(upload: bool = True, path: bool = True) -> str:
             f'echo "{PATH_MARKER}_rtt bytes=$((b-a)) seconds={LONG_RTT_SECONDS - warm}"; '
             + _rtt_err_cmd()
         )
-    return pings + fetches + f'; echo "{PATH_BEGIN}"; wait; ' + loss + flow + "; exit 0"
+    return pings + fetches + f'; echo "{PATH_BEGIN}"; wait; ' + loss + _long_read() + flow + "; exit 0"
 
 
 def parse_path(stdout: str) -> dict[str, Any]:
-    """Each target's loss (None with the ping's own last line when it gave no count) and the long-RTT flow's rate."""
+    """Each target's loss (None with the ping's own last line when it gave no count), the long download (None when the
+    short one was fast) and the long-RTT flow's rate."""
     loss: list[dict[str, Any]] = []
     flow: dict[str, Any] | None = None
+    long: dict[str, Any] | None = None
     err = None
     for line in (stdout or "").splitlines():
         if line.startswith(f"{PATH_MARKER}_loss target="):
@@ -185,6 +221,17 @@ def parse_path(stdout: str) -> dict[str, Any]:
                     "detail": None if sent else text.strip()[:_TAIL_CHARS] or None,
                 }
             )
+        elif line.startswith(f"{LONG_MARK} "):
+            tokens = dict(t.partition("=")[::2] for t in line[len(LONG_MARK) :].split())
+            try:
+                got, seconds = int(tokens["bytes"]), float(tokens["end"]) - float(tokens["start"])
+            except (KeyError, ValueError):
+                continue
+            # less than every part in less than the full time: a connection was stopped early
+            whole = got >= LONG_READ_STREAMS * LONG_READ_STREAM_BYTES or seconds > LONG_READ_SECONDS - 0.1
+            if got > 0 and whole:
+                mbps = round(got * 8 / max(seconds, 0.01) / 1e6, 1)
+                long = {"bytes": got, "seconds": round(seconds, 2), "mbps": mbps}
         elif line.startswith(f"{PATH_MARKER}_rtt_err"):
             err = line[len(f"{PATH_MARKER}_rtt_err") :].strip() or None
         elif line.startswith(f"{PATH_MARKER}_rtt "):
@@ -199,19 +246,31 @@ def parse_path(stdout: str) -> dict[str, Any]:
         if err:
             # the client failed (a refused or dropped connection): no rate was measured
             flow["mbps"] = None
-    return {"loss": loss, "long_rtt_upload": flow}
+    return {"loss": loss, "long_download": long, "long_rtt_upload": flow}
+
+
+def _docker_flags(flag: str, values: dict[str, str]) -> str:
+    return " ".join(f"{flag} {shlex.quote(f'{k}={v}')}" for k, v in values.items())
+
+
+# The rentals bridge, made as the rental path makes it when it is missing: no container holds it since every pod has its
+# own bridge, so a clean-up on the host can remove it in the middle of a rental.
+ENSURE_RENTAL_NETWORK = (
+    f"{{ /usr/bin/docker network inspect {RENTAL_NETWORK_NAME} || /usr/bin/docker network create --driver bridge "
+    f"{_docker_flags('-o', RENTAL_NETWORK_OPTIONS)} {_docker_flags('--label', RENTAL_NETWORK_LABELS)} "
+    f"{RENTAL_NETWORK_NAME}; }} >/dev/null 2>&1"
+)
 
 
 def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT) -> str:
     """A throwaway container on the rentals bridge, under sysbox-runc where renters get it.
 
-    Pods run on RENTAL_NETWORK_NAME (own DNS and MTU), so that is the path to measure. The node creates it at its
-    first rental; until then the probe falls back to the default bridge and says which one it used.
+    Pods run on a bridge made like RENTAL_NETWORK_NAME (own DNS and MTU), so that is the path to measure. Where it
+    cannot be made the probe falls back to the default bridge and says which one it used.
     """
     runtime = "--runtime=sysbox-runc " if sysbox else ""
     return (
-        f"net=bridge; /usr/bin/docker network inspect {RENTAL_NETWORK_NAME} >/dev/null 2>&1 && "
-        f"net={RENTAL_NETWORK_NAME}; echo \"{MARKER}_net name=$net\"; "
+        f"net=bridge; {ENSURE_RENTAL_NETWORK} && net={RENTAL_NETWORK_NAME}; echo \"{MARKER}_net name=$net\"; "
         f"/usr/bin/docker run --rm --network \"$net\" {runtime}--entrypoint /bin/sh {ALPINE_HELPER_IMAGE} "
         f"-c {shlex.quote(script)}"
     )
@@ -391,6 +450,62 @@ async def _fleet_reads_slow(ctx: Context, endpoint: str, now: float) -> bool:
     return sum(others) / len(others) >= FLEET_SLOW_SHARE
 
 
+def _download_key(miner_hotkey: str, executor_uuid: str, direction: str = "download") -> str:
+    return f"container_{direction}:{miner_hotkey}:{executor_uuid}"
+
+
+def record_download(
+    ctx: Context,
+    readings: list[EndpointReading],
+    path: dict[str, Any] | None,
+    *,
+    link_quiet: bool = True,
+    long_quiet: bool = True,
+) -> None:
+    """Keep the Hugging Face download, the long one when the short one was slow, and the upload; a reading without a
+    usable one leaves the last one standing. An unfinished upload counts as the most it could have run at. Other traffic
+    can only lower a speed, so beside it (`link_quiet`, for the long download `long_quiet` too) a fast one still counts
+    and a slow one does not. A bridge fallback did not measure the renter's path."""
+    on_rentals = {r.endpoint: r for r in readings if r.network == RENTAL_NETWORK_NAME}
+    uploads = [
+        (r.judged_mbps, r.seconds) for name, r in on_rentals.items() if name in _UPLOAD_NAMES and r.judged_mbps is not None
+    ]
+    hf, download = on_rentals.get("hf"), None
+    if hf and hf.mbps is not None and hf.seconds < LONG_READ_FROM_SECONDS:
+        download = (hf.mbps, hf.seconds)
+    elif hf and (long := (path or {}).get("long_download")):
+        download = (long["mbps"], long["seconds"])
+    for direction, speed, quiet in (
+        ("download", download, link_quiet and long_quiet),
+        ("upload", max(uploads, default=None), link_quiet),
+    ):
+        if speed is not None and (quiet or speed[1] < SLOW_DOWNLOAD_SECONDS):
+            _UNSAVED_DOWNLOADS[_download_key(ctx.miner_hotkey, ctx.executor.uuid, direction)] = speed
+
+
+async def slow_download_mbps(
+    redis: Any, miner_hotkey: str, executor_uuid: str, direction: str = "download"
+) -> float | None:
+    """The node's last usable download (or upload), idle or rented, when it was slow; None when it was not."""
+    key = _download_key(miner_hotkey, executor_uuid, direction)
+    last = _UNSAVED_DOWNLOADS.get(key)
+    try:
+        if last is None:
+            raw = await redis.get(key)
+            last = json.loads(raw) if raw else None
+        else:
+            await redis.set(key, json.dumps(last), ex=_REDIS_TTL_SECONDS)
+            _UNSAVED_DOWNLOADS.pop(key, None)
+    except Exception:
+        # a reading Redis refused stays in memory: sent now, saved in a later cycle
+        logger.warning(
+            _m("Container download: Redis read or save failed", extra={"executor_uuid": executor_uuid}), exc_info=True
+        )
+    if last is None or last[1] < SLOW_DOWNLOAD_SECONDS:
+        return None
+    return max(round(last[0], 1), 0.1)  # the backend reads 0 as unknown
+
+
 @dataclass
 class _State:
     at: float
@@ -516,6 +631,7 @@ class ContainerDownloadSpeedCheck:
         keep_schedule = not due or (state.failures_in_a_row > 0 and anchor < state.at)
 
         readings, path = await self._measure(ctx)
+        record_download(ctx, readings, path)
         judgement = await self._judge(ctx, readings)
         failing, no_verdict = judgement.is_failing, judgement.has_no_verdict
         unmeasured = [r for r in readings if r.judged_mbps is None]

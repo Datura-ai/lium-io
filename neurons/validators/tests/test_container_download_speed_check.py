@@ -4,6 +4,7 @@ fetched from PyPI at under 1 Mbps. The check measures from inside a container, t
 from __future__ import annotations
 
 import json
+import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from services.task.checks.container_download_speed import (
     parse_download_speed,
 )
 from services.task.messages import ContainerDownloadSpeedMessages as Msg
+from services.task.result_handler import ResultHandler
 from services.task.runner import SSHCommandResult
 from tests.helpers import build_services, build_state, default_executor, make_context
 
@@ -170,12 +172,35 @@ def test_defaults_are_bounded():
 
 def test_command_runs_in_a_container_with_the_renter_runtime_and_a_size_cap():
     cmd = download_speed_command(True)
-    # the rentals bridge a pod runs on, or the default bridge before the node's first rental
+    # the rentals bridge, or the default bridge where it cannot be made
     assert "docker network inspect lium-rentals" in cmd and "net=lium-rentals" in cmd and "net=bridge" in cmd
     assert '/usr/bin/docker run --rm --network "$net" --runtime=sysbox-runc ' in cmd
     assert "Range" not in cmd and f"head -c {CAP_BYTES}" in cmd  # busybox wget fails on 206
     assert all(url in cmd for _, url in module.ENDPOINTS)  # both pinned files, in full
     assert "--runtime" not in download_speed_command(False)
+
+
+@pytest.mark.parametrize(
+    ("template", "ran_on"), [("present", "lium-rentals"), ("made", "lium-rentals"), ("uncreatable", "bridge")]
+)
+def test_a_missing_rentals_bridge_is_made_before_the_reading(tmp_path, template, ran_on):
+    log, state, docker = tmp_path / "log", tmp_path / "template", tmp_path / "docker"
+    if template == "present":
+        state.touch()
+    docker.write_text(
+        f'#!/bin/sh\necho "$*" >> {log}\ncase "$1 $2" in\n"network inspect") [ -e {state} ];;\n'
+        f'"network create") {"exit 1" if template == "uncreatable" else f"touch {state}"};;\n'
+        'run*) while [ "$1" != --network ]; do shift; done; echo "ran on $2";;\nesac\n'
+    )
+    docker.chmod(0o755)
+    cmd = download_speed_command(False).replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30).stdout
+    assert out == f"{module.MARKER}_net name={ran_on}\nran on {ran_on}\n"
+    create = (
+        "network create --driver bridge -o com.docker.network.bridge.enable_icc=false "
+        "--label io.lium.purpose=rental-isolation lium-rentals"
+    )
+    assert log.read_text().splitlines().count(create) == (template != "present")
 
 
 def test_parse_reports_the_network_on_every_reading_failed_or_not():
@@ -458,7 +483,7 @@ def test_parse_path_reads_each_targets_loss_and_the_long_rtt_rate():
     refused = module.parse_path("lium_path_rtt bytes=0 seconds=8\nlium_path_rtt_err nc: can't connect\n")
     # a refused connection measured no rate, so it is not a 0 Mbps flow
     assert refused["long_rtt_upload"]["mbps"] is None and refused["long_rtt_upload"]["detail"] == "nc: can't connect"
-    assert module.parse_path("") == {"loss": [], "long_rtt_upload": None}
+    assert module.parse_path("") == {"loss": [], "long_download": None, "long_rtt_upload": None}
 
 
 def test_the_path_read_pings_alongside_the_fetches_and_flows_to_the_sink_only_when_one_is_set():
@@ -520,6 +545,61 @@ def test_a_flow_that_failed_without_a_word_still_reports_an_error(tmp_path, rc, 
     path = module.parse_path("lium_path_rtt bytes=0 seconds=8\n" + out)
     assert path["long_rtt_upload"]["detail"] == err
     assert (path["long_rtt_upload"]["mbps"] is None) == (err is not None)
+
+
+# DAH-7387: a slow Hugging Face fetch is read again over several connections, and that speed is the listing's
+LONG_64 = "lium_path_long bytes=80000000 start=100.0 end=110.0\n"
+HF_SLOW = RENTALS + line("pypi", CAP_BYTES, 1.4, 0) + line("hf", CAP_BYTES, 4.2, 0)
+HF_FAST = RENTALS + line("pypi", CAP_BYTES, 30.0, 0) + line("hf", CAP_BYTES, 0.9, 0)
+
+
+@pytest.mark.parametrize(
+    "stdout, sent",
+    [
+        (HF_SLOW + UP + LONG_64, 64.0),
+        (HF_SLOW + UP, 12.0),  # no time for the longer read: the fast PyPI fetch does not clear the last one
+        (HF_SLOW + UP + "lium_path_long bytes=0 start=1.0 end=11.0\n", 12.0),
+        (HF_SLOW + UP + "lium_path_long bytes= start=1.0 end=4.0\n", 12.0),  # a connection failed
+        (HF_SLOW + UP + "lium_path_long bytes=30000000 start=1.0 end=4.0\n", 12.0),  # a connection was stopped early
+        (HF_SLOW + UP + "lium_path_long bytes=268435456 start=1.0 end=4.0\n", None),  # fast over several connections
+        (HF_FAST + UP, None),
+        (SLOW, 12.0),  # slow short fetches alone: never the listing's speed
+        (RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", 0, 0.1, 1, "wget: bad address") + UP, 12.0),
+        ((HF_SLOW + UP + LONG_64).replace(RENTALS, BRIDGE), 12.0),  # not the renter's path
+    ],
+    ids=["long", "no_long", "long_read_nothing", "long_cut", "long_stopped", "long_fast", "hf_fast", "both_slow", "hf_failed", "bridge"],
+)
+async def test_the_listing_gets_the_long_hugging_face_download(stdout, sent):
+    with flags(), patch.dict(module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, _, _ = make_ctx(stdout)
+        module._UNSAVED_DOWNLOADS[module._download_key(ctx.miner_hotkey, ctx.executor.uuid)] = (12.0, 11.0)
+        await ContainerDownloadSpeedCheck().run(ctx)
+        assert await module.slow_download_mbps(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid) == sent
+
+
+# the stub answers 5 bytes and exits 0: all of a 5-byte part, or a connection that ended before its part was read
+@pytest.mark.parametrize("hf_seconds, part, long", [(0.0, 5, False), (2.2, 5, True), (2.2, 6, False)])
+def test_the_script_reads_hugging_face_again_only_after_a_slow_fetch(tmp_path, hf_seconds, part, long):
+    # the real script against a wget that answers at once, or slowly for the first Hugging Face fetch
+    import subprocess
+
+    (tmp_path / "wget").write_text(
+        "#!/bin/sh\n"
+        f'case "$*" in *huggingface*) [ -e {tmp_path}/seen ] || {{ touch {tmp_path}/seen; sleep {hf_seconds}; }};; esac\n'
+        "echo data\n"
+    )
+    (tmp_path / "ping").write_text("#!/bin/sh\necho '50 packets transmitted, 50 packets received, 0% packet loss'\n")
+    for name in ("wget", "ping"):
+        (tmp_path / name).chmod(0o755)
+    with patch.object(module, "LONG_READ_STREAM_BYTES", part):
+        script = module.network_script(upload=False)
+        env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+        out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env)
+        path = module.parse_path(out.stdout)
+    assert [r["received"] for r in path["loss"]] == [50, 50]
+    assert (path["long_download"] is not None) is long
+    if long:
+        assert path["long_download"]["bytes"] == 5 * module.LONG_READ_STREAMS
 
 
 async def test_the_idle_check_runs_the_path_read_and_logs_it():
@@ -878,3 +958,24 @@ async def test_the_fleet_control_counts_each_other_node_once_by_its_latest_readi
         ctx, _, _ = make_ctx(PYPI_ONLY_SLOW, redis=fleet)
         res = await ContainerDownloadSpeedCheck().run(ctx)
         assert res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+async def test_a_cycle_this_check_ends_still_sends_the_slow_download():
+    # DAH-7387: published where the cycle's specs leave, so the listing keeps the reading of a node this check fails
+    with flags() as clock, patch.dict(module._UNSAVED_DOWNLOADS, clear=True):
+        slow = SLOW + "lium_path_long bytes=625000 start=1.0 end=11.0\n"
+        ctx, _, _ = make_ctx(slow, slow)
+        check = ContainerDownloadSpeedCheck()
+        await check.run(ctx)
+        clock.now += 31 * 60
+        ended = await check.run(ctx)
+        result = await ResultHandler(ctx.services.redis, dry_run=True).handle_result(
+            context=ctx,
+            miner_info=SimpleNamespace(miner_hotkey=ctx.miner_hotkey, job_batch_id="b"),
+            executor_info=ctx.executor,
+            verified_job_info={},
+            log_text="x",
+            success=False,
+            validation_event=ended.event,
+        )
+    assert ended.passed is False and result.spec["container_download_mbps"] == 0.5
