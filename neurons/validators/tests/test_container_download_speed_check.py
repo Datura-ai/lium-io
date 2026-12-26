@@ -535,10 +535,14 @@ HF_FAST = RENTALS + line("pypi", CAP_BYTES, 30.0, 0) + line("hf", CAP_BYTES, 0.9
         (HF_SLOW + UP + LONG_64, 64.0),
         (HF_SLOW + UP, 12.0),  # no time for the longer read: the fast PyPI fetch does not clear the last one
         (HF_SLOW + UP + "lium_path_long bytes=0 start=1.0 end=11.0\n", 12.0),
+        (HF_SLOW + UP + "lium_path_long bytes= start=1.0 end=4.0\n", 12.0),  # a connection failed
         (HF_SLOW + UP + "lium_path_long bytes=268435456 start=1.0 end=4.0\n", None),  # fast over several connections
         (HF_FAST + UP, None),
+        (SLOW, 12.0),  # slow short fetches alone: never the listing's speed
+        (RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", 0, 0.1, 1, "wget: bad address") + UP, 12.0),
+        ((HF_SLOW + UP + LONG_64).replace(RENTALS, BRIDGE), 12.0),  # not the renter's path
     ],
-    ids=["long", "no_long", "long_read_nothing", "long_fast", "hf_fast"],
+    ids=["long", "no_long", "long_read_nothing", "long_cut", "long_fast", "hf_fast", "both_slow", "hf_failed", "bridge"],
 )
 async def test_the_listing_gets_the_long_hugging_face_download(stdout, sent):
     with flags(), patch.dict(module._UNSAVED_DOWNLOADS, clear=True):
@@ -548,8 +552,9 @@ async def test_the_listing_gets_the_long_hugging_face_download(stdout, sent):
         assert await module.slow_download_mbps(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid) == sent
 
 
-@pytest.mark.parametrize("hf_seconds, long", [(0.0, False), (2.2, True)])
-def test_the_script_reads_hugging_face_again_only_after_a_slow_fetch(tmp_path, hf_seconds, long):
+# the stub answers 5 bytes and exits 0: all of a 5-byte part, or a connection that ended before its part was read
+@pytest.mark.parametrize("hf_seconds, part, long", [(0.0, 5, False), (2.2, 5, True), (2.2, 6, False)])
+def test_the_script_reads_hugging_face_again_only_after_a_slow_fetch(tmp_path, hf_seconds, part, long):
     # the real script against a wget that answers at once, or slowly for the first Hugging Face fetch
     import subprocess
 
@@ -561,12 +566,9 @@ def test_the_script_reads_hugging_face_again_only_after_a_slow_fetch(tmp_path, h
     (tmp_path / "ping").write_text("#!/bin/sh\necho '50 packets transmitted, 50 packets received, 0% packet loss'\n")
     for name in ("wget", "ping"):
         (tmp_path / name).chmod(0o755)
-    out = subprocess.run(
-        ["sh", "-c", module.network_script(upload=False)],
-        capture_output=True,
-        text=True,
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
-    )
+    with patch.object(module, "LONG_READ_STREAM_BYTES", part):
+        script = module.network_script(upload=False)
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
     path = module.parse_path(out.stdout)
     assert [r["received"] for r in path["loss"]] == [50, 50]
     assert (path["long_download"] is not None) is long
@@ -935,7 +937,8 @@ async def test_the_fleet_control_counts_each_other_node_once_by_its_latest_readi
 async def test_a_cycle_this_check_ends_still_sends_the_slow_download():
     # DAH-7387: published where the cycle's specs leave, so the listing keeps the reading of a node this check fails
     with flags() as clock, patch.dict(module._UNSAVED_DOWNLOADS, clear=True):
-        ctx, _, _ = make_ctx(SLOW, SLOW)
+        slow = SLOW + "lium_path_long bytes=625000 start=1.0 end=11.0\n"
+        ctx, _, _ = make_ctx(slow, slow)
         check = ContainerDownloadSpeedCheck()
         await check.run(ctx)
         clock.now += 31 * 60

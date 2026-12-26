@@ -664,11 +664,17 @@ async def test_the_path_read_runs_only_when_the_cycle_has_its_seconds_too(extra,
 # DAH-7387 review: the network side's counters end when the fetches end, not after the path read's pings and flow
 def test_the_network_snapshot_is_taken_when_the_fetches_end():
     out = subprocess.run(
-        ["sh", "-c", "snap() { echo SNAP; }; printf 'a\\nlium_path_begin\\nloss\\nlast' " + module.SNAP_AT_PATH],
+        [
+            "sh",
+            "-c",
+            "snap() { echo SNAP; }; printf 'a\\nlium_path_begin\\nloss\\nlium_path_long_begin\\nlium_path_long bytes=1\\nlast' "
+            + module.SNAP_AT_PATH,
+        ],
         capture_output=True,
         text=True,
     ).stdout
-    assert out.splitlines() == ["a", "lium_path_begin", "SNAP", "loss", "last"]
+    long = ["lium_path_long_begin", "SNAP", "lium_path_long bytes=1", "SNAP"]
+    assert out.splitlines() == ["a", "lium_path_begin", "SNAP", "loss", *long, "last"]
     cmd = throughput_command(True, ["c"])
     fetch_run = cmd.split("/usr/bin/docker run")[2]
     assert fetch_run.index("; wait;") > fetch_run.index('echo "lium_path_begin"') and module.SNAP_AT_PATH in fetch_run
@@ -1657,10 +1663,21 @@ async def sent_mbps(ctx) -> float | None:
     return await download_module.slow_download_mbps(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid)
 
 
+def long_read(rx: int = 0, pod: bool = True) -> str:
+    """The snapshots right before and after a long download of 0.5 Mbps; the rented pod received `rx` bytes meanwhile."""
+    snap = "lium_tp t={} rx=0 tx=0 io=" + (" pod=4242:{}:1000:0:0," if pod else "") + "\n"
+    return snap.format(130.0, 0) + "lium_path_long bytes=625000 start=130.0 end=140.0\n" + snap.format(140.0, rx)
+
+
+LONG = long_read()
+SLOW_LONG = SLOW_NET + LONG
+BUSY_LONG = BUSY_NET + LONG
+
+
 # DAH-7387: the node's last slow container download, for the listing
 async def test_an_unusable_reading_keeps_the_last_slow_download_and_a_fast_one_clears_it():
     with flags() as clock, patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
-        ctx, runner = make_ctx(SLOW_NET, BUSY_NET, snaps() + disk(), GOOD)  # third: nothing fetched
+        ctx, runner = make_ctx(SLOW_LONG, BUSY_LONG, snaps() + disk(), GOOD)  # third: nothing fetched
         for sent in (0.5, 0.5, 0.5, None):
             await RentedThroughputCheck().run(ctx)
             assert await sent_mbps(ctx) == sent
@@ -1671,13 +1688,25 @@ async def test_an_unusable_reading_keeps_the_last_slow_download_and_a_fast_one_c
 @pytest.mark.parametrize(
     "answer, pods, sent",
     [
-        (SLOW_NET, 1, 0.5),
-        (SLOW_NET, 2, None),  # the second pod's counters are not readable, so its traffic is unknown
-        (snaps(during_rx=40_000_000) + disk() + SLOW, 1, None),
-        (snaps(rx_bytes=2_000_000) + disk() + SLOW, 1, None),  # 8 Mbps before the probe
-        (NO_COUNTERS, 1, None),
+        (SLOW_LONG, 1, 0.5),
+        (SLOW_LONG, 2, None),  # the second pod's counters are not readable, so its traffic is unknown
+        (snaps(during_rx=40_000_000) + disk() + SLOW + LONG, 1, None),
+        (snaps(rx_bytes=2_000_000) + disk() + SLOW + LONG, 1, None),  # 8 Mbps before the probe
+        (NO_COUNTERS + LONG, 1, None),
+        (SLOW_NET + long_read(rx=40_000_000), 1, None),  # traffic that began after the short fetches
+        (SLOW_NET + long_read(pod=False), 1, None),
+        (SLOW_NET + "lium_path_long bytes=625000 start=130.0 end=140.0\n", 1, None),  # no snapshots around it
     ],
-    ids=["quiet", "second_pod_unreadable", "pod_traffic", "host_traffic", "no_host_counters"],
+    ids=[
+        "quiet",
+        "second_pod_unreadable",
+        "pod_traffic",
+        "host_traffic",
+        "no_host_counters",
+        "pod_traffic_in_the_long_read",
+        "pod_unreadable_in_the_long_read",
+        "long_read_without_snapshots",
+    ],
 )
 async def test_a_slow_rented_reading_counts_only_when_nothing_else_used_the_link(answer, pods, sent):
     data = rented()
@@ -1713,7 +1742,7 @@ async def test_a_download_too_slow_to_round_up_is_not_sent_as_zero():
 
 async def test_a_fast_reading_beside_traffic_clears_the_slow_download():
     with flags() as clock, patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
-        ctx, _ = make_ctx(SLOW_NET, snaps(rx_bytes=100_000_000) + disk() + FAST)
+        ctx, _ = make_ctx(SLOW_LONG, snaps(rx_bytes=100_000_000) + disk() + FAST)
         await RentedThroughputCheck().run(ctx)
         assert await sent_mbps(ctx) == 0.5
         clock.now += 4 * 3600
@@ -1732,7 +1761,7 @@ async def test_a_download_redis_refuses_to_save_is_sent_and_saved_later():
 
     with flags(), patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True), patch.dict(module._UNSAVED, clear=True):
         redis = ReadOnlyRedis()
-        ctx, _ = make_ctx(SLOW_NET, redis=redis)
+        ctx, _ = make_ctx(SLOW_LONG, redis=redis)
         key = f"container_download:{ctx.miner_hotkey}:{EXECUTOR.uuid}"
         redis.store[key] = "[12.0, 11.0]"
         await RentedThroughputCheck().run(ctx)

@@ -32,6 +32,8 @@ from .container_download_speed import (
     _TIMEOUT_EXITS,
     _UPLOAD_NAMES,
     FETCH_TIMEOUT_SECONDS,
+    LONG_BEGIN,
+    LONG_MARK,
     PATH_BEGIN,
     UPLOAD_HTTP_ERROR_READINGS_HELD,
     ContainerDownloadSpeedCheck,
@@ -162,8 +164,12 @@ _COUNTER_SNAPSHOTS = (
 _SNAPSHOT = DOCKER_ROOT_DEVICES + _COUNTER_SNAPSHOTS
 # Passes the fetch container's output through and snaps the counters the moment its fetches are done, so the record-only
 # path read after them (pings, the long-RTT flow) stays out of the network side's interval. The snap after the container
-# still comes and is the interval's end only when the marker never printed (the container died early).
-SNAP_AT_PATH = f' | while IFS= read -r l || [ -n "$l" ]; do echo "$l"; [ "$l" = {PATH_BEGIN} ] && snap; done'
+# still comes and is the interval's end only when the marker never printed (the container died early). The long download
+# gets a snap right before and after it.
+SNAP_AT_PATH = (
+    ' | while IFS= read -r l || [ -n "$l" ]; do echo "$l"; '
+    f'case "$l" in {PATH_BEGIN}|{LONG_BEGIN}|"{LONG_MARK} "*) snap;; esac; done'
+)
 # In the probe container, whose writable layer sits on the disk a renter's container writes to. O_DIRECT where the
 # filesystem takes it, else buffered with the fsync timed in; a timed-out write is the slow reading itself.
 _DISK_SCRIPT = (
@@ -323,6 +329,21 @@ def _pods_moved(
     )
 
 
+def _incomplete(a: _Snap, b: _Snap, side: int, pods: int) -> bool:
+    """One of the first `pods` rented pods was not readable in both snapshots, or was reset between them."""
+    first = list(a[3].items())[:pods]
+    return sum(_both(c[side], b[3].get(pid, (None, None))[side]) for pid, c in first) < pods
+
+
+def long_read_quiet(stdout: str, pods: int) -> bool:
+    """The rented pods are known to have left the link alone while the long download ran."""
+    around = _parse_snaps(stdout)[0][4:6]
+    if len(around) < 2 or _incomplete(*around, 0, pods):
+        return False
+    moved = _pods_moved(*around, 0)
+    return moved is not None and max(moved) * 8 / 1e6 < DURING_NET_MBPS
+
+
 def pods_incomplete(stdout: str, pods: int) -> tuple[bool, bool]:
     """(network, disk): one of the first `pods` rented pods (the running ones, listed first) was not readable both when
     that side's measurement began and when it ended (stopped or restarted mid-probe, a counter reset, never readable,
@@ -330,13 +351,7 @@ def pods_incomplete(stdout: str, pods: int) -> tuple[bool, bool]:
     snaps, _ = _parse_snaps(stdout)
     if len(snaps) < 4:
         return pods > 0, pods > 0
-
-    def incomplete(a: _Snap, b: _Snap, side: int) -> bool:
-        first = list(a[3].items())[:pods]
-        both = [pid for pid, c in first if _both(c[side], b[3].get(pid, (None, None))[side])]
-        return len(both) < pods
-
-    return incomplete(snaps[2], snaps[3], 0), incomplete(snaps[1], snaps[2], 1)
+    return _incomplete(snaps[2], snaps[3], 0, pods), _incomplete(snaps[1], snaps[2], 1, pods)
 
 
 def pods_provenance(stdout: str) -> tuple[str | None, str | None]:
@@ -704,12 +719,13 @@ class RentedThroughputCheck:
         path_reading = parse_path(stdout) if path else None
         record_download(
             ctx,
-            [r for r in endpoints if r.network == RENTAL_NETWORK_NAME],
+            endpoints,
             path_reading,
             link_quiet=not (net_unsure or net_incomplete)
             and net_mbps < DURING_NET_MBPS
             and during_net is not None
             and during_net < DURING_NET_MBPS,
+            long_quiet=long_read_quiet(stdout, len(pods)),
         )
 
         def net_load(during: tuple[Any, Any]) -> bool:

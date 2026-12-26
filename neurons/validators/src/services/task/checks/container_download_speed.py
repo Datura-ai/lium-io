@@ -114,6 +114,9 @@ PING_SECONDS = LOSS_PACKETS // 5 + 5
 PATH_MARKER = "lium_path"
 # printed once the fetches are done, before the path read waits on the pings and runs the flow
 PATH_BEGIN = f"{PATH_MARKER}_begin"
+# printed right before the long download starts; its result line starts with LONG_MARK
+LONG_MARK = f"{PATH_MARKER}_long"
+LONG_BEGIN = f"{LONG_MARK}_begin"
 _LOSS_RX = re.compile(r"(\d+) packets transmitted, (\d+) (?:packets )?received")
 # exit codes of a flow that ran its full time: timeout's kill (busybox 143, coreutils 124) or the sink closing it (0)
 _FLOW_RAN_RCS = ("0", "124", "143")
@@ -148,13 +151,17 @@ def path_seconds() -> int:
 
 
 def _long_read() -> str:
-    """The Hugging Face file over LONG_READ_STREAMS connections, when its short fetch ($long, set after it) was slow."""
+    """The Hugging Face file over LONG_READ_STREAMS connections, when its short fetch ($long, set after it) was slow. No
+    byte count when a connection failed, that is, neither read its part nor ran the full time."""
     url = shlex.quote(dict(ENDPOINTS)["hf"])
+    ran_full_time = "|".join(f'*" {rc}"' for rc in sorted(_TIMEOUT_EXITS))
     return (
-        '; if [ "$long" = 1 ]; then s=$(up); '
-        f"for i in $(seq {LONG_READ_STREAMS}); do timeout {LONG_READ_SECONDS} wget -q -O - {url} 2>/dev/null "
-        f"| head -c {LONG_READ_STREAM_BYTES} | wc -c >/tmp/l$i & done; wait; e=$(up); "
-        f"echo \"{PATH_MARKER}_long bytes=$(cat /tmp/l[0-9]* | awk '{{b+=$1}} END {{print b+0}}') start=$s end=$e\"; fi"
+        f'; if [ "$long" = 1 ]; then echo "{LONG_BEGIN}"; s=$(up); for i in $(seq {LONG_READ_STREAMS}); do '
+        f"{{ timeout {LONG_READ_SECONDS} wget -q -O - {url} 2>/dev/null; echo $? >/tmp/r$i; }} "
+        f"| head -c {LONG_READ_STREAM_BYTES} | wc -c >/tmp/l$i & done; wait; e=$(up); b=0; "
+        f'for i in $(seq {LONG_READ_STREAMS}); do n=$(cat /tmp/l$i); case "$n $(cat /tmp/r$i)" in '
+        f'"{LONG_READ_STREAM_BYTES} "*|{ran_full_time}) b=$((b+n));; *) b=; break;; esac; done; '
+        f'echo "{LONG_MARK} bytes=$b start=$s end=$e"; fi'
     )
 
 
@@ -215,8 +222,8 @@ def parse_path(stdout: str) -> dict[str, Any]:
                     "detail": None if sent else text.strip()[:_TAIL_CHARS] or None,
                 }
             )
-        elif line.startswith(f"{PATH_MARKER}_long "):
-            tokens = dict(t.partition("=")[::2] for t in line[len(f"{PATH_MARKER}_long") :].split())
+        elif line.startswith(f"{LONG_MARK} "):
+            tokens = dict(t.partition("=")[::2] for t in line[len(LONG_MARK) :].split())
             try:
                 got, seconds = int(tokens["bytes"]), float(tokens["end"]) - float(tokens["start"])
             except (KeyError, ValueError):
@@ -435,23 +442,31 @@ def _download_key(miner_hotkey: str, executor_uuid: str, direction: str = "downl
 
 
 def record_download(
-    ctx: Context, readings: list[EndpointReading], path: dict[str, Any] | None, *, link_quiet: bool = True
+    ctx: Context,
+    readings: list[EndpointReading],
+    path: dict[str, Any] | None,
+    *,
+    link_quiet: bool = True,
+    long_quiet: bool = True,
 ) -> None:
-    """Keep the reading's long Hugging Face download, else its best short one, and its upload; a reading without a
+    """Keep the Hugging Face download, the long one when the short one was slow, and the upload; a reading without a
     usable one leaves the last one standing. An unfinished upload counts as the most it could have run at. Other traffic
-    can only lower a speed, so beside it (`link_quiet` False) a fast one still counts and a slow one does not."""
-    downloads = {r.endpoint: (r.mbps, r.seconds) for r in readings if r.mbps is not None}
+    can only lower a speed, so beside it (`link_quiet`, for the long download `long_quiet` too) a fast one still counts
+    and a slow one does not. A bridge fallback did not measure the renter's path."""
+    on_rentals = {r.endpoint: r for r in readings if r.network == RENTAL_NETWORK_NAME}
     uploads = [
-        (r.judged_mbps, r.seconds) for r in readings if r.endpoint in _UPLOAD_NAMES and r.judged_mbps is not None
+        (r.judged_mbps, r.seconds) for name, r in on_rentals.items() if name in _UPLOAD_NAMES and r.judged_mbps is not None
     ]
-    hf = downloads.get("hf")
-    best = max((d for name, d in downloads.items() if name not in _UPLOAD_NAMES), default=None)
-    if long := (path or {}).get("long_download"):
-        best = (long["mbps"], long["seconds"])
-    elif hf and best and hf[1] >= LONG_READ_FROM_SECONDS and best[1] < SLOW_DOWNLOAD_SECONDS:
-        best = None  # Hugging Face was slow and was not read again: a fast PyPI says nothing about it
-    for direction, speed in (("download", best), ("upload", max(uploads, default=None))):
-        if speed is not None and (link_quiet or speed[1] < SLOW_DOWNLOAD_SECONDS):
+    hf, download = on_rentals.get("hf"), None
+    if hf and hf.mbps is not None and hf.seconds < LONG_READ_FROM_SECONDS:
+        download = (hf.mbps, hf.seconds)
+    elif hf and (long := (path or {}).get("long_download")):
+        download = (long["mbps"], long["seconds"])
+    for direction, speed, quiet in (
+        ("download", download, link_quiet and long_quiet),
+        ("upload", max(uploads, default=None), link_quiet),
+    ):
+        if speed is not None and (quiet or speed[1] < SLOW_DOWNLOAD_SECONDS):
             _UNSAVED_DOWNLOADS[_download_key(ctx.miner_hotkey, ctx.executor.uuid, direction)] = speed
 
 
