@@ -114,9 +114,8 @@ PING_SECONDS = LOSS_PACKETS // 5 + 5
 PATH_MARKER = "lium_path"
 # printed once the fetches are done, before the path read waits on the pings and runs the flow
 PATH_BEGIN = f"{PATH_MARKER}_begin"
-# printed right before the long download starts; its result line starts with LONG_MARK
+# starts the long download's result line
 LONG_MARK = f"{PATH_MARKER}_long"
-LONG_BEGIN = f"{LONG_MARK}_begin"
 _LOSS_RX = re.compile(r"(\d+) packets transmitted, (\d+) (?:packets )?received")
 # exit codes of a flow that ran its full time: timeout's kill (busybox 143, coreutils 124) or the sink closing it (0)
 _FLOW_RAN_RCS = ("0", "124", "143")
@@ -156,7 +155,7 @@ def _long_read() -> str:
     url = shlex.quote(dict(ENDPOINTS)["hf"])
     ran_full_time = "|".join(f'*" {rc}"' for rc in sorted(_TIMEOUT_EXITS))
     return (
-        f'; if [ "$long" = 1 ]; then echo "{LONG_BEGIN}"; s=$(up); for i in $(seq {LONG_READ_STREAMS}); do '
+        f'; if [ "$long" = 1 ]; then s=$(up); for i in $(seq {LONG_READ_STREAMS}); do '
         f"{{ timeout {LONG_READ_SECONDS} wget -q -O - {url} 2>/dev/null; echo $? >/tmp/r$i; }} "
         f"| head -c {LONG_READ_STREAM_BYTES} | wc -c >/tmp/l$i & done; wait; e=$(up); b=0; "
         f'for i in $(seq {LONG_READ_STREAMS}); do n=$(cat /tmp/l$i); case "$n $(cat /tmp/r$i)" in '
@@ -228,7 +227,9 @@ def parse_path(stdout: str) -> dict[str, Any]:
                 got, seconds = int(tokens["bytes"]), float(tokens["end"]) - float(tokens["start"])
             except (KeyError, ValueError):
                 continue
-            if got > 0:
+            # less than every part in less than the full time: a connection was stopped early
+            whole = got >= LONG_READ_STREAMS * LONG_READ_STREAM_BYTES or seconds > LONG_READ_SECONDS - 0.1
+            if got > 0 and whole:
                 mbps = round(got * 8 / max(seconds, 0.01) / 1e6, 1)
                 long = {"bytes": got, "seconds": round(seconds, 2), "mbps": mbps}
         elif line.startswith(f"{PATH_MARKER}_rtt_err"):

@@ -560,13 +560,14 @@ HF_FAST = RENTALS + line("pypi", CAP_BYTES, 30.0, 0) + line("hf", CAP_BYTES, 0.9
         (HF_SLOW + UP, 12.0),  # no time for the longer read: the fast PyPI fetch does not clear the last one
         (HF_SLOW + UP + "lium_path_long bytes=0 start=1.0 end=11.0\n", 12.0),
         (HF_SLOW + UP + "lium_path_long bytes= start=1.0 end=4.0\n", 12.0),  # a connection failed
+        (HF_SLOW + UP + "lium_path_long bytes=30000000 start=1.0 end=4.0\n", 12.0),  # a connection was stopped early
         (HF_SLOW + UP + "lium_path_long bytes=268435456 start=1.0 end=4.0\n", None),  # fast over several connections
         (HF_FAST + UP, None),
         (SLOW, 12.0),  # slow short fetches alone: never the listing's speed
         (RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", 0, 0.1, 1, "wget: bad address") + UP, 12.0),
         ((HF_SLOW + UP + LONG_64).replace(RENTALS, BRIDGE), 12.0),  # not the renter's path
     ],
-    ids=["long", "no_long", "long_read_nothing", "long_cut", "long_fast", "hf_fast", "both_slow", "hf_failed", "bridge"],
+    ids=["long", "no_long", "long_read_nothing", "long_cut", "long_stopped", "long_fast", "hf_fast", "both_slow", "hf_failed", "bridge"],
 )
 async def test_the_listing_gets_the_long_hugging_face_download(stdout, sent):
     with flags(), patch.dict(module._UNSAVED_DOWNLOADS, clear=True):
@@ -592,8 +593,9 @@ def test_the_script_reads_hugging_face_again_only_after_a_slow_fetch(tmp_path, h
         (tmp_path / name).chmod(0o755)
     with patch.object(module, "LONG_READ_STREAM_BYTES", part):
         script = module.network_script(upload=False)
-    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
-    path = module.parse_path(out.stdout)
+        env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+        out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env)
+        path = module.parse_path(out.stdout)
     assert [r["received"] for r in path["loss"]] == [50, 50]
     assert (path["long_download"] is not None) is long
     if long:

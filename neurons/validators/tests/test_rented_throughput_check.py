@@ -667,14 +667,13 @@ def test_the_network_snapshot_is_taken_when_the_fetches_end():
         [
             "sh",
             "-c",
-            "snap() { echo SNAP; }; printf 'a\\nlium_path_begin\\nloss\\nlium_path_long_begin\\nlium_path_long bytes=1\\nlast' "
+            "snap() { echo SNAP; }; printf 'a\\nlium_path_begin\\nloss\\nlium_path_long bytes=1\\nlast' "
             + module.SNAP_AT_PATH,
         ],
         capture_output=True,
         text=True,
     ).stdout
-    long = ["lium_path_long_begin", "SNAP", "lium_path_long bytes=1", "SNAP"]
-    assert out.splitlines() == ["a", "lium_path_begin", "SNAP", "loss", *long, "last"]
+    assert out.splitlines() == ["a", "lium_path_begin", "SNAP", "loss", "lium_path_long bytes=1", "SNAP", "last"]
     cmd = throughput_command(True, ["c"])
     fetch_run = cmd.split("/usr/bin/docker run")[2]
     assert fetch_run.index("; wait;") > fetch_run.index('echo "lium_path_begin"') and module.SNAP_AT_PATH in fetch_run
@@ -1664,9 +1663,9 @@ async def sent_mbps(ctx) -> float | None:
 
 
 def long_read(rx: int = 0, pod: bool = True) -> str:
-    """The snapshots right before and after a long download of 0.5 Mbps; the rented pod received `rx` bytes meanwhile."""
-    snap = "lium_tp t={} rx=0 tx=0 io=" + (" pod=4242:{}:1000:0:0," if pod else "") + "\n"
-    return snap.format(130.0, 0) + "lium_path_long bytes=625000 start=130.0 end=140.0\n" + snap.format(140.0, rx)
+    """A long download of 0.5 Mbps and the snapshot after it; the rented pod received `rx` bytes since snaps()."""
+    counters = f" pod=4242:{1000 + rx}:1000:0:0," if pod else ""
+    return f"lium_path_long bytes=625000 start=130.0 end=140.0\nlium_tp t=140.0 rx=0 tx=0 io={counters}\n"
 
 
 LONG = long_read()
@@ -1693,9 +1692,10 @@ async def test_an_unusable_reading_keeps_the_last_slow_download_and_a_fast_one_c
         (snaps(during_rx=40_000_000) + disk() + SLOW + LONG, 1, None),
         (snaps(rx_bytes=2_000_000) + disk() + SLOW + LONG, 1, None),  # 8 Mbps before the probe
         (NO_COUNTERS + LONG, 1, None),
-        (SLOW_NET + long_read(rx=40_000_000), 1, None),  # traffic that began after the short fetches
+        # 2 Mbps since the disk container, but 5.6 when all of it fell into the long read
+        (SLOW_NET + long_read(rx=7_000_000), 1, None),
         (SLOW_NET + long_read(pod=False), 1, None),
-        (SLOW_NET + "lium_path_long bytes=625000 start=130.0 end=140.0\n", 1, None),  # no snapshots around it
+        (SLOW_NET + "lium_path_long bytes=625000 start=130.0 end=140.0\n", 1, None),  # no snapshot after it
     ],
     ids=[
         "quiet",
@@ -1705,7 +1705,7 @@ async def test_an_unusable_reading_keeps_the_last_slow_download_and_a_fast_one_c
         "no_host_counters",
         "pod_traffic_in_the_long_read",
         "pod_unreadable_in_the_long_read",
-        "long_read_without_snapshots",
+        "long_read_without_snapshot",
     ],
 )
 async def test_a_slow_rented_reading_counts_only_when_nothing_else_used_the_link(answer, pods, sent):
