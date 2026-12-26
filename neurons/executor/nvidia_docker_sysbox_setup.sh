@@ -25,8 +25,9 @@ SYSBOX_VERSION="0.7.2"
 # on Sysbox hosts whose unit is missing or older. Bump it whenever shift_sysbox_layers_back_at_boot's output changes.
 # 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
 # second carries both programs at a number above both (the validator also compares the program itself at equal numbers).
-# 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear.
-LAYER_RESET_VERSION=8
+# 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear, 8 the layer swap of DAH-8672,
+# 9 the containers link.
+LAYER_RESET_VERSION=9
 # DAH-7354: lium-sysbox-runc's version, written into it; the validator installs it (--install-runtime-wrapper) where it is
 # missing or older, as SYSBOX_RUNTIME_WRAPPER_INSTALL rolls it out. Bump it whenever install_sysbox_runtime_wrapper's
 # output changes.
@@ -970,14 +971,32 @@ shift_sysbox_layers_back_at_boot() {
     # stop (power loss, hard reset) the layer stays shifted, and the restart-policy start at boot mounts the image
     # layers unmapped: every image file is host uid 0, nobody inside the pod, so sudo and apt break (DAH-6503;
     # reproduced: a hard reset always, a clean reboot never). A boot oneshot before Docker shifts such a layer back.
-    local bin unit dropin address mounts root=""
+    local bin unit dropin address mounts seen root=""
     address=$(docker_containerd_address)
     # Docker's effective data-root (its --data-root flag or --config-file included), as check_total_disk_for_vram reads it
-    [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    if [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ]; then
+        root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+        [ -n "$root" ] || layer_reset_step docker-root || return 1
+    fi
     # the disk the reset reads: Docker's own unit waits for a nofail data-disk mount, local-fs.target does not
     mounts=$root
     [ -n "$mounts" ] || mounts=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1])).get("data-root") or "")' \
         "$(host_path /etc/docker/daemon.json)" 2>/dev/null)
+    # DAH-8784: Sysbox 0.7.2 takes a container for removed once /var/lib/docker/containers/<id> is missing, a fixed path.
+    # With Docker's data elsewhere, each stop then deleted what Sysbox keeps for the pod (its containerd, k3s, BuildKit)
+    seen=$(host_path /var/lib/docker/containers)
+    if [ -n "$mounts" ] && [ "${mounts%/}" != /var/lib/docker ] && ! [ "$seen" -ef "$mounts/containers" ]; then
+        # empty, from an earlier data-root; a filled one is the provider's and stays
+        if [ -d "$seen" ] && [ ! -L "$seen" ] && [ -z "$(ls -A "$seen")" ]; then
+            rmdir "$seen" || layer_reset_step containers-link || return 1
+        fi
+        if [ -L "$seen" ] || [ ! -e "$seen" ]; then
+            { mkdir -p "$(dirname "$seen")" && ln -sfn "$mounts/containers" "$seen"; } \
+                || layer_reset_step containers-link || return 1
+        else
+            warn "$seen holds old containers, so Sysbox deletes pod data at each stop: move it away, then run this step again"
+        fi
+    fi
     bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
     unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
     dropin=$(host_path /etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf)
