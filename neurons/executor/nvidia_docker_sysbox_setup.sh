@@ -1980,8 +1980,8 @@ STORAGE_PROBE_MAX_ROOT_KIB=$((2 * 1024 * 1024))
 vloopback_storage_opt_unsupported() {
     # the executor's storage probe without the GPU: a node whose Docker refuses --storage-opt, or accepts it and does
     # not apply it (the containerd snapshotter ignores it, so the container sees the whole host disk), is rented
-    # without a disk limit, so no rental there ever gets a vloopback volume. A timeout or any other error leaves the
-    # plugin repair and mount test to run.
+    # without a container disk limit, and the validator installs the volume plugin its rentals use itself. A timeout or
+    # any other error leaves the plugin repair and mount test to run.
     local out kib
     if out=$(timeout "$VLOOPBACK_CLEANUP_TIMEOUT" docker run --rm --storage-opt size=1g "$VERIFY_IMAGE" df -kP / 2>&1); then
         kib=$(echo "$out" | awk 'NF { last = $2 } END { print last }')
@@ -1992,7 +1992,7 @@ vloopback_storage_opt_unsupported() {
     echo "$out" | grep -qi -e 'storage-opt' -e 'storage opt'
 }
 
-VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so rentals run without a disk limit and never use the plugin."
+VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so a rental's container has no disk limit. The validator installs the volume plugin its rentals use itself."
 # a renter filling an uncapped disk fills the Docker data-root and takes the host down; validators score such a node 0
 STORAGE_LIMIT_MISSING="Docker here cannot limit a container's disk (needs overlay2 on xfs mounted with pquota, not the containerd image store; a size=1g container must see a root of about 1 GiB in df -kP /); one renter can fill it and take the node down."
 # the portal install puts lium in ~/.local/bin, which sudo does not search
