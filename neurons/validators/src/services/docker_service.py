@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import dataclasses
 import enum
+import hashlib
 import ipaddress
 import json
 import logging
@@ -4534,10 +4535,18 @@ async def _run_closing_channel_on_timeout(
     try:
         async with asyncio.timeout(timeout):
             process = await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        # Shield leaves the open running when its caller exits. Close any late answer.
+        opening.add_done_callback(_close_process_opened_late)
+        raise
     except TimeoutError:
         # a cancelled open whose answer comes late leaves its session taken: never cancel it;
         # give it one more timeout to answer and close, else close it whenever it answers
-        done, _ = await asyncio.wait({opening}, timeout=timeout)
+        try:
+            done, _ = await asyncio.wait({opening}, timeout=timeout)
+        except asyncio.CancelledError:
+            opening.add_done_callback(_close_process_opened_late)
+            raise
         if not done:
             opening.add_done_callback(_close_process_opened_late)
             raise ChannelOpenUnanswered(
@@ -4549,6 +4558,10 @@ async def _run_closing_channel_on_timeout(
     try:
         async with asyncio.timeout(timeout):
             return await process.wait()
+    except asyncio.CancelledError:
+        # an abandoned command's open channel keeps the host's only session (MaxSessions=1)
+        process.close()
+        raise
     except TimeoutError:
         await _close_channel_within(process, timeout)
         raise
@@ -5142,6 +5155,12 @@ _RUN_JUPYTER_PATHS = (
     Path("/app/executor_setup/run_jupyter.sh"),
     Path(__file__).resolve().parents[3] / "executor" / "run_jupyter.sh",
 )
+
+
+def _jupyter_url(address: str, port: int, token: str) -> str:
+    """The link to a Jupyter that run_jupyter.sh started: the script serves it under the same path."""
+    path = hashlib.sha256(token.encode()).hexdigest()[:32]
+    return f"http://{address}:{port}/{path}/lab?token={token}"
 
 
 @cache
@@ -15126,7 +15145,10 @@ class DockerService:
                                 container_name=container_name,
                                 failure="Jupyter setup's docker exec ended",
                             )
-                        jupyter_url = f"http://{executor_info.address}:{jupyter_port_map[1]}/lab?token={jupyter_token}"
+                        if image_managed_jupyter:  # the image's start.sh serves Jupyter at the root path
+                            jupyter_url = f"http://{executor_info.address}:{jupyter_port_map[1]}/lab?token={jupyter_token}"
+                        else:
+                            jupyter_url = _jupyter_url(executor_info.address, jupyter_port_map[1], jupyter_token)
 
                     # Add profiler for ssh service installation (covers key
                     # injection + bootstrap + jupyter since the running check)
@@ -18640,7 +18662,7 @@ class DockerService:
                     executor_id=payload.executor_id,
                     pod_id=payload.pod_id,
                     workload_kind=payload.workload_kind,
-                    jupyter_url=f"http://{executor_info.address}:{payload.jupyter_port_map[1]}/lab?token={jupyter_token}",
+                    jupyter_url=_jupyter_url(executor_info.address, payload.jupyter_port_map[1], jupyter_token),
                 )
         except Exception as e:
             log_text = _m(

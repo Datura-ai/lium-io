@@ -2557,6 +2557,14 @@ class ContainerOutboundMessages:
         category="runtime",
         impact="Proceed",
     )
+    # the stored readings could not be read: no hold is known, so the run keeps the backend's stored one
+    STATE_UNREAD = MessageTemplate(
+        event="Container outbound internet check skipped: its stored readings could not be read",
+        reason="CONTAINER_OUTBOUND_STATE_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
 
 
 class IdleDiskWriteMessages:
@@ -3815,8 +3823,8 @@ class RentedPodResourcesMessages:
         impact="Score set to 0",
         remediation=(
             "The rental was created with no swap (memory equal to memory+swap), but memory.swap.max on the "
-            "pod's cgroup or one of its parents is above 0 or max, so the host changed it after create. "
-            "Set memory.swap.max back to 0 and remove whatever raised it."
+            "pod's cgroup and all its parents is above 0 or max, so it was raised after create. On a rental made with "
+            "runc before 1.6 a `systemctl daemon-reload` does this. Set memory.swap.max back to 0."
         ),
     )
     SWAP_ALLOWED_RECORDED = MessageTemplate(

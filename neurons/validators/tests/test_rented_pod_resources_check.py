@@ -31,6 +31,7 @@ SETTINGS = "neurons.validators.src.services.task.checks.rented_pod_resources.set
 
 
 GIB = 2**30
+MEMSWAP_ONE_BYTE = 16 * GIB + 1  # how a rental is created without swap
 # a 4-node host, about 62 GiB of RAM per NUMA node (kB)
 FOUR_NODES = "0:65000000,1:65000000,2:65000000,3:65000000,"
 
@@ -379,6 +380,8 @@ async def test_cgroup_written_directly_is_seen(context_factory, cgroup_cpuset, c
         (";4294967296;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # the pod's own scope raised
         (";max;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),
         (";1;max;max", _container(), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),  # any byte above 0 at every level
+        (";0;max", _container(memswap=MEMSWAP_ONE_BYTE), [], Msg.RESOURCES_OK.reason),
+        (";max;max", _container(memswap=MEMSWAP_ONE_BYTE), ["swap_allowed"], Msg.SWAP_ALLOWED.reason),
         (";max", _container(memswap=32 * GIB), [], Msg.RESOURCES_OK.reason),  # created with swap: not judged
         (";max", _container(memory=0, memswap=0), [], Msg.RESOURCES_OK.reason),  # no memory limit recorded
         ("", _container(), [], Msg.RESOURCES_OK.reason),  # cgroup v1 or unreadable: nothing seen, nothing judged

@@ -3,6 +3,7 @@ is gocryptfs-encrypted the script must be piped into the container, not copied i
 ciphertext volume, or `chmod /root/run_jupyter.sh` fails and every install comes back FAILED."""
 
 import contextlib
+import hashlib
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,6 +64,9 @@ async def test_install_jupyter_passes_the_pods_volume_encryption(monkeypatch, st
 
     assert isinstance(result, JupyterServerInstalled)
     assert service.run_jupyter_kwargs["encrypted_local_volume"] is encrypted
+    token = service.run_jupyter_kwargs["jupyter_token"]
+    path = hashlib.sha256(token.encode()).hexdigest()[:32]  # as run_jupyter.sh
+    assert result.jupyter_url == f"http://1.2.3.4:60110/{path}/lab?token={token}"
 
 
 @pytest.mark.asyncio

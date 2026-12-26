@@ -129,7 +129,9 @@ def calculate_scores(
         actual_score = 0.0
         job_score = 0.0
         warning_messages.append(
-            "Rented throughput reading could not run in several cycles in a row"
+            "A rented pod has no outbound internet"
+            if ctx.rented_outbound_failed
+            else "Rented throughput reading could not run in several cycles in a row"
             if ctx.rented_throughput_not_run
             # the portal matches the prefix; the detail after it names the side and its values
             else "A rented pod gets far too little network or disk throughput"

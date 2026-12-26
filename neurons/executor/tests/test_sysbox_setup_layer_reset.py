@@ -118,13 +118,45 @@ def test_the_unit_carries_the_version_the_validator_compares(tmp_path):
     assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
 
 
-def _install_on_a_live_host(root, enable_fails: bool) -> subprocess.CompletedProcess:
+@pytest.mark.parametrize(
+    ("data_root", "before", "link"),
+    [
+        ("/data/docker", None, "/data/docker/containers"),
+        ("/data/docker", "empty", "/data/docker/containers"),
+        ("/data/docker", "old link", "/data/docker/containers"),
+        ("/data/docker", "filled", None),  # the provider's old containers: kept, and the step fails
+        ("/var/lib/docker", None, None),
+    ],
+)
+def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_root, before, link):
+    (tmp_path / "etc/docker").mkdir(parents=True)
+    (tmp_path / "etc/docker/daemon.json").write_text(json.dumps({"data-root": data_root}))
+    seen = tmp_path / "var/lib/docker/containers"
+    if before:
+        seen.parent.mkdir(parents=True)
+        os.symlink("/old/containers", seen) if before == "old link" else seen.mkdir()
+    if before == "filled":
+        (seen / "aaaa").mkdir()
+        with pytest.raises(subprocess.CalledProcessError):
+            _install(tmp_path)
+        assert (seen / "aaaa").is_dir()
+        return
+
+    _install(tmp_path)
+
+    assert (os.readlink(seen) if seen.is_symlink() else None) == link
+
+
+def _install_on_a_live_host(
+    root, enable_fails: bool, data_root: str = "/var/lib/docker", stand_ins: str = ""
+) -> subprocess.CompletedProcess:
     # the live-host path (no SYSBOX_SETUP_HOST_ROOT), its files under `root`; systemctl and docker are stand-ins
     log = root / "systemctl.log"
     script = (
         f'host_path() {{ echo "{root}$1"; }}\nwarn() {{ echo "WARN $*"; }}\n'
         + f'systemctl() {{ echo "$*" >> "{log}"; [ "$1" = enable ] && {"return 1" if enable_fails else "return 0"}; [ "$1" = is-active ] && return 1; return 0; }}\n'
-        + f'docker() {{ echo "docker $*" >> "{log}"; return 1; }}\n'
+        + f'docker() {{ echo "docker $*" >> "{log}"; echo "{data_root}"; }}\n'
+        + stand_ins
         + f"LAYER_RESET_VERSION={_layer_reset_version()}\n"
         + _function("docker_containerd_address")
         + _function("systemd_quote")
@@ -151,6 +183,50 @@ def test_a_failed_enable_leaves_no_docker_dependency_and_no_new_version(tmp_path
     assert not dropin.exists()
     unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
     assert not unit.startswith("# lium-layer-reset-version=")
+
+
+def test_with_the_data_root_unknown_nothing_is_installed(tmp_path):
+    result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="")
+
+    assert result.returncode != 0
+    assert not (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()
+
+
+@pytest.mark.parametrize("why", ["old containers", "a file above it", "a folder that stays"])
+def test_without_the_containers_link_the_reset_is_installed_but_no_version_is_recorded(tmp_path, why):
+    seen = tmp_path / "var/lib/docker/containers"
+    if why == "a file above it":
+        seen.parent.parent.mkdir(parents=True)
+        seen.parent.write_text("")
+    else:
+        (seen / "aaaa" if why == "old containers" else seen).mkdir(parents=True)
+    busy = 'rmdir() { echo "rmdir: Device or resource busy" >&2; return 1; }\n' if why == "a folder that stays" else ""
+
+    result = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker", stand_ins=busy)
+
+    assert result.returncode != 0
+    assert "move it away, then run this step again" in result.stderr.splitlines()[-1]
+    assert (tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").exists()
+    assert (tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf").exists()
+    unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+    # the validator reads no version line, so it runs the step again
+    assert unit.splitlines()[0] == f"# lium-layer-reset-no-link-version={_layer_reset_version()}"
+
+    (tmp_path / "systemctl.log").unlink()
+    again = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker", stand_ins=busy)
+
+    assert again.returncode != 0
+    assert again.stderr.splitlines()[-1] == result.stderr.splitlines()[-1]
+    calls = (tmp_path / "systemctl.log").read_text()
+    assert "daemon-reload" not in calls and "enable" not in calls  # pods may run by now
+
+    if why == "old containers":
+        seen.rename(tmp_path / "moved")
+        moved = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker")
+        assert moved.returncode == 0, moved.stderr
+        unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+        assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
+        assert "no-link" not in unit
 
 
 def test_once_enable_works_the_next_install_adds_the_dependency_and_the_version(tmp_path):
@@ -207,7 +283,7 @@ def _install_mode_answer(root, fail: str = "", why: str = "boom") -> str:
     script = (
         f'host_path() {{ echo "{root}$1"; }}\nid() {{ echo 0; }}\n'
         + 'command() { [ "$1" = -v ] && { [ "$FAIL:$2" != no-systemd:systemctl ]; return; }; builtin command "$@"; }\n'
-        + f"docker() {{ return 1; }}\nFAIL={fail!r}\nWHY={why!r}\n"
+        + f"docker() {{ echo /var/lib/docker; }}\nFAIL={fail!r}\nWHY={why!r}\n"
         + f'systemctl() {{ echo "$1" >> "{log}"; case "$FAIL:$1:$(grep -c . "{log}")" in '
         + "daemon-reload:daemon-reload:3|enable:enable:*|last-daemon-reload:daemon-reload:5) "
         + 'echo "$WHY" >&2; return 1;; *:is-active:*) return 1;; esac; return 0; }\n'
