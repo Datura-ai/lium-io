@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import errno
 import functools
 import logging
 import re
@@ -33,6 +34,7 @@ from services.gpu_reset import renter_gpu_reset_in_progress
 from services.rental_docker_sdk import _authorized_keys_lock
 from services.redis_service import (
     EXECUTOR_CREATE_LOCK_TIMEOUT,
+    IN_CONTAINER_SSH_BOOTSTRAP_PATH,
     RECENT_FILLER_PREFIX,
     RECENT_FILLER_TTL_SECONDS,
     STOPPED_BY_RECOVERY_PREFIX,
@@ -49,6 +51,7 @@ from .port_connectivity import PortConnectivityCheck
 from .provider_maintenance import maintenance_failure, maintenance_window_at_cycle_start
 from .rental_owner import rental_of_this_node
 from .rental_verification import _deleting_pod_states
+from .rented_pod_ssh import tcp_connect_fault
 from .task_time import task_seconds_left
 from .port_count import (
     port_count_below_listing_floor,
@@ -481,6 +484,7 @@ class TenantEnforcementCheck:
                 if self.recover_stale_pods:
                     await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status, recorded_id=recorded_id)
                     await _forget_unknown_rental_state(ctx, pod_id)
+                    await _reopen_closed_ssh(ctx, pod, recorded_id or pod_container_name)
             elif pod.container_name_pending and _within_container_name_grace(pod):
                 # DAH-4315: the backend lists a pod before it records the container's name, so
                 # its container may still be being created. Judged next cycle, not penalised.
@@ -1488,6 +1492,35 @@ async def _restore_missing_volume_mount(
             )
         )
     return running
+
+
+# No sshd before an encrypted volume is mounted: the renter's writes would land unencrypted on the host disk.
+_REOPEN_SSH_SCRIPT = (
+    f"[ -f {IN_CONTAINER_SSH_BOOTSTRAP_PATH} ] || exit 0; "
+    "if grep -q ' /lium-cipher ' /proc/mounts; then "
+    "grep -q '^/lium-cipher .* fuse.gocryptfs ' /proc/mounts || exit 0; fi; "
+    f"exec sh {IN_CONTAINER_SSH_BOOTSTRAP_PATH}"
+)
+
+
+async def _reopen_closed_ssh(ctx: Context, pod: RentedPod, container: str) -> None:
+    """Run the pod's own SSH bootstrap again when its container runs but its SSH port is closed. Best effort, detached:
+    the script adopts a running sshd and locks against a second run."""
+    if not pod.ssh_port or pod.status != "RUNNING":
+        return
+    with contextlib.suppress(asyncssh.Error, OSError):  # no time left or a dead session: judged later
+        async with asyncio.timeout(max(0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+            probe = await tcp_connect_fault(
+                ctx.executor.address, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
+            )
+            if probe.errno != errno.ECONNREFUSED:
+                return
+            result = await ctx.ssh.run(
+                f"/usr/bin/docker exec -d -u 0 {shlex.quote(container)} sh -c {shlex.quote(_REOPEN_SSH_SCRIPT)}",
+                timeout=10,
+            )
+        extra = {**ctx.default_extra, "pod_id": pod.pod_id, "exit_status": result.exit_status}
+        logger.warning(_m("POD_SSH_CLOSED_BOOTSTRAP_RERUN", extra=get_extra_info(extra)))
 
 
 async def _reprobe_split_shortfall(

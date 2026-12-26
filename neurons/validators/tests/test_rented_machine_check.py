@@ -3,6 +3,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1626,6 +1627,63 @@ async def test_tenant_enforcement_takes_no_lock_for_a_running_pod_without_a_reco
 
     lock.acquire.assert_not_awaited()
     docker.forget_recovery_stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("connect_errno", "status", "seconds_left", "reruns"),
+    [
+        (111, "RUNNING", None, 1),
+        (None, "RUNNING", None, 0),
+        (113, "RUNNING", None, 0),
+        (111, "REBOOTING", None, 0),
+        (111, "RUNNING", 20, 0),  # inside the reserve kept for the node's result
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_running_pod_whose_ssh_port_is_closed_gets_its_bootstrap_again(
+    monkeypatch, connect_errno, status, seconds_left, reruns
+):
+    async def connect(*_args):
+        await asyncio.sleep(0)
+        return SimpleNamespace(errno=connect_errno)
+
+    monkeypatch.setattr(rented_machine_module, "tcp_connect_fault", connect)
+    ssh = AsyncMock()
+    ctx = SimpleNamespace(
+        executor=SimpleNamespace(address="203.0.113.1"),
+        ssh=ssh,
+        default_extra={},
+        started_at_monotonic=time.monotonic(),
+        deadline_monotonic=None if seconds_left is None else time.monotonic() + seconds_left,
+    )
+    pod = RentedPod(pod_id="pod-1", container_name="pod_pod-1", ssh_port=2222, status=status)
+
+    await rented_machine_module._reopen_closed_ssh(ctx, pod, "pod_pod-1")
+
+    assert ssh.run.await_count == reruns
+    if reruns:
+        command = ssh.run.await_args.args[0]
+        assert command.startswith("/usr/bin/docker exec -d -u 0 pod_pod-1 sh -c ")
+        assert "exec sh /tmp/lium-ssh-bootstrap.sh" in command
+
+
+@pytest.mark.parametrize(
+    ("mounts", "runs"),
+    [
+        ("overlay / overlay rw 0 0\n", True),
+        ("/dev/sda1 /lium-cipher ext4 rw 0 0\n", False),
+        ("/dev/sda1 /lium-cipher ext4 rw 0 0\n/lium-cipher /root fuse.gocryptfs rw 0 0\n", True),
+    ],
+)
+def test_ssh_stays_closed_until_an_encrypted_volume_is_mounted(tmp_path, mounts, runs):
+    (tmp_path / "mounts").write_text(mounts)
+    (tmp_path / "bootstrap.sh").write_text("echo started\n")
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", str(tmp_path / "mounts"))
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+
+    assert (result.returncode, result.stdout) == (0, "started\n" if runs else "")
 
 
 def _recovery_redis(lock, marks: dict[str, str]) -> Mock:

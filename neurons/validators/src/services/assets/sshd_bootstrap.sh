@@ -586,7 +586,8 @@ watchdog_loop() {
 spawn_watchdog() {
     if [ -f "$WATCHDOG_PIDFILE" ]; then
         watchdog_pid="$(cat "$WATCHDOG_PIDFILE" 2>/dev/null || true)"
-        if [ -n "${watchdog_pid:-}" ] && kill -0 "$watchdog_pid" 2>/dev/null; then
+        # /run outlives a container restart, where the recorded number can be another process's
+        if [ -n "${watchdog_pid:-}" ] && grep -qs -e --watchdog-loop "/proc/$watchdog_pid/cmdline"; then
             log "sshd watchdog already running with pid $watchdog_pid"
             return 0
         fi
@@ -611,7 +612,7 @@ spawn_watchdog() {
 spawn_extras_install() {
     [ -f "$EXTRAS_DONE" ] && return 0
     extras_pid="$(cat "$EXTRAS_PIDFILE" 2>/dev/null || true)"
-    if [ -n "${extras_pid:-}" ] && kill -0 "$extras_pid" 2>/dev/null; then
+    if [ -n "${extras_pid:-}" ] && grep -qs -e --install-extras "/proc/$extras_pid/cmdline"; then
         return 0
     fi
     if command -v nohup >/dev/null 2>&1; then
