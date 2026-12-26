@@ -168,6 +168,7 @@ STUBS = {
     # the real `sysbox-runc --version`: the name alone on line 1, the version on line 2
     "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.2}\\n\\tcommit:\\tabc123\\n"\n',
     "fusermount3": "#!/bin/bash\nexit 0\n",
+    "dpkg-query": '#!/bin/bash\nprintf "%b" "${STUB_DPKG:-}"\n',
     "lspci": '#!/bin/bash\necho "${STUB_LSPCI:-17:00.0 3D controller: NVIDIA Corporation GH100 [H100 SXM5 80GB] (rev a1)}"\n',
     # loads the legacy iptables modules into the fixture /proc/modules, or fails with STUB_MODPROBE_FAILS
     "modprobe": textwrap.dedent(
@@ -312,6 +313,31 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="bash installer"
 # ── kernel ───────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize(
+    ("kernel", "installed", "packages"),
+    [
+        ("5.15.0-130-generic", "", "linux-generic-hwe-22.04"),
+        ("5.15.0-1121-nvidia", "", "linux-nvidia-hwe-22.04"),
+        # the prebuilt driver modules of the running kernel line, not the per-build package next to them
+        (
+            "5.15.0-1121-nvidia",
+            "ii linux-modules-nvidia-570-server-open-5.15.0-1121-nvidia\\nii linux-modules-nvidia-570-server-open-nvidia\\n",
+            "linux-nvidia-hwe-22.04 linux-modules-nvidia-570-server-open-nvidia-hwe-22.04",
+        ),
+    ],
+)
+def test_an_old_2204_kernel_gets_the_newer_kernel_of_its_own_line(tmp_path, kernel, installed, packages):
+    rc, out, _ = run_check(tmp_path, "check_kernel", env={"STUB_KERNEL": kernel, "STUB_DPKG": installed})
+    assert rc == 1
+    assert f"sudo apt-get install -y {packages} && sudo reboot" in out
+
+
+def test_an_old_kernel_and_an_old_driver_are_named_in_one_run(tmp_path):
+    proc = run_script(tmp_path, env={"STUB_KERNEL": "5.15.0-130-generic", "STUB_NV_DRIVER": "570.1.1"})
+    assert proc.returncode == 1
+    assert "is below 5.19" in proc.stdout and "NVIDIA driver 570.1.1 is below" in proc.stdout
+
+
 # ── docker ───────────────────────────────────────────────────────────────────
 
 
@@ -416,6 +442,15 @@ def test_driver_fix_keeps_the_open_module_where_it_is_needed(tmp_path, env, file
     rc, out, _ = run_check(tmp_path, "check_nvidia_driver", env=env, files=files)
     assert rc == 1
     assert f"sudo apt-get install -y {package}" in out
+
+
+def test_the_driver_fix_moves_fabric_manager_along_where_it_is_installed(tmp_path):
+    _bin_dir(tmp_path, with_jq=False)
+    fabric = tmp_path / "bin" / "nv-fabricmanager"
+    fabric.write_text("#!/bin/bash\n")
+    fabric.chmod(0o755)
+    _, out, _ = run_check(tmp_path, "check_nvidia_driver", env={"STUB_NV_DRIVER": "570.1.1"})
+    assert "sudo apt-get install -y nvidia-driver-580-server nvidia-fabricmanager-580 && sudo reboot" in out
 
 
 def test_blackwell_without_a_driver_gets_the_open_module_from_pci(tmp_path):

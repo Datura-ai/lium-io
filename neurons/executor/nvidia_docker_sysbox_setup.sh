@@ -1388,6 +1388,16 @@ check_arch() {
     pf_fix "Architecture $arch — sysbox ships for x86_64 and aarch64 only." "Use an x86_64 or aarch64 host."
 }
 
+hwe_2204_packages() {
+    # $1 the running kernel. A host on NVIDIA's own kernel (DGX OS 6) stays on that line, and a driver that came as
+    # prebuilt modules needs them for the new kernel too, or the GPUs are gone after the reboot.
+    local flavour=generic modules
+    case "$1" in *-nvidia*) flavour=nvidia ;; esac
+    modules=$(dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' 'linux-modules-nvidia-*' 2>/dev/null \
+        | sed -nE "s/^ii *(linux-modules-nvidia-[0-9]+(-server)?(-open)?)-$flavour\$/\\1/p" | tail -1)
+    echo "linux-$flavour-hwe-22.04${modules:+ $modules-$flavour-hwe-22.04}"
+}
+
 check_kernel() {
     local kernel version_id
     kernel=$(uname -r)
@@ -1402,8 +1412,8 @@ check_kernel() {
     version_id=$(os_release_field VERSION_ID)
     case "$version_id" in
         22.04) pf_fix "Kernel $kernel is below 5.19 — sysbox cannot pass GPUs through without ID-mapped mounts." \
-                   "sudo apt-get install -y linux-generic-hwe-22.04 && sudo reboot" \
-                   "Before rebooting: stop any rentals; 'dkms status' must list the nvidia module or the driver will not load on the new kernel." \
+                   "sudo apt-get install -y $(hwe_2204_packages "$kernel") && sudo reboot" \
+                   "Before rebooting: stop any rentals; 'dkms status' must list the nvidia module, or the command above a linux-modules-nvidia package, or the driver will not load on the new kernel." \
                    "If this kernel is known to carry the ID-mapped mounts backport: $(self_cmd SYSBOX_SKIP_KERNEL_CHECK=1)" ;;
         20.04) pf_fix "Kernel $kernel is below 5.19 and Ubuntu 20.04 tops out at 5.15 even with HWE." \
                    "Upgrade the host to Ubuntu 22.04 or newer (sudo do-release-upgrade), then re-run this script." ;;
@@ -1559,17 +1569,19 @@ nvidia_driver_package() {
 driver_fix_lines() {
     # $1 the validators' minimum. A newer driver of another branch can still be below its own branch's floor, so the fix
     # names the minimum's branch, and offers apt's package only when the version apt would install reaches the minimum.
-    local required=$1 branch=${1%%.*} pkg candidate
+    local required=$1 branch=${1%%.*} pkg candidate fabric=""
     pkg=$(nvidia_driver_package)
     pkg=${pkg/580/$branch}
     # LC_ALL=C: apt translates "Candidate:". awk ends the pipe so no version (none, no package, no apt-cache) is an
     # empty string, not a failure that set -e would turn into an exit before the fix lines print.
     candidate=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null \
         | awk '$1 == "Candidate:" && $2 ~ /^[0-9]+(\.[0-9]+)+/ { sub(/[^0-9.].*/, "", $2); print $2; exit }')
+    # NVSwitch servers (HGX, DGX): CUDA works only while Fabric Manager has the driver's exact version
+    command -v nv-fabricmanager &>/dev/null && fabric=1
     if [ -n "$candidate" ] && version3_ge "$candidate" "$required"; then
-        echo "sudo apt-get install -y $pkg && sudo reboot   # stop rentals first; apt installs $candidate"
+        echo "sudo apt-get install -y $pkg${fabric:+ nvidia-fabricmanager-$branch} && sudo reboot   # stop rentals first; apt installs $candidate"
     else
-        echo "Install NVIDIA's $branch-branch driver $required or later from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
+        echo "Install NVIDIA's $branch-branch driver $required or later${fabric:+, and Fabric Manager in the same version,} from your vendor (apt's $pkg is ${candidate:-not available} here), stop rentals first, then reboot."
     fi
     echo "After the reboot: $(self_cmd --check)"
 }
@@ -2218,6 +2230,7 @@ fi
 step 1 7 "Pre-flight checks"
 
 if ! check_root || ! preflight_blocking; then
+    check_nvidia_driver || true   # a new kernel and a new driver share one reboot
     preflight_summary || true
     echo "  Fix the lines above and re-run. Nothing was installed."
     exit 1
