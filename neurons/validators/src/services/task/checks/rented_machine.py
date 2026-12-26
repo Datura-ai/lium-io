@@ -1508,19 +1508,19 @@ async def _reopen_closed_ssh(ctx: Context, pod: RentedPod, container: str) -> No
     the script adopts a running sshd and locks against a second run."""
     if not pod.ssh_port or pod.status != "RUNNING":
         return
-    with contextlib.suppress(asyncssh.Error, OSError):  # a dead session is judged by the steps after this one
-        probe = await tcp_connect_fault(
-            ctx.executor.address, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
-        )
-        if probe.errno != errno.ECONNREFUSED:
-            return
-        await ctx.ssh.run(
-            f"/usr/bin/docker exec -d -u 0 {shlex.quote(container)} sh -c {shlex.quote(_REOPEN_SSH_SCRIPT)}",
-            timeout=10,
-        )
-        logger.warning(
-            _m("POD_SSH_CLOSED_BOOTSTRAP_RERUN", extra=get_extra_info({**ctx.default_extra, "pod_id": pod.pod_id}))
-        )
+    with contextlib.suppress(asyncssh.Error, OSError):  # no time left or a dead session: judged later
+        async with asyncio.timeout(max(0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+            probe = await tcp_connect_fault(
+                ctx.executor.address, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
+            )
+            if probe.errno != errno.ECONNREFUSED:
+                return
+            result = await ctx.ssh.run(
+                f"/usr/bin/docker exec -d -u 0 {shlex.quote(container)} sh -c {shlex.quote(_REOPEN_SSH_SCRIPT)}",
+                timeout=10,
+            )
+        extra = {**ctx.default_extra, "pod_id": pod.pod_id, "exit_status": result.exit_status}
+        logger.warning(_m("POD_SSH_CLOSED_BOOTSTRAP_RERUN", extra=get_extra_info(extra)))
 
 
 async def _reprobe_split_shortfall(

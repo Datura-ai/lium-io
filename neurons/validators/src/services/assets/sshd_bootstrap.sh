@@ -612,7 +612,7 @@ spawn_watchdog() {
 spawn_extras_install() {
     [ -f "$EXTRAS_DONE" ] && return 0
     extras_pid="$(cat "$EXTRAS_PIDFILE" 2>/dev/null || true)"
-    if [ -n "${extras_pid:-}" ] && kill -0 "$extras_pid" 2>/dev/null; then
+    if [ -n "${extras_pid:-}" ] && grep -qs -e --install-extras "/proc/$extras_pid/cmdline"; then
         return 0
     fi
     if command -v nohup >/dev/null 2>&1; then
