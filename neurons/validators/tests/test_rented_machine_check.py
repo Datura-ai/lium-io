@@ -3255,8 +3255,9 @@ async def test_the_rented_halt_reports_the_container_of_a_sibling_pod_being_dele
         ("pod_gone", "c-gone", True, True),
         ("pod_someone_else", "c-gone", True, False),
         ("pod_gone", "c-before", True, False),
-        ("pod_gone", "", True, False),
-        ("pod_gone", None, True, False),
+        ("pod_gone", "", True, True),
+        ("pod_gone", None, True, True),
+        ("pod_someone_else", None, True, False),
         ("pod_gone", "c-gone", False, False),
     ],
 )
@@ -3270,7 +3271,7 @@ async def test_a_pod_being_deleted_owns_its_gpu_process(context_factory, other, 
     )
     pod = {"pod_id": "pod-gone", "container_name": "pod_gone", "container_id": recorded_id}
     if recorded_id is None:
-        del pod["container_id"]  # an older backend
+        del pod["container_id"]  # an older backend: the name is all there is, as for a rented pod
     # cleanup_pending_by_executor stays empty: it leaves out a delete that was not sent to the node yet
     ctx.state.rented_data.deleting_pods_by_executor = {ctx.executor.uuid: [pod]} if deleting else {}
     ctx.state.specs["docker"] = {"containers": [{"name": other, "container_id": "c-gone" if other == "pod_gone" else "c"}]}

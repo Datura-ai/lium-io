@@ -126,12 +126,12 @@ def _pod_exec_host_bound(deadline: float | None) -> int:
 
 
 def _deleting_containers(ctx: Context, deleting_pods: list[dict[str, str]]) -> list[str]:
-    """The scanned containers of the node's pods being deleted, by recorded id (an older backend sends none)."""
+    """The containers of the node's pods being deleted; without a recorded id the name is all there is."""
     scraped = _scraped_container_ids(ctx)
     return [
         pod["container_name"]
         for pod in deleting_pods
-        if pod.get("container_id") and scraped.get(pod["container_name"]) == pod["container_id"]
+        if _is_the_created_container(pod.get("container_id"), scraped.get(pod["container_name"], ""))
     ]
 
 
