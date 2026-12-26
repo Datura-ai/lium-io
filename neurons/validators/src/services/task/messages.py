@@ -2635,13 +2635,6 @@ class VerifyXMessages:
         category="env",
         impact="Proceed",
     )
-    COLD_RETRY = MessageTemplate(
-        event="VerifyX second download sample",
-        reason="VERIFYX_COLD_RETRY",
-        severity="info",
-        category="env",
-        impact="Proceed",
-    )
     VERIFY_FAILED = _verify_failed(
         label="",
         reason_suffix="",
@@ -3458,6 +3451,30 @@ class SpecFloorMessages:
         remediation=(
             "Report the machine's real specs: at least one CPU core, 4 GB of RAM per GPU, one card per "
             "counted GPU, and each card's own GPU UUID."
+        ),
+    )
+
+
+class ReclaimableSecureMessages:
+    """A Secure node on a machine its cloud can take back at any time. REJECTED fails the validation of a free node."""
+
+    OK = MessageTemplate(
+        event="Machine type check passed",
+        reason="RECLAIMABLE_SECURE_OK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    REJECTED = MessageTemplate(
+        event="Secure node on a Spot or preemptible cloud machine",
+        reason="RECLAIMABLE_SECURE_REJECTED",
+        severity="error",
+        category="env",
+        impact="Validation fails while the node is Secure and not rented. A running rental is not touched",
+        remediation=(
+            "The cloud can take this machine back at any time, so it can't be Secure. Open the node in the Provider "
+            "Portal, click Change Tier and pick Spot or FLEX. A node can change tier once every 24 hours. Or run it on a "
+            "machine that is not Spot or preemptible."
         ),
     )
 

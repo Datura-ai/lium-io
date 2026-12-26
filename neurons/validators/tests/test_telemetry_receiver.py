@@ -198,8 +198,8 @@ def test_unverified_request_has_no_executor_identity(receiver, caplog, failure):
     [
         lambda: b"{",
         lambda: b"{}",
-        lambda: report(-95000),
-        lambda: report(60000),
+        lambda: report(-660_000),
+        lambda: report(660_000),
         lambda: report().replace(b'"dirty_bytes":100', b'"dirty_bytes":-1'),
     ],
     ids=["malformed", "empty", "expired", "future", "negative-dirty"],
@@ -233,6 +233,13 @@ def test_malformed_or_foreign_containers_are_rejected(receiver, change):
     response = requests.post(base + REPORT_PATH, timeout=3, data=body, headers=headers(key, body))
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("offset", [-540_000, 540_000], ids=["behind", "ahead"])
+def test_a_host_with_a_wrong_clock_is_heard(receiver, offset):
+    base, key, _ = receiver
+
+    assert submit(base, key, time.time_ns() // 1_000_000 + offset) == 204
 
 
 @pytest.fixture
@@ -331,6 +338,20 @@ def test_verified_key_is_required_and_rate_is_per_executor(registered_receiver, 
     assert submit(client, another, now) == 204
     redis.hget.return_value = None
     assert submit(client, key, now + 2) == 401
+
+
+def test_a_late_retry_does_not_block_the_next_report(clock, registered_receiver):
+    client, redis = registered_receiver
+    key = Ed25519PrivateKey.generate()
+    redis.hget.return_value = binding(uuid4(), key)
+    measured = time.time_ns() // 1_000_000
+    clock.now = 25
+    assert submit(client, key, measured) == 204
+
+    clock.now = 29
+    assert submit(client, key, measured + 30_000) == 429
+    clock.now = 30
+    assert submit(client, key, measured + 30_000) == 204
 
 
 def test_same_measurement_stays_rejected_after_reregistration(registered_receiver):

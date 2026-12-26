@@ -2298,9 +2298,7 @@ def test_the_probe_runs_last_before_scoring_and_never_in_dry_run(monkeypatch):
     assert ids.index("RentalProbeCheck") == ids.index("CachedTemplateVerificationCheck") + 1
     # DAH-5320: only the shadow idle disk write sits between the probe and scoring
     assert ids.index("RentalProbeCheck") == ids.index("IdleDiskWriteCheck") - 1
-    # DAH-5462: then VerifyX's cold-sample retry, in the time every other check left
-    assert ids.index("IdleDiskWriteCheck") == ids.index("VerifyXColdRetryCheck") - 1
-    assert ids.index("VerifyXColdRetryCheck") == ids.index("ScoreCheck") - 2
+    assert ids.index("IdleDiskWriteCheck") == ids.index("ScoreCheck") - 2
     assert ids.index("RentalProbeCheck") > ids.index("PortConnectivityCheck")
     assert ids.index("RentalProbeCheck") > ids.index("TenantEnforcementCheck")
     dry = [
@@ -2311,10 +2309,9 @@ def test_the_probe_runs_last_before_scoring_and_never_in_dry_run(monkeypatch):
     # the rental egress guard sits between ScoreCheck and FinalizeCheck (DAH-6442), in the run and at completion
     # (DAH-6855)
     score = fast.index("ScoreCheck")
-    assert fast[score - 4 : score] == [
+    assert fast[score - 3 : score] == [
         "RentalProbeCheck",
         "IdleDiskWriteCheck",
-        "VerifyXColdRetryCheck",
         "LiumdVerifyCheck",
     ]
 
