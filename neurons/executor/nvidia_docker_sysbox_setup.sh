@@ -26,7 +26,8 @@ SYSBOX_VERSION="0.7.2"
 # 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
 # second carries both programs at a number above both (the validator also compares the program itself at equal numbers).
 # 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear.
-LAYER_RESET_VERSION=8
+# 10 undoes the shifts of several failed starts (9 is another open branch's).
+LAYER_RESET_VERSION=10
 # DAH-7354: lium-sysbox-runc's version, written into it; the validator installs it (--install-runtime-wrapper) where it is
 # missing or older, as SYSBOX_RUNTIME_WRAPPER_INSTALL rolls it out. Bump it whenever install_sysbox_runtime_wrapper's
 # output changes.
@@ -458,7 +459,8 @@ def docker_running():
 
 
 def back(i, base):
-    return i - base if base <= i < base + RANGE else i
+    # every failed Sysbox start adds base once more to an entry it finds shifted, so it can lie at 2, 3, ... times base
+    return i % base if i >= base and i % base < RANGE else i
 
 
 def subid(name):
@@ -477,6 +479,8 @@ def subid(name):
 def pod_base(i, ids):
     # the start of the RANGE-sized slice of sysbox's range that id i falls in; None outside it (not shifted)
     start, count = ids
+    if count == RANGE and i % start < RANGE and i >= start:
+        return start  # the only slice, shifted once or more often
     return start + (i - start) // RANGE * RANGE if start <= i < start + count else None
 
 

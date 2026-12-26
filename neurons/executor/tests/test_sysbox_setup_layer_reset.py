@@ -647,6 +647,20 @@ def test_one_stopped_layer_gets_all_its_owners_back_also_under_a_clean_top(tmp_p
     assert reset["layer_mode"](layer) == reset["CLEAN"]
 
 
+@pytest.mark.parametrize(("mode", "top"), [("layer", 0), ("layer", 1), ("boot", 1)])
+def test_a_layer_shifted_by_several_failed_starts_gets_its_owners_back(tmp_path, mode, top):
+    # a pod whose GPU was gone: each failed start shifted the files once more, the top directory only once
+    reset, fs = _fake_fs(tmp_path)
+    fs.owners = {p: uid + 2 * POD_BASE for p, uid in fs.owners.items()}
+    fs.owners[str(fs.upper / "sudo")] = 0  # written again by the last start
+    fs.owners[str(fs.upper)] = top * POD_BASE
+    if mode == "layer":
+        assert reset["layer_mode"](str(fs.upper)[len(str(tmp_path)):]) == reset["SHIFTED_BACK"]
+    else:
+        reset["main"]()
+    assert fs.owners == {p: 1000 if p.endswith("renterfile") else 0 for p in fs.modes}
+
+
 def test_one_layer_is_left_alone_when_its_owners_are_not_one_pods(tmp_path):
     reset, fs = _fake_fs(tmp_path)
     boot_journal = reset["JOURNAL"]
