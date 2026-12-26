@@ -191,6 +191,7 @@ sudo apt update
 sudo apt install --install-recommends linux-generic-hwe-22.04
 sudo reboot
 ```
+On NVIDIA's own kernel (`uname -r` ends in `-nvidia`, as on DGX OS 6) install `linux-nvidia-hwe-22.04` instead. The setup script below prints the right command, including the driver's modules where they came prebuilt.
 
 Installation of sysbox (as root; `sudo ./nvidia_docker_sysbox_setup.sh --check` only runs the host checks)
 ```shell
