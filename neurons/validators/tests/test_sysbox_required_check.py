@@ -178,8 +178,12 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rented", [False, True])
-async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_at_once(context_factory, rented):
+@pytest.mark.parametrize("rental_list", ["idle", "rented", "unread"])
+async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_started(
+    context_factory, mock_ssh_client, rental_list
+):
+    rented = rental_list == "rented"
+    rented_data = {"idle": RentedExecutorsResponse(executors={}), "rented": _rented_data(), "unread": None}[rental_list]
     error = (
         "Sysbox runtime does not support GPU access. docker: OCI runtime create failed: failed to get config from "
         "sysbox-fs: failed to get sysbox-fs mountpoint: dial unix /run/sysbox/sysfs.sock: connect: connection refused"
@@ -187,11 +191,16 @@ async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_at_once(c
     state = build_state(
         sysbox_runtime=False,
         specs={"sysbox_runtime_scrape_error": error},
-        **({"rented_data": _rented_data()} if rented else {}),
+        rented_data=rented_data,
     )
 
-    result = await SysboxRequiredCheck().run(context_factory(state=state))
+    result = await SysboxRequiredCheck().run(context_factory(state=state, ssh=mock_ssh_client))
 
+    # only a node this cycle's list shows idle is touched, and a daemon that still runs is never restarted
+    commands = [call.args[0] for call in mock_ssh_client.run.await_args_list]
+    assert commands == (
+        ["nsenter -t 1 -m -- systemctl start --no-block sysbox-mgr sysbox-fs sysbox"] if rental_list == "idle" else []
+    )
     assert result.passed is rented
     if rented:
         assert result.updates == {}

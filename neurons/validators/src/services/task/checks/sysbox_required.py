@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 import re
 
 from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY, diagnose_docker_run_error
 from services.executor_connectivity.models import DIND_INNER_DOCKERD_CODES
+from services.gpu_reset import HOST_SYSTEMCTL
 
 from core.config import settings
+from core.utils import _m, get_extra_info
 
 from ..availability import ReachSource, ReachTarget
 from ..messages import MessageTemplate, render_message
@@ -14,6 +17,7 @@ from ..models import ValidationEvent
 from ..pipeline import CheckResult, Context
 from .port_connectivity import scrape_measured_sysbox_down
 from .rental_owner import rental_of_this_node
+from .sysbox_layer_reset import host_may_be_rented
 
 # DAH-3634: probe causes that get their own reason code instead of SYSBOX_REQUIRED_MISSING, keyed
 # by `ContextState.dind_probe_error.code`, written by dind_probe.diagnose_docker_run_error.
@@ -25,6 +29,9 @@ _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE: dict[str, MessageTemplate] = {
 }
 
 SYSBOX_DOWN_REMEDIATION = "Sysbox is installed but not running. Run `sudo systemctl restart sysbox docker` on the host."
+START_SYSBOX_COMMAND = f"{HOST_SYSTEMCTL} start --no-block sysbox-mgr sysbox-fs sysbox"
+
+logger = logging.getLogger(__name__)
 
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
@@ -56,6 +63,8 @@ class SysboxRequiredCheck:
             # DAH-8839: the node's own test naming a dead sysbox daemon is no miss: no pod can start there, so the
             # node leaves the listing now, not after the cycle's report. The reset spares a rental placed since.
             down = scrape_measured_sysbox_down(ctx.state.specs)
+            if down and not host_may_be_rented(ctx):
+                await self._start_sysbox(ctx)
             return CheckResult(
                 passed=False,
                 event=self._render_missing_sysbox_event(ctx, is_rented),
@@ -102,6 +111,18 @@ class SysboxRequiredCheck:
 
         event = render_message(Msg.SYSBOX_OK, ctx=ctx, check_id=self.check_id, what=what)
         return CheckResult(passed=True, event=event)
+
+    @staticmethod
+    async def _start_sysbox(ctx: Context) -> None:
+        """`start`, not `restart`: it leaves a daemon that still runs alone. The next cycle's scrape shows the result."""
+        try:
+            res = await ctx.ssh.run(START_SYSBOX_COMMAND, timeout=30, check=False)
+            outcome = f"exit {res.exit_status} {res.stderr or ''}".strip()[:200]
+        except Exception as exc:  # noqa: BLE001
+            outcome = repr(exc)[:200]
+        logger.info(
+            _m("Sysbox start requested on an idle node", extra=get_extra_info({**ctx.default_extra, "outcome": outcome}))
+        )
 
     @staticmethod
     def _version_below_minimum(ctx: Context) -> str | None:
