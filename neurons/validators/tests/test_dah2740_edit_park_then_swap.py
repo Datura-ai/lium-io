@@ -3349,6 +3349,28 @@ async def test_the_rental_egress_read_runs_beside_the_ssh_connect(svc, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "early, reads",
+    [
+        (docker_service.RentalEgressGuardRefused("rental egress rules not read"), 2),
+        (docker_service._RentalEgressRulesMissing("isolation not in place"), 1),
+    ],
+    ids=["unread", "missing"],
+)
+async def test_only_an_unread_early_egress_check_is_read_again_after_the_docker_connect(svc, monkeypatch, early, reads):
+    # the check starts beside the connect, so it can ask a dockerd that is only just coming back
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    check = AsyncMock(side_effect=[early, None])
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", check)
+
+    result = await _run(svc, _payload())
+
+    assert check.await_count == reads
+    assert isinstance(result, FailedContainerRequest) == (reads == 1)
+
+
+@pytest.mark.asyncio
 async def test_an_edit_on_a_host_whose_rules_cannot_be_read_leaves_the_running_pod_untouched(svc, monkeypatch):
     # review on lio#2759: the executor answered its write, the read did not run; a parked pod is started again only
     # after a read-back, so the edit is refused before the park
