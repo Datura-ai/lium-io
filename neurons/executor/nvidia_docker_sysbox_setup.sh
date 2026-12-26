@@ -459,8 +459,12 @@ def docker_running():
 
 
 def back(i, base):
-    # every failed Sysbox start adds base once more to an entry it finds shifted, so it can lie at 2, 3, ... times base
-    return i % base if i >= base and i % base < RANGE else i
+    start, count = base
+    # every failed Sysbox start adds start once more to an entry it finds shifted, so it can lie at 2, 3, ... times start;
+    # only where the range is one slice: elsewhere such an owner can be another slice's
+    if count == RANGE and i >= start and i % start < RANGE:
+        return i % start
+    return i - start if start <= i < start + RANGE else i
 
 
 def subid(name):
@@ -803,7 +807,7 @@ def main():
         bu = pod_base(top.st_uid, uids)
         if bu is None:
             continue
-        base = (bu, pod_base(top.st_gid, gids) or gids[0] + (bu - uids[0]))
+        base = ((bu, uids[1]), (pod_base(top.st_gid, gids) or gids[0] + (bu - uids[0]), gids[1]))
         n = 0
         # a walk cut off with no start of the pod since (a power loss mid-walk, or Docker not starting it) resumes where
         # it stopped. Once Docker started the pod (after a timeout, Docker starts anyway), sysbox re-shifted its layer:
@@ -920,7 +924,7 @@ def bundle_mode(bundle):
     if bu is None or bg is None or bu - uids[0] != bg - gids[0]:
         print(f"unresolved: top owned {top.st_uid}:{top.st_gid}, not one slice of sysbox's range", flush=True)
         return UNRESOLVED
-    n = shift_layer(ROOT + resolved, (bu, bg))
+    n = shift_layer(ROOT + resolved, ((bu, uids[1]), (bg, gids[1])))
     print(f"{'would shift' if DRY else 'shifted'} {n} entries of ...{resolved[-80:]} back from {bu}", flush=True)
     return SHIFTED_BACK
 
@@ -950,7 +954,7 @@ def layer_mode(upper):
         print(f"refused: owners from several slices {sorted(slices)}")
         return 1
     offset = slices.pop()
-    shift_layer(ROOT + upper, (uids[0] + offset, gids[0] + offset))
+    shift_layer(ROOT + upper, ((uids[0] + offset, uids[1]), (gids[0] + offset, gids[1])))
     return SHIFTED_BACK
 
 
