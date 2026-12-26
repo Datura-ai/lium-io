@@ -36,7 +36,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
 from services.executor_rollout import RolloutWindow, rollout_grace_reason
 from services.miner_service import EXPRESS_LANE, MinerService
-from services.redis_service import EXPRESS_REDIS_SLOT
+from services.redis_service import EXPRESS_REDIS_SLOT, GPU_HOLDER_RELEASE_SECONDS
 from services.task.messages import CYCLE_END_READ_REASONS, RENTED_AFTER_START_REASONS, ExecutorImageMessages
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 from services.task_service import JobResult
@@ -232,6 +232,10 @@ class ExpressLane:
         self._rechecks_in_flight: dict[str, str] = {}  # executor id -> miner hotkey
         # Recheck-only runs kept between ticks, so a deferral and the lost-session count outlive one tick.
         self._recheck_pending: dict[str, _Pending] = {}
+        # (miner hotkey, executor id) of the last snapshot, and since when a node of an earlier one is missing (monotonic).
+        # shortcut: in memory, so a node removed while the validator restarts keeps its GPUs until its own expiry.
+        self._listed: set[tuple[str, str]] = set()
+        self._missing_since: dict[tuple[str, str], float] = {}
 
     def directories_in_use(self) -> set[str]:
         """Job-files directories a running express verification still reads."""
@@ -280,6 +284,7 @@ class ExpressLane:
         snapshot = await self.portal_api.get_all_executors()
         if snapshot is None:
             return 0
+        await self._release_removed_nodes(snapshot)
         snapshot = self._with_self_hosted(snapshot)
 
         validated = await self.redis_service.get_validated_executors()
@@ -307,6 +312,28 @@ class ExpressLane:
             return 0
         # after a restart each run's upload waits for the first owner read (first_owner_hotkeys_read), in every lane
         return await self._launch(chosen)
+
+    async def _release_removed_nodes(self, snapshot: dict[str, list[PortalExecutor]]) -> None:
+        """A node its provider removed lets its GPUs go. Repeated for as long as its hold could last: a check that was
+        running at the removal can take them again, and the portal names a miner that removed its only node as opted in
+        only once a node is back. Only for miners routed through the central miner: of the others the portal lists new
+        nodes only, so a node missing there is not a removed one."""
+        now = time.monotonic()
+        listed = {(hotkey, e.id) for hotkey, executors in snapshot.items() for e in executors}
+        self._missing_since = {
+            node: since
+            for node, since in {**dict.fromkeys(self._listed - listed, now), **self._missing_since}.items()
+            if node not in listed and now - since <= GPU_HOLDER_RELEASE_SECONDS
+        }
+        self._listed = listed
+        central = self.subtensor_client.hotkeys_routed_via_central_miner
+        missing = [node for node in self._missing_since if node[0] in central]
+        # that set can be older than the snapshot: a miner that just left the central miner has removed no node
+        opted_in = await self.portal_api.get_opted_in_miners() if missing else None
+        still_central = {miner.miner_hotkey for miner in opted_in or []}
+        for node in missing:
+            if node[0] in still_central:
+                await self.redis_service.release_gpus_of_removed_node(*node)
 
     async def _restore_first_seen(self) -> None:
         """Newly queued executors take their first sighting from Redis (written now when there is none),
