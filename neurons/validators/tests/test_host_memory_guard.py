@@ -71,31 +71,46 @@ def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, machine,
     assert (drop_caches.exists() and drop_caches.read_text() == "2\n") is emptied
 
 
+def _load_iptables_modules(tmp_path, loaded, modprobe_exit=0):
+    for name in loaded:
+        (tmp_path / "sys" / name).mkdir(parents=True, exist_ok=True)
+    script = LOAD_IPTABLES_MODULES.replace("/sys/module", str(tmp_path / "sys")).replace("/etc/", f"{tmp_path}/etc/")
+    _fake_bin(tmp_path, "nsenter", 'shift 4; exec "$@"')
+    _fake_bin(tmp_path, "modprobe", f'echo "$@" >> {tmp_path / "calls"}; exit {modprobe_exit}')
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
+    return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True, env=env).stdout
+
+
+IPTABLES_MODULES = ["ip_tables", "iptable_nat", "iptable_filter"]
+IPTABLES_FAILED = "iptables_modules_failed modprobe_or_boot_file\n"
+
+
 @pytest.mark.parametrize(
     "loaded, modprobe_exit, line",
     [
-        (["ip_tables", "iptable_nat", "iptable_filter"], 0, ""),
+        (IPTABLES_MODULES, 0, "iptables_modules_set loaded\n"),
         (["ip_tables"], 0, "iptables_modules_set loaded\n"),
-        ([], 1, "iptables_modules_failed modprobe\n"),
+        ([], 1, IPTABLES_FAILED),
     ],
 )
 def test_missing_iptables_modules_are_loaded_now_and_at_the_next_boot(tmp_path, loaded, modprobe_exit, line):
-    for name in loaded:
-        (tmp_path / "sys" / name).mkdir(parents=True)
-    script = LOAD_IPTABLES_MODULES.replace("/sys/module", str(tmp_path / "sys")).replace("/etc/", f"{tmp_path}/etc/")
-    calls = tmp_path / "calls"
-    _fake_bin(tmp_path, "nsenter", 'shift 4; exec "$@"')
-    _fake_bin(tmp_path, "modprobe", f'echo "$@" >> {calls}; exit {modprobe_exit}')
+    assert _load_iptables_modules(tmp_path, loaded, modprobe_exit) == line
 
-    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
-    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True, env=env).stdout
-
-    assert out == line
-    assert calls.exists() is bool(line)
     file = tmp_path / "etc" / "modules-load.d" / "lium-iptables.conf"
-    assert (file.read_text() if file.exists() else None) == (
-        "ip_tables\niptable_nat\niptable_filter\n" if line.endswith("loaded\n") else None
-    )
+    assert (file.read_text().split() if file.exists() else None) == (None if modprobe_exit else IPTABLES_MODULES)
+
+
+def test_a_failed_boot_file_write_is_made_good_on_a_later_run(tmp_path):
+    (tmp_path / "etc").write_text("in the way")
+    assert _load_iptables_modules(tmp_path, []) == IPTABLES_FAILED
+
+    (tmp_path / "etc").unlink()
+    assert _load_iptables_modules(tmp_path, IPTABLES_MODULES) == "iptables_modules_set loaded\n"
+    assert (tmp_path / "etc/modules-load.d/lium-iptables.conf").read_text().split() == IPTABLES_MODULES
+
+    calls = (tmp_path / "calls").read_text()
+    assert _load_iptables_modules(tmp_path, IPTABLES_MODULES) == ""
+    assert (tmp_path / "calls").read_text() == calls
 
 
 def _fake_bin(tmp_path, name, body):

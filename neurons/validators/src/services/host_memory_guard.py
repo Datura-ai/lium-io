@@ -49,13 +49,16 @@ EMPTY_GPU_PAGE_POOL = (
 _IPTABLES_MODULES = "ip_tables iptable_nat iptable_filter"
 _IPTABLES_MODULES_FILE = "/etc/modules-load.d/lium-iptables.conf"
 LOAD_IPTABLES_MODULES = (
-    f"miss=; for m in {_IPTABLES_MODULES}; do [ -d /sys/module/$m ] || miss=1; done; "
-    "if [ -n \"$miss\" ] && command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c "
+    "if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c "
     + shlex.quote(
-        f"modprobe -a {_IPTABLES_MODULES} && mkdir -p /etc/modules-load.d && "
-        f"printf '%s\\n' {_IPTABLES_MODULES} > {_IPTABLES_MODULES_FILE}"
+        f"miss=; for m in {_IPTABLES_MODULES}; do [ -d /sys/module/$m ] || miss=1; done; "
+        # loaded modules without the file (its write failed, or they were loaded by hand) are gone at the next reboot
+        f"[ -z \"$miss\" ] && [ -s {_IPTABLES_MODULES_FILE} ] && exit 0; "
+        f"{{ modprobe -a {_IPTABLES_MODULES} && mkdir -p /etc/modules-load.d && "
+        f"printf '%s\\n' {_IPTABLES_MODULES} > {_IPTABLES_MODULES_FILE}; }} >/dev/null 2>&1 "
+        "&& echo iptables_modules_set loaded || echo iptables_modules_failed modprobe_or_boot_file"
     )
-    + " >/dev/null 2>&1 && echo iptables_modules_set loaded || echo iptables_modules_failed modprobe; fi; "
+    + " 2>/dev/null || echo iptables_modules_failed nsenter; fi; "
 )
 # protection per host unit, MiB. Only what a unit really uses is protected, so a generous value costs
 # nothing; the sum stays under the pod's minimum host RAM reserve (8 GiB).
