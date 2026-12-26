@@ -247,7 +247,7 @@ class PipelineFactory:
             encrypted_private_key: the same key as the backend sent it, for the rental probe's
                 create_container / delete_container calls (DAH-3436); None disables the probe
             task_started_at: time.monotonic() at the executor task's start, which its timeout counts from
-            deadline_monotonic: an express recheck's own earlier deadline (time.monotonic()), or None
+            deadline_monotonic: when the miner's job stops this check (time.monotonic()), or None
             check_started_at: when the miner's answer this check connects from arrived, or None
             encrypted_files: Encrypted validation files
             tdx_attestation_passed: Whether TDX attestation passed
@@ -834,7 +834,7 @@ class PipelineFactory:
                 # DAH-2313: require sysbox before an unrented executor is allowed on the network.
                 # Runs after PortConnectivityCheck, which overwrites ctx.state.sysbox_runtime with
                 # the authoritative probe result used for scoring (not the earlier scrape hint).
-                SysboxRequiredCheck(),
+                SysboxRequiredCheck(write=False),
                 PidHostRequiredCheck(),
                 DockerCpuCheck(),
                 ExecutorImageCheck(),

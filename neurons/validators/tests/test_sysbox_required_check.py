@@ -178,6 +178,51 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("probe_error", [None, DindLogCause("DIND_SSHD_NOT_READY", DIND_SSHD_NOT_READY_MESSAGE)])
+@pytest.mark.parametrize("rental_list", ["idle", "rented", "unread", "idle, dry run"])
+async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_started(
+    context_factory, mock_ssh_client, rental_list, probe_error
+):
+    rented = rental_list == "rented"
+    idle = RentedExecutorsResponse(executors={})
+    rented_data = {"rented": _rented_data(), "unread": None}.get(rental_list, idle)
+    error = (
+        "Sysbox runtime does not support GPU access. docker: OCI runtime create failed: failed to get config from "
+        "sysbox-fs: failed to get sysbox-fs mountpoint: dial unix /run/sysbox/sysfs.sock: connect: connection refused"
+    )
+    state = build_state(
+        sysbox_runtime=False,
+        specs={"sysbox_runtime_scrape_error": error},
+        rented_data=rented_data,
+        dind_probe_error=probe_error,
+    )
+
+    check = SysboxRequiredCheck(write=rental_list != "idle, dry run")
+    result = await check.run(context_factory(state=state, ssh=mock_ssh_client))
+
+    # only a node this cycle's list shows idle is touched, and a daemon that still runs is never restarted
+    commands = [call.args[0] for call in mock_ssh_client.run.await_args_list]
+    assert commands == (
+        ["nsenter -t 1 -m -- systemctl start --no-block sysbox-mgr sysbox-fs sysbox"] if rental_list == "idle" else []
+    )
+    assert result.passed is rented
+    if rented:
+        assert result.updates == {}
+    else:
+        assert result.updates == {"clear_verified_job_info": True, "clear_verified_job_unrented_only": True}
+        assert "systemctl restart sysbox" in result.event.remediation
+        assert Msg.SYSBOX_MISSING.remediation not in result.event.remediation
+        assert "off the listing" in result.event.impact
+
+
+def test_the_dry_run_starts_no_sysbox():
+    from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
+
+    [check] = [c for c in PipelineFactory.build_dry_run_checks() if type(c).__name__ == "SysboxRequiredCheck"]
+    assert check.write is False
+
+
+@pytest.mark.asyncio
 async def test_unreadable_spec_in_the_nodes_own_sysbox_test_gets_its_own_code_not_sysbox_missing(context_factory):
     """The node's own sysbox GPU test was refused by the NVIDIA hook because it cannot read config.json: sysbox
     and the GPUs are there, so the event names the spec read, not "install sysbox" nor "make nvidia-smi work"."""
@@ -497,3 +542,55 @@ async def test_a_version_with_a_prefix_is_still_compared(context_factory, monkey
 def test_a_malformed_minimum_version_is_refused_at_startup():
     with pytest.raises(ValueError):
         type(settings)(SYSBOX_MIN_VERSION="0.7.x")
+
+
+# docker's stderr on node ad2382f9, 24 Dec: `docker run` was killed after 180 s, still downloading
+UNFINISHED_PULL_STDERR = (
+    "Unable to find image 'daturaai/dind:0.0.3' locally\n0.0.3: Pulling from daturaai/dind\n"
+    "2726e237d1a3: Pulling fs layer\n264470917669: Waiting\n2726e237d1a3: Pull complete"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("specs", [{}, {"sysbox_runtime_scrape_error": "Test command timed out."}])
+async def test_unfinished_image_download_gets_its_own_code_and_the_pull_command(context_factory, specs):
+    ctx = context_factory(
+        state=build_state(specs=specs, sysbox_runtime=False, dind_probe_error=_cause(UNFINISHED_PULL_STDERR))
+    )
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == "DIND_IMAGE_PULL_UNFINISHED"
+    assert "`docker pull daturaai/dind:0.0.3`" in result.event.remediation
+    assert "Install the sysbox runtime" not in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_a_sysbox_failure_the_node_measured_itself_comes_before_the_unfinished_download(context_factory):
+    scrape_error = "Sysbox runtime does not support GPU access. unknown or invalid runtime name: sysbox-runc"
+    ctx = context_factory(
+        state=build_state(
+            specs={"sysbox_runtime_scrape_error": scrape_error},
+            sysbox_runtime=False,
+            dind_probe_error=_cause(UNFINISHED_PULL_STDERR),
+        )
+    )
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.event.reason_code == "SYSBOX_REQUIRED_MISSING"
+    assert scrape_error in result.event.remediation
+    assert "docker pull" not in result.event.remediation
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        UNFINISHED_PULL_STDERR + "\nStatus: Downloaded newer image for daturaai/dind:0.0.3",
+        UNFINISHED_PULL_STDERR + "\ndocker: Error response from daemon: toomanyrequests: rate limit",
+        UNFINISHED_PULL_STDERR.replace("daturaai/dind:0.0.3", "someone/else:1"),
+    ],
+)
+def test_a_finished_or_refused_download_is_not_called_unfinished(stderr):
+    assert diagnose_docker_run_error(stderr) is None

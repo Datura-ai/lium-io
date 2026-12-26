@@ -39,7 +39,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.machine_spec_publisher import MachineSpecPublisher
 from clients.miner_rest import MinerRestClient
 from services.miner_service import CYCLE_DONE, MinerService
-from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock
+from services.redis_service import EXPRESS_REDIS_SLOT, RedisService, _CommandLock, gpu_anchor_holder_key
 from services.task.models import JobResult
 
 pytest_plugins = ["fixtures.incentive_fixtures", "fixtures.rest_miner_fixtures"]
@@ -238,6 +238,7 @@ class _Harness:
             miner_service = MinerService.__new__(MinerService)
             miner_service.spec_publisher = MachineSpecPublisher(AsyncMock())
             miner_service.in_flight = {}
+            miner_service.cleaning_up = {}
             miner_service.miners_awaiting_wave_list = {}
             miner_service.express_queued = frozenset()
             miner_service.spec_publisher.express_published = {}
@@ -316,6 +317,76 @@ async def test_nothing_runs_before_the_first_cycle_has_started(monkeypatch, wall
     assert await harness.tick_and_settle() == 0
     harness.portal_api.get_all_executors.assert_not_awaited()
     harness.miner_service.request_job_to_miner.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "central,registered,removed",
+    [
+        (True, ["other"], True),
+        (False, ["other"], False),
+        (True, ["old", "other"], False),
+        (True, [], False),
+        (True, None, False),
+    ],
+    ids=["removed", "self-hosted", "only-left-out-of-the-snapshot", "older-backend", "backend-read-failed"],
+)
+async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(
+    monkeypatch, wallet, central, registered, removed
+):
+    ids = {"old": str(uuid4()), "other": str(uuid4())}
+    old, other, new = ids["old"], ids["other"], str(uuid4())
+    kept = _portal_executor(other, registered_seconds_ago=None)
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(old, None), kept]}, [_Neuron("miner-a")])
+    if central:
+        harness.lane.subtensor_client.hotkeys_routed_via_central_miner = frozenset({"miner-a"})
+    harness.lane.backend_client.get_rented_executors_now = backend_read = AsyncMock(
+        return_value=None
+        if registered is None
+        else RentedExecutorsResponse(executors={}, executor_owner_hotkeys={ids[name]: "miner-a" for name in registered})
+    )
+    redis_service = harness.redis_service
+
+    async def passes(executor_id: str, gpu: str) -> bool:
+        """A passed check of the node: whether it now holds the GPU."""
+        seen = await redis_service.redis.get(gpu_anchor_holder_key(gpu))
+        verified = await redis_service.get_verified_job_info("miner-a", executor_id)
+        lost = await redis_service.set_verified_job_info(
+            "miner-a", executor_id, verified, uuids=gpu, holders_seen={gpu: seen and seen.decode()}
+        )
+        return not lost
+
+    assert await passes(old, "gpu-1") and await passes(other, "gpu-2")
+    await harness.tick_and_settle()
+    assert not await passes(new, "gpu-1")  # both ids are listed: the first one holds the GPU
+
+    harness.portal_api.get_all_executors.return_value = {"miner-a": [kept]}
+    # a provider whose only node is gone leaves this list, maybe before the lane's next tick
+    harness.lane.subtensor_client.hotkeys_routed_via_central_miner = frozenset()
+    await harness.tick_and_settle()
+    if removed:
+        assert await passes(old, "gpu-1")  # a check that was running at the removal ends after it
+        await harness.tick_and_settle()
+        await harness.tick_and_settle()
+        assert backend_read.await_count == 2  # the backend is asked only while the node holds its GPUs
+    assert await passes(new, "gpu-1") is removed  # any other missing node can still be there
+    assert not await passes(str(uuid4()), "gpu-2")  # a node still listed keeps its GPU
+    assert (await redis_service.get_verified_job_info("miner-a", old))["uuids"] == "gpu-1"  # as after a lapse
+    if removed:
+        await harness.tick_and_settle()
+        await passes(old, "gpu-1")
+        assert await redis_service.redis.get(gpu_anchor_holder_key("gpu-1")) == f"miner-a:{new}".encode()
+
+
+@pytest.mark.asyncio
+async def test_a_node_whose_stopped_check_still_cleans_up_gets_no_new_check(monkeypatch, wallet):
+    node = str(uuid4())
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(node)]}, [_Neuron("miner-a")])
+    harness.miner_service.cleaning_up = {object(): node}
+
+    assert await harness.tick_and_settle() == 0
+    harness.miner_service.cleaning_up = {}
+    assert await harness.tick_and_settle() == 1
 
 
 @pytest.mark.asyncio

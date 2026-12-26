@@ -562,7 +562,7 @@ async def test_measurement_saved_during_a_rental_publishes_the_pod_ports_as_free
 
 
 def test_measurement_publishes_its_list_as_is_and_keeps_a_later_pods_ports_out_of_the_free_ones():
-    measurement = PortsMeasurement(((8000, 8000), (40010, 40010)), 2, 2, False)
+    measurement = PortsMeasurement(((8000, 8000), (40010, 40010)), 2, 2, True)
 
     updates = PortConnectivityCheck().updates_from_measurement(rented_port_context(), measurement)
 
@@ -640,7 +640,7 @@ def test_measurement_counts_a_filler_held_port_as_free_but_keeps_it_from_the_ren
     with_filler = replace(ctx.state, rented_data=RentedExecutorsResponse(
         executors={}, filler_ports_by_executor={"executor-123": [8001]},
     ))
-    measurement = PortsMeasurement(((8000, 8000), (8001, 8001)), 2, 2, False)
+    measurement = PortsMeasurement(((8000, 8000), (8001, 8001)), 2, 2, True)
 
     updates = PortConnectivityCheck().updates_from_measurement(
         ctx.model_copy(update={"state": with_filler}), measurement

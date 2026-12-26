@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Container
+from collections.abc import Container, Coroutine
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -89,6 +89,8 @@ CYCLE_DONE = "cycle-done"
 POD_GPUS_GONE_RERUN_DELAY_SECONDS = 60
 # A rerun starts only with at least this much of the miner's job budget left.
 POD_GPUS_GONE_RERUN_MIN_SECONDS = 240
+# How long a check stopped at its limit may clean up before its miner's results go on without it.
+CANCELLED_CHECK_GRACE_SECONDS = 10
 
 
 def _pod_left_on_old_gpus(result) -> bool:
@@ -126,6 +128,9 @@ class MinerService:
         # this one process, so a plain dict is the whole coordination: each lane skips what the
         # other holds.
         self.in_flight: dict[str, str] = {}
+        # Nodes whose check was stopped at its limit and still cleans up: both lanes leave them out until it ends, or
+        # that cleanup would release the ports of the next check.
+        self.cleaning_up: dict[asyncio.Task, str] = {}
         # miner hotkey -> job_batch_id of the wave that has not received that miner's executor
         # list yet. The express lane publishes under the cycle's job_batch_id; it waits for the
         # wave's list of the node's miner, or the wave could verify and publish the node again
@@ -168,6 +173,9 @@ class MinerService:
         job_log = StructuredLogger(logger, default_extra)
         claimed: list[ExecutorSSHInfo] = []
         for executor in executors:
+            if executor.uuid in self.cleaning_up.values():
+                job_log.info("Executor's last check still cleans up, left out", executor_uuid=executor.uuid)
+                continue
             if (
                 self.in_flight.get(executor.uuid) == EXPRESS_LANE
                 or executor.uuid in self.express_queued
@@ -217,6 +225,23 @@ class MinerService:
                 ignored=[e.uuid for e in executors if e.uuid != executor_id],
             )
         return self._first_entry_per_uuid(requested, default_extra)
+
+    async def _run_node_check(self, executor_uuid: str, check: Coroutine, timeout: float):
+        """asyncio.wait_for, except that a check past its limit gets CANCELLED_CHECK_GRACE_SECONDS to clean up:
+        wait_for waits for as long as the cleanup takes, and one dead SSH session then cost every node of the miner
+        its result. The node stays in `cleaning_up` until its cleanup ends."""
+        task = asyncio.create_task(check)
+        try:
+            await asyncio.wait({task}, timeout=timeout)
+        finally:
+            if not task.done():
+                self.cleaning_up[task] = executor_uuid
+                task.add_done_callback(self.cleaning_up.pop)
+                task.cancel()
+                await asyncio.wait({task}, timeout=CANCELLED_CHECK_GRACE_SECONDS)
+        if not task.done() or task.cancelled():
+            raise TimeoutError
+        return task.result()
 
     async def _rerun_pods_left_on_old_gpus(
         self,
@@ -629,11 +654,23 @@ class MinerService:
                 )
                 # DAH-3019: one start report for the whole miner, as its executors are launched.
                 self.task_service.report_verification_started(payload, executors)
+                # a wave's checks and the cleanup of a stopped one end inside the wave's wait, however long the miner
+                # took to answer; an express recheck's end with the caller's wait (DAH-5933 review)
+                deadline = job_started_at + (
+                    job_timeout
+                    if job_timeout is not None
+                    else settings.JOB_TIME_OUT
+                    - CYCLE_JOB_WAIT_SECONDS
+                    - PROBE_TAIL_MARGIN_SECONDS
+                    - CANCELLED_CHECK_GRACE_SECONDS
+                )
+
                 async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
                     # each node check's own start dates its published result; the filler re-check inside the run keeps
                     # the answer time, the newest moment the node's address is known
                     check_started_at = datetime.now(UTC)
-                    result = await asyncio.wait_for(
+                    result = await self._run_node_check(
+                        executor_info.uuid,
                         self.task_service.create_task(
                             miner_info=payload,
                             executor_info=executor_info,
@@ -647,11 +684,10 @@ class MinerService:
                             attestation_nonce=attestation_nonce,
                             first_pass=first_pass,
                             hold_rollout_resets=hold_rollout_resets,
-                            # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
-                            deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
+                            deadline_monotonic=deadline,
                             check_started_at=answered_wall_at,
                         ),
-                        timeout=timeout,
+                        timeout=min(timeout, deadline - time.monotonic()),
                     )
                     if isinstance(result, JobResult):
                         result.check_started_at = check_started_at

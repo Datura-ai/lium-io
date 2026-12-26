@@ -1081,6 +1081,15 @@ class SysboxRequiredMessages:
             "host is not overloaded; the sysbox check runs again on the next cycle."
         ),
     )
+    # The probe's `docker run` ended while the node still downloaded the test image (dind_probe names the image).
+    DIND_IMAGE_PULL_UNFINISHED = MessageTemplate(
+        event="Sysbox test image not downloaded in time",
+        reason="DIND_IMAGE_PULL_UNFINISHED",
+        severity="warning",
+        category="runtime",
+        impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
+        remediation="Sysbox was not measured; the sysbox check runs again on the next cycle.",
+    )
     # Same reason code as SYSBOX_MISSING: the backend, the provider portal and the docs already treat it as
     # "up but not listed"; the event and the remediation say what is wrong.
     SYSBOX_OUTDATED = MessageTemplate(
