@@ -43,6 +43,20 @@ EMPTY_GPU_PAGE_POOL = (
     "{ echo 2 > /proc/sys/vm/drop_caches; } 2>/dev/null && echo gpu_page_pool_set emptied "
     "|| echo gpu_page_pool_failed write_denied; fi; "
 )
+# Pod images whose inner dockerd uses legacy iptables exit at once on a kernel without these modules, and a reboot
+# drops modules that were only loaded by hand (26 Dec: a rented pod's restart after its host's reboot). The same
+# modules and file as nvidia_docker_sysbox_setup.sh's load_iptables_modules; the file loads them at the next boot.
+_IPTABLES_MODULES = "ip_tables iptable_nat iptable_filter"
+_IPTABLES_MODULES_FILE = "/etc/modules-load.d/lium-iptables.conf"
+LOAD_IPTABLES_MODULES = (
+    f"miss=; for m in {_IPTABLES_MODULES}; do [ -d /sys/module/$m ] || miss=1; done; "
+    "if [ -n \"$miss\" ] && command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c "
+    + shlex.quote(
+        f"modprobe -a {_IPTABLES_MODULES} && mkdir -p /etc/modules-load.d && "
+        f"printf '%s\\n' {_IPTABLES_MODULES} > {_IPTABLES_MODULES_FILE}"
+    )
+    + " >/dev/null 2>&1 && echo iptables_modules_set loaded || echo iptables_modules_failed modprobe; fi; "
+)
 # protection per host unit, MiB. Only what a unit really uses is protected, so a generous value costs
 # nothing; the sum stays under the pod's minimum host RAM reserve (8 GiB).
 UNIT_MEMORY_MIN_MIB = {
@@ -207,7 +221,7 @@ def _host_memory_min_script() -> str:
 
 
 def host_memory_guard_script() -> str:
-    return f"{_host_memory_min_script()}; true"
+    return f"{LOAD_IPTABLES_MODULES}{_host_memory_min_script()}; true"
 
 
 def parse_guard_output(stdout: str) -> dict:

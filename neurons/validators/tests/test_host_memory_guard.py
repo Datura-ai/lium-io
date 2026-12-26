@@ -16,6 +16,7 @@ import pytest
 from services.host_memory_guard import (
     EMPTY_GPU_PAGE_POOL,
     EXECUTOR_MEMORY_MIN_MIB,
+    LOAD_IPTABLES_MODULES,
     MIB,
     UNIT_MEMORY_MIN_MIB,
     _host_memory_min_script,
@@ -68,6 +69,33 @@ def test_gpu_page_pool_is_emptied_only_on_a_gb10_that_has_one(tmp_path, machine,
 
     assert ("gpu_page_pool emptied" in parse_guard_output(out)["set"]) is emptied
     assert (drop_caches.exists() and drop_caches.read_text() == "2\n") is emptied
+
+
+@pytest.mark.parametrize(
+    "loaded, modprobe_exit, line",
+    [
+        (["ip_tables", "iptable_nat", "iptable_filter"], 0, ""),
+        (["ip_tables"], 0, "iptables_modules_set loaded\n"),
+        ([], 1, "iptables_modules_failed modprobe\n"),
+    ],
+)
+def test_missing_iptables_modules_are_loaded_now_and_at_the_next_boot(tmp_path, loaded, modprobe_exit, line):
+    for name in loaded:
+        (tmp_path / "sys" / name).mkdir(parents=True)
+    script = LOAD_IPTABLES_MODULES.replace("/sys/module", str(tmp_path / "sys")).replace("/etc/", f"{tmp_path}/etc/")
+    calls = tmp_path / "calls"
+    _fake_bin(tmp_path, "nsenter", 'shift 4; exec "$@"')
+    _fake_bin(tmp_path, "modprobe", f'echo "$@" >> {calls}; exit {modprobe_exit}')
+
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True, env=env).stdout
+
+    assert out == line
+    assert calls.exists() is bool(line)
+    file = tmp_path / "etc" / "modules-load.d" / "lium-iptables.conf"
+    assert (file.read_text() if file.exists() else None) == (
+        "ip_tables\niptable_nat\niptable_filter\n" if line.endswith("loaded\n") else None
+    )
 
 
 def _fake_bin(tmp_path, name, body):
