@@ -44,11 +44,11 @@ ENDPOINTS: tuple[tuple[str, str], ...] = (
 # the in-pod upload reads against the same reference as the host's. Its outcomes are judged by the fleet comparison.
 UPLOAD_ENDPOINTS: tuple[tuple[str, str], ...] = (("cf_up", "https://speed.cloudflare.com/__up"),)
 _UPLOAD_NAMES = frozenset(name for name, _ in UPLOAD_ENDPOINTS)
-# DAH-7387: the specs key that carries the node's last slow download inside a container, for the listing
-SPECS_KEY = "container_download_mbps"
+# DAH-7387: the specs keys that carry the node's last slow download and upload inside a container, for the listing
+SPECS_KEYS = {"download": "container_download_mbps", "upload": "container_upload_mbps"}
 # a fetch this long is mostly transfer; in a shorter one the lookup and the connection setup make a fast node read slow
 SLOW_DOWNLOAD_SECONDS = 5
-# Redis key -> (Mbps, seconds) of a node's last usable download, until slow_download_mbps has saved it
+# Redis key -> (Mbps, seconds) of a node's last usable download or upload, until slow_download_mbps has saved it
 _UNSAVED_DOWNLOADS: dict[str, tuple[float, float]] = {}
 CAP_BYTES = 16 * 1024 * 1024
 FETCH_TIMEOUT_SECONDS = 30
@@ -397,22 +397,30 @@ async def _fleet_reads_slow(ctx: Context, endpoint: str, now: float) -> bool:
     return sum(others) / len(others) >= FLEET_SLOW_SHARE
 
 
-def _download_key(miner_hotkey: str, executor_uuid: str) -> str:
-    return f"container_download:{miner_hotkey}:{executor_uuid}"
+def _download_key(miner_hotkey: str, executor_uuid: str, direction: str = "download") -> str:
+    return f"container_{direction}:{miner_hotkey}:{executor_uuid}"
 
 
 def record_download(ctx: Context, readings: list[EndpointReading], *, link_quiet: bool = True) -> None:
-    """Keep the reading's best download; a reading without a usable one leaves the last one standing. Other traffic
-    can only lower a download, so beside it (`link_quiet` False) a fast one still counts and a slow one does not."""
-    downloads = [(r.mbps, r.seconds) for r in readings if r.mbps is not None and r.endpoint not in _UPLOAD_NAMES]
-    best = max(downloads, default=None)
-    if best is not None and (link_quiet or best[1] < SLOW_DOWNLOAD_SECONDS):
-        _UNSAVED_DOWNLOADS[_download_key(ctx.miner_hotkey, ctx.executor.uuid)] = best
+    """Keep the reading's best download and its upload; a reading without a usable one leaves the last one standing.
+    An unfinished upload counts as the most it could have run at. Other traffic can only lower a speed, so beside it
+    (`link_quiet` False) a fast one still counts and a slow one does not."""
+    for direction in SPECS_KEYS:
+        speeds = [
+            (r.judged_mbps, r.seconds)
+            for r in readings
+            if r.judged_mbps is not None and (r.endpoint in _UPLOAD_NAMES) == (direction == "upload")
+        ]
+        best = max(speeds, default=None)
+        if best is not None and (link_quiet or best[1] < SLOW_DOWNLOAD_SECONDS):
+            _UNSAVED_DOWNLOADS[_download_key(ctx.miner_hotkey, ctx.executor.uuid, direction)] = best
 
 
-async def slow_download_mbps(redis: Any, miner_hotkey: str, executor_uuid: str) -> float | None:
-    """The node's last usable download, idle or rented, when it was slow; None when it was not."""
-    key = _download_key(miner_hotkey, executor_uuid)
+async def slow_download_mbps(
+    redis: Any, miner_hotkey: str, executor_uuid: str, direction: str = "download"
+) -> float | None:
+    """The node's last usable download (or upload), idle or rented, when it was slow; None when it was not."""
+    key = _download_key(miner_hotkey, executor_uuid, direction)
     last = _UNSAVED_DOWNLOADS.get(key)
     try:
         if last is None:

@@ -1690,6 +1690,19 @@ async def test_a_slow_rented_reading_counts_only_when_nothing_else_used_the_link
         assert runner.commands and await sent_mbps(ctx) == sent
 
 
+async def test_a_slow_upload_is_sent_until_a_fast_one():
+    slow_up = GOOD.replace(UP, line("cf_up", CAP_BYTES, 20.0, 0))
+    stalled = GOOD.replace(UP, line("cf_up", 0, 30.0, 143))
+    with flags() as clock, patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
+        ctx, _ = make_ctx(slow_up, stalled, GOOD)
+        for sent in (6.7, 4.5, None):  # a stalled upload counts as the most it could have run at
+            await RentedThroughputCheck().run(ctx)
+            keys = (ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid)
+            assert await download_module.slow_download_mbps(*keys, "upload") == sent
+            assert await sent_mbps(ctx) is None
+            clock.now += 4 * 3600
+
+
 async def test_a_download_too_slow_to_round_up_is_not_sent_as_zero():
     with patch.dict(download_module._UNSAVED_DOWNLOADS, clear=True):
         ctx, _ = make_ctx()
@@ -1726,4 +1739,4 @@ async def test_a_download_redis_refuses_to_save_is_sent_and_saved_later():
         assert [await sent_mbps(ctx), await sent_mbps(ctx)] == [0.5, 0.5]
         redis.refuses = False
         assert await sent_mbps(ctx) == 0.5
-        assert not download_module._UNSAVED_DOWNLOADS and json.loads(redis.store[key])[0] < 1
+        assert key not in download_module._UNSAVED_DOWNLOADS and json.loads(redis.store[key])[0] < 1
