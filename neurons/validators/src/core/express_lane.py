@@ -232,7 +232,8 @@ class ExpressLane:
         self._rechecks_in_flight: dict[str, str] = {}  # executor id -> miner hotkey
         # Recheck-only runs kept between ticks, so a deferral and the lost-session count outlive one tick.
         self._recheck_pending: dict[str, _Pending] = {}
-        # (miner hotkey, executor id) of the last snapshot, and since when a node of an earlier one is missing (monotonic).
+        # (miner hotkey, executor id) of the last snapshot, central miner only, and since when a node of an earlier one is
+        # missing (monotonic).
         # shortcut: in memory, so a node removed while the validator restarts keeps its GPUs until its own expiry.
         self._listed: set[tuple[str, str]] = set()
         self._missing_since: dict[tuple[str, str], float] = {}
@@ -325,10 +326,10 @@ class ExpressLane:
             for node, since in {**dict.fromkeys(self._listed - listed, now), **self._missing_since}.items()
             if node not in listed and now - since <= GPU_HOLDER_RELEASE_SECONDS
         }
-        self._listed = listed
+        # as it was last seen: with its only node removed, the hotkey leaves the central list too
         central = self.subtensor_client.hotkeys_routed_via_central_miner
-        missing = [node for node in self._missing_since if node[0] in central]
-        holding = [node for node in missing if await self.redis_service.node_holds_its_gpus(*node)]
+        self._listed = {node for node in listed if node[0] in central}
+        holding = [node for node in self._missing_since if await self.redis_service.node_holds_its_gpus(*node)]
         if not holding:
             return
         rented_data = await self.backend_client.get_rented_executors_now()

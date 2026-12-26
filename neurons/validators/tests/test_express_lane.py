@@ -361,6 +361,8 @@ async def test_a_host_removed_and_added_again_is_not_held_back_by_its_old_id(
     assert not await passes(new, "gpu-1")  # both ids are listed: the first one holds the GPU
 
     harness.portal_api.get_all_executors.return_value = {"miner-a": [kept]}
+    # a provider whose only node is gone leaves this list, maybe before the lane's next tick
+    harness.lane.subtensor_client.hotkeys_routed_via_central_miner = frozenset()
     await harness.tick_and_settle()
     if removed:
         assert await passes(old, "gpu-1")  # a check that was running at the removal ends after it
