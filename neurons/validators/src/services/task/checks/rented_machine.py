@@ -125,6 +125,21 @@ def _pod_exec_host_bound(deadline: float | None) -> int:
     return min(POD_KEYS_READ_TIMEOUT_SECONDS, int(left))
 
 
+def _deleting_containers(ctx: Context, deleting_pods: list[dict[str, str]]) -> list[str]:
+    """The scanned containers of the node's pods being deleted, by recorded id."""
+    if not deleting_pods:
+        return []
+    pod_ids = {pod.get("pod_id") for pod in deleting_pods}
+    scraped = _scraped_container_ids(ctx)
+    return [
+        entry["container_name"]
+        for entry in ctx.state.rented_data.cleanup_pending_by_executor.get(ctx.executor.uuid, [])
+        if entry["pod_id"] in pod_ids
+        and entry["container_id"]
+        and scraped.get(entry["container_name"]) == entry["container_id"]
+    ]
+
+
 def _scraped_container_ids(ctx: Context) -> dict[str, str]:
     return {
         str(entry.get("name") or ""): str(entry.get("container_id") or "")
@@ -363,9 +378,8 @@ class TenantEnforcementCheck:
 
         # the node's pods being deleted are off the rented list, and this halt ends the cycle before the rental check
         # that would read them: read here, an absent container lets the backend close that rental
-        deleting_states = await _deleting_pod_states(
-            ctx, rented_data.deleting_pods_by_executor.get(ctx.executor.uuid, []) if rented_data else []
-        )
+        deleting_pods = rented_data.deleting_pods_by_executor.get(ctx.executor.uuid, []) if rented_data else []
+        deleting_states = await _deleting_pod_states(ctx, deleting_pods)
 
         # DAH-3338: pod_id -> what this cycle saw of its container. A pod the loop never reached
         # (an earlier pod's verdict returned first, or the transport died) is reported unknown.
@@ -663,8 +677,10 @@ class TenantEnforcementCheck:
             # reported only: the cycle keeps the batch-start rental view the split sizing and pay were built from,
             # as for any pod that ends between cycles; the next cycle's list no longer names it
             extra["pods_rental_closed"] = sorted(closed_pod_ids)
-        # a closed pod's container is still the renter's, and the GPU snapshot may predate its end
+        # a closed pod's container is still the renter's, and the GPU snapshot may predate its end; the same goes for a
+        # pod whose delete is under way
         container_names = [pod.docker_container_name for pod in rented_pods]
+        container_names.extend(_deleting_containers(ctx, deleting_pods))
         container_names.extend(filler_containers)
         gpu_processes = list(ctx.state.gpu_processes)
         gpu_running_outside = _has_gpu_process_outside_container(container_names, gpu_processes)
