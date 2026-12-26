@@ -3,7 +3,11 @@ from __future__ import annotations
 import logging
 import re
 
-from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY, diagnose_docker_run_error
+from services.executor_connectivity.dind_probe import (
+    DIND_IMAGE_PULL_UNFINISHED,
+    DIND_SSHD_NOT_READY,
+    diagnose_docker_run_error,
+)
 from services.executor_connectivity.models import DIND_INNER_DOCKERD_CODES
 from services.gpu_reset import HOST_SYSTEMCTL
 
@@ -15,7 +19,7 @@ from ..messages import MessageTemplate, render_message
 from ..messages import SysboxRequiredMessages as Msg
 from ..models import ValidationEvent
 from ..pipeline import CheckResult, Context
-from .port_connectivity import scrape_measured_sysbox_down
+from .port_connectivity import SYSBOX_TEST_TIMED_OUT, scrape_measured_sysbox_down
 from .rental_owner import rental_of_this_node
 from .sysbox_layer_reset import host_may_be_rented
 
@@ -152,6 +156,13 @@ class SysboxRequiredCheck:
         if scrape_error:
             what["sysbox_scrape_error"] = scrape_error
         cause = ctx.state.dind_probe_error
+        if (
+            cause is not None
+            and cause.code == DIND_IMAGE_PULL_UNFINISHED
+            and scrape_error
+            and scrape_error != SYSBOX_TEST_TIMED_OUT
+        ):
+            cause = None  # the node's own test did measure Sysbox, so its error is what the provider must fix
         template = Msg.SYSBOX_MISSING
         nvidia_template = _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE.get(cause.code) if cause else None
         # the node's own GPU test can be refused by the same hook: one matcher reads both errors
@@ -181,6 +192,9 @@ class SysboxRequiredCheck:
             elif cause.code == DIND_SSHD_NOT_READY.code:
                 # DAH-5844: the container never answered at all, so the notice must not say sysbox is missing
                 template = Msg.DIND_PROBE_UNREACHABLE
+                remediation += f" {template.remediation}"
+            elif cause.code == DIND_IMAGE_PULL_UNFINISHED:
+                template = Msg.DIND_IMAGE_PULL_UNFINISHED
                 remediation += f" {template.remediation}"
         elif scrape_error:
             fix = SYSBOX_DOWN_REMEDIATION if scrape_measured_sysbox_down(ctx.state.specs) else template.remediation

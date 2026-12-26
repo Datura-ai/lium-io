@@ -530,3 +530,55 @@ async def test_a_version_with_a_prefix_is_still_compared(context_factory, monkey
 def test_a_malformed_minimum_version_is_refused_at_startup():
     with pytest.raises(ValueError):
         type(settings)(SYSBOX_MIN_VERSION="0.7.x")
+
+
+# docker's stderr on node ad2382f9, 24 Dec: `docker run` was killed after 180 s, still downloading
+UNFINISHED_PULL_STDERR = (
+    "Unable to find image 'daturaai/dind:0.0.3' locally\n0.0.3: Pulling from daturaai/dind\n"
+    "2726e237d1a3: Pulling fs layer\n264470917669: Waiting\n2726e237d1a3: Pull complete"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("specs", [{}, {"sysbox_runtime_scrape_error": "Test command timed out."}])
+async def test_unfinished_image_download_gets_its_own_code_and_the_pull_command(context_factory, specs):
+    ctx = context_factory(
+        state=build_state(specs=specs, sysbox_runtime=False, dind_probe_error=_cause(UNFINISHED_PULL_STDERR))
+    )
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == "DIND_IMAGE_PULL_UNFINISHED"
+    assert "`docker pull daturaai/dind:0.0.3`" in result.event.remediation
+    assert "Install the sysbox runtime" not in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_a_sysbox_failure_the_node_measured_itself_comes_before_the_unfinished_download(context_factory):
+    scrape_error = "Sysbox runtime does not support GPU access. unknown or invalid runtime name: sysbox-runc"
+    ctx = context_factory(
+        state=build_state(
+            specs={"sysbox_runtime_scrape_error": scrape_error},
+            sysbox_runtime=False,
+            dind_probe_error=_cause(UNFINISHED_PULL_STDERR),
+        )
+    )
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.event.reason_code == "SYSBOX_REQUIRED_MISSING"
+    assert scrape_error in result.event.remediation
+    assert "docker pull" not in result.event.remediation
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        UNFINISHED_PULL_STDERR + "\nStatus: Downloaded newer image for daturaai/dind:0.0.3",
+        UNFINISHED_PULL_STDERR + "\ndocker: Error response from daemon: toomanyrequests: rate limit",
+        UNFINISHED_PULL_STDERR.replace("daturaai/dind:0.0.3", "someone/else:1"),
+    ],
+)
+def test_a_finished_or_refused_download_is_not_called_unfinished(stderr):
+    assert diagnose_docker_run_error(stderr) is None
