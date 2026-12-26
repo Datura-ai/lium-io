@@ -722,6 +722,15 @@ def test_install_mode_stops_on_a_stopped_rental(tmp_path):
     assert "Removing stopped containers" not in proc.stdout
 
 
+def test_install_mode_waits_for_a_running_backup(tmp_path):
+    # it used to be an "unknown container", which the script told the provider to stop by hand
+    proc = run_script(tmp_path, env={"STUB_SYSBOX_VERSION": "0.6.6", "STUB_RUNNING": "lium-storage-0a1b2c3d-4e5"})
+    assert proc.returncode == 1
+    assert "A renter's backup or restore is running" in proc.stdout, proc.stdout + proc.stderr
+    assert "Unknown containers found" not in proc.stdout
+    assert not [c for c in _docker_calls(tmp_path) if c.startswith("stop")]
+
+
 def test_install_mode_keeps_the_default_job(tmp_path):
     # the Default Job (filler_*) is not an unknown container; the install stops it, keeps it and starts it again
     proc = run_script(

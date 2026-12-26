@@ -2299,13 +2299,14 @@ step 2 7 "Checking running containers"
 
 EXECUTOR_COMPOSE_DIR=""
 all_containers=$(docker ps --format "{{.Names}}" 2>/dev/null || true)
-has_validator=false has_executor=false has_unknown=false
+has_validator=false has_executor=false has_unknown=false has_backup=false
 unknown_list=""
 
 for name in $all_containers; do
     case "$name" in
         pod_*)       ;;  # handled by abort_on_active_rentals below
         filler_*)    ;;  # Lium's Default Job: kept through setup, see filler_list below
+        lium-storage-*) has_backup=true ;;  # a renter's backup or restore; it can run on after the rental ends
         container_*|lium_storage_check_*) has_validator=true ;;  # a validator's scrape or its vloopback test
         executor-*|executor_*)
             has_executor=true
@@ -2322,6 +2323,12 @@ abort_on_active_rentals
 
 if [ "$has_validator" = true ]; then
     fail "Validator check in progress (container_* or lium_storage_check_* containers). Wait ~30 seconds and retry."
+    exit 1
+fi
+
+if [ "$has_backup" = true ]; then
+    fail "A renter's backup or restore is running (lium-storage-* container). Do not stop it: that loses the backup."
+    fail "Run this script again when this prints nothing: docker ps -q --filter name=lium-storage-"
     exit 1
 fi
 
