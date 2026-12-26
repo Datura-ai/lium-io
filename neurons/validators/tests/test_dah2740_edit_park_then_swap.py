@@ -3324,6 +3324,31 @@ async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on
 
 
 @pytest.mark.asyncio
+async def test_the_rental_egress_read_runs_beside_the_ssh_connect(svc, monkeypatch):
+    # 26 Dec 2026: it waited for the connect and the host reads, about 2 s of every start
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    started = asyncio.Event()
+
+    async def refuses(*args, **kwargs):
+        started.set()
+        raise docker_service._RentalEgressRulesMissing("isolation not in place")
+
+    connect = svc._connect_ssh_and_docker
+
+    async def connects_after_the_read_started(*args, **kwargs):
+        await asyncio.wait_for(started.wait(), 1)
+        return await connect(*args, **kwargs)
+
+    monkeypatch.setattr(docker_service, "require_rental_egress_rules", refuses)
+    monkeypatch.setattr(svc, "_connect_ssh_and_docker", connects_after_the_read_started)
+
+    result = await _run(svc, _payload())
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+
+
+@pytest.mark.asyncio
 async def test_an_edit_on_a_host_whose_rules_cannot_be_read_leaves_the_running_pod_untouched(svc, monkeypatch):
     # review on lio#2759: the executor answered its write, the read did not run; a parked pod is started again only
     # after a read-back, so the edit is refused before the park

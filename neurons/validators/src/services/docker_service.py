@@ -13366,6 +13366,20 @@ class DockerService:
                     docker_hub_digest_lookup = asyncio.create_task(fetch_docker_hub_digest(payload.docker_image))
                     # a failed connect or an early return must not leave the lookup running
                     connections.callback(docker_hub_digest_lookup.cancel)
+                # DAH-6855: on a connection of its own, so it runs beside the SSH connect and the host reads; its answer
+                # is judged at the rental_egress step, before anything on the node changes
+                rental_egress_check = asyncio.create_task(
+                    require_rental_egress_rules(
+                        partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                        executor_info,
+                        keypair,
+                        payload.miner_hotkey,
+                        edit=bool(local_volume),
+                    )
+                )
+                # a create that ends before that step never awaits it: no "exception was never retrieved" for a refusal
+                rental_egress_check.add_done_callback(lambda check: check.cancelled() or check.exception())
+                connections.callback(rental_egress_check.cancel)
                 ssh_client, docker_client = await self._connect_ssh_and_docker(
                     connections,
                     connect_with_phase_timing(
@@ -13492,13 +13506,7 @@ class DockerService:
                 if synthetic_probe:
                     _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
                 try:
-                    executor_apply = await require_rental_egress_rules(
-                        partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
-                        executor_info,
-                        keypair,
-                        payload.miner_hotkey,
-                        edit=bool(local_volume),
-                    )
+                    executor_apply = await rental_egress_check
                 except _RentalEgressRulesMissing as missing:
                     # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read
                     from services.task.checks.rental_egress_guard import hold_create_miss
