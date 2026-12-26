@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import shutil
 import subprocess
 from pathlib import Path
@@ -79,5 +80,8 @@ def test_the_jupyter_launch_is_kept_as_a_root_only_restart_script(tmp_path: Path
     kept = restart.read_text()
     assert f"--IdentityProvider.token='{token}'" in kept and "--port=9001" in kept
     assert "--ServerApp.root_dir=/workspace" in kept
+    path = hashlib.sha256(token.encode()).hexdigest()[:32]  # as docker_service._jupyter_url
+    assert f"--ServerApp.base_url=/{path}/ " in kept
+    assert "allow_origin" not in kept and "disable_check_xsrf" not in kept
     assert restart.stat().st_mode & 0o777 == 0o600
     assert subprocess.run(["/bin/sh", "-n", str(restart)]).returncode == 0
