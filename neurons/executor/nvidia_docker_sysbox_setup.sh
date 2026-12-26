@@ -1399,7 +1399,7 @@ hwe_2204_packages() {
 }
 
 check_kernel() {
-    local kernel version_id
+    local kernel version_id reboot=" && sudo reboot"
     kernel=$(uname -r)
     if kernel_supports_idmapped; then
         pf_pass "Kernel $kernel (>= 5.19, ID-mapped mounts available)."
@@ -1409,10 +1409,12 @@ check_kernel() {
         pf_pass "Kernel $kernel accepted because SYSBOX_SKIP_KERNEL_CHECK=1 is set."
         return 0
     fi
+    # a new kernel and a new driver share one reboot: the driver's FIX line, printed later, has it
+    (check_nvidia_driver) &>/dev/null || reboot="   # no reboot yet: the NVIDIA driver FIX below ends with it"
     version_id=$(os_release_field VERSION_ID)
     case "$version_id" in
         22.04) pf_fix "Kernel $kernel is below 5.19 — sysbox cannot pass GPUs through without ID-mapped mounts." \
-                   "sudo apt-get install -y $(hwe_2204_packages "$kernel") && sudo reboot" \
+                   "sudo apt-get install -y $(hwe_2204_packages "$kernel")$reboot" \
                    "Before rebooting: stop any rentals; 'dkms status' must list the nvidia module, or the command above a linux-modules-nvidia package, or the driver will not load on the new kernel." \
                    "If this kernel is known to carry the ID-mapped mounts backport: $(self_cmd SYSBOX_SKIP_KERNEL_CHECK=1)" ;;
         20.04) pf_fix "Kernel $kernel is below 5.19 and Ubuntu 20.04 tops out at 5.15 even with HWE." \
@@ -2230,7 +2232,7 @@ fi
 step 1 7 "Pre-flight checks"
 
 if ! check_root || ! preflight_blocking; then
-    check_nvidia_driver || true   # a new kernel and a new driver share one reboot
+    check_nvidia_driver || true   # its FIX line has the reboot that the kernel's FIX line leaves out
     preflight_summary || true
     echo "  Fix the lines above and re-run. Nothing was installed."
     exit 1

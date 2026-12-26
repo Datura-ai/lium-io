@@ -336,6 +336,9 @@ def test_an_old_kernel_and_an_old_driver_are_named_in_one_run(tmp_path):
     proc = run_script(tmp_path, env={"STUB_KERNEL": "5.15.0-130-generic", "STUB_NV_DRIVER": "570.1.1"})
     assert proc.returncode == 1
     assert "is below 5.19" in proc.stdout and "NVIDIA driver 570.1.1 is below" in proc.stdout
+    # run in the printed order, the two lines reboot the host once, after both installs
+    assert "sudo apt-get install -y linux-generic-hwe-22.04   # no reboot yet" in proc.stdout
+    assert proc.stdout.count("sudo reboot") == 1
 
 
 # ── docker ───────────────────────────────────────────────────────────────────
