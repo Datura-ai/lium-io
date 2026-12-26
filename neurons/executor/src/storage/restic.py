@@ -983,6 +983,9 @@ class ResticStorageRunner:
             *arguments,
         ]
         started = subprocess.run(command, capture_output=True, text=True)
+        if started.returncode != 0 and f'"/{self._helper_container_name()}" is already in use' in (started.stderr or ""):
+            # the operation was dispatched twice within seconds: the helper that started first runs it and reports
+            return
         if started.returncode == 0:
             started = subprocess.run(
                 [self._docker_binary, "exec", "-i", self._helper_container_name(), python, "-I", "-c",

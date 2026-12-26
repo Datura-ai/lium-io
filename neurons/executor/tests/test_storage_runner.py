@@ -1068,6 +1068,26 @@ def test_a_helper_whose_start_fails_is_removed(monkeypatch: pytest.MonkeyPatch) 
     assert calls[-1][1:] == ["rm", "--force", runner._helper_container_name()]
 
 
+def test_a_second_start_leaves_the_running_helper_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _operation_payload()
+    workspace = DockerVolumeWorkspace("executor:test", "customer-volume", PurePosixPath("/workspace/x"), False)
+    runner = ResticStorageRunner(StorageOperationSpec.from_mapping(payload), workspace)
+    conflict = (
+        "docker: Error response from daemon: Conflict. The container name "
+        f'"/{runner._helper_container_name()}" is already in use by container "0319a9844c62".'
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], *args: object, **kwargs: object) -> SimpleNamespace:
+        calls.append(command)
+        return SimpleNamespace(returncode=125 if command[1] == "run" else 0, stdout="", stderr=conflict)
+
+    monkeypatch.setattr("storage.restic.subprocess.run", fake_run)
+    runner.launch_wrapper_helper("/usr/bin/python3", RUNNER, json.dumps(payload))
+
+    assert calls[-1][1] == "run"
+
+
 def _launched_helper(
     monkeypatch: pytest.MonkeyPatch, runner: ResticStorageRunner, spec_json: str
 ) -> tuple[list[str], dict[str, str]]:
