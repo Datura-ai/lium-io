@@ -4,6 +4,7 @@ fetched from PyPI at under 1 Mbps. The check measures from inside a container, t
 from __future__ import annotations
 
 import json
+import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -171,12 +172,35 @@ def test_defaults_are_bounded():
 
 def test_command_runs_in_a_container_with_the_renter_runtime_and_a_size_cap():
     cmd = download_speed_command(True)
-    # the rentals bridge a pod runs on, or the default bridge before the node's first rental
+    # the rentals bridge, or the default bridge where it cannot be made
     assert "docker network inspect lium-rentals" in cmd and "net=lium-rentals" in cmd and "net=bridge" in cmd
     assert '/usr/bin/docker run --rm --network "$net" --runtime=sysbox-runc ' in cmd
     assert "Range" not in cmd and f"head -c {CAP_BYTES}" in cmd  # busybox wget fails on 206
     assert all(url in cmd for _, url in module.ENDPOINTS)  # both pinned files, in full
     assert "--runtime" not in download_speed_command(False)
+
+
+@pytest.mark.parametrize(
+    ("template", "ran_on"), [("present", "lium-rentals"), ("made", "lium-rentals"), ("uncreatable", "bridge")]
+)
+def test_a_missing_rentals_bridge_is_made_before_the_reading(tmp_path, template, ran_on):
+    log, state, docker = tmp_path / "log", tmp_path / "template", tmp_path / "docker"
+    if template == "present":
+        state.touch()
+    docker.write_text(
+        f'#!/bin/sh\necho "$*" >> {log}\ncase "$1 $2" in\n"network inspect") [ -e {state} ];;\n'
+        f'"network create") {"exit 1" if template == "uncreatable" else f"touch {state}"};;\n'
+        'run*) while [ "$1" != --network ]; do shift; done; echo "ran on $2";;\nesac\n'
+    )
+    docker.chmod(0o755)
+    cmd = download_speed_command(False).replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30).stdout
+    assert out == f"{module.MARKER}_net name={ran_on}\nran on {ran_on}\n"
+    create = (
+        "network create --driver bridge -o com.docker.network.bridge.enable_icc=false "
+        "--label io.lium.purpose=rental-isolation lium-rentals"
+    )
+    assert log.read_text().splitlines().count(create) == (template != "present")
 
 
 def test_parse_reports_the_network_on_every_reading_failed_or_not():

@@ -15,7 +15,7 @@ from core.config import settings
 from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
 from services.redis_service import get_or_adopt_legacy
-from services.rental_docker_sdk import RENTAL_NETWORK_NAME
+from services.rental_docker_sdk import RENTAL_NETWORK_LABELS, RENTAL_NETWORK_NAME, RENTAL_NETWORK_OPTIONS
 from services.node_host import trusted_session
 
 from ..messages import ContainerDownloadSpeedMessages as Msg
@@ -248,16 +248,28 @@ def parse_path(stdout: str) -> dict[str, Any]:
     return {"loss": loss, "long_download": long, "long_rtt_upload": flow}
 
 
+def _docker_flags(flag: str, values: dict[str, str]) -> str:
+    return " ".join(f"{flag} {shlex.quote(f'{k}={v}')}" for k, v in values.items())
+
+
+# The rentals bridge, made as the rental path makes it when it is missing: no container holds it since every pod has its
+# own bridge, so a clean-up on the host can remove it in the middle of a rental.
+ENSURE_RENTAL_NETWORK = (
+    f"{{ /usr/bin/docker network inspect {RENTAL_NETWORK_NAME} || /usr/bin/docker network create --driver bridge "
+    f"{_docker_flags('-o', RENTAL_NETWORK_OPTIONS)} {_docker_flags('--label', RENTAL_NETWORK_LABELS)} "
+    f"{RENTAL_NETWORK_NAME}; }} >/dev/null 2>&1"
+)
+
+
 def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT) -> str:
     """A throwaway container on the rentals bridge, under sysbox-runc where renters get it.
 
-    Pods run on RENTAL_NETWORK_NAME (own DNS and MTU), so that is the path to measure. The node creates it at its
-    first rental; until then the probe falls back to the default bridge and says which one it used.
+    Pods run on a bridge made like RENTAL_NETWORK_NAME (own DNS and MTU), so that is the path to measure. Where it
+    cannot be made the probe falls back to the default bridge and says which one it used.
     """
     runtime = "--runtime=sysbox-runc " if sysbox else ""
     return (
-        f"net=bridge; /usr/bin/docker network inspect {RENTAL_NETWORK_NAME} >/dev/null 2>&1 && "
-        f"net={RENTAL_NETWORK_NAME}; echo \"{MARKER}_net name=$net\"; "
+        f"net=bridge; {ENSURE_RENTAL_NETWORK} && net={RENTAL_NETWORK_NAME}; echo \"{MARKER}_net name=$net\"; "
         f"/usr/bin/docker run --rm --network \"$net\" {runtime}--entrypoint /bin/sh {ALPINE_HELPER_IMAGE} "
         f"-c {shlex.quote(script)}"
     )
