@@ -209,7 +209,24 @@ def test_without_the_containers_link_the_reset_is_installed_but_no_version_is_re
     assert (tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").exists()
     assert (tmp_path / "etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf").exists()
     unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
-    assert unit.startswith("[Unit]")  # the validator reads no version line, so it runs the step again
+    # the validator reads no version line, so it runs the step again
+    assert unit.splitlines()[0] == f"# lium-layer-reset-no-link-version={_layer_reset_version()}"
+
+    (tmp_path / "systemctl.log").unlink()
+    again = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker", stand_ins=busy)
+
+    assert again.returncode != 0
+    assert again.stderr.splitlines()[-1] == result.stderr.splitlines()[-1]
+    calls = (tmp_path / "systemctl.log").read_text()
+    assert "daemon-reload" not in calls and "enable" not in calls  # pods may run by now
+
+    if why == "old containers":
+        seen.rename(tmp_path / "moved")
+        moved = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker")
+        assert moved.returncode == 0, moved.stderr
+        unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+        assert unit.splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
+        assert "no-link" not in unit
 
 
 def test_once_enable_works_the_next_install_adds_the_dependency_and_the_version(tmp_path):

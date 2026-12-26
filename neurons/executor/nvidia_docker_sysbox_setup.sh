@@ -988,11 +988,17 @@ shift_sysbox_layers_back_at_boot() {
     if [ -n "$mounts" ] && [ "${mounts%/}" != /var/lib/docker ] && ! [ "$seen" -ef "$mounts/containers" ]; then
         # rmdir takes an empty folder from an earlier data-root; a filled one is the provider's and stays
         { [ -L "$seen" ] || [ ! -e "$seen" ] || rmdir "$seen"; } && mkdir -p "$(dirname "$seen")" \
-            && ln -sfn "$mounts/containers" "$seen" || no_link=1
+            && ln -sfn "$mounts/containers" "$seen" \
+            || no_link="$seen cannot become a link to Docker's containers: move it away, then run this step again"
     fi
     bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
     unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
     dropin=$(host_path /etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf)
+    # only the link is missing: the validator asks each cycle, and a daemon-reload can cut the GPUs off running pods
+    if [ -n "$no_link" ] && grep -qx "# lium-layer-reset-no-link-version=$LAYER_RESET_VERSION" "$unit" 2>/dev/null; then
+        echo "$no_link" >&2
+        layer_reset_step containers-link || return 1
+    fi
     mkdir -p "$(dirname "$bin")" "$(dirname "$unit")" "$(dirname "$dropin")" || layer_reset_step mkdir || return 1
     layer_reset_program > "$bin" || layer_reset_step program || return 1
     chmod 755 "$bin" || layer_reset_step program || return 1
@@ -1037,13 +1043,12 @@ UNIT
     if ! printf '[Unit]\nWants=lium-sysbox-layer-reset.service\nAfter=lium-sysbox-layer-reset.service\n[Service]\nExecStartPost=/bin/touch /run/lium-docker-started\n' \
         > "$dropin"; then
         layer_reset_step drop-in
-    elif [ -z "$no_link" ] && ! sed -i "1i # lium-layer-reset-version=$LAYER_RESET_VERSION" "$unit"; then
+    elif ! sed -i "1i # lium-layer-reset-${no_link:+no-link-}version=$LAYER_RESET_VERSION" "$unit"; then
         layer_reset_step version-line
     fi || { rm -f "$dropin"; [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload >/dev/null 2>&1; return 1; }
     [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload || layer_reset_step daemon-reload || return 1
     # the reset is in place, but with no version line: the validator runs this step again until the link is made
-    [ -z "$no_link" ] || { echo "$seen cannot become a link to Docker's containers: move it away, then run this step again" >&2
-        layer_reset_step containers-link; }
+    [ -z "$no_link" ] || { echo "$no_link" >&2; layer_reset_step containers-link; }
 }
 
 sysbox_runtime_path() {
