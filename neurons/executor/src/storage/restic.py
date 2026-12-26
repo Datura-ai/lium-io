@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import IO
 
 from storage.models import (
+    AWS_S3_ENDPOINT,
     OperationResultQuality,
     StorageAction,
     StorageEngine,
@@ -1064,6 +1065,9 @@ class ResticStorageRunner:
         # 64 connections gave intermittent S3 transfer tails; restic's default of 5 is slow far from the storage.
         restore = self._operation.action is StorageAction.RESTORE
         options = ["-o", f"s3.connections={RESTIC_RESTORE_CONNECTIONS}"] if restore else ["--no-cache"]
+        if restore and self._operation.repository.endpoint != AWS_S3_ENDPOINT:
+            # needs read access only; the backend runs one operation at a time on a repository
+            options.append("--no-lock")
         return [self._restic_binary, *options, *arguments]
 
     def _workspace_path(self) -> str:
