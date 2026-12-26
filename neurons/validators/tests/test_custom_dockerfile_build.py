@@ -720,8 +720,12 @@ async def test_A6b_a_lost_node_connection_mid_build_says_so(svc, monkeypatch):
             asyncssh.ProtocolError("Channel not open"),
             (False, "build_ssh_lost", "the connection to the node was lost during the build; please retry"),
         ),
+        (
+            ConnectionResetError(104, "Connection reset by peer"),
+            (False, "build_ssh_lost", "the connection to the node was lost during the build; please retry"),
+        ),
     ],
-    ids=["never_started", "ran_with_undecodable_output", "connection_broke"],
+    ids=["never_started", "ran_with_undecodable_output", "connection_broke", "tcp_reset"],
 )
 @pytest.mark.asyncio
 async def test_A6c_only_a_build_that_never_ran_is_not_the_dockerfile(svc, monkeypatch, error, expected):
