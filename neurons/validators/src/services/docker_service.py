@@ -446,6 +446,8 @@ S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
 S3FS_PLUGIN_IMAGE_ARM64 = f"{S3FS_PLUGIN_IMAGE}-arm64"
 S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
+# a setup takes under 30 s; one that hangs on the host's Docker lets the node's next pods go on after this
+S3FS_SETUP_SIZING_LOCK_SECONDS = 120
 
 
 LEGACY_S3FS_PLUGIN_ALIAS = "s3fs"
@@ -14322,6 +14324,13 @@ class DockerService:
                 external_volume_name = None
                 # a fresh rental fails before its container exists rather than start without what it asked for
                 if external_volume_info:
+
+                    async def end_sizing_turn_of_a_hung_setup() -> None:
+                        await asyncio.sleep(S3FS_SETUP_SIZING_LOCK_SECONDS)
+                        await volume_sizing_turn.aclose()
+
+                    # also runs through the cleanup below, which asks the same plugin
+                    connections.callback(asyncio.create_task(end_sizing_turn_of_a_hung_setup()).cancel)
                     if is_fresh_create:
 
                         async def remove_volumes_unless_pod_is_up() -> None:

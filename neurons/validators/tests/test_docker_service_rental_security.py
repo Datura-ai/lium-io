@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -755,6 +756,41 @@ async def test_s3fs_cache_keeps_the_nodes_sizing_lock_until_allocated(
         "external_volume_creation" if setup_fails else None
     )
     assert steps == ([("cache", True)] if setup_fails else [("cache", True), ("restore", False)])
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hangs_in", ["setup", "cleanup"])
+async def test_a_hung_s3fs_setup_lets_the_nodes_next_pod_size_its_disk(
+    docker_service, executor_info, keypair, monkeypatch, hangs_in
+):
+    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
+    monkeypatch.setattr(docker_service_module, "S3FS_SETUP_SIZING_LOCK_SECONDS", 0.2)
+    payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
+    lock = docker_service_module.inflight_creates.volume_sizing_lock(docker_service_module.executor_key(payload))
+    hanging, answered = asyncio.Event(), asyncio.Event()
+
+    async def hang(*args, **kwargs):
+        hanging.set()
+        await answered.wait()
+        return True, ""
+
+    if hangs_in == "cleanup":
+        monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(False, "mount error")))
+        monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", hang)
+    else:
+        monkeypatch.setattr(docker_service, "create_s3fs_volume", hang)
+
+    create = asyncio.create_task(_create_as_the_job_runner(docker_service, payload, executor_info, keypair))
+    async with asyncio.timeout(10):
+        await hanging.wait()
+        assert lock.locked()
+        async with lock:  # the next pod's turn
+            assert not create.done()
+        answered.set()
+        result = await create
+
+    assert getattr(result, "failure_step", None) == ("external_volume_creation" if hangs_in == "cleanup" else None)
     assert not lock.locked()
 
 
