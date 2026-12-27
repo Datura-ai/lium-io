@@ -91,6 +91,8 @@ POD_GPUS_GONE_RERUN_DELAY_SECONDS = 60
 POD_GPUS_GONE_RERUN_MIN_SECONDS = 240
 # How long a check stopped at its limit may clean up before its miner's results go on without it.
 CANCELLED_CHECK_GRACE_SECONDS = 10
+# How long the early publish of a rerun may hold its miner's results; part of PROBE_TAIL_MARGIN_SECONDS.
+RERUN_PUBLISH_SECONDS = 5
 
 
 def _pod_left_on_old_gpus(result) -> bool:
@@ -300,12 +302,13 @@ class MinerService:
         if not passed or not publish_early:
             return
         try:
-            await self.spec_publisher.publish_machine_specs(
-                passed, payload.miner_hotkey, payload.miner_coldkey, is_whole_miner_batch=False
-            )
+            async with asyncio.timeout(RERUN_PUBLISH_SECONDS):
+                await self.spec_publisher.publish_machine_specs(
+                    passed, payload.miner_hotkey, payload.miner_coldkey, is_whole_miner_batch=False
+                )
         except Exception as exc:
             # never costs the miner its wave: the cycle still publishes the node
-            rerun_log.error("Pod left on old GPUs: early publish failed", error=str(exc))
+            rerun_log.error("Pod left on old GPUs: early publish failed", error=str(exc) or type(exc).__name__)
 
     def _release_cycle_claims(self, executors: list[ExecutorSSHInfo]) -> None:
         """The wave is done with these executors; they stay in in_flight as CYCLE_DONE until the
@@ -370,7 +373,7 @@ class MinerService:
         """See _route_job_to_miner. A wave request that ends before the miner's list arrived
         (unreachable, refused, timed out) settles its miners_awaiting_wave_list entry too."""
         try:
-            job = await self._route_job_to_miner(
+            return await self._route_job_to_miner(
                 payload,
                 encrypted_files,
                 rented_data,
@@ -381,9 +384,6 @@ class MinerService:
                 job_timeout=job_timeout,
                 hold_rollout_resets=hold_rollout_resets,
             )
-            if executor_id is None:
-                await self.publish_gpu_set_changes(job)
-            return job
         finally:
             if executor_id is None:
                 self._stop_awaiting_wave_list(payload)
