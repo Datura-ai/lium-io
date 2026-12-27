@@ -1,0 +1,52 @@
+name: gcsr-tests-2948
+on:
+  push:
+    branches: [gcsr/ci-2948]
+permissions:
+  contents: read
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: lium_protocol
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - run: pip install -q 'pydantic>=2.13,<2.14' pytest
+      - run: python -m pytest -q
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [docker]
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: neurons/validators
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - uses: pdm-project/setup-pdm@544d7237314ee09c256785bd360f6b30add38b37 # v4.6
+        with:
+          cache: true
+          cache-dependency-path: neurons/validators/pdm.lock
+      - run: pdm install
+      - env:
+          BITTENSOR_WALLET_NAME: test_wallet
+          BITTENSOR_WALLET_HOTKEY_NAME: test_hotkey
+          SQLALCHEMY_DATABASE_URI: sqlite:///test.db
+          ASYNC_SQLALCHEMY_DATABASE_URI: sqlite+aiosqlite:///test.db
+          TDX_VERIFIER_URL: http://localhost:8000/verify
+        run: |
+          case "${{ matrix.part }}" in
+            docker) pdm run pytest -q tests/test_docker_service.py tests/test_cache_volumes.py ;;
+            a-g) pdm run pytest -q $(find tests -name 'test_[a-g]*.py' ! -name test_docker_service.py ! -name test_exit_at_start_log_tail.py) ;;
+            rest) pdm run pytest -q tests $(find tests -name 'test_[a-g]*.py' | sed 's/^/--ignore=/') ;;
+          esac
