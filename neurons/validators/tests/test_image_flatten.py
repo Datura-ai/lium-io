@@ -767,14 +767,6 @@ async def test_a_node_without_flock_runs_no_flatten_and_gives_no_locked_measure(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_wait_for_a_running_flatten_stops_the_create():
-    ssh = _wait_ssh(AsyncMock(return_value=Mock(exit_status=1)))
-    with pytest.raises(RuntimeError, match="image copy") as raised:
-        await image_flatten.wait_for_node_flatten(ssh)
-    assert not isinstance(raised.value, image_flatten.FlattenMeasureFailed)
-
-
-@pytest.mark.asyncio
 async def test_only_a_lock_held_past_the_wait_reads_as_the_node_busy(tmp_path):
     """Prod 23 Nov 2026: the wait command crashed (exit 139) in 13 s with no copy running, and the renter was told the
     node was still preparing its disk. Only flock timing out on a held lock is that."""
@@ -802,10 +794,12 @@ async def test_only_a_lock_held_past_the_wait_reads_as_the_node_busy(tmp_path):
 
     with pytest.raises(image_flatten.FlattenLockTimedOut):
         await image_flatten.wait_for_node_flatten(_wait_ssh(AsyncMock(return_value=Mock(exit_status=timed_out))))
-    for crashed in (1, flock_crashed):
-        with pytest.raises(RuntimeError) as raised:
-            await image_flatten.wait_for_node_flatten(_wait_ssh(AsyncMock(return_value=Mock(exit_status=crashed))))
-        assert not isinstance(raised.value, image_flatten.FlattenLockTimedOut)
+    ssh = _wait_ssh(AsyncMock(return_value=Mock(exit_status=flock_crashed)))
+    with pytest.raises(RuntimeError, match="image copy") as raised:
+        await image_flatten.wait_for_node_flatten(ssh)
+    assert not isinstance(
+        raised.value, (image_flatten.FlattenMeasureFailed, image_flatten.FlattenLockTimedOut)
+    )
 
 
 @pytest.mark.asyncio

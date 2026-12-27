@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import asyncssh
 import pytest
 from core.config import settings
-from payload_models.payloads import ContainerCreateRequest
+from payload_models.payloads import ContainerCreateRequest, WorkloadKind
 from services import docker_service as docker_service_module
 from services import image_flatten
 from services import loopback_plugin_setup as loopback_plugin_setup_module
@@ -768,16 +768,24 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("released_at_delete", [False, True])
+@pytest.mark.parametrize("workload_kind", [WorkloadKind.CUSTOMER_RENTAL, WorkloadKind.FILLER])
 async def test_a_delete_ends_the_wait_for_a_siblings_disk_allocation(
-    svc, monkeypatch, released_at_delete
+    svc, monkeypatch, released_at_delete, workload_kind
 ):
     _patch_happy(svc, monkeypatch, _deploy_ssh_client())
-    payload = _create_payload()
+    payload = _create_payload().model_copy(update={"workload_kind": workload_kind})
     node = docker_service_module.executor_key(payload)
     creates = docker_service_module.inflight_creates
     lock = creates.volume_sizing_lock(node)
     waiting = asyncio.Event()
     acquire = lock.acquire
+    locked_at_cleanup = []
+
+    async def cleanup(**_):
+        locked_at_cleanup.append(lock.locked())
+
+    monkeypatch.setattr(svc, "cleanup_failed_container_creation", cleanup)
+    monkeypatch.setattr(docker_service_module, "restore_filler_pod_gpu_power_limits", AsyncMock())
 
     async def wait_for_disk():
         waiting.set()
@@ -796,6 +804,8 @@ async def test_a_delete_ends_the_wait_for_a_siblings_disk_allocation(
             result = await create
 
     assert result.failure_step == "cancelled_by_delete"
+    if workload_kind == WorkloadKind.FILLER:
+        assert locked_at_cleanup == [not released_at_delete]  # only the sibling can still hold it
     assert not lock.locked()
     svc.create_local_volume.assert_not_awaited()
 

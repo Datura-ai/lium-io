@@ -14081,9 +14081,11 @@ class DockerService:
                         settle_early_probes=settle_early_probes,
                     )
                     # The lock and the delete can both arrive before the waiter resumes.
-                    await self._abort_if_cancelled_by_delete(
-                        ssh_client, payload, default_extra, settle_early_probes
-                    )
+                    if inflight_creates.is_cancelled(payload.pod_id):
+                        await volume_sizing_turn.aclose()
+                        await self._abort_if_cancelled_by_delete(
+                            ssh_client, payload, default_extra, settle_early_probes
+                        )
 
                 # DAH-5260: the Engy cache is listed as free disk; the caches go only when the rental does not fit
                 # beside them, and every removal is awaited here, before the volume is sized and docker run.
