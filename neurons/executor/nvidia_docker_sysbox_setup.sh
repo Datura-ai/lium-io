@@ -2253,7 +2253,6 @@ fi
 # before "Already working?": its GPU test starts a container with --gpus
 if set_toolkit_mode_auto; then
     ok "Set the NVIDIA container toolkit back from CDI mode to mode = \"auto\"."
-    PREFLIGHT_FIX=$((PREFLIGHT_FIX - 1))
 fi
 
 # before "Already working?": a host that already runs pods needs it most, and that path exits early
