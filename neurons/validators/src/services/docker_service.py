@@ -5935,12 +5935,13 @@ class DockerService:
         beside_other_create: Callable[[], bool] | None = None,
     ) -> None:
         """The flatten's disk check for a copy already on the node: raises ImageFlattenNoDisk unless the pod's
-        `reserved_bytes` and its neighbours' unwritten grants are free now (or when that cannot be read)."""
+        `reserved_bytes` and its neighbours' whole grants are free now (or when that cannot be read)."""
         short_bytes, error = None, None
         try:
             layers = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
-            neighbours = _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
-            free = await self._get_fs_available_bytes(ssh_client, await self.get_docker_root_dir(ssh_client))
+            neighbours = _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name, full_caps=True)
+            async with asyncio.timeout(CACHE_SIZE_READ_TIMEOUT_SECONDS):
+                free = await self._get_fs_available_bytes(ssh_client, await self.get_docker_root_dir(ssh_client))
             short_bytes = reserved_bytes + FLATTEN_DISK_MARGIN_BYTES + neighbours - free
         except Exception as exc:
             error = str(exc)
@@ -9081,7 +9082,9 @@ class DockerService:
         if not storage_limit_gb:
             return None  # no quota on this node: what the pod writes has no bound
         try:
-            docker_root_dir = await self.get_docker_root_dir(ssh_client)
+            docker_root_dir = await asyncio.wait_for(
+                self.get_docker_root_dir(ssh_client), CACHE_SIZE_READ_TIMEOUT_SECONDS
+            )
             volume = await ssh_client.run(
                 f"/usr/bin/docker volume inspect {shlex.quote(local_volume)} "
                 "--format '{{index .Status \"size-max\"}} {{index .Status \"size-allocated\"}}'",
@@ -9094,8 +9097,11 @@ class DockerService:
             # tells only the apparent size, which a sparse file makes larger than its disk
             others = [line for line in str(listing.stdout or "").splitlines() if line.split(" ")[1:2] != [parked_id]]
             neighbours = _neighbours_unwritten_bytes("\n".join(others), container_name, full_caps=True)
+            free = await asyncio.wait_for(
+                self._get_fs_available_bytes(ssh_client, docker_root_dir), CACHE_SIZE_READ_TIMEOUT_SECONDS
+            )
             room = (
-                await self._get_fs_available_bytes(ssh_client, docker_root_dir)
+                free
                 - max(volume_size - volume_held, 0)
                 - (flatten_copy or 0)
                 - neighbours
@@ -14806,7 +14812,7 @@ class DockerService:
                     # only a new rental's disk gives way: an edited or restarted pod would keep the smaller limit
                     if limit_gb is None or (payload.local_volume and limit_gb < ordered_gb):
                         cached_model = ()
-                    elif not edit_swap.keeps_layer:
+                    elif limit_gb < ordered_gb:
                         limit_without_model_gb, effective_storage_limit_gb = ordered_gb, limit_gb
                 # host_pid_max was read and validated fail-closed before any host side-effect above
                 # (review finding on PR #1531); here it only sizes the container's pids.max.

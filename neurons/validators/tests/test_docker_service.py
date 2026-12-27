@@ -7407,17 +7407,20 @@ async def test_a_sysbox_pod_gets_its_whole_disk_back_when_its_model_files_went(d
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("free_gb", "writable_layers", "other_create", "starts"),
+    ("free_gb", "writable_layers", "other_create", "starts", "short_gb"),
     [
-        (310, "", False, True),  # the pod's 300 and the margin of 10
-        (309, "", False, False),
-        (314, "/pod_old 5g 0\n", False, False),  # what a neighbour may still write stays free
-        (310, "", True, False),
-        (None, "", False, False),  # unreadable
+        (310, "", False, True, None),  # the pod's 300 and the margin of 10
+        (309, "", False, False, 1),
+        # a neighbour's whole grant stays free: the 5 GB it wrote it can delete and write again
+        (314, f"/pod_old 5g {5 * 1024**3}\n", False, False, 1),
+        (315, f"/pod_old 5g {5 * 1024**3}\n", False, True, None),
+        (310, "", True, False, 0),
+        (None, "", False, False, None),  # unreadable
+        ("stalls", "", False, False, None),
     ],
 )
 async def test_the_whole_disk_must_fit_beside_the_copy_made_before_the_model_files_went(
-    docker_service, monkeypatch, free_gb, writable_layers, other_create, starts
+    docker_service, monkeypatch, free_gb, writable_layers, other_create, starts, short_gb
 ):
     started = []
 
@@ -7433,7 +7436,15 @@ async def test_the_whole_disk_must_fit_beside_the_copy_made_before_the_model_fil
         async def remove_container(self, **kwargs):
             pass
 
-    free = AsyncMock(side_effect=ValueError("df")) if free_gb is None else AsyncMock(return_value=free_gb * 1024**3)
+    async def free(*_):
+        if free_gb is None:
+            raise ValueError("df")
+        if free_gb == "stalls":
+            await asyncio.sleep(60)
+        return free_gb * 1024**3
+
+    if free_gb == "stalls":
+        monkeypatch.setattr(docker_service_module, "CACHE_SIZE_READ_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(docker_service, "_get_fs_available_bytes", free)
     monkeypatch.setattr(docker_service, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
     monkeypatch.setattr(docker_service, "_flatten_rental_image", AsyncMock(return_value="flat"))
@@ -7451,7 +7462,9 @@ async def test_the_whole_disk_must_fit_beside_the_copy_made_before_the_model_fil
         )
 
     assert started == [("img", 100), ("flat", 100)] + [("flat", 150)] * starts
-    assert starts or refused.value.renter_sentence == FLATTEN_NO_DISK_RENTER_SENTENCE
+    if not starts:
+        assert refused.value.renter_sentence == FLATTEN_NO_DISK_RENTER_SENTENCE
+        assert refused.value.short_bytes == (None if short_gb is None else short_gb * 1024**3)
 
 
 @contextlib.asynccontextmanager
@@ -9186,6 +9199,7 @@ async def test_resolve_volume_sizing_low_free_space_below_min_raises(docker_serv
         (None, 0, None, 295, 0, False),
         (None, 1, 200, 200, 1, False),  # the container disk gives way to the cache its mounts keep on the node
         (None, 1, 200, 295, 0, True),  # the files went before the start, so their disk is the pod's again
+        (None, 1, 295, 295, 1, False),  # all of it fits beside the files, so nothing has to be given back
         (None, 1, None, 295, 0, False),  # too little beside it: the pod downloads the model
         ("volume_x", 1, 250, 250, 1, False),
         ("volume_x", 1, 250, 250, 0, True),
@@ -9298,6 +9312,8 @@ async def test_create_container_fresh_sizing_uses_effective_values(
             raise Exception("cannot access path /var/lib/docker/volumes/dphn_cache_hf_x/_data/blobs/a: no such file")
 
     monkeypatch.setattr(client, "run_container", run_container)
+    create = AsyncMock(wraps=docker_service._run_rental_docker_create_with_port_retry)
+    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", create)
 
     # Act
     result = await docker_service.create_container(
@@ -9307,6 +9323,8 @@ async def test_create_container_fresh_sizing_uses_effective_values(
         private_key="encrypted",
     )
 
+    # only a disk that gave way is given back (and checked again) when the files go
+    assert bool(create.await_args.kwargs["without_model"]) is (not local_volume and beside_model_gb == 200)
     # Assert: fresh-computed volume limit reaches local volume creation; an edit keeps its volume and both limits
     volume_limit_gb = 700 if local_volume else 590
     if local_volume:
