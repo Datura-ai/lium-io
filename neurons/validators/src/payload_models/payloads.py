@@ -857,8 +857,9 @@ class ContainerCreated(ContainerBaseResponse):
     # the backend keeps them per image so the next placement leaves room for a one-layer copy
     image_layers: int | None = None
     image_size_bytes: int | None = None
-    # the pod has the files of the request's cached_model; False: it downloads them
-    cached_model_mounted: bool = False
+    # the pod has the files of the request's cached_model; False: it downloads them. None: a reply stored before this
+    # field, sent again: the backend reads False as a validator that knows the request's cached_model
+    cached_model_mounted: bool | None = None
 
 
 class ContainerStarted(ContainerBaseResponse):

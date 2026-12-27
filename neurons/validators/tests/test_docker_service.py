@@ -9091,15 +9091,17 @@ async def test_resolve_volume_sizing_low_free_space_below_min_raises(docker_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model_files", "beside_model_gb", "limit_gb", "mounted"),
+    ("local_volume", "model_files", "beside_model_gb", "limit_gb", "mounted"),
     [
-        (0, None, 295, 0),
-        (1, 200, 200, 1),  # the container disk gives way to the cache its mounts keep on the node
-        (1, None, 295, 0),  # too little beside it: the pod downloads the model
+        (None, 0, None, 295, 0),
+        (None, 1, 200, 200, 1),  # the container disk gives way to the cache its mounts keep on the node
+        (None, 1, None, 295, 0),  # too little beside it: the pod downloads the model
+        ("volume_x", 1, 250, 250, 1),
+        ("volume_x", 1, 200, 250, 0),  # an edit keeps the pod's limit: a smaller one would stay for good
     ],
 )
 async def test_create_container_fresh_sizing_uses_effective_values(
-    docker_service, monkeypatch, model_files, beside_model_gb, limit_gb, mounted
+    docker_service, monkeypatch, local_volume, model_files, beside_model_gb, limit_gb, mounted
 ):
     """disk_share set: effective fresh values (not payload echoes) must flow into
     create_local_volume, the docker run --storage-opt flag, and ContainerCreated."""
@@ -9168,6 +9170,7 @@ async def test_create_container_fresh_sizing_uses_effective_values(
         memory_gb=1,
         volume_limit_gb=700,
         storage_limit_gb=250,
+        local_volume=local_volume,
         disk_share=0.5,
         available_ports=[PayloadPortMapping(internal_port=20001, external_port=20001)],
         pod_mapping=[],
@@ -9192,6 +9195,7 @@ async def test_create_container_fresh_sizing_uses_effective_values(
         AsyncMock(return_value=(VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a"),) * model_files),
     )
     monkeypatch.setattr(docker_service, "_disk_limit_beside_cached_model", AsyncMock(return_value=beside_model_gb))
+    monkeypatch.setattr(docker_service, "_driver_of_reused_volume", AsyncMock(return_value="vloopback"))
 
     # Act
     result = await docker_service.create_container(
@@ -9201,15 +9205,19 @@ async def test_create_container_fresh_sizing_uses_effective_values(
         private_key="encrypted",
     )
 
-    # Assert: fresh-computed volume limit reaches local volume creation
-    assert docker_service.create_local_volume.await_args.kwargs["limit"] == 590
+    # Assert: fresh-computed volume limit reaches local volume creation; an edit keeps its volume and both limits
+    volume_limit_gb = 700 if local_volume else 590
+    if local_volume:
+        docker_service.create_local_volume.assert_not_awaited()
+    else:
+        assert docker_service.create_local_volume.await_args.kwargs["limit"] == volume_limit_gb
     # Assert: fresh-computed storage limit reaches Docker SDK host config data
     run_spec = docker_service.rental_docker_client_factory.client.run_specs[-1]
     assert run_spec.storage_limit_gb == limit_gb
     assert len(run_spec.cached_model) == mounted
     assert result.cached_model_mounted is bool(mounted)
     # Assert: ContainerCreated carries effective values, not payload echoes
-    assert result.volume_limit_gb == 590
+    assert result.volume_limit_gb == volume_limit_gb
     assert result.storage_limit_gb == limit_gb
 
 

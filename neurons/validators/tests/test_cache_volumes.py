@@ -1355,7 +1355,6 @@ async def test_a_pod_with_the_models_files_can_fill_its_disk_beside_the_cache(
         DiskHost(free_gb, held_gb, (_EXECUTOR, *containers)),
         container_name="pod_x",
         parked_id=None,
-        reuses_layer=False,
         local_volume="volume_x",
         storage_limit_gb=ordered_gb,
         flatten_copy=flatten_gb and flatten_gb * 1024**3,
@@ -1366,22 +1365,21 @@ async def test_a_pod_with_the_models_files_can_fill_its_disk_beside_the_cache(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("reuses_layer", "limit_gb"), [(True, 2900), (False, 2500)])
-async def test_a_parked_layer_is_room_only_for_the_pod_that_takes_it_over(docker_service, reuses_layer, limit_gb):
+async def test_what_a_parked_layer_holds_is_no_room(docker_service):
+    # 400 GB by Docker's apparent size, as one sparse file can make it: its disk may be next to nothing
     parked = f"/pod_x__kept_1 c1 false no 3000g {400 * 1024**3} "
 
     limit = await docker_service._disk_limit_beside_cached_model(
         DiskHost(8510, 0, (_EXECUTOR, parked)),
         container_name="pod_x",
         parked_id="c1",
-        reuses_layer=reuses_layer,
         local_volume="volume_x",
         storage_limit_gb=3000,
         flatten_copy=None,
         default_extra={},
     )
 
-    assert limit == limit_gb
+    assert limit == 2500
 
 
 def test_a_failed_container_listing_never_reads_as_a_node_without_containers():
@@ -1398,7 +1396,6 @@ async def test_a_pod_whose_volume_cannot_be_measured_mounts_no_model_files(docke
         host,
         container_name="pod_x",
         parked_id=None,
-        reuses_layer=False,
         local_volume="volume_x",
         storage_limit_gb=3000,
         flatten_copy=None,

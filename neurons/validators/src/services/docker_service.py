@@ -8992,7 +8992,7 @@ class DockerService:
                     ["--runtime sysbox-runc"] * bool(payload.is_sysbox)
                     + [f"{mount}{target},volume-subpath={file}" for target, file in files.items()]
                 ),
-                f'find {CACHED_MODEL_TARGET} -type f | while read -r f; do head -c1 "$f" >/dev/null && echo "$f"; done',
+                f'find {CACHED_MODEL_TARGET} -type f | while read -r f; do [ -s "$f" ] && head -c1 "$f" >/dev/null && echo "$f"; done',
             )
             if files and set(seen) != set(files):
                 raise RuntimeError(f"the pod would see {len(seen)} files instead of {len(files)}")
@@ -9020,7 +9020,6 @@ class DockerService:
         *,
         container_name: str,
         parked_id: str | None,
-        reuses_layer: bool,
         local_volume: str,
         storage_limit_gb: int | None,
         flatten_copy: int | None,
@@ -9042,15 +9041,12 @@ class DockerService:
             )
             volume_size, volume_held = map(int, str(volume.stdout).split())
             listing = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
-            # the container an edit parked never runs beside the new one. Its layer is room only for a pod that takes the
-            # layer over: an edit can keep the container for the renter's files, and its removal can fail
-            parked, others = [], []
-            for line in str(listing.stdout or "").splitlines():
-                (parked if parked_id and line.split(" ")[1:2] == [parked_id] else others).append(line)
+            # the container an edit parked never runs beside the new one, and what its layer holds stays taken: Docker
+            # tells only the apparent size, which a sparse file makes larger than its disk
+            others = [line for line in str(listing.stdout or "").splitlines() if line.split(" ")[1:2] != [parked_id]]
             neighbours = _neighbours_unwritten_bytes("\n".join(others), container_name, full_caps=True)
             room = (
                 await self._get_fs_available_bytes(ssh_client, docker_root_dir)
-                + (sum(int(line.split(" ")[5] or 0) for line in parked) if reuses_layer else 0)
                 - max(volume_size - volume_held, 0)
                 - (flatten_copy or 0)
                 - neighbours
@@ -14752,13 +14748,13 @@ class DockerService:
                         ssh_client,
                         container_name=container_name,
                         parked_id=edit_swap.parked_id,
-                        reuses_layer=edit_swap.keeps_layer,
                         local_volume=local_volume,
                         storage_limit_gb=ordered_gb,
                         flatten_copy=flatten_copy,
                         default_extra=default_extra,
                     )
-                    if limit_gb is None or (edit_swap.keeps_layer and limit_gb < ordered_gb):
+                    # only a new rental's disk gives way: an edited or restarted pod would keep the smaller limit
+                    if limit_gb is None or (payload.local_volume and limit_gb < ordered_gb):
                         cached_model = ()
                     elif not edit_swap.keeps_layer:
                         effective_storage_limit_gb = limit_gb
