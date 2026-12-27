@@ -773,6 +773,29 @@ def test_install_mode_loads_the_iptables_modules_itself(tmp_path):
     assert conf.read_text() == "ip_tables\niptable_nat\niptable_filter\n"
 
 
+TOOLKIT_CONFIG = "etc/nvidia-container-runtime/config.toml"
+CDI_MODE_CONFIG = '[nvidia-container-runtime]\nlog-level = "info"\nmode = "{}"\n\n[nvidia-container-runtime.modes.cdi]\ndefault-kind = "nvidia.com/gpu"\n'
+
+
+@pytest.mark.parametrize("mode", ["cdi", "jit-cdi"])
+def test_install_mode_takes_the_nvidia_toolkit_out_of_cdi_mode(tmp_path, mode):
+    # in that mode the toolkit refuses --gpus, so the script's own GPU test and every validator check failed
+    proc = run_script(tmp_path, files={TOOLKIT_CONFIG: CDI_MODE_CONFIG.format(mode)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Set the NVIDIA container toolkit back from CDI mode" in proc.stdout
+    assert "The preflight printed" not in proc.stdout
+    assert (tmp_path / "root" / TOOLKIT_CONFIG).read_text() == CDI_MODE_CONFIG.format("auto")
+
+
+@pytest.mark.parametrize(("mode", "fixes"), [("cdi", 1), ("auto", 0), ("legacy", 0)])
+def test_check_names_the_cdi_mode_and_changes_nothing(tmp_path, mode, fixes):
+    config = CDI_MODE_CONFIG.format(mode)
+    rc, out, fix = run_check(tmp_path, "check_nvidia_toolkit", files={TOOLKIT_CONFIG: config})
+    assert (rc, fix) == (fixes, fixes), out
+    assert ("toolkit is in CDI mode" in out) == bool(fixes)
+    assert (tmp_path / "root" / TOOLKIT_CONFIG).read_text() == config
+
+
 @pytest.mark.parametrize(
     ("error", "hinted"),
     [
