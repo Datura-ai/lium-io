@@ -4,7 +4,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from payload_models.payloads import CacheVolume, ContainerCreateRequest, ExternalVolumeInfo, WorkloadKind
+from payload_models.payloads import (
+    CachedModel,
+    CacheVolume,
+    ContainerCreateRequest,
+    CustomOptions,
+    ExternalVolumeInfo,
+    WorkloadKind,
+)
 from services.const import DPHN_CACHE_FREE_MARGIN_GB, DPHN_CACHE_LISTING_FLOOR_GB
 from services.container_cleanup import (
     FILLER_IMAGE_REPOSITORIES,
@@ -18,6 +25,7 @@ from services.docker_service import (
     _filler_run_volume_gb,
     _wipe_volume_cmd,
 )
+from services.rental_docker_sdk import GpuDockerConfig, _build_host_config_kwargs
 
 
 @pytest.fixture
@@ -1176,3 +1184,107 @@ async def test_a_rental_evicts_a_job_cache_only_when_it_needs_the_disk(docker_se
 
     assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is bool(removed)
     assert _removed_volumes(ssh_client) == removed
+
+
+# ---------------------------------------------------------------- DAH-5846: a rental mounts the model it starts
+
+_WEIGHTS = "dphn_cache_hf_org-model-0a1b2c3d"
+_BLOBS = "worker/cache/hub/models--Org--Model-1/blobs"
+
+
+def _model_rental(volume=_WEIGHTS, repo="Org/Model-1", **fields) -> ContainerCreateRequest:
+    rental = _rental(1000, 500)
+    rental.disk_share = 1.0
+    rental.cached_model = CachedModel(volume=volume, repo=repo)
+    return rental.model_copy(update=fields)
+
+
+class ModelHost(FakeSshClient):
+    """Holds the model's folder at `folders`, with the files `names`."""
+
+    def __init__(self, folders: list[str], names: list[str]):
+        super().__init__([])
+        self.folders, self.names = folders, names
+
+    async def run(self, command: str, *args, **kwargs):
+        self.commands.append(command)
+        return SimpleNamespace(exit_status=0, stdout="\n".join(self.folders if " find " in command else self.names))
+
+
+@pytest.mark.asyncio
+async def test_a_rental_gets_only_the_folder_of_its_model_and_only_to_read(docker_service):
+    host = ModelHost([f"/v/{_BLOBS}"], ["a" * 64, "b" * 40, "c" * 64 + ".1f2e.incomplete"])
+    rental = _model_rental(is_sysbox=True, custom_options=CustomOptions())
+
+    mount = await docker_service.find_cached_model(host, rental, {})
+
+    # the pod's own mount was tried first, in the pod's runtime
+    assert f"src={_WEIGHTS},readonly,dst=/lium/model,volume-subpath={_BLOBS} " in host.commands[1]
+    assert "--runtime sysbox-runc" in host.commands[1]
+    spec = docker_service._build_rental_container_run_spec(
+        payload=rental,
+        container_name="pod_test",
+        custom_options=rental.custom_options,
+        port_maps=[(22, 30022, 40022)],
+        local_volume="volume_pod",
+        local_volume_path="/root",
+        encrypted_local_volume=False,
+        external_volume_name=None,
+        gpu_devices=GpuDockerConfig(),
+        effective_storage_limit_gb=None,
+        cpu_count=None,
+        cached_model=mount,
+    )
+    assert [m for m in _build_host_config_kwargs(spec)["mounts"] if m.get("Source")] == [
+        {
+            "Target": "/lium/model",
+            "Source": _WEIGHTS,
+            "Type": "volume",
+            "ReadOnly": True,
+            "VolumeOptions": {"NoCopy": True, "Subpath": _BLOBS},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("folders", "names"),
+    [
+        ([], []),  # another model, or no volume
+        ([f"/v/{_BLOBS}"], []),
+        ([f"/v/{_BLOBS}"], ["worker", "token"]),  # a dockerd that ignores the folder shows the whole volume
+        (["/v/../models--Org--Model-1/blobs"], ["a" * 64]),
+        (["/v/$(id)/models--Org--Model-1/blobs"], ["a" * 64]),
+    ],
+)
+async def test_without_exactly_the_models_files_the_pod_starts_as_before(docker_service, folders, names):
+    assert await docker_service.find_cached_model(ModelHost(folders, names), _model_rental(), {}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"cached_model": None},
+        {"workload_kind": WorkloadKind.FILLER},
+        {"cached_model": CachedModel(volume="volume_other_pod", repo="Org/Model-1")},
+        {"cached_model": CachedModel(volume=_WEIGHTS, repo="Org/Model;id")},
+    ],
+)
+async def test_a_name_that_is_not_a_weights_cache_or_a_repository_never_reaches_the_host(docker_service, fields):
+    host = ModelHost([f"/v/{_BLOBS}"], ["a" * 64])
+    assert await docker_service.find_cached_model(host, _model_rental(**fields), {}) is None
+    assert host.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "removed"), [(150, ["dphn_cache_hf_old"]), (149, ["dphn_cache_hf_old", _WEIGHTS])])
+async def test_the_model_a_rental_starts_stays_while_the_pod_has_room_beside_it(
+    docker_service, monkeypatch, free_gb, removed
+):
+    monkeypatch.setattr(docker_service, "_get_existing_vloopback_bytes", AsyncMock(return_value=0))
+    host = HostSshClient([_WEIGHTS, "dphn_cache_hf_old", "volume_pod"], free_gb=free_gb)
+
+    await docker_service.reclaim_dphn_cache_for_rental(host, _model_rental(), {})
+
+    assert _removed_volumes(host) == sorted(removed)

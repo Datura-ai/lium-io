@@ -18,7 +18,10 @@ then the code.
   cache was not there.
 - The exception is a cache volume that a container other than a filler mounts. The validator
   cannot remove it, so it stays used.
-- A cache volume is never mounted into a customer pod.
+- A cache volume is never mounted into a customer pod. One folder of it can be: a pod that starts a public model the
+  Dolphin weights volume holds gets that model's blobs folder, read-only, at `/lium/model`.
+  The files then stay while the pod's smallest volume fits beside them, and its own volume is smaller by them.
+  The code is `DockerService.find_cached_model`.
 - The liumd scrape obeys this rule. The older Python scrape (`machine_scrape.py`) is frozen: it
   reports only the Engy cache as free.
 

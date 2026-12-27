@@ -425,6 +425,14 @@ class DriverVolumeMount:
 
 
 @dataclass(slots=True)
+class VolumeFolderMount:
+    """One folder of a named volume, read-only; dockerd resolves it inside the volume (Docker 26 or newer)."""
+    source: str
+    target: str
+    subpath: str
+
+
+@dataclass(slots=True)
 class DeviceMount:
     path_on_host: str
     path_in_container: str | None = None
@@ -460,6 +468,7 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
+    cached_model: VolumeFolderMount | None = None
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
@@ -2347,7 +2356,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec.driver_volumes),
+        "mounts": _mounts(spec.driver_volumes, spec.cached_model),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2461,15 +2470,20 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     ]
 
 
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
-    if not volumes:
+def _mounts(volumes: tuple[DriverVolumeMount, ...], folder: VolumeFolderMount | None) -> list | None:
+    if not volumes and folder is None:
         return None
     from docker.types import DriverConfig, Mount
 
-    return [
+    mounts = [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
         for volume in volumes
     ]
+    if folder is not None:
+        mounts.append(
+            Mount(target=folder.target, source=folder.source, read_only=True, no_copy=True, subpath=folder.subpath)
+        )
+    return mounts
 
 
 def _restart_policy(policy: str | None) -> dict[str, str] | None:
