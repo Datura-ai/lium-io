@@ -1297,7 +1297,7 @@ async def test_a_name_that_is_not_a_weights_cache_or_a_repository_never_reaches_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("free_gb", "removed"), [(1050, []), (1049, ["dphn_cache_hf_old", _WEIGHTS])])
+@pytest.mark.parametrize(("free_gb", "removed"), [(1070, []), (1069, ["dphn_cache_hf_old", _WEIGHTS])])
 async def test_the_model_a_rental_starts_gives_way_to_its_volume_like_any_cache(
     docker_service, monkeypatch, free_gb, removed
 ):
