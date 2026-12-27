@@ -11116,8 +11116,11 @@ class DockerService:
         if host_probe:
             root, root_error = host_probe.docker_root_dir, host_probe.root_error
         else:
-            async with asyncio.timeout(_VOLUME_HOST_PROBE_TIMEOUT_SECONDS):
-                root, root_error = await self.read_docker_root_dir(ssh_client)
+            try:
+                async with asyncio.timeout(_VOLUME_HOST_PROBE_TIMEOUT_SECONDS):
+                    root, root_error = await self.read_docker_root_dir(ssh_client)
+            except TimeoutError:
+                root, root_error = "", "docker info timed out"
         if not root.startswith("/"):
             # An existing enabled plugin remains usable even when DockerRootDir could not be read
             # (a probe already said it is not enabled).
@@ -14296,9 +14299,10 @@ class DockerService:
                         and payload.disk_share is not None
                         and payload.disk_share >= 1.0
                     ):
-                        flatten_copy = await _flatten_sizing_budget(
-                            ssh_client, payload.docker_image, container_name, image_facts, is_custom_build=is_custom_build
-                        )
+                        async with asyncio.timeout(VOLUME_SIZING_CHECK_TIMEOUT_SECONDS):
+                            flatten_copy = await _flatten_sizing_budget(
+                                ssh_client, payload.docker_image, container_name, image_facts, is_custom_build=is_custom_build
+                            )
 
                     # resolve effective sizing, then create docker volume
                     current_step = "volume_sizing"
@@ -14316,6 +14320,10 @@ class DockerService:
                         )
                     effective_volume_limit_gb = sizing.volume_limit_gb
                     effective_storage_limit_gb = sizing.storage_limit_gb
+                    # a failed measure passes the order on unmeasured: not after a reclaim that timed out
+                    if reclaim_timed_out and sizing.path == "fresh_fallback":
+                        current_step = RENTAL_DISK_SHORT_STEP
+                        raise RuntimeError("The free disk could not be measured after the cache clean-up timed out")
                     # only when a cache removal failed (the reclaim clamped the volume): checked on the final size,
                     # within 5% of the order it is created, below it the create fails. The fresh sizing alone
                     # often shrinks a customer volume below 95% with no cache on the node, as it always has.

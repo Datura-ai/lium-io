@@ -96,6 +96,7 @@ class RecordingSSHClient:
                 "ls -1d /dev/nvidia",
                 "timeout -k 5 10 sh -c 'uname -m'",
                 "cut -d. -f1 /proc/uptime",
+                "command -v flock ",
             )
         ):
             raise AttributeError("create_process")

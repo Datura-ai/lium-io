@@ -139,7 +139,7 @@ def _ssh_recording(*, container_present: bool = True, stop_exit: int = 0, rename
     # hand the inner command to run so it is recorded and answered as written
     async def _create_process(command: str):
         inner = shlex.split(command)[-1] if command.startswith("timeout ") else command
-        return Mock(wait=lambda: client.run(inner), wait_closed=AsyncMock())
+        return Mock(wait=lambda check=False, timeout=None: client.run(inner), wait_closed=AsyncMock())
 
     client.create_process = _create_process
     return client
