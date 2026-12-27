@@ -1271,6 +1271,7 @@ async def test_a_rental_gets_each_weights_file_of_its_model_and_nothing_else(doc
         ([], None, 0),  # another model, or no volume
         ([f"{_LINK}|/v/{_SNAPSHOT}|/v/token"], None, 0),  # a link to a file that is no blob
         ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_HUB}/models--Org--Private/blobs/{'a' * 64}"], None, 0),
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_HUB}/models--Org--Model-1/blobs/{'b' * 64}"], None, 0),  # not the one it names
         ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB},x"], None, 0),
         ([f"{_LINK}|/v/$(id)/{_SNAPSHOT}|/v/$(id)/{_BLOB}"], None, 0),
         ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], [], 0),  # not readable for this pod

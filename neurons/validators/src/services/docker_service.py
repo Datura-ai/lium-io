@@ -5379,6 +5379,7 @@ class DockerService:
         flatten_reserved_bytes: int | None = None,
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
+        without_model: tuple[ContainerRunSpec, int | None] | None = None,
         pod_id: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
@@ -5407,6 +5408,7 @@ class DockerService:
                     flatten_reserved_bytes=flatten_reserved_bytes,
                     before_flatten_retry=before_flatten_retry,
                     flatten_beside_other_create=flatten_beside_other_create,
+                    without_model=without_model,
                     flatten_lease=flatten_lease,
                     pod_id=pod_id,
                     bridge_hold=bridge_hold,
@@ -5580,6 +5582,7 @@ class DockerService:
         flatten_reserved_bytes: int | None = None,
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
+        without_model: tuple[ContainerRunSpec, int | None] | None = None,
         flatten_lease: list[str],
         pod_id: str | None = None,
         bridge_hold: _PodBridgeHold | None = None,
@@ -5594,6 +5597,9 @@ class DockerService:
         (the delete-cancellation check, which raises when the pod was deleted meanwhile). The copy also
         keeps free what the node's other containers may still write into their writable layers, and is
         refused while `flatten_beside_other_create` says another create on the node is still sizing.
+
+        Model files that went before the start: the run is retried without them, with the disk and the
+        `flatten_reserved_bytes` of `without_model` when the pod's disk had given way to them.
 
         Returns the container's ID, or None when the client gave none. A ContainerCreateRefused of
         the spec's `before_create` or `before_start` (checked on every attempt) is raised as is.
@@ -5731,6 +5737,10 @@ class DockerService:
                     )
                     await clear_failed_container(exc, "CACHED_MODEL_RETRY_RM_FAILED")
                     run_spec.cached_model.clear()  # in place, so the create's reply, which reads its own spec, sees it
+                    if without_model is not None:
+                        whole_disk, flatten_reserved_bytes = without_model
+                        run_spec.storage_limit_gb = whole_disk.storage_limit_gb
+                        run_spec.driver_volumes = whole_disk.driver_volumes
                     attempt += 1
                     continue
 
@@ -8982,7 +8992,7 @@ class DockerService:
                 if match := re.fullmatch(
                     rf"(\.\./\.\./(?P<blob>blobs/[0-9a-f]{{64}}))?\|/v/([\w.-]+/)*{re.escape(model)}/"
                     r"(?P<name>snapshots/[0-9a-f]{40}/[\w.-]+)\|/v/"
-                    rf"(?P<file>([\w.-]+/)*({re.escape(model)}/(blobs/[0-9a-f]{{64}}|(?P=name))|blobs/[0-9a-f]{{2}}/[0-9a-f]{{64}}))",
+                    rf"(?P<file>([\w.-]+/)*({re.escape(model)}/((?P=blob)|(?P=name))|blobs/[0-9a-f]{{2}}/[0-9a-f]{{64}}))",
                     line,
                     re.ASCII,
                 ):
@@ -14737,6 +14747,7 @@ class DockerService:
                             )
                 # looked up last: a cache removed during the image pull or for this pod's volume is not mounted
                 cached_model = await self.find_cached_model(ssh_client, payload, default_extra)
+                limit_without_model_gb: int | None = None
                 if cached_model:
                     ordered_gb = effective_storage_limit_gb
                     if edit_swap.keeps_layer:
@@ -14757,10 +14768,11 @@ class DockerService:
                     if limit_gb is None or (payload.local_volume and limit_gb < ordered_gb):
                         cached_model = ()
                     elif not edit_swap.keeps_layer:
-                        effective_storage_limit_gb = limit_gb
+                        limit_without_model_gb, effective_storage_limit_gb = ordered_gb, limit_gb
                 # host_pid_max was read and validated fail-closed before any host side-effect above
                 # (review finding on PR #1531); here it only sizes the container's pids.max.
-                run_spec = self._build_rental_container_run_spec(
+                build_run_spec = partial(
+                    self._build_rental_container_run_spec,
                     payload=payload,
                     container_name=container_name,
                     custom_options=custom_options,
@@ -14770,7 +14782,6 @@ class DockerService:
                     encrypted_local_volume=use_encrypted_volume,
                     external_volume_name=external_volume_name,
                     gpu_devices=gpu_config,
-                    effective_storage_limit_gb=effective_storage_limit_gb,
                     cpu_count=cpu_count,
                     host_pid_max=host_pid_max,
                     host_ram_kib=host_ram_kib,
@@ -14781,7 +14792,9 @@ class DockerService:
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
-                    cached_model=cached_model,
+                )
+                run_spec = build_run_spec(
+                    effective_storage_limit_gb=effective_storage_limit_gb, cached_model=cached_model
                 )
                 if edit_swap.keeps_layer:
                     run_spec.create_token = edit_swap.create_token
@@ -14902,7 +14915,15 @@ class DockerService:
                                 ssh_client, payload, default_extra, settle_early_probes
                             ),
                             flatten_beside_other_create=lambda: customer_creates.others_running(payload),
+                            without_model=limit_without_model_gb and (
+                                build_run_spec(effective_storage_limit_gb=limit_without_model_gb),
+                                _flatten_reserved_bytes(
+                                    limit_without_model_gb, effective_volume_limit_gb, payload.disk_share
+                                ),
+                            ),
                         )
+                    if limit_without_model_gb and not run_spec.cached_model:
+                        effective_storage_limit_gb = limit_without_model_gb  # the files went before the start
                     edit_swap.replacement_id = container_id
                     # the run waited for dockerd's outcome, which a delete may have overtaken: the handler
                     # below removes the container and its volume
