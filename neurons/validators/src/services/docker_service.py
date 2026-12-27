@@ -5727,7 +5727,7 @@ class DockerService:
                         _m("CACHED_MODEL_MOUNT_RETRY", extra=get_extra_info({**default_extra, "error": str(exc)}))
                     )
                     await clear_failed_container(exc, "CACHED_MODEL_RETRY_RM_FAILED")
-                    run_spec = dataclasses.replace(run_spec, cached_model=())
+                    run_spec.cached_model.clear()  # in place, so the create's reply, which reads its own spec, sees it
                     attempt += 1
                     continue
 
@@ -6219,7 +6219,7 @@ class DockerService:
                 if docker_data_volume_gb
                 else ()
             ),
-            cached_model=cached_model,
+            cached_model=list(cached_model),
             restart_policy=restart_policy,
             runtime="sysbox-runc" if payload.is_sysbox else None,
             cap_add=self._capabilities_for(devices),
@@ -15536,6 +15536,7 @@ class DockerService:
                     container_id=container_id,
                     image_layers=image_facts.layers,
                     image_size_bytes=image_facts.size_bytes,
+                    cached_model_mounted=bool(run_spec.cached_model),
                 )
                 if edit_swap.keeps_layer:
                     current_step = "commit_kept_layer"

@@ -1156,6 +1156,11 @@
           "default": null,
           "title": "Backup Log Id"
         },
+        "cached_model_mounted": {
+          "default": false,
+          "title": "Cached Model Mounted",
+          "type": "boolean"
+        },
         "command_id": {
           "default": "",
           "title": "Command Id",

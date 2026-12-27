@@ -468,7 +468,7 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
-    cached_model: tuple[VolumeFileMount, ...] = ()
+    cached_model: list[VolumeFileMount] = field(default_factory=list)
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()

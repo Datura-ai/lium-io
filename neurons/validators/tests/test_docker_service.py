@@ -7348,18 +7348,20 @@ async def test_a_pod_whose_model_files_went_before_its_start_starts_without_them
         async def remove_container(self, *, container_name, force, remove_volumes):
             removed.append(container_name)
 
+    run_spec = ContainerRunSpec(
+        image="img", name="pod_test", cached_model=[VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a")]
+    )
     container_id = await docker_service._run_rental_docker_create_with_port_retry(
         docker_client=FakeRentalClient(),
         ssh_client=Mock(),
-        run_spec=ContainerRunSpec(
-            image="img", name="pod_test", cached_model=(VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a"),)
-        ),
+        run_spec=run_spec,
         container_name="pod_test",
         default_extra={},
         local_volume="volume_test",
     )
 
     assert (container_id, mounted, removed) == ("cid", [1, 0], ["pod_test"])
+    assert not run_spec.cached_model  # what the create's reply reads
 
 
 @contextlib.asynccontextmanager
@@ -9205,6 +9207,7 @@ async def test_create_container_fresh_sizing_uses_effective_values(
     run_spec = docker_service.rental_docker_client_factory.client.run_specs[-1]
     assert run_spec.storage_limit_gb == limit_gb
     assert len(run_spec.cached_model) == mounted
+    assert result.cached_model_mounted is bool(mounted)
     # Assert: ContainerCreated carries effective values, not payload echoes
     assert result.volume_limit_gb == 590
     assert result.storage_limit_gb == limit_gb
