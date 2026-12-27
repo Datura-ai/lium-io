@@ -3611,7 +3611,8 @@ class _CustomerCreateRegistry:
     """
 
     def __init__(self) -> None:
-        self._running_by_executor: Counter[tuple[str, str]] = Counter()
+        # per executor, the running customer creates of each pod
+        self._running_by_executor: dict[tuple[str, str], Counter[str]] = {}
         # ponytail: never shrinks, one int per executor that had a customer create since the connector
         # started (bounded by the fleet); a filler's snapshot must outlive the customer create it missed.
         self._ended_by_executor: Counter[tuple[str, str]] = Counter()
@@ -3640,18 +3641,21 @@ class _CustomerCreateRegistry:
             yield
             return
         with self._lock:
-            self._running_by_executor[executor] += 1
+            self._running_by_executor.setdefault(executor, Counter())[payload.pod_id] += 1
             self._customer_create_reached_create_container[id(payload)] = False
         try:
             yield
         finally:
             with self._lock:
-                self._running_by_executor[executor] -= 1
+                running = self._running_by_executor[executor]
+                running[payload.pod_id] -= 1
+                if running[payload.pod_id] <= 0:
+                    del running[payload.pod_id]
                 if self._customer_create_reached_create_container.pop(id(payload)):
                     self._ended_by_executor[executor] += 1
                 if id(payload) in self._flatten_order.get(executor, ()):
                     self._flatten_order[executor].remove(id(payload))
-                if self._running_by_executor[executor] <= 0:
+                if not running:
                     del self._running_by_executor[executor]
                     self._flatten_order.pop(executor, None)
 
@@ -3665,16 +3669,17 @@ class _CustomerCreateRegistry:
             return (miner_hotkey, executor_id) in self._running_by_executor
 
     def flatten_must_wait(self, payload: ContainerCreateRequest) -> bool:
-        """Another customer create runs on `payload`'s executor now and did not ask this after it: two that both
-        flatten go in turn instead of waiting for each other."""
+        """Another pod's customer create runs on `payload`'s executor now and did not ask this after it: two that both
+        flatten go in turn instead of waiting for each other. A pod counts once, whatever its retries: they queue on
+        `pod_create_lock` and take no disk before its first create ends."""
         executor = (payload.miner_hotkey, payload.executor_id)
         with self._lock:
             order = self._flatten_order.setdefault(executor, [])
             if id(payload) not in order:
                 order.append(id(payload))
             asked_later = len(order) - 1 - order.index(id(payload))
-            others = self._running_by_executor[executor] - (id(payload) in self._customer_create_reached_create_container)
-            return others > asked_later
+            other_pods = self._running_by_executor.get(executor, {}).keys() - {payload.pod_id}
+            return len(other_pods) > asked_later
 
     def ran_since_filler_started(self, filler: ContainerCreateRequest) -> bool:
         # a customer create on the filler's executor running now or ended since the filler's track();

@@ -14443,6 +14443,23 @@ def test_two_flattening_creates_on_one_node_go_in_turn():
     assert not registry._flatten_order
 
 
+def test_a_pods_queued_retry_holds_up_no_flatten():
+    # the retry waits on the pod's create lock until the first create ends, so it takes no disk before that
+    registry = docker_service_module._CustomerCreateRegistry()
+    own, own_retry, other, other_retry = (
+        Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL, pod_id=pod_id)
+        for pod_id in ("own", "own", "other", "other")
+    )
+    with registry.track(own), registry.track(own_retry):
+        assert not registry.flatten_must_wait(own)
+        with registry.track(other), registry.track(other_retry):
+            assert registry.flatten_must_wait(other)
+            assert not registry.flatten_must_wait(own)  # the other pod waits for this one, its retry for the other pod
+        assert not registry.flatten_must_wait(own)
+    assert not registry.is_running("hk", "ex")
+    assert not registry._flatten_order
+
+
 def test_flatten_keeps_free_a_full_nodes_layer_and_sparse_volume_and_a_split_pods_layer():
     gib = 1024**3
     assert docker_service_module._flatten_reserved_bytes(26, 53, 1.0) == 79 * gib
