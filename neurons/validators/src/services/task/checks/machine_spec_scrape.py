@@ -507,6 +507,7 @@ class MachineSpecScrapeCheck:
     ) -> CheckResult:
         specs.pop("port_verify_first_miss", None)
         specs.pop("split_disk", None)
+        specs.pop("nvlink_domain", None)  # only GraceHostArchCheck writes it
         gpu_identity = specs.pop("gpu_identity", None)
         vloopback = specs.pop("vloopback_check", None)
         gpu_info = specs.get("gpu", {}) or {}
