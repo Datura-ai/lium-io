@@ -1039,6 +1039,14 @@ async def reset_pod_gpus(
             local_volume_path=local_volume_path,
         )
 
+    async def save(event: str, **kwargs) -> None:
+        """Says nothing of the reset itself: when it fails, the reset and the start still go on."""
+        if save_progress:
+            try:
+                await save_progress(report, **kwargs)
+            except Exception:
+                logger.exception("GPU reset %s not saved", event)
+
     report = GpuResetReport(ok=False)
     notes: list[str] = []
     fabric_manager_problem: str | None = None
@@ -1151,8 +1159,7 @@ async def reset_pod_gpus(
             stop_failed = True
             raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, f"docker stop failed: {_tail(stopped.stderr)}")
         report.pod_stopped = True
-        if save_progress:
-            await save_progress(report)
+        await save("stop")
         if receipt_failed:
             raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, "Could not save stop receipt")
         # docker stop killed every process of the pod: anything still on the targets is someone else's,
@@ -1267,8 +1274,7 @@ async def reset_pod_gpus(
             # the latch cure is no reset: the report stays not ok (each GPU reads latch_cleared, never reset)
             if report.gpus and all(gpu.result == "latch_cleared" for gpu in report.gpus):
                 notes.append("only the latch clear ran")
-        if save_progress:
-            await save_progress(report)
+        await save("outcome")
     except GpuResetRefused as refused:
         report.error_code = refused.code
         notes.append(refused.detail)
@@ -1297,11 +1303,7 @@ async def reset_pod_gpus(
                         # nothing shows that dockerd did not take this stop: the exit is its result. A lost session needs the
                         # receipt below, which its command still writes
                         report.pod_stopped = report.stopped_during_reset = True
-                        if save_progress:
-                            try:
-                                await save_progress(report)
-                            except Exception:  # the start must still run
-                                logger.exception("GPU reset stop not saved")
+                        await save("stop")
                     await start_container()
                     # a stop whose answer was lost may still be running: docker accepts the start of a container that
                     # exits seconds later, so unless the wait saw the exit the restart is not known
@@ -1326,14 +1328,11 @@ async def reset_pod_gpus(
                     report.pod_stopped = report.stopped_during_reset = True
         except Exception:
             notes.append("could not confirm the stop receipt")
-    if save_progress and report.ok and report.container_restarted:
+    if report.ok and report.container_restarted:
         # a running container does not show that the start got as far as its SSH: a run cut off from here on is answered
         # as finished only by this. Said here alone: container_restarted may be the start of a pod found stopped, before
         # the reset
-        try:
-            await save_progress(report, restarted=True)
-        except Exception:
-            logger.exception("GPU reset restart not saved")
+        await save("restart", restarted=True)
     if fabric_manager_problem:
         report.ok = False
         report.error_code = report.error_code or GpuResetErrorCode.ResetNotSupported

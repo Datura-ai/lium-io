@@ -2658,6 +2658,20 @@ async def test_reset_bookkeeping_errors_stay_private(step, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unsaved", ["stop", "outcome"])
+@pytest.mark.parametrize("starts", [True, False])
+async def test_an_unsaved_step_does_not_change_the_reset_or_its_answer(unsaved, starts):
+    async def save(report, **_):
+        if (unsaved == "stop" and not report.gpus) or (unsaved == "outcome" and report.ok):
+            raise ConnectionError("redis down")
+
+    start = AsyncMock(side_effect=None if starts else OSError("no start"))
+    report, _ = await _reset(FakeHost(), start=start, save_progress=AsyncMock(side_effect=save))
+    assert report.ok is report.container_restarted is starts and report.error_code is None
+    assert {gpu.result for gpu in report.gpus} == {"reset"}
+
+
+@pytest.mark.asyncio
 async def test_stop_receipt_survives_executor_recreation(tmp_path):
     marker = gpu_reset.ResetStopReceipt.for_reset(NAME, "pod", "request", "cmd")
     assert marker.path.startswith("/var/lium-reserve/")

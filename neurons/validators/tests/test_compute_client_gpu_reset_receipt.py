@@ -185,6 +185,18 @@ async def test_a_copy_during_the_drain_is_never_refused_while_the_accepted_reset
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kept", [True, False])
+async def test_a_kept_reset_whose_claim_is_unreadable_during_the_drain_is_left_to_the_next_leader(client, kept):
+    # not accepted by this process: an earlier leader's run may have stopped the pod
+    client.container_service.redis_service.get_backend_command = AsyncMock(side_effect=ConnectionError("redis down"))
+    client.draining = True
+
+    await client._handle_during_drain(reset(kept))
+
+    assert len(client.message_queue) == client.container_service.container_error_reply.call_count == int(not kept)
+
+
+@pytest.mark.asyncio
 async def test_node_left_cleanup_preserves_the_current_reset_answer(client):
     await client.miner_driver(reset())
     client._drive_miner_job = AsyncMock()

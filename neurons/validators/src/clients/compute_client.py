@@ -2343,7 +2343,9 @@ class ComputeClient:
         handed back. When the state read fails, this process's own acceptances decide: it keeps the lead through the
         drain (one connector leads at a time), so a command it did not accept was accepted nowhere. One it accepted,
         whether still being accepted, running or already answered, is answered only by that run and this copy is
-        dropped; any other is a first delivery and is handed back (the backend never resends a dropped reboot)."""
+        dropped; any other is a first delivery and is handed back (the backend never resends a dropped reboot). Not a
+        reset kept until its receipt: an earlier leader may have run it, and the backend sends it again on every
+        connect, so the next leader answers it."""
         existing = None
         # taken before the read: a run that ends while it is pending has answered too
         running_here = self.accepted_command_ids.get(job_request.command_id, (0, 0.0))[0] > 0
@@ -2351,13 +2353,15 @@ class ComputeClient:
             try:
                 existing = await self.container_service.redis_service.get_backend_command(job_request.command_id)
             except Exception:
-                accepted = job_request.command_id in self.accepted_command_ids
+                left = job_request.command_id in self.accepted_command_ids or (
+                    isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
+                )
                 logger.exception(_m(
                     "Backend command read failed during the drain; "
-                    + ("accepted here, left to its own run" if accepted else "not accepted here, handed back"),
+                    + ("left to its own run or the next leader" if left else "not accepted here, handed back"),
                     extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
                 ))
-                if accepted:
+                if left:
                     return
         if existing is not None:
             await self._handle_backend_command_duplicate(job_request, existing)
