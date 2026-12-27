@@ -90,7 +90,14 @@ class RecordingSSHClient:
 
     async def create_process(self, command, *args, **kwargs):
         # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
-        if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia", "timeout -k 5 10 sh -c 'uname -m'")):
+        if not command.startswith(
+            (
+                "cat /proc/",
+                "ls -1d /dev/nvidia",
+                "timeout -k 5 10 sh -c 'uname -m'",
+                "cut -d. -f1 /proc/uptime",
+            )
+        ):
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
 
@@ -972,9 +979,12 @@ async def test_create_s3fs_volume_uses_a_plugin_instance_of_its_own(
         volume_info=volume_info,
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     alias = "s3fs-celium-volume-safe"
+    # An expired deadline, including zero, never starts a new cache window.
+    assert "cut -d. -f1 /proc/uptime" not in ssh_client.commands
     assert any(f"--alias {alias} " in command for command in ssh_client.commands)
     assert any(f"plugin set {alias} AWSACCESSKEYID=" in command for command in ssh_client.commands)
     assert any(f"plugin enable {alias}" in command for command in ssh_client.commands)
@@ -1040,6 +1050,7 @@ async def test_create_s3fs_volume_retries_a_failed_plugin_install(
         volume_info=_s3fs_volume_info(),
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     assert result == (True, "")
@@ -1104,6 +1115,7 @@ async def test_a_cpu_read_that_times_out_still_mounts_the_x86_plugin(docker_serv
         volume_info=_s3fs_volume_info(),
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     assert is_success is True, message
@@ -1124,6 +1136,7 @@ async def test_an_arm_node_gets_the_arm_plugin_and_loses_the_x86_one(docker_serv
         volume_info=_s3fs_volume_info(),
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     assert is_success is True, message
@@ -1152,6 +1165,7 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
         volume_info=_s3fs_volume_info(),
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     # no container references the volume; its handle goes first, then the instance it held in use
@@ -1184,6 +1198,7 @@ async def test_an_instance_of_another_build_left_disabled_is_still_replaced(dock
         volume_info=_s3fs_volume_info(),
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     assert is_success is True, message
@@ -1203,6 +1218,7 @@ async def test_an_instance_of_another_build_stays_while_a_container_references_i
         volume_info=_s3fs_volume_info(),
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     assert is_success is True
@@ -1235,6 +1251,7 @@ async def test_create_s3fs_volume_frees_a_name_held_by_the_legacy_instance(
         volume_info=volume_info,
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     assert is_success is True
@@ -1266,6 +1283,7 @@ async def test_create_s3fs_volume_refuses_an_unsafe_volume_name(
         volume_info=volume_info,
         log_tag="tag",
         sysbox_subuid_base=None,
+        cache_before=0,
     )
 
     assert is_success is False
@@ -1279,7 +1297,12 @@ async def test_the_cache_disk_is_set_up_between_disable_and_enable(docker_servic
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
 
     await docker_service.create_s3fs_volume(
-        ssh_client=ssh_client, log_extra={}, volume_info=_s3fs_volume_info(), log_tag="tag", sysbox_subuid_base=None
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+        cache_before=time.monotonic() + docker_service_module.S3FS_CACHE_START_SECONDS,
     )
 
     alias = "s3fs-celium-volume-safe"
@@ -1314,6 +1337,47 @@ async def test_the_host_gets_the_cache_deadline_on_its_own_clock(
 
     caches = [command for command in ssh_client.commands if "s3fs_cache_ready" in command]
     assert [command.split(" 2>/dev/null || echo ")[0].split()[-1] for command in caches] == [deadline] * bool(deadline)
+    if seconds_left <= 0:
+        assert "cut -d. -f1 /proc/uptime" not in ssh_client.commands
+    assert success and "docker plugin enable" in ssh_client.commands[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hangs", [False, True])
+async def test_unreadable_uptime_still_enables_the_volume_without_a_cache(
+    docker_service, monkeypatch, hangs
+):
+    ssh_client = RecordingSSHClient()
+    monkeypatch.setattr(
+        docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, ""))
+    )
+    monkeypatch.setattr(docker_service_module, "_HOST_READ_TIMEOUT_SECONDS", 0.01)
+    open_channel = ssh_client.create_process
+    uptime = Mock(wait=asyncio.Event().wait, wait_closed=AsyncMock())
+
+    async def create_process(command):
+        if command == "cut -d. -f1 /proc/uptime":
+            ssh_client.commands.append(command)
+            if hangs:
+                return uptime
+            raise OSError("channel refused")
+        return await open_channel(command)
+
+    monkeypatch.setattr(ssh_client, "create_process", create_process)
+    async with asyncio.timeout(5):
+        success, _ = await docker_service.create_s3fs_volume(
+            ssh_client=ssh_client,
+            log_extra={},
+            volume_info=_s3fs_volume_info(),
+            log_tag="tag",
+            sysbox_subuid_base=None,
+            cache_before=time.monotonic() + 50,
+        )
+
+    assert "cut -d. -f1 /proc/uptime" in ssh_client.commands
+    if hangs:
+        uptime.close.assert_called_once()
+    assert not any("s3fs_cache_ready" in command for command in ssh_client.commands)
     assert success and "docker plugin enable" in ssh_client.commands[-1]
 
 
@@ -1411,6 +1475,7 @@ async def test_create_s3fs_volume_mount_options(
         volume_info=volume_info,
         log_tag="tag",
         sysbox_subuid_base=sysbox_subuid_base,
+        cache_before=0,
     )
 
     assert any(

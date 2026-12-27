@@ -644,6 +644,46 @@ async def test_create_container_probes_once_and_passes_it_on(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sized_gb", "failure_step"),
+    [(2, None), (1, docker_service_module.RENTAL_DISK_SHORT_STEP), (None, "volume_sizing")],
+)
+async def test_stalled_cache_reclaim_releases_the_sizing_lock(
+    svc, monkeypatch, sized_gb, failure_step
+):
+    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
+    payload = _create_payload()
+    lock = docker_service_module.inflight_creates.volume_sizing_lock(
+        docker_service_module.executor_key(payload)
+    )
+    early = VolumeHostProbe("/var/lib/docker", None, [], True)
+    fresh = VolumeHostProbe("/var/lib/docker", 90 * _SIZING_GB, [], True)
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(side_effect=[early, fresh]))
+    for limit in ("CACHE_RECLAIM_TIMEOUT_SECONDS", "VOLUME_SIZING_CHECK_TIMEOUT_SECONDS"):
+        monkeypatch.setattr(docker_service_module, limit, 0.01)
+    cancelled_under_lock = []
+
+    async def stalled_listing(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled_under_lock.append(lock.locked())
+            raise
+
+    monkeypatch.setattr(svc, "_find_cache_volumes_to_sweep", stalled_listing)
+    if sized_gb is None:  # the same Docker read stalls again during sizing
+        svc.resolve_volume_sizing.side_effect = stalled_listing
+    else:
+        svc.resolve_volume_sizing.return_value.volume_limit_gb = sized_gb
+    async with asyncio.timeout(10):
+        result = await _run_create_container(svc, payload)
+        async with lock:  # the next pod's turn
+            assert cancelled_under_lock == ([True, True] if sized_gb is None else [True])
+    assert svc.resolve_volume_sizing.await_args.kwargs["host_probe"] is fresh
+    assert getattr(result, "failure_step", None) == failure_step
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("storage_limit_gb", [1, None])
 @pytest.mark.parametrize("first_volume_fails", [False, True])
 async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(
