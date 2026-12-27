@@ -25,7 +25,7 @@ from storage.models import (
     StorageEngine,
     StorageOperationSpec,
 )
-from storage.reporting import StorageEventReporter
+from storage.reporting import ERRORS_SUMMARY, VANISHED_FILE, StorageEventReporter
 from storage.safe_path import NOT_A_DIRECTORY_EXIT, SYMLINK_EXIT, safe_enter_command
 from storage.workspace import (
     DockerUserNamespaceWorkspace,
@@ -646,7 +646,7 @@ class ResticStorageRunner:
         # restic counts files it wrote, even ones removed afterwards: the files left are the total less the distinct
         # failed items, and a restore whose whole target vanished has none left
         total_files = (summary or {}).get("total_files")
-        failed_items = len({item for item, text in self._restore_errors if not _ERRORS_SUMMARY.match(text.strip())})
+        failed_items = len({item for item, text in self._restore_errors if not ERRORS_SUMMARY.match(text.strip())})
         if (
             exit_code == 1
             and isinstance(total_files, int)
@@ -1151,17 +1151,12 @@ def _credentials_expired(error_text: str) -> bool:
     return normalized in ("expiredtoken", "theprovidedtokenhasexpired")
 
 
-# a restore item the live workload removed mid-restore; anything else (ENOSPC, permission, repository) stays FAILED
-_VANISHED_FILE = re.compile(r"^(open|lstat|mkdir|rename|remove|chmod|l?chown|utimes?|symlink|link)\b.*: no such file or directory$")
-_ERRORS_SUMMARY = re.compile(r"^Fatal: (There were )?\d+ errors?\.?$")
-
-
 def _only_vanished_files(errors: list[tuple[str, str]]) -> bool:
     """every error is a file the workload removed mid-restore, or restic's "N errors" summary. No loss bound
     (Pixel, PR #2018): a whole deleted folder can be hundreds of files. Trade-off: a restic bug that loses files
     as "no such file or directory" would also read as PARTIAL."""
-    failed = [text for _, text in errors if not _ERRORS_SUMMARY.match(text.strip())]
-    return bool(failed) and all(_VANISHED_FILE.match(text.strip()) for text in failed)
+    failed = [text for _, text in errors if not ERRORS_SUMMARY.match(text.strip())]
+    return bool(failed) and all(VANISHED_FILE.match(text.strip()) for text in failed)
 
 
 def _error_text(payload: Mapping[str, object]) -> str:

@@ -2121,6 +2121,10 @@ _SUMMARY = {"message_type": "summary", "files_restored": 38373, "total_files": 3
     [
         (1, _SUMMARY, [_ENOENT, "Fatal: There were 1 errors"], "PARTIAL"),
         (1, _SUMMARY, ["mkdir : no such file or directory", "lstat : no such file or directory"], "PARTIAL"),
+        # restic 0.19.1 when the file goes between its owner and its timestamp
+        (1, _SUMMARY, ['failed to restore timestamp of "/root/a": no such file or directory'], "PARTIAL"),
+        (1, _SUMMARY, ["xattr.LList /root/a: no such file or directory"], "PARTIAL"),
+        (1, _SUMMARY, ['failed to restore timestamp of "/root/a": operation not permitted'], None),
         (1, _SUMMARY, ["write : no space left on device", "Fatal: There were 1 errors"], None),
         (1, _SUMMARY, [_ENOENT, "ciphertext verification failed"], None),
         (1, _SUMMARY, ["Fatal: unable to load index: pack not found"], None),
@@ -2168,8 +2172,13 @@ def test_failed_restore_reports_the_renter_path_not_proc_root() -> None:
         ReporterSpec(api_url="https://api.example", auth_token="token", resource=ReporterResource.RESTORE),
         session=session,
     )
-    first = "write /proc/88100/root/root/restored/model.safetensors: no space left on device"
-    reporter.send({"event": "restic", "payload": {"message_type": "error", "error": {"message": first}}})
+    for message in (
+        "open /proc/88100/root/root/cache/a: no such file or directory",  # removed by the pod's own work: not the cause
+        "write /proc/88100/root/root/restored/model.safetensors: no space left on device",
+        "write /proc/88100/root/root/restored/other: no space left on device",
+    ):
+        reporter.send({"event": "restic", "payload": {"message_type": "error", "error": {"message": message}}})
+    reporter.send({"event": "restic", "payload": {"message_type": "exit_error", "message": "Fatal: There were 3 errors"}})
     reporter.send({"event": "restic", "payload": {"message_type": "summary", "files_restored": 120, "total_files": 400}})
     reporter.send({"event": "result", "status": "FAILED", "exit_code": 1})
 
