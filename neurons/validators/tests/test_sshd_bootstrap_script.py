@@ -250,20 +250,27 @@ def test_adopt_path_hardens_config_for_key_only_auth(harness):
 @pytest.mark.parametrize("args", [(), ("--vulkan-icd-only",)])
 @pytest.mark.parametrize("tail", ["", "Match User user\n  X11Forwarding no\n"])
 @pytest.mark.parametrize(
-    "image_line, dropin, max_startups",
+    "image_line, included, max_startups",
     [
-        ("#MaxStartups 10:30:100", "", ["60:30:200"]),
-        ("# lium-hardened", "", ["60:30:200"]),
-        ("MaxStartups 500", "", ["500"]),
-        ("Port 22", "MaxStartups 500\n", []),
+        ("#MaxStartups 10:30:100", {}, ["60:30:200"]),
+        ("# lium-hardened", {}, ["60:30:200"]),
+        ("MaxStartups 500", {}, ["500"]),
+        ("Include sshd_config.d/*.conf", {"sshd_config.d/image.conf": "MaxStartups 500"}, []),
+        # outside sshd_config.d, through a second Include; a file that includes itself does not hang the script
+        (
+            'include none/* "{root}/image/*.conf" # ours',
+            {"image/a.conf": "Include {root}/image/a.conf image/limits", "image/limits": "maxstartups=500"},
+            [],
+        ),
+        ("#Include image/limits", {"image/limits": "MaxStartups 500"}, ["60:30:200"]),
     ],
 )
-def test_scanners_cannot_fill_the_login_slots(harness, image_line, dropin, max_startups, tail, args):
+def test_scanners_cannot_fill_the_login_slots(harness, image_line, included, max_startups, tail, args):
     harness.mark_sshd_running()
-    harness.sshd_config.write_text(f"{image_line}\n{tail}")
-    dropins = harness.sshd_config.with_name("sshd_config.d")
-    dropins.mkdir()
-    (dropins / "image.conf").write_text(dropin)
+    harness.sshd_config.write_text(f"{image_line.format(root=harness.root)}\n{tail}")
+    for name, text in included.items():
+        (harness.root / name).parent.mkdir(exist_ok=True)
+        (harness.root / name).write_text(text.format(root=harness.root))
 
     assert harness.run(*args).returncode == 0
     assert harness.run(*args).returncode == 0

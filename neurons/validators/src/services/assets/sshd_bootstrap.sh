@@ -366,12 +366,29 @@ release_lock() {
     fi
 }
 
+# The text of sshd_config and of every file it includes, each once. A relative Include starts in sshd_config's folder.
+# shortcut: misses a file name with a space and a value given as `sshd -o`; read `sshd -T` if an image needs either
+sshd_config_text() {
+    seen="|"
+    set -- "$SSHD_CONFIG"
+    while [ $# -gt 0 ]; do
+        case "$seen" in *"|$1|"*) shift; continue ;; esac
+        seen="$seen$1|"
+        cat "$1" 2>/dev/null && echo
+        # shellcheck disable=SC2046 # a list of globs
+        set -- "$@" $(sed -n 's/^[[:space:]]*Include[[:space:]=]\{1,\}\([^#]*\).*/\1/Ip' "$1" 2>/dev/null |
+            tr -s '" \t' '\n' | sed "s|^[^/]|${SSHD_CONFIG%/*}/&|")
+        shift
+    done
+}
+
 # Port 22 is public: by default sshd drops logins at random once ten scanner connections are open, and keeps each 120 s.
-# A value the image sets itself, in sshd_config or sshd_config.d, stays. Neither option is allowed inside a Match block.
+# A value the image sets itself, in any file sshd reads, stays: of two MaxStartups lines sshd may take the last, ours.
+# Neither option is allowed inside a Match block.
 limit_sshd_logins() {
     [ -f "$SSHD_CONFIG" ] || return 0
     for limit in "LoginGraceTime 30" "MaxStartups 60:30:200"; do
-        if grep -qsiE "^[[:space:]]*${limit%% *}[[:space:]=]" "$SSHD_CONFIG" "$SSHD_CONFIG.d"/*.conf; then continue; fi
+        if sshd_config_text | grep -iE "^[[:space:]]*${limit%% *}[[:space:]=]" >/dev/null; then continue; fi
         match_line="$(grep -niE '^[[:space:]]*Match[[:space:]]' "$SSHD_CONFIG" | head -n 1 | cut -d: -f1)"
         if [ -n "$match_line" ]; then
             sed -i "${match_line}i $limit" "$SSHD_CONFIG" 2>/dev/null
