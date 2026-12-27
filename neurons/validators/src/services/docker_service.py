@@ -2092,27 +2092,31 @@ CONTAINER_LOG_TAIL_LINES = 20
 CONTAINER_LOG_TAIL_MAX_CHARS = 1500
 # shorter env values ('1', 'yes') are not secrets, and masking them would garble every number in the log
 LOG_TAIL_REDACT_MIN_CHARS = 4
+# cleanup waits for the read, and the SDK's own limit is 60 s
+CONTAINER_LOG_TAIL_TIMEOUT_S = 10
 
 
-async def _container_log_tail_or_empty(
+async def _container_log_tail(
     docker_client: RentalDockerSdkClient,
     *,
     container_name: str,
     environment: dict[str, str] | None,
     log_extra: dict,
-) -> str:
+) -> str | None:
+    """The last output, redacted; "" when the container printed nothing, None when the read failed or timed out."""
     try:
-        tail = await docker_client.container_log_tail(
-            container_name=container_name, lines=CONTAINER_LOG_TAIL_LINES
+        tail = await asyncio.wait_for(
+            docker_client.container_log_tail(container_name=container_name, lines=CONTAINER_LOG_TAIL_LINES),
+            CONTAINER_LOG_TAIL_TIMEOUT_S,
         )
     except Exception as exc:
         logger.warning(
             _m(
                 "Could not read the log of a container that exited at start",
-                extra=get_extra_info({**log_extra, "container_name": container_name, "error": str(exc)}),
+                extra=get_extra_info({**log_extra, "container_name": container_name, "error": repr(exc)}),
             )
         )
-        return ""
+        return None
     # a printed env value (e.g. an API key) must not reach the provider; redact before the cut so no half survives.
     # Each line of a multi-line value too: docker's line tail can keep only the value's last lines.
     secret_values: set[str] = {
@@ -2136,7 +2140,7 @@ async def _attach_exit_log_tail(
     log_extra: dict,
 ) -> None:
     if isinstance(explained_failure, ImageExitedDuringKeyInjection):
-        explained_failure.log_tail = await _container_log_tail_or_empty(
+        explained_failure.log_tail = await _container_log_tail(
             docker_client, container_name=container_name, environment=environment, log_extra=log_extra
         )
 
@@ -2162,10 +2166,11 @@ async def _reread_empty_exit_log_tail(
         return
     for delay_s in EXIT_LOG_TAIL_REREAD_DELAYS_S:
         await asyncio.sleep(delay_s)
-        explained_failure.log_tail = await _container_log_tail_or_empty(
+        explained_failure.log_tail = await _container_log_tail(
             docker_client, container_name=container_name, environment=environment, log_extra=log_extra
         )
-        if explained_failure.log_tail:
+        # a daemon that does not answer now holds a worker thread for every further read
+        if explained_failure.log_tail != "":
             return
 
 

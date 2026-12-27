@@ -1,12 +1,15 @@
 """DAH-5037, DAH-8874: a container that exits at start carries its last log lines."""
 
+import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from services import docker_service
 from services.docker_service import (
     ImageExitedDuringKeyInjection,
     _attach_exit_log_tail,
     _explain_add_public_keys_failure,
+    _reread_empty_exit_log_tail,
 )
 from services.rental_docker_sdk import ContainerStateSnapshot, RentalDockerSdkClient
 
@@ -60,7 +63,34 @@ async def test_unreadable_log_keeps_the_exit_message() -> None:
     explained = await _explain(_client(log_error=RuntimeError("logs 500")))
 
     assert isinstance(explained, ImageExitedDuringKeyInjection)
-    assert explained.log_tail == ""
+    assert not explained.log_tail
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_log_read_ends_early_and_is_tried_only_once_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(docker_service, "CONTAINER_LOG_TAIL_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(docker_service, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0, 0, 0))
+    reads = 0
+
+    async def stalled_read(**_kwargs: object) -> str:
+        nonlocal reads
+        reads += 1
+        await asyncio.Event().wait()
+        return ""
+
+    client = _client()
+    client.container_log_tail = stalled_read
+
+    explained = await _explain(client)
+    await asyncio.wait_for(
+        _reread_empty_exit_log_tail(
+            explained, client, container_name="c1", environment=None, log_extra={}
+        ),
+        5,
+    )
+
+    assert not explained.log_tail
+    assert reads == 2
 
 
 @pytest.mark.asyncio
