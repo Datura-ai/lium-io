@@ -8489,16 +8489,6 @@ class DockerService:
 
             docker_root_dir = await self.get_docker_root_dir(ssh_client)
             free_gb = await self._get_fs_available_bytes(ssh_client, docker_root_dir) / (1024**3)
-            # the pod mounts the files of the model it starts, so it needs no room for them: they stay while its least
-            # volume fits beside them. Only a volume sized on free disk may shrink; one of an exact size takes the disk.
-            if (
-                payload.cached_model
-                and self.measures_host_for_volume_sizing(payload)
-                and free_gb >= (payload.min_volume_gb or 0) + DPHN_CACHE_LISTING_FLOOR_GB + DPHN_CACHE_FREE_MARGIN_GB
-            ):
-                cache_volumes = [name for name in cache_volumes if name != payload.cached_model.volume]
-                if not cache_volumes:
-                    return False
             fit = await self._rental_disk_fit(ssh_client, payload)
             rental_needs_free_gb = fit.needs_free_gb
             if free_gb >= rental_needs_free_gb:
@@ -8951,12 +8941,15 @@ class DockerService:
             # `docker run` creates a volume that is missing: inspect it first
             result = await asyncio.wait_for(
                 ssh_client.run(
-                    f"/usr/bin/docker volume inspect {cached.volume} >/dev/null && {{ {REMOVE_CACHE_SWEEP_CONTAINER}; "
+                    f"if /usr/bin/docker volume inspect {cached.volume} >/dev/null; then {REMOVE_CACHE_SWEEP_CONTAINER}; "
                     f"timeout 60 /usr/bin/docker run --rm --name {CACHE_SWEEP_CONTAINER_NAME} --network none {options} "
-                    f"{ALPINE_HELPER_IMAGE} sh -c {shlex.quote(script)}; {REMOVE_CACHE_SWEEP_CONTAINER}; }}"
+                    f"{ALPINE_HELPER_IMAGE} sh -c {shlex.quote(script)}; "
+                    f"code=$?; {REMOVE_CACHE_SWEEP_CONTAINER}; exit $code; fi"
                 ),
                 CACHE_SIZE_READ_TIMEOUT_SECONDS,
             )
+            if result.exit_status != 0:
+                raise RuntimeError(f"the helper container ended with {result.exit_status}")
             return (result.stdout or "").splitlines()
 
         mount = f"--mount type=volume,src={cached.volume},readonly,dst="
@@ -14199,7 +14192,6 @@ class DockerService:
                         killed_fillers=[name for name in removed_containers if name.startswith(FILLER_CONTAINER_PREFIX)],
                     )
                 )
-                cached_model = await self.find_cached_model(ssh_client, payload, default_extra)
                 # the reclaim changes the order only when it clamps it: a cache removal failed or timed out
                 clamped_for_cache = bool(ordered_volume_gb) and payload.volume_limit_gb != ordered_volume_gb
                 cleanup_changed_host = bool(
@@ -14694,7 +14686,8 @@ class DockerService:
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
-                    cached_model=cached_model,
+                    # looked up last: a cache removed during the image pull or for this pod's volume is not mounted
+                    cached_model=await self.find_cached_model(ssh_client, payload, default_extra),
                 )
                 if edit_swap.keeps_layer:
                     run_spec.create_token = edit_swap.create_token

@@ -20,7 +20,7 @@ then the code.
   cannot remove it, so it stays used.
 - A cache volume is never mounted into a customer pod. Single files of it can be: a pod that starts a public model the
   Dolphin weights volume holds gets that model's weights files, each on its own and read-only, under `/lium/model`.
-  The files then stay while the pod's smallest volume fits beside them, and its own volume is smaller by them.
+  The rules above stay the same for that volume: when it had to go, the pod downloads the model.
   The code is `DockerService.find_cached_model`.
 - The liumd scrape obeys this rule. The older Python scrape (`machine_scrape.py`) is frozen: it
   reports only the Engy cache as free.

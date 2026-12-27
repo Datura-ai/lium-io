@@ -1207,15 +1207,15 @@ def _model_rental(volume=_WEIGHTS, repo="Org/Model-1", **fields) -> ContainerCre
 class ModelHost(FakeSshClient):
     """Its cache holds the snapshot files `found`; the pod's mounts show `seen`, by default what was mounted."""
 
-    def __init__(self, found: list[str], seen: list[str] | None = None):
+    def __init__(self, found: list[str], seen: list[str] | None = None, status: int = 0):
         super().__init__([])
-        self.found, self.seen = found, seen
+        self.found, self.seen, self.status = found, seen, status
 
     async def run(self, command: str, *args, **kwargs):
         self.commands.append(command)
         mounted = re.findall(r"dst=(\S+),volume-subpath", command)
         lines = (mounted if self.seen is None else self.seen) if mounted else self.found
-        return SimpleNamespace(exit_status=0, stdout="\n".join(lines))
+        return SimpleNamespace(exit_status=self.status if mounted else 0, stdout="\n".join(lines))
 
 
 @pytest.mark.asyncio
@@ -1263,20 +1263,21 @@ async def test_a_rental_gets_each_weights_file_of_its_model_and_nothing_else(doc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("found", "seen"),
+    ("found", "seen", "status"),
     [
-        ([], None),  # another model, or no volume
-        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/token"], None),  # a link to a file that is no blob
-        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_HUB}/models--Org--Private/blobs/{'a' * 64}"], None),
-        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB},x"], None),
-        ([f"{_LINK}|/v/$(id)/{_SNAPSHOT}|/v/$(id)/{_BLOB}"], None),
-        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], []),  # not readable for this pod
+        ([], None, 0),  # another model, or no volume
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/token"], None, 0),  # a link to a file that is no blob
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_HUB}/models--Org--Private/blobs/{'a' * 64}"], None, 0),
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB},x"], None, 0),
+        ([f"{_LINK}|/v/$(id)/{_SNAPSHOT}|/v/$(id)/{_BLOB}"], None, 0),
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], [], 0),  # not readable for this pod
         # a dockerd that ignores the file shows the whole volume
-        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], [f"/lium/model/blobs/{'a' * 64}/token"]),
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], [f"/lium/model/blobs/{'a' * 64}/token"], 0),
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], None, 124),  # timed out after it had named every file
     ],
 )
-async def test_without_exactly_the_models_files_the_pod_starts_as_before(docker_service, found, seen):
-    assert await docker_service.find_cached_model(ModelHost(found, seen), _model_rental(), {}) == ()
+async def test_without_exactly_the_models_files_the_pod_starts_as_before(docker_service, found, seen, status):
+    assert await docker_service.find_cached_model(ModelHost(found, seen, status), _model_rental(), {}) == ()
 
 
 @pytest.mark.asyncio
@@ -1296,8 +1297,8 @@ async def test_a_name_that_is_not_a_weights_cache_or_a_repository_never_reaches_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("free_gb", "removed"), [(150, ["dphn_cache_hf_old"]), (149, ["dphn_cache_hf_old", _WEIGHTS])])
-async def test_the_model_a_rental_starts_stays_while_the_pod_has_room_beside_it(
+@pytest.mark.parametrize(("free_gb", "removed"), [(1050, []), (1049, ["dphn_cache_hf_old", _WEIGHTS])])
+async def test_the_model_a_rental_starts_gives_way_to_its_volume_like_any_cache(
     docker_service, monkeypatch, free_gb, removed
 ):
     monkeypatch.setattr(docker_service, "_get_existing_vloopback_bytes", AsyncMock(return_value=0))
