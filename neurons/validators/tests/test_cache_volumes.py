@@ -1345,7 +1345,6 @@ _EXECUTOR = "/executor e1 true always  0 "
         # a container still there counts whole: what it wrote it can delete and write again
         (8510, 0, (f"/pod_other c2 true no 300g {100 * 1024**3} ",), None, 3000, 2200),
         (8510, 0, ("/pod_other c2 true no  0 ",), None, 3000, None),  # a neighbour without a limit
-        (8510, 0, (f"/pod_x__prev c1 false no 3000g {400 * 1024**3} ",), None, 3000, 2900),  # an edit's parked container
         (9010, 0, (), None, None, None),  # no quota on the node: the pod's own writes have no bound
     ],
 )
@@ -1355,10 +1354,30 @@ async def test_a_pod_with_the_models_files_can_fill_its_disk_beside_the_cache(
     limit = await docker_service._disk_limit_beside_cached_model(
         DiskHost(free_gb, held_gb, (_EXECUTOR, *containers)),
         container_name="pod_x",
-        parked_id="c1",
+        parked_id=None,
+        reuses_layer=False,
         local_volume="volume_x",
         storage_limit_gb=ordered_gb,
         flatten_copy=flatten_gb and flatten_gb * 1024**3,
+        default_extra={},
+    )
+
+    assert limit == limit_gb
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reuses_layer", "limit_gb"), [(True, 2900), (False, 2500)])
+async def test_a_parked_layer_is_room_only_for_the_pod_that_takes_it_over(docker_service, reuses_layer, limit_gb):
+    parked = f"/pod_x__kept_1 c1 false no 3000g {400 * 1024**3} "
+
+    limit = await docker_service._disk_limit_beside_cached_model(
+        DiskHost(8510, 0, (_EXECUTOR, parked)),
+        container_name="pod_x",
+        parked_id="c1",
+        reuses_layer=reuses_layer,
+        local_volume="volume_x",
+        storage_limit_gb=3000,
+        flatten_copy=None,
         default_extra={},
     )
 
@@ -1379,6 +1398,7 @@ async def test_a_pod_whose_volume_cannot_be_measured_mounts_no_model_files(docke
         host,
         container_name="pod_x",
         parked_id=None,
+        reuses_layer=False,
         local_volume="volume_x",
         storage_limit_gb=3000,
         flatten_copy=None,

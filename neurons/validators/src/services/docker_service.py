@@ -9020,6 +9020,7 @@ class DockerService:
         *,
         container_name: str,
         parked_id: str | None,
+        reuses_layer: bool,
         local_volume: str,
         storage_limit_gb: int | None,
         flatten_copy: int | None,
@@ -9041,14 +9042,15 @@ class DockerService:
             )
             volume_size, volume_held = map(int, str(volume.stdout).split())
             listing = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
-            # the container an edit parked: what it wrote goes with it, or is part of the kept layer's limit
+            # the container an edit parked never runs beside the new one. Its layer is room only for a pod that takes the
+            # layer over: an edit can keep the container for the renter's files, and its removal can fail
             parked, others = [], []
             for line in str(listing.stdout or "").splitlines():
                 (parked if parked_id and line.split(" ")[1:2] == [parked_id] else others).append(line)
             neighbours = _neighbours_unwritten_bytes("\n".join(others), container_name, full_caps=True)
             room = (
                 await self._get_fs_available_bytes(ssh_client, docker_root_dir)
-                + sum(int(line.split(" ")[5] or 0) for line in parked)
+                + (sum(int(line.split(" ")[5] or 0) for line in parked) if reuses_layer else 0)
                 - max(volume_size - volume_held, 0)
                 - (flatten_copy or 0)
                 - neighbours
@@ -14750,6 +14752,7 @@ class DockerService:
                         ssh_client,
                         container_name=container_name,
                         parked_id=edit_swap.parked_id,
+                        reuses_layer=edit_swap.keeps_layer,
                         local_volume=local_volume,
                         storage_limit_gb=ordered_gb,
                         flatten_copy=flatten_copy,
