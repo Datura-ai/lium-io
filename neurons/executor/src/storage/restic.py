@@ -192,9 +192,6 @@ class CredentialsExpired(ResticOperationError):
 CREDENTIAL_RENEWALS = 3
 # one rerun after an S3 network timeout: restic keeps the packs it already uploaded, so the rerun sends only the rest
 TRANSIENT_UPLOAD_RERUNS = 1
-# ...and at Hippius over its American servers, which serve the same data. The default host sends Europe and Asia to the
-# European ones: 23 to 26 Dec 14 uploads failed there beside 387 good ones over 200 MB, on the American none beside 485.
-RERUN_ENDPOINTS = {"https://s3.hippius.com": "https://us-east-1.hippius.com"}
 
 
 @dataclass(frozen=True)
@@ -590,11 +587,6 @@ class ResticStorageRunner:
             ):
                 reruns += 1
                 self._events.rerun()
-                repository = self._operation.repository
-                endpoint = RERUN_ENDPOINTS.get(repository.endpoint.rstrip("/"), repository.endpoint)
-                self._operation = replace(self._operation, repository=replace(repository, endpoint=endpoint))
-                self._environment = self._build_environment()
-                self._events.log(f"The upload failed; running the backup again at {endpoint}")
                 continue
             break
         snapshot_id = _snapshot_id(summary)

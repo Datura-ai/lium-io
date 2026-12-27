@@ -2085,33 +2085,6 @@ def test_backup_reruns_once_after_an_s3_upload_timeout(
         assert first_runs[-1].split('"message":"')[1][:30] in runner._events._reporter._restic_failure_detail
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "rerun_at"),
-    [
-        ("https://s3.hippius.com", "https://us-east-1.hippius.com"),
-        ("https://s3.amazonaws.com", "https://s3.amazonaws.com"),
-    ],
-)
-def test_the_rerun_leaves_the_storage_server_that_failed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, endpoint: str, rerun_at: str
-) -> None:
-    runner, _ = _renewing_runner(monkeypatch, tmp_path, _RenewalSession(), expired_runs=0)
-    runner._operation = replace(runner._operation, repository=replace(runner._operation.repository, endpoint=endpoint))
-    runner._environment = runner._build_environment()
-    repositories: list[str] = []
-
-    def stream(*_args: object, **_kwargs: object) -> tuple[int, dict | None]:
-        repositories.append(runner._environment["RESTIC_REPOSITORY"])
-        runner._last_error_text = json.loads(SOCKET_EXIT)["message"]
-        return (1, None) if len(repositories) == 1 else (0, {"message_type": "summary", "snapshot_id": SNAPSHOT_ID})
-
-    monkeypatch.setattr(runner, "_stream", stream)
-
-    assert runner.run().status == "COMPLETED"
-    path = f"/backup-bucket/restic/v1/pods/{POD_ID}"
-    assert repositories == [f"s3:{endpoint}{path}", f"s3:{rerun_at}{path}"]
-
-
 _ENOENT = "open : no such file or directory"
 _SUMMARY = {"message_type": "summary", "files_restored": 38373, "total_files": 38374}
 
