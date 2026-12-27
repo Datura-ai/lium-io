@@ -52,8 +52,11 @@ def _unit(tmp_path: Path, first_line: str) -> Path:
 def test_the_unit_the_setup_script_writes_reads_as_its_version(tmp_path):
     # the line the setup script inserts first (once the unit is enabled), with its own version: scrape and script
     # cannot drift apart
-    line = re.search(r'sed -i "1i (# lium-layer-reset-version=\$LAYER_RESET_VERSION)" "\$unit"', SETUP_SCRIPT.read_text()).group(1)
-    assert _read(_unit(tmp_path, line.replace("$LAYER_RESET_VERSION", str(CURRENT)))) == CURRENT
+    line = re.search(r'sed -i "1i (# lium-layer-reset-.*version=\$LAYER_RESET_VERSION)" "\$unit"', SETUP_SCRIPT.read_text()).group(1)
+    line = line.replace("$LAYER_RESET_VERSION", str(CURRENT))
+    assert _read(_unit(tmp_path / "linked", line.replace("${no_link:+no-link-}", ""))) == CURRENT
+    # without the containers link it reads as an old unit, so the next check runs the step again
+    assert _read(_unit(tmp_path / "no-link", line.replace("${no_link:+no-link-}", "no-link-"))) == 1
 
 
 def test_no_unit_reads_as_not_installed(tmp_path):
