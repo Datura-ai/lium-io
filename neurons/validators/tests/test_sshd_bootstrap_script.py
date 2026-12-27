@@ -788,7 +788,7 @@ def test_an_image_without_sshd_gets_the_pinned_build_and_no_package_manager(harn
     config = (static_dir / "sshd_config").read_text()
     for line in ("AuthenticationMethods publickey", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
                  f"Subsystem sftp {static_dir}/sftp-server", f"PidFile {harness.run_dir}/sshd.pid",
-                 "PermitUserEnvironment yes"):
+                 "PermitUserEnvironment yes", "StrictModes no"):
         assert f"\n{line}\n" in config
     # the privilege separation user, at the first uid the image does not use
     assert "sshd:x:75:65534:" in (harness.root / "passwd").read_text()
