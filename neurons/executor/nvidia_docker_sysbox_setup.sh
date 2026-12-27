@@ -1001,8 +1001,10 @@ shift_sysbox_layers_back_at_boot() {
     bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
     unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
     dropin=$(host_path /etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf)
-    # only the link is missing: the validator asks each cycle, and a daemon-reload can cut the GPUs off running pods
-    if [ -n "$no_link" ] && grep -qx "# lium-layer-reset-no-link-version=$LAYER_RESET_VERSION" "$unit" 2>/dev/null; then
+    # only the link is missing: the validator asks each cycle, and a daemon-reload can cut the GPUs off running pods. A
+    # moved data-root is written once more: the boot reset would look for the pods in the old one
+    if [ -n "$no_link" ] && grep -qx "# lium-layer-reset-no-link-version=$LAYER_RESET_VERSION" "$unit" 2>/dev/null \
+        && grep -qxF "$(systemd_env LIUM_DOCKER_DATA_ROOT "$root")" "$unit"; then
         echo "$no_link" >&2
         layer_reset_step containers-link || return 1
     fi

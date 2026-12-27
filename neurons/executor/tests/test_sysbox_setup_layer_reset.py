@@ -124,7 +124,6 @@ def test_the_unit_carries_the_version_the_validator_compares(tmp_path):
         ("/data/docker", None, "/data/docker/containers"),
         ("/data/docker", "empty", "/data/docker/containers"),
         ("/data/docker", "old link", "/data/docker/containers"),
-        ("/data/docker", "filled", None),  # the provider's old containers: kept, and the step fails
         ("/var/lib/docker", None, None),
     ],
 )
@@ -135,12 +134,6 @@ def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_
     if before:
         seen.parent.mkdir(parents=True)
         os.symlink("/old/containers", seen) if before == "old link" else seen.mkdir()
-    if before == "filled":
-        (seen / "aaaa").mkdir()
-        with pytest.raises(subprocess.CalledProcessError):
-            _install(tmp_path)
-        assert (seen / "aaaa").is_dir()
-        return
 
     _install(tmp_path)
 
@@ -220,8 +213,14 @@ def test_without_the_containers_link_the_reset_is_installed_but_no_version_is_re
     calls = (tmp_path / "systemctl.log").read_text()
     assert "daemon-reload" not in calls and "enable" not in calls  # pods may run by now
 
+    # Docker's folder moved meanwhile: the boot reset must look for the pods in the new one
+    _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/new/docker", stand_ins=busy)
+    unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
+    assert _unit_env(unit, "LIUM_DOCKER_DATA_ROOT") == "/new/docker"
+
     if why == "old containers":
         seen.rename(tmp_path / "moved")
+        assert (tmp_path / "moved/aaaa").is_dir()  # the provider's old containers were kept
         moved = _install_on_a_live_host(tmp_path, enable_fails=False, data_root="/data/docker")
         assert moved.returncode == 0, moved.stderr
         unit = (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").read_text()
