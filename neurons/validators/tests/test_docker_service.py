@@ -6699,6 +6699,46 @@ async def test_the_vulkan_icd_is_registered_before_the_create_replies(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ships_sshd", [True, False], ids=["cached_template", "bootstrap"])
+@pytest.mark.parametrize(("host_gpu_count", "installs"), [(2, 1), (1, 0)], ids=["part of the server", "whole server"])
+async def test_a_pod_with_a_part_of_the_gpus_gets_the_nvenc_library_before_the_create_replies(
+    docker_service, monkeypatch, pod_ssh_answers_on_create_path, host_gpu_count, installs, ships_sshd
+):
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "generate_portMappings", AsyncMock(return_value=([(22, 20001, 20001)], None)))
+    monkeypatch.setattr(docker_service, "_read_host_ram_kib", AsyncMock(return_value=64 * 1024 * 1024))
+    monkeypatch.setattr(docker_service, "_read_host_gpu_count", AsyncMock(return_value=host_gpu_count))
+    installed = []
+
+    async def slow_install(*args, **kwargs):
+        await asyncio.sleep(0.05)
+        installed.append(True)
+
+    monkeypatch.setattr(docker_service, "install_nvenc_library_with_rental_docker", slow_install)
+    payload = _private_registry_create_payload().model_copy(update={"ships_sshd": ships_sshd})
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
+    assert len(installed) == installs
+
+
+@pytest.mark.asyncio
 async def test_a_container_that_stops_during_the_icd_registration_is_not_reported_created(
     docker_service, monkeypatch, pod_ssh_answers_on_create_path
 ):

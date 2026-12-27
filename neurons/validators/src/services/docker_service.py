@@ -5144,6 +5144,18 @@ _RUN_JUPYTER_PATHS = (
 )
 
 
+# built by the Dockerfile from assets/nvenc_own_gpus.c
+_NVENC_LIBRARY_PATH = Path("/app/executor_setup/liblium-nvenc.so")
+# a library the pod cannot load (other CPU, no glibc) would make every program print an error, so it is tried first
+_INSTALL_NVENC_LIBRARY = """
+lib=/usr/local/lib/liblium-nvenc.so
+mkdir -p /usr/local/lib && cat > $lib.new && chmod 644 $lib.new || exit 1
+if [ -n "$(LD_PRELOAD=$lib.new /bin/true 2>&1)" ]; then rm -f $lib.new; exit 1; fi
+mv -f $lib.new $lib
+grep -qsxF $lib /etc/ld.so.preload || printf '\\n%s\\n' $lib >> /etc/ld.so.preload
+"""
+
+
 @cache
 def _run_jupyter_script() -> str:
     for path in _RUN_JUPYTER_PATHS:
@@ -10054,6 +10066,30 @@ class DockerService:
                 )
             )
 
+    async def install_nvenc_library_with_rental_docker(
+        self, docker_client: RentalDockerSdkClient, *, container_name: str, log_extra: dict
+    ) -> None:
+        """Lets NVENC and NVDEC work in a pod with a part of the server's GPUs (assets/nvenc_own_gpus.c). Best effort."""
+        try:
+            await exec_logged_rental_docker_sdk_operation(
+                docker_client=docker_client,
+                operation="exec_install_nvenc_library",
+                exec_spec=ContainerExecSpec(
+                    container_name=container_name,
+                    argv=("sh", "-c", _INSTALL_NVENC_LIBRARY),
+                    stdin=_NVENC_LIBRARY_PATH.read_bytes(),
+                    idempotent=True,
+                ),
+                log_extra=log_extra,
+            )
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Failed to install the NVENC library",
+                    extra=get_extra_info({**log_extra, "container_name": container_name, "error": str(exc)}),
+                )
+            )
+
     async def install_open_ssh_server_and_start_ssh_service_with_rental_docker(
         self,
         docker_client: RentalDockerSdkClient,
@@ -12909,6 +12945,7 @@ class DockerService:
         removes_every_filler = payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL and not beside_fillers
         warnings = []
         vulkan_icd: asyncio.Task | None = None
+        nvenc_library: asyncio.Task | None = None
         local_volume = payload.local_volume
         external_volume_info = payload.external_volume_info
 
@@ -15025,6 +15062,12 @@ class DockerService:
                     # a bootstrap that failed without a kill goes on (inherited soft failure); the final
                     # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
+                    if rental_gpu_share < 1 and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL:
+                        nvenc_library = asyncio.create_task(
+                            self.install_nvenc_library_with_rental_docker(
+                                docker_client, container_name=container_name, log_extra=default_extra
+                            )
+                        )
                     current_step = "ssh_bootstrap"
                     if gets_no_key_and_no_sshd_of_ours:
                         pass
@@ -15156,6 +15199,8 @@ class DockerService:
                         # before the running check: a Vulkan app started right after readiness must see the GPU,
                         # and a container that stopped during the registration must not be reported created
                         await vulkan_icd
+                    if nvenc_library is not None:
+                        await nvenc_library
 
                     # A kill after the last bootstrap exec leaves nothing failed: with no Jupyter run by
                     # the validator, no environment and ships_sshd, no exec runs after the key step. Read
@@ -15206,6 +15251,8 @@ class DockerService:
                 except Exception as post_run_exc:
                     if vulkan_icd is not None:
                         await vulkan_icd  # best effort, never raises: let its exec end before cleanup removes the pod
+                    if nvenc_library is not None:
+                        await nvenc_library  # the same
                     await _reread_empty_filler_log_tail(
                         post_run_exc,
                         docker_client,
