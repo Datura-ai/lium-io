@@ -66,6 +66,7 @@ from services.rental_docker_sdk import (
     RentalDockerOperationError,
     RentalPodBridgeGone,
     RentalDockerTransportNotReopened,
+    VolumeFileMount,
     _wrap_error_message,
     build_gpu_docker_config,
     rental_network_for,
@@ -7333,6 +7334,34 @@ async def test_rental_create_removes_the_failed_container_before_the_stale_mount
     assert events == ["run", "rm pod_test", "run"]
 
 
+@pytest.mark.asyncio
+async def test_a_pod_whose_model_files_went_before_its_start_starts_without_them(docker_service):
+    mounted, removed = [], []
+
+    class FakeRentalClient:
+        async def run_container(self, spec):
+            mounted.append(len(spec.cached_model))
+            if spec.cached_model:
+                raise Exception("cannot access path /var/lib/docker/volumes/dphn_cache_hf_x/_data/blobs/a: no such file")
+            return "cid"
+
+        async def remove_container(self, *, container_name, force, remove_volumes):
+            removed.append(container_name)
+
+    container_id = await docker_service._run_rental_docker_create_with_port_retry(
+        docker_client=FakeRentalClient(),
+        ssh_client=Mock(),
+        run_spec=ContainerRunSpec(
+            image="img", name="pod_test", cached_model=(VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a"),)
+        ),
+        container_name="pod_test",
+        default_extra={},
+        local_volume="volume_test",
+    )
+
+    assert (container_id, mounted, removed) == ("cid", [1, 0], ["pod_test"])
+
+
 @contextlib.asynccontextmanager
 async def _another_create_live(pod_id: str, live: bool):
     """Hold a second, separate create for the pod (its own task) while the body runs."""
@@ -9059,9 +9088,16 @@ async def test_resolve_volume_sizing_low_free_space_below_min_raises(docker_serv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_files", "beside_model_gb", "limit_gb", "mounted"),
+    [
+        (0, None, 295, 0),
+        (1, 200, 200, 1),  # the container disk gives way to the cache its mounts keep on the node
+        (1, None, 295, 0),  # too little beside it: the pod downloads the model
+    ],
+)
 async def test_create_container_fresh_sizing_uses_effective_values(
-    docker_service,
-    monkeypatch,
+    docker_service, monkeypatch, model_files, beside_model_gb, limit_gb, mounted
 ):
     """disk_share set: effective fresh values (not payload echoes) must flow into
     create_local_volume, the docker run --storage-opt flag, and ContainerCreated."""
@@ -9148,6 +9184,13 @@ async def test_create_container_fresh_sizing_uses_effective_values(
     )
     keypair = Mock(ss58_address="validator-hotkey")
 
+    monkeypatch.setattr(
+        docker_service,
+        "find_cached_model",
+        AsyncMock(return_value=(VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a"),) * model_files),
+    )
+    monkeypatch.setattr(docker_service, "_disk_limit_beside_cached_model", AsyncMock(return_value=beside_model_gb))
+
     # Act
     result = await docker_service.create_container(
         payload=payload,
@@ -9160,10 +9203,11 @@ async def test_create_container_fresh_sizing_uses_effective_values(
     assert docker_service.create_local_volume.await_args.kwargs["limit"] == 590
     # Assert: fresh-computed storage limit reaches Docker SDK host config data
     run_spec = docker_service.rental_docker_client_factory.client.run_specs[-1]
-    assert run_spec.storage_limit_gb == 295
+    assert run_spec.storage_limit_gb == limit_gb
+    assert len(run_spec.cached_model) == mounted
     # Assert: ContainerCreated carries effective values, not payload echoes
     assert result.volume_limit_gb == 590
-    assert result.storage_limit_gb == 295
+    assert result.storage_limit_gb == limit_gb
 
 
 def test_should_encrypt_local_volume_requires_local_sysbox_customer_volume(monkeypatch):

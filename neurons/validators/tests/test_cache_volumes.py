@@ -1307,3 +1307,68 @@ async def test_the_model_a_rental_starts_gives_way_to_its_volume_like_any_cache(
     await docker_service.reclaim_dphn_cache_for_rental(host, _model_rental(), {})
 
     assert _removed_volumes(host) == sorted(removed)
+
+
+class DiskHost(HostSshClient):
+    """Holds a pod volume of 6000 GB with `held_gb` written, and the containers `containers` of `docker inspect`."""
+
+    def __init__(self, free_gb: float, held_gb: int, containers: tuple[str, ...]):
+        super().__init__([], free_gb=free_gb)
+        self.held_gb, self.containers = held_gb, containers
+
+    async def run(self, command: str, *args, **kwargs):
+        if "size-allocated" in command:
+            return SimpleNamespace(exit_status=0, stdout=f"{6000 * 1024**3} {self.held_gb * 1024**3}\n", stderr="")
+        if "SizeRw" in command:
+            return SimpleNamespace(exit_status=0, stdout="\n".join(self.containers), stderr="")
+        return await super().run(command, *args, **kwargs)
+
+
+_EXECUTOR = "/executor e1 true always  0 "
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("free_gb", "held_gb", "containers", "flatten_gb", "ordered_gb", "limit_gb"),
+    [
+        (9010, 0, (), None, 3000, 3000),  # the volume, the container and 10 GB fit beside the cache
+        (8510, 0, (), None, 3000, 2500),  # listed with the 490 GB cache counted as free: the container gives way
+        (7510, 0, (), None, 3000, 1500),
+        (7509, 0, (), None, 3000, None),  # less than half of it is left
+        (2510, 6000, (), None, 3000, 2500),  # a preallocated volume has its disk already
+        (8510, 0, (), 200, 3000, 2300),  # the one-layer copy of a many-layer image
+        (8510, 0, (f"/pod_other c2 true no 300g {100 * 1024**3} ",), None, 3000, 2300),  # a neighbour's unwritten disk
+        (8510, 0, ("/pod_other c2 true no  0 ",), None, 3000, None),  # a neighbour without a limit
+        (8510, 0, (f"/pod_x__prev c1 false no 3000g {400 * 1024**3} ",), None, 3000, 2900),  # an edit's parked container
+        (9010, 0, (), None, None, None),  # no quota on the node: the pod's own writes have no bound
+    ],
+)
+async def test_a_pod_with_the_models_files_can_fill_its_disk_beside_the_cache(
+    docker_service, free_gb, held_gb, containers, flatten_gb, ordered_gb, limit_gb
+):
+    limit = await docker_service._disk_limit_beside_cached_model(
+        DiskHost(free_gb, held_gb, (_EXECUTOR, *containers)),
+        container_name="pod_x",
+        parked_id="c1",
+        local_volume="volume_x",
+        storage_limit_gb=ordered_gb,
+        flatten_copy=flatten_gb and flatten_gb * 1024**3,
+        default_extra={},
+    )
+
+    assert limit == limit_gb
+
+
+@pytest.mark.asyncio
+async def test_a_pod_whose_volume_cannot_be_measured_mounts_no_model_files(docker_service):
+    host = HostSshClient([], free_gb=20_000)  # a folder volume has no size: `docker volume inspect` prints none
+
+    assert await docker_service._disk_limit_beside_cached_model(
+        host,
+        container_name="pod_x",
+        parked_id=None,
+        local_volume="volume_x",
+        storage_limit_gb=3000,
+        flatten_copy=None,
+        default_extra={},
+    ) is None
