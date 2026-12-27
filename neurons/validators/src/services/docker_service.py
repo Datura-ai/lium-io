@@ -683,6 +683,10 @@ HOST_DOCKER_LIVENESS_COMMAND = "docker version --format '{{.Server.Version}}'"
 CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS = 600
 # the helper's `du` has `timeout 60`; this bounds the whole size read, `docker rm -f` included
 CACHE_SIZE_READ_TIMEOUT_SECONDS = 90
+# A stalled Docker read must not hold the node's sizing lock for good. The reclaim's limit covers its removals too:
+# deleting terabytes of cache has taken 12 minutes on a start that then worked.
+CACHE_RECLAIM_TIMEOUT_SECONDS = 900
+VOLUME_SIZING_CHECK_TIMEOUT_SECONDS = 180
 _KIB_PER_GIB = 1024 * 1024
 _LOCAL_VOLUME_TIMEOUT_THRESHOLD_GB = 100
 _LOCAL_VOLUME_TIMEOUT_BASE_SEC = 30
@@ -10564,7 +10568,7 @@ class DockerService:
         volume_info: ExternalVolumeInfo,
         log_tag: str,
         sysbox_subuid_base: int | None,
-        cache_before: float | None = None,
+        cache_before: float,
     ):
         """From `cache_before` (time.monotonic()) on the host makes no cache disk: the Volume then works without one."""
         # The name arrives from the backend and lands in a plugin alias, a volume
@@ -10608,16 +10612,14 @@ class DockerService:
             logger.warning(_m(f"s3fs_volume failed. {stale}", extra=get_extra_info({**log_extra})))
             return False, stale
 
-        setup_results: list[asyncssh.SSHCompletedProcess] = (
-            await self._install_s3fs_plugin_instance(
-                ssh_client=ssh_client,
-                plugin_alias=plugin_alias,
-                plugin_image=plugin_image,
-                volume_info=volume_info,
-                mount_options=mount_options,
-                log_extra=log_extra,
-                cache_before=cache_before or time.monotonic() + S3FS_CACHE_START_SECONDS,
-            )
+        setup_results = await self._install_s3fs_plugin_instance(
+            ssh_client=ssh_client,
+            plugin_alias=plugin_alias,
+            plugin_image=plugin_image,
+            volume_info=volume_info,
+            mount_options=mount_options,
+            log_extra=log_extra,
+            cache_before=cache_before,
         )
 
         create_command: str = (
@@ -10687,13 +10689,28 @@ class DockerService:
         ]
         results = [install_result] + [await ssh_client.run(command) for command in commands]
         # between disable and enable: disable drops the instance's mounts, enable takes the ones that are there
-        cache_result = "s3fs_cache_skipped setup_late"
         # the deadline goes along on the host's own clock: a command that reaches the host late is refused there
-        host_uptime = ((await ssh_client.run("cut -d. -f1 /proc/uptime")).stdout or "").strip()
+        remaining = cache_before - time.monotonic()
+        host_uptime = None
+        if remaining >= 1:
+            # A failed clock read costs only the cache. The plugin still needs to be enabled.
+            with contextlib.suppress(Exception):
+                uptime = await _run_closing_channel_on_timeout(
+                    ssh_client,
+                    "cut -d. -f1 /proc/uptime",
+                    min(remaining, _HOST_READ_TIMEOUT_SECONDS),
+                )
+                value = (uptime.stdout or "").strip()
+                if uptime.exit_status == 0 and value.isdecimal():
+                    host_uptime = int(value)
         seconds_left = int(cache_before - time.monotonic())
-        if seconds_left > 0 and host_uptime.isdecimal():
+        if seconds_left <= 0:
+            cache_result = "s3fs_cache_skipped setup_late"
+        elif host_uptime is None:
+            cache_result = "s3fs_cache_skipped uptime_unavailable"
+        else:
             cache_disk = await ssh_client.run(
-                s3fs_cache_disk.cache_disk_command(plugin_alias, before_uptime=int(host_uptime) + seconds_left)
+                s3fs_cache_disk.cache_disk_command(plugin_alias, before_uptime=host_uptime + seconds_left)
             )
             cache_result = (cache_disk.stdout or "").strip()
         logger.info(_m("s3fs_cache_disk", extra=get_extra_info({**log_extra, "result": cache_result})))
@@ -11096,11 +11113,11 @@ class DockerService:
         current_alias = current_loopback_plugin_alias()
         if host_probe is not None and host_probe.loopback_plugin_enabled:
             return current_alias
-        root, root_error = (
-            (host_probe.docker_root_dir, host_probe.root_error)
-            if host_probe
-            else await self.read_docker_root_dir(ssh_client)
-        )
+        if host_probe:
+            root, root_error = host_probe.docker_root_dir, host_probe.root_error
+        else:
+            async with asyncio.timeout(_VOLUME_HOST_PROBE_TIMEOUT_SECONDS):
+                root, root_error = await self.read_docker_root_dir(ssh_client)
         if not root.startswith("/"):
             # An existing enabled plugin remains usable even when DockerRootDir could not be read
             # (a probe already said it is not enabled).
@@ -14068,25 +14085,33 @@ class DockerService:
                 # DAH-5260: the Engy cache is listed as free disk; the caches go only when the rental does not fit
                 # beside them, and every removal is awaited here, before the volume is sized and docker run.
                 ordered_volume_gb = payload.volume_limit_gb
-                reclaimed_cache_volumes = (
-                    False
-                    if beside_fillers
-                    else await self.reclaim_dphn_cache_for_rental(
-                        ssh_client=ssh_client,
-                        payload=payload,
-                        default_extra=default_extra,
-                        host_probe=docker_listing_probe,
-                        killed_fillers=[name for name in removed_containers if name.startswith(FILLER_CONTAINER_PREFIX)],
-                    )
-                )
+                reclaimed_cache_volumes = False
+                reclaim_timed_out = False
+                if not beside_fillers:
+                    try:
+                        async with asyncio.timeout(CACHE_RECLAIM_TIMEOUT_SECONDS):
+                            reclaimed_cache_volumes = await self.reclaim_dphn_cache_for_rental(
+                                ssh_client=ssh_client,
+                                payload=payload,
+                                default_extra=default_extra,
+                                host_probe=docker_listing_probe,
+                                killed_fillers=[n for n in removed_containers if n.startswith(FILLER_CONTAINER_PREFIX)],
+                            )
+                    except TimeoutError:
+                        # A removal may have run. Discard the early disk probe as on any other reclaim failure.
+                        reclaim_timed_out = True
+                        logger.warning(_m("Cache reclaim timed out", extra=get_extra_info(default_extra)))
                 # the reclaim changes the order only when it clamps it: a cache removal failed or timed out
-                clamped_for_cache = bool(ordered_volume_gb) and payload.volume_limit_gb != ordered_volume_gb
+                clamped_for_cache = bool(ordered_volume_gb) and (
+                    reclaim_timed_out or payload.volume_limit_gb != ordered_volume_gb
+                )
                 cleanup_changed_host = bool(
                     removal_at_ssh_connect_lost_its_channel
                     or removed_containers
                     or removed_vloopback_volumes
                     or swept_cache_volumes
                     or reclaimed_cache_volumes
+                    or reclaim_timed_out
                 )
                 # DAH-3980: a pod without its own power cap gets its GPUs' power back while its volume
                 # is sized and created. Only after the cleanup (a PEARL filler must be gone before its
@@ -14132,11 +14157,11 @@ class DockerService:
                 )
                 if use_encrypted_volume:
                     current_step = "encrypted_volume_image_inspect"
-                    if not await self._image_has_encrypted_volume_label(
-                        ssh_client,
-                        payload.docker_image,
-                        host_probe=host_probe,
-                    ):
+                    async with asyncio.timeout(VOLUME_SIZING_CHECK_TIMEOUT_SECONDS):
+                        has_label = await self._image_has_encrypted_volume_label(
+                            ssh_client, payload.docker_image, host_probe=host_probe
+                        )
+                    if not has_label:
                         use_encrypted_volume = False
                         volume_encryption_status = VolumeEncryptionStatus.UNSUPPORTED_IMAGE
                         await self.stream_log(
@@ -14166,9 +14191,10 @@ class DockerService:
                 ):
                     current_step = "encrypted_volume_check"
                     try:
-                        holds_gocryptfs = await self._volume_holds_gocryptfs(
-                            ssh_client, payload.local_volume, default_extra
-                        )
+                        async with asyncio.timeout(VOLUME_SIZING_CHECK_TIMEOUT_SECONDS):
+                            holds_gocryptfs = await self._volume_holds_gocryptfs(
+                                ssh_client, payload.local_volume, default_extra
+                            )
                     except WorkspaceVolumeMissingError:
                         current_step = WORKSPACE_VOLUME_MISSING_STEP
                         raise
@@ -14276,16 +14302,18 @@ class DockerService:
 
                     # resolve effective sizing, then create docker volume
                     current_step = "volume_sizing"
-                    sizing = await self.resolve_volume_sizing(
-                        ssh_client=ssh_client,
-                        payload=payload,
-                        log_tag=log_tag,
-                        log_extra=default_extra,
-                        host_probe=volume_probe,
-                        locked_df_avail_bytes=locked_df_avail_bytes,
-                        locked_df_error=locked_df_error,
-                        flatten_copy_bytes=flatten_copy,
-                    )
+                    # Sizing can repeat the same Docker reads that stalled during reclaim.
+                    async with asyncio.timeout(VOLUME_SIZING_CHECK_TIMEOUT_SECONDS):
+                        sizing = await self.resolve_volume_sizing(
+                            ssh_client=ssh_client,
+                            payload=payload,
+                            log_tag=log_tag,
+                            log_extra=default_extra,
+                            host_probe=volume_probe,
+                            locked_df_avail_bytes=locked_df_avail_bytes,
+                            locked_df_error=locked_df_error,
+                            flatten_copy_bytes=flatten_copy,
+                        )
                     effective_volume_limit_gb = sizing.volume_limit_gb
                     effective_storage_limit_gb = sizing.storage_limit_gb
                     # only when a cache removal failed (the reclaim clamped the volume): checked on the final size,
