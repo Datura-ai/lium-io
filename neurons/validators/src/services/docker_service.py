@@ -3421,8 +3421,8 @@ class _InflightCreateRegistry:
         self._pod_create_locks: WeakValueDictionary[tuple[str, ExecutorKey], asyncio.Lock] = WeakValueDictionary()
 
     def volume_sizing_lock(self, executor: ExecutorKey) -> asyncio.Lock:
-        """Held from a create's disk measure until its volume exists: a volume still being preallocated is missing
-        from the listing and only partly in df, so a pod sized beside it would get the wrong size."""
+        """Hold from the disk measurement through local volume and S3 cache allocation.
+        Until both finish, df can still show space already granted to this pod."""
         return self._volume_sizing_locks.setdefault(executor, asyncio.Lock())
 
     def pod_create_lock(self, pod_id: str, executor: ExecutorKey) -> asyncio.Lock:
@@ -14029,6 +14029,25 @@ class DockerService:
                 )
                 payload.volume_limit_gb = _filler_run_volume_gb(payload.volume_limit_gb, payload.cache_volumes)
 
+                # Cache reclaim already measures the disk and may lower the order. Keep the same
+                # lock through both allocations. An edit can replace the S3 cache on a kept volume.
+                is_fresh_create = not local_volume
+                volume_sizing_turn = await connections.enter_async_context(AsyncExitStack())
+                if is_fresh_create or external_volume_info:
+                    await self._unless_cancelled_by_delete(
+                        ssh_client,
+                        payload,
+                        default_extra,
+                        volume_sizing_turn.enter_async_context(
+                            inflight_creates.volume_sizing_lock(executor_key(payload))
+                        ),
+                        settle_early_probes=settle_early_probes,
+                    )
+                    # The lock and the delete can both arrive before the waiter resumes.
+                    await self._abort_if_cancelled_by_delete(
+                        ssh_client, payload, default_extra, settle_early_probes
+                    )
+
                 # DAH-5260: the Engy cache is listed as free disk; the caches go only when the rental does not fit
                 # beside them, and every removal is awaited here, before the volume is sized and docker run.
                 ordered_volume_gb = payload.volume_limit_gb
@@ -14182,18 +14201,13 @@ class DockerService:
                             f"{payload.bootstrap_restore.backup_engine}; the provider must update "
                             "the executor image"
                         )
-                if not local_volume:
+                if is_fresh_create:
                     # DAH-3240: one round trip for the host facts the sizing and the create need
                     # (a failed probe → None → the per-command path below).
                     volume_probe: VolumeHostProbe | None = None
                     locked_df_avail_bytes: int | None = None
                     locked_df_error: Exception | None = None
                     current_step = "flatten_wait"
-                    volume_sizing_turn = AsyncExitStack()
-                    connections.push_async_exit(volume_sizing_turn)  # a failure below ends the turn too
-                    await volume_sizing_turn.enter_async_context(
-                        inflight_creates.volume_sizing_lock(executor_key(payload))
-                    )
                     if measures_host:
                         # a copy (its pod maybe deleted meanwhile) takes disk this sizing would otherwise
                         # grant: size on df measured under the flatten lock, never on a probe that may
@@ -14298,7 +14312,6 @@ class DockerService:
                     if local_volume_driver is None:
                         effective_volume_limit_gb = None
                     created_local_volume = True
-                    await volume_sizing_turn.aclose()
 
                     # DAH-1524: profile local volume sizing + creation on its own;
                     # otherwise this SSH-bound time hides inside the broad
@@ -14307,26 +14320,7 @@ class DockerService:
                     prev_timestamp = now_ms()
 
                 external_volume_name = None
-                if payload.bootstrap_restore and not use_encrypted_volume:
-                    # A plain volume is restored before the container exists: the data is in
-                    # place when the image's entrypoint starts. An encrypted volume cannot be:
-                    # its plaintext exists only behind the gocryptfs mount inside the running
-                    # pod, so that restore runs after setup_encrypted_local_volume below —
-                    # through the pod's own mount, never with the passphrase (DAH-3274). That
-                    # path is on hold (_ENCRYPTED_BOOTSTRAP_RESTORE_ON_HOLD): the preflight
-                    # refused the create before this point.
-                    current_step = "bootstrap_restore"
-                    await self._run_bootstrap_restore(
-                        ssh_client=ssh_client,
-                        executor_info=executor_info,
-                        payload=payload,
-                        restore=payload.bootstrap_restore,
-                        local_volume=local_volume,
-                        local_volume_path=local_volume_path,
-                        encrypted=False,
-                    )
                 # a fresh rental fails before its container exists rather than start without what it asked for
-                is_fresh_create = not payload.local_volume
                 if external_volume_info:
                     if is_fresh_create:
 
@@ -14386,6 +14380,22 @@ class DockerService:
                         warnings.append(ContainerWarningCode.ExternalVolumeFailed)
                         profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION_FAILED, prev_timestamp))
                         await self.stream_log("S3 volume setup failed", "error", log_tag)
+
+                # Both allocations are visible to the next pod. A restore can take minutes.
+                await volume_sizing_turn.aclose()
+                if payload.bootstrap_restore and not use_encrypted_volume:
+                    # Restore plain volumes before the image's entrypoint runs. Encrypted restores
+                    # require the running pod's gocryptfs mount and remain on hold (DAH-3274).
+                    current_step = "bootstrap_restore"
+                    await self._run_bootstrap_restore(
+                        ssh_client=ssh_client,
+                        executor_info=executor_info,
+                        payload=payload,
+                        restore=payload.bootstrap_restore,
+                        local_volume=local_volume,
+                        local_volume_path=local_volume_path,
+                        encrypted=False,
+                    )
 
                 # DAH-5301: a reboot re-creates the pod; while its old container is parked and stopped,
                 # reset a pod GPU that hung. Best-effort: the reboot goes on as before whatever happens.

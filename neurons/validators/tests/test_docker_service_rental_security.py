@@ -722,6 +722,43 @@ async def _create_as_the_job_runner(docker_service, payload, executor_info, keyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("local_volume", [None, "volume_existing"])
+@pytest.mark.parametrize("setup_fails", [False, True])
+async def test_s3fs_cache_keeps_the_nodes_sizing_lock_until_allocated(
+    docker_service, executor_info, keypair, monkeypatch, local_volume, setup_fails
+):
+    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
+    monkeypatch.setattr("services.docker_service._EditSwap.park", AsyncMock(return_value=None))
+    payload = _base_create_payload(
+        disk_share=0.5, local_volume=local_volume, external_volume_info=_s3fs_volume_info()
+    )
+    payload.bootstrap_restore = Mock(restore_log_id="restore-log")
+    lock = docker_service_module.inflight_creates.volume_sizing_lock(
+        docker_service_module.executor_key(payload)
+    )
+    steps = []
+
+    async def allocate_cache(**kwargs):
+        steps.append(("cache", lock.locked()))
+        if setup_fails:
+            raise OSError("connection lost during plugin setup")
+        return True, ""
+
+    async def restore(**kwargs):
+        steps.append(("restore", lock.locked()))
+
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", allocate_cache)
+    monkeypatch.setattr(docker_service, "_run_bootstrap_restore", restore)
+    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+
+    assert getattr(result, "failure_step", None) == (
+        "external_volume_creation" if setup_fails else None
+    )
+    assert steps == ([("cache", True)] if setup_fails else [("cache", True), ("restore", False)])
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
 async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     docker_service,
     executor_info,
