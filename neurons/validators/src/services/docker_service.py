@@ -293,6 +293,7 @@ from services.rental_docker_sdk import (
     RentalPodNetworkMoveFailed,
     RentalDockerSdkClient,
     RentalDockerSdkClientFactory,
+    VolumeFolderMount,
     VolumeMount,
     build_authorized_keys_exec_spec,
     build_container_command_argv,
@@ -4416,6 +4417,14 @@ def _is_stale_container_cgroup_error(error_text: str) -> bool:
     return "cgroup.procs" in error_text and "device or resource busy" in error_text
 
 
+# DAH-5846: where a rental finds the files of the model it starts, and the only volumes and names they come from
+CACHED_MODEL_TARGET = "/lium/model"
+_WEIGHTS_CACHE_VOLUME_RE = re.compile(rf"{DPHN_WEIGHTS_CACHE_VOLUME_PREFIX}[a-z0-9-]+")
+_HF_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+# Hugging Face names a blob by its hash: sha256 for a large file, git's sha1 for a small one; a download adds a suffix
+_HF_BLOB_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?(\.[0-9a-z.]*)?")
+
+
 def _is_safe_docker_volume_name(volume_name: str) -> bool:
     return bool(_DOCKER_VOLUME_NAME_RE.fullmatch(volume_name))
 
@@ -6116,6 +6125,7 @@ class DockerService:
         image_command_fallback: tuple[str, ...] = (),
         docker_data_volume_driver: str | None = None,
         restart_policy: str | None = "unless-stopped",
+        cached_model: VolumeFolderMount | None = None,
     ) -> ContainerRunSpec:
         # A sysbox pod's inner dockerd writes /var/lib/docker; without a mount there it lands in an
         # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. It
@@ -6201,6 +6211,7 @@ class DockerService:
                 if docker_data_volume_gb
                 else ()
             ),
+            cached_model=cached_model,
             restart_policy=restart_policy,
             runtime="sysbox-runc" if payload.is_sysbox else None,
             cap_add=self._capabilities_for(devices),
@@ -8480,6 +8491,16 @@ class DockerService:
 
             docker_root_dir = await self.get_docker_root_dir(ssh_client)
             free_gb = await self._get_fs_available_bytes(ssh_client, docker_root_dir) / (1024**3)
+            # the pod mounts the files of the model it starts, so it needs no room for them: they stay while its least
+            # volume fits beside them. Only a volume sized on free disk may shrink; one of an exact size takes the disk.
+            if (
+                payload.cached_model
+                and self.measures_host_for_volume_sizing(payload)
+                and free_gb >= (payload.min_volume_gb or 0) + DPHN_CACHE_LISTING_FLOOR_GB + DPHN_CACHE_FREE_MARGIN_GB
+            ):
+                cache_volumes = [name for name in cache_volumes if name != payload.cached_model.volume]
+                if not cache_volumes:
+                    return False
             fit = await self._rental_disk_fit(ssh_client, payload)
             rental_needs_free_gb = fit.needs_free_gb
             if free_gb >= rental_needs_free_gb:
@@ -8913,6 +8934,64 @@ class DockerService:
             )
         )
         return expected_gb - held_gb
+
+    async def find_cached_model(
+        self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest, default_extra: dict
+    ) -> VolumeFolderMount | None:
+        """The mount of the files of the model a customer rental starts, when this node holds them; None, and the pod
+        downloads, otherwise. It is the folder with the blobs of that one public repository, nothing else of the volume.
+
+        Two helper containers without network look first, so what fails there never fails the rental: one finds the folder
+        (the Dolphin worker has moved its cache before), one makes the pod's own mount in the pod's runtime and lists it. A
+        dockerd older than 26 ignores the folder and would mount the whole volume, so anything but Hugging Face blob
+        names in that list means no mount."""
+        cached = payload.cached_model
+        if cached is None or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+            return None
+
+        async def look(mount: str, command: str, runtime: str = "") -> list[str]:
+            # `docker run` creates a volume that is missing: inspect it first
+            result = await asyncio.wait_for(
+                ssh_client.run(
+                    f"/usr/bin/docker volume inspect {cached.volume} >/dev/null && {{ {REMOVE_CACHE_SWEEP_CONTAINER}; "
+                    f"timeout 60 /usr/bin/docker run --rm --name {CACHE_SWEEP_CONTAINER_NAME} {runtime}--network none "
+                    f"--mount type=volume,src={cached.volume},readonly,{mount} {ALPINE_HELPER_IMAGE} {command}; "
+                    f"{REMOVE_CACHE_SWEEP_CONTAINER}; }}"
+                ),
+                CACHE_SIZE_READ_TIMEOUT_SECONDS,
+            )
+            return (result.stdout or "").splitlines()
+
+        try:
+            if not _WEIGHTS_CACHE_VOLUME_RE.fullmatch(cached.volume) or not _HF_REPO_RE.fullmatch(cached.repo):
+                raise ValueError("unsafe volume or model name")
+            blobs = f"models--{cached.repo.replace('/', '--')}/blobs"
+            folders = await look("dst=/v", f"find /v -maxdepth 6 -name .locks -prune -o -type d -path '*/{blobs}' -print")
+            folder = next((f for f in folders if re.fullmatch(rf"/v/([A-Za-z0-9_-][A-Za-z0-9._-]*/)*{re.escape(blobs)}", f)), None)
+            mount = folder and VolumeFolderMount(cached.volume, CACHED_MODEL_TARGET, folder.removeprefix("/v/"))
+            names = mount and await look(
+                f"dst={mount.target},volume-subpath={mount.subpath}",
+                f"ls -A {mount.target}",
+                "--runtime sysbox-runc " if payload.is_sysbox else "",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Could not look for the model's files; the pod downloads them",
+                    extra=get_extra_info({**default_extra, "error": str(exc)}),
+                )
+            )
+            return None
+        found = bool(names) and all(_HF_BLOB_RE.fullmatch(name) for name in names)
+        logger.info(
+            _m(
+                "Mounting the model's files from this node" if found else "The model's files are not on this node",
+                extra=get_extra_info({**default_extra, "volume": cached.volume, "files": len(names or [])}),
+            )
+        )
+        return mount if found else None
 
     async def _remove_oversized_job_cache(
         self,
@@ -14106,6 +14185,7 @@ class DockerService:
                         killed_fillers=[name for name in removed_containers if name.startswith(FILLER_CONTAINER_PREFIX)],
                     )
                 )
+                cached_model = await self.find_cached_model(ssh_client, payload, default_extra)
                 # the reclaim changes the order only when it clamps it: a cache removal failed or timed out
                 clamped_for_cache = bool(ordered_volume_gb) and payload.volume_limit_gb != ordered_volume_gb
                 cleanup_changed_host = bool(
@@ -14600,6 +14680,7 @@ class DockerService:
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
+                    cached_model=cached_model,
                 )
                 if edit_swap.keeps_layer:
                     run_spec.create_token = edit_swap.create_token
