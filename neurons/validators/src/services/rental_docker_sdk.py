@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -2470,7 +2470,7 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     ]
 
 
-def _mounts(volumes: tuple[DriverVolumeMount, ...], files: tuple[VolumeFileMount, ...]) -> list | None:
+def _mounts(volumes: tuple[DriverVolumeMount, ...], files: Sequence[VolumeFileMount]) -> list | None:
     if not volumes and not files:
         return None
     from docker.types import DriverConfig, Mount

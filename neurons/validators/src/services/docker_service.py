@@ -1647,7 +1647,8 @@ def _flatten_reserved_bytes(
 # the CLI re-run the whole template on the raw JSON, where `index` of a null StorageOpt fails and SizeRw prints as a
 # float.
 _WRITABLE_LAYERS_COMMAND = (
-    "/usr/bin/docker ps -aq | xargs -r /usr/bin/docker inspect --size "
+    # not `docker ps | xargs`: a failed listing would read as a node without containers
+    'ids=$(/usr/bin/docker ps -aq) && echo "$ids" | xargs -r /usr/bin/docker inspect --size '
     "--format '{{.Name}} {{.ID}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}} "
     "{{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
     "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}'"
@@ -1665,14 +1666,15 @@ def _writable_layers_command() -> str:
     return f"/usr/bin/docker update --restart=no {ids} >/dev/null 2>&1; {_WRITABLE_LAYERS_COMMAND}"
 
 
-def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int:
+def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str, *, full_caps: bool = False) -> int:
     """What the node's other containers may still write: each one's layer cap less what it wrote, plus, for a Sysbox
     pod, its whole sparse inner-Docker volume (sized as its layer cap, the other half of its storage allowance; counted
     in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. The pod's own
     container and its parked ones (PARKED_SUFFIXES) are skipped: the pod's reserve holds that allowance. So is a
     filler a customer create killed whose every process was exiting (fillers_exiting_after_kill), once this listing
     shows it stopped with no restart policy (_writable_layers_command turned it off): it can write nothing more while
-    dockerd finishes its removal. Running again, or with a policy left, it counts like any neighbour. Raises
+    dockerd finishes its removal. Running again, or with a policy left, it counts like any neighbour. `full_caps` counts
+    each layer cap in full: what a neighbour wrote it can delete, and write again, after this listing. Raises
     ValueError on a line it cannot read and on a rental container with no layer cap (its writes are unbounded)."""
     own = {container_name, *(container_name + suffix for suffix in PARKED_SUFFIXES)}
     total = 0
@@ -1692,7 +1694,8 @@ def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int
         cap_bytes = _parse_volume_size_to_bytes(cap)
         if cap_bytes is None:
             raise ValueError(f"unreadable storage size {cap!r} on {name}")
-        total += max(cap_bytes - int(written or 0), 0) + (cap_bytes if any(inner_docker) else 0)
+        unwritten = cap_bytes if full_caps else max(cap_bytes - int(written or 0), 0)
+        total += unwritten + (cap_bytes if any(inner_docker) else 0)
     return total
 
 
@@ -8937,14 +8940,15 @@ class DockerService:
         self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest, default_extra: dict
     ) -> tuple[VolumeFileMount, ...]:
         """The weights files of the model a customer rental starts, one mount each, when this node holds them; nothing,
-        and the pod downloads, otherwise. No folder is mounted: the volume is the idle job's whole ~/.cache.
+        and the pod downloads, otherwise. No folder is mounted: the volume is the idle job's whole ~/.cache. Only for a pod
+        that has the whole node: the mounts keep the volume there, and a neighbour's disk would have to fit beside it too.
 
         Two helper containers without network look first, so what fails there never fails the rental. The first follows
         the model's own snapshots to the files: a file lies in the model's blobs, in the store huggingface_hub 1.32 and
         newer shares between models, or in the snapshot itself. The second makes the pod's own mounts in the pod's
         runtime and reads them: a dockerd older than 26 ignores the file and would mount the whole volume."""
         cached = payload.cached_model
-        if cached is None or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+        if cached is None or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL or not payload.whole_host:
             return ()
 
         async def look(options: str, script: str) -> list[str]:
@@ -9022,9 +9026,9 @@ class DockerService:
         default_extra: dict,
     ) -> int | None:
         """The container disk of a pod that mounts a model's files, None when the pod must do without them. No sweep can
-        remove a cache whose files a pod mounts, while the listing counts it as free: so all the pod may write, and all
-        its neighbours still may, has to fit on the disk that is free beside it. The container disk gives way, by half at
-        most: the pod downloads no model into it."""
+        remove a cache whose files a pod mounts, while the listing counts it as free: so all the pod may write has to fit
+        on the disk that is free beside it, and the whole disk of any container still there. The container disk gives
+        way, by half at most: the pod downloads no model into it."""
         if not storage_limit_gb:
             return None  # no quota on this node: what the pod writes has no bound
         try:
@@ -9041,12 +9045,13 @@ class DockerService:
             parked, others = [], []
             for line in str(listing.stdout or "").splitlines():
                 (parked if parked_id and line.split(" ")[1:2] == [parked_id] else others).append(line)
-            neighbours = _neighbours_unwritten_bytes("\n".join(others), container_name)
+            neighbours = _neighbours_unwritten_bytes("\n".join(others), container_name, full_caps=True)
             room = (
                 await self._get_fs_available_bytes(ssh_client, docker_root_dir)
                 + sum(int(line.split(" ")[5] or 0) for line in parked)
                 - max(volume_size - volume_held, 0)
-                - max(flatten_copy or 0, neighbours)  # the flatten's budget counts the neighbours too
+                - (flatten_copy or 0)
+                - neighbours
                 - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
             )
         except asyncio.CancelledError:

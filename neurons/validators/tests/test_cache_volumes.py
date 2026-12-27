@@ -1,5 +1,6 @@
 import asyncio
 import re
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -13,6 +14,7 @@ from payload_models.payloads import (
     ExternalVolumeInfo,
     WorkloadKind,
 )
+from services import docker_service as docker_service_module
 from services.const import DPHN_CACHE_FREE_MARGIN_GB, DPHN_CACHE_LISTING_FLOOR_GB
 from services.container_cleanup import (
     FILLER_IMAGE_REPOSITORIES,
@@ -1200,6 +1202,7 @@ _LINK = f"../../blobs/{'a' * 64}"
 def _model_rental(volume=_WEIGHTS, repo="Org/Model-1", **fields) -> ContainerCreateRequest:
     rental = _rental(1000, 500)
     rental.disk_share = 1.0
+    rental.whole_host = True
     rental.cached_model = CachedModel(volume=volume, repo=repo)
     return rental.model_copy(update=fields)
 
@@ -1285,12 +1288,14 @@ async def test_without_exactly_the_models_files_the_pod_starts_as_before(docker_
     "fields",
     [
         {"cached_model": None},
+        {"whole_host": False},  # neighbours: their disk would have to fit beside the pinned volume too
+        {"whole_host": None},  # a backend that does not say
         {"workload_kind": WorkloadKind.FILLER},
         {"cached_model": CachedModel(volume="volume_other_pod", repo="Org/Model-1")},
         {"cached_model": CachedModel(volume=_WEIGHTS, repo="Org/Model;id")},
     ],
 )
-async def test_a_name_that_is_not_a_weights_cache_or_a_repository_never_reaches_the_host(docker_service, fields):
+async def test_a_rental_that_gets_no_model_files_never_reaches_the_host(docker_service, fields):
     host = ModelHost([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"])
     assert await docker_service.find_cached_model(host, _model_rental(**fields), {}) == ()
     assert host.commands == []
@@ -1337,7 +1342,8 @@ _EXECUTOR = "/executor e1 true always  0 "
         (7509, 0, (), None, 3000, None),  # less than half of it is left
         (2510, 6000, (), None, 3000, 2500),  # a preallocated volume has its disk already
         (8510, 0, (), 200, 3000, 2300),  # the one-layer copy of a many-layer image
-        (8510, 0, (f"/pod_other c2 true no 300g {100 * 1024**3} ",), None, 3000, 2300),  # a neighbour's unwritten disk
+        # a container still there counts whole: what it wrote it can delete and write again
+        (8510, 0, (f"/pod_other c2 true no 300g {100 * 1024**3} ",), None, 3000, 2200),
         (8510, 0, ("/pod_other c2 true no  0 ",), None, 3000, None),  # a neighbour without a limit
         (8510, 0, (f"/pod_x__prev c1 false no 3000g {400 * 1024**3} ",), None, 3000, 2900),  # an edit's parked container
         (9010, 0, (), None, None, None),  # no quota on the node: the pod's own writes have no bound
@@ -1357,6 +1363,12 @@ async def test_a_pod_with_the_models_files_can_fill_its_disk_beside_the_cache(
     )
 
     assert limit == limit_gb
+
+
+def test_a_failed_container_listing_never_reads_as_a_node_without_containers():
+    command = docker_service_module._WRITABLE_LAYERS_COMMAND.replace("/usr/bin/docker", "false")
+
+    assert subprocess.run(["sh", "-c", command]).returncode != 0
 
 
 @pytest.mark.asyncio
