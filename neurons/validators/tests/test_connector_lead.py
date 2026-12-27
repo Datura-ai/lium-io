@@ -58,6 +58,38 @@ async def test_a_new_connector_waits_until_the_old_one_stops_leading(tmp_path, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("successor_still_leads", [True, False])
+async def test_a_stall_after_acquire_cannot_overwrite_the_last_leader(
+    tmp_path, monkeypatch, successor_still_leads
+) -> None:
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    client = _client(FakeServer())
+    real_acquire = aioredis.lock.Lock.acquire
+    tokens = []
+
+    async def stall_once(lock):
+        if tokens:
+            assert await lock.redis.get(compute_client.CONNECTOR_LAST_LEAD_KEY) == b"successor"
+            await lock.redis.delete(lock.name)  # the successor has gone, so the retry can lead
+        await real_acquire(lock)
+        tokens.append(lock.local.token)
+        if len(tokens) == 1:
+            # The lease lapsed and another connector led before the first acquire returned.
+            await lock.redis.set(lock.name, "successor")
+            await lock.redis.set(compute_client.CONNECTOR_LAST_LEAD_KEY, "successor")
+            if not successor_still_leads:
+                await lock.redis.delete(lock.name)
+        return True
+
+    monkeypatch.setattr(aioredis.lock.Lock, "acquire", stall_once)
+    await asyncio.wait_for(client.take_connector_lead(), 3)
+    client._lead_task.cancel()
+
+    assert len(tokens) == 2
+    assert await client._lead_lock.redis.get(compute_client.CONNECTOR_LAST_LEAD_KEY) == tokens[1]
+
+
+@pytest.mark.asyncio
 async def test_a_redis_error_while_taking_the_lead_unreadies_the_pod_and_retries(
     tmp_path, monkeypatch
 ) -> None:
@@ -72,13 +104,13 @@ async def test_a_redis_error_while_taking_the_lead_unreadies_the_pod_and_retries
 
     monkeypatch.setattr(compute_client, "mark_connector_unready", unready)
     attempts = []
+    real_acquire = aioredis.lock.Lock.acquire
 
     async def acquire(self, *args, **kwargs):
-        self.local.token = "this-connector"
         attempts.append(ready.exists())
         if len(attempts) == 1:
             raise redis.exceptions.ConnectionError("failover")
-        return True
+        return await real_acquire(self, *args, **kwargs)
 
     monkeypatch.setattr(aioredis.lock.Lock, "acquire", acquire)
     client = _client(FakeServer())

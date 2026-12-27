@@ -113,6 +113,7 @@ from services.redis_service import (
     RENTAL_SUCCEED_MACHINE_SET,
     MACHINE_SPEC_CHANNEL,
     POD_STATES_CHANNEL,
+    RECORD_CONNECTOR_LEAD,
     RESET_VERIFIED_JOB_CHANNEL,
     RETAKE_CONNECTOR_LEAD,
     STREAMING_LOG_CHANNEL,
@@ -2006,9 +2007,11 @@ class ComputeClient:
             logger.info(_m("Waiting to lead the backend connection", extra=extra))
             try:
                 await lock.acquire()
-                # before anything runs under the lead: a connector that led earlier must not take it back unnoticed
-                await lock.redis.set(CONNECTOR_LAST_LEAD_KEY, lock.local.token)
-                break
+                # A stall since acquire must not erase a successor's token and let us retake without a sweep.
+                if await lock.redis.eval(
+                    RECORD_CONNECTOR_LEAD, 2, lock.name, CONNECTOR_LAST_LEAD_KEY, lock.local.token
+                ):
+                    break
             except redis.exceptions.RedisError as exc:
                 mark_connector_unready()
                 logger.warning(_m("Could not take the connector lead", extra={**extra, "error": str(exc)}))

@@ -500,6 +500,16 @@ return held
 """
 
 
+# KEYS: the connector lead, who led last; ARGV: the lead token. A delayed acquire may outlive its lease.
+RECORD_CONNECTOR_LEAD = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+redis.call('SET', KEYS[2], ARGV[1])
+return 1
+"""
+
+
 # KEYS: the connector lead, who led last; ARGV: the lead token, the lease in ms. Takes the vacant lead again only when no
 # other connector led since: that one's claims and records need the full startup sweep
 RETAKE_CONNECTOR_LEAD = """
