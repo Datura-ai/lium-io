@@ -120,7 +120,7 @@ def _executor_without_host_key(executor_id: str) -> ExecutorSSHInfo:
 def ssh_client_answering_through_run(run: AsyncMock) -> Mock:
     # a bounded command opens its channel with create_process; asyncssh's run() bundles open and wait
     async def create_process(command: str):
-        return Mock(wait=lambda: run(command), wait_closed=AsyncMock())
+        return Mock(wait=lambda check=False, timeout=None: run(command), wait_closed=AsyncMock())
 
     return Mock(run=run, create_process=create_process)
 
@@ -2627,7 +2627,7 @@ def _patch_create_container_happy_path(docker_service, monkeypatch):
 
     # the edit swap's bounded commands open with create_process; answer them through run, as a test sets it
     async def create_process(command: str):
-        return Mock(wait=lambda: ssh_client.run(command), wait_closed=AsyncMock())
+        return Mock(wait=lambda check=False, timeout=None: ssh_client.run(command), wait_closed=AsyncMock())
 
     ssh_client.create_process = create_process
     monkeypatch.setattr(
@@ -9101,6 +9101,7 @@ async def test_create_container_fresh_sizing_uses_effective_values(
 
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(side_effect=ssh_run)
+    ssh_client.create_process = ssh_client_answering_through_run(ssh_client.run).create_process
     monkeypatch.setattr(
         "services.docker_service.asyncssh.connect",
         Mock(return_value=DummySSHConnectionManager(ssh_client)),

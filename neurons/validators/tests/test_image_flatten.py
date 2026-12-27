@@ -25,6 +25,7 @@ from services.image_flatten import (
     image_flatten_changes,
     image_volume_paths,
 )
+from ssh_channel_double import create_process_answering_through
 
 _IMAGE_ID = "sha256:" + "ab" * 32
 _TAG = f"lium-flattened:{'ab' * 32}"
@@ -60,6 +61,10 @@ def test_changes_restore_the_run_config_and_escape_dockerfile_quoting():
 def test_changes_refuse_an_env_value_with_a_line_break():
     with pytest.raises(ValueError):
         image_flatten_changes({"Env": ["A=1\n2"]})
+
+
+def _wait_ssh(run):
+    return Mock(create_process=create_process_answering_through(run))
 
 
 def _ssh(
@@ -741,7 +746,7 @@ async def test_a_replacement_sizes_on_disk_measured_under_the_flatten_lock(tmp_p
         )
         return Mock(exit_status=done.returncode, stdout=done.stdout)
 
-    free = await image_flatten.wait_for_node_flatten(Mock(run=run))
+    free = await image_flatten.wait_for_node_flatten(_wait_ssh(run))
     assert free + int(used.read_text()) * gib <= 120 * gib
     assert free == (120 if copy == "none" else 90) * gib
     assert (tmp_path / "sized").exists()
@@ -757,13 +762,13 @@ def test_no_flatten_lock_or_mark_lives_on_tmp():
 
 @pytest.mark.asyncio
 async def test_a_node_without_flock_runs_no_flatten_and_gives_no_locked_measure():
-    ssh = Mock(run=AsyncMock(return_value=Mock(exit_status=0, stdout="")))
+    ssh = _wait_ssh(AsyncMock(return_value=Mock(exit_status=0, stdout="")))
     assert await image_flatten.wait_for_node_flatten(ssh) is None
 
 
 @pytest.mark.asyncio
 async def test_a_failed_wait_for_a_running_flatten_stops_the_create():
-    ssh = Mock(run=AsyncMock(return_value=Mock(exit_status=1)))
+    ssh = _wait_ssh(AsyncMock(return_value=Mock(exit_status=1)))
     with pytest.raises(RuntimeError, match="image copy") as raised:
         await image_flatten.wait_for_node_flatten(ssh)
     assert not isinstance(raised.value, image_flatten.FlattenMeasureFailed)
@@ -796,10 +801,10 @@ async def test_only_a_lock_held_past_the_wait_reads_as_the_node_busy(tmp_path):
     assert flock_crashed == 1 and b"flock failed: exit 139" in crashed.stderr
 
     with pytest.raises(image_flatten.FlattenLockTimedOut):
-        await image_flatten.wait_for_node_flatten(Mock(run=AsyncMock(return_value=Mock(exit_status=timed_out))))
+        await image_flatten.wait_for_node_flatten(_wait_ssh(AsyncMock(return_value=Mock(exit_status=timed_out))))
     for crashed in (1, flock_crashed):
         with pytest.raises(RuntimeError) as raised:
-            await image_flatten.wait_for_node_flatten(Mock(run=AsyncMock(return_value=Mock(exit_status=crashed))))
+            await image_flatten.wait_for_node_flatten(_wait_ssh(AsyncMock(return_value=Mock(exit_status=crashed))))
         assert not isinstance(raised.value, image_flatten.FlattenLockTimedOut)
 
 
@@ -814,7 +819,7 @@ async def test_a_failed_flock_never_reads_as_a_measure_under_the_held_lock(tmp_p
 
     assert done.returncode == 1 and f"flock failed: exit {status}".encode() in done.stderr
     with pytest.raises(RuntimeError) as raised:
-        await image_flatten.wait_for_node_flatten(Mock(run=AsyncMock(return_value=Mock(exit_status=done.returncode))))
+        await image_flatten.wait_for_node_flatten(_wait_ssh(AsyncMock(return_value=Mock(exit_status=done.returncode))))
     assert not isinstance(raised.value, (image_flatten.FlattenMeasureFailed, image_flatten.FlattenLockTimedOut))
 
 
@@ -835,7 +840,7 @@ async def test_only_a_failed_measure_under_the_held_lock_and_mark_may_fall_back(
         return Mock(exit_status=done.returncode, stdout=done.stdout.decode())
 
     with pytest.raises(RuntimeError) as raised:
-        await image_flatten.wait_for_node_flatten(Mock(run=run))
+        await image_flatten.wait_for_node_flatten(_wait_ssh(run))
     assert isinstance(raised.value, image_flatten.FlattenMeasureFailed) == (broken == "measure")
 
 

@@ -10,6 +10,7 @@ keeps only the root filesystem, so the image config is put back with `--change`;
 shell-form health check instead) and ONBUILD (build-time only) are not carried over.
 """
 
+import asyncio
 import json
 import math
 import re
@@ -310,7 +311,10 @@ async def wait_for_node_flatten(ssh_client: asyncssh.SSHClientConnection) -> int
     None on a node without flock, which runs no flatten. Raises FlattenMeasureFailed when only the
     measure failed (lock held, mark written); any other error when the lock or the mark was not taken,
     which must stop the create: no other sizing is safe then."""
-    result = await ssh_client.run(flatten_wait_command(), check=False, timeout=FLATTEN_TIMEOUT_SECONDS + 420)
+    # run(timeout=) counts only from the open channel; an open that is never answered would hold the node's sizing lock
+    async with asyncio.timeout(_DOCKER_READ_TIMEOUT_SECONDS):
+        process = await ssh_client.create_process(flatten_wait_command())
+    result = await process.wait(check=False, timeout=FLATTEN_TIMEOUT_SECONDS + 420)
     if result.exit_status == FLATTEN_MEASURE_FAILED_EXIT:
         raise FlattenMeasureFailed("measuring the disk under the node flatten lock failed")
     if result.exit_status == FLATTEN_LOCK_TIMEOUT_EXIT:
