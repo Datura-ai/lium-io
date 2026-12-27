@@ -92,9 +92,14 @@ def main(assets_dir, arch, image):
                   "-o", "UserKnownHostsFile=/dev/null", "root@localhost", input=b"ls /opt/lium/ssh\n")
         assert b"sshd-session" in sftp.stdout, sftp.stdout
         # the renter's environment, written the validator's way after the bootstrap, reaches an SSH session
-        in_pod("sh", "-c", static_sshd.ENVIRONMENT_SCRIPT, input=b"LIUM_SMOKE_ENV=from-rent\n")
+        in_pod("env", "PATH=/opt/conda/bin:/usr/sbin:/usr/bin:/sbin:/bin", "sh", "-c", static_sshd.ENVIRONMENT_SCRIPT,
+               input=b"LIUM_SMOKE_ENV=from-rent\n")
         env = sh(*ssh_args(key, port, "-i", key, "-o", "IdentitiesOnly=yes"), "echo $LIUM_SMOKE_ENV")
         assert env.stdout.strip() == b"from-rent", env.stdout
+        # and so does the image's PATH (pytorch/pytorch: python in /opt/conda/bin), also in a login shell
+        for command in ("echo $PATH", "sh -lc 'echo $PATH'"):
+            path = sh(*ssh_args(key, port, "-i", key, "-o", "IdentitiesOnly=yes"), command).stdout
+            assert path.startswith(b"/opt/conda/bin:"), (command, path)
 
         # a CRITICAL pin reaching a running pod: an older stamp, the copy over the running binaries, the reload
         in_pod("sh", "-c", f"echo old > {static_sshd.IN_CONTAINER_DIR}/SHA256SUMS")

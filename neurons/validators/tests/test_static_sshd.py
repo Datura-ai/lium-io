@@ -159,15 +159,18 @@ def test_environment_reaches_the_static_sshd_without_pam(tmp_path, static):
     if static:
         (stamp_dir / "SHA256SUMS").write_text("sums\n")
     script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
-              .replace("/etc/environment", str(etc / "environment")).replace("/root/.ssh", str(root_ssh)))
+              .replace("/etc/", f"{etc}/").replace("/root/.ssh", str(root_ssh)))
+    path = "/opt/conda/bin:/usr/bin:/bin"  # the image's own, as docker exec hands it over
 
-    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30)
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": path})
 
     assert result.returncode == 0, result.stderr
-    assert (etc / "environment").read_text() == "HF_TOKEN=x\n"
+    assert (etc / "profile.d" / "lium-path.sh").read_text() == f"export PATH='{path}'\n"
+    assert (etc / "environment").read_text() == f"PATH={path}\nHF_TOKEN=x\n"
     assert (root_ssh / "environment").exists() is static
     if static:
-        assert (root_ssh / "environment").read_text() == "HF_TOKEN=x\n"
+        assert (root_ssh / "environment").read_text() == f"PATH={path}\nHF_TOKEN=x\n"
 
 
 # --- create: an image without sshd gets the build
