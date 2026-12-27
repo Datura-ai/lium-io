@@ -13783,6 +13783,56 @@ async def test_a_renters_container_that_exits_after_the_key_step_still_sends_its
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing_step", ["jupyter_setup", "set_environment"])
+@pytest.mark.parametrize(
+    ("state", "sent"),
+    [
+        pytest.param({"status": "restarting", "restarting": True, "exit_code": 1, "restart_count": 2}, True, id="crash-loop"),
+        pytest.param({"status": "running", "exit_code": 1, "restart_count": 2}, True, id="crash-loop-between-restarts"),
+        pytest.param({"status": "exited", "running": False, "exit_code": 1}, True, id="exited"),
+        pytest.param({"status": "exited", "running": False, "exit_code": 137}, False, id="killed"),
+        pytest.param({"status": "running"}, False, id="still-running"),
+    ],
+)
+async def test_a_step_that_fails_with_a_plain_error_sends_the_output_only_when_the_image_exited(
+    docker_service, monkeypatch, failing_step, state, sent
+) -> None:
+    """DAH-8874: the error of these steps does not say that the container exited; its State does."""
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,))
+    client = docker_service.rental_docker_client_factory.client
+    client.inspect_container_state = AsyncMock(return_value=_state(**state))
+    client.container_log_tail = AsyncMock(return_value="KeyError: 'renter output'\n")
+    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        docker_service,
+        "generate_portMappings",
+        AsyncMock(return_value=([(22, 20010, 20010), (8888, 20020, 20020)], (8888, 20020))),
+    )
+    failing = {
+        "jupyter_setup": ("run_jupyter", AsyncMock(side_effect=RuntimeError("docker exec failed"))),
+        "set_environment": ("add_environment_variables_with_rental_docker", AsyncMock(return_value="exec refused")),
+    }
+    monkeypatch.setattr(docker_service, *failing[failing_step])
+    payload = _filler_create_payload()
+    payload.workload_kind = WorkloadKind.CUSTOMER_RENTAL
+    payload.enable_jupyter = failing_step == "jupyter_setup"
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_filler_executor_info(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert failing[failing_step][1].await_count == 1
+    assert result.container_output == ("KeyError: 'renter output'" if sent else None)
+    assert client.container_log_tail.await_count == (1 if sent else 0)
+    assert "renter output" not in result.detail
+
+
+@pytest.mark.asyncio
 async def test_a_restarting_filler_whose_first_log_read_is_empty_is_read_again_before_cleanup(
     docker_service, monkeypatch
 ) -> None:
@@ -13974,7 +14024,7 @@ async def test_a_failed_mount_in_the_volume_setup_exec_fails_the_encryption(
 
     assert result.failure_step == "encrypted_volume_setup"
     assert result.volume_encryption_status == VolumeEncryptionStatus.FAILED
-    inspect.assert_not_awaited()
+    inspect.assert_awaited_once()  # whether the image exited, for its output (DAH-8874); the setup's answer needs no State
 
 
 # prod 3 Nov: a renter image exiting at start ("workspace mount required") failed the setup exec itself

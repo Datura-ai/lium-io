@@ -2149,29 +2149,51 @@ async def _attach_exit_log_tail(
 EXIT_LOG_TAIL_REREAD_DELAYS_S = (1, 2, 2)
 
 
-async def _reread_empty_exit_log_tail(
-    explained_failure: Exception,
+async def _image_exited(
+    failure: BaseException, docker_client: RentalDockerSdkClient, *, container_name: str
+) -> bool:
+    """True when the container's own command has ended since `docker run`; a kill or a removal is not that."""
+    if isinstance(failure, ContainerGoneBeforeExec):
+        state = failure.state
+    else:
+        # a crash loop, a failed Jupyter setup or a silent sshd raises a plain error: only the container knows
+        try:
+            state = await asyncio.wait_for(
+                docker_client.inspect_container_state(container_name=container_name), CONTAINER_LOG_TAIL_TIMEOUT_S
+            )
+        except Exception:  # noqa: BLE001 — the failure itself is the one to report
+            return False
+    return state is not None and state.exited_since_start and container_gone_cause(state) == "exited"
+
+
+async def _exit_log_tail(
+    failure: BaseException,
     docker_client: RentalDockerSdkClient,
     *,
     container_name: str,
     environment: dict[str, str] | None,
     log_extra: dict,
-) -> None:
-    # an image can also exit after the key step: the later execs and the last State read raise ContainerGoneBeforeExec
-    image_exited = isinstance(explained_failure, ImageExitedDuringKeyInjection) or (
-        isinstance(explained_failure, ContainerGoneBeforeExec)
-        and container_gone_cause(explained_failure.state) == "exited"
-    )
-    if not image_exited or explained_failure.log_tail:
-        return
+) -> str | None:
+    """The last output of a container whose own command ended, whichever step noticed it. Read before cleanup."""
+    failure = _last_attempt_exception(failure)
+    if isinstance(failure, ImageExitedDuringKeyInjection):
+        log_tail = failure.log_tail
+    elif await _image_exited(failure, docker_client, container_name=container_name):
+        log_tail = ""
+    else:
+        return None
     for delay_s in EXIT_LOG_TAIL_REREAD_DELAYS_S:
+        if log_tail:
+            break
         await asyncio.sleep(delay_s)
-        explained_failure.log_tail = await _container_log_tail(
+        # a daemon that does not answer holds a worker thread for every read: one more after a failed one, no third
+        last_read = log_tail is None
+        log_tail = await _container_log_tail(
             docker_client, container_name=container_name, environment=environment, log_extra=log_extra
         )
-        # a daemon that does not answer now holds a worker thread for every further read
-        if explained_failure.log_tail != "":
-            return
+        if last_read or log_tail is None:
+            break
+    return log_tail
 
 
 async def _explain_add_public_keys_failure(
@@ -12844,6 +12866,7 @@ class DockerService:
 
         log_tag = "container_creation"
         current_step = "start"
+        exit_log_tail: str | None = None  # the last output of a container whose own command ended (DAH-5037, DAH-8874)
         _exiting_fillers_of_create.set({})
         # DAH-2703: the container reached the host and then disappeared from it — the host-reaper
         # signature. `container_created` keeps it honest: before `docker run` succeeds there is
@@ -15086,7 +15109,7 @@ class DockerService:
                 except Exception as post_run_exc:
                     if vulkan_icd is not None:
                         await vulkan_icd  # best effort, never raises: let its exec end before cleanup removes the pod
-                    await _reread_empty_exit_log_tail(
+                    exit_log_tail = await _exit_log_tail(
                         post_run_exc,
                         docker_client,
                         container_name=container_id or container_name,
@@ -15275,11 +15298,6 @@ class DockerService:
             error_class = rental_docker_error_class(e) or port_collision_error_class(e)
             # DAH-5037: its own field, never in `error`, which the backend's GPU-fault check reads
             last_exc = _last_attempt_exception(e)
-            log_tail = (
-                last_exc.log_tail
-                if isinstance(last_exc, (ImageExitedDuringKeyInjection, ContainerGoneBeforeExec))
-                else ""
-            )
             is_filler = payload.workload_kind == WorkloadKind.FILLER
             log_text = _m(
                 "Failed create_container",
@@ -15289,7 +15307,7 @@ class DockerService:
                     "error": "; ".join(_exception_texts(e)),
                     "failure_step": current_step,
                     **({"error_class": error_class} if error_class else {}),
-                    **({"container_logs_tail": log_tail} if log_tail and is_filler else {}),
+                    **({"container_logs_tail": exit_log_tail} if exit_log_tail and is_filler else {}),
                     # the registry's one-word answer as its own key, so the backend reads it without parsing `error`
                     **(
                         {"registry_diagnosis": last_exc.diagnosis}
@@ -15430,7 +15448,7 @@ class DockerService:
                 ),
                 # Renter-safe on its own: the output of the renter's Dockerfile, no executor host data.
                 build_log_tail=e.log_tail if isinstance(e, CustomBuildFailed) else None,
-                container_output=None if is_filler else log_tail or None,
+                container_output=None if is_filler else exit_log_tail or None,
                 # The Docker daemon's reason for a volume failure; the dead-transport hint alone for
                 # any other step it surfaces at (docker_run on a template switch); else None.
                 step_detail=failure_step_detail(e, current_step),
