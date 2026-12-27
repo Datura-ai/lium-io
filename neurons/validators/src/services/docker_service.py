@@ -15026,6 +15026,17 @@ class DockerService:
                     # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
                     current_step = "ssh_bootstrap"
+                    install_host_key = partial(
+                        self.install_pod_ssh_host_key,
+                        ssh_client,
+                        docker_client=docker_client,
+                        container_name=container_name,
+                        pod_id=payload.pod_id,
+                        log_extra=default_extra,
+                    )
+                    if not image_manages_services and payload.workload_kind != WorkloadKind.FILLER:
+                        # before our sshd starts: a renter who connects early must not see a key that changes a moment later
+                        await install_host_key()
                     if gets_no_key_and_no_sshd_of_ours:
                         pass
                     elif image_manages_services:
@@ -15067,13 +15078,8 @@ class DockerService:
                     ):
                         soft_failed_step = current_step
                     if soft_failed_step is None and not gets_no_key_and_no_sshd_of_ours:
-                        await self.install_pod_ssh_host_key(
-                            ssh_client,
-                            docker_client=docker_client,
-                            container_name=container_name,
-                            pod_id=payload.pod_id,
-                            log_extra=default_extra,
-                        )
+                        # again: an image that makes its own keys at its start may have replaced it
+                        await install_host_key()
 
                     jupyter_url = None
                     if payload.enable_jupyter and jupyter_port_map:

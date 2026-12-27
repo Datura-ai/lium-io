@@ -663,10 +663,16 @@ def _wrote_authorized_keys(svc) -> bool:
     return any("authorized_keys" in " ".join(spec.argv) for spec in _docker_client(svc).exec_specs)
 
 
-async def _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, **payload_fields) -> None:
+async def _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, **payload_fields) -> list[int]:
+    """How many sshd bootstraps had run at each host key install."""
     _patch_happy(svc, monkeypatch, _ssh_client(inspect_exit=0))
-    monkeypatch.setattr(svc, "install_pod_ssh_host_key", AsyncMock())
+    bootstrap = svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker
+    bootstraps: list[int] = []
+    monkeypatch.setattr(
+        svc, "install_pod_ssh_host_key", AsyncMock(side_effect=lambda *_, **__: bootstraps.append(bootstrap.await_count))
+    )
     assert isinstance(await _run(svc, _payload(**payload_fields)), ContainerCreated)
+    return bootstraps
 
 
 @pytest.mark.asyncio
@@ -696,11 +702,19 @@ async def test_another_filler_keeps_its_keys_and_sshd_bootstrap(svc, monkeypatch
 @pytest.mark.asyncio
 async def test_a_renter_of_the_engy_image_keeps_the_keys_and_sshd_bootstrap(svc, monkeypatch):
     monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
-    await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image=ENGY_IMAGE)
+    bootstraps = await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image=ENGY_IMAGE)
 
     assert _wrote_authorized_keys(svc)
     svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
-    svc.install_pod_ssh_host_key.assert_awaited_once()
+    # before our sshd starts, and once more after it
+    assert bootstraps == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_an_image_that_starts_its_own_sshd_gets_the_host_key_once(svc, monkeypatch):
+    bootstraps = await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, ships_sshd=True)
+
+    assert bootstraps == [0]
 
 
 @pytest.mark.asyncio

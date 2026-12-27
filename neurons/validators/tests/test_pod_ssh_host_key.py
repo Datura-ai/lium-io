@@ -105,6 +105,7 @@ def test_script_installs_the_host_key_with_private_permissions(tmp_path):
     assert _public_of(key.read_text()) == host_key.public_openssh
     assert (tmp_path / "etc-ssh" / "ssh_host_ed25519_key.pub").read_text() == f"{host_key.public_openssh}\n"
     assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    assert (tmp_path / "etc-ssh").stat().st_mode & 0o005 == 0o005  # other users read ssh_config there
     assert not (tmp_path / "run" / "lium-ssh-setup.lock").exists()
 
 

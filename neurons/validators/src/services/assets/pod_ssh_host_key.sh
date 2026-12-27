@@ -55,8 +55,9 @@ release_lock() {
 }
 trap release_lock EXIT
 
-umask 077
+# before the umask: a directory made here must stay readable, or ssh fails for every user but root
 mkdir -p "$HOST_KEY_DIR"
+umask 077
 cat > "$KEY.lium-new"
 if [ ! -s "$KEY.lium-new" ]; then
     rm -f "$KEY.lium-new"

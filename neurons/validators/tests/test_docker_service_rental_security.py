@@ -1764,7 +1764,7 @@ async def test_create_container_installs_the_same_ssh_host_key_each_time_a_pod_i
         )
 
     specs = _pod_host_key_commands(ssh_client)
-    assert len(specs) == 2
+    assert len(specs) == 4  # before and after our sshd starts, in each of the two creates
     public_keys = {spec[-1] for spec in specs}
     assert len(public_keys) == 1
     assert next(iter(public_keys)).startswith("ssh-ed25519 ")
