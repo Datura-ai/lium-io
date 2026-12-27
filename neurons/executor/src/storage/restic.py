@@ -39,7 +39,7 @@ RESTORE_CHECKPOINT_PREFIX = "LIUM_RESTORE_CHECKPOINT_"
 TAR_RECORD_SIZE_BYTES = 20 * 512
 TAR_CHECKPOINT_RECORDS = 1024
 MEBIBYTE = 1024 * 1024
-# Holds the restore's cache too: about 190 bytes per file for folder lists and index, and restic fails when it is full.
+# Holds restic's cache too: about 190 bytes per file for folder lists and index, and restic fails when it is full.
 RESTIC_TMPFS_BYTES = 2048 * MEBIBYTE
 RESTIC_CACHE_DIR = "/tmp/restic-cache"
 # DAH-2002: bound the helper so a backup cannot OOM the rental. Measured restic 0.19.1 peak RSS: 0.41 GiB at
@@ -1069,10 +1069,11 @@ class ResticStorageRunner:
         return f"lium-storage-{str(self._operation.operation_id)[:12]}"
 
     def _restic_command(self, arguments: list[str]) -> list[str]:
-        # A restore reads the folder tree twice, one folder at a time: uncached, each read is its own S3 request.
+        # No --no-cache: a restore reads the folder tree twice and a backup the last one's once, one folder at a time;
+        # uncached, each read is its own S3 request.
         # 64 connections gave intermittent S3 transfer tails; restic's default of 5 is slow far from the storage.
         restore = self._operation.action is StorageAction.RESTORE
-        options = ["-o", f"s3.connections={RESTIC_RESTORE_CONNECTIONS}"] if restore else ["--no-cache"]
+        options = ["-o", f"s3.connections={RESTIC_RESTORE_CONNECTIONS}"] if restore else []
         if restore and self._operation.repository.endpoint != AWS_S3_ENDPOINT:
             # needs read access only; the backend runs one operation at a time on a repository
             options.append("--no-lock")

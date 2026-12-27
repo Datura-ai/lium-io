@@ -937,7 +937,7 @@ def test_encrypted_backup_runs_restic_inside_the_rental_namespaces() -> None:
     # pid, rental-side working directory, the same path checked inside the rental, restic and CA opened beforehand
     assert command[launcher + 1 :] == [
         "4321", "/root/checkpoints", "/root/checkpoints", "/usr/local/bin/restic", CA_BUNDLE,
-        "--no-cache", "backup", "--json", ".",
+        "backup", "--json", ".",  # no --no-cache: uncached, every folder of the last backup is its own S3 request
     ]
     assert not any("/proc/" in argument for argument in command[launcher + 1 :])
     assert not any(argument.startswith("s3.connections=") for argument in command)
