@@ -2352,6 +2352,13 @@ class RedisService:
         )
         return lost
 
+    async def nodes_holding_gpus(self) -> frozenset[tuple[str, str]]:
+        """(miner hotkey, executor id) of every node with a pass mark; a bare executor id holds none."""
+        prefix = gpu_identity_pass_key("")
+        keys = [_decoded(key) async for key in self.redis.scan_iter(match=f"{prefix}*", count=1000)]
+        fields = [key.removeprefix(prefix).rpartition(":") for key in keys]
+        return frozenset((miner_hotkey, executor_id) for miner_hotkey, _, executor_id in fields if miner_hotkey)
+
     async def node_holds_its_gpus(self, miner_hotkey: str, executor_id: str) -> bool:
         return bool(await self.redis.exists(gpu_identity_pass_key(_verified_job_field(miner_hotkey, executor_id))))
 

@@ -24,7 +24,7 @@ import logging
 import os
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Container, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -232,10 +232,9 @@ class ExpressLane:
         self._rechecks_in_flight: dict[str, str] = {}  # executor id -> miner hotkey
         # Recheck-only runs kept between ticks, so a deferral and the lost-session count outlive one tick.
         self._recheck_pending: dict[str, _Pending] = {}
-        # (miner hotkey, executor id) of the last snapshot, central miner only, and since when a node of an earlier one is
-        # missing (monotonic).
-        # shortcut: in memory, so a node removed while the validator restarts keeps its GPUs until its own expiry.
-        self._listed: set[tuple[str, str]] = set()
+        # (miner hotkey, executor id) of the last snapshot, central miner only (None before the first tick), and since
+        # when a node of an earlier one is missing (monotonic).
+        self._listed: set[tuple[str, str]] | None = None
         self._missing_since: dict[tuple[str, str], float] = {}
 
     def directories_in_use(self) -> set[str]:
@@ -314,6 +313,11 @@ class ExpressLane:
         # after a restart each run's upload waits for the first owner read (first_owner_hotkeys_read), in every lane
         return await self._launch(chosen)
 
+    async def _registered_nodes(self) -> Container[str] | None:
+        """Every registered node's id; empty or None without an answer or from an older backend that sends no list."""
+        rented_data = await self.backend_client.get_rented_executors_now()
+        return rented_data.executor_owner_hotkeys if rented_data else None
+
     async def _release_removed_nodes(self, snapshot: dict[str, list[PortalExecutor]]) -> None:
         """A node its provider removed lets its GPUs go. The snapshot also leaves out nodes that are still registered, so
         the backend's list of every registered node decides. Repeated for as long as a hold could last: a check that was
@@ -321,6 +325,12 @@ class ExpressLane:
         the portal lists new nodes only, and each of theirs would cost a backend read an hour after its registration."""
         now = time.monotonic()
         listed = {(hotkey, e.id) for hotkey, executors in snapshot.items() for e in executors}
+        if self._listed is None:  # a node removed before this process started is in no snapshot it reads
+            holding = await self.redis_service.nodes_holding_gpus() - listed
+            registered = await self._registered_nodes() if holding else None
+            if holding and not registered:
+                return  # asked again at the next tick
+            self._listed = {node for node in holding if node[1] not in registered}
         self._missing_since = {
             node: since
             for node, since in {**dict.fromkeys(self._listed - listed, now), **self._missing_since}.items()
@@ -332,9 +342,8 @@ class ExpressLane:
         holding = [node for node in self._missing_since if await self.redis_service.node_holds_its_gpus(*node)]
         if not holding:
             return
-        rented_data = await self.backend_client.get_rented_executors_now()
-        registered = rented_data.executor_owner_hotkeys if rented_data else None
-        if not registered:  # no answer, or an older backend that does not send the list
+        registered = await self._registered_nodes()
+        if not registered:
             return
         for miner_hotkey, executor_id in holding:
             if executor_id not in registered:
