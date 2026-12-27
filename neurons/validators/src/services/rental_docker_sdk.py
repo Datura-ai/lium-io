@@ -333,7 +333,6 @@ class ContainerGoneBeforeExec(RentalDockerOperationError):
         self.container_name = container_name
         self.state = state
         self.kill_detail = kill_detail or message
-        self.log_tail = ""  # DAH-8874: the last output of an image whose own command ended
 
 
 class RentalDockerContainerRestartingError(RentalDockerOperationError):

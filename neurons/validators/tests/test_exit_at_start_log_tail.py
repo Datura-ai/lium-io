@@ -8,8 +8,8 @@ from services import docker_service
 from services.docker_service import (
     ImageExitedDuringKeyInjection,
     _attach_exit_log_tail,
+    _exit_log_tail,
     _explain_add_public_keys_failure,
-    _reread_empty_exit_log_tail,
 )
 from services.rental_docker_sdk import ContainerStateSnapshot, RentalDockerSdkClient
 
@@ -82,15 +82,25 @@ async def test_a_stalled_log_read_ends_early_and_is_tried_only_once_more(monkeyp
     client.container_log_tail = stalled_read
 
     explained = await _explain(client)
-    await asyncio.wait_for(
-        _reread_empty_exit_log_tail(
-            explained, client, container_name="c1", environment=None, log_extra={}
-        ),
-        5,
+    log_tail = await asyncio.wait_for(
+        _exit_log_tail(explained, client, container_name="c1", environment=None, log_extra={}), 5
     )
 
-    assert not explained.log_tail
+    assert not log_tail
     assert reads == 2
+
+
+@pytest.mark.asyncio
+async def test_after_a_failed_log_read_an_empty_one_is_the_last(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(docker_service, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0, 0, 0))
+    client = _client()
+    client.container_log_tail = AsyncMock(side_effect=[RuntimeError("logs 500"), "", "late line"])
+
+    explained = await _explain(client)
+    log_tail = await _exit_log_tail(explained, client, container_name="c1", environment=None, log_extra={})
+
+    assert not log_tail
+    assert client.container_log_tail.await_count == 2
 
 
 @pytest.mark.asyncio
