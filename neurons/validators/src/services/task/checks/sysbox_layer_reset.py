@@ -26,8 +26,9 @@ HOST_COMMAND = (
 INSTALL_COMMAND = HOST_COMMAND.format(option="--install-layer-reset")
 REMOVE_COMMAND = HOST_COMMAND.format(option="--remove-layer-reset")
 RESET_PROGRAM = "/usr/local/sbin/lium-sysbox-layer-reset"
-# "link_stale" when Docker's folder moved after the install: Sysbox then takes every pod for removed at its stop and deletes
-# its inner containerd, k3s and BuildKit data. Else the program's hash; no answer from Docker says nothing about the link
+# "link_stale" when Docker's folder moved after the install: Sysbox then takes every pod for removed at its stop, and a
+# quick restart loses its inner Docker, k3s and BuildKit data. Else the program's hash; no answer from Docker says
+# nothing about the link
 PROGRAM_HASH_COMMAND = (
     "if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c '"
     'root=$(timeout 10 docker info --format "{{.DockerRootDir}}"); '

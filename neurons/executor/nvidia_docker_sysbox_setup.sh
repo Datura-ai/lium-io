@@ -990,7 +990,7 @@ shift_sysbox_layers_back_at_boot() {
     [ -n "$mounts" ] || mounts=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1])).get("data-root") or "")' \
         "$(host_path /etc/docker/daemon.json)" 2>/dev/null)
     # DAH-8784: Sysbox 0.7.2 takes a container for removed once /var/lib/docker/containers/<id> is missing, a fixed path.
-    # With Docker's data elsewhere, each stop then deleted what Sysbox keeps for the pod (its containerd, k3s, BuildKit)
+    # With Docker's data elsewhere, a quick restart then deleted what Sysbox keeps for the pod (its Docker, k3s, BuildKit)
     seen=$(host_path /var/lib/docker/containers)
     if [ -n "$mounts" ] && [ "${mounts%/}" != /var/lib/docker ] && ! [ "$seen" -ef "$mounts/containers" ]; then
         # rmdir takes an empty folder from an earlier data-root; a filled one is the provider's and stays
