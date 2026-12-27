@@ -22,11 +22,10 @@ from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_afte
 
 # The last TAO price a feed answered, so a restarted validator with every feed down still prices with a real figure
 LAST_GOOD_TAO_PRICE_KEY = "validator:last_good_tao_price_usd"
-# The last alpha rate the chain answered, for the same reason
+# A failed alpha rate or miner pool read reuses the last good value this long, then the cycle is not scored
+CHAIN_VALUE_KEEP_SECONDS = 2 * 3600
+# Those values with their read time, so a restarted validator whose first read fails still has them
 LAST_GOOD_ALPHA_RATE_KEY = "validator:last_good_alpha_rate"
-# A failed miner pool read reuses the last good value this long, then the cycle is not scored
-MINER_POOL_KEEP_SECONDS = 2 * 3600
-# That value with its read time, so a restarted validator whose first read fails still has it
 LAST_GOOD_MINER_POOL_KEY = "validator:last_good_miner_pool"
 
 logger = get_logger(__name__)
@@ -81,8 +80,8 @@ class PriceProvider:
 
     The provider fetches TAO price from CoinGecko REST API and queries alpha rate
     from subtensor blockchain. Both values are cached for 15 minutes to minimize
-    external API calls. On fetch failures, the provider falls back to cached values
-    (even if expired), then to the last good values saved in Redis, and never makes a value up.
+    external API calls. On fetch failures, the provider falls back to the last good value, in memory or
+    saved in Redis (the alpha rate and the miner pool for at most 2 hours), and never makes a value up.
     """
 
     providers = [CoinGeckoProvider(), CoinbaseProvider(), CryptoCompareProvider()]
@@ -235,10 +234,10 @@ class PriceProvider:
         Get the current alpha rate (TAO emission rate per block) for the subnet.
 
         Queries from subtensor blockchain with 15-minute caching and saves each rate in Redis. On query failures,
-        falls back to the cached value (even if expired), then to the last good rate saved in Redis.
+        falls back to the last good rate (saved in Redis, so also after a restart) for at most 2 hours.
 
         Returns:
-            Alpha rate (TAO per block), or None when the chain does not answer and no earlier rate is known
+            Alpha rate (TAO per block), or None when the chain does not answer and no rate from the last 2 hours is known
         """
         # Check cache validity
         if self._is_cache_valid(self._alpha_rate_timestamp):
@@ -261,11 +260,7 @@ class PriceProvider:
             logger.info(
                 _m("Successfully queried alpha rate from subtensor", extra={"price": alpha_rate})
             )
-            if redis_service is not None:
-                try:
-                    await redis_service.set(LAST_GOOD_ALPHA_RATE_KEY, repr(float(alpha_rate)))
-                except Exception as e:
-                    logger.warning(_m("Could not save the last good alpha rate", extra={"error": str(e)}))
+            await self._save_chain_value(redis_service, LAST_GOOD_ALPHA_RATE_KEY, alpha_rate, self._alpha_rate_timestamp)
             return alpha_rate
         except Exception as e:
             logger.error(
@@ -279,34 +274,17 @@ class PriceProvider:
                 )
             )
 
-            # Fallback to cached value if it exists (even if expired)
-            if self._cached_alpha_rate is not None:
-                cache_age = time.time() - self._alpha_rate_timestamp if self._alpha_rate_timestamp else None
-                logger.warning(
-                    _m(
-                        "Falling back to expired alpha rate cache",
-                        extra={
-                            "alpha_rate": self._cached_alpha_rate,
-                            "cache_age_seconds": cache_age
-                        }
-                    )
-                )
-                return self._cached_alpha_rate
-
             # A restart empties the in-memory cache: the last good rate saved in Redis survives it
-            if redis_service is not None:
-                try:
-                    saved = await redis_service.get(LAST_GOOD_ALPHA_RATE_KEY)
-                    if saved is not None:
-                        self._cached_alpha_rate = float(saved)
-                        logger.warning(
-                            _m("Falling back to the last good alpha rate saved in Redis", extra={"alpha_rate": float(saved)})
-                        )
-                        return self._cached_alpha_rate
-                except Exception as redis_error:
-                    logger.warning(_m("Could not read the last good alpha rate", extra={"error": str(redis_error)}))
-
-            logger.error(_m("No alpha rate from the chain and none saved: no pay this cycle"))
+            if self._alpha_rate_timestamp is None:
+                self._cached_alpha_rate, self._alpha_rate_timestamp = await self._load_chain_value(
+                    redis_service, LAST_GOOD_ALPHA_RATE_KEY
+                )
+            age = time.time() - self._alpha_rate_timestamp if self._alpha_rate_timestamp else None
+            extra = {"alpha_rate": self._cached_alpha_rate, "cache_age_seconds": age}
+            if age is not None and age < CHAIN_VALUE_KEEP_SECONDS:
+                logger.warning(_m("Alpha rate read failed: keeping the last good value", extra=extra))
+                return self._cached_alpha_rate
+            logger.error(_m("Alpha rate read failed and no good value from the last 2 h: no pay this cycle", extra=extra))
             return None
 
     async def get_miner_pool_ratio(self, redis_service=None) -> Optional[float]:
@@ -321,11 +299,13 @@ class PriceProvider:
         try:
             ratio = await self.subtensor_client.run_chain_read(self.subtensor_client.get_miner_alpha_per_block)
         except Exception as e:
-            if self._miner_pool_timestamp is None and redis_service is not None:
-                await self._load_saved_miner_pool(redis_service)
+            if self._miner_pool_timestamp is None:
+                self._cached_miner_pool_ratio, self._miner_pool_timestamp = await self._load_chain_value(
+                    redis_service, LAST_GOOD_MINER_POOL_KEY
+                )
             age = time.time() - self._miner_pool_timestamp if self._miner_pool_timestamp else None
             extra = {"error": str(e), "error_type": type(e).__name__, "cache_age_seconds": age}
-            if age is not None and age < MINER_POOL_KEEP_SECONDS:
+            if age is not None and age < CHAIN_VALUE_KEEP_SECONDS:
                 logger.warning(_m("Miner pool read failed: keeping the last good value", extra=extra))
                 return self._cached_miner_pool_ratio
             logger.error(_m("Miner pool read failed and no good value from the last 2 h: no pay this cycle", extra=extra))
@@ -333,25 +313,30 @@ class PriceProvider:
         self._cached_miner_pool_ratio = ratio
         self._miner_pool_timestamp = time.time()
         logger.info(_m("Read the miner pool from subnet emission weights", extra={"miner_pool_ratio": ratio}))
-        if redis_service is not None:
-            try:
-                saved = json.dumps({"ratio": ratio, "read_at": self._miner_pool_timestamp})
-                await redis_service.set(LAST_GOOD_MINER_POOL_KEY, saved)
-            except Exception as e:
-                logger.warning(_m("Could not save the last good miner pool", extra={"error": str(e)}))
+        await self._save_chain_value(redis_service, LAST_GOOD_MINER_POOL_KEY, ratio, self._miner_pool_timestamp)
         return ratio
 
-    async def _load_saved_miner_pool(self, redis_service) -> None:
-        try:
-            raw = await redis_service.get(LAST_GOOD_MINER_POOL_KEY)
-            if raw is None:
-                return
-            saved = json.loads(raw)
-            ratio, read_at = float(saved["ratio"]), float(saved["read_at"])
-        except Exception as e:
-            logger.warning(_m("Could not read the last good miner pool", extra={"error": str(e)}))
+    async def _save_chain_value(self, redis_service, key: str, value: float, read_at: float) -> None:
+        if redis_service is None:
             return
-        self._cached_miner_pool_ratio, self._miner_pool_timestamp = ratio, read_at
+        try:
+            await redis_service.set(key, json.dumps({"value": float(value), "read_at": read_at}))
+        except Exception as e:
+            logger.warning(_m("Could not save the last good chain value", extra={"key": key, "error": str(e)}))
+
+    async def _load_chain_value(self, redis_service, key: str) -> tuple[Optional[float], Optional[float]]:
+        """The value saved under this key and the time it was read from the chain, or (None, None)."""
+        if redis_service is None:
+            return None, None
+        try:
+            raw = await redis_service.get(key)
+            if raw is None:
+                return None, None
+            saved = json.loads(raw)
+            return float(saved["value"]), float(saved["read_at"])
+        except Exception as e:
+            logger.warning(_m("Could not read the last good chain value", extra={"key": key, "error": str(e)}))
+            return None, None
 
     async def refresh_cache(self) -> None:
         """

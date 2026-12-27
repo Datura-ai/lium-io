@@ -198,18 +198,26 @@ async def test_a_fetched_price_is_saved_in_redis_as_the_last_good_price(price_pr
 
 
 @pytest.mark.asyncio
-async def test_a_restarted_validator_with_no_chain_uses_the_last_good_alpha_rate_saved_in_redis(price_provider):
+@pytest.mark.parametrize("restarted", [True, False])
+async def test_with_no_chain_the_last_good_alpha_rate_counts_two_hours_from_its_read(
+    price_provider, mock_time, restarted
+):
     redis = _FakeRedis()
     with patch.object(price_provider, "_get_alpha_rate", AsyncMock(return_value=0.012)):
         await price_provider.get_alpha_rate(redis)
-    price_provider.clear_cache()  # what a restart does to the in-memory values
+    if restarted:
+        price_provider.clear_cache()  # what a restart does to the in-memory values
 
     with patch.object(price_provider, "_get_alpha_rate", AsyncMock(side_effect=TimeoutError("handshake"))):
+        # the first call loads the saved rate: loading it must not start a new two hours
+        mock_time(1000000.0 + 7199)
         assert await price_provider.get_alpha_rate(redis) == 0.012
+        mock_time(1000000.0 + 7200)
+        assert await price_provider.get_alpha_rate(redis) is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved", [None, "not a number"])
+@pytest.mark.parametrize("saved", [None, "not json", "0.012"])
 async def test_with_no_chain_and_no_usable_saved_rate_there_is_no_alpha_rate(price_provider, saved):
     redis = _FakeRedis()
     if saved:
