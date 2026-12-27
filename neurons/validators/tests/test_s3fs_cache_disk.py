@@ -82,3 +82,20 @@ def test_a_node_short_of_space_gets_no_disk(tmp_path):
 
     assert result == "s3fs_cache_skipped no_space"
     assert "fallocate" not in calls
+
+
+@pytest.mark.parametrize("docker_hangs", [False, True])
+def test_the_whole_command_ends_in_time(tmp_path, monkeypatch, docker_hangs):
+    monkeypatch.setattr(s3fs_cache_disk, "TIMEOUT_SECONDS", 1)
+    env = _stubs(tmp_path, docker="sleep 30" if docker_hangs else "echo of-$1", nsenter="echo s3fs_cache_ready")
+    command = s3fs_cache_disk.cache_disk_command("s3fs-test").replace("/usr/bin/docker", "docker")
+
+    out = subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, timeout=10).stdout
+
+    calls = (tmp_path / "calls").read_text()
+    if docker_hangs:
+        assert (out, "nsenter" in calls) == ("s3fs_cache_skipped command_failed\n", False)
+    else:
+        assert out == "s3fs_cache_ready\n"
+        assert "docker plugin inspect --format {{.Id}} s3fs-test\n" in calls
+        assert calls.endswith(" sh of-info of-plugin\n")

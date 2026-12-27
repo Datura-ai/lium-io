@@ -795,6 +795,43 @@ async def test_a_hung_s3fs_setup_lets_the_nodes_next_pod_size_its_disk(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hangs_at", ["docker plugin install", "s3fs_cache_ready"])
+async def test_a_hung_s3fs_setup_takes_no_cache_disk_after_the_next_pod_sized_its_own(
+    docker_service, executor_info, keypair, monkeypatch, hangs_at
+):
+    hanging, answered = asyncio.Event(), asyncio.Event()
+
+    class HangingSSHClient(RecordingSSHClient):
+        async def run(self, command, *args, **kwargs):
+            if hangs_at in command:
+                hanging.set()
+                await answered.wait()
+            return await super().run(command, *args, **kwargs)
+
+    ssh_client = HangingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service_module, "S3FS_SETUP_SIZING_LOCK_SECONDS", 0.2)
+    payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
+    lock = docker_service_module.inflight_creates.volume_sizing_lock(docker_service_module.executor_key(payload))
+
+    create = asyncio.create_task(_create_as_the_job_runner(docker_service, payload, executor_info, keypair))
+    async with asyncio.timeout(10):
+        await hanging.wait()
+        if hangs_at == "s3fs_cache_ready":  # the cache is being made: the next pod waits for it
+            await asyncio.sleep(0.5)
+            assert lock.locked()
+            answered.set()
+        async with lock:  # the next pod's turn
+            answered.set()
+            result = await create
+
+    assert getattr(result, "failure_step", None) is None
+    caches = [command for command in ssh_client.commands if "s3fs_cache_ready" in command]
+    assert len(caches) == (1 if hangs_at == "s3fs_cache_ready" else 0)
+    assert any("docker plugin enable" in command for command in ssh_client.commands)
+
+
+@pytest.mark.asyncio
 async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     docker_service,
     executor_info,

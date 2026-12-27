@@ -10561,7 +10561,9 @@ class DockerService:
         volume_info: ExternalVolumeInfo,
         log_tag: str,
         sysbox_subuid_base: int | None,
+        cache_turn: asyncio.Lock | None = None,
     ):
+        """`cache_turn` is held while the cache takes its disk; a caller that holds it gets the Volume without one."""
         # The name arrives from the backend and lands in a plugin alias, a volume
         # name and two shell commands — refuse it before any of that.
         if not _is_safe_docker_volume_name(volume_info.name):
@@ -10611,6 +10613,7 @@ class DockerService:
                 volume_info=volume_info,
                 mount_options=mount_options,
                 log_extra=log_extra,
+                cache_turn=cache_turn or asyncio.Lock(),
             )
         )
 
@@ -10657,6 +10660,7 @@ class DockerService:
         volume_info: ExternalVolumeInfo,
         mount_options: str,
         log_extra: dict,
+        cache_turn: asyncio.Lock,
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
         install_command: str = (
@@ -10680,8 +10684,12 @@ class DockerService:
         ]
         results = [install_result] + [await ssh_client.run(command) for command in commands]
         # between disable and enable: disable drops the instance's mounts, enable takes the ones that are there
-        cache_disk = await ssh_client.run(s3fs_cache_disk.cache_disk_command(plugin_alias))
-        logger.info(_m("s3fs_cache_disk", extra=get_extra_info({**log_extra, "result": (cache_disk.stdout or "").strip()})))
+        cache_result = "s3fs_cache_skipped setup_hung"
+        if not cache_turn.locked():
+            async with cache_turn:
+                cache_disk = await ssh_client.run(s3fs_cache_disk.cache_disk_command(plugin_alias))
+            cache_result = (cache_disk.stdout or "").strip()
+        logger.info(_m("s3fs_cache_disk", extra=get_extra_info({**log_extra, "result": cache_result})))
         results.append(await ssh_client.run(f"/usr/bin/docker plugin enable {plugin_alias}"))
         return results
 
@@ -14324,9 +14332,14 @@ class DockerService:
                 external_volume_name = None
                 # a fresh rental fails before its container exists rather than start without what it asked for
                 if external_volume_info:
+                    cache_turn = asyncio.Lock()
 
                     async def end_sizing_turn_of_a_hung_setup() -> None:
                         await asyncio.sleep(S3FS_SETUP_SIZING_LOCK_SECONDS)
+                        # never given back, so the hung setup takes no cache disk after the next pod sized its own. One
+                        # being made now is waited for: the host ends it within this time
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(cache_turn.acquire(), s3fs_cache_disk.TIMEOUT_SECONDS + 20)
                         await volume_sizing_turn.aclose()
 
                     # also runs through the cleanup below, which asks the same plugin
@@ -14359,6 +14372,7 @@ class DockerService:
                         volume_info=external_volume_info,
                         log_tag=log_tag,
                         sysbox_subuid_base=sysbox_subuid_base,
+                        cache_turn=cache_turn,
                     )
                     if success:
                         # Add profiler for docker volume creation

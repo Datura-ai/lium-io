@@ -48,10 +48,14 @@ echo s3fs_cache_ready
 
 def cache_disk_command(plugin_alias: str) -> str:
     """Prints s3fs_cache_ready or `s3fs_cache_skipped <reason>`. Run it between the instance's disable and enable."""
-    # -i: cryptsetup waits for the host's udev on a semaphore of the host's IPC namespace
-    return (
+    command = (
         "root=$(/usr/bin/docker info --format '{{.DockerRootDir}}') && "
-        f"id=$(/usr/bin/docker plugin inspect --format '{{{{.Id}}}}' {shlex.quote(plugin_alias)}) && "
-        f"timeout -k 10 {TIMEOUT_SECONDS} nsenter -t 1 -m -i -- sh -c {shlex.quote(_HOST_SCRIPT)} sh \"$root\" \"$id\" "
-        "2>/dev/null || echo s3fs_cache_skipped command_failed"
+        "id=$(/usr/bin/docker plugin inspect --format '{{.Id}}' \"$1\") && "
+        # -i: cryptsetup waits for the host's udev on a semaphore of the host's IPC namespace
+        'exec nsenter -t 1 -m -i -- sh -c "$2" sh "$root" "$id"'
+    )
+    # the Docker reads too: one that answers late must not take disk after the node's next pod sized its own
+    return (
+        f"timeout -k 10 {TIMEOUT_SECONDS} sh -c {shlex.quote(command)} sh {shlex.quote(plugin_alias)} "
+        f"{shlex.quote(_HOST_SCRIPT)} 2>/dev/null || echo s3fs_cache_skipped command_failed"
     )
