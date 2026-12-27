@@ -306,7 +306,7 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}
+            _payload(), RentedExecutorsResponse(executors={}), {}
         )
 
     assert order[0] == "report:5Miner:exec-a,exec-b"
@@ -327,7 +327,7 @@ async def test_an_express_recheck_deadline_reaches_the_task(monkeypatch, job_tim
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}, job_timeout=job_timeout
+            _payload(), RentedExecutorsResponse(executors={}), {}, job_timeout=job_timeout
         )
 
     [deadline] = service.deadlines
@@ -355,7 +355,7 @@ async def test_the_report_carries_the_claimed_list_not_what_the_express_lane_hol
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}
+            _payload(), RentedExecutorsResponse(executors={}), {}
         )
 
     assert order[0] == "report:5Miner:exec-a,exec-c"
@@ -380,7 +380,7 @@ async def test_an_express_lane_run_reports_its_one_executor(monkeypatch):
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}, executor_id="exec-b"
+            _payload(), RentedExecutorsResponse(executors={}), {}, executor_id="exec-b"
         )
 
     assert order == ["report:5Miner:exec-b", "create_task:exec-b"]
@@ -502,7 +502,7 @@ async def test_the_validators_key_is_removed_only_after_the_passed_probe_teardow
 
     with patch("services.miner_service.measure_and_attach", AsyncMock()):
         await service.request_job_to_miner(
-            _payload(), MagicMock(), RentedExecutorsResponse(executors={}), {}
+            _payload(), RentedExecutorsResponse(executors={}), {}
         )
 
     assert order[-2:] == ["teardown", "remove_key"]

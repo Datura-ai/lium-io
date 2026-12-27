@@ -466,7 +466,7 @@ async def test_a_node_back_under_a_new_gpu_uuid_is_published_before_the_cycle_en
     }
     mocker.patch.object(miner_service, "_route_job_to_miner", AsyncMock(return_value=job))
 
-    assert await miner_service.request_job_to_miner(Mock(miner_hotkey="hk"), None, None, {}) is job
+    assert await miner_service.request_job_to_miner(Mock(miner_hotkey="hk"), None, {}) is job
 
     published = [call.args[1] for call in miner_service.redis_service.publish.await_args_list]
     assert [(spec["executor_uuid"], spec["batch_total"]) for spec in published] == [(changed, None)]
