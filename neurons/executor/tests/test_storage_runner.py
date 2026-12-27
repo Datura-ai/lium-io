@@ -261,7 +261,7 @@ def test_backup_repository_probe_retries_transient_access_denied(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "snapshots",
         "init",
@@ -296,7 +296,7 @@ def test_backup_repository_probe_retries_closed_connection(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "snapshots",
     ]
@@ -344,7 +344,7 @@ def test_backup_repository_initialization_retries_transient_access_denied(
     monkeypatch.setattr("storage.restic.time.sleep", clock.sleep)
     runner._ensure_repository_for_backup()
 
-    assert [command[2] for command in repository_command_sequence.commands] == [
+    assert [command[1] for command in repository_command_sequence.commands] == [
         "snapshots",
         "init",
         "init",
@@ -937,7 +937,7 @@ def test_encrypted_backup_runs_restic_inside_the_rental_namespaces() -> None:
     # pid, rental-side working directory, the same path checked inside the rental, restic and CA opened beforehand
     assert command[launcher + 1 :] == [
         "4321", "/root/checkpoints", "/root/checkpoints", "/usr/local/bin/restic", CA_BUNDLE,
-        "--no-cache", "backup", "--json", ".",
+        "backup", "--json", ".",  # no --no-cache: uncached, every folder of the last backup is its own S3 request
     ]
     assert not any("/proc/" in argument for argument in command[launcher + 1 :])
     assert not any(argument.startswith("s3.connections=") for argument in command)
