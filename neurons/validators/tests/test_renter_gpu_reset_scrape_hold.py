@@ -34,6 +34,7 @@ from services.executor_rollout import (
 )
 from services.gpu_reset import (
     RECENT_RENTER_GPU_RESET_SECONDS,
+    GpuResetRefused,
     GpuResetReport,
     ResetRunCheck,
     renter_gpu_reset_recent,
@@ -46,6 +47,7 @@ from services.redis_service import (
     KEPT_RESET_ANSWERS_PREFIX,
     LAST_SCORED_RESULT_TTL_SECONDS,
     RESET_VERIFIED_JOB_CHANNEL,
+    command_accepted_ns,
     last_scored_result_key,
 )
 from protocol.vc_protocol.compute_requests import (
@@ -2113,6 +2115,32 @@ async def test_live_reset_holds_only_resolved_targets(command):
     with patch("services.docker_service.reset_pod_gpus", operate):
         await _run_reset(service, command_id=command, gpu_uuids=["GPU-1", "GPU-2"], return_value=connection)
     assert (await service.gpu_reset_recent(RENTAL_OWNER, EXECUTOR)).gpu_uuids == ["GPU-2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rebooted_at, stops", [(1, True), (3, False)])
+async def test_a_reset_taken_before_a_reboot_never_stops_the_replacement(rebooted_at, stops):
+    service = _redis_service()
+    await service.accept_create_dispatch(POD_ID, "reboot", rebooted_at)
+    stopped = []
+
+    async def operate(*args, **kwargs):
+        try:
+            await kwargs["before_stop"](["GPU-1"])
+        except GpuResetRefused as refused:
+            return GpuResetReport(ok=False, error_code=refused.code)
+        stopped.append(True)
+        return GpuResetReport(ok=True, pod_stopped=True, container_restarted=True)
+
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    token = command_accepted_ns.set(2)
+    try:
+        with patch("services.docker_service.reset_pod_gpus", operate):
+            result = await _run_reset(service, return_value=connection)
+    finally:
+        command_accepted_ns.reset(token)
+    assert bool(stopped) is result.ok is stops
+    assert result.error_code == (None if stops else GpuResetErrorCode.OperationInProgress)
 
 
 @pytest.mark.asyncio

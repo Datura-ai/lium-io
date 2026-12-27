@@ -371,6 +371,10 @@ renter_create_id: ContextVar[str] = ContextVar("renter_create_id", default="")
 resumed_create: ContextVar[bool] = ContextVar("resumed_create", default=False)
 
 
+# when the receive loop took the backend command being run, on the clock of accept_create_dispatch
+command_accepted_ns: ContextVar[float] = ContextVar("command_accepted_ns", default=float("inf"))
+
+
 def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
     # names the create EXECUTION holding the lock: a late release by an earlier create of the same pod whose lock
     # lapsed must not free a retry's lock, and a restarted connector releases exactly its cut-off creates' locks
@@ -1914,6 +1918,11 @@ class RedisService:
     async def current_create_dispatch(self, pod_id: str) -> str:
         """The command id of the pod's create the backend sent last; "" when none was recorded."""
         return _current_dispatch(_dispatch_order(await self.get(f"{CREATE_DISPATCH_ORDER_PREFIX}{pod_id}")))
+
+    async def create_accepted_since(self, pod_id: str, accepted_ns: float) -> bool:
+        """Whether the backend sent a create (a reboot, an edit) of the pod after the command taken at accepted_ns."""
+        order = _dispatch_order(await self.get(f"{CREATE_DISPATCH_ORDER_PREFIX}{pod_id}"))
+        return bool(order) and order[-1][1] > accepted_ns
 
     async def _watch_connector_lead(self, pipe, key: str, token: bytes | str) -> None:
         await pipe.watch(key)

@@ -118,6 +118,7 @@ from services.redis_service import (
     RETAKE_CONNECTOR_LEAD,
     STREAMING_LOG_CHANNEL,
     NORMALIZED_SCORE_CHANNEL,
+    command_accepted_ns,
     renter_create_id,
     resumed_create,
 )
@@ -1143,6 +1144,7 @@ class ComputeClient:
                 self.create_accepted_while_report_pending = True
             if job_request.command_id:
                 self._note_accepted_command(job_request.command_id)
+            command_accepted_ns.set(time.time_ns())  # the task below copies it
             task = None
             try:
                 driver = self.miner_driver(job_request)
@@ -2346,9 +2348,7 @@ class ComputeClient:
         handed back. When the state read fails, this process's own acceptances decide: it keeps the lead through the
         drain (one connector leads at a time), so a command it did not accept was accepted nowhere. One it accepted,
         whether still being accepted, running or already answered, is answered only by that run and this copy is
-        dropped; any other is a first delivery and is handed back (the backend never resends a dropped reboot). Not a
-        reset kept until its receipt: an earlier leader may have run it, and the backend sends it again on every
-        connect, so the next leader answers it."""
+        dropped; any other is a first delivery and is handed back (the backend never resends a dropped reboot)."""
         existing = None
         # taken before the read: a run that ends while it is pending has answered too
         running_here = self.accepted_command_ids.get(job_request.command_id, (0, 0.0))[0] > 0
@@ -2356,12 +2356,10 @@ class ComputeClient:
             try:
                 existing = await self.container_service.redis_service.get_backend_command(job_request.command_id)
             except Exception:
-                left = job_request.command_id in self.accepted_command_ids or (
-                    isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
-                )
+                left = job_request.command_id in self.accepted_command_ids
                 logger.exception(_m(
                     "Backend command read failed during the drain; "
-                    + ("left to its own run or the next leader" if left else "not accepted here, handed back"),
+                    + ("left to its own run" if left else "not accepted here, handed back"),
                     extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
                 ))
                 if left:
@@ -2378,16 +2376,19 @@ class ComputeClient:
         the backend's resend runs on the new leader. A create of a new pod goes to the in-flight create record, which
         the new leader's restart sweep asks the backend to send again. A reboot or edit is answered as not started:
         the backend resends only a PENDING create from the sweep's report. A delete is left
-        unanswered: the backend re-sends an unanswered delete without counting it as a retry. A key add is refused with
-        NoSshKeys, the code that settles only that unstarted add, so a later removal is not held. Anything else is
-        answered as not started."""
+        unanswered: the backend re-sends an unanswered delete without counting it as a retry. So is a reset kept until
+        its receipt: the backend sends it again on every connect, and a refusal from here could arrive during the next
+        leader's run of it. A key add is refused with NoSshKeys, the code that settles only that unstarted add, so a later
+        removal is not held. Anything else is answered as not started."""
         logger.info(
             _m(
                 "SIGTERM drain: command left for the new leader",
                 extra=get_extra_info({**self.logging_extra, "request": type(job_request).__name__}),
             )
         )
-        if isinstance(job_request, ContainerDeleteRequest):
+        if isinstance(job_request, ContainerDeleteRequest) or (
+            isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
+        ):
             return
         if isinstance(job_request, ContainerCreateRequest):
             pod_id = job_request.pod_id

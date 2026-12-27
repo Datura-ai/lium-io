@@ -250,6 +250,7 @@ from services.redis_service import (
     STOPPED_BY_RECOVERY_STOPPED,
     STREAMING_LOG_CHANNEL,
     RedisService,
+    command_accepted_ns,
     resumed_create,
     sshd_bootstrap_failed_key,
     sshd_bootstrap_failed_stamp,
@@ -18952,6 +18953,12 @@ class DockerService:
 
         async def before_stop(targets: list[str]) -> None:
             nonlocal recent_targets
+            # a reboot keeps the container name: a reset that waited past it would stop the replacement, and the
+            # backend does not match that container to this reset
+            if await self.redis_service.create_accepted_since(payload.pod_id, command_accepted_ns.get()):
+                raise GpuResetRefused(
+                    GpuResetErrorCode.OperationInProgress, "the pod was rebooted after this reset was requested"
+                )
             recent_targets = list(targets)
             if payload.answer_until_receipt and payload.command_id:
                 await self.redis_service.save_reset_progress(payload.command_id, None, targets)

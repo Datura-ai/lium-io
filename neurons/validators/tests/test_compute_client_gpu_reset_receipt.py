@@ -186,9 +186,10 @@ async def test_a_copy_during_the_drain_is_never_refused_while_the_accepted_reset
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kept", [True, False])
-async def test_a_kept_reset_whose_claim_is_unreadable_during_the_drain_is_left_to_the_next_leader(client, kept):
-    # not accepted by this process: an earlier leader's run may have stopped the pod
-    client.container_service.redis_service.get_backend_command = AsyncMock(side_effect=ConnectionError("redis down"))
+@pytest.mark.parametrize("claim", [{"side_effect": ConnectionError("redis down")}, {"return_value": None}])
+async def test_a_kept_reset_not_accepted_here_is_left_to_the_next_leader_during_the_drain(client, kept, claim):
+    # the backend sends it again to the next leader: a refusal from here could arrive during that run
+    client.container_service.redis_service.get_backend_command = AsyncMock(**claim)
     client.draining = True
 
     await client._handle_during_drain(reset(kept))

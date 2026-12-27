@@ -24,6 +24,7 @@ from payload_models.payloads import (
     ExecutorRentFinishedRequest,
     FailedContainerRequest,
     FailedContainerErrorCodes,
+    ResetPodGpuRequest,
     WorkloadKind,
 )
 from protocol.vc_protocol.compute_requests import Response
@@ -35,6 +36,7 @@ from services.redis_service import (
     PENDING_PODS_PREFIX,
     InflightBackendCreate,
     RedisService,
+    command_accepted_ns,
     create_started_at_key,
     renter_create_id,
     resumed_create,
@@ -1596,6 +1598,32 @@ async def test_a_redelivered_create_keeps_its_first_acceptance_time(
 
     assert await redis_service.current_create_dispatch("pod-1") == "cmd-b"
     assert client.unrecorded_create_acceptances == {}
+
+@pytest.mark.parametrize("reset_first", [True, False])
+@pytest.mark.asyncio
+async def test_a_waiting_reset_sees_only_a_reboot_the_backend_sent_after_it(reset_first) -> None:
+    redis_service = _redis_service()
+    client = _client(redis_service)
+    all_accepted, superseded = asyncio.Event(), []
+
+    async def drive(request):
+        if isinstance(request, ResetPodGpuRequest):
+            await all_accepted.wait()
+            superseded.append(await redis_service.create_accepted_since("pod-1", command_accepted_ns.get()))
+
+    client.miner_driver = drive
+    reset = ResetPodGpuRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c", gpu_uuids=["GPU-1"],
+        request_id="reset", command_id="reset", answer_until_receipt=True,
+    )
+    reboot = _create_request().model_copy(update={"command_id": "reboot"})
+    for message in (reset, reboot) if reset_first else (reboot, reset):
+        await client.handle_message(message.model_dump_json())
+    all_accepted.set()
+    await asyncio.gather(*[client.miner_drivers.get_nowait() for _ in range(2)])
+
+    assert superseded == [reset_first]
+
 
 @pytest.mark.asyncio
 async def test_create_accepted_before_losing_lead_is_reported_for_resume():
