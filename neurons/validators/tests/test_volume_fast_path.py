@@ -652,6 +652,7 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(
     """Review of #2948: a volume still being preallocated is not in the listing and only partly in df."""
     _patch_happy(svc, monkeypatch, _deploy_ssh_client())
     monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
+    monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock(return_value=False))
     first = _create_payload().model_copy(update={"storage_limit_gb": storage_limit_gb})
     sibling = first.model_copy(update={"pod_id": "0b7a1b5e-6f0e-4b43-9d1c-0f6f3f1f9a11"})
     creating, created = asyncio.Event(), asyncio.Event()
@@ -668,13 +669,50 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(
     await asyncio.wait_for(creating.wait(), 10)
     sibling_create = asyncio.create_task(_run_create_container(svc, sibling))
     await asyncio.sleep(0.5)
+    # Reclaim can clamp the order before resolve_volume_sizing sees it.
+    assert svc.reclaim_dphn_cache_for_rental.await_count == 1
     assert svc.resolve_volume_sizing.await_count == 1
     if storage_limit_gb is None:  # the probe's free disk decides the volume type: not read before the turn
         assert svc.probe_volume_host.await_count == 1
 
     created.set()
     await asyncio.wait_for(asyncio.gather(first_create, sibling_create), 10)
+    assert svc.reclaim_dphn_cache_for_rental.await_count == 2
     assert svc.resolve_volume_sizing.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released_at_delete", [False, True])
+async def test_a_delete_ends_the_wait_for_a_siblings_disk_allocation(
+    svc, monkeypatch, released_at_delete
+):
+    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
+    payload = _create_payload()
+    node = docker_service_module.executor_key(payload)
+    creates = docker_service_module.inflight_creates
+    lock = creates.volume_sizing_lock(node)
+    waiting = asyncio.Event()
+    acquire = lock.acquire
+
+    async def wait_for_disk():
+        waiting.set()
+        return await acquire()
+
+    with creates.track(payload.pod_id, node):
+        async with asyncio.timeout(10):
+            async with lock:
+                monkeypatch.setattr(lock, "acquire", wait_for_disk)
+                create = asyncio.create_task(_run_create_container(svc, payload))
+                await waiting.wait()
+                assert creates.cancel(payload.pod_id, node)
+                if not released_at_delete:
+                    await create  # a delete must not wait for the sibling to finish
+                    assert lock.locked()
+            result = await create
+
+    assert result.failure_step == "cancelled_by_delete"
+    assert not lock.locked()
+    svc.create_local_volume.assert_not_awaited()
 
 
 @pytest.mark.asyncio
