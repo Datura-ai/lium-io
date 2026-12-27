@@ -194,6 +194,7 @@ from services.host_pid_max import (
     pid_max_refused,
 )
 from services.image_flatten import (
+    FLATTEN_DISK_MARGIN_BYTES,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
     FLATTEN_SIZING_SLACK_BYTES,
     FlattenLockTimedOut,
@@ -5599,7 +5600,8 @@ class DockerService:
         refused while `flatten_beside_other_create` says another create on the node is still sizing.
 
         Model files that went before the start: the run is retried without them, with the disk and the
-        `flatten_reserved_bytes` of `without_model` when the pod's disk had given way to them.
+        `flatten_reserved_bytes` of `without_model` when the pod's disk had given way to them; refused when that
+        disk is not free beside a one-layer copy made before.
 
         Returns the container's ID, or None when the client gave none. A ContainerCreateRefused of
         the spec's `before_create` or `before_start` (checked on every attempt) is raised as is.
@@ -5741,6 +5743,16 @@ class DockerService:
                         whole_disk, flatten_reserved_bytes = without_model
                         run_spec.storage_limit_gb = whole_disk.storage_limit_gb
                         run_spec.driver_volumes = whole_disk.driver_volumes
+                        if image_flattened:
+                            # the flatten's own check kept only the smaller disk free
+                            await self._check_disk_beside_flattened_copy(
+                                ssh_client=ssh_client,
+                                container_name=container_name,
+                                reserved_bytes=flatten_reserved_bytes,
+                                default_extra=default_extra,
+                                log_tag=log_tag,
+                                beside_other_create=flatten_beside_other_create,
+                            )
                     attempt += 1
                     continue
 
@@ -5911,6 +5923,33 @@ class DockerService:
         )
         await self.stream_log("Single-layer copy ready; starting the pod", "success", log_tag)
         return flat_image
+
+    async def _check_disk_beside_flattened_copy(
+        self,
+        *,
+        ssh_client: asyncssh.SSHClientConnection,
+        container_name: str,
+        reserved_bytes: int,
+        default_extra: dict,
+        log_tag: str,
+        beside_other_create: Callable[[], bool] | None = None,
+    ) -> None:
+        """The flatten's disk check for a copy already on the node: raises ImageFlattenNoDisk unless the pod's
+        `reserved_bytes` and its neighbours' unwritten grants are free now (or when that cannot be read)."""
+        short_bytes, error = None, None
+        try:
+            layers = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
+            neighbours = _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
+            free = await self._get_fs_available_bytes(ssh_client, await self.get_docker_root_dir(ssh_client))
+            short_bytes = reserved_bytes + FLATTEN_DISK_MARGIN_BYTES + neighbours - free
+        except Exception as exc:
+            error = str(exc)
+        if short_bytes is not None and short_bytes <= 0 and not (beside_other_create and beside_other_create()):
+            return
+        extra = {**default_extra, "short_bytes": short_bytes, "error": error}
+        logger.warning(_m("SYSBOX_FLATTEN_NO_DISK", extra=get_extra_info(extra)))
+        await self.stream_log(FLATTEN_NO_DISK_RENTER_SENTENCE, "error", log_tag)
+        raise ImageFlattenNoDisk(short_bytes=short_bytes)
 
     async def _remove_failed_rental_container_for_retry(
         self,

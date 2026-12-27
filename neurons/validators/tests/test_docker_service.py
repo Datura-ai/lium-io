@@ -7365,6 +7365,13 @@ async def test_a_pod_whose_model_files_went_before_its_start_starts_without_them
     assert not run_spec.cached_model  # what the create's reply reads
 
 
+def _sysbox_spec(half_gb, **fields):
+    docker_disk = DriverVolumeMount("/var/lib/docker", "vloopback", {"size": f"{half_gb}g"})
+    return ContainerRunSpec(
+        image="img", name="pod_test", storage_limit_gb=half_gb, driver_volumes=(docker_disk,), **fields
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_sysbox_pod_gets_its_whole_disk_back_when_its_model_files_went(docker_service, monkeypatch):
     """Both halves of the limit, and the copy of a many-layer image keeps that disk free."""
@@ -7382,26 +7389,69 @@ async def test_a_sysbox_pod_gets_its_whole_disk_back_when_its_model_files_went(d
         async def remove_container(self, **kwargs):
             pass
 
-    def spec(half_gb, **fields):
-        docker_disk = DriverVolumeMount("/var/lib/docker", "vloopback", {"size": f"{half_gb}g"})
-        return ContainerRunSpec(
-            image="img", name="pod_test", storage_limit_gb=half_gb, driver_volumes=(docker_disk,), **fields
-        )
-
     flatten = AsyncMock(return_value="flat")
     monkeypatch.setattr(docker_service, "_flatten_rental_image", flatten)
     await docker_service._run_rental_docker_create_with_port_retry(
         docker_client=FakeRentalClient(),
         ssh_client=_node_ssh(),
-        run_spec=spec(100, cached_model=[VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a")]),
+        run_spec=_sysbox_spec(100, cached_model=[VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a")]),
         container_name="pod_test",
         default_extra={},
         flatten_reserved_bytes=200,
-        without_model=(spec(150), 300),
+        without_model=(_sysbox_spec(150), 300),
     )
 
     assert started == [("img", 100, "100g"), ("img", 150, "150g"), ("flat", 150, "150g")]
     assert flatten.await_args.kwargs["reserved_bytes"] == 300
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("free_gb", "writable_layers", "other_create", "starts"),
+    [
+        (310, "", False, True),  # the pod's 300 and the margin of 10
+        (309, "", False, False),
+        (314, "/pod_old 5g 0\n", False, False),  # what a neighbour may still write stays free
+        (310, "", True, False),
+        (None, "", False, False),  # unreadable
+    ],
+)
+async def test_the_whole_disk_must_fit_beside_the_copy_made_before_the_model_files_went(
+    docker_service, monkeypatch, free_gb, writable_layers, other_create, starts
+):
+    started = []
+
+    class FakeRentalClient:
+        async def run_container(self, spec):
+            started.append((spec.image, spec.storage_limit_gb))
+            if spec.image == "img":
+                raise Exception(_SYSBOX_MANY_LAYERS_ERR)
+            if spec.cached_model:
+                raise Exception("cannot access path /var/lib/docker/volumes/dphn_cache_hf_x/_data/blobs/a: no such file")
+            return "cid"
+
+        async def remove_container(self, **kwargs):
+            pass
+
+    free = AsyncMock(side_effect=ValueError("df")) if free_gb is None else AsyncMock(return_value=free_gb * 1024**3)
+    monkeypatch.setattr(docker_service, "_get_fs_available_bytes", free)
+    monkeypatch.setattr(docker_service, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
+    monkeypatch.setattr(docker_service, "_flatten_rental_image", AsyncMock(return_value="flat"))
+    monkeypatch.setattr(docker_service, "stream_log", AsyncMock())
+    with contextlib.nullcontext() if starts else pytest.raises(ImageFlattenNoDisk) as refused:
+        await docker_service._run_rental_docker_create_with_port_retry(
+            docker_client=FakeRentalClient(),
+            ssh_client=_node_ssh(writable_layers),
+            run_spec=_sysbox_spec(100, cached_model=[VolumeFileMount("dphn_cache_hf_x", "/lium/model/a", "blobs/a")]),
+            container_name="pod_test",
+            default_extra={},
+            flatten_reserved_bytes=200 * 1024**3,
+            flatten_beside_other_create=lambda: other_create,
+            without_model=(_sysbox_spec(150), 300 * 1024**3),
+        )
+
+    assert started == [("img", 100), ("flat", 100)] + [("flat", 150)] * starts
+    assert starts or refused.value.renter_sentence == FLATTEN_NO_DISK_RENTER_SENTENCE
 
 
 @contextlib.asynccontextmanager
