@@ -226,6 +226,51 @@ async def test_a_create_fails_at_once_on_a_non_public_miner_address_but_retries_
 
 
 @pytest.mark.asyncio
+async def test_a_retry_waits_for_its_pods_first_create_though_another_pod_took_the_nodes_lock(mocker, container_service):
+    # with the retry inside, the first create's container and volume are stale to it
+    from fakeredis.aioredis import FakeRedis
+    from services.redis_service import RedisService
+
+    redis_service = RedisService.__new__(RedisService)
+    redis_service.redis = FakeRedis()
+    container_service.redis_service.executor_create_exclusion = redis_service.executor_create_exclusion
+    _wire_common_mocks(mocker, container_service, "exec-1")
+    first = _make_create_payload("exec-1").model_copy(update={"command_id": "first"})
+    retry = first.model_copy(update={"command_id": "retry"})
+    other = _make_create_payload("exec-1").model_copy(update={"command_id": "other"})
+    started: list[str] = []
+    ends = {name: asyncio.Event() for name in ("first", "retry", "other")}
+
+    async def create_container(payload, *_args):
+        started.append(payload.command_id)
+        await ends[payload.command_id].wait()
+        return Mock()
+
+    mocker.patch("services.container_service.DockerService.create_container", AsyncMock(side_effect=create_container))
+
+    async def reached(name: str) -> None:
+        async with asyncio.timeout(5):
+            while name not in started:
+                await asyncio.sleep(0.01)
+
+    async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
+        tasks.create_task(container_service.handle_container(first))
+        await reached("first")
+        tasks.create_task(container_service.handle_container(retry))
+        other_create = tasks.create_task(container_service.handle_container(other))
+        await reached("other")
+        await asyncio.sleep(0.3)  # the waiting retry reads the node's lock every 0.1 s
+        assert started == ["first", "other"]
+        ends["other"].set()
+        await other_create
+        await asyncio.sleep(0.3)  # now the node's lock is free
+        assert started == ["first", "other"]
+        ends["first"].set()
+        await reached("retry")
+        ends["retry"].set()
+
+
+@pytest.mark.asyncio
 async def test_a_create_waits_out_a_miner_that_refuses_connections_while_it_restarts(mocker, container_service):
     # a miner redeploy refuses connections for about a minute; a create used to fail on the first refusal
     executor_id = str(uuid4())

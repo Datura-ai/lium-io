@@ -3418,11 +3418,17 @@ class _InflightCreateRegistry:
         # per registration, one list per open `watch_starts`: each create that registers there appends to all
         self._start_watches: dict[tuple[str, ExecutorKey], list[list[bool]]] = {}
         self._volume_sizing_locks: WeakValueDictionary[ExecutorKey, asyncio.Lock] = WeakValueDictionary()
+        self._pod_create_locks: WeakValueDictionary[tuple[str, ExecutorKey], asyncio.Lock] = WeakValueDictionary()
 
     def volume_sizing_lock(self, executor: ExecutorKey) -> asyncio.Lock:
         """Held from a create's disk measure until its volume exists: a volume still being preallocated is missing
         from the listing and only partly in df, so a pod sized beside it would get the wrong size."""
         return self._volume_sizing_locks.setdefault(executor, asyncio.Lock())
+
+    def pod_create_lock(self, pod_id: str, executor: ExecutorKey) -> asyncio.Lock:
+        """Held around a create and its node lock: that lock moves to another pod's create, or lapses, while this one
+        still runs, and a retry that then got in would remove this create's container and volume."""
+        return self._pod_create_locks.setdefault((pod_id, executor), asyncio.Lock())
 
     @contextlib.contextmanager
     def watch_starts(self, pod_id: str, executor: ExecutorKey) -> Iterator[list[bool]]:
