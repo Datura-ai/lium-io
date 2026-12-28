@@ -28,15 +28,15 @@ libc = ctypes.CDLL(None, use_errno=True)
 
 # What the executor's setup_algif_aead.sh left. Reads only: a test socket would load the module where no rule is.
 def algif_aead():
-    if any(line.startswith("algif_aead ") for line in open("/proc/modules")):
-        return "loaded"
     try:
+        if any(line.startswith("algif_aead ") for line in open("/proc/modules")):
+            return "loaded"
         if "/algif_aead.ko" in open(root + "/lib/modules/%s/modules.builtin" % os.uname().release).read():
             return "builtin"
         ask = ["chroot", root, "modprobe", "--show-depends", "algif_aead"]
-        rule = subprocess.run(ask, capture_output=True, text=True, timeout=2).stdout
+        rule = subprocess.run(ask, capture_output=True, text=True, timeout=2, check=True).stdout
         return "blocked" if "install /bin/false" in rule else "not_blocked"
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError):
         return "unknown"
 
 
@@ -129,6 +129,7 @@ class HostKtlsBlockCheck:
             "executor_uuid": ctx.executor.uuid,
             "miner_hotkey": ctx.miner_hotkey,
             "state": "unknown",
+            "algif_aead": "unknown",
         }
         from services.docker_service import (
             _OWN_SSH_CONNECTION_MARGIN_SEC,
@@ -150,7 +151,8 @@ class HostKtlsBlockCheck:
                     COMMAND_TIMEOUT_SECONDS,
                 )
                 algif_aead, _, stdout = (res.stdout or "").strip().partition("\n")
-                what["algif_aead"] = algif_aead if algif_aead in ALGIF_AEAD else "unknown"
+                if algif_aead in ALGIF_AEAD:
+                    what["algif_aead"] = algif_aead
                 answer = ANSWER.fullmatch(stdout)
                 if res.exit_status != 0:
                     reason = (res.stderr or "").strip() or "host command failed"

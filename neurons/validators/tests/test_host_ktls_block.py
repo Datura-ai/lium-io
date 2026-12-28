@@ -165,6 +165,7 @@ async def test_log_reports_whether_tls_is_loaded_and_which_modules_hold_it(host,
     [
         ("", "", "install /bin/false", "blocked"),
         ("", "", "insmod /lib/modules/6.8.0/kernel/crypto/algif_aead.ko.zst", "not_blocked"),
+        ("", "", "", "unknown"),
         ("algif_aead 12288 1 - Live 0x0\n", "", "install /bin/false", "loaded"),
         ("", "kernel/crypto/algif_aead.ko\n", "install /bin/false", "builtin"),
         ("", None, "install /bin/false", "unknown"),
@@ -180,7 +181,10 @@ async def test_algif_aead_is_read_also_where_the_filter_is_refused(
         (lib / "modules.builtin").write_text(builtin)
     chroot = tmp_path / "bin/chroot"
     chroot.parent.mkdir()
-    chroot.write_text(f"#!/bin/sh\n[ \"$*\" = '. modprobe --show-depends algif_aead' ] && echo '{answer}'\n")
+    chroot.write_text(
+        "#!/bin/sh\n[ \"$*\" = '. modprobe --show-depends algif_aead' ] || exit 1\n"
+        f"[ -n '{answer}' ] && echo '{answer}'\n"
+    )
     chroot.chmod(0o755)
     monkeypatch.setenv("PATH", f"{chroot.parent}:{os.environ['PATH']}")
 
@@ -189,6 +193,15 @@ async def test_algif_aead_is_read_also_where_the_filter_is_refused(
 
     assert (taken["algif_aead"], taken["state"]) == (state, "not_filtered")
     assert (refused["algif_aead"], refused["state"]) == (state, "unknown")
+
+
+async def test_filter_changes_with_unknown_module_state(host, tmp_path):
+    (tmp_path / "proc/modules").unlink()
+
+    for mode, pinned in (("all", True), ("remove", False)):
+        what = (await host(mode)).event.what_we_saw
+        assert what["algif_aead"] == "unknown"
+        assert (tmp_path / PIN).exists() == pinned
 
 
 async def test_module_unloaded_while_reading_is_reported_without_holders(host, tmp_path):
@@ -312,6 +325,7 @@ async def test_host_failure_or_garbage_never_changes_the_verdict(
     assert not _replays_after_session_drop(HostKtlsBlockCheck())
     assert not HostKtlsBlockCheck.fatal and result.passed and not result.updates
     assert what["state"] == "unknown" and what["reason"]
+    assert what["algif_aead"] == "unknown"
     assert what["reason"].isprintable() and len(what["reason"]) <= 200
 
 

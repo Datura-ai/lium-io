@@ -19,6 +19,7 @@ IN_FIRST, IN_LAST = "6f0c1d2e", "00aa11bb"
         (IN_FIRST, "", "", 0, RULE, 0, ""),  # a full disk left an empty file at an earlier start
         (IN_FIRST, "algif_aead_x 1 0 - Live 0x0\n", RULE, 0, RULE, 0, ""),
         (IN_FIRST, LOADED, None, 0, RULE, 0, "rmmod algif_aead\n"),
+        (IN_FIRST, LOADED, "# " + RULE, 0, "# " + RULE, 0, ""),  # commented out by the provider
         (IN_FIRST, LOADED, None, 1, RULE, 1, "rmmod algif_aead\n"),  # in use: it stays loaded
         (IN_LAST, LOADED, None, 0, None, 0, ""),
     ],
