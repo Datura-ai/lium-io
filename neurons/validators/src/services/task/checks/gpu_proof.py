@@ -123,17 +123,16 @@ class GpuProofCheck:
                 return await prove_card(ctx.ssh, card, scan=not filler)
 
         work = asyncio.ensure_future(asyncio.gather(*(one(card) for card in cards)))
-        rental = asyncio.ensure_future(_rental_started(ctx))
         try:
-            await asyncio.wait({work, rental}, return_when=asyncio.FIRST_COMPLETED)
-            if not work.done():
-                rental.result()  # raises when Redis could not be read
-                return "stopped: a rental started"
+            # Redis is asked here, not in a task of its own: its client can lose a cancel, and the check would hang
+            while not work.done():
+                if await redis.renting_in_progress(ctx.miner_hotkey, uuid):
+                    return "stopped: a rental started"
+                await asyncio.wait({work}, timeout=1)
             proofs = work.result()
         finally:
-            for task in (work, rental):
-                task.cancel()
-            await asyncio.gather(work, rental, return_exceptions=True)
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
 
         loop = asyncio.get_running_loop()
         results = [await loop.run_in_executor(_CHECK_POOL, judge, load_library(), proof) for proof in proofs]
@@ -153,11 +152,6 @@ class GpuProofCheck:
             )
         )
         return "measured"
-
-
-async def _rental_started(ctx: Context) -> None:
-    while not await ctx.services.redis.renting_in_progress(ctx.miner_hotkey, ctx.executor.uuid):
-        await asyncio.sleep(1)
 
 
 @dataclass

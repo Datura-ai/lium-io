@@ -120,7 +120,7 @@ class FakeNode:
         self.answer(self.list + b"".join(self.passes[i] for i in picks))
 
 
-async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting=(False,), first_pass=False, cards=2, open_seconds=0.2):
+async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting=(False,), first_pass=False, cards=2, open_seconds=0.2, poll=None):
     """The check's result, its GPU_PROOF_SHADOW fields (None: nothing logged) and the fake cards."""
     nodes: list[FakeNode] = []
 
@@ -133,7 +133,7 @@ async def run(cheat=None, *, enabled=True, stamp="0", fresh=NONE_RENTED, renting
     services = build_services()
     services.redis.get = AsyncMock(return_value=stamp)
     services.redis.set = AsyncMock()
-    services.redis.renting_in_progress = AsyncMock(side_effect=lambda *_: renting.pop(0) if len(renting) > 1 else renting[0])
+    services.redis.renting_in_progress = AsyncMock(side_effect=poll or (lambda *_: renting.pop(0) if len(renting) > 1 else renting[0]))
     services.backend.get_rented_executors_now = AsyncMock(return_value=fresh)
     state = build_state(gpu_details=[{"uuid": f"GPU-{i}"} for i in range(cards)], rented_data=NONE_RENTED)
     ctx = make_context(services=services, state=state)
@@ -208,9 +208,22 @@ async def test_nothing_runs_on_the_node(why_not):
 
 
 async def test_it_stops_when_a_rental_starts():
-    result, logged, nodes, _ = await run("silent work", renting=[False, True])
+    result, logged, nodes, _ = await run("silent work", renting=[False, False, True])
     assert logged is None and nodes and all(node.closed for node in nodes)
     assert result.event.what_we_saw["reason"] == "stopped: a rental started"
+
+
+async def test_it_ends_when_redis_loses_a_cancel():
+    async def poll(*_):
+        try:
+            await asyncio.sleep(0.3)
+        except asyncio.CancelledError:
+            pass
+        return False
+
+    async with asyncio.timeout(10):
+        _, logged, _, _ = await run(poll=poll)
+    assert logged["cards_ok"] == 2
 
 
 async def test_a_new_node_is_due_on_its_next_run():
