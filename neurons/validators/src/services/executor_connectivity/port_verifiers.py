@@ -37,6 +37,7 @@ class ContainerStartWatch:
     verified: BatchResult | None = None
     # removals of the outside listener: shielded from cancellation, and awaited (bounded) before a retry
     cleanups: list[asyncio.Future] = field(default_factory=list)
+    retry_host_locally: bool = False
 
 
 class BatchVerifier:
@@ -76,10 +77,11 @@ class BatchVerifier:
 
         external = None  # the last attempt's outside reading, kept when no attempt verified a port
         start_hung = 0
+        retry_host_locally = False
         for attempt in range(1, max_attempts + 1):
             token = uuid.uuid4().hex
             container_name = f"port_test_{token[:8]}"
-            start_watch = ContainerStartWatch()
+            start_watch = ContainerStartWatch(retry_host_locally=retry_host_locally)
 
             logger.info(
                 _m(
@@ -143,6 +145,7 @@ class BatchVerifier:
                     await asyncio.sleep(2)
 
             finally:
+                retry_host_locally = start_watch.retry_host_locally
                 # DAH-5868: outside wait_for, so a slow cleanup cannot time out an attempt whose ports answered
                 try:
                     await self.runner.cleanup(ssh_client, container_name)
@@ -273,7 +276,9 @@ class BatchVerifier:
                 missed_pending = False
                 return missed if missed_start.result().ok else []
 
-            successful, failed = await self._first_pass(host, ports_left, token, log_ctx, outside=bool(reached))
+            successful, failed = await self._first_pass(
+                host, ports_left, token, log_ctx, start_watch, outside=bool(reached)
+            )
             start_watch.verified = ports_answered_so_far() if successful else None
             # a loaded host binds its nc listeners late; a refused port's listener is still waiting, so
             # re-probe the refused ports while the count is below what PortCountCheck needs to list the node;
@@ -326,11 +331,11 @@ class BatchVerifier:
                 missed_start.cancel()
 
     async def _first_pass(
-        self, host: str, ports: list[PortPair], token: str, log_ctx: dict, *, outside: bool
+        self, host: str, ports: list[PortPair], token: str, log_ctx: dict, watch: ContainerStartWatch, *, outside: bool
     ) -> tuple[list[PortPair], list[PortPair]]:
         """Home routers block an address that opens about 15 ports, for an hour. From the validator's address that also
         cut off the rest of the check, so the outside prober goes first once it has reached the node."""
-        if not outside:
+        if not outside or watch.retry_host_locally:
             return await self.port_tester.test_many(host, ports, token, log_ctx)
         size = EXTERNAL_PROBE_MAX_TARGETS
         chunks = [ports[i : i + size] for i in range(0, len(ports), size)]
@@ -338,6 +343,8 @@ class BatchVerifier:
         answered = {port for reading in readings for port in reading or []}
         # None: the prober itself failed, so nothing is known about that chunk
         unread = [port for chunk, reading in zip(chunks, readings) if reading is None for port in chunk]
+        # a lost reply may have used up the one-shot listeners, so a retry goes to the validator, not out again
+        watch.retry_host_locally = bool(unread)
         if unread:
             answered.update((await self.port_tester.test_many(host, unread, token, log_ctx))[0])
         logger.info(

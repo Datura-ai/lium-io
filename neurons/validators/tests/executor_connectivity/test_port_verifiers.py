@@ -410,6 +410,30 @@ async def test_batch_caps_the_reprobe_when_only_the_published_sample_answers(moc
 
 
 @pytest.mark.asyncio
+async def test_batch_retries_locally_when_the_prober_loses_the_host_replies(mocker):
+    ports = [PortPair(9000 + i, 9000 + i) for i in range(10)]
+    consumed = set()
+
+    def reached(_host, asked, token):
+        if asked == ports[:3]:
+            return asked
+        consumed.add(token)  # the host listeners answered once before the request failed
+        return None
+
+    def local(_host, asked, token, _log_ctx):
+        return ([], asked) if token in consumed else (asked, [])
+
+    external = mocker.Mock(reached=mocker.AsyncMock(side_effect=reached))
+    mocker.patch("services.executor_connectivity.port_verifiers.random.sample", lambda ps, k: ps[:k])
+    verifier, _ = _batch_verifier(mocker, local, external)
+
+    result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
+
+    assert result.successful == ports and result.external == "passed"
+    assert [c.args[1] for c in external.reached.await_args_list] == [ports[:3], ports[3:], ports[:3]]
+
+
+@pytest.mark.asyncio
 async def test_batch_runs_attempt_2_when_the_deadline_fires_below_min_ports(mocker):
     # DAH-5699: ports that answered before the deadline are kept only when they meet min_ports;
     # one of the 3 needed would fail the port check, so attempt 2 and the slower tiers still run
