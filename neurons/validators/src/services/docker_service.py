@@ -192,7 +192,7 @@ from services.host_pid_max import (
 from services.image_flatten import (
     FLATTEN_NO_DISK_RENTER_SENTENCE,
     FLATTEN_SIZING_SLACK_BYTES,
-    FLATTEN_TIMEOUT_SECONDS,
+    FLATTEN_WAIT_TIMEOUT_SECONDS,
     FlattenLockTimedOut,
     FlattenMeasureFailed,
     ImageDiskFacts,
@@ -13991,17 +13991,18 @@ class DockerService:
                 # Reclaim already measures free disk. Hold through local volume and S3 cache allocation.
                 volume_sizing_turn = await connections.enter_async_context(AsyncExitStack())
                 if not local_volume or external_volume_info:
-                    current_step = "volume_sizing"
                     lock = inflight_creates.volume_sizing_locks.setdefault(executor_key(payload), asyncio.Lock())
+                    current_step = "volume_sizing_wait"
                     await self._unless_cancelled_by_delete(
                         ssh_client, payload, default_extra,
                         asyncio.wait_for(
                             volume_sizing_turn.enter_async_context(lock),
                             # the holder may first wait out an image copy (wait_for_node_flatten)
-                            EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT + FLATTEN_TIMEOUT_SECONDS + 420,
+                            EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT + FLATTEN_WAIT_TIMEOUT_SECONDS,
                         ),
                         settle_early_probes=settle_early_probes,
                     )
+                    current_step = "volume_sizing"
                     # The lock and the delete can both arrive before the waiter resumes.
                     if inflight_creates.is_cancelled(payload.pod_id):
                         await volume_sizing_turn.aclose()

@@ -29,6 +29,7 @@ FLATTEN_DISK_MARGIN_BYTES = 10 * 1024**3
 FLATTEN_SIZING_SLACK_BYTES = 10 * 1024**3
 # a 24 GB image takes about 5-15 minutes to copy; past this the create fails with the original error
 FLATTEN_TIMEOUT_SECONDS = 1800
+FLATTEN_WAIT_TIMEOUT_SECONDS = FLATTEN_TIMEOUT_SECONDS + 420
 _DOCKER_READ_TIMEOUT_SECONDS = 120
 FLATTEN_LOCK_PATH = "/root/app/lium-flatten.lock"  # held by a flatten from its disk check to its tag
 # touched under the node lock by every disk-measuring create as it measures: a flatten that saw no
@@ -310,7 +311,7 @@ async def wait_for_node_flatten(ssh_client: asyncssh.SSHClientConnection) -> int
     None on a node without flock, which runs no flatten. Raises FlattenMeasureFailed when only the
     measure failed (lock held, mark written); any other error when the lock or the mark was not taken,
     which must stop the create: no other sizing is safe then."""
-    result = await ssh_client.run(flatten_wait_command(), check=False, timeout=FLATTEN_TIMEOUT_SECONDS + 420)
+    result = await ssh_client.run(flatten_wait_command(), check=False, timeout=FLATTEN_WAIT_TIMEOUT_SECONDS)
     if result.exit_status == FLATTEN_MEASURE_FAILED_EXIT:
         raise FlattenMeasureFailed("measuring the disk under the node flatten lock failed")
     if result.exit_status == FLATTEN_LOCK_TIMEOUT_EXIT:

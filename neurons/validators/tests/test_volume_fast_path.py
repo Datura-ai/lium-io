@@ -675,6 +675,36 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(svc, monk
 
 
 @pytest.mark.asyncio
+async def test_sizing_wait_expiry_during_a_siblings_cache_reclaim_is_not_a_host_failure(svc, monkeypatch):
+    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
+    first = _create_payload()
+    queued = _create_payload().model_copy(update={"executor_id": first.executor_id})
+    reclaiming, reclaimed = asyncio.Event(), asyncio.Event()
+
+    async def reclaim(**_):
+        reclaiming.set()
+        await reclaimed.wait()
+        return True
+
+    monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", reclaim)
+    holder = asyncio.create_task(_run_create_container(svc, first))
+    try:
+        await asyncio.wait_for(reclaiming.wait(), 10)
+        # An earlier image copy used up the extra wait. The reclaim can still succeed.
+        monkeypatch.setattr(docker_service_module, "FLATTEN_WAIT_TIMEOUT_SECONDS", 0)
+        monkeypatch.setattr(docker_service_module, "EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT", 0.01)
+        result = await asyncio.wait_for(_run_create_container(svc, queued), 10)
+        assert result.failure_step == "volume_sizing_wait"
+        svc.resolve_volume_sizing.assert_not_awaited()
+        svc.redis_service.set.assert_not_awaited()
+    finally:
+        reclaimed.set()
+        created = await asyncio.wait_for(holder, 10)
+    assert type(created).__name__ == "ContainerCreated"
+
+
+@pytest.mark.asyncio
 async def test_create_container_sizes_on_the_disk_measured_under_the_flatten_lock(svc, monkeypatch):
     # review: the early probe measured 120 GiB while a deleted rental's 30 GiB copy was still being written;
     # the sizing takes the 90 GiB read under the flatten lock, not the early probe's figure
