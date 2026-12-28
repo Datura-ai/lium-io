@@ -5158,8 +5158,8 @@ def _run_jupyter_script() -> str:
 def pod_seccomp_profile() -> str:
     """Docker's default seccomp profile plus the two calls `numactl --interleave` and `--membind` need.
 
-    A profile replaces the daemon's own, so assets/docker_default_seccomp.json is the whole file, unchanged: moby/profiles,
-    tag seccomp/v0.3.0, seccomp/default.json.
+    This replaces the daemon's profile. Our copy of moby/profiles seccomp/default.json (tag seccomp/v0.3.0)
+    leaves socketcall off the allow list to preserve Docker 29.4.2's restriction.
     """
     profile = json.loads((Path(__file__).resolve().parent / "assets" / "docker_default_seccomp.json").read_text())
     profile["syscalls"].append({"names": ["get_mempolicy", "set_mempolicy"], "action": "SCMP_ACT_ALLOW"})
@@ -6216,6 +6216,7 @@ class DockerService:
             restart_policy=restart_policy,
             runtime="sysbox-runc" if payload.is_sysbox else None,
             cap_add=self._capabilities_for(devices),
+            # Keep the daemon's policy for runc, where we cannot assume Sysbox's user namespace isolation.
             seccomp_profile=pod_seccomp_profile() if payload.is_sysbox else None,
             # A sysbox pod owns its network namespace, so its root (wg-quick) sets this itself; preset by sysbox-runc
             # it is written through sysbox-fs on every start, and a Docker restart where that path is not up yet

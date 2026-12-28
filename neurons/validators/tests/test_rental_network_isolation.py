@@ -80,3 +80,10 @@ def test_a_sysbox_pod_gets_dockers_seccomp_profile_plus_the_two_numa_policy_call
     assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
 
 
+def test_a_sysbox_pod_keeps_docker_29_4_2_socketcall_restriction(docker_service) -> None:
+    profile = json.loads(_run_spec(docker_service, _payload(is_sysbox=True)).seccomp_profile)
+
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    for rule in profile["syscalls"]:
+        if rule["action"] == "SCMP_ACT_ALLOW":
+            assert "socketcall" not in rule["names"]
