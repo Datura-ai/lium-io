@@ -103,6 +103,7 @@ class FleetRedis:
 
     async def set(self, key, value, ex=None):
         self.store[key] = value
+        return True
 
     async def get_pending_pods(self, miner_hotkey, executor_uuid):
         return self.pending
@@ -510,6 +511,34 @@ async def test_a_pods_network_goes_on_from_the_idle_bridges_count(steps, expecte
             data = {"rented_data": rented(*pods)} if pods else {}
             results += await cycles(clock, make_ctx(FakeRunner(answer), redis, **data), 1)
     assert [r.event.reason_code for r in results] == expected
+
+
+async def test_a_pod_does_not_inherit_a_confirmed_idle_outage_past_the_gap():
+    redis = FleetRedis()
+    pod = RentedPod(pod_id="a", container_name="pod_a", status="RUNNING")
+    with flags() as clock:
+        idle = make_ctx(FakeRunner(DOWN, DOWN, ""), redis)
+        await cycles(clock, idle, 1)
+        last_failure = clock.now
+        confirmed, _ = await cycles(clock, idle, 2)  # the empty cycle updates "at" but leaves "seen" alone
+        clock.now = last_failure + module.STREAK_GAP_SECONDS + 1
+        (first,) = await cycles(clock, make_ctx(FakeRunner(_A_ONLY_DOWN), redis, rented_data=rented(pod)), 1)
+    assert confirmed.event.reason_code == _FAIL
+    assert first.passed and first.event.reason_code == _ONCE
+
+
+async def test_a_pods_pass_clears_the_idle_count_even_when_redis_refuses_the_write():
+    redis = FleetRedis()
+    pod = RentedPod(pod_id="a", container_name="pod_a", status="RUNNING")
+    with flags() as clock, patch.dict(module._UNSAVED, clear=True):
+        await cycles(clock, make_ctx(FakeRunner(DOWN), redis), 1)
+        runner = FakeRunner(network(0, "lium-rentals-pod_a"), _A_ONLY_DOWN, _A_ONLY_DOWN)
+        ctx = make_ctx(runner, redis, rented_data=rented(pod))
+        with patch.object(redis, "set", side_effect=ConnectionError("READONLY")):
+            (passed,) = await cycles(clock, ctx, 1)
+        first, second = await cycles(clock, ctx, 2)
+        assert not module._UNSAVED
+    assert [r.event.reason_code for r in (passed, first, second)] == [_OK, _ONCE, _FAIL]
 
 
 @pytest.mark.parametrize(

@@ -12,10 +12,9 @@ A network fails when it reaches none of OUTBOUND_TARGETS. That is a failed readi
 reaches a target and the fleet comparison does not show many nodes failing at once (then no verdict for anyone, and an
 error log alerts us). Failures are counted per network: READINGS_BEFORE_VERDICT failed readings in a row on the same
 network fail the node in the cycle that reads that network failing: an idle node fails the cycle; a rented node gets
-RentedThroughputCheck's failure (score 0) and its rental runs on. A pod's network goes on from the idle bridge's count,
-so a rental that starts between two readings does not start the count again. A probe that cannot start, or a cycle
-whose command returns no probe output (a dropped session), is no reading: it keeps each network's count and judges
-nothing.
+RentedThroughputCheck's failure (score 0) and its rental runs on. A pod inherits the idle bridge's count only within
+STREAK_GAP_SECONDS of the last idle failure. A probe that cannot start or a cycle whose command returns no probe
+output (a dropped session) keeps each network's count and judges nothing.
 """
 
 from __future__ import annotations
@@ -70,6 +69,8 @@ STREAK_GAP_SECONDS = 3600
 FLEET_KEY = "container_outbound"
 _REDIS_PREFIX = "container_outbound"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
+# A new check runs each cycle. Keep a reading Redis refused so an old count cannot undo a pass.
+_UNSAVED: dict[str, dict[str, Any]] = {}
 # cycle time kept for the checks after this one and the Redis save
 _RESERVE_SECONDS = 30
 _PROBE_SCRIPT = egress_probe_script(OUTBOUND_TARGETS)
@@ -178,6 +179,13 @@ class ContainerOutboundCheck:
         key = f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         state = await self._load(ctx, key)
         now = time.time()
+        for stale in [k for k, s in _UNSAVED.items() if now - s["at"] >= _REDIS_TTL_SECONDS]:
+            del _UNSAVED[stale]
+        if pending := _UNSAVED.get(key):
+            if pending["at"] >= float(state.get("at", 0)):
+                state = pending
+            else:
+                del _UNSAVED[key]
         # each network's streak ages by its own last reading, never by another network's
         seen = {name: float(t) for name, t in (state.get("seen") or {}).items()}
         at = float(state.get("at", now))
@@ -225,13 +233,16 @@ class ContainerOutboundCheck:
         failures = dict(before)
         # one reading per asked network (the probed networks are distinct and a fallback reading is dropped above)
         verdicts = {name: reading["verdict"] for name, reading in readings}
-        if "ok" in verdicts.values():  # a rental's network works, so the idle bridge's failures are over
+        any_pass = "ok" in verdicts.values()
+        if any_pass:  # a rental's network works, so the idle bridge's failures are over
             failures.pop(RENTAL_NETWORK_NAME, None)
+        idle_age = now - seen.get(RENTAL_NETWORK_NAME, at)
+        idle_count = failures.get(RENTAL_NETWORK_NAME, 0) if idle_age <= STREAK_GAP_SECONDS else 0
         for name, here in verdicts.items():
             if here == "ok":
                 failures.pop(name, None)
             elif here == "no_egress" and judged:  # a cycle that judges no failure still takes each pass
-                failures[name] = max(failures.get(name, 0), failures.get(RENTAL_NETWORK_NAME, 0)) + 1
+                failures[name] = max(failures.get(name, 0), idle_count) + 1
                 seen[name] = now
         failing = [
             name
@@ -242,7 +253,8 @@ class ContainerOutboundCheck:
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))
-        if judged or not state or failures != before:
+        # With no state and no reading, a Redis outage must not leave an empty reset pending.
+        if failures != before or any_pass or (state and judged) or key in _UNSAVED:
             seen = {name: seen.get(name, at) for name in failures}
             await self._save(ctx, key, {"at": now, "networks": failures, "seen": seen})
 
@@ -288,14 +300,19 @@ class ContainerOutboundCheck:
             raw = await ctx.services.redis.get(key)
             data = json.loads(raw.decode() if isinstance(raw, bytes) else raw) if raw is not None else {}
             return data if isinstance(data, dict) else {}
-        except Exception:  # noqa: BLE001 — no streak known: this reading starts one
+        except Exception:  # noqa: BLE001 — only a pending write can supply the previous reading
             return {}
 
     async def _save(self, ctx: Context, key: str, state: dict[str, Any]) -> None:
+        _UNSAVED[key] = state
         try:
-            await ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS)
+            saved = await ctx.services.redis.set(key, json.dumps(state), ex=_REDIS_TTL_SECONDS)
         except Exception:  # noqa: BLE001
+            saved = False
+        if not saved:
             logger.warning(_m("Container outbound: could not record the reading", extra=get_extra_info(ctx.default_extra)))
+        elif _UNSAVED.get(key) is state:
+            del _UNSAVED[key]
 
     def _result(self, ctx: Context, template, what: dict[str, Any]) -> CheckResult:
         return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))
