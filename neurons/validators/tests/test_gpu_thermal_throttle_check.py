@@ -905,6 +905,20 @@ async def test_a_slow_module_clears_only_below_its_power_cap_under_the_validator
 
 
 @pytest.mark.asyncio
+async def test_a_slow_module_at_its_cap_stays_held_without_the_default_limit(context_factory):
+    redis = FakeRedis()
+    await run(context_factory, capped_module(), rented=True, redis=redis)
+    await run(context_factory, capped_module(), rented=True, redis=redis)
+
+    row = capped_module(graphics_speed=1800, power_default_limit=None)
+    still_slow = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(row))
+
+    assert still_slow.passed is False
+    [entry] = await _sent(context_factory, still_slow, ok=False)
+    assert entry["reason_code"] == AvailabilityErrorCode.GPU_THERMAL_COLLAPSE
+
+
+@pytest.mark.asyncio
 async def test_a_module_held_for_heat_is_kept_and_cleared_as_any_card(context_factory):
     redis = FakeRedis()
     hot = await run(context_factory, {**COLLAPSED_ROW, "power_default_limit": 700}, rented=True, redis=redis)

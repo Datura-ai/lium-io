@@ -571,7 +571,14 @@ class GpuThermalThrottleCheck:
             detail.get("uuid")
             for detail in details
             if _clears_hold(detail)
-            and (detail.get("uuid") not in slow or (readings is not None and not _module_at_cap(detail)))
+            # the cap bit alone: the hold already names the module, and a probe can lack its default limit
+            and (
+                detail.get("uuid") not in slow
+                or (
+                    readings is not None
+                    and not int(_to_number(detail["clocks_event_reasons"])) & CLOCKS_EVENT_REASON_SW_POWER_CAP
+                )
+            )
         }
         present = [detail.get("uuid") for detail in details]
         # a marked card the scrape no longer lists was replaced (a lost card is GpuLossHoldCheck's);
