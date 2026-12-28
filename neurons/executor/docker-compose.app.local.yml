@@ -5,6 +5,7 @@ services:
       additional_contexts:
         datura: ../../datura
         liumd: ./liumd
+        validator_assets: ../validators/src/services/assets
     image: compute-subnet-executor:local
     env_file: ./.env
     restart: always
