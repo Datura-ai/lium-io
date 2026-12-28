@@ -400,6 +400,7 @@ def _with_board_part_numbers(ctx: Context, hw_by_uuid: dict[str, dict]) -> dict:
     gpu = (ctx.state.specs or {}).get("gpu")
     if not isinstance(gpu, dict) or not isinstance(gpu.get("details"), list):
         return {}
+    # lium-platform drops this key until ReportedGpuDetail declares it (lium-platform#4929), so it can be sent first.
     details = [
         {**detail, "board_part_number": hw_by_uuid[detail["uuid"]]["board_part"]}
         if isinstance(detail, dict) and str(detail.get("uuid")) in hw_by_uuid
@@ -821,7 +822,10 @@ class GpuAttestationIdentityCheck:
         if cc_vbios_fails:
             event = render_message(Msg.CC_VBIOS_BELOW_MINIMUM, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(
-                passed=False, event=event, fatal=not has_live_rental(ctx), updates={**cc_updates, **shadow_refused}
+                passed=False,
+                event=event,
+                fatal=not has_live_rental(ctx),
+                updates={**cc_updates, **shadow_refused, **board_parts},
             )
         template = Msg.OK if verified and not unavailable else Msg.UNAVAILABLE
         return CheckResult(

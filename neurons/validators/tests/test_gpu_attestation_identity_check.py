@@ -833,9 +833,10 @@ def _cc_b200_ctx(context_factory, ca, vbios, rented=False):
     return _ctx(
         context_factory,
         ca,
-        lambda n: [{**_row(g, cards[g], n), "vbios": vbios} for g in gpus],
+        lambda n: [{**_row(g, cards[g], n), "vbios": vbios, "board_part": "900-21010"} for g in gpus],
         gpus=gpus,
         details=details,
+        specs={"gpu": {"details": details}},
         rented=rented,
     )
 
@@ -874,6 +875,8 @@ async def test_cc_vbios_below_minimum_fails_only_under_its_flag(
     if identity_finding:  # another node's card already pinned under GPU-a: identity_changed
         await ctx.services.redis.set("gpu_identity:uuid:GPU-a", "another-card")
     result = await _run(ctx, ca, enforce, enforce_cc_vbios=enforce_cc)
+    details = result.updates["state"].specs["gpu"]["details"]
+    assert [d["board_part_number"] for d in details] == ["900-21010", "900-21010"]
     expected_failure = enforce_cc or (enforce and identity_finding)
     assert result.passed is (not expected_failure)
     if expected_failure:
@@ -897,7 +900,7 @@ async def test_cc_vbios_at_minimum_passes_under_its_flag(context_factory):
     assert (
         ok.passed is True
         and set(ok.updates)
-        <= {"gpu_anchor_holders_seen", "gpu_attested_identities", "gpu_claimed_identities", "gpu_identity_pins"}
+        <= {"gpu_anchor_holders_seen", "gpu_attested_identities", "gpu_claimed_identities", "gpu_identity_pins", "state"}
         and "cc_vbios" not in ok.event.what_we_saw
     )
 
