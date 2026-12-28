@@ -15,7 +15,9 @@ from services.rental_docker_sdk import GpuDockerConfig, _build_host_config_kwarg
 from tests.test_deploy_optimizations import svc  # noqa: F401  (pytest fixture)
 
 
-def _run_spec(docker_service, storage_limit_gb, local_volume_path="/root", encrypted=False):
+def _run_spec(
+    docker_service, storage_limit_gb, local_volume_path="/root", encrypted=False, external_volume_name=None
+):
     payload = ContainerCreateRequest(
         miner_hotkey="hk",
         executor_id="ex",
@@ -32,7 +34,7 @@ def _run_spec(docker_service, storage_limit_gb, local_volume_path="/root", encry
         local_volume="volume_pod",
         local_volume_path=local_volume_path,
         encrypted_local_volume=encrypted,
-        external_volume_name=None,
+        external_volume_name=external_volume_name,
         gpu_devices=GpuDockerConfig(),
         effective_storage_limit_gb=storage_limit_gb,
         cpu_count=None,
@@ -51,6 +53,17 @@ def test_sysbox_pod_mounts_a_capped_sparse_loopback_volume_at_var_lib_docker(svc
         "Name": "vloopback:v2",
         "Options": {"size": "20g", "sparse": "true"},
     }
+
+
+def test_an_s3_volume_is_mounted_by_its_own_driver(svc):  # noqa: F811
+    # named without it, Docker puts a local volume in place of one removed since its setup and the pod starts on that
+    kwargs = _build_host_config_kwargs(_run_spec(svc, 40, external_volume_name="celium-volume-safe"))
+
+    s3, dind = kwargs["mounts"]
+    assert (s3["Type"], s3["Source"], s3["Target"], s3["ReadOnly"]) == ("volume", "celium-volume-safe", "/mnt", False)
+    assert s3["VolumeOptions"]["DriverConfig"] == {"Name": "s3fs-celium-volume-safe"}
+    assert dind["Target"] == "/var/lib/docker"
+    assert kwargs["binds"] == ["volume_pod:/root:rw"]
 
 
 @pytest.mark.parametrize(

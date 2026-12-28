@@ -6230,7 +6230,10 @@ class DockerService:
         volumes = [VolumeMount(source=local_volume, target=volume_target)]
         occupied_targets = {volume_target}
         if external_volume_name:
-            volumes.append(VolumeMount(source=external_volume_name, target="/mnt"))
+            # by its driver: a late removal of the Volume must not leave the pod writing to a local one of that name
+            volumes.append(
+                VolumeMount(external_volume_name, target="/mnt", driver=_s3fs_plugin_alias(external_volume_name))
+            )
             occupied_targets.add("/mnt")
         # FILLER-only persistent cache volumes (DPHN model/runtime cache). No-op for customer rentals.
         volumes.extend(_build_cache_volume_mounts(payload, occupied_targets))

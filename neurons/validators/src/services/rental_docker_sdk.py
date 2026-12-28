@@ -414,6 +414,8 @@ class VolumeMount:
     source: str
     target: str
     read_only: bool = False
+    # with it Docker fails the create when the volume is on another driver, and never makes a local one in its place
+    driver: str | None = None
 
 
 @dataclass(slots=True)
@@ -2354,7 +2356,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec.driver_volumes),
+        "mounts": _driver_mounts(spec),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2465,18 +2467,21 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     return [
         f"{volume.source}:{volume.target}:{'ro' if volume.read_only else 'rw'}"
         for volume in volumes
+        if volume.driver is None
     ]
 
 
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
-    if not volumes:
-        return None
+def _driver_mounts(spec: ContainerRunSpec) -> list | None:
     from docker.types import DriverConfig, Mount
 
     return [
+        Mount(volume.target, volume.source, read_only=volume.read_only, driver_config=DriverConfig(volume.driver))
+        for volume in spec.volumes
+        if volume.driver is not None
+    ] + [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
-        for volume in volumes
-    ]
+        for volume in spec.driver_volumes
+    ] or None
 
 
 def _restart_policy(policy: str | None) -> dict[str, str] | None:
