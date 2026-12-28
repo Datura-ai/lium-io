@@ -306,6 +306,27 @@ def test_client_build_connects_and_reads_the_daemon_version_outside_the_adapter_
     api.close()
 
 
+def test_an_unanswered_exec_closes_the_docker_channel(monkeypatch, tmp_path, host):
+    closed = threading.Event()
+
+    def close(channel):
+        _close_at_once(channel)
+        closed.set()
+
+    def unanswered(channel, command):
+        assert closed.wait(timeout=2)
+        raise paramiko.SSHException("Channel closed.")
+
+    monkeypatch.setattr(_FakeChannel, "close", close)
+    monkeypatch.setattr(_FakeChannel, "exec_command", unanswered)
+    monkeypatch.setattr("services.rental_docker_sdk._DOCKER_SSH_REOPEN_TIMEOUT_SECONDS", 0.01)
+    api = _rental_api_client(monkeypatch, tmp_path, host)
+    with pytest.raises(paramiko.SSHException, match="Channel closed"):
+        api.inspect_container("pod-1")
+    assert host.channels[0].closed
+    api.close()
+
+
 def test_a_host_that_never_opens_a_channel_does_not_hold_another_hosts_client_build(
     monkeypatch, tmp_path
 ):

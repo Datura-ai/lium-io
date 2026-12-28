@@ -309,8 +309,10 @@ class ContainerService:
             result = await self._route_container(payload)
             await self.storage.report_dispatch_failure(payload, result)
             return result
-        with inflight_creates.track(payload.pod_id, executor_key(payload)), customer_creates.track(payload):
-            return await self._route_container(payload)
+        pod = (payload.pod_id, executor_key(payload))
+        with inflight_creates.track(*pod), customer_creates.track(payload):
+            async with inflight_creates.pod_create_locks.setdefault(pod, asyncio.Lock()):
+                return await self._route_container(payload)
 
     async def _route_container(self, payload: ContainerBaseRequest):
         """Route a container request over the miner's REST API."""
@@ -533,14 +535,9 @@ class ContainerService:
                     # Removing a probe here would run while renting_in_progress
                     # is still False and wrongly ding the miner's sysbox score.
                     request_log.info("Creating container", payload=str(payload))
-                    # A retry must wait for its pod even after another renter takes the node lock.
-                    pod = (payload.pod_id, executor_key(payload))
                     exclusive = payload.workload_kind == WorkloadKind.FILLER or payload.external_volume_info is not None
-                    async with (
-                        inflight_creates.pod_create_locks.setdefault(pod, asyncio.Lock()),
-                        self.redis_service.executor_create_exclusion(
-                            payload.executor_id, payload.pod_id, exclusive=exclusive
-                        ),
+                    async with self.redis_service.executor_create_exclusion(
+                        payload.executor_id, payload.pod_id, exclusive=exclusive
                     ):
                         customer_creates.reached_create_container(payload)
                         result = await docker_service.create_container(

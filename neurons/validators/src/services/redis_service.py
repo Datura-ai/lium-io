@@ -1134,7 +1134,7 @@ class RedisService:
         return {int(port) for port in await self.redis.smembers(f"{PROBE_HELD_PORTS_PREFIX}:{executor_id}")}
 
     async def record_pending_pod_ports(
-        self, executor_id: str, external_ports: list[int], ttl_seconds: int, pod_id: str = ""
+        self, executor_id: str, external_ports: list[int], ttl_seconds: int, pod_id: str = "", *, renew: bool = False
     ) -> None:
         """A pod was just given these external ports; the backend's rental list may not show them yet.
         Each port expires on its own (sorted-set score = expiry time), so a later pod never extends an earlier one's.
@@ -1143,7 +1143,7 @@ class RedisService:
             return
         key = f"{POD_PORTS_PENDING_PREFIX}:{executor_id}"
         expires_at = time.time() + ttl_seconds
-        await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports})
+        await self.redis.zadd(key, {_pending_port_member(port, pod_id): expires_at for port in external_ports}, xx=renew)
         await self.redis.expire(key, ttl_seconds)
 
     async def pending_pod_ports(self, executor_id: str) -> set[int]:

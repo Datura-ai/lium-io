@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -750,6 +751,27 @@ async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
 
 
 @pytest.mark.asyncio
+async def test_an_edit_waiting_for_s3_sizing_keeps_the_current_container_running(
+    docker_service, executor_info, keypair, monkeypatch
+):
+    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
+    payload = _base_create_payload(local_volume="volume_existing", external_volume_info=_s3fs_volume_info())
+    park = AsyncMock()
+    monkeypatch.setattr("services.docker_service._EditSwap.park", park)
+    monkeypatch.setattr(docker_service_module, "FLATTEN_WAIT_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(docker_service_module, "EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT", 0.01)
+    async with docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
+        docker_service_module.executor_key(payload), asyncio.Lock()
+    ):
+        result = await asyncio.wait_for(_create_as_the_job_runner(docker_service, payload, executor_info, keypair), 5)
+
+    assert result.failure_step == "volume_sizing_wait"
+    protected = docker_service.clean_existing_containers.await_args.kwargs["active_container_names"]
+    assert docker_service.get_container_name(payload) in protected
+    park.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_edit_create_still_drops_sysbox_when_subuid_base_is_unusable(
     docker_service,
     executor_info,
@@ -783,6 +805,32 @@ async def test_edit_create_still_drops_sysbox_when_subuid_base_is_unusable(
         call.args[0] for call in docker_service.stream_log.await_args_list
     ]
     assert any("Sysbox disabled" in message for message in streamed_messages)
+
+
+@pytest.mark.asyncio
+async def test_external_volume_setup_and_cleanup_share_the_sizing_turn(
+    docker_service, executor_info, keypair, monkeypatch
+):
+    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
+    payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
+    lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
+        docker_service_module.executor_key(payload), asyncio.Lock()
+    )
+    turns = []
+
+    async def stalled(*args, **kwargs):
+        turns.append(lock.locked())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(docker_service_module, "S3FS_SETUP_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(docker_service_module, "S3FS_CLEANUP_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(docker_service, "_install_s3fs_plugin_instance", stalled)
+    monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", stalled)
+    result = await asyncio.wait_for(_create_as_the_job_runner(docker_service, payload, executor_info, keypair), 5)
+
+    assert result.failure_step == "external_volume_creation"
+    assert turns == [True, True]
+    assert not lock.locked()
 
 
 @pytest.mark.asyncio
