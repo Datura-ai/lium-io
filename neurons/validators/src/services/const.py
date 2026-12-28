@@ -157,6 +157,9 @@ GPU_WEDGE_SWEEP_SETTLE_SECONDS = 5  # let GPU state settle after a container is 
 # DAH-3698: the listing, rent and idle-pay port floor (PortCountCheck, the split-remainder idle pay). Kept at 3
 # until the platform's one-port-per-split rent path (lium-platform DAH-3698) is live, then dropped to 1.
 MIN_PORT_COUNT = 3
+
+# DAH-7683: the first Linux kernel (major, minor) on which a write limit keeps Docker responsive during large writes.
+MIN_IDLE_PAY_KERNEL: tuple[int, int] = (6, 16)
 # DAH-3698: a pod needs only its SSH port (plus one for Jupyter); generate_portMappings creates it from that many.
 MIN_POD_PORT_COUNT = 1
 # the most port mappings a create may ask for besides SSH and Jupyter; more is refused, not cut

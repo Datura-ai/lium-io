@@ -1,6 +1,7 @@
 import asyncio
 import os
 import signal
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -326,6 +327,102 @@ async def test_a_lead_it_cannot_renew_takes_no_new_command_and_lets_the_running_
     client._hand_back_during_drain.assert_awaited_once_with(SimpleNamespace(command_id="cmd-new"))
     # a fault, not a clean stop: an on-failure restart brings the connector back once Redis is back
     assert codes == [compute_client.LEAD_LOST_EXIT_CODE] and codes[0] != 0
+
+
+@pytest.mark.asyncio
+async def test_a_lead_that_lapsed_during_a_slow_loop_and_that_nobody_took_is_kept(tmp_path, monkeypatch) -> None:
+    """A chain redial slows the loop past the lease; the restart that followed stopped rents for up to two minutes."""
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
+
+    async def reacquire(self):
+        # shortcut: fakeredis runs no Lua without lupa (not a dependency); compare the token, then a plain PEXPIRE
+        if await self.redis.get(self.name) != self.local.token:
+            raise redis.exceptions.LockNotOwnedError("expired")
+        await self.redis.pexpire(self.name, int(self.timeout * 1000))
+
+    monkeypatch.setattr(aioredis.lock.Lock, "reacquire", reacquire)
+    server = FakeServer()
+    client = _client(server)
+    await client.take_connector_lead()
+    token = client._lead_lock.local.token
+    await asyncio.sleep(0.1)
+
+    time.sleep(1.5)  # noqa: ASYNC251 - the loop stalls past the lease
+    await asyncio.sleep(0.5)
+
+    assert not client.draining and not client._lead_task.done()
+    assert await FakeRedis(server=server).get(compute_client.CONNECTOR_LEAD_LOCK_KEY) == token
+    client._lead_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_loop_stall_during_the_renewal_keeps_the_lead(tmp_path, monkeypatch) -> None:
+    """Redis renewed the lock, but the loop stalled past the renewal's timeout before it read the answer."""
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
+    renewals = []
+
+    async def reacquire(self):
+        renewals.append(1)
+        await self.redis.pexpire(self.name, int(self.timeout * 1000))
+        if len(renewals) == 1:
+            time.sleep(0.8)  # noqa: ASYNC251 - the loop stalls past the timeout, within the lease
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(aioredis.lock.Lock, "reacquire", reacquire)
+    client = _client(FakeServer())
+    await client.take_connector_lead()
+
+    await asyncio.sleep(1.5)
+
+    assert len(renewals) > 2
+    assert not client.draining and not client._lead_task.done()
+    client._lead_task.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken", [True, False])
+async def test_a_command_after_a_lapsed_lease_waits_until_the_lead_is_settled(tmp_path, monkeypatch, taken) -> None:
+    """Redis answers the late renewal slowly: the command runs here only if no other connector took the lead."""
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    monkeypatch.setattr(compute_client, "CONNECTOR_LEAD_LOCK_TTL_SECONDS", 1)
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 1 / 3)
+
+    async def reacquire(self):
+        await asyncio.sleep(0.2)
+        raise redis.exceptions.LockNotOwnedError("expired")
+
+    monkeypatch.setattr(aioredis.lock.Lock, "reacquire", reacquire)
+    _no_lua_release(monkeypatch)
+    exited, codes = _fake_exit(monkeypatch)
+    server = FakeServer()
+    client = _client(server)
+    client.container_service.redis_service.get_backend_command = AsyncMock(return_value=None)
+    client.miner_drivers = asyncio.Queue()
+    client.resumed_creates_report = None
+    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace(command_id="cmd-new"))
+    client._hand_back_during_drain = AsyncMock(side_effect=lambda job_request: codes.append("handed back"))
+    client.miner_driver = MagicMock(side_effect=lambda job_request: asyncio.sleep(0))  # a run here
+    await client.take_connector_lead()
+    await asyncio.sleep(0.1)
+
+    time.sleep(1.5)  # noqa: ASYNC251 - the loop stalls past the lease
+    if taken:
+        await FakeRedis(server=server).set(compute_client.CONNECTOR_LEAD_LOCK_KEY, "another connector")
+    await client.handle_message('{"command": 1}')
+
+    if taken:
+        client.miner_driver.assert_not_called()
+        await asyncio.wait_for(exited.wait(), 3)
+        client._hand_back_during_drain.assert_awaited_once_with(SimpleNamespace(command_id="cmd-new"))
+        assert codes == ["handed back", compute_client.LEAD_LOST_EXIT_CODE]  # never lost to the exit
+    else:
+        client.miner_driver.assert_called_once()
+        assert not client.draining and not codes
+    client._lead_task.cancel()
 
 
 @pytest.mark.asyncio

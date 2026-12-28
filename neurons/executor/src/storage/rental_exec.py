@@ -22,9 +22,9 @@ CA_DIRECTORY = "/proc"
 # A directory of its own, so restic's temp packs beside it are never read as certificates.
 CERT_DIRECTORY = CA_DIRECTORY + "/certs"
 CA_PATH = CERT_DIRECTORY + "/lium-ca.crt"
-# restic's temp packs go to this tmpfs, not the rental's /tmp: they must not fail on, or count against, the
+# restic's temp packs and cache go to this tmpfs, not the rental's /tmp: they must not fail on, or count against, the
 # rental's full root disk. Same limit as the helper's own /tmp (restic.RESTIC_TMPFS_BYTES).
-TMPFS_BYTES = 512 * 1024 * 1024
+TMPFS_BYTES = 2048 * 1024 * 1024
 
 
 def check_source(path):
@@ -45,7 +45,8 @@ def exec_restic(restic, cwd, check, restic_arguments):
         if code:
             sys.exit(code)
     os.chdir(cwd)
-    environment = {**os.environ, "PWD": cwd, "SSL_CERT_FILE": CA_PATH, "SSL_CERT_DIR": CERT_DIRECTORY, "TMPDIR": CA_DIRECTORY}
+    environment = {**os.environ, "PWD": cwd, "SSL_CERT_FILE": CA_PATH, "SSL_CERT_DIR": CERT_DIRECTORY, "TMPDIR": CA_DIRECTORY,
+                   "RESTIC_CACHE_DIR": CA_DIRECTORY + "/restic-cache"}
     os.execve(restic, ["restic", *restic_arguments], environment)
 
 

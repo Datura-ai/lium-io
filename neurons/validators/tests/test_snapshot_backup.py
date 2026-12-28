@@ -133,6 +133,24 @@ async def test_restore_leaves_out_a_measurement_this_build_cannot_read(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_restore_leaves_out_a_port_check_saved_without_sysbox(monkeypatch):
+    # an older build saved these; read back, one slow image download kept a recovered node at score 0
+    monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 2000.0)
+    redis = KeyValueRedis()
+    redis.values[SNAPSHOT_BACKUP_KEY] = json.dumps({"node_states": {}, "snapshots": [
+        {"key": f"hotkey:{node}:ports", "measured_at": 1000.0, "type": "PortsMeasurement", "measurement": {
+            "verified_port_pairs": [[22, 8000]], "probed_port_count": 1, "declared_port_count": 100, "sysbox_runtime": sysbox,
+        }}
+        for node, sysbox in (("missed", False), ("passed", True))
+    ]})
+    store = SnapshotStore()
+
+    await SnapshotBackup(redis, store).restore_store_from_redis()
+
+    assert store.snapshots == {"hotkey:passed:ports": Snapshot(1000.0, PortsMeasurement(((22, 8000),), 1, 100, True))}
+
+
+@pytest.mark.asyncio
 async def test_unreachable_redis_fails_neither_the_save_nor_the_restore(monkeypatch, caplog):
     monkeypatch.setattr("neurons.validators.src.services.task.check_schedule.time.time", lambda: 2000.0)
     store = SnapshotStore()

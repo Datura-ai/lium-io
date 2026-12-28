@@ -130,7 +130,7 @@ async def test_a_starved_redis_pool_does_not_hold_the_check(monkeypatch):
     ],
 )
 @pytest.mark.asyncio
-async def test_the_marks_the_verifyx_cold_retry_reads_decide(write, stops):
+async def test_the_rent_marks_decide(write, stops):
     redis = FakeRedis()
     ctx = make_ctx(redis=redis)
     write(redis)

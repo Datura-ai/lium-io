@@ -1,5 +1,6 @@
 """DAH-6137: the wave checks a rented node once more when its pod was left on the old GPUs."""
 
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -47,6 +48,22 @@ async def test_a_pod_left_on_old_gpus_is_checked_again_and_its_pass_published(re
     assert [r.score for r in out["results"] if r.executor_info.uuid == LISTED] == [1.0]
     published = rest_service.spec_publisher.publish_machine_specs.await_args.args[0]
     assert [r.executor_info.uuid for r in published] == [LISTED]
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_publish_of_the_rerun_leaves_the_miner_its_results(rest_service, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(miner_service, "RERUN_PUBLISH_SECONDS", 0.01)
+    rest_service.miner_returns(LISTED)
+    _runs(rest_service, _pod_gpus_gone(LISTED), _job_result(LISTED))
+
+    async def hang(*_, **__):
+        await asyncio.sleep(60)
+
+    rest_service.spec_publisher.publish_machine_specs = hang
+
+    out = await asyncio.wait_for(request(rest_service, RentedExecutorsResponse(executors={LISTED: rented()})), 5)
+
+    assert [r.score for r in out["results"] if r.executor_info.uuid == LISTED] == [1.0]
 
 
 @pytest.mark.asyncio
