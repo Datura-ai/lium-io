@@ -140,15 +140,15 @@ async def test_a_container_loss_counts_from_its_first_short_read_not_from_the_li
 
 
 @pytest.mark.asyncio
-async def test_a_report_sent_between_two_short_reads_is_not_newer_than_the_container_loss(context_factory):
+async def test_an_unread_cycle_between_two_short_reads_does_not_move_the_start_of_the_container_loss(context_factory):
     services = _services(None)
-    await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
-    [between] = await _split_cycle(context_factory, services, FakeSSH(error=OSError("ssh gone")), ECC)
+    [first] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    unread = await _split_cycle(context_factory, services, FakeSSH(error=OSError("ssh gone")), ECC)
     [loss] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
 
-    # the backend ignores the count of a scrape older than the newest it has
-    assert between["faults"] == [FAULT_ECC_UNCORRECTED] and loss["faults"] == [FAULT_BELOW_RENTED]
-    assert loss["observed_at"] == between["observed_at"]
+    # the backend ignores the count of a scrape older than the newest it has: nothing newer goes out in between
+    assert unread == [] and first["faults"] == [FAULT_ECC_UNCORRECTED] and loss["faults"] == [FAULT_BELOW_RENTED]
+    assert loss["first_seen_at"] == loss["observed_at"] == first["observed_at"]
 
 
 @pytest.mark.asyncio

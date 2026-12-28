@@ -826,8 +826,10 @@ class RentedGpuDropCheck:
             if drop.has_replacements and not drop.withheld_fault:
                 drop = replace(drop, withheld_fault=await new_cards_withheld(ctx))
             evidence = drop.evidence(rented_total, pod.gpu_count)
-            # no read of the pod's devices is no proof they are back: a listed card's fault alone would end the credit
-            due = not mark.reported or (mark.evidence != evidence and not (listed_only and devices_unread and was_short))
+            # no read of the pod's devices is no proof they are back: a listed card's fault alone would end their credit or
+            # start it later. A listed card carries no credit, so its report, a retry too, waits for the next read
+            waits = listed_only and devices_unread and was_short
+            due = not waits and (not mark.reported or mark.evidence != evidence)
             if due and not held:
                 if redis_required:
                     # the cycle that posts the recovery runs in another process and finds the incident only in Redis
@@ -849,9 +851,6 @@ class RentedGpuDropCheck:
             if mark.reported if drop.pod_devices is not None else not listed_only:
                 # acknowledged, or a host loss with a credit of its own: what changes later counts from its own scrape
                 mark = replace(mark, short_since=None)
-            elif posted and drop.pod_devices is None:
-                # the backend ignores the count of a scrape older than one it has
-                mark = replace(mark, short_since=now_iso)
             await self._save(ctx, pod.pod_id, mark, redis_ok)
             return {
                 "pod_id": pod.pod_id,
