@@ -470,6 +470,8 @@ prepare_sshd_runtime() {
     # the image installs openssh-server: that writes the config last and would keep ours.
     if [ ! -f "$SSHD_CONFIG" ] && ! pgrep -x 'apt|apt-get|dpkg' >/dev/null 2>&1; then
         printf 'Subsystem sftp internal-sftp\n' > "$SSHD_CONFIG" || true
+        # UsePAM is off unless set, and without it pam_env gives SSH sessions none of the renter's /etc/environment
+        [ ! -f "${LIUM_PAM_SSHD:-/etc/pam.d/sshd}" ] || printf 'UsePAM yes\n' >> "$SSHD_CONFIG" || true
     fi
     harden_sshd_config
 }

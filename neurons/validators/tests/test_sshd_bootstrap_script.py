@@ -275,13 +275,16 @@ def test_fallback_owns_bringup_when_image_never_starts_sshd(harness):
 def test_an_image_sshd_whose_config_is_gone_starts_with_a_key_only_one(harness):
     harness.sshd_config.unlink()
     harness.install_sshd_bin(SSHD_STARTS.replace("touch", f"[ -f '{harness.sshd_config}' ] || exit 1\ntouch", 1))
+    pam = harness.sshd_config.with_name("pam_sshd")
+    pam.touch()
 
-    result = harness.run("--grace", "0")
+    result = harness.run("--grace", "0", LIUM_PAM_SSHD=str(pam))
 
     assert result.returncode == 0, result.stdout + result.stderr
     config = harness.sshd_config.read_text()
     assert config.startswith("Subsystem sftp internal-sftp\n")
     assert "\nPasswordAuthentication no\n" in config
+    assert "\nUsePAM yes\n" in config  # without it SSH sessions lose /etc/environment
 
 
 def test_no_config_is_written_while_the_image_still_installs_its_sshd(harness):

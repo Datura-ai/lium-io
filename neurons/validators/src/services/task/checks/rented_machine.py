@@ -51,7 +51,7 @@ from .port_connectivity import PortConnectivityCheck
 from .provider_maintenance import maintenance_failure, maintenance_window_at_cycle_start
 from .rental_owner import rental_of_this_node
 from .rental_verification import _deleting_pod_states
-from .rented_pod_ssh import tcp_connect_fault
+from .rented_pod_ssh import PodSshResult, tcp_connect_fault
 from .task_time import task_seconds_left
 from .port_count import (
     port_count_below_listing_floor,
@@ -1506,13 +1506,15 @@ _REOPEN_SSH_SCRIPT = (
     'config="${LIUM_SSHD_CONFIG:-/etc/ssh/sshd_config}"; '
     'if [ ! -e "$config" ] && [ -x "${LIUM_SSHD_BIN:-/usr/sbin/sshd}" ] && '
     """! grep -qsxE 'apt|apt-get|dpkg' "${LIUM_PROC_DIR:-/proc}"/[0-9]*/comm; then """
-    """printf '%s\\n' 'Subsystem sftp internal-sftp' 'AuthenticationMethods publickey' > "$config"; fi; """
+    """printf '%s\\n' 'Subsystem sftp internal-sftp' 'AuthenticationMethods publickey' > "$config"; """
+    # UsePAM is off unless set, and without it pam_env gives SSH sessions none of the renter's /etc/environment.
+    """[ ! -f "${LIUM_PAM_SSHD:-/etc/pam.d/sshd}" ] || echo 'UsePAM yes' >> "$config"; fi; """
     f"exec sh {IN_CONTAINER_SSH_BOOTSTRAP_PATH}"
 )
 
 
 async def _reopen_closed_ssh(ctx: Context, pod: RentedPod, container: str) -> None:
-    """Run the pod's own SSH bootstrap again when its container runs but its SSH port is closed. Best effort, detached:
+    """Run the pod's own SSH bootstrap again when its container runs but its SSH port does not answer. Best effort, detached:
     the script adopts a running sshd and locks against a second run."""
     if not pod.ssh_port or pod.status != "RUNNING":
         return
@@ -1521,7 +1523,8 @@ async def _reopen_closed_ssh(ctx: Context, pod: RentedPod, container: str) -> No
             probe = await tcp_connect_fault(
                 ctx.executor.address, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
             )
-            if probe.errno != errno.ECONNREFUSED:
+            # docker-proxy, where it answers the port, accepts with nothing listening in the pod: that is no_banner
+            if probe.errno != errno.ECONNREFUSED and probe.result != PodSshResult.NO_BANNER:
                 return
             result = await ctx.ssh.run(
                 f"/usr/bin/docker exec -d -u 0 {shlex.quote(container)} sh -c {shlex.quote(_REOPEN_SSH_SCRIPT)}",

@@ -1630,22 +1630,24 @@ async def test_tenant_enforcement_takes_no_lock_for_a_running_pod_without_a_reco
 
 
 @pytest.mark.parametrize(
-    ("connect_errno", "status", "seconds_left", "reruns"),
+    ("connect_errno", "status", "seconds_left", "reruns", "result"),
     [
-        (111, "RUNNING", None, 1),
-        (None, "RUNNING", None, 0),
-        (113, "RUNNING", None, 0),
-        (111, "REBOOTING", None, 0),
-        (111, "RUNNING", 20, 0),  # inside the reserve kept for the node's result
+        (111, "RUNNING", None, 1, "refused"),
+        (None, "RUNNING", None, 1, "no_banner"),  # docker-proxy accepts, nothing listens in the pod
+        (None, "RUNNING", None, 0, "banner"),
+        (None, "RUNNING", None, 0, "timeout"),
+        (113, "RUNNING", None, 0, "refused"),
+        (111, "REBOOTING", None, 0, "refused"),
+        (111, "RUNNING", 20, 0, "refused"),  # inside the reserve kept for the node's result
     ],
 )
 @pytest.mark.asyncio
 async def test_a_running_pod_whose_ssh_port_is_closed_gets_its_bootstrap_again(
-    monkeypatch, connect_errno, status, seconds_left, reruns
+    monkeypatch, connect_errno, status, seconds_left, reruns, result
 ):
     async def connect(*_args):
         await asyncio.sleep(0)
-        return SimpleNamespace(errno=connect_errno)
+        return SimpleNamespace(errno=connect_errno, result=result)
 
     monkeypatch.setattr(rented_machine_module, "tcp_connect_fault", connect)
     ssh = AsyncMock()
@@ -1694,9 +1696,11 @@ def test_reopening_ssh_restores_a_lost_config_for_an_older_bootstrap(tmp_path, p
     script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
     script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
     env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_SSHD_CONFIG": str(tmp_path / "sshd_config"),
-           "LIUM_SSHD_BIN": "/bin/true", "LIUM_PROC_DIR": str(tmp_path)}
+           "LIUM_SSHD_BIN": "/bin/true", "LIUM_PROC_DIR": str(tmp_path), "LIUM_PAM_SSHD": str(tmp_path / "bootstrap.sh")}
     result = subprocess.run(["sh", "-c", script], capture_output=True, env=env)
     assert (result.returncode == 0, (tmp_path / "sshd_config").exists()) == (starts, starts)
+    if starts:  # any existing file stands in for /etc/pam.d/sshd
+        assert "UsePAM yes\n" in (tmp_path / "sshd_config").read_text()
 
 
 @pytest.mark.parametrize("args, kept", [([], False), (["--watchdog-loop"], True)])
