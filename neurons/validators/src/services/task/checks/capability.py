@@ -350,7 +350,9 @@ class CapabilityCheck:
                 passed=True,
                 event=event,
                 updates=updates,
-                measurement=CapabilityMeasurement(result.metrics) if all_cards_proven else None,
+                measurement=(
+                    CapabilityMeasurement(result.metrics) if all_cards_proven and not ctx.config.first_pass else None
+                ),
             )
 
         # Build detailed failure information

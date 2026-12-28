@@ -13798,7 +13798,14 @@ def _state(**overrides) -> ContainerStateSnapshot:
 
 
 async def _create_failing_at_add_public_keys(
-    docker_service, monkeypatch, *, state, exec_error, failure_step="add_public_keys", container_missing=False
+    docker_service,
+    monkeypatch,
+    *,
+    state,
+    exec_error,
+    failure_step="add_public_keys",
+    container_missing=False,
+    workload_kind=WorkloadKind.FILLER,
 ):
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(
@@ -13810,6 +13817,7 @@ async def _create_failing_at_add_public_keys(
     monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup)
     payload = _filler_create_payload()
     payload.docker_image = _CUDA_IMAGE
+    payload.workload_kind = workload_kind
 
     result = await docker_service.create_container(
         payload=payload,
@@ -13894,8 +13902,8 @@ def _failure_error_field(result: FailedContainerRequest) -> str:
 async def test_a_key_injection_that_fails_on_an_exiting_image_names_the_image(
     docker_service, monkeypatch, state, expected_backend_marker
 ):
-    delays = docker_service_module.FILLER_LOG_TAIL_REREAD_DELAYS_S
-    monkeypatch.setattr(docker_service_module, "FILLER_LOG_TAIL_REREAD_DELAYS_S", (0,) * len(delays))
+    delays = docker_service_module.EXIT_LOG_TAIL_REREAD_DELAYS_S
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,) * len(delays))
 
     result = await _create_failing_at_add_public_keys(
         docker_service, monkeypatch, state=state, exec_error=_EXEC_KILLED_BY_EXIT
@@ -13928,7 +13936,127 @@ async def test_a_filler_that_exits_at_start_sends_its_log_tail_as_its_own_detail
 
     detail_fields = json.loads(result.detail.split(" >>> ", 1)[1])
     assert detail_fields["container_logs_tail"] == "error: missing --pool"
+    assert result.container_output is None
     assert "missing --pool" not in detail_fields["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_renters_container_output_travels_in_its_own_field_alone(docker_service, monkeypatch, caplog) -> None:
+    """DAH-8874: the output can hold the renter's secrets: not in the detail, the headline, the repr or a log line of
+    the create itself. The cleanup, mocked here, logs a failed container's last output in its diagnostics as before."""
+    build_run_spec = docker_service._build_rental_container_run_spec
+
+    def with_a_group_key(**kwargs):  # what only the run spec adds, as the keys of a group rental
+        run_spec = build_run_spec(**kwargs)
+        run_spec.environment["GROUP_KEY"] = "group-key-123"
+        return run_spec
+
+    monkeypatch.setattr(docker_service, "_build_rental_container_run_spec", with_a_group_key)
+    docker_service.rental_docker_client_factory.client.container_log_tail = AsyncMock(
+        return_value="Traceback\ngroup-key-123\nKeyError: 'renter output'\n"
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = await _create_failing_at_add_public_keys(
+            docker_service,
+            monkeypatch,
+            state=_state(status="exited", running=False, exit_code=1),
+            exec_error=_EXEC_KILLED_BY_EXIT,
+            workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        )
+
+    assert result.container_output == "Traceback\n***\nKeyError: 'renter output'"
+    assert result.build_log_tail is None  # an older backend puts that one into the error text
+    logged = [f"{record.getMessage()} {getattr(record.msg, 'extra', '')}" for record in caplog.records]
+    assert not [text for text in [result.msg, result.detail, str(result), *logged] if "renter output" in text]
+
+
+@pytest.mark.asyncio
+async def test_a_renters_container_that_exits_after_the_key_step_still_sends_its_output(
+    docker_service, monkeypatch
+) -> None:
+    """DAH-8874: the last State read before "created" finds it stopped; no exec failed before that."""
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,))
+    client = docker_service.rental_docker_client_factory.client
+    client.running = False
+    calls: list[str] = []
+
+    async def log_tail(**_kwargs) -> str:
+        calls.append("log")
+        return "KeyError: 'renter output'\n"
+
+    async def cleanup(**_kwargs) -> bool:
+        calls.append("cleanup")
+        return False
+
+    client.container_log_tail = log_tail
+    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup)
+    payload = _filler_create_payload()
+    payload.workload_kind = WorkloadKind.CUSTOMER_RENTAL
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_filler_executor_info(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "finalize"
+    assert calls == ["log", "cleanup"]
+    assert result.container_output == "KeyError: 'renter output'"
+    assert "renter output" not in result.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_step", ["jupyter_setup", "set_environment"])
+@pytest.mark.parametrize(
+    ("state", "sent"),
+    [
+        pytest.param({"status": "restarting", "restarting": True, "exit_code": 1, "restart_count": 2}, True, id="crash-loop"),
+        pytest.param({"status": "running", "exit_code": 1, "restart_count": 2}, True, id="crash-loop-between-restarts"),
+        pytest.param({"status": "exited", "running": False, "exit_code": 1}, True, id="exited"),
+        pytest.param({"status": "exited", "running": False, "exit_code": 137}, False, id="killed"),
+        pytest.param({"status": "running"}, False, id="still-running"),
+    ],
+)
+async def test_a_step_that_fails_with_a_plain_error_sends_the_output_only_when_the_image_exited(
+    docker_service, monkeypatch, failing_step, state, sent
+) -> None:
+    """DAH-8874: the error of these steps does not say that the container exited; its State does."""
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service_module, "EXIT_LOG_TAIL_REREAD_DELAYS_S", (0,))
+    client = docker_service.rental_docker_client_factory.client
+    client.inspect_container_state = AsyncMock(return_value=_state(**state))
+    client.container_log_tail = AsyncMock(return_value="KeyError: 'renter output'\n")
+    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        docker_service,
+        "generate_portMappings",
+        AsyncMock(return_value=([(22, 20010, 20010), (8888, 20020, 20020)], (8888, 20020))),
+    )
+    failing = {
+        "jupyter_setup": ("run_jupyter", AsyncMock(side_effect=RuntimeError("docker exec failed"))),
+        "set_environment": ("add_environment_variables_with_rental_docker", AsyncMock(return_value="exec refused")),
+    }
+    monkeypatch.setattr(docker_service, *failing[failing_step])
+    payload = _filler_create_payload()
+    payload.workload_kind = WorkloadKind.CUSTOMER_RENTAL
+    payload.enable_jupyter = failing_step == "jupyter_setup"
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_filler_executor_info(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert failing[failing_step][1].await_count == 1
+    assert result.container_output == ("KeyError: 'renter output'" if sent else None)
+    assert client.container_log_tail.await_count == (1 if sent else 0)
+    assert "renter output" not in result.detail
 
 
 @pytest.mark.asyncio
@@ -13950,7 +14078,7 @@ async def test_a_restarting_filler_whose_first_log_read_is_empty_is_read_again_b
     # other tasks in the loop sleep through the same stub (CI saw their 15 s waits): give the re-reads
     # delays nothing else uses and count only those
     reread_delays = (0.101, 0.102, 0.103)
-    monkeypatch.setattr("services.docker_service.FILLER_LOG_TAIL_REREAD_DELAYS_S", reread_delays)
+    monkeypatch.setattr("services.docker_service.EXIT_LOG_TAIL_REREAD_DELAYS_S", reread_delays)
 
     result = await _create_failing_at_add_public_keys(
         docker_service,
@@ -14123,7 +14251,7 @@ async def test_a_failed_mount_in_the_volume_setup_exec_fails_the_encryption(
 
     assert result.failure_step == "encrypted_volume_setup"
     assert result.volume_encryption_status == VolumeEncryptionStatus.FAILED
-    inspect.assert_not_awaited()
+    inspect.assert_awaited_once()  # whether the image exited, for its output (DAH-8874); the setup's answer needs no State
 
 
 # prod 3 Nov: a renter image exiting at start ("workspace mount required") failed the setup exec itself
