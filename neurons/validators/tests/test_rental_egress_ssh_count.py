@@ -1,4 +1,5 @@
-"""Per-pod SSH counting rules (LIUM-SSH-COUNT): reconciled with the egress apply, never flushed, never failing it."""
+"""Per-pod counting rules and the limit on new connections (LIUM-SSH-COUNT): reconciled with the egress apply, never
+flushed, never failing it."""
 
 import os
 import shutil
@@ -16,6 +17,7 @@ echo "$*" >> "$STATE/ops"
 op=$1; chain=$2; shift 2
 f="$STATE/$chain"
 [ "$op $chain" = "${FAIL_ON:-}" ] && exit 4
+[ "$op $*" = "${FAIL_RULE:-}" ] && exit 2
 case "$op" in
   -L) [ -f "$f" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
   -N) [ -f "$f" ] && exit 1; : > "$f" ;;
@@ -56,20 +58,21 @@ def _rules(state, chain=COUNT_CHAIN):
     return (state / chain).read_text().splitlines()
 
 
-def test_each_pod_bridge_gets_its_two_counting_rules_behind_the_egress_jump(tmp_path):
+def test_each_pod_bridge_gets_its_rules_behind_the_egress_jump(tmp_path):
     env, state, root = _host(tmp_path)
 
     _run(link_local_drop_script("br-0123456789ab", ["docker0", A], root, counted=[A]), env)
 
     assert _rules(state) == list(rental_egress._count_rules(A))
-    # counting only: no target, and the shared and docker0 bridges get none
-    assert all("-j" not in rule for rule in _rules(state))
+    # only the last one, the limit, has a target
+    assert [rule for rule in _rules(state) if "-j" in rule] == [rental_egress.new_connection_limit_rule(A)]
+    assert _rules(state)[-1] == rental_egress.new_connection_limit_rule(A)
     docker_user = _rules(state, "DOCKER-USER")
     assert docker_user[0] in (f"-j {chain}" for chain in rental_egress.CHAINS)
     assert docker_user[1] == f"-j {COUNT_CHAIN}"
 
 
-def test_each_pod_bridge_counts_its_new_outbound_connections_without_dropping_any(tmp_path):
+def test_each_pod_bridge_counts_all_its_new_outbound_connections(tmp_path):
     env, state, root = _host(tmp_path)
 
     _run(link_local_drop_script("br-0123456789ab", ["docker0", A], root, counted=[A]), env)
@@ -116,6 +119,26 @@ def test_a_counting_failure_is_reported_and_never_fails_the_apply(tmp_path):
     assert _rules(state) == []
 
 
+def test_a_host_that_cannot_add_the_limit_reports_it_and_keeps_the_counts(tmp_path):
+    env, state, root = _host(tmp_path)
+    limit = rental_egress.new_connection_limit_rule(A)
+
+    out = _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), {**env, "FAIL_RULE": f"-A {limit}"})
+
+    assert f"{COUNT_FAILED}: {limit}" in out.splitlines()
+    assert _rules(state) == [rule for rule in rental_egress._count_rules(A) if rule != limit]
+
+
+def test_a_limit_with_other_numbers_is_replaced(tmp_path):
+    env, state, root = _host(tmp_path)
+    old = rental_egress.new_connection_limit_rule(A).replace("300/sec", "200/sec")
+    (state / COUNT_CHAIN).write_text(f"{old}\n")
+
+    _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), env)
+
+    assert _rules(state) == list(rental_egress._count_rules(A))
+
+
 def test_a_check_that_errors_adds_no_second_copy(tmp_path):
     # 1 is "no such rule"; any other failed check must not add a rule that may already be there (double counting)
     env, state, root = _host(tmp_path)
@@ -138,9 +161,10 @@ def test_cleanup_removes_the_counting_chain_and_its_jump(tmp_path):
 
 
 # A pod's namespace behind an interface named like its bridge, forwarded to a sink, with the kernel's own iptables.
-# argv: the count step. Prints, per phase: packets sent, packets the sink's side got, new count, over-limit count.
+# argv: the count step. Prints per phase, summed up since the start: connections that got through, counted as new and
+# dropped, and packets of the open flow (port 999) that got through; last, the seconds the steady phase took.
 _KERNEL = r"""
-import re, subprocess, sys, time
+import subprocess, sys, time
 sh = lambda c: subprocess.run(c, shell=True, check=True, capture_output=True, text=True).stdout
 pod = subprocess.Popen(["unshare", "-n", "sleep", "120"])
 time.sleep(0.5)
@@ -149,37 +173,41 @@ sh(f"ip link add br-aaaaaaaaaaaa type veth peer name eth0 netns {pod.pid}; ip ad
    "ip link set br-aaaaaaaaaaaa up; ip link add sink type dummy; ip addr add 10.98.0.1/24 dev sink; ip link set sink up; "
    "ip neigh add 10.98.0.9 lladdr 02:00:00:00:00:09 dev sink; sysctl -qw net.ipv4.ip_forward=1; "
    "iptables -N DOCKER-USER; iptables -A DOCKER-USER -d 169.254.0.0/16 -j DROP; iptables -I FORWARD -j DOCKER-USER; "
-   "iptables -A FORWARD -o sink")
+   "iptables -A FORWARD -o sink -p udp ! --dport 999; iptables -A FORWARD -o sink -p udp --dport 999")
 sh(IN + "sh -c 'ip addr add 10.99.0.2/24 dev eth0; ip link set eth0 up; ip route add default via 10.99.0.1'")
-apply = lambda: sh("IPT='iptables -w'; " + sys.argv[1])
+def apply():
+    out = sh("IPT='iptables -w'; " + sys.argv[1])
+    assert "not applied" not in out, out  # iptables-nft 1.8.7 prints a rule its -C finds
 SEND = '''
 import socket, sys, time
-first, n, rate = map(int, sys.argv[1:])
+first, n, rate, flow = map(int, sys.argv[1:])
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("", 5000))
 t = time.monotonic()
 for i in range(n):
     s.sendto(b"x", ("10.98.0.9", first + i))
+    if flow: s.sendto(b"x", ("10.98.0.9", 999))
     if rate and i % 10 == 9: time.sleep(max(0, t + (i + 1) / rate - time.monotonic()))
     elif not rate and i % 100 == 99: time.sleep(0.002)
 '''
-def counts():
-    chain = [l.split() for l in sh("iptables -vxnL LIUM-SSH-COUNT").splitlines() if "ctstate" in l]
-    sink = [l.split() for l in sh("iptables -vxnL FORWARD").splitlines() if " sink " in l]
-    return int(sink[0][0]), *(int(l[0]) for l in chain)
-def send(first, n, rate):
-    subprocess.run([*IN.split(), sys.executable, "-c", SEND, str(first), str(n), str(rate)], check=True)
-    print("sent", n, *counts())
+def show():
+    rows = lambda chain, word: [int(l.split()[0]) for l in sh(f"iptables -vxnL {chain}").splitlines() if word in l]
+    (passed, flow), (new, dropped) = rows("FORWARD", " sink "), rows("LIUM-SSH-COUNT", "ctstate")
+    print(passed, new, dropped, flow)
+def send(first, n, rate, flow=0):
+    subprocess.run([*IN.split(), sys.executable, "-c", SEND, str(first), str(n), str(rate), str(flow)], check=True)
 try:
-    assert not apply().strip()
-    send(1000, 500, 250)      # below the limit
-    send(2000, 9000, 0)       # a burst below 10,000
-    assert not apply().strip()
-    print("sent", 0, *counts())  # an apply keeps the counters
-    send(20000, 40000, 0)     # empties the bucket
-    before = counts()[2]; t = time.monotonic()
-    send(1000, 0, 0)
-    send(61000, 3000, 1000)   # three seconds at 1,000 a second
-    print("steady", counts()[2] - before, round(time.monotonic() - t, 2))
+    apply()
+    send(1000, 500, 250); show()      # below the limit
+    send(2000, 9000, 0); show()       # a burst below 10,000
+    send(999, 1, 0)                   # opens the flow
+    send(20000, 40000, 0); show()     # uses the burst up
+    apply()
+    show()                            # a second apply
+    t = time.monotonic()
+    send(61000, 3000, 1000, flow=1)   # three seconds at 1,000 a second, a packet of the open flow with each
+    seconds = time.monotonic() - t
+    show(); print(seconds)
 finally:
     pod.kill()
 """
@@ -189,19 +217,20 @@ finally:
     not shutil.which("iptables") or not shutil.which("sudo") or subprocess.run(["sudo", "-n", "true"]).returncode,
     reason="needs root and iptables",
 )
-def test_the_kernel_counts_only_the_excess_and_drops_nothing():
+def test_the_kernel_drops_only_the_excess_and_no_packet_of_an_open_connection():
     done = subprocess.run(
         ["sudo", "-n", "unshare", "-n", sys.executable, "-c", _KERNEL, rental_egress.ssh_count_step([A])],
         capture_output=True, text=True, timeout=110,
     )
     assert done.returncode == 0, done.stderr
-    lines = [line.split() for line in done.stdout.splitlines()]
-    steps = [tuple(map(int, line[1:])) for line in lines if line[0] == "sent"]
+    *phases, seconds = done.stdout.splitlines()
+    below, burst, used_up, again, steady = [tuple(map(int, line.split())) for line in phases]
 
-    sent = 0
-    for n, passed, new, _ in steps:
-        sent += n
-        assert passed == new == sent  # every connection got through and was counted once
-    assert [over for *_, over in steps[:3]] == [0, 0, 0]
-    steady, seconds = next((int(line[1]), float(line[2])) for line in lines if line[0] == "steady")
-    assert abs(steady - (3000 - 300 * seconds)) < 300
+    assert below == (500, 500, 0, 0)
+    assert burst == (9500, 9500, 0, 0)
+    assert again == used_up  # a second apply keeps the counters
+    # every new connection is counted, the dropped ones too; the open flow's first packet is one of them
+    assert [new for _, new, *_ in (used_up, steady)] == [49501, 52501]
+    assert all(passed + dropped + 1 == new for passed, new, dropped, _ in (used_up, steady))
+    assert abs(steady[0] - used_up[0] - 300 * float(seconds)) < 300
+    assert steady[3] - used_up[3] == 3000  # the open flow lost nothing while new connections were dropped
