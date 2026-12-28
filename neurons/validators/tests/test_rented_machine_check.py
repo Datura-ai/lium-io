@@ -1731,6 +1731,21 @@ def test_reopening_ssh_forgets_a_watchdog_pid_another_process_took(tmp_path, arg
     assert (tmp_path / "sshd-watchdog.pid").exists() is kept
 
 
+@pytest.mark.parametrize("name, kept", [("renter-app", False), ("sshd", True)])
+def test_reopening_ssh_forgets_an_sshd_pid_another_process_took(tmp_path, name, kept):
+    (tmp_path / "bootstrap.sh").write_text("true\n")
+    (tmp_path / name).write_text("#!/bin/sh\nread x\n")
+    (tmp_path / name).chmod(0o755)
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+    with subprocess.Popen([tmp_path / name], stdin=subprocess.PIPE) as process:
+        (tmp_path / "sshd.pid").write_text(f"{process.pid}\n")
+        env = {"LIUM_RUN_DIR": str(tmp_path), "LIUM_PROC_TCP_FILES": "/dev/null"}
+        subprocess.run(["sh", "-c", script], check=True, env=env)
+
+    assert (tmp_path / "sshd.pid").exists() is kept
+
+
 def _recovery_redis(lock, marks: dict[str, str]) -> Mock:
     return Mock(
         backend_create_inflight=AsyncMock(return_value=False),

@@ -364,11 +364,16 @@ def test_tolerates_losing_the_sshd_start_race(harness):
     assert "sshd was started concurrently" in result.stdout
 
 
-def test_fallback_adopt_after_bind_race_reloads_hardened_config(harness):
+@pytest.mark.parametrize("name, reloaded", [("sshd", True), ("renter-app", False)])
+def test_fallback_adopt_after_bind_race_reloads_hardened_config(harness, tmp_path, name, reloaded):
     """The adopted (image-started) sshd loaded the pre-hardening config, so the
-    fallback path must SIGHUP the master after hardening — not just converge."""
+    fallback path must SIGHUP the master after hardening — not just converge.
+    A number left from before a container restart can be another process, which SIGHUP would end."""
     harness.install_sshd_bin(SSHD_LOSES_BIND_RACE)
-    master = subprocess.Popen(["/bin/sleep", "60"])
+    program = tmp_path / "processes" / name
+    program.parent.mkdir()
+    harness._write_executable(program, "#!/bin/sh\nread x\n")
+    master = subprocess.Popen([program], stdin=subprocess.PIPE)
     (harness.run_dir / "sshd.pid").write_text(f"{master.pid}\n")
 
     try:
@@ -376,9 +381,9 @@ def test_fallback_adopt_after_bind_race_reloads_hardened_config(harness):
 
         assert result.returncode == 0, result.stdout + result.stderr
         assert "sshd was started concurrently" in result.stdout
-        assert f"Sent SIGHUP to sshd (pid {master.pid})" in result.stdout
-        # SIGHUP's default disposition terminates sleep — proof it was delivered.
-        assert master.wait(timeout=5) == -signal.SIGHUP
+        assert (f"Sent SIGHUP to sshd (pid {master.pid})" in result.stdout) is reloaded
+        # SIGHUP's default disposition terminates the shell — proof it was delivered.
+        assert (master.wait(timeout=5) == -signal.SIGHUP) if reloaded else (master.poll() is None)
     finally:
         if master.poll() is None:
             master.kill()

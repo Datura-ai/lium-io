@@ -402,7 +402,8 @@ reload_sshd_if_config_changed() {
             case "${sshd_pid:-}" in
                 *[!0-9]* | "") continue ;;
             esac
-            if kill -0 "$sshd_pid" 2>/dev/null; then
+            # a number left from before a container restart can be a renter's process, which SIGHUP would end
+            if grep -qsx sshd "/proc/$sshd_pid/comm"; then
                 kill -HUP "$sshd_pid" 2>/dev/null || true
                 log "Sent SIGHUP to sshd (pid $sshd_pid) to load hardened config"
                 return 0
