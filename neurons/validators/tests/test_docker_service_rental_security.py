@@ -773,9 +773,11 @@ async def test_s3fs_cache_keeps_the_nodes_sizing_lock_until_allocated(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hangs_in", ["setup", "cleanup"])
+@pytest.mark.parametrize("hangs_in, sibling_running", [
+    ("setup", True), ("setup", False), ("cleanup", False),
+], ids=["sibling_running", "sibling_attaching", "cleanup"])
 async def test_a_hung_s3fs_setup_lets_the_nodes_next_pod_size_its_disk(
-    docker_service, executor_info, keypair, monkeypatch, hangs_in
+    docker_service, executor_info, keypair, monkeypatch, hangs_in, sibling_running
 ):
     ssh_client = InstalledPluginSSHClient(docker_service_module.S3FS_PLUGIN_IMAGE)
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
@@ -812,13 +814,19 @@ async def test_a_hung_s3fs_setup_lets_the_nodes_next_pod_size_its_disk(
         async with lock, creates.starts_with_external_volume("next-pod", node, payload.external_volume_info.name):
             if hangs_in == "setup":
                 assert not create.done()
-                ssh_client.holders = ssh_client.running = "0123456789ab\n"
+                if sibling_running:
+                    ssh_client.holders = ssh_client.running = "0123456789ab\n"
                 answered.set()
+                if not sibling_running:
+                    # Keep the sibling's sizing turn open while docker ps still shows no pod.
+                    await create
         result = await create
 
     assert getattr(result, "failure_step", None) == ("external_volume_creation" if hangs_in == "cleanup" else None)
     if hangs_in == "setup":
         assert not any("docker plugin" in c and "plugin inspect" not in c for c in ssh_client.commands)
+        spec = docker_service.rental_docker_client_factory.client.run_specs[0]
+        assert any(v.target == "/mnt" and v.driver == "s3fs-celium-volume-safe" for v in spec.volumes)
     assert not lock.locked()
 
 
