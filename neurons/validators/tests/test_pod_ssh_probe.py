@@ -99,6 +99,31 @@ async def test_a_connect_that_never_completes_is_timeout():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lost", "result"), [(2, PodSshResult.NO_BANNER), (3, PodSshResult.TIMEOUT)]
+)
+async def test_a_lost_connection_is_followed_by_a_new_one(lost, result):
+    # NO_BANNER: this server accepts and closes, so the connect after the lost ones got through
+    server, port = await _serve(lambda _r, w: w.close())
+    real_dial = rented_pod_ssh.dial_public
+    dials = []
+
+    async def dial(*args):
+        dials.append(args)
+        if len(dials) <= lost:
+            await asyncio.sleep(10)
+        return await real_dial(*args)
+
+    try:
+        with patch("services.task.checks.rented_pod_ssh.dial_public", new=dial):
+            assert await tcp_connect_fault("127.0.0.1", port, timeout=2.5) == ConnectOutcome(result)
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert len(dials) == 3
+
+
+@pytest.mark.asyncio
 async def test_connect_and_key_exchange_share_one_deadline():
     accepted: list[asyncio.StreamWriter] = []
     silent, port = await _serve(lambda _r, w: accepted.append(w))

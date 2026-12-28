@@ -8,6 +8,8 @@ changes a score.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
 from typing import NamedTuple
 
 import asyncssh
@@ -22,6 +24,16 @@ class ConnectOutcome(NamedTuple):
     result: PodSshResult
     # The OS error behind a failed connect (ECONNREFUSED, EHOSTUNREACH, …); None otherwise.
     errno: int | None = None
+
+
+async def _dial(host: str, port: int) -> socket.socket:
+    """``dial_public``, on a new connection after one second and again after two. Some routes lose every packet of one
+    connection and carry the next; the kernel's own retries keep the source port, so they are lost with it."""
+    for _ in range(2):
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(1):
+                return await dial_public(host, port)
+    return await dial_public(host, port)
 
 
 async def tcp_connect_fault(host: str, port: int, timeout: float) -> ConnectOutcome:
@@ -42,7 +54,7 @@ async def tcp_connect_fault(host: str, port: int, timeout: float) -> ConnectOutc
     deadline = asyncio.get_running_loop().time() + timeout
     try:
         async with asyncio.timeout_at(deadline):
-            sock = await dial_public(host, port)
+            sock = await _dial(host, port)
     except TimeoutError:
         return ConnectOutcome(PodSshResult.TIMEOUT)
     except OSError as exc:
