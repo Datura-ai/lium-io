@@ -3555,10 +3555,13 @@ class _InflightCreateRegistry:
     ) -> AsyncIterator[bool]:
         """False while another pod starts with the volume: that pod's own delete or failed start removes it."""
         async with self._external_volume_turn(executor, volume_name):
-            yield not any(
-                (node, name) == (executor, volume_name) and pod != pod_id
-                for node, name, pod in self._external_volume_starts
-            )
+            yield not self.other_pod_starts_with_external_volume(pod_id, executor, volume_name)
+
+    def other_pod_starts_with_external_volume(self, pod_id: str, executor: ExecutorKey, volume_name: str) -> bool:
+        return any(
+            (node, name) == (executor, volume_name) and pod != pod_id
+            for node, name, pod in self._external_volume_starts
+        )
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
@@ -10607,6 +10610,7 @@ class DockerService:
         log_tag: str,
         sysbox_subuid_base: int | None,
         cache_before: float,
+        other_pod_starts: bool = False,
     ):
         """From `cache_before` (time.monotonic()) on the host makes no cache disk: the Volume then works without one."""
         # The name arrives from the backend and lands in a plugin alias, a volume
@@ -10658,6 +10662,7 @@ class DockerService:
             mount_options=mount_options,
             log_extra=log_extra,
             cache_before=cache_before,
+            other_pod_starts=other_pod_starts,
         )
 
         create_command: str = (
@@ -10704,12 +10709,21 @@ class DockerService:
         mount_options: str,
         log_extra: dict,
         cache_before: float,
+        other_pod_starts: bool,
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
-        # Another pod may already be attaching the Volume, even before it has a container in `docker ps`.
-        enabled = await ssh_client.run(f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}")
-        if enabled.exit_status == 0 and (enabled.stdout or "").strip() == "true":
-            return []
+        # A disable cuts every pod on the instance off its Volume, so another pod's running one stays as it is. A pod
+        # alone with it (its own old container is stopped by now) gets it set up again: the backend may have replaced
+        # the keys, and a restart of Docker drops the cache disk. An unreadable list counts as another pod
+        running = await ssh_client.run(
+            f"/usr/bin/docker ps -q --filter volume={shlex.quote(volume_info.name)}"
+        )
+        if other_pod_starts or running.exit_status != 0 or (running.stdout or "").strip():
+            enabled = await ssh_client.run(f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}")
+            if enabled.exit_status == 0 and (enabled.stdout or "").strip() == "true":
+                return []
+        else:
+            await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias} -f")
 
         install_command: str = (
             f"/usr/bin/docker plugin install {plugin_image} "
@@ -10730,7 +10744,7 @@ class DockerService:
             f"/usr/bin/docker plugin set {plugin_alias} {shlex.quote(f'DEFAULT_S3FSOPTS={mount_options}')}",
         ]
         results = [install_result] + [await ssh_client.run(command) for command in commands]
-        # install leaves the instance disabled so it picks up the cache mount on enable
+        # between disable and enable: disable drops the instance's mounts, enable takes the ones that are there
         # the deadline goes along on the host's own clock: a command that reaches the host late is refused there
         remaining = cache_before - time.monotonic()
         host_uptime = None
@@ -14467,6 +14481,9 @@ class DockerService:
                         log_tag=log_tag,
                         sysbox_subuid_base=sysbox_subuid_base,
                         cache_before=cache_before,
+                        other_pod_starts=inflight_creates.other_pod_starts_with_external_volume(
+                            payload.pod_id, executor_key(payload), external_volume_info.name
+                        ),
                     )
                     if success:
                         # Add profiler for docker volume creation

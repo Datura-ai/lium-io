@@ -1133,12 +1133,16 @@ class InstalledPluginSSHClient(RecordingSSHClient):
     # answers `plugin inspect` with the installed instance's reference, `docker ps` with the containers holding the
     # volume, `plugin rm` with plugin_rm_exit, every other command with `stdout`
     # `disabled`: the instance was left disabled, so `volume rm` fails (and the volume keeps it in use) until enabled
-    def __init__(self, reference: str, stdout: str = "", plugin_rm_exit: int = 0, holders: str = "", disabled=False):
+    # `holders`: the volume's containers, stopped ones too; `running`: only the running ones
+    def __init__(
+        self, reference: str, stdout: str = "", plugin_rm_exit: int = 0, holders: str = "", disabled=False, running=""
+    ):
         super().__init__(stdout=stdout)
         self.reference = reference
         self.plugin_rm_exit = plugin_rm_exit
         self.holders = holders
         self.disabled = disabled
+        self.running = running
 
     async def run(self, command, *args, **kwargs):
         self.commands.append(command)
@@ -1150,6 +1154,8 @@ class InstalledPluginSSHClient(RecordingSSHClient):
             return SimpleNamespace(stdout="false\n" if self.disabled else "true\n", stderr="", exit_status=0)
         if command.startswith("/usr/bin/docker ps -aq --filter volume="):
             return SimpleNamespace(stdout=self.holders, stderr="", exit_status=0)
+        if command.startswith("/usr/bin/docker ps -q --filter volume="):
+            return SimpleNamespace(stdout=self.running, stderr="", exit_status=0)
         if command.startswith("/usr/bin/docker plugin enable "):
             self.disabled = False
         if command.startswith("/usr/bin/docker volume rm ") and self.disabled:
@@ -1282,14 +1288,19 @@ async def test_an_instance_of_another_build_left_disabled_is_still_replaced(dock
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reference, holders", [
-    (docker_service_module.S3FS_PLUGIN_IMAGE, ""),  # another start has the Volume but no container yet
-    ("docker.io/mochoa/s3fs-volume-plugin:latest", "0123456789ab\n"),
+@pytest.mark.parametrize("reference, running, other_pod_starts, reused", [
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "", True, True),  # another start has the Volume but no container yet
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "0123456789ab\n", False, True),
+    # a reboot: only the pod's own stopped container has the Volume, whose keys may be new
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "", False, False),
+    # review on #2397: that container keeps the volume, so `plugin rm` failed after `disable -f` and the pod came back
+    # without its Volume; the old build serves it on
+    ("docker.io/mochoa/s3fs-volume-plugin:latest", "", False, False),
 ])
-async def test_a_start_reuses_the_enabled_volume_plugin(docker_service, monkeypatch, reference, holders):
-    # review on #2397: an edit/reboot parks the pod's stopped container, which keeps the volume; `plugin rm` then
-    # failed after `disable -f` and the pod came back without its Volume
-    ssh_client = InstalledPluginSSHClient(reference, holders=holders)
+async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
+    docker_service, monkeypatch, reference, running, other_pod_starts, reused
+):
+    ssh_client = InstalledPluginSSHClient(reference, holders="0123456789ab\n", running=running)
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
 
     is_success, _ = await docker_service.create_s3fs_volume(
@@ -1299,13 +1310,21 @@ async def test_a_start_reuses_the_enabled_volume_plugin(docker_service, monkeypa
         log_tag="tag",
         sysbox_subuid_base=None,
         cache_before=0,
+        other_pod_starts=other_pod_starts,
     )
 
     assert is_success is True
-    assert "/usr/bin/docker volume rm celium-volume-safe" not in ssh_client.commands
-    assert all("plugin inspect" in c for c in ssh_client.commands if "docker plugin" in c)
+    alias = "s3fs-celium-volume-safe"
+    assert not any("docker volume rm" in c or f"plugin rm {alias}" in c for c in ssh_client.commands)
+    changes = [c for c in ssh_client.commands if "docker plugin" in c and "plugin inspect" not in c]
+    if reused:
+        assert changes == []
+    else:
+        assert changes[0] == f"/usr/bin/docker plugin disable {alias} -f"
+        assert any(f"plugin set {alias} AWSACCESSKEYID=" in c for c in changes)
+        assert changes[-1] == f"/usr/bin/docker plugin enable {alias}"
     command = docker_service.execute_and_stream_logs.await_args.kwargs["command"]
-    assert "volume create -d s3fs-celium-volume-safe celium-volume-safe" in command
+    assert f"volume create -d {alias} celium-volume-safe" in command
 
 
 @pytest.mark.asyncio
@@ -1372,8 +1391,8 @@ async def test_create_s3fs_volume_refuses_an_unsafe_volume_name(
 
 @pytest.mark.asyncio
 async def test_the_cache_disk_is_set_up_between_disable_and_enable(docker_service, monkeypatch):
-    # DAH-7320: enable picks up the cache mount made while the plugin was disabled
-    ssh_client = InstalledPluginSSHClient("", stdout="5000\n")
+    # DAH-7320: disable drops the instance's mounts and enable takes the ones that are there
+    ssh_client = InstalledPluginSSHClient(f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", stdout="5000\n")
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
 
     await docker_service.create_s3fs_volume(
@@ -1386,7 +1405,7 @@ async def test_the_cache_disk_is_set_up_between_disable_and_enable(docker_servic
     )
 
     alias = "s3fs-celium-volume-safe"
-    order = [f"--alias {alias} --grant-all-permissions --disable", "s3fs_cache_ready", f"docker plugin enable {alias}"]
+    order = [f"docker plugin disable {alias} -f", "s3fs_cache_ready", f"docker plugin enable {alias}"]
     positions = [next(i for i, c in enumerate(ssh_client.commands) if step in c) for step in order]
     assert positions == sorted(positions)
     # the cache options are the plugin's own (s3fs_volume_plugin/s3fs): in the mount options a Docker restart would
@@ -1403,7 +1422,7 @@ async def test_the_host_gets_the_cache_deadline_on_its_own_clock(
     docker_service, monkeypatch, seconds_left, host_uptime, deadline
 ):
     # a setup that hung until the node's next pod sized its disk makes no cache disk; the Volume still comes up
-    ssh_client = InstalledPluginSSHClient(docker_service_module.S3FS_PLUGIN_IMAGE, stdout=host_uptime, disabled=True)
+    ssh_client = InstalledPluginSSHClient(f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}", stdout=host_uptime)
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
 
     success, _ = await docker_service.create_s3fs_volume(
