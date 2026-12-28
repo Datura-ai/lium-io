@@ -578,6 +578,25 @@ async def test_the_board_part_number_goes_out_with_the_gpu_details(context_facto
     assert result.updates["state"].specs == {"os": "Ubuntu", "gpu": {"count": 2, "details": sent}}
 
 
+@pytest.mark.asyncio
+async def test_a_backend_without_the_board_part_field_reads_the_details_as_before(context_factory):
+    from pydantic import BaseModel
+
+    # Like lium-platform's ReportedGpuDetail until lium-platform#4929: an undeclared key is ignored, not refused.
+    class BackendDetail(BaseModel):
+        uuid: str
+
+    ca = FakeCa()
+    specs = {"gpu": {"details": [{"uuid": "GPU-a"}]}}
+    ctx = _ctx(context_factory, ca, lambda n: [_hw("GPU-a")], specs=specs, redis=_service())
+
+    result = await _run(ctx, ca, enforce=False)
+
+    [sent] = result.updates["state"].specs["gpu"]["details"]
+    assert sent["board_part_number"] == "900-21010"
+    assert BackendDetail(**sent).model_dump() == {"uuid": "GPU-a"}
+
+
 A_SLOTS = ("00000000:17:00.0", "00000000:65:00.0")
 
 
