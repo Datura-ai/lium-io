@@ -120,7 +120,7 @@ def _executor_without_host_key(executor_id: str) -> ExecutorSSHInfo:
 def ssh_client_answering_through_run(run: AsyncMock) -> Mock:
     # a bounded command opens its channel with create_process; asyncssh's run() bundles open and wait
     async def create_process(command: str):
-        return Mock(wait=lambda check=False, timeout=None: run(command), wait_closed=AsyncMock())
+        return Mock(wait=lambda: run(command), wait_closed=AsyncMock())
 
     return Mock(run=run, create_process=create_process)
 
@@ -2285,40 +2285,6 @@ async def test_delete_container_remove_read_timeout_then_gone_with_external_volu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sibling_volume, volume_removed", [("volume_shared", False), ("volume_other", True)])
-async def test_delete_container_keeps_the_external_volume_another_starting_pod_mounts(
-    docker_service, monkeypatch, retry_ssh_mock, sibling_volume, volume_removed
-):
-    _patch_delete_container_connect(docker_service, monkeypatch, retry_ssh_mock)
-    client = docker_service.rental_docker_client_factory.client
-    payload = ContainerDeleteRequest(
-        miner_hotkey="miner",
-        executor_id=str(uuid4()),
-        pod_id=str(uuid4()),
-        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
-        container_name="pod_shared_volume",
-        external_volume="volume_shared",
-    )
-    plugin_removal = AsyncMock()
-    monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_removal)
-    creates = docker_service_module.inflight_creates
-
-    async with creates.starts_with_external_volume(
-        "sibling-pod", docker_service_module.executor_key(payload), sibling_volume
-    ):
-        result = await docker_service.delete_container(
-            payload=payload,
-            executor_info=_delete_container_executor_info(payload.executor_id),
-            keypair=Mock(ss58_address="validator-hotkey"),
-            private_key="encrypted",
-        )
-
-    assert isinstance(result, ContainerDeleted)
-    assert bool(client.removed_volumes) is volume_removed
-    assert bool(plugin_removal.await_count) is volume_removed
-
-
-@pytest.mark.asyncio
 async def test_delete_container_volume_in_use_after_a_plain_remove_stays_best_effort(
     docker_service, monkeypatch, retry_ssh_mock
 ):
@@ -2661,7 +2627,7 @@ def _patch_create_container_happy_path(docker_service, monkeypatch):
 
     # the edit swap's bounded commands open with create_process; answer them through run, as a test sets it
     async def create_process(command: str):
-        return Mock(wait=lambda check=False, timeout=None: ssh_client.run(command), wait_closed=AsyncMock())
+        return Mock(wait=lambda: ssh_client.run(command), wait_closed=AsyncMock())
 
     ssh_client.create_process = create_process
     monkeypatch.setattr(
@@ -9096,28 +9062,15 @@ async def test_resolve_volume_sizing_low_free_space_below_min_raises(docker_serv
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sibling_volume_after_the_early_probe", [False, True])
 async def test_create_container_fresh_sizing_uses_effective_values(
     docker_service,
     monkeypatch,
-    sibling_volume_after_the_early_probe,
 ):
     """disk_share set: effective fresh values (not payload echoes) must flow into
     create_local_volume, the docker run --storage-opt flag, and ContainerCreated."""
     # Arrange: df_avail=900GB, existing vloopback=300GB, share=0.5 -> pool 1180GB,
     # the volume takes 590GB (request cap 700GB does not bind; DAH-6187) -> volume 590, storage 295.
-    df = f"Filesystem 1-blocks Used Available Capacity Mounted on\r/dev/vda1 1000 500 {900 * _SIZING_GB} 80% /hostfs"
-    probes = []
-
     def ssh_run(command, **kwargs):
-        if r"VOLS\t" in command and sibling_volume_after_the_early_probe:
-            probes.append(command)
-            lines = ["ROOT\t/var/lib/docker", "VOLS\t0", "PLUGIN\ttrue"]
-            if "df -P -B1 /hostfs" in command:
-                lines.append(f"DF\t{df}")
-            if len(probes) > 1:
-                lines.append("VOL\tvolume_other\tvloopback")
-            return _make_ssh_command_result(stdout="\n".join(lines) + "\n")
         if "docker info" in command and "flock" not in command:
             return _make_ssh_command_result(stdout="/var/lib/docker\n")
         if "df -P -B1 /hostfs" in command:  # also the measure under the flatten lock
@@ -9135,7 +9088,6 @@ async def test_create_container_fresh_sizing_uses_effective_values(
 
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(side_effect=ssh_run)
-    ssh_client.create_process = ssh_client_answering_through_run(ssh_client.run).create_process
     monkeypatch.setattr(
         "services.docker_service.asyncssh.connect",
         Mock(return_value=DummySSHConnectionManager(ssh_client)),
@@ -14206,18 +14158,8 @@ def _flatten_on_disk(avail_bytes, image_bytes):
     ],
 )
 async def test_the_flatten_keeps_every_granted_allowance_free(
-    docker_service,
-    monkeypatch,
-    storage_gb,
-    volume_gb,
-    disk_share,
-    avail_gb,
-    writable_layers,
-    beside_other_create,
-    outcome,
+    docker_service, storage_gb, volume_gb, disk_share, avail_gb, writable_layers, beside_other_create, outcome
 ):
-    # the sibling create outlasts the wait
-    monkeypatch.setattr(docker_service_module, "EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT", 0)
     client = _SysboxFailingRentalClient({"sglang"})
     flatten = _flatten_on_disk(avail_gb * _GIB, 24 * _GIB)
     create = _create_with_flatten(
@@ -14240,29 +14182,6 @@ async def test_the_flatten_keeps_every_granted_allowance_free(
             await create
         flatten.assert_not_awaited()
     assert client.events == ["run sglang"]
-
-
-@pytest.mark.asyncio
-async def test_the_flatten_waits_for_another_create_on_the_node(docker_service, monkeypatch):
-    monkeypatch.setattr(docker_service_module.asyncio, "sleep", AsyncMock())
-    client = _SysboxFailingRentalClient({"sglang"})
-    flatten = AsyncMock(return_value="lium-flattened:abc")
-    still_sizing = Mock(side_effect=[True, True, False])
-    assert await _create_with_flatten(docker_service, client, flatten, beside_other_create=still_sizing) == "cid"
-    flatten.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_delete_ends_the_flattens_wait_for_another_create(docker_service, monkeypatch):
-    monkeypatch.setattr(docker_service_module.asyncio, "sleep", AsyncMock())
-    client = _SysboxFailingRentalClient({"sglang"})
-    flatten = AsyncMock()
-    cancelled = AsyncMock(side_effect=docker_service_module._CreateCancelledByDelete("deleted"))
-    with pytest.raises(docker_service_module._CreateCancelledByDelete):
-        await _create_with_flatten(
-            docker_service, client, flatten, before_retry=cancelled, beside_other_create=lambda: True
-        )
-    flatten.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -14465,34 +14384,14 @@ async def test_custom_build_reserves_the_copy_without_reporting_a_shared_image_s
     assert facts.layers is None and facts.size_bytes is None
 
 
-def test_two_flattening_creates_on_one_node_go_in_turn():
+def test_others_running_counts_only_the_other_customer_creates_on_the_executor():
     registry = docker_service_module._CustomerCreateRegistry()
     own, other = (Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL) for _ in range(2))
     with registry.track(own):
-        assert not registry.flatten_must_wait(own)
+        assert not registry.others_running(own)
         with registry.track(other):
-            assert registry.flatten_must_wait(own)  # the other one may still take disk
-            assert registry.flatten_must_wait(other)
-            assert not registry.flatten_must_wait(own)  # the other one waits for this one
-        assert not registry.flatten_must_wait(own)
-    assert not registry._flatten_order
-
-
-def test_a_pods_queued_retry_holds_up_no_flatten():
-    # the retry waits on the pod's create lock until the first create ends, so it takes no disk before that
-    registry = docker_service_module._CustomerCreateRegistry()
-    own, own_retry, other, other_retry = (
-        Mock(miner_hotkey="hk", executor_id="ex", workload_kind=WorkloadKind.CUSTOMER_RENTAL, pod_id=pod_id)
-        for pod_id in ("own", "own", "other", "other")
-    )
-    with registry.track(own), registry.track(own_retry):
-        assert not registry.flatten_must_wait(own)
-        with registry.track(other), registry.track(other_retry):
-            assert registry.flatten_must_wait(other)
-            assert not registry.flatten_must_wait(own)  # the other pod waits for this one, its retry for the other pod
-        assert not registry.flatten_must_wait(own)
-    assert not registry.is_running("hk", "ex")
-    assert not registry._flatten_order
+            assert registry.others_running(own)
+        assert not registry.others_running(own)
 
 
 def test_flatten_keeps_free_a_full_nodes_layer_and_sparse_volume_and_a_split_pods_layer():

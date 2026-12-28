@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -414,8 +414,6 @@ class VolumeMount:
     source: str
     target: str
     read_only: bool = False
-    # with it Docker fails the create when the volume is on another driver, and never makes a local one in its place
-    driver: str | None = None
 
 
 @dataclass(slots=True)
@@ -504,7 +502,6 @@ class ContainerRunSpec:
     keep_layer: Any = field(default=None, repr=False, compare=False)
     # stamped on this spec's create as RENTAL_CREATE_TOKEN_LABEL: a transport retry adopts only the container it made
     create_token: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False, compare=False)
-    attach_volume: Callable[[], AbstractAsyncContextManager[None]] = field(default=nullcontext, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # DAH-6302: Docker reads nano_cpus 0 as no limit, so a share that rounded down to 0 gets one core
@@ -793,12 +790,11 @@ class RentalDockerSdkClient:
         # The retry adopts a container of this name and image if the first attempt's
         # `containers/create` reached the daemon before the channel dropped: `create` is the one
         # call here that must not run twice, `start` on a running container is a no-op.
-        async with spec.attach_volume():
-            return await self._retry_once_on_transport_drop(
-                operation="run container",
-                attempt=lambda: self._run_container_once(spec, adopt_existing=False),
-                resume=lambda: self._resume_run_container(spec),
-            )
+        return await self._retry_once_on_transport_drop(
+            operation="run container",
+            attempt=lambda: self._run_container_once(spec, adopt_existing=False),
+            resume=lambda: self._resume_run_container(spec),
+        )
 
     async def _resume_run_container(self, spec: ContainerRunSpec) -> str | None:
         """The retry after the first `containers/create` lost its answer: adopt that create's container.
@@ -2219,14 +2215,7 @@ def _build_rental_ssh_http_adapter_class(
                     "the SSH session returned no channel for the Docker API"
                 )
             channel.settimeout(self.timeout)
-            # paramiko waits for the answer without a limit; closing the channel ends that wait with its SSHException
-            unanswered = threading.Timer(_DOCKER_SSH_REOPEN_TIMEOUT_SECONDS, channel.close)
-            unanswered.daemon = True
-            unanswered.start()
-            try:
-                channel.exec_command("docker system dial-stdio")
-            finally:
-                unanswered.cancel()
+            channel.exec_command("docker system dial-stdio")
             self.sock = channel
             self.hijacked = False
 
@@ -2358,7 +2347,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec),
+        "mounts": _driver_mounts(spec.driver_volumes),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2469,21 +2458,18 @@ def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     return [
         f"{volume.source}:{volume.target}:{'ro' if volume.read_only else 'rw'}"
         for volume in volumes
-        if volume.driver is None
     ]
 
 
-def _driver_mounts(spec: ContainerRunSpec) -> list | None:
+def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
+    if not volumes:
+        return None
     from docker.types import DriverConfig, Mount
 
     return [
-        Mount(volume.target, volume.source, read_only=volume.read_only, driver_config=DriverConfig(volume.driver))
-        for volume in spec.volumes
-        if volume.driver is not None
-    ] + [
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
-        for volume in spec.driver_volumes
-    ] or None
+        for volume in volumes
+    ]
 
 
 def _restart_policy(policy: str | None) -> dict[str, str] | None:

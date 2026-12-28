@@ -330,16 +330,8 @@ EXECUTOR_LOCK_BLOCKING_TIMEOUT = 10  # Time to wait for lock acquisition (second
 # a pod's start/remount and its pending stop's retry (pod_start_stop_lock): renewed while held, so only a dead
 # holder's lock lapses, this long after it died
 POD_START_STOP_LOCK_TTL = 30
-# DAH-3436 (review): the per-executor CREATE lock. A renter's create holds this lock from before its call
-# until create_container returns (executor_create_exclusion), or another renter's create takes it over (its
-# sweep keeps the first one's pod, DAH-5392, and it must not sit out that image pull); the rental probe takes it
-# without waiting, skips the node when it is held, and holds it for at most its idleness re-read budget
-# plus its create deadline (rental_probe.py: 30 s + _CREATE_DEADLINE_SECONDS 300 s). The TTL outlasts
-# that whole hold, so the lock cannot lapse while the probe's create is still to sweep, and a renter's
-# create waits as long: the wait ends when the probe's create returns, in practice tens of seconds, and
-# at the deadline on a host where the renter's own create would hang the same way. Distinct from
-# `lock:executor:` (port allocation), which create_container takes itself and would deadlock on if it
-# shared the key.
+# DAH-3436: the create lock outlasts the rental probe's idleness check and create (30 s + 300 s).
+# Separate from the port allocation lock that create_container takes itself.
 EXECUTOR_CREATE_LOCK_TIMEOUT = 360  # TTL (seconds)
 EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT = 360  # a renter's create waits at most this long
 
@@ -376,8 +368,8 @@ def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
     return f"create:{pod_id}:{create_id}" if create_id else f"create:{pod_id}"
 
 
-# before the token of a filler's create: a renter's create waits for it, its container is one the renter's must remove
-_FILLER_LOCK_TOKEN_PREFIX = "filler-"
+# A filler must finish before removal, and S3 starts can reconfigure a shared driver.
+_EXCLUSIVE_LOCK_TOKEN_PREFIX = "exclusive-"
 
 
 # DAH-2475: connection-pool resilience. The client used to be built with no options at all, which
@@ -832,36 +824,33 @@ class RedisService:
         )
 
     @asynccontextmanager
-    async def executor_create_exclusion(self, executor_id: str, pod_id: str, *, is_filler: bool = False):
-        """Hold the per-executor create lock around a renter's create_container (DAH-3436, review).
-
-        The lock keeps the rental probe off a node whose rent is being created (the probe's sweep would
-        remove the renter's `pod_*` container) and makes a renter's create wait while the probe's create
-        is on the host, at most EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT. It takes the lock over from another
-        renter's create on the same node (a split node), so the lock stays held until the newest one ends.
-        A lock that cannot be taken (Redis unreachable, or still held at the deadline) is logged and the create
-        goes ahead: the validator's own housekeeping never refuses a renter. Yields whether the lock is held.
-        A release after the TTL passed (LockNotOwnedError) is expected for a slow create and ignored.
-        """
+    async def executor_create_exclusion(self, executor_id: str, pod_id: str, *, exclusive: bool = False):
+        """Only ordinary renter starts take the lock over from each other. The newest keeps the probe out.
+        On Redis failure or at the deadline the create proceeds without the lock as before."""
         lock = self.executor_create_lock(executor_id)
         token = _renter_create_lock_token(pod_id, renter_create_id.get())
-        if is_filler:
-            token = _FILLER_LOCK_TOKEN_PREFIX + token
-        deadline = time.monotonic() + EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT
+        if exclusive:
+            token = _EXCLUSIVE_LOCK_TOKEN_PREFIX + token
         held = False
         try:
-            while True:
-                held = bool(await lock.acquire(blocking=False, token=token))
-                if not held and not is_filler:
-                    held = await self._take_over_renter_create_lock(lock, pod_id, token)
-                if held:
-                    break
-                if time.monotonic() >= deadline:
-                    logger.warning(
-                        _m(f"Create lock for executor {executor_id} still held at the deadline; creating without it")
-                    )
-                    break
-                await asyncio.sleep(lock.sleep)
+            held = bool(await lock.acquire(blocking=exclusive, token=token))
+            if not held and not exclusive:
+                async with self.redis.pipeline(transaction=True) as pipe:
+                    await pipe.watch(lock.name)
+                    holder = (await pipe.get(lock.name) or b"").decode()
+                    if holder.startswith("create:") and holder.split(":")[1] != pod_id:
+                        pipe.multi()
+                        pipe.set(lock.name, token, ex=EXECUTOR_CREATE_LOCK_TIMEOUT)
+                        with suppress(redis.exceptions.WatchError):
+                            await pipe.execute()
+                            lock.local.token = token.encode()  # release compares this token
+                            held = True
+                if not held:
+                    held = bool(await lock.acquire(token=token))
+            if not held:
+                logger.warning(
+                    _m(f"Create lock for executor {executor_id} still held at the deadline; creating without it")
+                )
         except Exception as e:
             logger.warning(
                 _m(
@@ -882,21 +871,6 @@ class RedisService:
                             extra={"error": str(e)},
                         )
                     )
-
-    async def _take_over_renter_create_lock(self, lock: aioredis.lock.Lock, pod_id: str, token: str) -> bool:
-        async with self.redis.pipeline(transaction=True) as pipe:
-            await pipe.watch(lock.name)
-            holder = (await pipe.get(lock.name) or b"").decode()
-            if not holder.startswith("create:") or holder.split(":")[1] == pod_id:
-                return False
-            pipe.multi()
-            pipe.set(lock.name, token, ex=EXECUTOR_CREATE_LOCK_TIMEOUT)
-            try:
-                await pipe.execute()
-            except redis.exceptions.WatchError:
-                return False
-        lock.local.token = token.encode()  # what release() compares; the first holder's release now frees nothing
-        return True
 
     @asynccontextmanager
     async def pod_start_stop_lock(self, slot: str):
@@ -962,7 +936,7 @@ class RedisService:
         try:
             async with self.redis.pipeline(transaction=True) as pipe:
                 await pipe.watch(key)
-                holder = (await pipe.get(key) or b"").decode().removeprefix(_FILLER_LOCK_TOKEN_PREFIX)
+                holder = (await pipe.get(key) or b"").decode().removeprefix(_EXCLUSIVE_LOCK_TOKEN_PREFIX)
                 if holder != _renter_create_lock_token(pod_id, create_id):
                     return
                 pipe.multi()

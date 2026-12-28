@@ -16,7 +16,7 @@ CACHE_DISK_GB = 20
 KEEP_FREE_GB = 10
 TIMEOUT_SECONDS = 60
 
-# $1: docker root, $2: plugin id, $3: the host's uptime in seconds from which no disk is taken any more
+# $1: docker root, $2: plugin id
 _HOST_SCRIPT = f"""
 R="$1/plugins/$2/rootfs"; C="$R/var/cache/s3fs"; I="$R/var/cache/s3fs.img"; L=
 D="lium-s3fs-$(printf %.12s "$2")"
@@ -35,7 +35,6 @@ command -v cryptsetup >/dev/null || cryptsetup() {{
 cryptsetup --version >/dev/null || fail no_cryptsetup
 free_kb=$(df -Pk "$R" | awk 'NR==2 {{print $4}}')
 [ "${{free_kb:-0}}" -ge {(CACHE_DISK_GB + KEEP_FREE_GB) * 1024**2} ] || fail no_space
-[ "$(cut -d. -f1 /proc/uptime)" -lt "$3" ] || fail late
 mkdir -p "$C" && fallocate -l {CACHE_DISK_GB}G "$I" || fail allocate
 L=$(losetup -f --show "$I") || fail loop
 rm -f "$I"
@@ -47,17 +46,12 @@ echo s3fs_cache_ready
 """
 
 
-def cache_disk_command(plugin_alias: str, *, before_uptime: int) -> str:
-    """Prints s3fs_cache_ready or `s3fs_cache_skipped <reason>`. Run it between the instance's disable and enable.
-    From `before_uptime` (/proc/uptime, seconds) on it takes no disk: the node's next pod may have sized its own."""
-    command = (
-        "root=$(/usr/bin/docker info --format '{{.DockerRootDir}}') && "
-        "id=$(/usr/bin/docker plugin inspect --format '{{.Id}}' \"$1\") && "
-        # -i: cryptsetup waits for the host's udev on a semaphore of the host's IPC namespace
-        'exec nsenter -t 1 -m -i -- sh -c "$2" sh "$root" "$id" "$3"'
-    )
-    # the Docker reads too, so the whole command ends in time
+def cache_disk_command(plugin_alias: str) -> str:
+    """Prints s3fs_cache_ready or `s3fs_cache_skipped <reason>`. Run it between the instance's disable and enable."""
+    # -i: cryptsetup waits for the host's udev on a semaphore of the host's IPC namespace
     return (
-        f"timeout -k 10 {TIMEOUT_SECONDS} sh -c {shlex.quote(command)} sh {shlex.quote(plugin_alias)} "
-        f"{shlex.quote(_HOST_SCRIPT)} {before_uptime} 2>/dev/null || echo s3fs_cache_skipped command_failed"
+        "root=$(/usr/bin/docker info --format '{{.DockerRootDir}}') && "
+        f"id=$(/usr/bin/docker plugin inspect --format '{{{{.Id}}}}' {shlex.quote(plugin_alias)}) && "
+        f"timeout -k 10 {TIMEOUT_SECONDS} nsenter -t 1 -m -i -- sh -c {shlex.quote(_HOST_SCRIPT)} sh \"$root\" \"$id\" "
+        "2>/dev/null || echo s3fs_cache_skipped command_failed"
     )

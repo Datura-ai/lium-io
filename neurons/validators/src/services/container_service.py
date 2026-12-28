@@ -533,11 +533,13 @@ class ContainerService:
                     # Removing a probe here would run while renting_in_progress
                     # is still False and wrongly ding the miner's sysbox score.
                     request_log.info("Creating container", payload=str(payload))
-                    # DAH-3436 (review): shared with the rental probe's create, see executor_create_exclusion
+                    # A retry must wait for its pod even after another renter takes the node lock.
+                    pod = (payload.pod_id, executor_key(payload))
+                    exclusive = payload.workload_kind == WorkloadKind.FILLER or payload.external_volume_info is not None
                     async with (
-                        inflight_creates.pod_create_lock(payload.pod_id, executor_key(payload)),
+                        inflight_creates.pod_create_locks.setdefault(pod, asyncio.Lock()),
                         self.redis_service.executor_create_exclusion(
-                            payload.executor_id, payload.pod_id, is_filler=payload.workload_kind == WorkloadKind.FILLER
+                            payload.executor_id, payload.pod_id, exclusive=exclusive
                         ),
                     ):
                         customer_creates.reached_create_container(payload)

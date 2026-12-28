@@ -11,9 +11,8 @@ from unittest.mock import AsyncMock, Mock
 import asyncssh
 import pytest
 from core.config import settings
-from payload_models.payloads import ContainerCreateRequest, WorkloadKind
+from payload_models.payloads import ContainerCreateRequest
 from services import docker_service as docker_service_module
-from services import image_flatten
 from services import loopback_plugin_setup as loopback_plugin_setup_module
 from services.image_flatten import FLATTEN_LOCK_PATH, FlattenLockTimedOut, FlattenMeasureFailed, flatten_wait_command
 from services.loopback_plugin_setup import (
@@ -32,7 +31,6 @@ from services.docker_service import (
     _run_with_host_timeout,
     _volume_host_probe_command,
 )
-from ssh_channel_double import create_process_answering_through
 from test_deploy_optimizations import (
     _patch_happy,
     _payload as _deploy_payload,
@@ -347,8 +345,6 @@ def _plugin_host(
         if command == "uname -m":
             return Mock(stdout="x86_64\n", stderr="", exit_status=0)
         if "docker info" in command:
-            if docker_root == "hangs":
-                await asyncio.Event().wait()
             return Mock(stdout=f"{docker_root}\n", stderr="", exit_status=0)
         if "plugin inspect" in command:
             state = (
@@ -552,16 +548,14 @@ async def test_create_local_volume_sets_up_v2_when_v3_cannot_be_used_on_a_node_w
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("docker_root", ["", "hangs"])
 @pytest.mark.parametrize(
     "v2_state, old_state, driver",
     [("true", "absent", "vloopback:v3"), ("absent", "true", "vloopback")],
 )
 async def test_create_local_volume_without_a_docker_data_root_never_installs_v2(
-    docker_service, monkeypatch, v2_state, old_state, driver, docker_root
+    docker_service, v2_state, old_state, driver
 ):
-    monkeypatch.setattr(docker_service_module, "_VOLUME_HOST_PROBE_TIMEOUT_SECONDS", 0.05)
-    ssh_client = _plugin_host(v2_state=v2_state, old_state=old_state, docker_root=docker_root)
+    ssh_client = _plugin_host(v2_state=v2_state, old_state=old_state, docker_root="")
 
     created = await _create_volume(docker_service, ssh_client, None)
 
@@ -650,95 +644,11 @@ async def test_create_container_probes_once_and_passes_it_on(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("sized_gb", "path", "failure_step"),
-    [
-        (2, "fresh", None),
-        (1, "fresh", docker_service_module.RENTAL_DISK_SHORT_STEP),
-        (2, "fresh_fallback", docker_service_module.RENTAL_DISK_SHORT_STEP),  # the order, not a measured size
-        (None, None, "volume_sizing"),
-    ],
-)
-async def test_stalled_cache_reclaim_releases_the_sizing_lock(
-    svc, monkeypatch, sized_gb, path, failure_step
-):
-    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
-    payload = _create_payload()
-    lock = docker_service_module.inflight_creates.volume_sizing_lock(
-        docker_service_module.executor_key(payload)
-    )
-    early = VolumeHostProbe("/var/lib/docker", None, [], True)
-    fresh = VolumeHostProbe("/var/lib/docker", 90 * _SIZING_GB, [], True)
-    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(side_effect=[early, fresh]))
-    for limit in ("CACHE_RECLAIM_TIMEOUT_SECONDS", "VOLUME_SIZING_CHECK_TIMEOUT_SECONDS"):
-        monkeypatch.setattr(docker_service_module, limit, 0.01)
-    cancelled_under_lock = []
-
-    async def stalled_listing(*args, **kwargs):
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled_under_lock.append(lock.locked())
-            raise
-
-    monkeypatch.setattr(svc, "_find_cache_volumes_to_sweep", stalled_listing)
-    if sized_gb is None:  # the same Docker read stalls again during sizing
-        svc.resolve_volume_sizing.side_effect = stalled_listing
-    else:
-        svc.resolve_volume_sizing.return_value.volume_limit_gb = sized_gb
-        svc.resolve_volume_sizing.return_value.path = path
-    async with asyncio.timeout(10):
-        result = await _run_create_container(svc, payload)
-        async with lock:  # the next pod's turn
-            assert cancelled_under_lock == ([True, True] if sized_gb is None else [True])
-    assert svc.resolve_volume_sizing.await_args.kwargs["host_probe"] is fresh
-    assert getattr(result, "failure_step", None) == failure_step
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stalled", ["flatten wait", "flatten budget"])
-async def test_a_channel_that_never_opens_releases_the_sizing_lock(svc, monkeypatch, stalled):
-    # asyncssh's run(timeout=) starts counting only once the channel is open
-    ssh_client = _deploy_ssh_client()
-    _patch_happy(svc, monkeypatch, ssh_client)
-    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
-    payload = _create_payload()
-
-    async def never_opens(*args, **kwargs):
-        await asyncio.Event().wait()
-
-    if stalled == "flatten wait":
-        monkeypatch.setattr(image_flatten, "_DOCKER_READ_TIMEOUT_SECONDS", 0.01)
-        ssh = Mock(create_process=never_opens)
-        monkeypatch.setattr(
-            docker_service_module, "wait_for_node_flatten", lambda _: image_flatten.wait_for_node_flatten(ssh)
-        )
-    else:
-        payload = payload.model_copy(update={"disk_share": 1.0, "is_sysbox": True})
-        monkeypatch.setattr(docker_service_module, "VOLUME_SIZING_CHECK_TIMEOUT_SECONDS", 0.01)
-        monkeypatch.setattr(docker_service_module, "wait_for_node_flatten", AsyncMock(return_value=90 * _SIZING_GB))
-        monkeypatch.setattr(docker_service_module, "_flatten_sizing_budget", never_opens)
-
-    async with asyncio.timeout(10):
-        result = await _run_create_container(svc, payload)
-
-    assert result.failure_step == ("flatten_wait" if stalled == "flatten wait" else "volume_host_probe")
-    lock = docker_service_module.inflight_creates.volume_sizing_lock(docker_service_module.executor_key(payload))
-    assert not lock.locked()
-    svc.resolve_volume_sizing.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("storage_limit_gb", [1, None])
-@pytest.mark.parametrize("first_volume_fails", [False, True])
-async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(
-    svc, monkeypatch, first_volume_fails, storage_limit_gb
-):
-    """Review of #2948: a volume still being preallocated is not in the listing and only partly in df."""
+async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(svc, monkeypatch):
     _patch_happy(svc, monkeypatch, _deploy_ssh_client())
     monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
     monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock(return_value=False))
-    first = _create_payload().model_copy(update={"storage_limit_gb": storage_limit_gb})
+    first = _create_payload()
     sibling = first.model_copy(update={"pod_id": "0b7a1b5e-6f0e-4b43-9d1c-0f6f3f1f9a11"})
     creating, created = asyncio.Event(), asyncio.Event()
 
@@ -746,8 +656,6 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(
         if local_volume == f"volume_{first.pod_id}":
             creating.set()
             await created.wait()
-            if first_volume_fails:
-                raise RuntimeError("no space left on device")
 
     svc.create_local_volume.side_effect = create_volume
     first_create = asyncio.create_task(_run_create_container(svc, first))
@@ -757,57 +665,11 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(
     # Reclaim can clamp the order before resolve_volume_sizing sees it.
     assert svc.reclaim_dphn_cache_for_rental.await_count == 1
     assert svc.resolve_volume_sizing.await_count == 1
-    if storage_limit_gb is None:  # the probe's free disk decides the volume type: not read before the turn
-        assert svc.probe_volume_host.await_count == 1
 
     created.set()
     await asyncio.wait_for(asyncio.gather(first_create, sibling_create), 10)
     assert svc.reclaim_dphn_cache_for_rental.await_count == 2
     assert svc.resolve_volume_sizing.await_count == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("released_at_delete", [False, True])
-@pytest.mark.parametrize("workload_kind", [WorkloadKind.CUSTOMER_RENTAL, WorkloadKind.FILLER])
-async def test_a_delete_ends_the_wait_for_a_siblings_disk_allocation(
-    svc, monkeypatch, released_at_delete, workload_kind
-):
-    _patch_happy(svc, monkeypatch, _deploy_ssh_client())
-    payload = _create_payload().model_copy(update={"workload_kind": workload_kind})
-    node = docker_service_module.executor_key(payload)
-    creates = docker_service_module.inflight_creates
-    lock = creates.volume_sizing_lock(node)
-    waiting = asyncio.Event()
-    acquire = lock.acquire
-    locked_at_cleanup = []
-
-    async def cleanup(**_):
-        locked_at_cleanup.append(lock.locked())
-
-    monkeypatch.setattr(svc, "cleanup_failed_container_creation", cleanup)
-    monkeypatch.setattr(docker_service_module, "restore_filler_pod_gpu_power_limits", AsyncMock())
-
-    async def wait_for_disk():
-        waiting.set()
-        return await acquire()
-
-    with creates.track(payload.pod_id, node):
-        async with asyncio.timeout(10):
-            async with lock:
-                monkeypatch.setattr(lock, "acquire", wait_for_disk)
-                create = asyncio.create_task(_run_create_container(svc, payload))
-                await waiting.wait()
-                assert creates.cancel(payload.pod_id, node)
-                if not released_at_delete:
-                    await create  # a delete must not wait for the sibling to finish
-                    assert lock.locked()
-            result = await create
-
-    assert result.failure_step == "cancelled_by_delete"
-    if workload_kind == WorkloadKind.FILLER:
-        assert locked_at_cleanup == [not released_at_delete]  # only the sibling can still hold it
-    assert not lock.locked()
-    svc.create_local_volume.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -867,8 +729,7 @@ async def test_a_flock_exiting_the_measure_code_stops_the_create_before_any_sizi
     (tmp_path / "flock").chmod(0o755)
     wait = flatten_wait_command().replace(FLATTEN_LOCK_PATH, str(tmp_path / "lock"))
     done = subprocess.run(["sh", "-c", wait], env={"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True)
-    answer = AsyncMock(return_value=Mock(exit_status=done.returncode, stdout="", stderr=done.stderr.decode()))
-    ssh = Mock(create_process=create_process_answering_through(answer))
+    ssh = Mock(run=AsyncMock(return_value=Mock(exit_status=done.returncode, stdout="", stderr=done.stderr.decode())))
     real_wait = docker_service_module.wait_for_node_flatten
 
     async def wait_on_the_host(_ssh_client):

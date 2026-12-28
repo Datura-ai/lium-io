@@ -16,7 +16,7 @@ import shlex
 import threading
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -396,7 +396,6 @@ CONTAINER_STOP_GRACE_SECONDS = 30
 # container is inspected by name for up to REMOVE_CONFIRM_TIMEOUT_SECONDS; only a 404 counts as gone.
 REMOVE_CONFIRM_TIMEOUT_SECONDS = 60.0
 REMOVE_CONFIRM_POLL_SECONDS = 5.0
-FLATTEN_OTHER_CREATE_POLL_SECONDS = 5
 # one inspect over the same Docker-over-SSH client; shorter than the SDK's own 60 s read timeout
 REMOVE_CONFIRM_INSPECT_TIMEOUT_SECONDS = 15.0
 # dockerd's State.Status while it tears the container down (kill is bounded to ~20 s inside dockerd
@@ -446,12 +445,6 @@ S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
 S3FS_PLUGIN_IMAGE_ARM64 = f"{S3FS_PLUGIN_IMAGE}-arm64"
 S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
-# 99 % of setups take under 40 s; one that hangs on the host's Docker lets the node's next pods go on after this
-S3FS_SETUP_SIZING_LOCK_SECONDS = 180
-S3FS_DRIVER_LOCK = "/proc/1/root/run/lium-{}.lock"
-# the host makes no cache disk later than this, so one begun in time has ended (cache_disk_command's own timeout and
-# kill, 70 s) when the lock goes, and none appears after the next pod sized its disk
-S3FS_CACHE_START_SECONDS = 100
 
 
 LEGACY_S3FS_PLUGIN_ALIAS = "s3fs"
@@ -684,10 +677,6 @@ HOST_DOCKER_LIVENESS_COMMAND = "docker version --format '{{.Server.Version}}'"
 CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS = 600
 # the helper's `du` has `timeout 60`; this bounds the whole size read, `docker rm -f` included
 CACHE_SIZE_READ_TIMEOUT_SECONDS = 90
-# A stalled Docker read must not hold the node's sizing lock for good. The reclaim's limit covers its removals too:
-# deleting terabytes of cache has taken 12 minutes on a start that then worked.
-CACHE_RECLAIM_TIMEOUT_SECONDS = 900
-VOLUME_SIZING_CHECK_TIMEOUT_SECONDS = 180
 _KIB_PER_GIB = 1024 * 1024
 _LOCAL_VOLUME_TIMEOUT_THRESHOLD_GB = 100
 _LOCAL_VOLUME_TIMEOUT_BASE_SEC = 30
@@ -3427,20 +3416,8 @@ class _InflightCreateRegistry:
         )
         # per registration, one list per open `watch_starts`: each create that registers there appends to all
         self._start_watches: dict[tuple[str, ExecutorKey], list[list[bool]]] = {}
-        self._volume_sizing_locks: WeakValueDictionary[ExecutorKey, asyncio.Lock] = WeakValueDictionary()
-        self._pod_create_locks: WeakValueDictionary[tuple[str, ExecutorKey], asyncio.Lock] = WeakValueDictionary()
-        self._external_volume_locks: WeakValueDictionary[tuple[ExecutorKey, str], asyncio.Lock] = WeakValueDictionary()
-        self._external_volume_starts: set[tuple[ExecutorKey, str, str]] = set()
-
-    def volume_sizing_lock(self, executor: ExecutorKey) -> asyncio.Lock:
-        """Hold from the disk measurement through local volume and S3 cache allocation.
-        Until both finish, df can still show space already granted to this pod."""
-        return self._volume_sizing_locks.setdefault(executor, asyncio.Lock())
-
-    def pod_create_lock(self, pod_id: str, executor: ExecutorKey) -> asyncio.Lock:
-        """Held around a create and its node lock: that lock moves to another pod's create, or lapses, while this one
-        still runs, and a retry that then got in would remove this create's container and volume."""
-        return self._pod_create_locks.setdefault((pod_id, executor), asyncio.Lock())
+        self.volume_sizing_locks: WeakValueDictionary[ExecutorKey, asyncio.Lock] = WeakValueDictionary()
+        self.pod_create_locks: WeakValueDictionary[tuple[str, ExecutorKey], asyncio.Lock] = WeakValueDictionary()
 
     @contextlib.contextmanager
     def watch_starts(self, pod_id: str, executor: ExecutorKey) -> Iterator[list[bool]]:
@@ -3527,42 +3504,6 @@ class _InflightCreateRegistry:
 
     def other_pods_starting_on(self, pod_id: str, executor: ExecutorKey) -> set[str]:
         return {pod for pod, node in self._creates if pod != pod_id and node == executor}
-
-    @contextlib.asynccontextmanager
-    async def external_volume_turn(self, executor: ExecutorKey, volume_name: str) -> AsyncIterator[None]:
-        lock = self._external_volume_locks.setdefault((executor, volume_name), asyncio.Lock())
-        async with asyncio.timeout(S3FS_SETUP_SIZING_LOCK_SECONDS), lock:
-            yield
-
-    @contextlib.asynccontextmanager
-    async def starts_with_external_volume(
-        self, pod_id: str, executor: ExecutorKey, volume_name: str
-    ) -> AsyncIterator[None]:
-        """Docker holds a volume only from `docker run` on. Removed before that, `docker run` makes a local one of the
-        same name and the pod's files never reach S3. So hold this from before the volume is set up: a removal under
-        way ends first, and none begins until the pod is up or has failed."""
-        start = (executor, volume_name, pod_id)
-        self._external_volume_starts.add(start)
-        try:
-            async with self.external_volume_turn(executor, volume_name):
-                pass
-            yield
-        finally:
-            self._external_volume_starts.discard(start)
-
-    @contextlib.asynccontextmanager
-    async def external_volume_removal(
-        self, pod_id: str, executor: ExecutorKey, volume_name: str
-    ) -> AsyncIterator[bool]:
-        """False while another pod starts with the volume: that pod's own delete or failed start removes it."""
-        async with self.external_volume_turn(executor, volume_name):
-            yield not self.other_pod_starts_with_external_volume(pod_id, executor, volume_name)
-
-    def other_pod_starts_with_external_volume(self, pod_id: str, executor: ExecutorKey, volume_name: str) -> bool:
-        return any(
-            (node, name) == (executor, volume_name) and pod != pod_id
-            for node, name, pod in self._external_volume_starts
-        )
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
@@ -3659,8 +3600,7 @@ class _CustomerCreateRegistry:
     """
 
     def __init__(self) -> None:
-        # per executor, the running customer creates of each pod
-        self._running_by_executor: dict[tuple[str, str], Counter[str]] = {}
+        self._running_by_executor: Counter[tuple[str, str]] = Counter()
         # ponytail: never shrinks, one int per executor that had a customer create since the connector
         # started (bounded by the fleet); a filler's snapshot must outlive the customer create it missed.
         self._ended_by_executor: Counter[tuple[str, str]] = Counter()
@@ -3669,8 +3609,6 @@ class _CustomerCreateRegistry:
         # a customer request that failed before create_container (the miner left the executor out) touched
         # no host: it ends as no create, so a filler that started before it is not refused
         self._customer_create_reached_create_container: dict[int, bool] = {}
-        # per executor, the customer creates that asked to flatten their image, in that order
-        self._flatten_order: dict[tuple[str, str], list[int]] = {}
         self._lock = threading.Lock()
 
     @contextlib.contextmanager
@@ -3689,23 +3627,17 @@ class _CustomerCreateRegistry:
             yield
             return
         with self._lock:
-            self._running_by_executor.setdefault(executor, Counter())[payload.pod_id] += 1
+            self._running_by_executor[executor] += 1
             self._customer_create_reached_create_container[id(payload)] = False
         try:
             yield
         finally:
             with self._lock:
-                running = self._running_by_executor[executor]
-                running[payload.pod_id] -= 1
-                if running[payload.pod_id] <= 0:
-                    del running[payload.pod_id]
+                self._running_by_executor[executor] -= 1
                 if self._customer_create_reached_create_container.pop(id(payload)):
                     self._ended_by_executor[executor] += 1
-                if id(payload) in self._flatten_order.get(executor, ()):
-                    self._flatten_order[executor].remove(id(payload))
-                if not running:
+                if self._running_by_executor[executor] <= 0:
                     del self._running_by_executor[executor]
-                    self._flatten_order.pop(executor, None)
 
     def reached_create_container(self, payload: ContainerCreateRequest) -> None:
         with self._lock:
@@ -3716,18 +3648,11 @@ class _CustomerCreateRegistry:
         with self._lock:
             return (miner_hotkey, executor_id) in self._running_by_executor
 
-    def flatten_must_wait(self, payload: ContainerCreateRequest) -> bool:
-        """Another pod's customer create runs on `payload`'s executor now and did not ask this after it: two that both
-        flatten go in turn instead of waiting for each other. A pod counts once, whatever its retries: they queue on
-        `pod_create_lock` and take no disk before its first create ends."""
-        executor = (payload.miner_hotkey, payload.executor_id)
+    def others_running(self, payload: ContainerCreateRequest) -> bool:
+        """Another customer create than `payload`'s runs on its executor now."""
         with self._lock:
-            order = self._flatten_order.setdefault(executor, [])
-            if id(payload) not in order:
-                order.append(id(payload))
-            asked_later = len(order) - 1 - order.index(id(payload))
-            other_pods = self._running_by_executor.get(executor, {}).keys() - {payload.pod_id}
-            return len(other_pods) > asked_later
+            running = self._running_by_executor[(payload.miner_hotkey, payload.executor_id)]
+            return running - (id(payload) in self._customer_create_reached_create_container) > 0
 
     def ran_since_filler_started(self, filler: ContainerCreateRequest) -> bool:
         # a customer create on the filler's executor running now or ended since the filler's track();
@@ -5634,8 +5559,8 @@ class DockerService:
         image is copied into one layer on the node, keeping free the disk the pod's limits already
         granted (`flatten_reserved_bytes`), and the run is retried once after `before_flatten_retry`
         (the delete-cancellation check, which raises when the pod was deleted meanwhile). The copy also
-        keeps free what the node's other containers may still write into their writable layers, and
-        waits while `flatten_beside_other_create` says another create on the node is still sizing.
+        keeps free what the node's other containers may still write into their writable layers, and is
+        refused while `flatten_beside_other_create` says another create on the node is still sizing.
 
         Returns the container's ID, or None when the client gave none. A ContainerCreateRefused of
         the spec's `before_create` or `before_start` (checked on every attempt) is raised as is.
@@ -5779,7 +5704,6 @@ class DockerService:
                         log_tag=log_tag,
                         container_name=container_name,
                         beside_other_create=flatten_beside_other_create,
-                        abort_if_deleted=before_flatten_retry,
                     )
                     if before_flatten_retry is not None:
                         await before_flatten_retry()
@@ -5882,12 +5806,10 @@ class DockerService:
         log_tag: str,
         container_name: str = "",
         beside_other_create: Callable[[], bool] | None = None,
-        abort_if_deleted: Callable[[], Awaitable[None]] | None = None,
     ) -> str | None:
         """The one-layer copy's tag, or None when the flatten failed (the create then fails with
         Sysbox's error). Raises ImageFlattenNoDisk when the node has no room for the copy beside this
-        pod's and its neighbours' unwritten grants, or another create on the node has not taken its own
-        after EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT."""
+        pod's and its neighbours' unwritten grants, or another create on the node has not taken its own yet."""
         await self.stream_log(
             "This image has too many layers for this node's storage driver; "
             "preparing a single-layer copy (a large image takes several minutes)",
@@ -5896,19 +5818,11 @@ class DockerService:
         )
         started = time.monotonic()
         try:
-            while True:
-                # read before the check: a create that marks the node sized after it makes the flatten refuse
-                sized_mark = str(
-                    (await ssh_client.run(flatten_sized_mark_command(), check=True, timeout=120)).stdout or ""
-                )
-                if beside_other_create is None or not beside_other_create():
-                    break
+            # read before the check: a create that marks the node sized after it makes the flatten refuse
+            sized_mark = str((await ssh_client.run(flatten_sized_mark_command(), check=True, timeout=120)).stdout or "")
+            if beside_other_create is not None and beside_other_create():
                 # its grant is not on the node yet, so the copy cannot keep it free
-                if time.monotonic() - started >= EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT:
-                    raise ImageFlattenNoDisk(FLATTEN_NO_DISK_RENTER_SENTENCE)
-                await asyncio.sleep(FLATTEN_OTHER_CREATE_POLL_SECONDS)
-                if abort_if_deleted is not None:
-                    await abort_if_deleted()
+                raise ImageFlattenNoDisk(FLATTEN_NO_DISK_RENTER_SENTENCE)
             layers = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
             reserved_bytes += _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
             flat_image = await flatten_image_on_host(
@@ -5921,8 +5835,6 @@ class DockerService:
             else:
                 logger.warning(_m("SYSBOX_FLATTEN_REFUSED", extra=get_extra_info({**default_extra, "image": image})))
             await self.stream_log(exc.renter_sentence, "error", log_tag)
-            raise
-        except _CreateCancelledByDelete:
             raise
         except Exception as exc:
             logger.warning(
@@ -6230,10 +6142,7 @@ class DockerService:
         volumes = [VolumeMount(source=local_volume, target=volume_target)]
         occupied_targets = {volume_target}
         if external_volume_name:
-            # by its driver: a late removal of the Volume must not leave the pod writing to a local one of that name
-            volumes.append(
-                VolumeMount(external_volume_name, target="/mnt", driver=_s3fs_plugin_alias(external_volume_name))
-            )
+            volumes.append(VolumeMount(source=external_volume_name, target="/mnt"))
             occupied_targets.add("/mnt")
         # FILLER-only persistent cache volumes (DPHN model/runtime cache). No-op for customer rentals.
         volumes.extend(_build_cache_volume_mounts(payload, occupied_targets))
@@ -10610,12 +10519,7 @@ class DockerService:
         volume_info: ExternalVolumeInfo,
         log_tag: str,
         sysbox_subuid_base: int | None,
-        cache_before: float,
-        reuse_enabled: Callable[[], bool] = lambda: False,
-        volume_turn: Callable[[], contextlib.AbstractAsyncContextManager[None]] = contextlib.nullcontext,
-        own_names: tuple[str, ...] = (),
     ):
-        """From `cache_before` (time.monotonic()) on the host makes no cache disk: the Volume then works without one."""
         # The name arrives from the backend and lands in a plugin alias, a volume
         # name and two shell commands — refuse it before any of that.
         if not _is_safe_docker_volume_name(volume_info.name):
@@ -10651,23 +10555,21 @@ class DockerService:
         plugin_image = S3FS_PLUGIN_IMAGE_ARM64 if is_arm else S3FS_PLUGIN_IMAGE
 
         stale = await self._remove_s3fs_plugin_of_another_build(
-            ssh_client, plugin_alias, volume_info.name, plugin_image, reuse_enabled
+            ssh_client, plugin_alias, volume_info.name, plugin_image
         )
         if stale is not None:
             logger.warning(_m(f"s3fs_volume failed. {stale}", extra=get_extra_info({**log_extra})))
             return False, stale
 
-        setup_results = await self._install_s3fs_plugin_instance(
-            ssh_client=ssh_client,
-            plugin_alias=plugin_alias,
-            plugin_image=plugin_image,
-            volume_info=volume_info,
-            mount_options=mount_options,
-            log_extra=log_extra,
-            cache_before=cache_before,
-            reuse_enabled=reuse_enabled,
-            volume_turn=volume_turn,
-            own_names=own_names,
+        setup_results: list[asyncssh.SSHCompletedProcess] = (
+            await self._install_s3fs_plugin_instance(
+                ssh_client=ssh_client,
+                plugin_alias=plugin_alias,
+                plugin_image=plugin_image,
+                volume_info=volume_info,
+                mount_options=mount_options,
+                log_extra=log_extra,
+            )
         )
 
         create_command: str = (
@@ -10713,69 +10615,8 @@ class DockerService:
         volume_info: ExternalVolumeInfo,
         mount_options: str,
         log_extra: dict,
-        cache_before: float,
-        reuse_enabled: Callable[[], bool],
-        volume_turn: Callable[[], contextlib.AbstractAsyncContextManager[None]],
-        own_names: tuple[str, ...],
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
-        # A disable can outlive volume_turn on the host. The next start waits for it or supersedes it before attaching.
-        turn = uuid4().hex
-        lock = S3FS_DRIVER_LOCK.format(plugin_alias)
-        enabled = await ssh_client.run(
-            f"{{ flock -s -E 75 -w {S3FS_SETUP_SIZING_LOCK_SECONDS} 9 && echo {turn} >&9; }} 9<>{lock}; "
-            "[ $? -ne 75 ] || exit 75; "  # without the lock (no flock, /run not writable) the driver stays as it is
-            f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}"
-        )
-        if enabled.exit_status == 75:
-            raise RuntimeError("Could not take the Volume's driver lock")
-        if enabled.exit_status == 0 and (enabled.stdout or "").strip() == "true":
-            # no pod begins to start with the Volume from here until the disable has ended
-            async with volume_turn():
-                if reuse_enabled():  # asked after the host read, which can outlast the sizing turn
-                    return []
-                volume = shlex.quote(volume_info.name)
-                holders = await ssh_client.run(
-                    f"/usr/bin/docker ps -a --filter volume={volume} --format '{{{{.State}}}} {{{{.Names}}}}'"
-                )
-                if holders.exit_status != 0 or reuse_enabled():
-                    return []
-                # Include a sibling between create and start. Only our own parked copies need -f to refresh the keys.
-                copies = [row.partition(" ") for row in (holders.stdout or "").splitlines()]
-                for state, _, name in copies:
-                    owner = unparked_name(name)
-                    if name.startswith(KEPT_UNMOUNTED_PREFIX):
-                        owner = name.rsplit("_", 1)[0] + "_"
-                    if state != "exited" or owner not in own_names:
-                        return []
-                remove = f"/usr/bin/docker volume rm {volume}"
-                if copies:
-                    # Docker can hold the Volume before a sibling appears in ps. Under start_with_volume's lock,
-                    # only force a refresh if Docker's refusal names just our parked containers.
-                    parked = "|".join(shlex.quote(f"exited:{name}") for _, _, name in copies)
-                    remove = (
-                        f"now=$(/usr/bin/docker ps -a --filter volume={volume} --no-trunc "
-                        "--format '{{.State}}:{{.Names}}:{{.ID}}') || exit 1; "
-                        'ids=; for holder in $now; do '
-                        f'case "${{holder%:*}}" in {parked}) ids="$ids ${{holder##*:}}" ;; *) exit 1 ;; esac; done; '
-                        f'if [ -z "$now" ]; then {remove}; elif ! error=$({remove} 2>&1); then '
-                        r"""refs=$(printf '%s\n' "$error" | sed -n 's/.*volume is in use - \[\([0-9a-f, ]*\)\]$/\1/p' | tr , ' '); """
-                        'set -- $refs; [ "$#" -gt 0 ] || exit 1; '
-                        'for id do case "$ids " in *" $id "*) ;; *) exit 1 ;; esac; done; '
-                        # start_with_volume holds this lock shared before Docker can take another reference.
-                        f'/usr/bin/docker plugin disable {plugin_alias} -f; exit $?; fi'
-                    )
-                release = (
-                    f"case $(/usr/bin/docker volume inspect --format '{{{{.Driver}}}}' {volume}) in "
-                    f"{plugin_alias}|{plugin_alias}:latest) {remove} ;; esac; "
-                )
-                disabled = await ssh_client.run(
-                    f'exec 9<>{lock}; flock -n 9 && read -r latest <&9 && [ "$latest" = {turn} ] || exit 1; '
-                    f"{release}/usr/bin/docker plugin disable {plugin_alias}"
-                )
-            if disabled.exit_status != 0:
-                return [disabled]
-
         install_command: str = (
             f"/usr/bin/docker plugin install {plugin_image} "
             f"--alias {plugin_alias} --grant-all-permissions --disable"
@@ -10787,9 +10628,8 @@ class DockerService:
                 break
             await asyncio.sleep(S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS)
             install_result = await ssh_client.run(install_command)
-        if enabled.exit_status != 0 and install_result.exit_status != 0:
-            return [install_result]
         commands: list[str] = [
+            f"/usr/bin/docker plugin disable {plugin_alias} -f",
             # backend-sent keys and options: each assignment is one quoted word
             f"/usr/bin/docker plugin set {plugin_alias} "
             f"{shlex.quote(f'AWSACCESSKEYID={volume_info.iam_user_access_key}')} "
@@ -10798,31 +10638,8 @@ class DockerService:
         ]
         results = [install_result] + [await ssh_client.run(command) for command in commands]
         # between disable and enable: disable drops the instance's mounts, enable takes the ones that are there
-        # the deadline goes along on the host's own clock: a command that reaches the host late is refused there
-        remaining = cache_before - time.monotonic()
-        host_uptime = None
-        if remaining >= 1:
-            # A failed clock read costs only the cache. The plugin still needs to be enabled.
-            with contextlib.suppress(Exception):
-                uptime = await _run_closing_channel_on_timeout(
-                    ssh_client,
-                    "cut -d. -f1 /proc/uptime",
-                    min(remaining, _HOST_READ_TIMEOUT_SECONDS),
-                )
-                value = (uptime.stdout or "").strip()
-                if uptime.exit_status == 0 and value.isdecimal():
-                    host_uptime = int(value)
-        seconds_left = int(cache_before - time.monotonic())
-        if seconds_left <= 0:
-            cache_result = "s3fs_cache_skipped setup_late"
-        elif host_uptime is None:
-            cache_result = "s3fs_cache_skipped uptime_unavailable"
-        else:
-            cache_disk = await ssh_client.run(
-                s3fs_cache_disk.cache_disk_command(plugin_alias, before_uptime=host_uptime + seconds_left)
-            )
-            cache_result = (cache_disk.stdout or "").strip()
-        logger.info(_m("s3fs_cache_disk", extra=get_extra_info({**log_extra, "result": cache_result})))
+        cache_disk = await ssh_client.run(s3fs_cache_disk.cache_disk_command(plugin_alias))
+        logger.info(_m("s3fs_cache_disk", extra=get_extra_info({**log_extra, "result": (cache_disk.stdout or "").strip()})))
         results.append(await ssh_client.run(f"/usr/bin/docker plugin enable {plugin_alias}"))
         return results
 
@@ -10832,7 +10649,6 @@ class DockerService:
         plugin_alias: str,
         volume_name: str,
         plugin_image: str,
-        reuse_enabled: Callable[[], bool],
     ) -> str | None:
         """Remove this volume's plugin instance when it is of another build (the old s3fs 1.86 one, or the x86 one on
         an ARM node), which the install would only reconfigure ("already exists") and leave serving the rental. None
@@ -10847,14 +10663,14 @@ class DockerService:
         # instance in use: disabling it would leave that pod without its Volume, so the old build serves it until no
         # container references the volume. An unreadable list counts as held
         holders = await ssh_client.run(f"/usr/bin/docker ps -aq --filter volume={shlex.quote(volume_name)}")
-        if reuse_enabled() or holders.exit_status != 0 or (holders.stdout or "").strip():
+        if holders.exit_status != 0 or (holders.stdout or "").strip():
             return None
         # its volume handle keeps the instance in use, so `plugin rm` fails until the handle is gone; the data is in the
         # bucket. Docker cannot remove a volume whose driver is disabled, so the instance is enabled first (a no-op
         # error when it already is)
         await ssh_client.run(f"/usr/bin/docker plugin enable {plugin_alias}")
         await ssh_client.run(f"/usr/bin/docker volume rm {volume_name}")
-        await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias}")
+        await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias} -f")
         removed = await ssh_client.run(f"/usr/bin/docker plugin rm {plugin_alias}")
         if removed.exit_status == 0:
             return None
@@ -10886,13 +10702,24 @@ class DockerService:
         self,
         ssh_client: asyncssh.SSHClientConnection,
         default_extra: dict,
-        payload: ContainerCreateRequest,
         local_volume: str | None,
+        external_volume_name: str | None,
     ) -> None:
         """Remove what a create made before refusing itself: the local volume it created and
         the external volume with its plugin instance. Best effort; the refusal goes out anyway."""
-        external_volume_name = payload.external_volume_info.name
         try:
+            if external_volume_name:
+                # The plugin goes only once the volume is gone, as in delete_container: a volume still in use
+                # keeps its mount. The rm raises here (so the plugin stays) unless the volume no longer exists.
+                quoted = shlex.quote(external_volume_name)
+                await retry_ssh_command(
+                    ssh_client,
+                    f"/usr/bin/docker volume rm {quoted} 2>/dev/null"
+                    f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1",
+                    "drop_refused_create_volumes",
+                    max_attempts=1,
+                )
+                await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
             if local_volume:
                 await remove_finished_helpers_mounting(ssh_client, local_volume)
                 await retry_ssh_command(
@@ -10900,21 +10727,6 @@ class DockerService:
                     f"/usr/bin/docker volume rm {shlex.quote(local_volume)} 2>/dev/null || true",
                     "drop_refused_create_volumes",
                 )
-            async with inflight_creates.external_volume_removal(
-                payload.pod_id, executor_key(payload), external_volume_name
-            ) as unused:
-                if unused:
-                    # The plugin goes only once the volume is gone, as in delete_container: a volume still in use
-                    # keeps its mount. The rm raises here (so the plugin stays) unless the volume no longer exists.
-                    quoted = shlex.quote(external_volume_name)
-                    await retry_ssh_command(
-                        ssh_client,
-                        f"/usr/bin/docker volume rm {quoted} 2>/dev/null"
-                        f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1",
-                        "drop_refused_create_volumes",
-                        max_attempts=1,
-                    )
-                    await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -10935,8 +10747,7 @@ class DockerService:
             return
 
         plugin_alias: str = _s3fs_plugin_alias(volume_name)
-        # no -f: Docker refuses while a volume uses the plugin, so a removal that runs late cuts no other pod's mount
-        await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias}")
+        await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias} -f")
         await ssh_client.run(f"/usr/bin/docker plugin rm {plugin_alias}")
 
     async def run_jupyter(
@@ -11228,14 +11039,11 @@ class DockerService:
         current_alias = current_loopback_plugin_alias()
         if host_probe is not None and host_probe.loopback_plugin_enabled:
             return current_alias
-        if host_probe:
-            root, root_error = host_probe.docker_root_dir, host_probe.root_error
-        else:
-            try:
-                async with asyncio.timeout(_VOLUME_HOST_PROBE_TIMEOUT_SECONDS):
-                    root, root_error = await self.read_docker_root_dir(ssh_client)
-            except TimeoutError:
-                root, root_error = "", "docker info timed out"
+        root, root_error = (
+            (host_probe.docker_root_dir, host_probe.root_error)
+            if host_probe
+            else await self.read_docker_root_dir(ssh_client)
+        )
         if not root.startswith("/"):
             # An existing enabled plugin remains usable even when DockerRootDir could not be read
             # (a probe already said it is not enabled).
@@ -13421,16 +13229,14 @@ class DockerService:
                     )
                 )
                 connections.callback(early_host_probe.cancel)
-                # without a storage limit the probe's free disk decides the volume type: beside other pods it is
-                # read only once this create has the node's volume turn
+                # On a split node only the locked probe can choose the volume type from free disk.
                 if wants_volume_probe and (payload.storage_limit_gb is not None or (payload.disk_share or 0) >= 1.0):
                     early_volume_probe = asyncio.create_task(
                         after_host_limits_read(
                             lambda: _with_own_duration(
                                 self.probe_volume_host(
                                     connected_ssh_client,
-                                    # a split pod is sized after the wait for the node: without df here, the sizing
-                                    # lists the volumes then, with the one a sibling created meanwhile
+                                    # Without df, sizing lists a sibling's new volumes under the lock.
                                     with_df=measures_host and payload.disk_share >= 1.0,
                                     log_extra=default_extra,
                                 ),
@@ -14181,17 +13987,15 @@ class DockerService:
                 )
                 payload.volume_limit_gb = _filler_run_volume_gb(payload.volume_limit_gb, payload.cache_volumes)
 
-                # Cache reclaim already measures the disk and may lower the order. Keep the same
-                # lock through both allocations. An edit can replace the S3 cache on a kept volume.
-                is_fresh_create = not local_volume
+                # Reclaim already measures free disk. Hold through local volume and S3 cache allocation.
                 volume_sizing_turn = await connections.enter_async_context(AsyncExitStack())
-                if is_fresh_create or external_volume_info:
+                if not local_volume or external_volume_info:
+                    current_step = "volume_sizing"
+                    lock = inflight_creates.volume_sizing_locks.setdefault(executor_key(payload), asyncio.Lock())
                     await self._unless_cancelled_by_delete(
-                        ssh_client,
-                        payload,
-                        default_extra,
-                        volume_sizing_turn.enter_async_context(
-                            inflight_creates.volume_sizing_lock(executor_key(payload))
+                        ssh_client, payload, default_extra,
+                        asyncio.wait_for(
+                            volume_sizing_turn.enter_async_context(lock), EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT
                         ),
                         settle_early_probes=settle_early_probes,
                     )
@@ -14205,33 +14009,25 @@ class DockerService:
                 # DAH-5260: the Engy cache is listed as free disk; the caches go only when the rental does not fit
                 # beside them, and every removal is awaited here, before the volume is sized and docker run.
                 ordered_volume_gb = payload.volume_limit_gb
-                reclaimed_cache_volumes = False
-                reclaim_timed_out = False
-                if not beside_fillers:
-                    try:
-                        async with asyncio.timeout(CACHE_RECLAIM_TIMEOUT_SECONDS):
-                            reclaimed_cache_volumes = await self.reclaim_dphn_cache_for_rental(
-                                ssh_client=ssh_client,
-                                payload=payload,
-                                default_extra=default_extra,
-                                host_probe=docker_listing_probe,
-                                killed_fillers=[n for n in removed_containers if n.startswith(FILLER_CONTAINER_PREFIX)],
-                            )
-                    except TimeoutError:
-                        # A removal may have run. Discard the early disk probe as on any other reclaim failure.
-                        reclaim_timed_out = True
-                        logger.warning(_m("Cache reclaim timed out", extra=get_extra_info(default_extra)))
-                # the reclaim changes the order only when it clamps it: a cache removal failed or timed out
-                clamped_for_cache = bool(ordered_volume_gb) and (
-                    reclaim_timed_out or payload.volume_limit_gb != ordered_volume_gb
+                reclaimed_cache_volumes = (
+                    False
+                    if beside_fillers
+                    else await self.reclaim_dphn_cache_for_rental(
+                        ssh_client=ssh_client,
+                        payload=payload,
+                        default_extra=default_extra,
+                        host_probe=docker_listing_probe,
+                        killed_fillers=[name for name in removed_containers if name.startswith(FILLER_CONTAINER_PREFIX)],
+                    )
                 )
+                # the reclaim changes the order only when it clamps it: a cache removal failed or timed out
+                clamped_for_cache = bool(ordered_volume_gb) and payload.volume_limit_gb != ordered_volume_gb
                 cleanup_changed_host = bool(
                     removal_at_ssh_connect_lost_its_channel
                     or removed_containers
                     or removed_vloopback_volumes
                     or swept_cache_volumes
                     or reclaimed_cache_volumes
-                    or reclaim_timed_out
                 )
                 # DAH-3980: a pod without its own power cap gets its GPUs' power back while its volume
                 # is sized and created. Only after the cleanup (a PEARL filler must be gone before its
@@ -14277,11 +14073,11 @@ class DockerService:
                 )
                 if use_encrypted_volume:
                     current_step = "encrypted_volume_image_inspect"
-                    async with asyncio.timeout(VOLUME_SIZING_CHECK_TIMEOUT_SECONDS):
-                        has_label = await self._image_has_encrypted_volume_label(
-                            ssh_client, payload.docker_image, host_probe=host_probe
-                        )
-                    if not has_label:
+                    if not await self._image_has_encrypted_volume_label(
+                        ssh_client,
+                        payload.docker_image,
+                        host_probe=host_probe,
+                    ):
                         use_encrypted_volume = False
                         volume_encryption_status = VolumeEncryptionStatus.UNSUPPORTED_IMAGE
                         await self.stream_log(
@@ -14311,10 +14107,9 @@ class DockerService:
                 ):
                     current_step = "encrypted_volume_check"
                     try:
-                        async with asyncio.timeout(VOLUME_SIZING_CHECK_TIMEOUT_SECONDS):
-                            holds_gocryptfs = await self._volume_holds_gocryptfs(
-                                ssh_client, payload.local_volume, default_extra
-                            )
+                        holds_gocryptfs = await self._volume_holds_gocryptfs(
+                            ssh_client, payload.local_volume, default_extra
+                        )
                     except WorkspaceVolumeMissingError:
                         current_step = WORKSPACE_VOLUME_MISSING_STEP
                         raise
@@ -14364,19 +14159,19 @@ class DockerService:
                             f"{payload.bootstrap_restore.backup_engine}; the provider must update "
                             "the executor image"
                         )
-                if is_fresh_create:
+                if not local_volume:
                     # DAH-3240: one round trip for the host facts the sizing and the create need
                     # (a failed probe → None → the per-command path below).
                     volume_probe: VolumeHostProbe | None = None
                     locked_df_avail_bytes: int | None = None
                     locked_df_error: Exception | None = None
-                    current_step = "flatten_wait"
                     if measures_host:
                         # a copy (its pod maybe deleted meanwhile) takes disk this sizing would otherwise
                         # grant: size on df measured under the flatten lock, never on a probe that may
                         # predate the copy; after the early probe's channel closed (MaxSessions=1)
                         if early_volume_probe is not None and not early_volume_probe.cancelled():
                             await early_volume_probe
+                        current_step = "flatten_wait"
                         try:
                             locked_df_avail_bytes = await wait_for_node_flatten(ssh_client)
                         except FlattenMeasureFailed as exc:
@@ -14416,31 +14211,24 @@ class DockerService:
                         and payload.disk_share is not None
                         and payload.disk_share >= 1.0
                     ):
-                        async with asyncio.timeout(VOLUME_SIZING_CHECK_TIMEOUT_SECONDS):
-                            flatten_copy = await _flatten_sizing_budget(
-                                ssh_client, payload.docker_image, container_name, image_facts, is_custom_build=is_custom_build
-                            )
+                        flatten_copy = await _flatten_sizing_budget(
+                            ssh_client, payload.docker_image, container_name, image_facts, is_custom_build=is_custom_build
+                        )
 
                     # resolve effective sizing, then create docker volume
                     current_step = "volume_sizing"
-                    # Sizing can repeat the same Docker reads that stalled during reclaim.
-                    async with asyncio.timeout(VOLUME_SIZING_CHECK_TIMEOUT_SECONDS):
-                        sizing = await self.resolve_volume_sizing(
-                            ssh_client=ssh_client,
-                            payload=payload,
-                            log_tag=log_tag,
-                            log_extra=default_extra,
-                            host_probe=volume_probe,
-                            locked_df_avail_bytes=locked_df_avail_bytes,
-                            locked_df_error=locked_df_error,
-                            flatten_copy_bytes=flatten_copy,
-                        )
+                    sizing = await self.resolve_volume_sizing(
+                        ssh_client=ssh_client,
+                        payload=payload,
+                        log_tag=log_tag,
+                        log_extra=default_extra,
+                        host_probe=volume_probe,
+                        locked_df_avail_bytes=locked_df_avail_bytes,
+                        locked_df_error=locked_df_error,
+                        flatten_copy_bytes=flatten_copy,
+                    )
                     effective_volume_limit_gb = sizing.volume_limit_gb
                     effective_storage_limit_gb = sizing.storage_limit_gb
-                    # a failed measure passes the order on unmeasured: not after a reclaim that timed out
-                    if reclaim_timed_out and sizing.path == "fresh_fallback":
-                        current_step = RENTAL_DISK_SHORT_STEP
-                        raise RuntimeError("The free disk could not be measured after the cache clean-up timed out")
                     # only when a cache removal failed (the reclaim clamped the volume): checked on the final size,
                     # within 5% of the order it is created, below it the create fails. The fresh sizing alone
                     # often shrinks a customer volume below 95% with no cache on the node, as it always has.
@@ -14489,18 +14277,30 @@ class DockerService:
                     profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION, prev_timestamp))
                     prev_timestamp = now_ms()
 
+                if not external_volume_info:
+                    await volume_sizing_turn.aclose()
                 external_volume_name = None
+                if payload.bootstrap_restore and not use_encrypted_volume:
+                    # A plain volume is restored before the container exists: the data is in
+                    # place when the image's entrypoint starts. An encrypted volume cannot be:
+                    # its plaintext exists only behind the gocryptfs mount inside the running
+                    # pod, so that restore runs after setup_encrypted_local_volume below —
+                    # through the pod's own mount, never with the passphrase (DAH-3274). That
+                    # path is on hold (_ENCRYPTED_BOOTSTRAP_RESTORE_ON_HOLD): the preflight
+                    # refused the create before this point.
+                    current_step = "bootstrap_restore"
+                    await self._run_bootstrap_restore(
+                        ssh_client=ssh_client,
+                        executor_info=executor_info,
+                        payload=payload,
+                        restore=payload.bootstrap_restore,
+                        local_volume=local_volume,
+                        local_volume_path=local_volume_path,
+                        encrypted=False,
+                    )
                 # a fresh rental fails before its container exists rather than start without what it asked for
+                is_fresh_create = not payload.local_volume
                 if external_volume_info:
-                    cache_before = time.monotonic() + S3FS_CACHE_START_SECONDS
-
-                    async def end_sizing_turn_of_a_hung_setup() -> None:
-                        await asyncio.sleep(S3FS_SETUP_SIZING_LOCK_SECONDS)
-                        await volume_sizing_turn.aclose()
-
-                    # also runs through the cleanup below, which asks the same plugin
-                    sizing_timeout = asyncio.create_task(end_sizing_turn_of_a_hung_setup())
-                    connections.callback(sizing_timeout.cancel)
                     if is_fresh_create:
 
                         async def remove_volumes_unless_pod_is_up() -> None:
@@ -14512,18 +14312,12 @@ class DockerService:
                             await self._remove_host_volumes_of_refused_create(
                                 ssh_client,
                                 default_extra,
-                                payload,
                                 local_volume=local_volume if created_local_volume else None,
+                                external_volume_name=external_volume_info.name,
                             )
 
                         connections.push_async_callback(remove_volumes_unless_pod_is_up)
                     current_step = "external_volume_creation"
-                    # entered after the cleanup, so it ends first: of two failed starts the last one removes the Volume
-                    await connections.enter_async_context(
-                        inflight_creates.starts_with_external_volume(
-                            payload.pod_id, executor_key(payload), external_volume_info.name
-                        )
-                    )
                     sysbox_subuid_base: int | None = None
                     if payload.is_sysbox:
                         sysbox_subuid_base = await self.resolve_sysbox_subuid_base(
@@ -14535,16 +14329,6 @@ class DockerService:
                         volume_info=external_volume_info,
                         log_tag=log_tag,
                         sysbox_subuid_base=sysbox_subuid_base,
-                        cache_before=cache_before,
-                        reuse_enabled=lambda: sizing_timeout.done()
-                        or inflight_creates.other_pod_starts_with_external_volume(
-                            payload.pod_id, executor_key(payload), external_volume_info.name
-                        ),
-                        volume_turn=lambda: inflight_creates.external_volume_turn(
-                            executor_key(payload), external_volume_info.name
-                        ),
-                        # what an edit or reboot parks: the pod's name plus a suffix, or its kept copies
-                        own_names=(container_name, _kept_container_prefix(container_name)),
                     )
                     if success:
                         # Add profiler for docker volume creation
@@ -14575,22 +14359,7 @@ class DockerService:
                         warnings.append(ContainerWarningCode.ExternalVolumeFailed)
                         profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION_FAILED, prev_timestamp))
                         await self.stream_log("S3 volume setup failed", "error", log_tag)
-
-                # Both allocations are visible to the next pod. A restore can take minutes.
-                await volume_sizing_turn.aclose()
-                if payload.bootstrap_restore and not use_encrypted_volume:
-                    # Restore plain volumes before the image's entrypoint runs. Encrypted restores
-                    # require the running pod's gocryptfs mount and remain on hold (DAH-3274).
-                    current_step = "bootstrap_restore"
-                    await self._run_bootstrap_restore(
-                        ssh_client=ssh_client,
-                        executor_info=executor_info,
-                        payload=payload,
-                        restore=payload.bootstrap_restore,
-                        local_volume=local_volume,
-                        local_volume_path=local_volume_path,
-                        encrypted=False,
-                    )
+                    await volume_sizing_turn.aclose()
 
                 # DAH-5301: a reboot re-creates the pod; while its old container is parked and stopped,
                 # reset a pod GPU that hung. Best-effort: the reboot goes on as before whatever happens.
@@ -14749,34 +14518,6 @@ class DockerService:
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
-                if external_volume_name:
-                    lock = S3FS_DRIVER_LOCK.format(_s3fs_plugin_alias(external_volume_name))
-                    timeout = S3FS_SETUP_SIZING_LOCK_SECONDS
-                    hold = None
-
-                    @contextlib.asynccontextmanager
-                    async def start_with_volume():
-                        nonlocal hold
-                        command = (
-                            f"if touch {lock} 2>/dev/null; then exec 9<>{lock}; "
-                            f"flock -s -E 75 -w {timeout} 9 && echo attached >&9; [ $? -ne 75 ] || exit 75; fi; "
-                            "echo ready; exec cat >/dev/null"
-                        )
-                        async with AsyncExitStack() as attachment:
-                            async with asyncio.timeout(timeout):
-                                hold = await ssh_client.create_process(command)
-                                attachment.push_async_callback(_close_channel_within, hold, timeout)
-                                if (await hold.stdout.readline()).strip() != "ready":
-                                    raise RuntimeError("Could not take the Volume's driver lock")
-                            yield
-
-                    def before_start():
-                        if hold.stdout.at_eof():
-                            raise RuntimeError("Lost the Volume's driver lock")
-                        _refuse_start_after_delete(payload)
-
-                    run_spec.attach_volume = start_with_volume
-                    run_spec.before_start_call = before_start
                 if edit_swap.keeps_layer:
                     run_spec.create_token = edit_swap.create_token
                     run_spec.keep_layer = KeptLayer(edit_swap.layer, edit_swap.park_again)
@@ -14895,7 +14636,7 @@ class DockerService:
                             before_flatten_retry=lambda: self._abort_if_cancelled_by_delete(
                                 ssh_client, payload, default_extra, settle_early_probes
                             ),
-                            flatten_beside_other_create=lambda: customer_creates.flatten_must_wait(payload),
+                            flatten_beside_other_create=lambda: customer_creates.others_running(payload),
                         )
                     edit_swap.replacement_id = container_id
                     # the run waited for dockerd's outcome, which a delete may have overtaken: the handler
@@ -18632,8 +18373,7 @@ class DockerService:
 
                 # DAH-6314: never a host-wide prune here: it collects the layers a renter's pull on this host is
                 # still writing ("lease does not exist"). Only this pod's own image goes, by ID, once untagged.
-                # An image pulled by digest never has a tag, and a create on this node that found it present has no
-                # container on it yet: kept while one runs, or its start fails with "No such image".
+                # Another start may have found this untagged image before its container exists.
                 if image_id and not inflight_creates.other_pods_starting_on(payload.pod_id, executor_key(payload)):
                     with _best_effort_delete_step(log, "remove_untagged_pod_image"):
                         await run_logged_rental_docker_sdk_operation(
@@ -18671,21 +18411,17 @@ class DockerService:
                     with _best_effort_delete_step(
                         log, "remove_volume_external", volume_name=payload.external_volume
                     ):
-                        async with inflight_creates.external_volume_removal(
-                            payload.pod_id, executor_key(payload), payload.external_volume
-                        ) as unused:
-                            if unused:
-                                await remove_finished_helpers_mounting(ssh_client, payload.external_volume)
-                                await self._remove_named_volume(
-                                    docker_client,
-                                    payload.external_volume,
-                                    "external",
-                                    log,
-                                    retry_in_use=retry_volume_in_use,
-                                )
-                                await self.remove_s3fs_volume_plugin(
-                                    ssh_client=ssh_client, volume_name=payload.external_volume
-                                )
+                        await remove_finished_helpers_mounting(ssh_client, payload.external_volume)
+                        await self._remove_named_volume(
+                            docker_client,
+                            payload.external_volume,
+                            "external",
+                            log,
+                            retry_in_use=retry_volume_in_use,
+                        )
+                        await self.remove_s3fs_volume_plugin(
+                            ssh_client=ssh_client, volume_name=payload.external_volume
+                        )
 
                 # the delete completed (the volumes are gone or given up): the next delete for this
                 # pod starts clean
