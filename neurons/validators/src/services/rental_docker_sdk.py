@@ -2215,7 +2215,14 @@ def _build_rental_ssh_http_adapter_class(
                     "the SSH session returned no channel for the Docker API"
                 )
             channel.settimeout(self.timeout)
-            channel.exec_command("docker system dial-stdio")
+            # paramiko waits for the answer without a limit; closing the channel ends that wait with its SSHException
+            unanswered = threading.Timer(_DOCKER_SSH_REOPEN_TIMEOUT_SECONDS, channel.close)
+            unanswered.daemon = True
+            unanswered.start()
+            try:
+                channel.exec_command("docker system dial-stdio")
+            finally:
+                unanswered.cancel()
             self.sock = channel
             self.hijacked = False
 

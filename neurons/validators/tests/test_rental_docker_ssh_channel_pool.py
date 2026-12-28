@@ -32,7 +32,16 @@ RAW_STREAM_BYTES = b"bytes of the exec stream"
 class _FakeChannel(socket.socket):
     """A socket with the paramiko Channel surface the adapter and docker-py touch."""
 
+    # set, the host never answers an exec request: paramiko then waits until the channel is closed
+    exec_unanswered = False
+
     def exec_command(self, command):
+        if self.exec_unanswered:
+            for _ in range(1000):  # 10 s, so a build without a limit fails the test instead of hanging it
+                if self.closed:
+                    break
+                threading.Event().wait(0.01)
+            raise paramiko.SSHException("Channel closed.")
         self.command = command
 
     def makefile(self, *args, **kwargs):
@@ -80,6 +89,7 @@ class _FakeDockerHost:
         # cleared, the host accepts the session but never answers a channel open
         self.open_session_gate = threading.Event()
         self.open_session_gate.set()
+        self.exec_unanswered = False
 
     def is_active(self) -> bool:
         return True
@@ -93,6 +103,7 @@ class _FakeDockerHost:
         self.open_session_gate.wait(timeout=10)
         near_end, daemon_end = socket.socketpair()
         channel = _FakeChannel(fileno=near_end.detach())
+        channel.exec_unanswered = self.exec_unanswered
         self.channels.append(channel)
         self._daemon_ends.append(daemon_end)
         threading.Thread(
@@ -345,3 +356,16 @@ def test_a_host_that_never_opens_a_channel_does_not_hold_another_hosts_client_bu
     healthy_api.close()
     silent_host.close()
     healthy_host.close()
+
+
+def test_a_host_that_never_answers_the_exec_request_fails_the_build_as_an_ssh_fault(monkeypatch, tmp_path, host):
+    host.exec_unanswered = True
+    monkeypatch.setattr("services.rental_docker_sdk._DOCKER_SSH_REOPEN_TIMEOUT_SECONDS", 0.05)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        build = pool.submit(_rental_api_client, monkeypatch, tmp_path, host, version=None)
+        # not HostDockerUnresponsive: the request never reached dockerd
+        with pytest.raises(docker.errors.DockerException, match="Channel closed"):
+            build.result(timeout=5)
+
+    assert host.channels[0].closed

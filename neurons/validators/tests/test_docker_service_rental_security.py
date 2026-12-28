@@ -929,6 +929,28 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sibling_volume, volume_removed", [("celium-volume-safe", False), ("another-volume", True)])
+async def test_a_failed_rental_keeps_the_volume_another_starting_pod_mounts(
+    docker_service, executor_info, keypair, monkeypatch, sibling_volume, volume_removed
+):
+    # `docker run` of the other pod would make a local volume of that name, and its files never reach S3
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
+    docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("mount refused")
+    payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
+    creates = docker_service_module.inflight_creates
+
+    with creates.track("sibling-pod", docker_service_module.executor_key(payload)):
+        creates.mounts_external_volume("sibling-pod", sibling_volume)
+        result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+
+    assert result.failure_step == "docker_run"
+    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
+        assert any(command in c for c in ssh_client.commands) is volume_removed
+
+
+@pytest.mark.asyncio
 async def test_edit_create_still_starts_with_a_warning_when_the_volume_does_not_mount(
     docker_service,
     executor_info,
