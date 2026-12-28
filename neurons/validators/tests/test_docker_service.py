@@ -2303,8 +2303,9 @@ async def test_delete_container_keeps_the_external_volume_another_starting_pod_m
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_removal)
     creates = docker_service_module.inflight_creates
 
-    with creates.track("sibling-pod", docker_service_module.executor_key(payload)):
-        creates.mounts_external_volume("sibling-pod", sibling_volume)
+    async with creates.starts_with_external_volume(
+        "sibling-pod", docker_service_module.executor_key(payload), sibling_volume
+    ):
         result = await docker_service.delete_container(
             payload=payload,
             executor_info=_delete_container_executor_info(payload.executor_id),

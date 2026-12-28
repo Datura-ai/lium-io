@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -897,16 +898,19 @@ async def test_fresh_create_fails_when_the_volume_does_not_mount(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failing_step, local_volume, volume_removed",
+    "failing_step, local_volume, sibling_volume, volume_removed",
     [
-        ("gpu_flags", None, True),  # between the attach and the container start
-        ("docker_run", None, True),
-        ("docker_run", "volume_existing", False),  # an edit keeps its pod and the pod's Volume
-        (None, None, False),
+        ("gpu_flags", None, None, True),  # between the attach and the container start
+        ("docker_run", None, None, True),
+        ("docker_run", "volume_existing", None, False),  # an edit keeps its pod and the pod's Volume
+        # another pod starts with the Volume: its `docker run` would make a local one, whose files never reach S3
+        ("docker_run", None, "celium-volume-safe", False),
+        ("docker_run", None, "another-volume", True),
+        (None, None, None, False),
     ],
 )
 async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
-    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, volume_removed
+    docker_service, executor_info, keypair, monkeypatch, failing_step, local_volume, sibling_volume, volume_removed
 ):
     # a leftover plugin keeps its 20 GB cache disk on the provider's node until a reboot
     ssh_client = RecordingSSHClient()
@@ -921,7 +925,14 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
         docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("mount refused")
 
     payload = _base_create_payload(local_volume=local_volume, external_volume_info=_s3fs_volume_info())
-    result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+    async with contextlib.AsyncExitStack() as sibling:
+        if sibling_volume:
+            await sibling.enter_async_context(
+                docker_service_module.inflight_creates.starts_with_external_volume(
+                    "sibling-pod", docker_service_module.executor_key(payload), sibling_volume
+                )
+            )
+        result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
 
     assert getattr(result, "failure_step", None) == failing_step
     for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
@@ -929,25 +940,56 @@ async def test_a_failed_rental_leaves_no_attached_volume_on_the_node(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sibling_volume, volume_removed", [("celium-volume-safe", False), ("another-volume", True)])
-async def test_a_failed_rental_keeps_the_volume_another_starting_pod_mounts(
-    docker_service, executor_info, keypair, monkeypatch, sibling_volume, volume_removed
+async def test_a_start_waits_for_the_removal_of_its_volume_by_another_pod(
+    docker_service, executor_info, keypair, monkeypatch
 ):
-    # `docker run` of the other pod would make a local volume of that name, and its files never reach S3
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    setup = AsyncMock(return_value=(True, ""))
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", setup)
+    payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
+    node, volume = docker_service_module.executor_key(payload), payload.external_volume_info.name
+    creates = docker_service_module.inflight_creates
+
+    async with asyncio.timeout(10):
+        async with creates.external_volume_removal("deleted-pod", node, volume) as unused:
+            assert unused
+            create = asyncio.create_task(_create_as_the_job_runner(docker_service, payload, executor_info, keypair))
+            while (node, volume, payload.pod_id) not in creates._external_volume_starts:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.05)
+            setup.assert_not_awaited()
+        result = await create
+
+    assert getattr(result, "failure_step", None) is None
+    setup.assert_awaited_once()
+    assert not creates._external_volume_starts
+
+
+@pytest.mark.asyncio
+async def test_two_failed_starts_with_one_volume_remove_it(docker_service, executor_info, keypair, monkeypatch):
     ssh_client = RecordingSSHClient()
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
     monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(True, "")))
-    docker_service.rental_docker_client_factory.client.run_container_error = RuntimeError("mount refused")
-    payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
-    creates = docker_service_module.inflight_creates
+    both_run = asyncio.Barrier(2)
 
-    with creates.track("sibling-pod", docker_service_module.executor_key(payload)):
-        creates.mounts_external_volume("sibling-pod", sibling_volume)
-        result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+    async def refuse(spec):
+        await both_run.wait()
+        raise RuntimeError("mount refused")
 
-    assert result.failure_step == "docker_run"
-    for command in ("docker volume rm celium-volume-safe", "docker plugin rm s3fs-celium-volume-safe"):
-        assert any(command in c for c in ssh_client.commands) is volume_removed
+    monkeypatch.setattr(docker_service.rental_docker_client_factory.client, "run_container", refuse)
+    payloads = [
+        _base_create_payload(executor_id="node", pod_id=pod_id, external_volume_info=_s3fs_volume_info())
+        for pod_id in ("pod-a", "pod-b")
+    ]
+
+    async with asyncio.timeout(10):
+        results = await asyncio.gather(
+            *(_create_as_the_job_runner(docker_service, payload, executor_info, keypair) for payload in payloads)
+        )
+
+    assert [result.failure_step for result in results] == ["docker_run", "docker_run"]
+    assert any("docker plugin rm s3fs-celium-volume-safe" in c for c in ssh_client.commands)
 
 
 @pytest.mark.asyncio
@@ -2023,8 +2065,9 @@ async def test_a_refused_create_drops_the_s3fs_plugin_only_once_its_volume_is_go
 ):
     # A volume still in use (rm fails) keeps its plugin, so a pod mounting it keeps its mount (jam_bot, lio#1579).
     ssh_client = RecordingSSHClient(exit_status=rm_exit)
+    payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
 
-    await docker_service._remove_host_volumes_of_refused_create(ssh_client, {}, None, "celium-volume-safe")
+    await docker_service._remove_host_volumes_of_refused_create(ssh_client, {}, payload, local_volume=None)
 
     assert any("docker volume rm celium-volume-safe" in c for c in ssh_client.commands)
     assert any("docker plugin rm s3fs-celium-volume-safe" in c for c in ssh_client.commands) is plugin_removed

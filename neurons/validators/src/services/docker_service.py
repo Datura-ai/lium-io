@@ -16,7 +16,7 @@ import shlex
 import threading
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -3384,8 +3384,6 @@ class _InflightCreate:
     cancelled_by_delete: bool = False
     # attempts in their run step, which removes its own container after a delete (`removes_own_container`)
     removing_own: int = 0
-    # the rented Volume this create mounts
-    external_volume: str | None = None
     # set once a delete need not wait for this create: every attempt left, or each is in its run step
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -3430,6 +3428,8 @@ class _InflightCreateRegistry:
         self._start_watches: dict[tuple[str, ExecutorKey], list[list[bool]]] = {}
         self._volume_sizing_locks: WeakValueDictionary[ExecutorKey, asyncio.Lock] = WeakValueDictionary()
         self._pod_create_locks: WeakValueDictionary[tuple[str, ExecutorKey], asyncio.Lock] = WeakValueDictionary()
+        self._external_volume_locks: WeakValueDictionary[tuple[ExecutorKey, str], asyncio.Lock] = WeakValueDictionary()
+        self._external_volume_starts: set[tuple[ExecutorKey, str, str]] = set()
 
     def volume_sizing_lock(self, executor: ExecutorKey) -> asyncio.Lock:
         """Hold from the disk measurement through local volume and S3 cache allocation.
@@ -3527,17 +3527,42 @@ class _InflightCreateRegistry:
     def other_pods_starting_on(self, pod_id: str, executor: ExecutorKey) -> set[str]:
         return {pod for pod, node in self._creates if pod != pod_id and node == executor}
 
-    def mounts_external_volume(self, pod_id: str, volume_name: str) -> None:
-        for create in self._matching(pod_id, None):
-            create.external_volume = volume_name
+    @contextlib.asynccontextmanager
+    async def _external_volume_turn(self, executor: ExecutorKey, volume_name: str) -> AsyncIterator[None]:
+        lock = self._external_volume_locks.setdefault((executor, volume_name), asyncio.Lock())
+        async with asyncio.timeout(S3FS_SETUP_SIZING_LOCK_SECONDS):
+            await lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
 
-    def other_pod_starts_with_volume(self, pod_id: str, executor: ExecutorKey, volume_name: str) -> bool:
+    @contextlib.asynccontextmanager
+    async def starts_with_external_volume(
+        self, pod_id: str, executor: ExecutorKey, volume_name: str
+    ) -> AsyncIterator[None]:
         """Docker holds a volume only from `docker run` on. Removed before that, `docker run` makes a local one of the
-        same name and the pod's files never reach S3. That pod's own delete removes the Volume later."""
-        return any(
-            self._creates[pod, executor].external_volume == volume_name
-            for pod in self.other_pods_starting_on(pod_id, executor)
-        )
+        same name and the pod's files never reach S3. So hold this from before the volume is set up: a removal under
+        way ends first, and none begins until the pod is up or has failed."""
+        start = (executor, volume_name, pod_id)
+        self._external_volume_starts.add(start)
+        try:
+            async with self._external_volume_turn(executor, volume_name):
+                pass
+            yield
+        finally:
+            self._external_volume_starts.discard(start)
+
+    @contextlib.asynccontextmanager
+    async def external_volume_removal(
+        self, pod_id: str, executor: ExecutorKey, volume_name: str
+    ) -> AsyncIterator[bool]:
+        """False while another pod starts with the volume: that pod's own delete or failed start removes it."""
+        async with self._external_volume_turn(executor, volume_name):
+            yield not any(
+                (node, name) == (executor, volume_name) and pod != pod_id
+                for node, name, pod in self._external_volume_starts
+            )
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
@@ -10790,24 +10815,13 @@ class DockerService:
         self,
         ssh_client: asyncssh.SSHClientConnection,
         default_extra: dict,
+        payload: ContainerCreateRequest,
         local_volume: str | None,
-        external_volume_name: str | None,
     ) -> None:
         """Remove what a create made before refusing itself: the local volume it created and
         the external volume with its plugin instance. Best effort; the refusal goes out anyway."""
+        external_volume_name = payload.external_volume_info.name
         try:
-            if external_volume_name:
-                # The plugin goes only once the volume is gone, as in delete_container: a volume still in use
-                # keeps its mount. The rm raises here (so the plugin stays) unless the volume no longer exists.
-                quoted = shlex.quote(external_volume_name)
-                await retry_ssh_command(
-                    ssh_client,
-                    f"/usr/bin/docker volume rm {quoted} 2>/dev/null"
-                    f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1",
-                    "drop_refused_create_volumes",
-                    max_attempts=1,
-                )
-                await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
             if local_volume:
                 await remove_finished_helpers_mounting(ssh_client, local_volume)
                 await retry_ssh_command(
@@ -10815,6 +10829,21 @@ class DockerService:
                     f"/usr/bin/docker volume rm {shlex.quote(local_volume)} 2>/dev/null || true",
                     "drop_refused_create_volumes",
                 )
+            async with inflight_creates.external_volume_removal(
+                payload.pod_id, executor_key(payload), external_volume_name
+            ) as unused:
+                if unused:
+                    # The plugin goes only once the volume is gone, as in delete_container: a volume still in use
+                    # keeps its mount. The rm raises here (so the plugin stays) unless the volume no longer exists.
+                    quoted = shlex.quote(external_volume_name)
+                    await retry_ssh_command(
+                        ssh_client,
+                        f"/usr/bin/docker volume rm {quoted} 2>/dev/null"
+                        f" || ! /usr/bin/docker volume inspect {quoted} >/dev/null 2>&1",
+                        "drop_refused_create_volumes",
+                        max_attempts=1,
+                    )
+                    await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -12898,8 +12927,6 @@ class DockerService:
         vulkan_icd: asyncio.Task | None = None
         local_volume = payload.local_volume
         external_volume_info = payload.external_volume_info
-        if external_volume_info:
-            inflight_creates.mounts_external_volume(payload.pod_id, external_volume_info.name)
 
         default_extra = {
             "miner_hotkey": payload.miner_hotkey,
@@ -14409,18 +14436,21 @@ class DockerService:
                             # keeps its pod, whose own delete removes them.
                             if edit_swap.replacement_is_up or not inflight_creates.is_only_create(payload.pod_id):
                                 return
-                            shared = inflight_creates.other_pod_starts_with_volume(
-                                payload.pod_id, executor_key(payload), external_volume_info.name
-                            )
                             await self._remove_host_volumes_of_refused_create(
                                 ssh_client,
                                 default_extra,
+                                payload,
                                 local_volume=local_volume if created_local_volume else None,
-                                external_volume_name=None if shared else external_volume_info.name,
                             )
 
                         connections.push_async_callback(remove_volumes_unless_pod_is_up)
                     current_step = "external_volume_creation"
+                    # entered after the cleanup, so it ends first: of two failed starts the last one removes the Volume
+                    await connections.enter_async_context(
+                        inflight_creates.starts_with_external_volume(
+                            payload.pod_id, executor_key(payload), external_volume_info.name
+                        )
+                    )
                     sysbox_subuid_base: int | None = None
                     if payload.is_sysbox:
                         sysbox_subuid_base = await self.resolve_sysbox_subuid_base(
@@ -18527,23 +18557,25 @@ class DockerService:
                             retry_in_use=retry_volume_in_use,
                         )
 
-                if payload.external_volume and not inflight_creates.other_pod_starts_with_volume(
-                    payload.pod_id, executor_key(payload), payload.external_volume
-                ):
+                if payload.external_volume:
                     with _best_effort_delete_step(
                         log, "remove_volume_external", volume_name=payload.external_volume
                     ):
-                        await remove_finished_helpers_mounting(ssh_client, payload.external_volume)
-                        await self._remove_named_volume(
-                            docker_client,
-                            payload.external_volume,
-                            "external",
-                            log,
-                            retry_in_use=retry_volume_in_use,
-                        )
-                        await self.remove_s3fs_volume_plugin(
-                            ssh_client=ssh_client, volume_name=payload.external_volume
-                        )
+                        async with inflight_creates.external_volume_removal(
+                            payload.pod_id, executor_key(payload), payload.external_volume
+                        ) as unused:
+                            if unused:
+                                await remove_finished_helpers_mounting(ssh_client, payload.external_volume)
+                                await self._remove_named_volume(
+                                    docker_client,
+                                    payload.external_volume,
+                                    "external",
+                                    log,
+                                    retry_in_use=retry_volume_in_use,
+                                )
+                                await self.remove_s3fs_volume_plugin(
+                                    ssh_client=ssh_client, volume_name=payload.external_volume
+                                )
 
                 # the delete completed (the volumes are gone or given up): the next delete for this
                 # pod starts clean
