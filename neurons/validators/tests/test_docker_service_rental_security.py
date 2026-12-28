@@ -777,7 +777,8 @@ async def test_s3fs_cache_keeps_the_nodes_sizing_lock_until_allocated(
 async def test_a_hung_s3fs_setup_lets_the_nodes_next_pod_size_its_disk(
     docker_service, executor_info, keypair, monkeypatch, hangs_in
 ):
-    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
+    ssh_client = InstalledPluginSSHClient(docker_service_module.S3FS_PLUGIN_IMAGE)
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
     monkeypatch.setattr(docker_service_module, "S3FS_SETUP_SIZING_LOCK_SECONDS", 0.2)
     payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
     creates = docker_service_module.inflight_creates
@@ -788,13 +789,20 @@ async def test_a_hung_s3fs_setup_lets_the_nodes_next_pod_size_its_disk(
     async def hang(*args, **kwargs):
         hanging.set()
         await answered.wait()
-        return True, ""
 
     if hangs_in == "cleanup":
         monkeypatch.setattr(docker_service, "create_s3fs_volume", AsyncMock(return_value=(False, "mount error")))
         monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", hang)
     else:
-        monkeypatch.setattr(docker_service, "create_s3fs_volume", hang)
+        run = ssh_client.run
+
+        async def slow_read(command, *args, **kwargs):
+            result = await run(command, *args, **kwargs)
+            if "{{.Enabled}}" in command:
+                await hang()
+            return result
+
+        monkeypatch.setattr(ssh_client, "run", slow_read)
 
     create = asyncio.create_task(_create_as_the_job_runner(docker_service, payload, executor_info, keypair))
     async with asyncio.timeout(10):
@@ -804,10 +812,13 @@ async def test_a_hung_s3fs_setup_lets_the_nodes_next_pod_size_its_disk(
         async with lock, creates.starts_with_external_volume("next-pod", node, payload.external_volume_info.name):
             if hangs_in == "setup":
                 assert not create.done()
+                ssh_client.holders = ssh_client.running = "0123456789ab\n"
                 answered.set()
         result = await create
 
     assert getattr(result, "failure_step", None) == ("external_volume_creation" if hangs_in == "cleanup" else None)
+    if hangs_in == "setup":
+        assert not any("docker plugin" in c and "plugin inspect" not in c for c in ssh_client.commands)
     assert not lock.locked()
 
 
@@ -1154,8 +1165,8 @@ class InstalledPluginSSHClient(RecordingSSHClient):
             return SimpleNamespace(stdout="false\n" if self.disabled else "true\n", stderr="", exit_status=0)
         if command.startswith("/usr/bin/docker ps -aq --filter volume="):
             return SimpleNamespace(stdout=self.holders, stderr="", exit_status=0)
-        if command.startswith("/usr/bin/docker ps -q --filter volume="):
-            return SimpleNamespace(stdout=self.running, stderr="", exit_status=0)
+        if command.startswith("pods=$(/usr/bin/docker ps -q --filter volume="):
+            return SimpleNamespace(stdout="", stderr="", exit_status=1 if self.running else 0)
         if command.startswith("/usr/bin/docker plugin enable "):
             self.disabled = False
         if command.startswith("/usr/bin/docker volume rm ") and self.disabled:
@@ -1231,13 +1242,17 @@ async def test_an_arm_node_gets_the_arm_plugin_and_loses_the_x86_one(docker_serv
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("removed", [True, False], ids=["removed", "removal_fails"])
+@pytest.mark.parametrize("removed, disabled", [
+    (True, False), (True, True), (False, False),
+], ids=["removed", "left_disabled", "removal_fails"])
 async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_rental_fails(
-    docker_service, monkeypatch, removed
+    docker_service, monkeypatch, removed, disabled
 ):
     # review on #2397: `plugin rm` failed while the old volume kept the instance in use, the install accepted
     # "already exists", and the rental ran on the old build
-    ssh_client = InstalledPluginSSHClient("docker.io/mochoa/s3fs-volume-plugin:latest", plugin_rm_exit=0 if removed else 1)
+    ssh_client = InstalledPluginSSHClient(
+        "docker.io/mochoa/s3fs-volume-plugin:latest", plugin_rm_exit=0 if removed else 1, disabled=disabled
+    )
     stream_logs = AsyncMock(return_value=(True, ""))
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", stream_logs)
 
@@ -1268,37 +1283,17 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
 
 
 @pytest.mark.asyncio
-async def test_an_instance_of_another_build_left_disabled_is_still_replaced(docker_service, monkeypatch):
-    # review on #2397: the old instance was force-disabled with its volume kept; Docker refused `volume rm` on the
-    # disabled driver, so `plugin rm` failed and the rental stopped before the install
-    ssh_client = InstalledPluginSSHClient("docker.io/mochoa/s3fs-volume-plugin:latest", disabled=True)
-    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
-
-    is_success, message = await docker_service.create_s3fs_volume(
-        ssh_client=ssh_client,
-        log_extra={},
-        volume_info=_s3fs_volume_info(),
-        log_tag="tag",
-        sysbox_subuid_base=None,
-        cache_before=0,
-    )
-
-    assert is_success is True, message
-    assert any("plugin install" in command for command in ssh_client.commands)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reference, running, other_pod_starts, reused", [
-    (docker_service_module.S3FS_PLUGIN_IMAGE, "", True, True),  # another start has the Volume but no container yet
-    (docker_service_module.S3FS_PLUGIN_IMAGE, "0123456789ab\n", False, True),
+@pytest.mark.parametrize("reference, running, other_pod_starts", [
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "", True),  # another start has the Volume but no container yet
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "0123456789ab\n", False),
     # a reboot: only the pod's own stopped container has the Volume, whose keys may be new
-    (docker_service_module.S3FS_PLUGIN_IMAGE, "", False, False),
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "", False),
     # review on #2397: that container keeps the volume, so `plugin rm` failed after `disable -f` and the pod came back
     # without its Volume; the old build serves it on
-    ("docker.io/mochoa/s3fs-volume-plugin:latest", "", False, False),
+    ("docker.io/mochoa/s3fs-volume-plugin:latest", "", False),
 ])
 async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
-    docker_service, monkeypatch, reference, running, other_pod_starts, reused
+    docker_service, monkeypatch, reference, running, other_pod_starts
 ):
     ssh_client = InstalledPluginSSHClient(reference, holders="0123456789ab\n", running=running)
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
@@ -1310,17 +1305,23 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
         log_tag="tag",
         sysbox_subuid_base=None,
         cache_before=0,
-        other_pod_starts=other_pod_starts,
+        reuse_enabled=lambda: other_pod_starts,
     )
 
     assert is_success is True
     alias = "s3fs-celium-volume-safe"
     assert not any("docker volume rm" in c or f"plugin rm {alias}" in c for c in ssh_client.commands)
     changes = [c for c in ssh_client.commands if "docker plugin" in c and "plugin inspect" not in c]
-    if reused:
+    disable = (
+        "pods=$(/usr/bin/docker ps -q --filter volume=celium-volume-safe) && "
+        f'[ -z "$pods" ] && /usr/bin/docker plugin disable {alias} -f'
+    )
+    if other_pod_starts:
         assert changes == []
+    elif running:
+        assert changes == [disable]  # the host ends it before the disable
     else:
-        assert changes[0] == f"/usr/bin/docker plugin disable {alias} -f"
+        assert changes[0] == disable
         assert any(f"plugin set {alias} AWSACCESSKEYID=" in c for c in changes)
         assert changes[-1] == f"/usr/bin/docker plugin enable {alias}"
     command = docker_service.execute_and_stream_logs.await_args.kwargs["command"]

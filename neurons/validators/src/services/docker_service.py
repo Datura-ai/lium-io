@@ -10610,7 +10610,7 @@ class DockerService:
         log_tag: str,
         sysbox_subuid_base: int | None,
         cache_before: float,
-        other_pod_starts: bool = False,
+        reuse_enabled: Callable[[], bool] = lambda: False,
     ):
         """From `cache_before` (time.monotonic()) on the host makes no cache disk: the Volume then works without one."""
         # The name arrives from the backend and lands in a plugin alias, a volume
@@ -10648,7 +10648,7 @@ class DockerService:
         plugin_image = S3FS_PLUGIN_IMAGE_ARM64 if is_arm else S3FS_PLUGIN_IMAGE
 
         stale = await self._remove_s3fs_plugin_of_another_build(
-            ssh_client, plugin_alias, volume_info.name, plugin_image
+            ssh_client, plugin_alias, volume_info.name, plugin_image, reuse_enabled
         )
         if stale is not None:
             logger.warning(_m(f"s3fs_volume failed. {stale}", extra=get_extra_info({**log_extra})))
@@ -10662,7 +10662,7 @@ class DockerService:
             mount_options=mount_options,
             log_extra=log_extra,
             cache_before=cache_before,
-            other_pod_starts=other_pod_starts,
+            reuse_enabled=reuse_enabled,
         )
 
         create_command: str = (
@@ -10709,21 +10709,24 @@ class DockerService:
         mount_options: str,
         log_extra: dict,
         cache_before: float,
-        other_pod_starts: bool,
+        reuse_enabled: Callable[[], bool],
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
         # A disable cuts every pod on the instance off its Volume, so another pod's running one stays as it is. A pod
         # alone with it (its own old container is stopped by now) gets it set up again: the backend may have replaced
-        # the keys, and a restart of Docker drops the cache disk. An unreadable list counts as another pod
-        running = await ssh_client.run(
-            f"/usr/bin/docker ps -q --filter volume={shlex.quote(volume_info.name)}"
-        )
-        if other_pod_starts or running.exit_status != 0 or (running.stdout or "").strip():
-            enabled = await ssh_client.run(f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}")
-            if enabled.exit_status == 0 and (enabled.stdout or "").strip() == "true":
+        # the keys, and a restart of Docker drops the cache disk
+        enabled = await ssh_client.run(f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}")
+        if enabled.exit_status == 0 and (enabled.stdout or "").strip() == "true":
+            if reuse_enabled():  # asked after the host read, which can outlast the sizing turn
                 return []
-        else:
-            await ssh_client.run(f"/usr/bin/docker plugin disable {plugin_alias} -f")
+            # one command on the host; a list it cannot read counts as a running pod. -f, because the pod's own volume
+            # already keeps the driver in use and Docker refuses to disable it without
+            disabled = await ssh_client.run(
+                f"pods=$(/usr/bin/docker ps -q --filter volume={shlex.quote(volume_info.name)}) && "
+                f'[ -z "$pods" ] && /usr/bin/docker plugin disable {plugin_alias} -f'
+            )
+            if disabled.exit_status != 0:
+                return [disabled]
 
         install_command: str = (
             f"/usr/bin/docker plugin install {plugin_image} "
@@ -10736,6 +10739,8 @@ class DockerService:
                 break
             await asyncio.sleep(S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS)
             install_result = await ssh_client.run(install_command)
+        if enabled.exit_status != 0 and install_result.exit_status != 0:
+            return [install_result]
         commands: list[str] = [
             # backend-sent keys and options: each assignment is one quoted word
             f"/usr/bin/docker plugin set {plugin_alias} "
@@ -10779,6 +10784,7 @@ class DockerService:
         plugin_alias: str,
         volume_name: str,
         plugin_image: str,
+        reuse_enabled: Callable[[], bool],
     ) -> str | None:
         """Remove this volume's plugin instance when it is of another build (the old s3fs 1.86 one, or the x86 one on
         an ARM node), which the install would only reconfigure ("already exists") and leave serving the rental. None
@@ -10793,7 +10799,7 @@ class DockerService:
         # instance in use: disabling it would leave that pod without its Volume, so the old build serves it until no
         # container references the volume. An unreadable list counts as held
         holders = await ssh_client.run(f"/usr/bin/docker ps -aq --filter volume={shlex.quote(volume_name)}")
-        if holders.exit_status != 0 or (holders.stdout or "").strip():
+        if reuse_enabled() or holders.exit_status != 0 or (holders.stdout or "").strip():
             return None
         # its volume handle keeps the instance in use, so `plugin rm` fails until the handle is gone; the data is in the
         # bucket. Docker cannot remove a volume whose driver is disabled, so the instance is enabled first (a no-op
@@ -14445,7 +14451,8 @@ class DockerService:
                         await volume_sizing_turn.aclose()
 
                     # also runs through the cleanup below, which asks the same plugin
-                    connections.callback(asyncio.create_task(end_sizing_turn_of_a_hung_setup()).cancel)
+                    sizing_timeout = asyncio.create_task(end_sizing_turn_of_a_hung_setup())
+                    connections.callback(sizing_timeout.cancel)
                     if is_fresh_create:
 
                         async def remove_volumes_unless_pod_is_up() -> None:
@@ -14474,6 +14481,9 @@ class DockerService:
                         sysbox_subuid_base = await self.resolve_sysbox_subuid_base(
                             ssh_client=ssh_client, log_extra=default_extra
                         )
+                    other_pod_starts = inflight_creates.other_pod_starts_with_external_volume(
+                        payload.pod_id, executor_key(payload), external_volume_info.name
+                    )
                     success, msg = await self.create_s3fs_volume(
                         ssh_client=ssh_client,
                         log_extra=default_extra,
@@ -14481,9 +14491,7 @@ class DockerService:
                         log_tag=log_tag,
                         sysbox_subuid_base=sysbox_subuid_base,
                         cache_before=cache_before,
-                        other_pod_starts=inflight_creates.other_pod_starts_with_external_volume(
-                            payload.pod_id, executor_key(payload), external_volume_info.name
-                        ),
+                        reuse_enabled=lambda: other_pod_starts or sizing_timeout.done(),
                     )
                     if success:
                         # Add profiler for docker volume creation
