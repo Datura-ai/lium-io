@@ -8,6 +8,7 @@ import signal
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from typing import Awaitable, Callable, NoReturn
 from uuid import UUID, uuid4
 
@@ -94,6 +95,7 @@ from core.utils import _m, get_extra_info
 from clients.subtensor_client import SubtensorClient
 from incentive.estimates import estimate_executor
 from incentive.rental_models import ExecutorEstimateParams, RentalPriceSnapshot
+from services.check_requests import CheckRequestReason, CheckRequestRecorder
 from services.docker_service import create_steps_after_reply, executor_key, inflight_creates
 from services.gpu_reset import renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
 from services.container_service import _KEY_REMOVALS_AFTER_STOP_RETRY, ContainerService
@@ -1174,7 +1176,9 @@ class ComputeClient:
         except ValueError:
             logger.warning(_m("Recheck request with an invalid executor id", extra=get_extra_info(extra)))
             return
-        await self.container_service.redis_service.request_executor_recheck(executor_id)
+        redis_service = self.container_service.redis_service
+        await CheckRequestRecorder(redis_service).open(executor_id, CheckRequestReason(req.reason), datetime.now(UTC))
+        await redis_service.request_executor_recheck(executor_id)
         logger.info(_m("Executor recheck queued", extra=get_extra_info(extra)))
 
     async def get_miner_axon_info(self, hotkey: str) -> bittensor.AxonInfo:

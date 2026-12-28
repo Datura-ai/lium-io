@@ -1,11 +1,13 @@
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from weakref import WeakValueDictionary
 
 from core.config import settings
 from core.log_message import StructuredLogger
 from protocol.vc_protocol.validator_requests import bound_pod_states, chunk_pod_states
+from services.check_requests import CheckRequestRecorder
 from services.node_check_locks import NodeOfMiner
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.task.availability import (
@@ -15,6 +17,7 @@ from services.task.availability import (
 )
 from services.task.checks.duplicate_executor import _gpu_uuids
 from services.task.models import JobResult
+from services.wave_node_results import has_verdict
 
 log = StructuredLogger(logging.getLogger("services.miner_service"))
 
@@ -32,6 +35,13 @@ def published_spec(result: JobResult) -> dict | None:
 def _check_started_at(result: JobResult) -> str | None:
     """The one value every report of a node check carries (its spec and each pod-states chunk), so they never differ."""
     return result.check_started_at.isoformat() if result.check_started_at else None
+
+
+def _looked_at(result: JobResult) -> datetime | None:
+    """When the look at the node behind this report began: its check, or the miner's answer that it cannot be reached."""
+    if result.failure_reason_code in MINER_ANSWER_REASON_CODES:
+        return datetime.now(UTC) - timedelta(seconds=time.monotonic() - result.observed_at)
+    return result.check_started_at
 
 
 def build_machine_spec(
@@ -113,6 +123,7 @@ def build_machine_spec(
 class MachineSpecPublisher:
     def __init__(self, redis_service: RedisService):
         self.redis_service = redis_service
+        self.check_requests = CheckRequestRecorder(redis_service)
         # executor uuid -> GPU UUIDs of the spec this process last published for it (empty after a restart)
         self.published_gpu_uuids: dict[str, set[str]] = {}
         # executor uuid (lower case) -> the job_batch_id the express lane last published it under. That cycle has no
@@ -260,6 +271,10 @@ class MachineSpecPublisher:
                 # the backend keeps the newer check, and so does the state below
                 await self._publish_pod_states_report(result, miner_hotkey=miner_hotkey, miner_log=miner_log)
                 return
+            if receivers and has_verdict(result) and (looked_at := _looked_at(result)) is not None:
+                await self.check_requests.close_answered(
+                    result, miner_hotkey=miner_hotkey, looked_at=looked_at, is_express_run=is_express_run
+                )
             if receivers and is_express_run and (result.score > 0 or result.job_score > 0):
                 # Only a pass has the pod check billing needs; a failed or lost run leaves the cycle's
                 # result-missing fallback in place (review 4558671509).

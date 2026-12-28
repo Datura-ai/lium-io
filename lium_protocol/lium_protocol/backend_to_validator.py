@@ -417,6 +417,8 @@ class RecheckExecutorRequest(BackendMessage):
 
     message_type: BackendMessageType = BackendMessageType.RecheckExecutorRequest
     executor_id: str
+    # why the check is asked for; the validator only records it, and an unknown value never refuses the request
+    reason: str | None = None
 
 
 @BACKEND_MESSAGES.register

@@ -271,6 +271,7 @@ class RecheckExecutorRequest(BaseModel):
 
     message_type: Literal["RecheckExecutorRequest"]
     executor_id: str
+    reason: str | None = None
 
 
 class AwaitedGpuResets(BaseModel):

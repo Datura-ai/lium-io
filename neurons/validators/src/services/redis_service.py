@@ -1398,6 +1398,9 @@ class RedisService:
     async def hset(self, key: str, field: str, value: str):
         await self.redis.hset(key, field, value)
 
+    async def hsetnx(self, key: str, field: str, value: str):
+        await self.redis.hsetnx(key, field, value)
+
     async def hget(self, key: str, field: str):
         return await self.redis.hget(key, field)
 
