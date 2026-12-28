@@ -22,12 +22,13 @@ from neurons.validators.tests.helpers import (
     build_state,
 )
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
-from services.task.availability import AvailabilityErrorCode, availability_errors
+from services.task.availability import APPLIES_WHEN_FREE, AvailabilityErrorCode, availability_errors
 from services.task.checks import gpu_thermal_throttle
 from services.task.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
 from services.task.checks.rented_gpu_drop import RentedGpuDropCheck
 from services.task.messages import GpuThermalThrottleMessages as Msg
 from services.task.pipeline_factory import PipelineFactory
+from services.task.service import settle_availability_errors
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -856,21 +857,62 @@ async def test_a_slow_module_on_a_rented_node_only_warns_and_is_held_once_free(c
     assert free.event.what_we_saw["held_gpu_uuids"] == ["GPU-aaaa"]
 
 
-@pytest.mark.asyncio
-async def test_a_held_module_clears_only_on_a_busy_reading_below_its_power_cap(context_factory):
-    # slow modules on 28 Dec: 1170 MHz under a renter's load, 1800 MHz under the validator's, both at their cap
-    redis = FakeRedis()
-    await run(context_factory, capped_module(), redis=redis)
-    await run(context_factory, capped_module(), redis=redis)
+async def _sent(context_factory, result, ok: bool = True) -> list[dict] | None:
+    """The availability entries the run that had this check result reports."""
+    report = SimpleNamespace(availability_errors=None, session_lost_in_port_check=False, reached_the_node=None)
+    ctx = context_factory(**result.updates)
+    await settle_availability_errors(report, ok, [result.event], ctx, [], ctx.executor.uuid)
+    return report.availability_errors
 
-    await run(context_factory, capped_module(graphics_speed=1170), rented=True, redis=redis)
+
+@pytest.mark.asyncio
+async def test_a_rented_node_with_a_slow_module_takes_no_new_rental(context_factory):
+    redis = FakeRedis()
+
+    first = await run(context_factory, capped_module(), rented=True, redis=redis)
+    confirmed = await run(context_factory, capped_module(), rented=True, redis=redis)
+    # a light load at full clock proves nothing: a slow card runs so too
+    light = await run(context_factory, h100(power_default_limit=700), rented=True, redis=redis)
+
+    assert await _sent(context_factory, first) == []
+    for result in (confirmed, light):
+        assert result.passed is True and "score" not in result.updates
+        [entry] = await _sent(context_factory, result)
+        assert (entry["reason_code"], entry[APPLIES_WHEN_FREE]) == (AvailabilityErrorCode.GPU_THERMAL_COLLAPSE, True)
+        assert entry["message"] == "GPU held back by its power cap"
+        assert entry["remediation"].startswith("Wait until every rental on the node ends")
+        assert entry["what_we_saw"]["held_gpu_uuids"] == ["GPU-aaaa"]
+        # a run that stopped early keeps the list the backend stored, the marked entry with it
+        assert await _sent(context_factory, result, ok=False) is None
+
+
+@pytest.mark.asyncio
+async def test_a_slow_module_clears_only_below_its_power_cap_under_the_validators_load(context_factory):
+    # 28 Dec: 1800 MHz under this load, at the cap; a healthy module stays far below it
+    redis = FakeRedis()
+    await run(context_factory, capped_module(), rented=True, redis=redis)
+    await run(context_factory, capped_module(), rented=True, redis=redis)
+
     slow = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(capped_module(graphics_speed=1800)))
     repaired = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(h100(power_default_limit=700)))
+    rented_again = await run(context_factory, IDLE_ROW, rented=True, redis=redis)
 
     assert slow.passed is False
     assert slow.event.event == "GPU held back by its power cap"
     assert slow.event.what_we_saw["collapsed_count"] == 1
     assert repaired.passed is True
+    assert await _sent(context_factory, rented_again) == []
+
+
+@pytest.mark.asyncio
+async def test_a_module_held_for_heat_is_kept_and_cleared_as_any_card(context_factory):
+    redis = FakeRedis()
+    hot = await run(context_factory, {**COLLAPSED_ROW, "power_default_limit": 700}, rented=True, redis=redis)
+
+    cool = await run(context_factory, capped_module(graphics_speed=1290), rented=True, redis=redis)
+
+    assert await _sent(context_factory, hot) == [] and await _sent(context_factory, cool) == []
+    assert _hold_key(context_factory) not in redis.store
 
 
 @pytest.mark.asyncio

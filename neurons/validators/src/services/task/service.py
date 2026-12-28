@@ -310,6 +310,8 @@ async def settle_availability_errors(
     # it names, so the marked entry would replace a stored hold of its code, and an early stop's None must stay None
     if not (session_lost or stopped_before_the_rereads or last_event.reason_code in REASONS_THAT_KEEP_STORED):
         result.availability_errors = with_the_hold_when_free(last_context, checks, result.availability_errors)
+        if result.availability_errors is not None and last_context.state.slow_module_hold:
+            result.availability_errors = [*result.availability_errors, last_context.state.slow_module_hold]
     # the validator reached the node and its run ended on a check of its own: a None here still counts as
     # a reading in the cycle's outage share. A lost session is left out, as it may be the outage itself
     result.reached_the_node = not session_lost

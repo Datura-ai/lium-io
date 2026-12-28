@@ -57,9 +57,10 @@ known. A held card clears only on a busy reading without the brake too.
 DAH-8845: a 700 W module (H100, H200) keeps about two thirds of its max clock under full load even at 70% of its
 power. One that reaches its power cap under half of it gives the renter less than half its speed, whether the cap is
 70% or 100%. Such a reading is confirmed like a brake: a warning first, a collapse once a busy reading in a later
-cycle sees it again. The clock alone does not clear it: under the validator's own load such a card ran at 90% of its
-clock, but at its 630 W cap, where a healthy module needs under 400 W. So a held module clears only on a busy reading
-below its power cap, and one that reaches the cap under that load is judged like the slow reading.
+cycle sees it again. A light load hides the fault: under the validator's own load such a card ran at 90% of its clock,
+but at its 630 W cap, where a healthy module needs under 400 W. So a module held for this clears only on a reading
+under that load and below its cap, whatever a renter's load shows. The load needs a free node, so a rented one passes
+and sends the hold marked APPLIES_WHEN_FREE: no new rental starts there, the running ones and their score stay.
 
 A GPU whose clocks a renter locked (DAH-4663, a ``gpu_clock_lock:<uuid>`` record in Redis) is spared only the
 low-clock finding: the lock holds its clock down on purpose, but a thermal or hardware slowdown is still judged.
@@ -82,7 +83,7 @@ from services.gpu_clocks import clock_locked_gpu_uuids
 from core.config import settings
 from core.utils import _m, get_extra_info
 
-from ..availability import ReachSource, ReachTarget
+from ..availability import APPLIES_WHEN_FREE, ReachSource, ReachTarget, availability_errors
 from ..messages import GpuThermalThrottleMessages as Msg
 from ..messages import MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
@@ -258,6 +259,7 @@ def judge_gpu(detail: dict[str, Any], own_load: bool = False) -> dict[str, Any] 
         + (["clock_below_half_of_max"] if low_clock else []),
         "causes": causes,
         "power_brake": power_brake,
+        "slow_module": slow_module,
         # Only the brake reported with HW_SLOWDOWN (0x88, 0x8c) is confirmed into a hold: it is the only class the
         # prod log replay covers (review 6223273500). A bare 0x80 is never logged on main, so it only warns for now.
         # A slow module is confirmed the same way (DAH-8845).
@@ -355,7 +357,7 @@ class GpuThermalThrottleCheck:
         rented_executor = rental_of_this_node(ctx)
         rented = bool(rented_executor and rented_executor.pods)
         collapsed = [finding for finding in throttled if finding["collapsed"]]
-        held, since = await self._update_hold(ctx, collapsed)
+        held, slow, since = await self._update_hold(ctx, collapsed)
         load_probe: dict[str, Any] | None = None
         if (
             held
@@ -383,7 +385,7 @@ class GpuThermalThrottleCheck:
             collapsed = [finding for finding in probe_findings if finding["collapsed"]]
             throttled = throttled + probe_findings
             if readings:
-                held, since = await self._update_hold(ctx, collapsed, readings)
+                held, slow, since = await self._update_hold(ctx, collapsed, readings)
             load_probe = {"seconds": LOAD_PROBE_SECONDS, "readings": len(readings), "still_held": held}
         if (collapsed or held) and not rented:
             what: dict[str, Any] = {
@@ -416,6 +418,9 @@ class GpuThermalThrottleCheck:
                     "score_warning": " WARNING: a busy GPU is held below half its clock or under a power brake",
                 },
             )
+        updates: dict[str, Any] = {}
+        if slow:  # rented, or the hold would have failed the node above
+            updates["state"] = replace(ctx.state, slow_module_hold=self._slow_module_hold(ctx, slow, since))
         if throttled:
             event = render_message(
                 _naming_causes(Msg.THROTTLED, throttled, "GPU throttled under load by"),
@@ -424,7 +429,7 @@ class GpuThermalThrottleCheck:
                 what={"gpus": throttled, "throttled_count": len(throttled)},
             )
             # Non-fatal and passed: the warning event is the signal; nothing downstream reads a verdict.
-            return CheckResult(passed=True, event=event)
+            return CheckResult(passed=True, event=event, updates=updates)
 
         event = render_message(
             Msg.OK,
@@ -432,7 +437,25 @@ class GpuThermalThrottleCheck:
             check_id=self.check_id,
             what={"gpu_count": len(ctx.state.gpu_details or [])},
         )
-        return CheckResult(passed=True, event=event)
+        return CheckResult(passed=True, event=event, updates=updates)
+
+    def _slow_module_hold(self, ctx: Context, slow: list[str], since: str | None) -> dict[str, Any]:
+        """The entry a rented node with a slow module sends (service.settle_availability_errors, DAH-8845)."""
+        event = render_message(
+            _naming_causes(Msg.COLLAPSED, [{"causes": ["power_cap"]}], "GPU held back by"),
+            ctx=ctx,
+            check_id=self.check_id,
+            what={
+                "reach_source": str(ReachSource.VALIDATOR),
+                "reach_target": str(ReachTarget.GPU),
+                "executor_uuid": ctx.executor.uuid,
+                "held_gpu_uuids": slow,
+                "held_since": since,
+            },
+        )
+        entry = availability_errors([event])[0].model_dump(mode="json")
+        wait = "Wait until every rental on the node ends before work that shuts it down."
+        return {**entry, "remediation": f"{wait} {event.remediation}", APPLIES_WHEN_FREE: True}
 
     async def _load_probe(self, ctx: Context) -> list[dict[str, Any]]:
         """The cards' rows from an encrypted scrape taken under the validator's load; [] when there is no such reading.
@@ -523,8 +546,9 @@ class GpuThermalThrottleCheck:
         ctx: Context,
         collapsed: list[dict[str, Any]],
         readings: list[dict[str, Any]] | None = None,
-    ) -> tuple[list[str], str | None]:
-        """The marked GPUs still unproven after this reading, and since when; keeps the Redis mark in step.
+    ) -> tuple[list[str], list[str], str | None]:
+        """The marked GPUs still unproven after this reading, the slow modules among them (DAH-8845), and since when;
+        keeps the Redis mark in step.
 
         readings: the rows of the scrape under the validator's load instead of the cycle's scrape (DAH-6469)."""
         key = f"{THERMAL_HOLD_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
@@ -538,11 +562,17 @@ class GpuThermalThrottleCheck:
             self._log_redis_unavailable(ctx, "read")
         marked = {uuid for uuid in mark.get("gpus") or [] if isinstance(uuid, str)}
         collapsed_uuids = {f["uuid"] for f in collapsed if isinstance(f["uuid"], str)}
+        slow = {*(mark.get("slow") or []), *(f["uuid"] for f in collapsed if f["slow_module"])}
         rows = ctx.state.gpu_details if readings is None else readings
         details = [detail for detail in rows or [] if isinstance(detail, dict)]
         # only a busy reading judge_gpu can judge proves a card; one missing a clock or the reasons is not clean
-        # nor is a module at its power cap: a slow one passes half its clock there under a light load (DAH-8845)
-        proven = {detail.get("uuid") for detail in details if _clears_hold(detail) and not _module_at_cap(detail)}
+        # a slow module passes half its clock under a light load: only the validator's own load proves it (DAH-8845)
+        proven = {
+            detail.get("uuid")
+            for detail in details
+            if _clears_hold(detail)
+            and (detail.get("uuid") not in slow or (readings is not None and not _module_at_cap(detail)))
+        }
         present = [detail.get("uuid") for detail in details]
         # a marked card the scrape no longer lists was replaced (a lost card is GpuLossHoldCheck's);
         # a row without a uuid could be any marked card, so then none counts as replaced
@@ -555,17 +585,17 @@ class GpuThermalThrottleCheck:
         since = mark.get("since") if marked else datetime.now(UTC).isoformat()
         # A dry run shares Redis with the live validator, so it leaves the live hold alone.
         if settings.DRY_RUN or (held == marked and not collapsed_uuids):
-            return sorted(held), since
+            return sorted(held), sorted(slow & held), since
         try:
             if held:
                 # every collapse renews the TTL
-                mark = {"gpus": sorted(held), "since": since}
+                mark = {"gpus": sorted(held), "slow": sorted(slow & held), "since": since}
                 await ctx.services.redis.set(key, json.dumps(mark), ex=THERMAL_HOLD_SECONDS)
             else:
                 await ctx.services.redis.delete(key)
         except GPU_DROP_REDIS_ERRORS:
             self._log_redis_unavailable(ctx, "write")
-        return sorted(held), since
+        return sorted(held), sorted(slow & held), since
 
     @staticmethod
     def _log_redis_unavailable(ctx: Context, on: str) -> None:

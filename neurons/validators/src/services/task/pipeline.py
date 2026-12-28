@@ -265,6 +265,8 @@ class ContextState:
     port_check_deferred_cause: str = "disk_pressure"
     # False once RentalNetworkCheck reads a lium-rentals network the create refuses; the rental probe then skips its create
     rental_network_usable: bool = True
+    # DAH-8845: a rented node's hold for a slow module (GpuThermalThrottleCheck), sent marked APPLIES_WHEN_FREE
+    slow_module_hold: dict[str, Any] | None = None
     # VerifyXCheck skipped its run for a standing rental-probe failure; RentalProbeCheck then never passes the cycle
     verifyx_skipped_for_standing_probe_failure: bool = False
     # CapabilityCheck has no all-cards work proof of every card this cycle (skipped, or deferred without a valid last
