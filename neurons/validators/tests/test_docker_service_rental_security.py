@@ -1217,7 +1217,7 @@ class InstalledPluginSSHClient(RecordingSSHClient):
             return SimpleNamespace(stdout="false\n" if self.disabled else "true\n", stderr="", exit_status=0)
         if command.startswith(("/usr/bin/docker ps -aq --filter volume=", "/usr/bin/docker ps -a --filter volume=")):
             return SimpleNamespace(stdout=self.holders, stderr="", exit_status=0)
-        if "docker plugin disable " in command and self.running and not command.endswith(" -f"):
+        if "docker plugin disable " in command and self.running and " -f" not in command:
             return SimpleNamespace(stdout="", stderr="plugin is in use", exit_status=1)
         if command.startswith("/usr/bin/docker plugin enable "):
             self.disabled = False
@@ -1340,6 +1340,7 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
     (docker_service_module.S3FS_PLUGIN_IMAGE, "running pod_next\n", False),
     (docker_service_module.S3FS_PLUGIN_IMAGE, "created pod_next\n", False),  # between Docker create and start
     (docker_service_module.S3FS_PLUGIN_IMAGE, "exited pod_next__prev\n", False),
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "exited pod_own2__prev\n", False),
     (docker_service_module.S3FS_PLUGIN_IMAGE, "late", False),  # Docker takes the Volume after the listing
     # a reboot: only the pod's own stopped container has the Volume, whose keys may be new
     (docker_service_module.S3FS_PLUGIN_IMAGE, "", False),
@@ -1368,14 +1369,16 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
     assert is_success is True
     alias = "s3fs-celium-volume-safe"
     if sibling != "late":
-        assert not any("docker volume rm" in c or f"plugin rm {alias}" in c for c in ssh_client.commands)
+        assert not any(
+            c.startswith("/usr/bin/docker volume rm ") or f"plugin rm {alias}" in c for c in ssh_client.commands
+        )
     changes = [c for c in ssh_client.commands if "docker plugin" in c and "plugin inspect" not in c]
     if sibling == "late":
         assert len(changes) == 1 and changes[0].endswith(f"docker plugin disable {alias}")
     elif other_pod_starts or sibling:
         assert changes == []
     else:
-        assert changes[0].endswith(f"docker plugin disable {alias} -f")
+        assert f"docker plugin disable {alias} -f" in changes[0]
         assert any(f"plugin set {alias} AWSACCESSKEYID=" in c for c in changes)
         assert changes[-1] == f"/usr/bin/docker plugin enable {alias}"
     command = docker_service.execute_and_stream_logs.await_args.kwargs["command"]
@@ -1390,11 +1393,20 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
         await asyncio.to_thread(docker_service.rental_docker_client_factory.client.run_specs[0].before_start_call)
         inspect = next(c for c in ssh_client.commands if "{{.Enabled}}" in c)
         attach = next(c for c in other.commands if "echo attached" in c)
-        script = f"{inspect}\n({changes[0]}) || exit 2\n(late=created:pod_next; {changes[0]})\n{attach}\n({changes[0]})"
+        # The last parked copy disappears before the locked read. A sibling takes the Volume just after removal.
+        script = (
+            f"{inspect}\nheld=exited:pod_own__prev\n({changes[0]}) || exit 2\n"
+            f'(held="$held created:pod_next"; {changes[0]})\n'
+            f"(held=; {changes[0]}) && exit 3\n{attach}\n({changes[0]})"
+        )
         script = script.replace("/proc/1/root/run/", "./").replace("/usr/bin/docker", "docker")
-        stubs = 'flock() { :; }; docker() { case "$2" in -a) echo exited:pod_own__prev "$late";; disable) echo disabled;; esac; }; '
+        stubs = (
+            'flock() { :; }; docker() { case "$2" in -a) echo "$held";; '
+            f'inspect) [ "$1" != volume ] || echo {alias};; rm) echo removed; held=running:pod_next;; '
+            'disable) if [ "$4" = -f ]; then echo disabled; else echo "in use by $held"; return 1; fi;; esac; }; '
+        )
         result = subprocess.run(["sh", "-c", stubs + script], cwd=tmp_path, capture_output=True)
-        assert result.stdout == b"disabled\n" and result.returncode == 1
+        assert result.stdout == b"disabled\nremoved\nin use by running:pod_next\n" and result.returncode == 1
 
 
 @pytest.mark.asyncio

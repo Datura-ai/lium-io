@@ -10742,21 +10742,27 @@ class DockerService:
                     return []
                 # Include a sibling between create and start. Only our own parked copies need -f to refresh the keys.
                 copies = [row.partition(" ") for row in (holders.stdout or "").splitlines()]
-                if any(state != "exited" or not name.startswith(own_names) for state, _, name in copies):
-                    return []
-                # Docker counts even an unused S3 handle as a use. Let it refuse both operations if the volume is taken.
+                for state, _, name in copies:
+                    owner = unparked_name(name)
+                    if name.startswith(KEPT_UNMOUNTED_PREFIX):
+                        owner = name.rsplit("_", 1)[0] + "_"
+                    if state != "exited" or owner not in own_names:
+                        return []
                 # Recheck parked copies under the lock start_with_volume takes between Docker create and start.
                 parked = "|".join(shlex.quote(f"exited:{name}") for _, _, name in copies)
                 release = (
                     f"now=$(/usr/bin/docker ps -a --filter volume={volume} --format '{{{{.State}}}}:{{{{.Names}}}}') || exit 1; "
                     f'for holder in $now; do case "$holder" in {parked}) ;; *) exit 1 ;; esac; done; '
-                ) if copies else (
+                    f'if [ -n "$now" ]; then /usr/bin/docker plugin disable {plugin_alias} -f; exit $?; fi; '
+                ) if copies else ""
+                # With no copies left, drop the unused handle and let Docker refuse a disable if a sibling took it.
+                release += (
                     f"case $(/usr/bin/docker volume inspect --format '{{{{.Driver}}}}' {volume}) in "
                     f"{plugin_alias}|{plugin_alias}:latest) /usr/bin/docker volume rm {volume} ;; esac; "
                 )
                 disabled = await ssh_client.run(
                     f'exec 9<>{lock}; flock -n 9 && read -r latest <&9 && [ "$latest" = {turn} ] || exit 1; '
-                    f"{release}/usr/bin/docker plugin disable {plugin_alias}" + (" -f" if copies else "")
+                    f"{release}/usr/bin/docker plugin disable {plugin_alias}"
                 )
             if disabled.exit_status != 0:
                 return [disabled]
