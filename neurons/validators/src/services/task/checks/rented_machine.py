@@ -324,6 +324,14 @@ class TenantEnforcementCheck:
         self.egress_guard = egress_guard
 
     async def run(self, ctx: Context) -> CheckResult:
+        ssh_reopens: list[tuple[RentedPod, str]] = []
+        result = await self._judge(ctx, ssh_reopens)
+        # SSH recovery can spend all the time above the reserve, so it follows every verdict step, early exits included.
+        for pod, container_id in ssh_reopens:
+            await _reopen_closed_ssh(ctx, pod, container_id)
+        return result
+
+    async def _judge(self, ctx: Context, ssh_reopens: list[tuple[RentedPod, str]]) -> CheckResult:
         # NOTE: stale-container cleanup now runs earlier, in StaleContainerCleanupCheck
         # (before the port checks), so an orphaned non-rented container can't deadlock
         # port verification. See that check for the full rationale (DAH-2164 follow-up).
@@ -494,7 +502,7 @@ class TenantEnforcementCheck:
                 if self.recover_stale_pods:
                     await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status, recorded_id=recorded_id)
                     await _forget_unknown_rental_state(ctx, pod_id)
-                    await _reopen_closed_ssh(ctx, pod, recorded_id or pod_container_name)
+                    ssh_reopens.append((pod, pod_read.container_id))
             elif pod.container_name_pending and _within_container_name_grace(pod):
                 # DAH-4315: the backend lists a pod before it records the container's name, so
                 # its container may still be being created. Judged next cycle, not penalised.

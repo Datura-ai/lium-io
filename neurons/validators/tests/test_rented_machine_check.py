@@ -3309,6 +3309,36 @@ async def test_egress_guard_runs_only_in_the_rented_halt(context_factory, contai
     assert [e.reason_code for e in result.extra_events] == (["RENTAL_EGRESS_GUARD_APPLIED"] if guarded else [])
 
 
+@pytest.mark.asyncio
+async def test_closed_ssh_waits_for_the_next_pod_read_and_the_egress_guard(context_factory, monkeypatch):
+    guard, ssh = _GuardStub(), AsyncMock()
+    pods = [{"name": name, "pod_id": name, "status": "RUNNING"} for name in ("first", "second")]
+    ctx = _tenant_ctx(context_factory, ssh, {"containers": pods})
+    ctx.state.rented_data.executors["executor-123"].pods[0].ssh_port = 2222
+    guard_calls_at_probe = []
+
+    async def read(_ssh, name, *_args, deadline):
+        if name == "second" and deadline - asyncio.get_running_loop().time() < 2:
+            raise TimeoutError
+        return rented_machine_module.PodRunningAndAuthorizedKeys(True, [], container_id=f"{name}-id")
+
+    async def refused(*_args):
+        guard_calls_at_probe.append(guard.calls)
+        return SimpleNamespace(errno=111, result="refused")
+
+    # An early probe and bootstrap would cut the second pod's read from 14 s to 1 s.
+    monkeypatch.setattr(rented_machine_module, "task_seconds_left", lambda _ctx: 30 if ssh.run.await_count else 44)
+    monkeypatch.setattr(rented_machine_module, "_check_pod_running_and_read_authorized_keys", read)
+    monkeypatch.setattr(rented_machine_module.pod_ssh_probe, "tcp_connect_fault", refused)
+
+    result = await TenantEnforcementCheck(egress_guard=guard).run(ctx)
+
+    assert result.event.reason_code == Msg.ALREADY_RENTED.reason
+    assert _pod_states(result) == {"first": "running", "second": "running"}
+    assert guard_calls_at_probe == [1]
+    assert "docker exec -d -u 0 first-id " in ssh.run.await_args.args[0]
+
+
 def test_a_sysbox_refused_registration_is_flagged_from_the_whole_error():
     # DAH-7436: the refusal sits past the 256-char cut of container_error (shaped like pod 4dae8e63's, 25 Nov)
     error = (
