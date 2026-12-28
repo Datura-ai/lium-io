@@ -45,7 +45,7 @@ a split node are affected.
 
 Per RUNNING pod a Redis mark `rented_gpu_drop:<pod_id>` holds the incident: `first_seen_at`,
 `consecutive_cycles`, `reported` (the backend answered the last report with a delivery that needs no retry), `evidence`
-(the counts, fault names, missing UUIDs and NVML code of that acknowledged report), `recorded` (the backend accepted a
+(the counts, fault names, missing UUIDs and NVML code of the last fault posted), `recorded` (the backend accepted a
 report), `unanswered` (a report got no answer, so the backend may hold it) and `recovering` (a recovery
 was posted). The first faulty cycle posts `POST /internal/pods/{pod_id}/gpu-drop` with `state=fault`;
 later cycles post again while `reported` is False or the evidence changed (on a split node another
@@ -317,8 +317,7 @@ class DropMark:
     hw: bool = False
     # the last read of the pod's devices was short of GPU device nodes: only another read can call that healed
     devices: bool = False
-    # the first of those short reads, until a report of it is acknowledged: the loss is credited from there, not from
-    # the listed card's fault reported before it
+    # the first short read until a loss is posted, even if the reply is lost and the backend may already credit it
     short_since: str | None = None
     # DAH-7421: the cards NVML asked to reset; each stays reported until a read of its recovery action clears it
     reset_uuids: list[str] = field(default_factory=list)
@@ -326,7 +325,7 @@ class DropMark:
     # None only on a mark saved before they were kept (a fault always stores a list, even an empty one)
     ecc_uuids: list[str] | None = None
     hw_uuids: list[str] | None = None
-    # when the clean cycle that owes the recovery was seen: a retried recovery reports this, not its retry time
+    # observation time sent with the last report, so a retry can keep it
     observed_at: str | None = None
     # latest fault observation: first_seen_at stays the incident's identity, so it cannot fence a renewed loss
     fault_seen_at: str | None = None
@@ -351,7 +350,7 @@ class DropMark:
     def last_seen(self) -> str:
         return self.fault_seen_at or self.first_seen_at
 
-    def after_answer(self, answer: RentedGpuDropResponse | None, evidence: list[Any]) -> DropMark:
+    def after_answer(self, answer: RentedGpuDropResponse | None) -> DropMark:
         if answer is None:
             return replace(self, reported=False, unanswered=True)
         reported = answer.delivery in _NO_RETRY_DELIVERIES
@@ -359,7 +358,6 @@ class DropMark:
             self,
             reported=reported,
             recorded=self.recorded or answer.delivery not in _NOT_RECORDED_DELIVERIES,
-            evidence=evidence if reported else self.evidence,
         )
 
 
@@ -770,6 +768,9 @@ class RentedGpuDropCheck:
             ]
             held_hw = [u for u in ((mark and hw_unread and mark.hw_uuids) or ()) if not anchor or u in anchor]
             was_short = mark is not None and mark.devices and not mark.recovering
+            # A mark saved before short_since with no report to recover holds just the first short read.
+            if was_short and mark.short_since is None and not mark.needs_recovery:
+                mark = replace(mark, short_since=mark.first_seen_at)
             # once the pod's devices are back, a held card's fault is reported again: it ends the credit for them
             if judge is not None and (
                 not set(pending) <= set(reset_now or ())
@@ -822,14 +823,18 @@ class RentedGpuDropCheck:
             )
             answer: RentedGpuDropResponse | None = None
             posted = False
-            held = drop.confirm_first and mark.consecutive_cycles < 2
+            # A previous card fault does not count as a short device read.
+            device_loss = drop.pod_devices is not None
+            held = drop.confirm_first and (not was_short if device_loss else mark.consecutive_cycles < 2)
             if drop.has_replacements and not drop.withheld_fault:
                 drop = replace(drop, withheld_fault=await new_cards_withheld(ctx))
             evidence = drop.evidence(rented_total, pod.gpu_count)
-            # no read of the pod's devices is no proof they are back: a listed card's fault alone would end their credit or
-            # start it later. A listed card carries no credit, so its report, a retry too, waits for the next read
-            waits = listed_only and devices_unread and was_short
+            # Only a loss already posted can have a credit that a listed fault would end on an unread cycle.
+            waits = listed_only and devices_unread and was_short and mark.short_since is None
             due = not waits and (not mark.reported or mark.evidence != evidence)
+            since = mark.short_since if device_loss else None
+            if not held and (device_loss or not listed_only):
+                mark = replace(mark, short_since=None)
             if due and not held:
                 if redis_required:
                     # the cycle that posts the recovery runs in another process and finds the incident only in Redis
@@ -840,17 +845,19 @@ class RentedGpuDropCheck:
                     except GPU_DROP_REDIS_ERRORS:
                         self._log_redis_unavailable(ctx, pod.pod_id, "write")
                         return None
-                since = mark.short_since if drop.pod_devices is not None else None
+                observed_at = now_iso
                 if since:
                     mark = replace(mark, first_seen_at=since)
+                    # A new card fault between short reads makes an older count stale. Use the confirming read then.
+                    if not mark.observed_at or since >= mark.observed_at:
+                        observed_at = since
+                elif (listed_only or device_loss) and mark.evidence == evidence:
+                    observed_at = mark.observed_at or now_iso
                 answer = await self._post(
-                    ctx, pod, STATE_FAULT, mark, drop, rented_total, nvml_count, since or now_iso
+                    ctx, pod, STATE_FAULT, mark, drop, rented_total, nvml_count, observed_at
                 )
                 posted = True
-                mark = mark.after_answer(answer, evidence)
-            if mark.reported if drop.pod_devices is not None else not listed_only:
-                # acknowledged, or a host loss with a credit of its own: what changes later counts from its own scrape
-                mark = replace(mark, short_since=None)
+                mark = replace(mark, evidence=evidence, observed_at=observed_at).after_answer(answer)
             await self._save(ctx, pod.pod_id, mark, redis_ok)
             return {
                 "pod_id": pod.pod_id,

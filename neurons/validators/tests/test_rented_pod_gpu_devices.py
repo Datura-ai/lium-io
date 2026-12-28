@@ -84,10 +84,10 @@ ECC = _report("flagged", flags=ECC_FLAGS)  # the other pod's card, still listed
 MEMORY_UNREAD = _report("error", flags=[])
 
 
-async def _split_cycle(context_factory, services, ssh: FakeSSH, memory) -> list[dict]:
+async def _split_cycle(context_factory, services, ssh: FakeSSH, memory, status="RUNNING") -> list[dict]:
     """One cycle of a node split between two renters; what it posted for the first one."""
     pods = [
-        rented_gpu_drop.RentedPod(pod_id=POD_ID, container_name="container_pod1", gpu_count=2, status="RUNNING"),
+        rented_gpu_drop.RentedPod(pod_id=POD_ID, container_name="container_pod1", gpu_count=2, status=status),
         rented_gpu_drop.RentedPod(pod_id="other", container_name="container_pod2", gpu_count=6, status="RUNNING"),
     ]
     services.backend.report_rented_gpu_drop.reset_mock()
@@ -131,6 +131,7 @@ async def test_a_container_loss_counts_from_its_first_short_read_not_from_the_li
         [post] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
         assert post["faults"] == [FAULT_BELOW_RENTED]
         times += [post["first_seen_at"], post["observed_at"]]
+        assert await _split_cycle(context_factory, services, FakeSSH(), ECC) == []
     assert len(set(times)) == 1 and before <= times[0] <= after
 
     # a second card lost later counts from its own scrape
@@ -140,9 +141,34 @@ async def test_a_container_loss_counts_from_its_first_short_read_not_from_the_li
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status, prior_fault", [("RUNNING", False), ("REBOOT_PENDING", True), ("REBOOT_FAILED", True)])
+async def test_one_short_read_does_not_hide_a_new_fault_while_devices_are_unread(context_factory, status, prior_fault):
+    services = _services()
+    if prior_fault:
+        other = _report("flagged", flags=[f"gpu 2 ({UUIDS[2]}): row remap failed"])
+        await _split_cycle(context_factory, services, FakeSSH(FULL), other)
+    before = datetime.now(UTC).isoformat()
+    assert await _split_cycle(context_factory, services, FakeSSH(SHORT), MEMORY_UNREAD) == []
+    after = datetime.now(UTC).isoformat()
+
+    # A stopped container has no reading and a rebooting pod is skipped altogether.
+    ssh = FakeSSH() if status == "RUNNING" else FakeSSH(FULL)
+    [fault] = await _split_cycle(context_factory, services, ssh, ECC, status)
+    assert fault["faults"] == [FAULT_ECC_UNCORRECTED] and UUIDS[3] in fault["missing_uuids"]
+    assert fault["observed_at"] > after
+
+    [loss] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    assert loss["faults"] == [FAULT_BELOW_RENTED] and before <= loss["first_seen_at"] <= after
+    assert loss["observed_at"] > fault["observed_at"]
+
+
+@pytest.mark.asyncio
 async def test_an_unread_cycle_between_two_short_reads_does_not_move_the_start_of_the_container_loss(context_factory):
     services = _services(None)
     [first] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    services.backend.report_rented_gpu_drop.return_value = NOTIFIED
+    [retry] = await _split_cycle(context_factory, services, FakeSSH(error=OSError("ssh gone")), ECC)
+    assert retry["faults"] == first["faults"] and retry["observed_at"] == first["observed_at"]
     unread = await _split_cycle(context_factory, services, FakeSSH(error=OSError("ssh gone")), ECC)
     [loss] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
 
