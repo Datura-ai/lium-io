@@ -15119,8 +15119,9 @@ class DockerService:
                                     failure="Jupyter setup's docker exec failed",
                                 )
                                 # The pod works without Jupyter, and the renter can install it again on the pod page.
-                                # Only a pod that nobody could reach is not worth keeping: no key, no command of its own.
-                                if not payload.user_public_keys and not (
+                                # Only a pod that nobody could reach is not worth keeping: no SSH (no key, or the
+                                # bootstrap above failed) and no command of its own.
+                                if (not payload.user_public_keys or soft_failed_step) and not (
                                     custom_options and (custom_options.startup_commands or "").strip()
                                 ):
                                     raise

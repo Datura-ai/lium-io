@@ -721,16 +721,21 @@ async def test_an_engy_filler_keeps_the_keys_and_sshd_bootstrap_while_the_flag_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "keys, startup_commands, kept",
+    "keys, ssh_started, startup_commands, kept",
     [
-        (["ssh-ed25519 test-key"], None, True),
-        ([], "vllm serve some/model", True),
-        ([], None, False),
+        (["ssh-ed25519 test-key"], True, None, True),
+        (["ssh-ed25519 test-key"], False, None, False),
+        (["ssh-ed25519 test-key"], False, "vllm serve some/model", True),
+        ([], True, "vllm serve some/model", True),
+        ([], True, None, False),
     ],
-    ids=["reached over SSH", "serves by itself", "no way in"],
+    ids=["reached over SSH", "SSH failed too", "SSH failed, serves by itself", "serves by itself", "no key"],
 )
-async def test_a_failed_jupyter_install_ends_only_a_pod_nobody_can_reach(svc, monkeypatch, keys, startup_commands, kept):
+async def test_a_failed_jupyter_install_ends_only_a_pod_nobody_can_reach(
+    svc, monkeypatch, keys, ssh_started, startup_commands, kept
+):
     _patch_happy(svc, monkeypatch, _ssh_client(inspect_exit=0))
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.return_value = ssh_started
     monkeypatch.setattr(svc, "install_pod_ssh_host_key", AsyncMock())
     monkeypatch.setattr(
         svc, "generate_portMappings", AsyncMock(return_value=([(22, 20001, 20001), (8888, 20002, 20002)], (8888, 20002)))
