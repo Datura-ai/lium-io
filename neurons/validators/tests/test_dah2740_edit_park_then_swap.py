@@ -399,6 +399,30 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sysbox, step", [(False, "encrypted_volume_check"), (True, "encrypted_volume_image_inspect")])
+async def test_a_stalled_encryption_read_leaves_the_edit_free_to_restore_the_pod(svc, monkeypatch, sysbox, step):
+    payload = _edit_payload(is_sysbox=sysbox, enable_volume_encryption=True)
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "probe_prerun_host", AsyncMock(return_value=None))
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    monkeypatch.setattr(docker_service, "VOLUME_SIZING_TIMEOUT_SECONDS", 0.05)
+
+    read = Mock(side_effect=lambda *a, **kw: asyncio.Event().wait())
+
+    def own_ssh(*args, **kwargs):
+        return contextlib.nullcontext(Mock(is_closed=lambda: False, run=read))
+
+    monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
+    result = await asyncio.wait_for(_run(svc, payload), 5)
+
+    read.assert_called_once()
+    assert result.failure_step == step
+    assert f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}" in ssh.commands
+    assert svc._bring_up_existing_container.await_args.kwargs["ssh_client"] is ssh
+
+
+@pytest.mark.asyncio
 async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(svc, monkeypatch):
     # gateway review at 37f8176: the run kept a container under the pod's name that this edit did not make; the undo
     # has no replacement id, and must not remove that container by the pod's name

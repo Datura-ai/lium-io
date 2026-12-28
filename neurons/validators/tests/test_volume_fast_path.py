@@ -730,6 +730,8 @@ async def test_a_stalled_disk_read_during_cache_reclaim_releases_the_sizing_lock
 @pytest.mark.parametrize(
     "stall_at, step, overrides",
     [
+        ("info", None, {}),  # failed probe and disk measure, but the driver is already enabled
+        ("info", None, dict(disk_share=None)),  # legacy sizing skips the disk measure
         ("volume ls", "volume_sizing", {}),
         ("volume inspect", "volume_sizing", {}),
         ("image inspect", "encrypted_volume_image_inspect", dict(is_sysbox=True, enable_volume_encryption=True)),
@@ -752,11 +754,20 @@ async def test_a_stalled_docker_read_releases_the_sizing_lock(svc, monkeypatch, 
     )
     run = ssh_client.run
     stalled = AsyncMock(side_effect=_hang)
+    if stall_at == "info":
+        svc.probe_volume_host.return_value = None
+        docker_service_module.wait_for_node_flatten.side_effect = FlattenMeasureFailed("measure failed")
+        monkeypatch.delattr(svc, "create_local_volume")
+        svc.rental_docker_client_factory.client.create_volume = AsyncMock()
+        monkeypatch.setattr(docker_service_module, "_VOLUME_HOST_PROBE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(docker_service_module, "_HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS", 0)
 
     async def read(command, *args, **kwargs):
-        if command.startswith(f"/usr/bin/docker {stall_at} "):
+        if command.startswith(f"/usr/bin/docker {stall_at} ") or (stall_at == "info" and "DOCKERROOT=" in command):
             assert lock.locked()
             return await stalled(command)
+        if "docker plugin inspect" in command:
+            return Mock(stdout="true\n")
         if command.startswith("/usr/bin/docker volume ls "):
             return Mock(exit_status=0, stdout="volume_sibling vloopback:latest\n")
         return await run(command, *args, **kwargs)
@@ -765,8 +776,12 @@ async def test_a_stalled_docker_read_releases_the_sizing_lock(svc, monkeypatch, 
     result = await asyncio.wait_for(_run_create_container(svc, payload), 5)
 
     stalled.assert_awaited_once()
-    assert result.failure_step == step
-    svc.create_local_volume.assert_not_awaited()
+    if step is None:
+        assert type(result).__name__ == "ContainerCreated"
+        assert svc.rental_docker_client_factory.client.create_volume.await_args.kwargs["driver"] == "vloopback:v3"
+    else:
+        assert result.failure_step == step
+        svc.create_local_volume.assert_not_awaited()
     assert not lock.locked()
 
 

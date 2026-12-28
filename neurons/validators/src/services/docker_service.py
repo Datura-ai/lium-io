@@ -9186,14 +9186,16 @@ class DockerService:
         docker_image: str,
         *,
         host_probe: PrerunHostProbe | None = None,
+        kept_volume_ssh: _CreateOwnSsh | None = None,
     ) -> bool:
         # a probe that saw no image config may predate the pull's end: read again now, once
         if host_probe is not None and host_probe.image_label_value not in (None, IMAGE_CONFIG_MISSING):
             return host_probe.image_label_value == "1"
-        result = await ssh_client.run(
-            image_label_command(docker_image, _ENCRYPTED_VOLUME_IMAGE_LABEL),
-            check=False,
-        )
+        command = image_label_command(docker_image, _ENCRYPTED_VOLUME_IMAGE_LABEL)
+        if kept_volume_ssh is None:
+            result = await ssh_client.run(command, check=False)
+        else:
+            result = await _on_own_ssh(kept_volume_ssh, lambda ssh: ssh.run(command, check=False))
         if result.exit_status != 0:
             stderr = (result.stderr or "")[:200]
             stdout = (result.stdout or "")[:200]
@@ -10922,10 +10924,18 @@ class DockerService:
     async def read_docker_root_dir(
         ssh_client: asyncssh.SSHClientConnection,
         timeout: int | None = None,
+        *,
+        host_timeout: int | None = None,
     ) -> tuple[str, str]:
         """Docker's data root ("" when unknown) and why `docker info` showed none ("" when it did)."""
         command = _docker_root_dir_shell() + "printf '%s\\n' \"$root\""
-        if timeout is None:
+        if host_timeout is not None:
+            # The plugin check needs this same session after a stalled docker info.
+            try:
+                result = await _run_with_host_timeout(ssh_client, command, host_timeout)
+            except TimeoutError:
+                return "", "docker info timed out"
+        elif timeout is None:
             result = await ssh_client.run(command)
         else:
             result = await ssh_client.run(command, timeout=timeout)
@@ -11063,7 +11073,7 @@ class DockerService:
         root, root_error = (
             (host_probe.docker_root_dir, host_probe.root_error)
             if host_probe
-            else await self.read_docker_root_dir(ssh_client)
+            else await self.read_docker_root_dir(ssh_client, host_timeout=_VOLUME_HOST_PROBE_TIMEOUT_SECONDS)
         )
         if not root.startswith("/"):
             # An existing enabled plugin remains usable even when DockerRootDir could not be read
@@ -13324,9 +13334,14 @@ class DockerService:
                 # an edit's undo holds the pod's host start lock for its whole start, beside the guard's connection:
                 # one more connection of its own, opened now for the same reason
                 start_lock_ssh = None
+                kept_volume_ssh = None
                 if local_volume:
                     start_lock_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
                     connections.push_async_callback(start_lock_ssh.aclose)
+                    if payload.enable_volume_encryption and payload.workload_kind != WorkloadKind.FILLER:
+                        # A stalled encryption read must leave the edit's rollback connections free.
+                        kept_volume_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
+                        connections.push_async_callback(kept_volume_ssh.aclose)
                 swap_class = _EditSwap
                 if payload.keep_container_layer:
                     if not local_volume:
@@ -14113,6 +14128,7 @@ class DockerService:
                         ssh_client,
                         payload.docker_image,
                         host_probe=host_probe,
+                        kept_volume_ssh=kept_volume_ssh,
                     )
                     if not await asyncio.wait_for(label_read, VOLUME_SIZING_TIMEOUT_SECONDS):
                         use_encrypted_volume = False
@@ -14144,7 +14160,10 @@ class DockerService:
                 ):
                     current_step = "encrypted_volume_check"
                     try:
-                        volume_check = self._volume_holds_gocryptfs(ssh_client, payload.local_volume, default_extra)
+                        volume_check = _on_own_ssh(
+                            kept_volume_ssh,
+                            lambda ssh: self._volume_holds_gocryptfs(ssh, payload.local_volume, default_extra),
+                        )
                         holds_gocryptfs = await asyncio.wait_for(volume_check, VOLUME_SIZING_TIMEOUT_SECONDS)
                     except WorkspaceVolumeMissingError:
                         current_step = WORKSPACE_VOLUME_MISSING_STEP
