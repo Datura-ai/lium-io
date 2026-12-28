@@ -203,6 +203,7 @@ The installer also installs `lium-sysbox-layer-reset.service`: after a power los
 
 **Moving Docker's data-root:** do it while no pod is rented. Do not do it while `docker plugin ls` shows a `vloopback` plugin, ask support first: the plugin keeps the disks of rentals under the old path, and a pod with such a disk does not start after the move. The steps below also keep a pod that is still on the node. Sysbox remembers each pod's old folder until it is restarted: without that step the pod does not start again after its next stop.
 ```shell
+new=/data/docker   # the new folder
 running=$(docker ps -q)
 docker stop $running
 docker ps   # must list nothing: with live-restore a container runs on while Docker is stopped
@@ -210,8 +211,10 @@ sudo systemctl stop docker.socket docker
 sudo systemctl restart sysbox
 # back to /var/lib/docker: first remove the link /var/lib/docker/containers
 # copy the folder, rename the old one, set the new "data-root" in /etc/docker/daemon.json
+# the containers link before Docker starts, so that no container can start on the old folder:
+[ "$new" = /var/lib/docker ] || { sudo mkdir -p /var/lib/docker && sudo ln -sfT "$new/containers" /var/lib/docker/containers; }
 sudo systemctl start docker
-sudo ./nvidia_docker_sysbox_setup.sh --install-layer-reset   # sets the containers link before a pod starts
+sudo ./nvidia_docker_sysbox_setup.sh --install-layer-reset   # writes the new folder into the boot reset
 docker start $running
 ```
 
