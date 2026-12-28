@@ -84,11 +84,26 @@ UNLOCK_SCRIPT = 'rmdir "$1" 2>/dev/null || true'
 # static build has no PAM, so on a pod that runs it (stamp present) the same lines also go to root's
 # ~/.ssh/environment, which it reads with PermitUserEnvironment (sshd_bootstrap.sh write_static_sshd_config).
 # PATH is the image's own, which docker exec hands this script: sshd starts a session without it, and pytorch/pytorch
-# keeps python in /opt/conda/bin. The profile.d line is for Debian and Alpine, whose /etc/profile sets PATH anew; 00-
+# keeps python in /opt/conda/bin. The profile.d file is for Debian and Alpine, whose /etc/profile sets PATH anew; 00-
 # runs it first, so a folder that the image's own profile.d files add still comes before.
+# A session keeps the folders it already has: the ones ahead of the first folder it shares with the image stay ahead,
+# the others follow the image's. The last PATH line of /etc/environment wins, so ours takes in the image's own line.
+MERGE_PATH_SCRIPT = (
+    'lium_lead=; lium_tail=; lium_shared=; lium_rest="${PATH:+$PATH:}"; '
+    'while [ -n "$lium_rest" ]; do lium_dir="${lium_rest%%:*}"; lium_rest="${lium_rest#*:}"; '
+    'case ":$lium_path$lium_tail:" in *":$lium_dir:"*) lium_shared=1;; '
+    '*) if [ -n "$lium_shared" ]; then lium_tail="$lium_tail:$lium_dir"; else lium_lead="$lium_lead$lium_dir:"; fi;; '
+    'esac; done; export PATH="$lium_lead$lium_path$lium_tail"; '
+    "unset lium_path lium_lead lium_tail lium_shared lium_rest lium_dir"
+)
 ENVIRONMENT_SCRIPT = (
-    "mkdir -p /etc/profile.d && printf \"export PATH='%s':\\\"\\$PATH\\\"\\n\" \"$PATH\" > /etc/profile.d/00-lium-path.sh; "
-    '{ echo "PATH=$PATH"; cat; } | '
+    "mkdir -p /etc/profile.d && { printf '%s\\n' \"$PATH\" | "
+    r"""sed "s/'/'\\\\''/g; 1s/^/lium_path='/; \$s/\$/'/"; """
+    f"printf '%s\\n' '{MERGE_PATH_SCRIPT}'; }} > /etc/profile.d/00-lium-path.sh; "
+    r"""old=$(sed -n 's/^\(export \)*PATH=//p' /etc/environment 2>/dev/null | tail -n 1); """
+    r"""case "$old" in \"*\"|\'*\') old="${old#?}"; old="${old%?}";; esac; """
+    "new=$(PATH=\"$old\"; . /etc/profile.d/00-lium-path.sh; printf '%s\\n' \"$PATH\"); "
+    "{ printf 'PATH=%s\\n' \"${new:-$PATH}\"; cat; } | "
     f"if [ -f {IN_CONTAINER_DIR}/SHA256SUMS ]; then "
     "mkdir -p /root/.ssh && tee -a /etc/environment >> /root/.ssh/environment; "
     "else cat >> /etc/environment; fi"

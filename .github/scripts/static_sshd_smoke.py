@@ -89,7 +89,8 @@ def main(assets_dir, arch, image):
                   "-o", "UserKnownHostsFile=/dev/null", "root@localhost", input=b"ls /opt/lium/ssh\n")
         assert b"sshd-session" in sftp.stdout, sftp.stdout
         # the renter's environment, written the validator's way after the bootstrap, reaches an SSH session
-        in_pod("env", "PATH=/opt/conda/bin:/usr/sbin:/usr/bin:/sbin:/bin", "sh", "-c", static_sshd.ENVIRONMENT_SCRIPT,
+        image_path = "/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        in_pod("env", f"PATH={image_path}", "sh", "-c", static_sshd.ENVIRONMENT_SCRIPT,
                input=b"LIUM_SMOKE_ENV=from-rent\n")
         env = sh(*ssh_args(key, port, "-i", key, "-o", "IdentitiesOnly=yes"), "echo $LIUM_SMOKE_ENV")
         assert env.stdout.strip() == b"from-rent", env.stdout

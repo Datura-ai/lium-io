@@ -170,11 +170,33 @@ def test_environment_reaches_the_static_sshd_without_pam(tmp_path, static):
     (etc / "profile.d" / "app.sh").write_text("export PATH=/opt/venv/bin:$PATH\n")
     login = subprocess.run(["sh", "-c", f'PATH=/bin; for f in {etc}/profile.d/*.sh; do . "$f"; done; echo "$PATH"'],
                            capture_output=True, text=True, timeout=30)
-    assert login.stdout.strip() == f"/opt/venv/bin:{path}:/bin"
+    assert login.stdout.strip() == f"/opt/venv/bin:{path}"
     assert (etc / "environment").read_text() == f"PATH={path}\nHF_TOKEN=x\n"
     assert (root_ssh / "environment").exists() is static
     if static:
         assert (root_ssh / "environment").read_text() == f"PATH={path}\nHF_TOKEN=x\n"
+
+
+def test_the_image_path_keeps_what_a_session_already_finds(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
+              .replace("/etc/", f"{etc}/"))
+    path = "/opt/a\\cb:/opt/it's/bin:/usr/bin:/bin"
+    image_line = 'PATH="/tmp/venv/bin:/usr/bin:/bin:/opt/tool/bin"\n'  # an image with its own sshd, read by pam_env
+    (etc / "environment").write_text(image_line)
+    merged = f"/tmp/venv/bin:{path}:/opt/tool/bin"
+
+    for _ in range(2):  # a second run changes nothing
+        result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                                env={"PATH": path})
+        assert (result.returncode, result.stderr) == (0, b"")
+    assert (etc / "environment").read_text() == image_line + f"PATH={merged}\nHF_TOKEN=x\n" * 2
+
+    for before, after in (("/tmp/venv/bin:/usr/bin:/bin:/opt/tool/bin", merged), ("/usr/bin:/bin", path), ("", path)):
+        login_script = f'PATH="{before}"; . {etc}/profile.d/00-lium-path.sh; echo done; printf "%s" "$PATH"'
+        login = subprocess.run(["sh", "-c", login_script], capture_output=True, text=True, timeout=30)
+        assert (login.returncode, login.stdout, login.stderr) == (0, f"done\n{after}", "")
 
 
 # --- create: an image without sshd gets the build
