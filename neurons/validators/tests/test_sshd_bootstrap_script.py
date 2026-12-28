@@ -793,8 +793,6 @@ def test_an_image_without_sshd_gets_the_pinned_build_and_no_package_manager(harn
     # the privilege separation user, at the first uid the image does not use
     assert "sshd:x:75:65534:" in (harness.root / "passwd").read_text()
     assert (harness.root / "empty").is_dir()
-    # an image can give /root to its own user; root's key still counts there
-    assert "\nStrictModes no\n" in config
     # the watchdog restarts the same build
     assert f"--watchdog-loop --static-dir {static_dir}" in (harness.state / "nohup_calls").read_text()
 

@@ -166,10 +166,11 @@ def test_environment_reaches_the_static_sshd_without_pam(tmp_path, static):
                             env={"PATH": path})
 
     assert result.returncode == 0, result.stderr
-    assert (etc / "profile.d" / "lium-path.sh").read_text() == f"export PATH='{path}':\"$PATH\"\n"
-    login = subprocess.run(["sh", "-c", f'PATH=/opt/cuda/bin:/bin; . {etc}/profile.d/lium-path.sh; echo "$PATH"'],
+    # a login shell runs the image's own profile.d files too, and what they put first stays first
+    (etc / "profile.d" / "app.sh").write_text("export PATH=/opt/venv/bin:$PATH\n")
+    login = subprocess.run(["sh", "-c", f'PATH=/bin; for f in {etc}/profile.d/*.sh; do . "$f"; done; echo "$PATH"'],
                            capture_output=True, text=True, timeout=30)
-    assert login.stdout.strip() == f"{path}:/opt/cuda/bin:/bin"  # what an earlier profile.d file added stays
+    assert login.stdout.strip() == f"/opt/venv/bin:{path}:/bin"
     assert (etc / "environment").read_text() == f"PATH={path}\nHF_TOKEN=x\n"
     assert (root_ssh / "environment").exists() is static
     if static:

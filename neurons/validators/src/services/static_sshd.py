@@ -84,10 +84,10 @@ UNLOCK_SCRIPT = 'rmdir "$1" 2>/dev/null || true'
 # static build has no PAM, so on a pod that runs it (stamp present) the same lines also go to root's
 # ~/.ssh/environment, which it reads with PermitUserEnvironment (sshd_bootstrap.sh write_static_sshd_config).
 # PATH is the image's own, which docker exec hands this script: sshd starts a session without it, and pytorch/pytorch
-# keeps python in /opt/conda/bin. The profile.d line is for Debian and Alpine, whose /etc/profile sets PATH anew; it
-# keeps what the profile.d files before it added.
+# keeps python in /opt/conda/bin. The profile.d line is for Debian and Alpine, whose /etc/profile sets PATH anew; 00-
+# runs it first, so a folder that the image's own profile.d files add still comes before.
 ENVIRONMENT_SCRIPT = (
-    "mkdir -p /etc/profile.d && printf \"export PATH='%s':\\\"\\$PATH\\\"\\n\" \"$PATH\" > /etc/profile.d/lium-path.sh; "
+    "mkdir -p /etc/profile.d && printf \"export PATH='%s':\\\"\\$PATH\\\"\\n\" \"$PATH\" > /etc/profile.d/00-lium-path.sh; "
     '{ echo "PATH=$PATH"; cat; } | '
     f"if [ -f {IN_CONTAINER_DIR}/SHA256SUMS ]; then "
     "mkdir -p /root/.ssh && tee -a /etc/environment >> /root/.ssh/environment; "

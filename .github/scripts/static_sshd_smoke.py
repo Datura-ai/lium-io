@@ -3,9 +3,9 @@
 Usage: static_sshd_smoke.py ASSETS_DIR ARCH IMAGE  (ASSETS_DIR/ARCH holds a build and its SHA256SUMS)
 
 Copies the build in with the validator's own exec steps (services/static_sshd.py), runs sshd_bootstrap.sh with
---static-dir, then checks: key login works (also for a locked root and with a /root of another user), password login
-is refused, sftp works, the renter's environment reaches a session. Then it plays a CRITICAL push onto the running pod
-(older stamp, copy again marked pending, reload, clear) and checks that login still works.
+--static-dir, then checks: key login works (also for a locked root), password login is refused, sftp works, the
+renter's environment reaches a session. Then it plays a CRITICAL push onto the running pod (older stamp, copy again
+marked pending, reload, clear) and checks that login still works.
 """
 
 import subprocess
@@ -77,9 +77,6 @@ def main(assets_dir, arch, image):
         key_login(key, port)
         # a locked root (`passwd -l`, shadow field "!") still logs in with its key, as under an image's own sshd
         in_pod("sh", "-c", "sed -i 's/^root:[^:]*:/root:!:/' /etc/shadow && grep -q '^root:!:' /etc/shadow")
-        key_login(key, port)
-        # an image whose own user owns /root (nvidia/isaac-lab) still lets root in, the login every pod shows
-        in_pod("sh", "-c", "chown 1000:1000 /root /root/.ssh")
         key_login(key, port)
         # a command sent with no login shell finds the image's own tools (python, pip, node in /usr/local)
         path = sh(*ssh_args(key, port, "-i", key, "-o", "IdentitiesOnly=yes"), "echo $PATH").stdout.decode()

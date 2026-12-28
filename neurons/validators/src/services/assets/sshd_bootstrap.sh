@@ -435,8 +435,6 @@ KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 PermitRootLogin prohibit-password
 AuthorizedKeysFile .ssh/authorized_keys
-# an image can give /root to its own user (nvidia/isaac-lab: uid 1000); the ownership check would refuse root's key there
-StrictModes no
 # no PAM in this build: the renter's environment reaches sessions through ~/.ssh/environment (static_sshd.ENVIRONMENT_SCRIPT)
 PermitUserEnvironment yes
 X11Forwarding no
