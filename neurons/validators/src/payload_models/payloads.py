@@ -271,6 +271,7 @@ class RecheckExecutorRequest(BaseModel):
 
     message_type: Literal["RecheckExecutorRequest"]
     executor_id: str
+    reason: str | None = None
 
 
 class AwaitedGpuResets(BaseModel):
@@ -358,6 +359,13 @@ class CacheVolume(BaseModel):
     # ephemeral `volume_` prefix (that prefix marks the run volumes every GC path deletes).
     name: str
     target: str
+
+
+class CachedModel(BaseModel):
+    """A public Hugging Face model whose files the node's DPHN weights cache holds."""
+
+    volume: str
+    repo: str
 
 
 class ClusterMembership(BaseModel):
@@ -474,6 +482,8 @@ class ContainerCreateRequest(ContainerBaseRequest):
     # no cache volumes (customer rentals, PEARL, miner default jobs). MUST be declared here or pydantic
     # drops it on deserialization of the backend's request.
     cache_volumes: list[CacheVolume] | None = None
+    # Customer rentals only: the public model this pod starts, when the backend's reading says the node holds its files.
+    cached_model: CachedModel | None = None
     # protocol 1.18.0: False when the backend rents the pod part of its host, so it gets no host-wide devices
     # (RDMA, nvidia-caps) even when every GPU the host shows is requested. None from an older backend.
     whole_host: bool | None = None
@@ -848,6 +858,9 @@ class ContainerCreated(ContainerBaseResponse):
     # the backend keeps them per image so the next placement leaves room for a one-layer copy
     image_layers: int | None = None
     image_size_bytes: int | None = None
+    # the pod has the files of the request's cached_model; False: it downloads them. None: a reply stored before this
+    # field, sent again: the backend reads False as a validator that knows the request's cached_model
+    cached_model_mounted: bool | None = None
 
 
 class ContainerStarted(ContainerBaseResponse):
@@ -940,6 +953,9 @@ class FailedContainerRequest(ContainerBaseResponse):
     # setup steps (never their stderr). Renter-safe: the renter's own Dockerfile output, never executor
     # host data. None for every other failure and from old validators.
     build_log_tail: str | None = Field(default=None, repr=False)
+    # DAH-8874: the last lines a renter's container printed before it exited at start, its environment values masked.
+    # It can hold the renter's secrets: for that renter only, never in `detail` or `msg`.
+    container_output: str | None = Field(default=None, repr=False)
     # DAH-3505: the Docker daemon's bounded reason for a failed volume step, a fixed sentence saying whether a
     # failed flatten_wait timed out on the node's disk lock, or the fixed dead-SSH-session hint for any other
     # step. Never executor host data; None otherwise.

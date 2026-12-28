@@ -1,5 +1,7 @@
 import subprocess
 import threading
+import time
+from pathlib import Path
 
 import psutil
 import pynvml
@@ -181,6 +183,31 @@ def memory_used_without_cache(memory_stats: dict) -> int:
     return usage - inactive_file if 0 < inactive_file < usage else usage
 
 
+# A pod's whole cgroup (v2; systemd or cgroupfs driver), read on the host: the executor runs with `pid: host`.
+CONTAINER_CGROUPS = (
+    "/proc/1/root/sys/fs/cgroup/system.slice/docker-{id}.scope",
+    "/proc/1/root/sys/fs/cgroup/docker/{id}",
+)
+
+
+def read_container_cgroup(container_id: str) -> tuple[int, dict] | None:
+    """The CPU time in microseconds and the memory, in Docker's `memory_stats` shape, of everything in the pod. Docker's
+    own stats read only the `init.scope` of a Sysbox pod, so containers the renter runs inside it are missing there.
+    None when the host has no such cgroup (cgroup v1)."""
+    for pattern in CONTAINER_CGROUPS:
+        cgroup = Path(pattern.format(id=container_id))
+        try:
+            cpu, memory = (
+                dict(line.split() for line in (cgroup / name).read_text().splitlines())
+                for name in ("cpu.stat", "memory.stat")
+            )
+            usage = int((cgroup / "memory.current").read_text())
+            return int(cpu["usage_usec"]), {"usage": usage, "stats": {"inactive_file": int(memory["inactive_file"])}}
+        except (OSError, ValueError, KeyError):
+            continue
+    return None
+
+
 def get_container_metrics(container_name: str, gpu_uuids: list[str]):
     """
     Collect hardware utilization metrics for a specific container.
@@ -229,8 +256,10 @@ def get_container_metrics(container_name: str, gpu_uuids: list[str]):
         client = get_docker_client()
         container = client.containers.get(container_name)
 
-        # Get container stats (non-streaming, single sample)
+        # Get container stats (non-streaming: Docker takes two samples about a second apart)
+        before, started_at = read_container_cgroup(container.id), time.monotonic()
         stats = container.stats(stream=False)
+        after, elapsed = read_container_cgroup(container.id), time.monotonic() - started_at
 
         # Calculate CPU usage percentage
         cpu_delta = stats["cpu_stats"]["cpu_usage"]["total_usage"] - stats["precpu_stats"]["cpu_usage"]["total_usage"]
@@ -241,6 +270,8 @@ def get_container_metrics(container_name: str, gpu_uuids: list[str]):
         if system_delta > 0 and cpu_delta > 0:
             # Calculate CPU percentage normalized to 0-100% regardless of core count
             cpu_usage_percent = (cpu_delta / system_delta) * 100.0
+        if before and after and elapsed > 0:
+            cpu_usage_percent = min((after[0] - before[0]) / (elapsed * 1e6 * cpu_count) * 100.0, 100.0)
 
         # Get CPU limit (from container spec)
         cpu_limit = cpu_count  # Default to all CPUs
@@ -248,8 +279,8 @@ def get_container_metrics(container_name: str, gpu_uuids: list[str]):
             cpu_limit = container.attrs["HostConfig"]["NanoCpus"] / 1e9  # Convert from nano CPUs to number of cores
 
         # Calculate memory usage
-        memory_usage = memory_used_without_cache(stats["memory_stats"])
-        memory_limit = stats["memory_stats"].get("limit", 0)
+        memory_usage = memory_used_without_cache(after[1] if after else stats["memory_stats"])
+        memory_limit = container.attrs["HostConfig"].get("Memory") or stats["memory_stats"].get("limit", 0)
         memory_utilization = 0.0
         if memory_limit > 0:
             memory_utilization = round((memory_usage / memory_limit) * 100.0, 2)
