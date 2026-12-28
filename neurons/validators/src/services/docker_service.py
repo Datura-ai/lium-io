@@ -3528,7 +3528,7 @@ class _InflightCreateRegistry:
         return {pod for pod, node in self._creates if pod != pod_id and node == executor}
 
     @contextlib.asynccontextmanager
-    async def _external_volume_turn(self, executor: ExecutorKey, volume_name: str) -> AsyncIterator[None]:
+    async def external_volume_turn(self, executor: ExecutorKey, volume_name: str) -> AsyncIterator[None]:
         lock = self._external_volume_locks.setdefault((executor, volume_name), asyncio.Lock())
         async with asyncio.timeout(S3FS_SETUP_SIZING_LOCK_SECONDS), lock:
             yield
@@ -3543,7 +3543,7 @@ class _InflightCreateRegistry:
         start = (executor, volume_name, pod_id)
         self._external_volume_starts.add(start)
         try:
-            async with self._external_volume_turn(executor, volume_name):
+            async with self.external_volume_turn(executor, volume_name):
                 pass
             yield
         finally:
@@ -3554,7 +3554,7 @@ class _InflightCreateRegistry:
         self, pod_id: str, executor: ExecutorKey, volume_name: str
     ) -> AsyncIterator[bool]:
         """False while another pod starts with the volume: that pod's own delete or failed start removes it."""
-        async with self._external_volume_turn(executor, volume_name):
+        async with self.external_volume_turn(executor, volume_name):
             yield not self.other_pod_starts_with_external_volume(pod_id, executor, volume_name)
 
     def other_pod_starts_with_external_volume(self, pod_id: str, executor: ExecutorKey, volume_name: str) -> bool:
@@ -10611,6 +10611,7 @@ class DockerService:
         sysbox_subuid_base: int | None,
         cache_before: float,
         reuse_enabled: Callable[[], bool] = lambda: False,
+        volume_turn: Callable[[], contextlib.AbstractAsyncContextManager[None]] = contextlib.nullcontext,
     ):
         """From `cache_before` (time.monotonic()) on the host makes no cache disk: the Volume then works without one."""
         # The name arrives from the backend and lands in a plugin alias, a volume
@@ -10663,6 +10664,7 @@ class DockerService:
             log_extra=log_extra,
             cache_before=cache_before,
             reuse_enabled=reuse_enabled,
+            volume_turn=volume_turn,
         )
 
         create_command: str = (
@@ -10710,6 +10712,7 @@ class DockerService:
         log_extra: dict,
         cache_before: float,
         reuse_enabled: Callable[[], bool],
+        volume_turn: Callable[[], contextlib.AbstractAsyncContextManager[None]],
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
         # A disable cuts every pod on the instance off its Volume, so another pod's running one stays as it is. A pod
@@ -10717,14 +10720,16 @@ class DockerService:
         # the keys, and a restart of Docker drops the cache disk
         enabled = await ssh_client.run(f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}")
         if enabled.exit_status == 0 and (enabled.stdout or "").strip() == "true":
-            if reuse_enabled():  # asked after the host read, which can outlast the sizing turn
-                return []
-            # one command on the host; a list it cannot read counts as a running pod. -f, because the pod's own volume
-            # already keeps the driver in use and Docker refuses to disable it without
-            disabled = await ssh_client.run(
-                f"pods=$(/usr/bin/docker ps -q --filter volume={shlex.quote(volume_info.name)}) && "
-                f'[ -z "$pods" ] && /usr/bin/docker plugin disable {plugin_alias} -f'
-            )
+            # no pod begins to start with the Volume from here until the disable has ended
+            async with volume_turn():
+                if reuse_enabled():  # asked after the host read, which can outlast the sizing turn
+                    return []
+                # one command on the host; a list it cannot read counts as a running pod. -f, because the pod's own
+                # volume already keeps the driver in use and Docker refuses to disable it without
+                disabled = await ssh_client.run(
+                    f"pods=$(/usr/bin/docker ps -q --filter volume={shlex.quote(volume_info.name)}) && "
+                    f'[ -z "$pods" ] && /usr/bin/docker plugin disable {plugin_alias} -f'
+                )
             if disabled.exit_status != 0:
                 return [disabled]
 
@@ -14481,9 +14486,6 @@ class DockerService:
                         sysbox_subuid_base = await self.resolve_sysbox_subuid_base(
                             ssh_client=ssh_client, log_extra=default_extra
                         )
-                    other_pod_starts = inflight_creates.other_pod_starts_with_external_volume(
-                        payload.pod_id, executor_key(payload), external_volume_info.name
-                    )
                     success, msg = await self.create_s3fs_volume(
                         ssh_client=ssh_client,
                         log_extra=default_extra,
@@ -14491,7 +14493,13 @@ class DockerService:
                         log_tag=log_tag,
                         sysbox_subuid_base=sysbox_subuid_base,
                         cache_before=cache_before,
-                        reuse_enabled=lambda: other_pod_starts or sizing_timeout.done(),
+                        reuse_enabled=lambda: sizing_timeout.done()
+                        or inflight_creates.other_pod_starts_with_external_volume(
+                            payload.pod_id, executor_key(payload), external_volume_info.name
+                        ),
+                        volume_turn=lambda: inflight_creates.external_volume_turn(
+                            executor_key(payload), external_volume_info.name
+                        ),
                     )
                     if success:
                         # Add profiler for docker volume creation

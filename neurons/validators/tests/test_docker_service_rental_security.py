@@ -831,6 +831,49 @@ async def test_a_hung_s3fs_setup_lets_the_nodes_next_pod_size_its_disk(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sibling_begins_at", ["{{.Enabled}}", "docker plugin disable"])
+async def test_no_pod_starts_with_the_volume_while_a_start_disables_its_driver(
+    docker_service, executor_info, keypair, monkeypatch, sibling_begins_at
+):
+    ssh_client = InstalledPluginSSHClient(docker_service_module.S3FS_PLUGIN_IMAGE)
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
+    creates = docker_service_module.inflight_creates
+    begun, ended = asyncio.Event(), asyncio.Event()
+    begun_after_command = []
+    siblings = []
+
+    async def sibling_start():
+        node = docker_service_module.executor_key(payload)
+        async with creates.starts_with_external_volume("next-pod", node, payload.external_volume_info.name):
+            begun.set()
+            await ended.wait()
+
+    run = ssh_client.run
+
+    async def run_beside_a_sibling(command, *args, **kwargs):
+        if sibling_begins_at in command:
+            siblings.append(asyncio.create_task(sibling_start()))
+            await asyncio.sleep(0.05)
+            begun_after_command.append(begun.is_set())
+        return await run(command, *args, **kwargs)
+
+    monkeypatch.setattr(ssh_client, "run", run_beside_a_sibling)
+    async with asyncio.timeout(10):
+        result = await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+        await begun.wait()
+        ended.set()
+        await asyncio.gather(*siblings)
+
+    assert getattr(result, "failure_step", None) is None
+    disabled = any("docker plugin disable" in c for c in ssh_client.commands)
+    if sibling_begins_at == "{{.Enabled}}":  # it began first: the driver stays as it is
+        assert begun_after_command == [True] and not disabled
+    else:  # it waits until the disable has ended
+        assert begun_after_command == [False] and disabled
+
+
+@pytest.mark.asyncio
 async def test_fresh_create_fails_when_sysbox_cannot_align_the_volume_owner(
     docker_service,
     executor_info,
