@@ -18,6 +18,7 @@ op=$1; chain=$2; shift 2
 f="$STATE/$chain"
 [ "$op $chain" = "${FAIL_ON:-}" ] && exit 4
 [ "$op $*" = "${FAIL_RULE:-}" ] && exit 2
+[ "$op $chain $*" = "${FAIL_CALL:-}" ] && exit 4
 case "$op" in
   -L) [ -f "$f" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
   -N) [ -f "$f" ] && exit 1; : > "$f" ;;
@@ -98,6 +99,27 @@ def test_the_jump_of_an_earlier_release_goes_so_nothing_counts_twice(tmp_path):
     assert _rules(state, "DOCKER-USER") == [f"-j {rental_egress.CHAINS[0]}", "-j RETURN"]
 
 
+@pytest.mark.parametrize("fails", ["-A LIUM-EGRESS-FWD-A -j", "-D DOCKER-USER -j", "-C DOCKER-USER -j"])
+@pytest.mark.parametrize("earlier", [f"-j {COUNT_CHAIN}\n", ""])
+def test_the_counting_chain_keeps_exactly_one_jump_when_the_host_refuses_a_step(tmp_path, fails, earlier):
+    env, state, root = _host(tmp_path)
+    (state / "DOCKER-USER").write_text(f"{earlier}-j RETURN\n")
+    script = link_local_drop_script("br-0123456789ab", [A], root, counted=[A])
+
+    def jumps():
+        return [*_forward_chain(state), *_rules(state, "DOCKER-USER")].count(f"-j {COUNT_CHAIN}")
+
+    refused = {**env, "FAIL_CALL": f"{fails} {COUNT_CHAIN}"}
+    reported = []
+    for _ in range(3):  # both chains of the swap
+        reported += [line for line in _run(script, refused).splitlines() if line.startswith(COUNT_FAILED)]
+        assert jumps() == 1
+    assert reported or fails.startswith("-D")  # nothing to delete, nothing refused
+
+    assert COUNT_FAILED not in _run(script, env)  # the next apply without a refusal heals it
+    assert jumps() == 1 and _forward_chain(state)[-1] == f"-j {COUNT_CHAIN}"
+
+
 def test_a_docker_start_keeps_the_jump_and_the_counting_rules(tmp_path):
     env, state, root = _host(tmp_path)
     _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), env)
@@ -108,6 +130,25 @@ def test_a_docker_start_keeps_the_jump_and_the_counting_rules(tmp_path):
 
     assert _forward_chain(state)[-1] == f"-j {COUNT_CHAIN}"
     assert _rules(state) == list(rental_egress._count_rules(A))
+
+
+def test_after_a_reboot_the_counts_and_the_limit_stand_before_docker_starts_a_pod(tmp_path):
+    env, state, root = _host(tmp_path)
+    (tmp_path / "root/run/systemd/system").mkdir(parents=True)
+    systemctl = tmp_path / "bin/systemctl"
+    systemctl.write_text('#!/bin/sh\ncase "$1 $3" in "show NeedDaemonReload") echo no ;; show*) echo loaded ;; esac\n')
+    systemctl.chmod(0o755)
+    _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), env)
+
+    for chain in [*rental_egress.CHAINS, *rental_egress.FORWARD_CHAINS, COUNT_CHAIN, "DOCKER-USER"]:
+        (state / chain).unlink()
+    (state / "FORWARD").write_text("")
+    for _ in range(2):  # the reboot, then a restart of Docker alone
+        for script in (rental_egress.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT):  # the units' order
+            _run(f"sh {root}{script}", env)
+
+        assert _rules(state) == list(rental_egress._count_rules(A))
+        assert _forward_chain(state)[-1] == f"-j {COUNT_CHAIN}"
 
 
 def test_each_pod_bridge_counts_all_its_new_outbound_connections(tmp_path):

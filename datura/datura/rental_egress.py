@@ -395,30 +395,42 @@ def _count_rules(bridge: str) -> tuple[str, ...]:
     return (*ssh_count_rules(bridge), new_connection_count_rule(bridge), new_connection_limit_rule(bridge))
 
 
+def _add_count_rules(bridges: list[str]) -> str:
+    """Add the missing rules of ``bridges`` to ``COUNT_CHAIN``; a failure is reported on stdout only. A loop, since the
+    command holds this twice and the kernel takes 128 KiB."""
+    rules = " ".join(f'"{rule}"' for rule in _count_rules("$BR"))
+    # 1 is "no such rule": any other failed check adds nothing, since a second copy would count those bytes twice
+    return (
+        f"for BR in {' '.join(bridges)}; do for R in {rules}; do $IPT -C {COUNT_CHAIN} $R 2>/dev/null; RC=$?; "
+        f"[ $RC -eq 0 ] || {{ [ $RC -eq 1 ] && $IPT -A {COUNT_CHAIN} $R; }} || "
+        f'echo "{COUNT_FAILED}: $R"; done; done'
+    )
+
+
 def ssh_count_step(bridges: list[str]) -> str:
     """Reconcile ``COUNT_CHAIN`` to exactly the rules of ``bridges``: add the missing ones, delete those of bridges that
-    left, never flush (a flush zeroes the counters liumd reads). Its jump stands in FORWARD's chain (``_drop_steps``);
-    the one earlier releases put in DOCKER-USER goes, or each packet would count twice. A failure, also to add the
-    limit, is reported on stdout and never fails the apply."""
-    # 1 is "no such rule": any other failed check adds nothing, since a second copy would count those bytes twice
-    def ensure(rule: str) -> str:
-        return (
-            f"$IPT -C {COUNT_CHAIN} {rule} 2>/dev/null; RC=$?; [ $RC -eq 0 ] || {{ [ $RC -eq 1 ] && "
-            f'$IPT -A {COUNT_CHAIN} {rule}; }} || echo "{COUNT_FAILED}: {rule}"'
-        )
-
+    left, never flush (a flush zeroes the counters liumd reads). Its jump is ``_drop_steps``'s. A failure, also to add
+    the limit, is reported on stdout and never fails the apply."""
     # the whole rule: a limit with other numbers must go
     keep = "".join(f"' {r} ') continue ;; " for b in bridges for r in _count_rules(b))
     return "; ".join(
         [
-            f"while $IPT -D DOCKER-USER -j {COUNT_CHAIN} 2>/dev/null; do :; done",
             f"if L=$($IPT -S {COUNT_CHAIN} 2>/dev/null); then printf '%s\\n' \"$L\" | while read -r OP C RULE; do "
             f'[ "$OP" = -A ] || continue; case " $RULE " in {keep}esac; '
             f'$IPT -D {COUNT_CHAIN} $RULE || echo "{COUNT_FAILED}: $RULE"; done; '
             f'else echo "{COUNT_FAILED}: chain not listed"; fi',
-            *(ensure(r) for b in bridges for r in _count_rules(b)),
+            _add_count_rules(bridges),
         ]
     )
+
+
+# The jump in DOCKER-USER (an earlier release's, or ours where FORWARD's chain refused it) goes only once the one in
+# FORWARD's chain stands, and where it cannot be deleted that one goes again: each packet passes the counting chain once
+_ONE_COUNT_JUMP = (
+    f'[ -z "$HOOKED" ] || {{ while $IPT -D DOCKER-USER -j {COUNT_CHAIN} 2>/dev/null; do :; done; '
+    f"$IPT -C DOCKER-USER -j {COUNT_CHAIN} >/dev/null 2>&1; RC=$?; [ $RC -eq 1 ] || {{ "
+    f"echo '{COUNT_FAILED}: earlier jump not removed'; [ $RC -ne 0 ] || $IPT -D $FNEW -j {COUNT_CHAIN}; }}; }}"
+)
 
 
 def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
@@ -469,12 +481,15 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
     # in the boot copies too: they rebuild this chain at every Docker start, while the counting chain and its rules stay
     steps.append((
         "count-jump",
-        f"$IPT -N {COUNT_CHAIN} 2>/dev/null; $IPT -A $FNEW -j {COUNT_CHAIN} || echo '{COUNT_FAILED}: no jump'",
+        f"$IPT -N {COUNT_CHAIN} 2>/dev/null; HOOKED=1; $IPT -A $FNEW -j {COUNT_CHAIN} || "
+        + f"{{ HOOKED=; echo '{COUNT_FAILED}: no jump'; $IPT -C DOCKER-USER -j {COUNT_CHAIN} >/dev/null 2>&1 || "
+        + f"$IPT -I DOCKER-USER -j {COUNT_CHAIN}; }}",
     ))
     if forward_only:
         return steps + [
             ("forward-jump", _FORWARD_JUMP),
             ("unhook-old", "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done"),
+            ("one-count-jump", _ONE_COUNT_JUMP),
             ("flush-old", "$IPT -F $FOLD || fail"),
         ]
     return steps + [
@@ -485,6 +500,7 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
             "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done; "
             "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done",
         ),
+        ("one-count-jump", _ONE_COUNT_JUMP),
         ("flush-old", "$IPT -F $OLD || fail; $IPT -F $FOLD || fail"),
         ("old-releases", _DETACH_OLD_JUMPS),
     ]
@@ -519,14 +535,17 @@ def link_local_drop_script(
 
     # the FORWARD copy rebuilds FORWARD's pair only: a release that knows only CHAINS may rewrite the first copy with
     # newer bridges since, which this copy must never replace with its own older set
-    boots = (boot(lines), boot(_steps(_drop_steps(bridge, legacy_bridges, forward_only=True))))
+    # the first copy also adds the counts and the limit, and deletes none: a container Docker starts at boot has them
+    boots = (
+        boot([*lines, *([_add_count_rules(counted)] if counted else [])]),
+        boot(_steps(_drop_steps(bridge, legacy_bridges, forward_only=True))),
+    )
     mark = shlex.quote(host_root + BOOT_LATE)
     return "; ".join(
         [
             *lines,
             f"step boot-late; if [ -f {mark} ]; then echo '{BOOT_LATE_LINE}'; rm -f {mark}; fi",
             f"step boot-restore; {_boot_restore(boots, host_root)}",
-            # after the boot copy, and not in it: after a reboot the next apply adds the counters and the limit
             *([f"step ssh-count; {ssh_count_step(counted)}"] if counted is not None else []),
             "exit 0",
         ]
