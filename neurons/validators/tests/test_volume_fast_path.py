@@ -658,6 +658,8 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(svc, monk
             await created.wait()
 
     svc.create_local_volume.side_effect = create_volume
+    # the first pod may hold its turn through an image copy, longer than the node lock's budget
+    monkeypatch.setattr(docker_service_module, "EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT", 0.1)
     first_create = asyncio.create_task(_run_create_container(svc, first))
     await asyncio.wait_for(creating.wait(), 10)
     sibling_create = asyncio.create_task(_run_create_container(svc, sibling))

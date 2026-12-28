@@ -192,6 +192,7 @@ from services.host_pid_max import (
 from services.image_flatten import (
     FLATTEN_NO_DISK_RENTER_SENTENCE,
     FLATTEN_SIZING_SLACK_BYTES,
+    FLATTEN_TIMEOUT_SECONDS,
     FlattenLockTimedOut,
     FlattenMeasureFailed,
     ImageDiskFacts,
@@ -13995,7 +13996,9 @@ class DockerService:
                     await self._unless_cancelled_by_delete(
                         ssh_client, payload, default_extra,
                         asyncio.wait_for(
-                            volume_sizing_turn.enter_async_context(lock), EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT
+                            volume_sizing_turn.enter_async_context(lock),
+                            # the holder may first wait out an image copy (wait_for_node_flatten)
+                            EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT + FLATTEN_TIMEOUT_SECONDS + 420,
                         ),
                         settle_early_probes=settle_early_probes,
                     )
