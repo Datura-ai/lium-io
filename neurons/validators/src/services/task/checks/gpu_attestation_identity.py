@@ -10,6 +10,7 @@ import re
 import secrets
 import shlex
 import time
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 
@@ -392,6 +393,20 @@ def _reanchor_refused(
         # card (a UUID string alone proves nothing, so a first anchor listing a pinned UUID coexists)
         or (_claims_cards(ctx, verified) and "identity_moved" in findings)
     )
+
+
+def _with_board_part_numbers(ctx: Context, hw_by_uuid: dict[str, dict]) -> dict:
+    """The state update that sends each GPU's board part number with the GPU details."""
+    gpu = (ctx.state.specs or {}).get("gpu")
+    if not isinstance(gpu, dict) or not isinstance(gpu.get("details"), list):
+        return {}
+    details = [
+        {**detail, "board_part_number": hw_by_uuid[detail["uuid"]]["board_part"]}
+        if isinstance(detail, dict) and str(detail.get("uuid")) in hw_by_uuid
+        else detail
+        for detail in gpu["details"]
+    ]
+    return {"state": replace(ctx.state, specs={**ctx.state.specs, "gpu": {**gpu, "details": details}})}
 
 
 class GpuAttestationIdentityCheck:
@@ -777,6 +792,7 @@ class GpuAttestationIdentityCheck:
                 **({"gpu_identity_pins": pins} if self.record and pins else {}),
                 **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
             }
+        board_parts = _with_board_part_numbers(ctx, hw_by_uuid)
         if findings:
             if cc_vbios_fails and not enforce:  # identity is shadow-only here: lead with the enforced VBIOS finding
                 template = Msg.CC_VBIOS_BELOW_MINIMUM
@@ -799,6 +815,7 @@ class GpuAttestationIdentityCheck:
                 **cc_updates,
                 **(cleared if passed else {}),
                 **shadow_refused,
+                **board_parts,
             }
             return CheckResult(passed=passed, event=event, fatal=not has_live_rental(ctx), updates=updates)
         if cc_vbios_fails:
@@ -810,5 +827,5 @@ class GpuAttestationIdentityCheck:
         return CheckResult(
             passed=True,
             event=render_message(template, ctx=ctx, check_id=self.check_id, what=what),
-            updates={**cleared, **shadow_refused},
+            updates={**cleared, **shadow_refused, **board_parts},
         )

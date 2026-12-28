@@ -554,6 +554,30 @@ async def test_every_uuid_new_in_the_same_slots_is_a_swap(context_factory):
     assert "same cards" not in result.event.event
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_name", ["H100", "H200"], ids=["passes", "passes with a shadow finding"])
+async def test_the_board_part_number_goes_out_with_the_gpu_details(context_factory, second_name):
+    ca = FakeCa()
+    names = {"GPU-a": "H100", "GPU-b": second_name}
+    details = [{"uuid": uuid, "name": name, "capacity": 81559} for uuid, name in names.items()]
+    ctx = _ctx(
+        context_factory,
+        ca,
+        lambda n: [_hw("GPU-a"), {**_hw("GPU-b"), "board_part": None}],
+        gpus=("GPU-a", "GPU-b"),
+        details=details,
+        specs={"os": "Ubuntu", "gpu": {"count": 2, "details": details}},
+        redis=_service(),
+    )
+
+    result = await _run(ctx, ca, enforce=False)
+
+    assert result.passed is True
+    assert bool(result.event.what_we_saw["findings"]) is (second_name == "H200")
+    sent = [{**details[0], "board_part_number": "900-21010"}, {**details[1], "board_part_number": None}]
+    assert result.updates["state"].specs == {"os": "Ubuntu", "gpu": {"count": 2, "details": sent}}
+
+
 A_SLOTS = ("00000000:17:00.0", "00000000:65:00.0")
 
 
