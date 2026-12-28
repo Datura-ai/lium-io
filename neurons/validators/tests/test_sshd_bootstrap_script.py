@@ -196,6 +196,7 @@ class BootstrapHarness:
             "LIUM_SSH_DIR": str(self.ssh_dir),
             "LIUM_SSHD_CONFIG": str(self.sshd_config),
             "LIUM_SSHD_BIN": str(self.sshd_bin),
+            "LIUM_PROC_DIR": str(self.state),
             "LIUM_PROC_TCP_FILES": str(self.proc_tcp),
             "LIUM_SSHD_VERIFY_SECS": str(verify_secs),
             "LIUM_SSH_LOCK_TIMEOUT_SECS": "1",
@@ -290,8 +291,10 @@ def test_an_image_sshd_whose_config_is_gone_starts_with_a_key_only_one(harness):
 def test_no_config_is_written_while_the_image_still_installs_its_sshd(harness):
     harness.sshd_config.unlink()
     harness.install_sshd_bin(SSHD_NEVER_SERVES)
-    pgrep = PGREP_SHIM.replace("#!/bin/sh\n", '#!/bin/sh\ncase "$*" in *dpkg*) exit 0 ;; esac\n', 1)
-    harness._write_executable(harness.shims / "pgrep", pgrep)
+    # A slim image can have dpkg unpacking openssh-server without pgrep installed.
+    harness._write_executable(harness.shims / "pgrep", "#!/bin/sh\nexit 127\n")
+    (harness.state / "1").mkdir()
+    (harness.state / "1" / "comm").write_text("dpkg\n")
 
     harness.run("--grace", "0")
 

@@ -469,7 +469,7 @@ prepare_sshd_runtime() {
     ssh-keygen -A
     # sshd does not start without its config: in a pod that lost the file no reboot would bring SSH back. Not while
     # the image installs openssh-server: that writes the config last and would keep ours.
-    if [ ! -f "$SSHD_CONFIG" ] && ! pgrep -x 'apt|apt-get|dpkg' >/dev/null 2>&1; then
+    if [ ! -f "$SSHD_CONFIG" ] && ! grep -qsxE 'apt|apt-get|dpkg' "${LIUM_PROC_DIR:-/proc}"/[0-9]*/comm; then
         printf 'Subsystem sftp internal-sftp\n' > "$SSHD_CONFIG" || true
         # UsePAM is off unless set, and without it pam_env gives SSH sessions none of the renter's /etc/environment
         [ ! -f "${LIUM_PAM_SSHD:-/etc/pam.d/sshd}" ] || printf 'UsePAM yes\n' >> "$SSHD_CONFIG" || true
