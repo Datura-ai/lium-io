@@ -34,7 +34,7 @@ from services.pod_ssh_probe import (
     pod_ssh_only_results,
     probe_rented_pods,
 )
-from services.task.checks import rented_pod_ssh
+from services.task.checks import rented_machine, rented_pod_ssh
 from services.task.checks.rented_pod_ssh import ConnectOutcome, tcp_connect_fault
 from services.task.checks.ssh_identification import is_ssh2_identification
 from services.task.models import JobResult
@@ -204,7 +204,7 @@ def _probe_with(outcomes: dict[tuple[str, int], ConnectOutcome]):
 
 
 @pytest.mark.asyncio
-async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_whatever_its_status():
+async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_once_whatever_its_status(context_factory):
     rented = _rented(
         {
             "E1": [_pod("p1"), _pod("p2", ssh_port=40101, status="REBOOT_FAILED"), _pod("p3", ssh_port=None)],
@@ -216,12 +216,18 @@ async def test_every_pod_with_a_port_on_non_manual_nodes_is_probed_whatever_its_
     fake, calls = _probe_with(
         {("198.51.100.2", 40200): ConnectOutcome(PodSshResult.REFUSED, errno.ECONNREFUSED)}
     )
+    ctx = context_factory(ssh=AsyncMock())
+    ctx.executor.address = rented.executors["E1"].executor_ip_address
+    healthy = rented.executors["E1"].pods[0]
+    pod_ssh_probe.cycle_ssh_probes.set({})
     with fake, patch.object(pod_ssh_probe, "datetime") as clock:
         clock.now.return_value = OBSERVED_AT
         observations = await probe_rented_pods(
             rented, timeout=1, concurrency=4, job_batch_id=JOB_BATCH_ID
         )
+        await rented_machine._reopen_closed_ssh(ctx, healthy, healthy.container_name)
 
+    ctx.ssh.run.assert_not_awaited()
     assert sorted(calls) == [("198.51.100.1", 40100), ("198.51.100.1", 40101), ("198.51.100.2", 40200)]
     assert observations == {
         "e1": [

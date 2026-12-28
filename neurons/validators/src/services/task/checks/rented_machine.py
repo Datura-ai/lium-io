@@ -19,6 +19,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, Rente
 from protocol.vc_protocol.validator_requests import (
     ContainerState,
     PodContainerState,
+    PodSshResult,
     ResetVerifiedJobReason,
 )
 
@@ -30,6 +31,7 @@ from ...const import (
     POD_CONTAINER_NAME_GRACE_MINUTES,
 )
 from core.config import settings
+from services import pod_ssh_probe
 from services.gpu_reset import renter_gpu_reset_in_progress
 from services.rental_docker_sdk import _authorized_keys_lock
 from services.redis_service import (
@@ -51,7 +53,6 @@ from .port_connectivity import PortConnectivityCheck
 from .provider_maintenance import maintenance_failure, maintenance_window_at_cycle_start
 from .rental_owner import rental_of_this_node
 from .rental_verification import _deleting_pod_states
-from .rented_pod_ssh import PodSshResult, tcp_connect_fault
 from .task_time import task_seconds_left
 from .port_count import (
     port_count_below_listing_floor,
@@ -1521,12 +1522,12 @@ _REOPEN_SSH_SCRIPT = (
 async def _reopen_closed_ssh(ctx: Context, pod: RentedPod, container: str) -> None:
     """Run the pod's own SSH bootstrap again when its container runs but its SSH port does not answer. Best effort, detached:
     the script adopts a running sshd and locks against a second run."""
-    if not pod.ssh_port or pod.status != "RUNNING":
+    if not pod.ssh_port or pod.status != "RUNNING" or task_seconds_left(ctx) <= POD_READ_RESERVE_SECONDS:
         return
     with contextlib.suppress(asyncssh.Error, OSError):  # no time left or a dead session: judged later
         async with asyncio.timeout(max(0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
-            probe = await tcp_connect_fault(
-                ctx.executor.address, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
+            probe, _ = await pod_ssh_probe.probe_pod(
+                pod.pod_id, ctx.executor.address, pod.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
             )
             # docker-proxy, where it answers the port, accepts with nothing listening in the pod: that is no_banner
             if probe.errno != errno.ECONNREFUSED and probe.result != PodSshResult.NO_BANNER:

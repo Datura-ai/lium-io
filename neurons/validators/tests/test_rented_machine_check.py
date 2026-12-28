@@ -1649,7 +1649,7 @@ async def test_a_running_pod_whose_ssh_port_is_closed_gets_its_bootstrap_again(
         await asyncio.sleep(0)
         return SimpleNamespace(errno=connect_errno, result=result)
 
-    monkeypatch.setattr(rented_machine_module, "tcp_connect_fault", connect)
+    monkeypatch.setattr(rented_machine_module.pod_ssh_probe, "tcp_connect_fault", connect)
     ssh = AsyncMock()
     ctx = SimpleNamespace(
         executor=SimpleNamespace(address="203.0.113.1"),

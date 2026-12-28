@@ -63,7 +63,7 @@ from services.redis_service import (
     RedisService,
 )
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.pod_ssh_probe import probe_rented_pods
+from services.pod_ssh_probe import cycle_ssh_probes, probe_rented_pods
 from services.rented_pod_watch import RentedPodWatch
 from services.task.availability import RunningOutageTally
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
@@ -434,8 +434,12 @@ class Validator:
         job_block = start.inputs.job_block
         rollout_window = start.inputs.rollout_window
         # every listed rented pod's SSH (any status), probed once while the miners work
-        pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(start.rented_executors, job_batch_id))
-        jobs = self.miner_wave.launch_jobs(start)
+        token = cycle_ssh_probes.set({})
+        try:
+            pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(start.rented_executors, job_batch_id))
+            jobs = self.miner_wave.launch_jobs(start)
+        finally:
+            cycle_ssh_probes.reset(token)
 
         try:
             wave = await self.miner_wave.collect_results(jobs, job_batch_id)
