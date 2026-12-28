@@ -32,6 +32,7 @@ from services.rental_docker_sdk import (
     ContainerNameTakenOnRetry,
     created_container_id,
     RentalDockerSdkClientFactory,
+    UncoveredImageVolumes,
     VolumeMount,
     build_authorized_keys_exec_spec,
     build_environment_exec_spec,
@@ -740,6 +741,37 @@ async def test_run_container_maps_spec_to_docker_sdk_api():
     assert api_client.host_config_kwargs["storage_opt"] == {"size": "20g"}
     assert api_client.host_config_kwargs["pids_limit"] == 8192
     assert api_client.started == ["container-id"]  # by ID, never a same-name successor
+
+
+@pytest.mark.asyncio
+async def test_a_capped_pod_never_starts_with_an_image_volume_outside_its_own_volumes():
+    api_client = FakeApiClient()
+    api_client.container_states = [
+        {
+            "Mounts": [
+                {"Type": "volume", "Name": "ws", "Destination": "/root"},
+                {"Type": "volume", "Name": "0" * 64, "Destination": "/data"},
+                {"Type": "bind", "Source": "/run/x", "Destination": "/run/x"},
+            ]
+        }
+    ]
+    client = RentalDockerSdkClient(api_client)
+    workspace = VolumeMount(source="ws", target="/root/")
+
+    with pytest.raises(UncoveredImageVolumes) as refused:
+        await client.run_container(ContainerRunSpec(image="img", name="pod_a", volumes=(workspace,), storage_limit_gb=20))
+    assert refused.value.targets == ["/data"]
+    assert created_container_id(refused.value) == "container-id"
+    assert api_client.started == []
+
+    folder = VolumeMount(source="ws", target="/data", subpath=".lium-image-volumes/%2Fdata")
+    await client.run_container(ContainerRunSpec(image="img", name="pod_a", volumes=(workspace, folder), storage_limit_gb=20))
+    assert api_client.started == ["container-id"]
+    assert api_client.created_container["volumes"] == ["/root/"]
+    assert api_client.host_config_kwargs["binds"] == ["ws:/root/:rw"]
+    (mount,) = api_client.host_config_kwargs["mounts"]
+    assert (mount["Type"], mount["Source"], mount["Target"]) == ("volume", "ws", "/data")
+    assert mount["VolumeOptions"] == {"Subpath": ".lium-image-volumes/%2Fdata"}
 
 
 # --- DAH-3199: a rental joins the ICC-off bridge, never docker0 ---

@@ -11,6 +11,7 @@ from services.rental_docker_sdk import (
     ContainerRunSpec,
     RentalDockerContainerRestartingError,
     RentalDockerSdkClient,
+    UncoveredImageVolumes,
     is_docker_not_found_error,
 )
 
@@ -42,6 +43,8 @@ def _failure_level_and_reason(operation: str, exc: Exception) -> _FailureLog:
         return _FailureLog(logging.WARNING, "workload_container_restarting")
     if isinstance(exc, ContainerCreateRefused):
         return _FailureLog(logging.INFO, "create_refused")
+    if isinstance(exc, UncoveredImageVolumes):  # the create runs again with those paths in the pod's workspace
+        return _FailureLog(logging.INFO, "image_volumes")
     return _FailureLog(logging.ERROR, None)
 
 
