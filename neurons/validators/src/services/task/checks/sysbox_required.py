@@ -22,6 +22,7 @@ from ..pipeline import CheckResult, Context
 from .port_connectivity import SYSBOX_TEST_TIMED_OUT, scrape_measured_sysbox_down
 from .rental_owner import rental_of_this_node
 from .sysbox_layer_reset import host_may_be_rented
+from .task_time import task_seconds_left
 
 # DAH-3634: probe causes that get their own reason code instead of SYSBOX_REQUIRED_MISSING, keyed
 # by `ContextState.dind_probe_error.code`, written by dind_probe.diagnose_docker_run_error.
@@ -37,6 +38,7 @@ SYSBOX_DOWN_REMEDIATION = (
     "installer again."
 )
 SYSBOX_DOWN_IMPACT = "Score set to 0; an idle node is off the listing until a check passes"
+START_SYSBOX_SECONDS = 30
 START_SYSBOX_COMMAND = f"{HOST_SYSTEMCTL} start --no-block sysbox-mgr sysbox-fs sysbox"
 
 logger = logging.getLogger(__name__)
@@ -74,7 +76,9 @@ class SysboxRequiredCheck:
             # DAH-8839: the node's own test naming a dead sysbox daemon is no miss: no pod can start there, so the
             # node leaves the listing now, not after the cycle's report. The reset spares a rental placed since.
             down = scrape_measured_sysbox_down(ctx.state.specs)
-            if down and self.write and not host_may_be_rented(ctx):
+            # started only with time to spare: a check cut off here would lose the verdict and its reset
+            has_time = task_seconds_left(ctx) > 2 * START_SYSBOX_SECONDS
+            if down and self.write and has_time and not host_may_be_rented(ctx):
                 await self._start_sysbox(ctx)
             return CheckResult(
                 passed=False,
@@ -127,7 +131,7 @@ class SysboxRequiredCheck:
     async def _start_sysbox(ctx: Context) -> None:
         """`start`, not `restart`: it leaves a daemon that still runs alone. The next cycle's scrape shows the result."""
         try:
-            res = await ctx.ssh.run(START_SYSBOX_COMMAND, timeout=30, check=False)
+            res = await ctx.ssh.run(START_SYSBOX_COMMAND, timeout=START_SYSBOX_SECONDS, check=False)
             outcome = f"exit {res.exit_status} {res.stderr or ''}".strip()[:200]
         except Exception as exc:  # noqa: BLE001
             outcome = repr(exc)[:200]

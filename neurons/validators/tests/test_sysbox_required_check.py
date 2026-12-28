@@ -179,7 +179,7 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("probe_error", [None, DindLogCause("DIND_SSHD_NOT_READY", DIND_SSHD_NOT_READY_MESSAGE)])
-@pytest.mark.parametrize("rental_list", ["idle", "rented", "unread", "idle, dry run"])
+@pytest.mark.parametrize("rental_list", ["idle", "rented", "unread", "idle, dry run", "idle, no time left"])
 async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_started(
     context_factory, mock_ssh_client, rental_list, probe_error
 ):
@@ -198,7 +198,10 @@ async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_st
     )
 
     check = SysboxRequiredCheck(write=rental_list != "idle, dry run")
-    result = await check.run(context_factory(state=state, ssh=mock_ssh_client))
+    ctx = context_factory(state=state, ssh=mock_ssh_client)
+    if rental_list == "idle, no time left":  # the verdict and its reset come first
+        ctx.deadline_monotonic = time.monotonic() + 45
+    result = await check.run(ctx)
 
     # only a node this cycle's list shows idle is touched, and a daemon that still runs is never restarted
     commands = [call.args[0] for call in mock_ssh_client.run.await_args_list]
