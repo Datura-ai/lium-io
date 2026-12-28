@@ -2561,6 +2561,17 @@ class ContainerOutboundMessages:
     )
 
 
+class GpuProofMessages:
+    # log only; the figures are the GPU_PROOF_SHADOW log line
+    LOGGED = MessageTemplate(
+        event="GPU work proof logged (not enforced)",
+        reason="GPU_PROOF_LOGGED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
 class IdleDiskWriteMessages:
     # DAH-5320: shadow only; the reading itself is the IDLE_DISK_WRITE log line
     LOGGED = MessageTemplate(
