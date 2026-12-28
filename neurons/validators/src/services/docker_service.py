@@ -3858,8 +3858,8 @@ async def require_rental_egress_rules(
             raise RentalEgressGuardRefused(f"rental egress rules not read: {exc!r}") from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
-    # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; the first confirmed miss
-    # refuses, with no second write and read here (the pre-start guard is the one place that writes and reads back)
+    # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; a confirmed miss
+    # refuses, with no second write and read in here: the create runs this once more itself
     if error is None and found is not None and (
         found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
     ):
@@ -13584,8 +13584,10 @@ class DockerService:
                 try:
                     try:
                         executor_apply = await rental_egress_check
-                    except RentalEgressGuardRefused:
-                        # unread before the Docker SDK had connected (a dockerd still coming back): once more, now it has
+                    except _GUARD_REFUSALS:
+                        # it ran beside the Docker connect and the memory guard: a dockerd still coming back is unread,
+                        # and the guard's set-property can leave docker.service to be reloaded, which reads as a miss.
+                        # Both are done now, so the rules are written and read once more; a second refusal stands
                         executor_apply = await check_rental_egress()
                 except _RentalEgressRulesMissing as missing:
                     # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read

@@ -3371,24 +3371,35 @@ async def test_the_rental_egress_read_runs_beside_the_ssh_connect(svc, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "early, reads",
+    "answers, held",
     [
-        (docker_service.RentalEgressGuardRefused("rental egress rules not read"), 2),
-        (docker_service._RentalEgressRulesMissing("isolation not in place"), 1),
+        ([docker_service.RentalEgressGuardRefused("rental egress rules not read"), None], False),
+        ([docker_service._RentalEgressRulesMissing("drop-in not loaded"), None], False),
+        ([docker_service._RentalEgressRulesMissing("drop-in not loaded")] * 2, True),
     ],
-    ids=["unread", "missing"],
+    ids=["unread-then-clean", "missing-then-clean", "missing-twice"],
 )
-async def test_only_an_unread_early_egress_check_is_read_again_after_the_docker_connect(svc, monkeypatch, early, reads):
-    # the check starts beside the connect, so it can ask a dockerd that is only just coming back
+async def test_a_refused_early_egress_check_is_run_once_more_and_only_a_second_miss_holds(
+    svc, monkeypatch, answers, held
+):
+    # the check starts beside the connect and the memory guard: it can ask a dockerd that is only just coming back, or
+    # read docker.service while the guard's set-property has left it to be reloaded
+    from services.task.checks import rental_egress_guard
+
     ssh = _ssh_recording()
     _patch_happy(svc, monkeypatch, ssh)
-    check = AsyncMock(side_effect=[early, None])
+    check = AsyncMock(side_effect=answers)
+    hold = AsyncMock()
     monkeypatch.setattr(docker_service, "require_rental_egress_rules", check)
+    monkeypatch.setattr(rental_egress_guard, "hold_create_miss", hold)
 
     result = await _run(svc, _payload())
 
-    assert check.await_count == reads
-    assert isinstance(result, FailedContainerRequest) == (reads == 1)
+    assert check.await_count == 2
+    assert hold.await_count == int(held)
+    assert isinstance(result, FailedContainerRequest) == held
+    if held:
+        assert result.failure_step == "rental_egress"
 
 
 @pytest.mark.asyncio
