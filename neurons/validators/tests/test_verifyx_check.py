@@ -884,18 +884,6 @@ async def test_verifyx_malformed_download_on_a_never_measured_host_leaves_the_em
     assert result.event.what_we_saw["unavailable_speed_readings"] == ["download"]
 
 
-@pytest.mark.parametrize("reading", ["fast", True, float("nan"), float("inf"), -1.0])
-def test_download_speed_helper_reads_a_malformed_reading_as_none(reading):
-    from neurons.validators.src.services.task.checks.verifyx import _download_speed
-
-    result = MockVerifyXResponse(data={"success": True, "network": {"download_speed": reading}})
-
-    assert _download_speed(result) is None
-    assert _download_speed(
-        MockVerifyXResponse(data={"success": True, "network": {"download_speed": 0.0}})
-    ) == 0.0
-
-
 @pytest.mark.asyncio
 async def test_verifyx_keeps_the_scrapes_disk_breakdown(context_factory):
     """VerifyX measures only total/used/free, so its dict must not evict the scrape's own

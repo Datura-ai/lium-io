@@ -60,11 +60,6 @@ class CheckRunner:
         check_id = check.check_id
         # one snapshot per node and check; a skip keeps it untouched until its window expires
         key = f"{node_key(ctx.miner_hotkey, ctx.executor.uuid)}:{check_id}"
-        if ctx.config.first_pass:
-            # live with right-sized probes, so nothing is saved; what an earlier cycle saved must not outlive
-            # a pass that may have found the node worse, so the next cycle measures it again
-            self.store.drop(key)
-            return await check.run(ctx)
         previous = self.store.last_snapshot(key)
         now = time.time()
         invalidated = self._invalidation_reason(check, ctx, previous) if previous else None
