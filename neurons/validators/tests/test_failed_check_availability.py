@@ -138,10 +138,10 @@ def test_the_next_pass_clears_it() -> None:
     assert _errors_the_service_sends(True, [_event("score", "OK", "info")]) == []
 
 
-def _result(errors):
+def _result(errors, executor_id="node"):
     return JobResult(
         executor_info=ExecutorSSHInfo(
-            uuid="node",
+            uuid=executor_id,
             address="10.0.0.5",
             port=8080,
             ssh_username="root",
@@ -427,11 +427,11 @@ def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() 
     failed = _errors_the_service_sends(False, [unreachable])
     reached = _result(None)
     reached.reached_the_node = True
-    results = [_result(list(failed)) for _ in range(4)] + [reached]
+    results = [_result(list(failed), f"node-{number}") for number in range(4)] + [reached]
 
     # the early tally leaves the kept result out: four readings are too few to trust, so nothing is published early
     tally = RunningOutageTally(results[0].job_batch_id)
-    assert tally.add([r.model_copy() for r in results]) == [] and tally.checked_count == 4
+    assert tally.add([r.model_copy() for r in results], "miner-hotkey") == [] and tally.checked_count == 4
 
     assert silence_availability_errors_on_our_own_outage(results) == 5
     assert all(r.availability_errors is None for r in results)
