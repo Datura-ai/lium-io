@@ -65,9 +65,9 @@ class FakeNode:
     def answer(self, payload=b"", **fields):
         self.out.feed_data(json.dumps({"ok": True, **fields, "size": len(payload)}).encode() + b"\n" + payload)
 
-    def commit(self, data: bytes):
+    def commit(self, data: bytes, card_ms: float = 1.0):
         self.list = data
-        self.answer(root=hashlib.sha256(data).hexdigest(), card_ms=1.0)
+        self.answer(root=hashlib.sha256(data).hexdigest(), card_ms=card_ms)
 
     def write(self, line: bytes):
         request = json.loads(line)
@@ -84,7 +84,7 @@ class FakeNode:
     def work(self, seed, n, k, rounds):
         assert rounds <= module.MAX_ROUNDS
         self.c = [[cell(seed, r, c) + (self.cheat == "wrong cells") for c in range(n)] for r in range(n)]
-        self.commit(b"".join(hashlib.sha256(self.row(r)).digest() for r in range(n)))
+        self.commit(b"".join(hashlib.sha256(self.row(r)).digest() for r in range(n)), card_ms=10.0 * rounds)
 
     def row(self, r: int) -> bytes:
         return struct.pack(f"<{N}f", *self.c[r])
@@ -104,6 +104,7 @@ class FakeNode:
 
     def read(self, nonce, passes):
         self.passes, digests = [], []
+        nonce ^= self.cheat == "reads from a nonce of its own"
         for _ in range(passes):
             sums = [block_sum(self.seed, nonce, b) + (self.cheat == "wrong memory") for b in range(BLOCK_COUNT)]
             self.passes.append(struct.pack(f"<{BLOCK_COUNT}Q", *(s % 2**64 for s in sums)))
@@ -157,6 +158,8 @@ async def test_an_honest_node_opens_everything():
     assert logged["cards_ok"] == logged["gpu_count"] == 2
     card = logged["cards"][0]
     assert card["outcome"] == "ok" and card["fp16_tflops"] > 0 and card["read_gb_per_s"] > 0
+    # 10 ms a round on the card: the judged run is sized to three seconds
+    assert card["rounds"] == 300
     # the pick goes out only after the root of the work it is about
     assert nodes[0].ops == ["hello", "hello", "work", "work", "work", "rows", "fill", "read", "sums"]
     assert all(node.closed for node in nodes) and stamped.await_count == 1
@@ -172,6 +175,7 @@ async def test_an_honest_node_opens_everything():
         ("changes a digest of a read after the root", "wrong_sums"),
         ("wrong memory", "wrong_blocks"),
         ("same read for every pass", "wrong_blocks"),
+        ("reads from a nonce of its own", "wrong_blocks"),
         ("silent rows", "rows: late"),
         ("silent sums", "sums: late"),
         ("absurd blocks", "fill: wrong block count"),

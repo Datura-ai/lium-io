@@ -209,7 +209,8 @@ class _Session:
             return answer, await self.process.stdout.readexactly(size), seconds
 
         try:
-            return await asyncio.wait_for(exchange(), timeout)
+            async with asyncio.timeout(timeout):
+                return await exchange()
         except TimeoutError:
             raise _NodeError(f"{op}: late") from None
         except (asyncio.IncompleteReadError, asyncssh.Error, OSError) as exc:
@@ -247,10 +248,11 @@ async def _exchange(node: _Session, proof: CardProof, scan: bool) -> None:
         proof.work_root, proof.work_card_ms = str(answer.get("root")), _number(answer.get("card_ms"))
         return seconds
 
-    # Two short runs only size the judged one. A node that stretches them gets less work or more, and its figure,
-    # work over the whole time of the judged run, falls either way.
-    first = await work(1)
-    per_round = max((await work(FIRST_ROUNDS) - first) / (FIRST_ROUNDS - 1), TARGET_SECONDS / MAX_ROUNDS)
+    # The first run warms the card up, the second sizes the judged one by the card's own time. A node that reports a
+    # false time gets less work or more, and its figure, work over the whole time of the judged run, falls either way.
+    await work(1)
+    await work(FIRST_ROUNDS)
+    per_round = max((proof.work_card_ms or 0) / 1000 / FIRST_ROUNDS, TARGET_SECONDS / MAX_ROUNDS)
     proof.work_seconds = await work(max(FIRST_ROUNDS, int(TARGET_SECONDS / per_round)))
     rows = _rng.sample(range(N), ROWS)
     _, payload, _ = await node.ask("rows", rows=rows, size=32 * N + ROWS * 4 * N, timeout=settings.GPU_PROOF_OPEN_SECONDS)
@@ -267,8 +269,9 @@ async def _exchange(node: _Session, proof: CardProof, scan: bool) -> None:
         raise _NodeError("fill: wrong block count")
     answer, _, proof.read_seconds = await node.ask("read", nonce=proof.nonce, passes=READ_PASSES)
     proof.read_root, proof.read_card_ms = str(answer.get("root")), _number(answer.get("card_ms"))
-    picks, listed = _rng.sample(range(READ_PASSES), PASSES_CHECKED), 32 * READ_PASSES
-    _, payload, _ = await node.ask("sums", picks=picks, size=listed + PASSES_CHECKED * 8 * blocks, timeout=settings.GPU_PROOF_OPEN_SECONDS)
+    # read 0 always: it is the one that starts from the validator's nonce
+    picks, listed = [0, *_rng.sample(range(1, READ_PASSES), PASSES_CHECKED)], 32 * READ_PASSES
+    _, payload, _ = await node.ask("sums", picks=picks, size=listed + len(picks) * 8 * blocks, timeout=settings.GPU_PROOF_OPEN_SECONDS)
     proof.passes, proof.read_list, proof.sums, proof.blocks = picks, payload[:listed], payload[listed:], blocks
 
 
