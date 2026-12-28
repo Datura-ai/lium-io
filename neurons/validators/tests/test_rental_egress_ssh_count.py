@@ -58,7 +58,12 @@ def _rules(state, chain=COUNT_CHAIN):
     return (state / chain).read_text().splitlines()
 
 
-def test_each_pod_bridge_gets_its_rules_behind_the_egress_jump(tmp_path):
+def _forward_chain(state):
+    """The rules of the chain FORWARD jumps to first."""
+    return _rules(state, _rules(state, "FORWARD")[0].removeprefix("-j "))
+
+
+def test_each_pod_bridge_gets_its_rules_behind_the_drops_of_forwards_chain(tmp_path):
     env, state, root = _host(tmp_path)
 
     _run(link_local_drop_script("br-0123456789ab", ["docker0", A], root, counted=[A]), env)
@@ -67,9 +72,42 @@ def test_each_pod_bridge_gets_its_rules_behind_the_egress_jump(tmp_path):
     # only the last one, the limit, has a target
     assert [rule for rule in _rules(state) if "-j" in rule] == [rental_egress.new_connection_limit_rule(A)]
     assert _rules(state)[-1] == rental_egress.new_connection_limit_rule(A)
-    docker_user = _rules(state, "DOCKER-USER")
-    assert docker_user[0] in (f"-j {chain}" for chain in rental_egress.CHAINS)
-    assert docker_user[1] == f"-j {COUNT_CHAIN}"
+    *drops, jump = _forward_chain(state)
+    assert jump == f"-j {COUNT_CHAIN}"
+    assert len(drops) == 6 and all(rule.endswith("-j DROP") for rule in drops)
+    assert _rules(state, "DOCKER-USER") == [f"-j {rental_egress.CHAINS[0]}"]
+
+
+def test_a_rule_of_the_host_that_accepts_a_pods_traffic_stays_behind_the_limit(tmp_path):
+    env, state, root = _host(tmp_path)
+    (state / "FORWARD").write_text("-s 172.16.0.0/12 -j ACCEPT\n-j DOCKER-USER\n")
+
+    _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), env)
+
+    assert _rules(state, "FORWARD")[1:] == ["-s 172.16.0.0/12 -j ACCEPT", "-j DOCKER-USER"]
+    assert _forward_chain(state)[-1] == f"-j {COUNT_CHAIN}"
+
+
+def test_the_jump_of_an_earlier_release_goes_so_nothing_counts_twice(tmp_path):
+    env, state, root = _host(tmp_path)
+    (state / "DOCKER-USER").write_text(f"-j {COUNT_CHAIN}\n-j RETURN\n")
+    (state / COUNT_CHAIN).write_text("")
+
+    _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), env)
+
+    assert _rules(state, "DOCKER-USER") == [f"-j {rental_egress.CHAINS[0]}", "-j RETURN"]
+
+
+def test_a_docker_start_keeps_the_jump_and_the_counting_rules(tmp_path):
+    env, state, root = _host(tmp_path)
+    _run(link_local_drop_script("br-0123456789ab", [A], root, counted=[A]), env)
+
+    # what the FORWARD boot copy runs
+    steps = rental_egress._drop_steps("br-0123456789ab", [A], forward_only=True)
+    _run("; ".join([*rental_egress._steps(steps), "exit 0"]), env)
+
+    assert _forward_chain(state)[-1] == f"-j {COUNT_CHAIN}"
+    assert _rules(state) == list(rental_egress._count_rules(A))
 
 
 def test_each_pod_bridge_counts_all_its_new_outbound_connections(tmp_path):
@@ -93,8 +131,8 @@ def test_a_second_apply_never_flushes_the_counting_chain_or_adds_a_second_copy(t
     ops = (state / "ops").read_text().splitlines()
     assert not [op for op in ops if op.startswith(f"-F {COUNT_CHAIN}")]
     assert _rules(state) == list(rental_egress._count_rules(A))
-    assert _rules(state, "DOCKER-USER").count(f"-j {COUNT_CHAIN}") == 1
-    assert _rules(state, "DOCKER-USER")[0] != f"-j {COUNT_CHAIN}"  # the swap's jump stays first
+    assert _forward_chain(state).count(f"-j {COUNT_CHAIN}") == 1
+    assert len(_rules(state, "FORWARD")) == 2  # one jump of ours, one to DOCKER-USER
 
 
 def test_a_bridge_that_left_loses_its_rules_and_a_new_one_gets_them(tmp_path):
@@ -106,8 +144,9 @@ def test_a_bridge_that_left_loses_its_rules_and_a_new_one_gets_them(tmp_path):
     assert _rules(state) == list(rental_egress._count_rules(B))
 
 
-def test_no_counted_list_leaves_the_apply_as_it_was():
-    assert COUNT_CHAIN not in link_local_drop_script("br-0123456789ab", ["docker0"])
+def test_no_counted_list_leaves_the_counting_rules_alone():
+    assert f"-A {COUNT_CHAIN}" not in (script := link_local_drop_script("br-0123456789ab", ["docker0"]))
+    assert f"-D {COUNT_CHAIN}" not in script
 
 
 def test_a_counting_failure_is_reported_and_never_fails_the_apply(tmp_path):
@@ -127,6 +166,12 @@ def test_a_host_that_cannot_add_the_limit_reports_it_and_keeps_the_counts(tmp_pa
 
     assert f"{COUNT_FAILED}: {limit}" in out.splitlines()
     assert _rules(state) == [rule for rule in rental_egress._count_rules(A) if rule != limit]
+
+
+def test_an_earlier_release_takes_the_limit_out_after_a_rollback():
+    # it keeps each rule whose text holds one of its own
+    limit = rental_egress.new_connection_limit_rule(A)
+    assert not [r for r in (*rental_egress.ssh_count_rules(A), rental_egress.new_connection_count_rule(A)) if r in limit]
 
 
 def test_a_limit_with_other_numbers_is_replaced(tmp_path):
@@ -160,8 +205,8 @@ def test_cleanup_removes_the_counting_chain_and_its_jump(tmp_path):
     assert f"-j {COUNT_CHAIN}" not in _rules(state, "DOCKER-USER")
 
 
-# A pod's namespace behind an interface named like its bridge, forwarded to a sink, with the kernel's own iptables.
-# argv: the count step. Prints per phase, summed up since the start: connections that got through, counted as new and
+# A pod's namespace behind an interface named like its bridge, forwarded to a sink, with the kernel's own iptables, on a
+# host whose own rules accept the traffic ahead of DOCKER-USER. argv: the apply. Prints per phase, summed up since the start: connections that got through, counted as new and
 # dropped, and packets of the open flow (port 999) that got through; last, the seconds the steady phase took.
 _KERNEL = r"""
 import subprocess, sys, time
@@ -172,11 +217,11 @@ IN = f"nsenter -t {pod.pid} -n "
 sh(f"ip link add br-aaaaaaaaaaaa type veth peer name eth0 netns {pod.pid}; ip addr add 10.99.0.1/24 dev br-aaaaaaaaaaaa; "
    "ip link set br-aaaaaaaaaaaa up; ip link add sink type dummy; ip addr add 10.98.0.1/24 dev sink; ip link set sink up; "
    "ip neigh add 10.98.0.9 lladdr 02:00:00:00:00:09 dev sink; sysctl -qw net.ipv4.ip_forward=1; "
-   "iptables -N DOCKER-USER; iptables -A DOCKER-USER -d 169.254.0.0/16 -j DROP; iptables -I FORWARD -j DOCKER-USER; "
-   "iptables -A FORWARD -o sink -p udp ! --dport 999; iptables -A FORWARD -o sink -p udp --dport 999")
+   "iptables -N DOCKER-USER; iptables -A FORWARD -o sink -p udp ! --dport 999 -j ACCEPT; "
+   "iptables -A FORWARD -o sink -p udp --dport 999 -j ACCEPT; iptables -A FORWARD -j DOCKER-USER")
 sh(IN + "sh -c 'ip addr add 10.99.0.2/24 dev eth0; ip link set eth0 up; ip route add default via 10.99.0.1'")
 def apply():
-    out = sh("IPT='iptables -w'; " + sys.argv[1])
+    out = sh(sys.argv[1])
     assert "not applied" not in out, out  # iptables-nft 1.8.7 prints a rule its -C finds
 SEND = '''
 import socket, sys, time
@@ -217,9 +262,10 @@ finally:
     not shutil.which("iptables") or not shutil.which("sudo") or subprocess.run(["sudo", "-n", "true"]).returncode,
     reason="needs root and iptables",
 )
-def test_the_kernel_drops_only_the_excess_and_no_packet_of_an_open_connection():
+def test_the_kernel_drops_only_the_excess_and_no_packet_of_an_open_connection(tmp_path):
+    script = link_local_drop_script(None, [A], str(tmp_path), counted=[A])
     done = subprocess.run(
-        ["sudo", "-n", "unshare", "-n", sys.executable, "-c", _KERNEL, rental_egress.ssh_count_step([A])],
+        ["sudo", "-n", "unshare", "-n", sys.executable, "-c", _KERNEL, script],
         capture_output=True, text=True, timeout=110,
     )
     assert done.returncode == 0, done.stderr
