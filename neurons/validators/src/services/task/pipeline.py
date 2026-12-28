@@ -278,7 +278,7 @@ class ContextState:
     # hook, from docker's stderr). None when the probe passed or the cause is unknown.
     # SysboxRequiredCheck puts it into the SYSBOX_REQUIRED_MISSING event instead of "install sysbox",
     # and emits the NVIDIA_* reason code in place of SYSBOX_REQUIRED_MISSING for an NVIDIA_* cause,
-    # DIND_PROBE_UNREACHABLE for DIND_SSHD_NOT_READY (DAH-5844).
+    # DIND_PROBE_UNREACHABLE for DIND_SSHD_NOT_READY (DAH-5844), DIND_IMAGE_PULL_UNFINISHED for its own cause.
     dind_probe_error: DindLogCause | None = None
     # the outside prober could not reach the ports: our filler's ports are behind the same firewall
     externally_unreachable: bool = False
@@ -321,8 +321,6 @@ class ContextState:
     # and VerifyX checks consume a result when present and run over SSH otherwise.
     liumd_matmul: ValidationResult | None = None
     liumd_verifyx: VerifyXResponse | None = None
-    # DAH-5462: VerifyX's cold first sample, re-measured by VerifyXColdRetryCheck just before scoring
-    verifyx_cold_retry: Any = None
 
 
 class CheckResult(BaseModel):
@@ -349,7 +347,7 @@ class Context(BaseModel):
     # time.monotonic() at the executor task's start; a best-effort step budgets against
     # the executor task's timeout from here.
     started_at_monotonic: float = Field(default_factory=time.monotonic)
-    # an express recheck's own deadline (time.monotonic()), when it cancels the task before its timeout does
+    # when the miner's job stops the task (time.monotonic()), when that is before its own timeout; None outside a miner job
     deadline_monotonic: float | None = None
     # when the miner's answer this check connects from arrived (wall clock); None outside a miner job
     check_started_at: datetime | None = None
@@ -1158,7 +1156,7 @@ class Pipeline:
                 )
                 last_of_run = index == last_index and position == len(ran_checks) - 1
                 if failed or res.halt or last_of_run:
-                    # the failed event's own check: a composite check (the cold retry's disk judgement) fails
+                    # the failed event's own check: a composite check (the rental probe's deferred proofs) fails
                     # with another check's event, and the provider timeline names the step from this
                     res.event.what_we_saw.update(
                         summarize_steps(

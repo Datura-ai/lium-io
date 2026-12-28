@@ -933,6 +933,21 @@ async def test_the_rent_finished_receipt_stops_the_resend() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_reply_from_before_the_model_field_is_sent_again_without_a_false() -> None:
+    # the backend reads a False as a validator that knows the request's cached_model
+    redis_service = _redis_service()
+    client = await _create_and_send_container_created(redis_service)
+    [(pod_id, message)] = (await redis_service.unacked_container_created()).items()
+    created = json.loads(message)
+    del created["cached_model_mounted"]
+    await redis_service.add_unacked_container_created(pod_id, json.dumps(created))
+
+    await client.resend_unacked_container_created()
+
+    assert json.loads(client.message_queue[0].model_dump_json())["cached_model_mounted"] is None
+
+
+@pytest.mark.asyncio
 async def test_an_unanswered_container_created_is_dropped_once_its_pending_flag_is_gone() -> None:
     redis_service = _redis_service()
     client = await _create_and_send_container_created(redis_service)

@@ -1,10 +1,20 @@
 import asyncio
+import re
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from payload_models.payloads import CacheVolume, ContainerCreateRequest, ExternalVolumeInfo, WorkloadKind
+from payload_models.payloads import (
+    CachedModel,
+    CacheVolume,
+    ContainerCreateRequest,
+    CustomOptions,
+    ExternalVolumeInfo,
+    WorkloadKind,
+)
+from services import docker_service as docker_service_module
 from services.const import DPHN_CACHE_FREE_MARGIN_GB, DPHN_CACHE_LISTING_FLOOR_GB
 from services.container_cleanup import (
     FILLER_IMAGE_REPOSITORIES,
@@ -18,6 +28,7 @@ from services.docker_service import (
     _filler_run_volume_gb,
     _wipe_volume_cmd,
 )
+from services.rental_docker_sdk import GpuDockerConfig, _build_host_config_kwargs
 
 
 @pytest.fixture
@@ -1176,3 +1187,218 @@ async def test_a_rental_evicts_a_job_cache_only_when_it_needs_the_disk(docker_se
 
     assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is bool(removed)
     assert _removed_volumes(ssh_client) == removed
+
+
+# ---------------------------------------------------------------- DAH-5846: a rental mounts the model it starts
+
+_WEIGHTS = "dphn_cache_hf_org-model-0a1b2c3d"
+_HUB = "worker/cache/hub"
+_SNAPSHOT = f"{_HUB}/models--Org--Model-1/snapshots/{'c' * 40}/model-00001-of-00002.safetensors"
+_BLOB = f"{_HUB}/models--Org--Model-1/blobs/{'a' * 64}"
+_SHARED = f"{_HUB}/blobs/{'e' * 2}/{'e' * 64}"
+_LINK = f"../../blobs/{'a' * 64}"
+
+
+def _model_rental(volume=_WEIGHTS, repo="Org/Model-1", **fields) -> ContainerCreateRequest:
+    rental = _rental(1000, 500)
+    rental.disk_share = 1.0
+    rental.whole_host = True
+    rental.cached_model = CachedModel(volume=volume, repo=repo)
+    return rental.model_copy(update=fields)
+
+
+class ModelHost(FakeSshClient):
+    """Its cache holds the snapshot files `found`; the pod's mounts show `seen`, by default what was mounted."""
+
+    def __init__(self, found: list[str], seen: list[str] | None = None, status: int = 0):
+        super().__init__([])
+        self.found, self.seen, self.status = found, seen, status
+
+    async def run(self, command: str, *args, **kwargs):
+        self.commands.append(command)
+        mounted = re.findall(r"dst=(\S+),volume-subpath", command)
+        lines = (mounted if self.seen is None else self.seen) if mounted else self.found
+        return SimpleNamespace(exit_status=self.status if mounted else 0, stdout="\n".join(lines))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("link", "file", "target"),
+    [
+        (_LINK, _BLOB, f"blobs/{'a' * 64}"),
+        (_LINK, _SHARED, f"blobs/{'a' * 64}"),  # huggingface_hub 1.32 and newer
+        ("", _SNAPSHOT, _SNAPSHOT.split("Model-1/")[1]),  # downloaded into the snapshot itself
+    ],
+)
+async def test_a_rental_gets_each_weights_file_of_its_model_and_nothing_else(docker_service, link, file, target):
+    host = ModelHost([f"{link}|/v/{_SNAPSHOT}|/v/{file}"])
+    rental = _model_rental(is_sysbox=True, custom_options=CustomOptions())
+
+    files = await docker_service.find_cached_model(host, rental, {})
+
+    # the pod's own mount was tried first, in the pod's runtime
+    assert f"src={_WEIGHTS},readonly,dst=/lium/model/{target},volume-subpath={file} " in host.commands[1]
+    assert "--runtime sysbox-runc" in host.commands[1]
+    spec = docker_service._build_rental_container_run_spec(
+        payload=rental,
+        container_name="pod_test",
+        custom_options=rental.custom_options,
+        port_maps=[(22, 30022, 40022)],
+        local_volume="volume_pod",
+        local_volume_path="/root",
+        encrypted_local_volume=False,
+        external_volume_name=None,
+        gpu_devices=GpuDockerConfig(),
+        effective_storage_limit_gb=None,
+        cpu_count=None,
+        cached_model=files,
+    )
+    assert [m for m in _build_host_config_kwargs(spec)["mounts"] if m.get("Source")] == [
+        {
+            "Target": f"/lium/model/{target}",
+            "Source": _WEIGHTS,
+            "Type": "volume",
+            "ReadOnly": True,
+            "VolumeOptions": {"NoCopy": True, "Subpath": file},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("found", "seen", "status"),
+    [
+        ([], None, 0),  # another model, or no volume
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/token"], None, 0),  # a link to a file that is no blob
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_HUB}/models--Org--Private/blobs/{'a' * 64}"], None, 0),
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_HUB}/models--Org--Model-1/blobs/{'b' * 64}"], None, 0),  # not the one it names
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB},x"], None, 0),
+        ([f"{_LINK}|/v/$(id)/{_SNAPSHOT}|/v/$(id)/{_BLOB}"], None, 0),
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], [], 0),  # not readable for this pod
+        # a dockerd that ignores the file shows the whole volume
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], [f"/lium/model/blobs/{'a' * 64}/token"], 0),
+        ([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"], None, 124),  # timed out after it had named every file
+    ],
+)
+async def test_without_exactly_the_models_files_the_pod_starts_as_before(docker_service, found, seen, status):
+    assert await docker_service.find_cached_model(ModelHost(found, seen, status), _model_rental(), {}) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"cached_model": None},
+        {"whole_host": False},  # neighbours: their disk would have to fit beside the pinned volume too
+        {"whole_host": None},  # a backend that does not say
+        {"workload_kind": WorkloadKind.FILLER},
+        {"cached_model": CachedModel(volume="volume_other_pod", repo="Org/Model-1")},
+        {"cached_model": CachedModel(volume=_WEIGHTS, repo="Org/Model;id")},
+    ],
+)
+async def test_a_rental_that_gets_no_model_files_never_reaches_the_host(docker_service, fields):
+    host = ModelHost([f"{_LINK}|/v/{_SNAPSHOT}|/v/{_BLOB}"])
+    assert await docker_service.find_cached_model(host, _model_rental(**fields), {}) == ()
+    assert host.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "removed"), [(1070, []), (1069, ["dphn_cache_hf_old", _WEIGHTS])])
+async def test_the_model_a_rental_starts_gives_way_to_its_volume_like_any_cache(
+    docker_service, monkeypatch, free_gb, removed
+):
+    monkeypatch.setattr(docker_service, "_get_existing_vloopback_bytes", AsyncMock(return_value=0))
+    host = HostSshClient([_WEIGHTS, "dphn_cache_hf_old", "volume_pod"], free_gb=free_gb)
+
+    await docker_service.reclaim_dphn_cache_for_rental(host, _model_rental(), {})
+
+    assert _removed_volumes(host) == sorted(removed)
+
+
+class DiskHost(HostSshClient):
+    """Holds a pod volume of 6000 GB with `held_gb` written, and the containers `containers` of `docker inspect`."""
+
+    def __init__(self, free_gb: float, held_gb: int, containers: tuple[str, ...]):
+        super().__init__([], free_gb=free_gb)
+        self.held_gb, self.containers = held_gb, containers
+
+    async def run(self, command: str, *args, **kwargs):
+        if "size-allocated" in command:
+            return SimpleNamespace(exit_status=0, stdout=f"{6000 * 1024**3} {self.held_gb * 1024**3}\n", stderr="")
+        if "SizeRw" in command:
+            return SimpleNamespace(exit_status=0, stdout="\n".join(self.containers), stderr="")
+        return await super().run(command, *args, **kwargs)
+
+
+_EXECUTOR = "/executor e1 true always  0 "
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("free_gb", "held_gb", "containers", "flatten_gb", "ordered_gb", "limit_gb"),
+    [
+        (9010, 0, (), None, 3000, 3000),  # the volume, the container and 10 GB fit beside the cache
+        (8510, 0, (), None, 3000, 2500),  # listed with the 490 GB cache counted as free: the container gives way
+        (7510, 0, (), None, 3000, 1500),
+        (7509, 0, (), None, 3000, None),  # less than half of it is left
+        (2510, 6000, (), None, 3000, 2500),  # a preallocated volume has its disk already
+        (8510, 0, (), 200, 3000, 2300),  # the one-layer copy of a many-layer image
+        # a container still there counts whole: what it wrote it can delete and write again
+        (8510, 0, (f"/pod_other c2 true no 300g {100 * 1024**3} ",), None, 3000, 2200),
+        (8510, 0, ("/pod_other c2 true no  0 ",), None, 3000, None),  # a neighbour without a limit
+        (9010, 0, (), None, None, None),  # no quota on the node: the pod's own writes have no bound
+    ],
+)
+async def test_a_pod_with_the_models_files_can_fill_its_disk_beside_the_cache(
+    docker_service, free_gb, held_gb, containers, flatten_gb, ordered_gb, limit_gb
+):
+    limit = await docker_service._disk_limit_beside_cached_model(
+        DiskHost(free_gb, held_gb, (_EXECUTOR, *containers)),
+        container_name="pod_x",
+        parked_id=None,
+        local_volume="volume_x",
+        storage_limit_gb=ordered_gb,
+        flatten_copy=flatten_gb and flatten_gb * 1024**3,
+        default_extra={},
+    )
+
+    assert limit == limit_gb
+
+
+@pytest.mark.asyncio
+async def test_what_a_parked_layer_holds_is_no_room(docker_service):
+    # 400 GB by Docker's apparent size, as one sparse file can make it: its disk may be next to nothing
+    parked = f"/pod_x__kept_1 c1 false no 3000g {400 * 1024**3} "
+
+    limit = await docker_service._disk_limit_beside_cached_model(
+        DiskHost(8510, 0, (_EXECUTOR, parked)),
+        container_name="pod_x",
+        parked_id="c1",
+        local_volume="volume_x",
+        storage_limit_gb=3000,
+        flatten_copy=None,
+        default_extra={},
+    )
+
+    assert limit == 2500
+
+
+def test_a_failed_container_listing_never_reads_as_a_node_without_containers():
+    command = docker_service_module._WRITABLE_LAYERS_COMMAND.replace("/usr/bin/docker", "false")
+
+    assert subprocess.run(["sh", "-c", command]).returncode != 0
+
+
+@pytest.mark.asyncio
+async def test_a_pod_whose_volume_cannot_be_measured_mounts_no_model_files(docker_service):
+    host = HostSshClient([], free_gb=20_000)  # a folder volume has no size: `docker volume inspect` prints none
+
+    assert await docker_service._disk_limit_beside_cached_model(
+        host,
+        container_name="pod_x",
+        parked_id=None,
+        local_volume="volume_x",
+        storage_limit_gb=3000,
+        flatten_copy=None,
+        default_extra={},
+    ) is None

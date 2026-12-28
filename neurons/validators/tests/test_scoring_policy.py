@@ -133,3 +133,19 @@ async def test_replay_uses_captured_referrals_and_burner_ownership(
         "miner": 1 - inputs.policy.total_burn_emission,
         "referrer": 0.1,
     })
+
+
+@pytest.mark.parametrize(("gate_on", "kernel", "paid"), [
+    (False, "6.8.0-149-generic", True),
+    (True, "6.8.0-149-generic", False),
+    (True, "7.0.0-44-generic", True),
+])
+def test_the_old_kernel_gate_decides_the_idle_payout(rental_inputs, gate_on, kernel, paid):
+    # DAH-7683
+    node = rental_inputs.results_by_hotkey["miner"][0]
+    node.spec = {**(node.spec or {}), "kernel": kernel}
+    policy = rental_inputs.policy.model_copy(update={"enforce_min_kernel": gate_on})
+
+    scored = calculate_incentive(rental_inputs.model_copy(update={"policy": policy}))
+
+    assert (scored.results_by_hotkey["miner"][0].incentive > 0) is paid
