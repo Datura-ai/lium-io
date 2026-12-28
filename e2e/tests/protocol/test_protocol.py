@@ -31,9 +31,9 @@ def test_executor_answers_version():
 
 
 def test_miner_lists_the_executor_for_its_validator():
-    """POST /executors: the validator signs its own hotkey; the miner returns the executors assigned to it."""
+    """POST /executors: the validator sends its signed headers; the miner returns the executors assigned to it."""
     vk = lib.validator_keypair()
-    r = lib.http("POST", f"{lib.MINER_URL}/executors", json={"signature": lib.sign(vk, vk.ss58_address), "validator_hotkey": vk.ss58_address})
+    r = lib.http("POST", f"{lib.MINER_URL}/executors", json={"signature": lib.sign(vk, vk.ss58_address), "validator_hotkey": vk.ss58_address}, headers=lib.validator_rest_headers(vk))
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["validator_hotkey"] == vk.ss58_address
@@ -44,11 +44,12 @@ def test_miner_lists_the_executor_for_its_validator():
 
 def test_miner_refuses_a_stranger_listing_executors():
     sk = lib.stranger_keypair()
-    r = lib.http("POST", f"{lib.MINER_URL}/executors", json={"signature": lib.sign(sk, sk.ss58_address), "validator_hotkey": sk.ss58_address})
-    # a stranger with a valid signature over its own hotkey is not a registered validator: refused outright
+    r = lib.http("POST", f"{lib.MINER_URL}/executors", json={"signature": lib.sign(sk, sk.ss58_address), "validator_hotkey": sk.ss58_address}, headers=lib.validator_rest_headers(sk))
+    # a stranger with valid signatures of its own is not a registered validator: refused outright
     assert r.status_code == 403, r.text
     vk = lib.validator_keypair()
-    r = lib.http("POST", f"{lib.MINER_URL}/executors", json={"signature": lib.sign(sk, vk.ss58_address), "validator_hotkey": vk.ss58_address})
+    forged = {**lib.validator_rest_headers(sk), "X-Validator-Hotkey": vk.ss58_address}
+    r = lib.http("POST", f"{lib.MINER_URL}/executors", json={"signature": lib.sign(sk, vk.ss58_address), "validator_hotkey": vk.ss58_address}, headers=forged)
     assert r.status_code == 401, f"a stranger's signature under the validator's hotkey must be refused: {r.status_code} {r.text}"
 
 
