@@ -201,15 +201,19 @@ The installer also gives `sysbox-fs` and `sysbox-mgr` 90 s to start and restarts
 
 The installer also installs `lium-sysbox-layer-reset.service`: after a power loss or hard reset it gives each pod's files back to the pod before Docker starts, so sudo and apt keep working inside rented pods. Validators will install it on Sysbox nodes that lack it or run an older one, while no pod is rented on them (not released yet); to install it now, run `sudo ./nvidia_docker_sysbox_setup.sh --install-layer-reset`. It only writes the unit and a Docker drop-in: it runs no reset and restarts nothing, so running pods are not touched. It needs `/usr/bin/python3` on the host. Docker starts after the reset whether it worked or not, and a reset gets 15 minutes at most, so it never keeps Docker or the executor down. If Docker's data-root is not `/var/lib/docker`, the same step links `/var/lib/docker/containers` to `<data-root>/containers`: without it a quick restart of a pod can delete its inner Docker, k3s and BuildKit data. A `/var/lib/docker/containers` folder with old containers in it is left as it is and the step answers `layer_reset_failed containers-link`; move the folder away and run the step again. To move Docker's data-root, see the steps below. To take the service out, run `sudo ./nvidia_docker_sysbox_setup.sh --remove-layer-reset`: it disables and removes the unit and Docker's drop-in, leaves the containers link in place, and restarts nothing. On the next boot, the reset retries. It resumes from its saved position only if the container has not started since and the saved position still matches; otherwise it walks that pod's files again from the start. If one was cut off while it restored a file's setuid bit or capability, removal answers `layer_reset_failed recovery_needed` and keeps the program, with the unit disabled: stop Docker, run `sudo python3 -I /usr/local/sbin/lium-sysbox-layer-reset --replay-only` to restore them, start Docker, then run the removal again.
 
-**Moving Docker's data-root:** do it while no pod is rented. If one is, restart Sysbox while Docker is stopped, before you copy. Sysbox remembers each pod's old folder until then, and without this step the pod does not start again after its next stop.
+**Moving Docker's data-root:** do it while no pod is rented. Do not do it while `docker plugin ls` shows a `vloopback` plugin, ask support first: the plugin keeps the disks of rentals under the old path, and a pod with such a disk does not start after the move. The steps below also keep a pod that is still on the node. Sysbox remembers each pod's old folder until it is restarted: without that step the pod does not start again after its next stop.
 ```shell
+running=$(docker ps -q)
+docker stop $running
+docker ps   # must list nothing: with live-restore a container runs on while Docker is stopped
 sudo systemctl stop docker.socket docker
 sudo systemctl restart sysbox
 # back to /var/lib/docker: first remove the link /var/lib/docker/containers
 # copy the folder, rename the old one, set the new "data-root" in /etc/docker/daemon.json
 sudo systemctl start docker
+sudo ./nvidia_docker_sysbox_setup.sh --install-layer-reset   # sets the containers link before a pod starts
+docker start $running
 ```
-The next validator check sets the containers link to the new folder.
 
 Verify sysbox is working correctly with gpu
 ```shell
