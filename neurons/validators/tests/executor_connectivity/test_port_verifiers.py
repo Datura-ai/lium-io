@@ -404,60 +404,8 @@ async def test_batch_caps_the_reprobe_when_only_the_published_sample_answers(moc
 
     result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
 
-    # the first probe of each attempt comes from the outside prober
-    assert port_tester.test_many.await_count == 2 * BatchVerifier.SAMPLE_ONLY_REPROBE_ROUNDS
+    assert port_tester.test_many.await_count == 2 * (1 + BatchVerifier.SAMPLE_ONLY_REPROBE_ROUNDS)
     assert result.successful == []
-
-
-@pytest.mark.asyncio
-async def test_batch_retries_locally_when_the_prober_loses_the_host_replies(mocker):
-    ports = [PortPair(9000 + i, 9000 + i) for i in range(10)]
-    consumed = set()
-
-    def reached(_host, asked, token):
-        if asked == ports[:3]:
-            return asked
-        consumed.add(token)  # the host listeners answered once before the request failed
-        return None
-
-    def local(_host, asked, token, _log_ctx):
-        return ([], asked) if token in consumed else (asked, [])
-
-    external = mocker.Mock(reached=mocker.AsyncMock(side_effect=reached))
-    mocker.patch("services.executor_connectivity.port_verifiers.random.sample", lambda ps, k: ps[:k])
-    verifier, _ = _batch_verifier(mocker, local, external)
-
-    result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
-
-    assert result.successful == ports and result.external == "passed"
-    assert [c.args[1] for c in external.reached.await_args_list] == [ports[:3], ports[3:], ports[:3]]
-
-
-@pytest.mark.parametrize("deadline", [False, True])
-@pytest.mark.asyncio
-async def test_batch_keeps_finished_chunks_when_one_reply_is_lost(mocker, deadline):
-    ports = [PortPair(9000 + i, 9000 + i) for i in range(3 + 64 + 64)]
-
-    async def reached(_host, asked, token):
-        if asked != ports[67:]:
-            return asked[:3]  # the published sample and three host ports
-        if deadline:
-            await asyncio.Event().wait()
-        return None
-
-    def local(_host, asked, token, _log_ctx):
-        # Only the fresh listener can answer after the outside prober consumed the first one.
-        return (asked, []) if verifier.runner.run.await_count == 3 else ([], asked)
-
-    mocker.patch("services.executor_connectivity.port_verifiers.random.sample", lambda ps, k: ps[:k])
-    verifier, _ = _batch_verifier(mocker, local, mocker.Mock(reached=reached))
-    verifier.ATTEMPT_TIMEOUT_SEC = 0.2
-
-    result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4", min_ports=6 if deadline else 9)
-
-    assert result.successful == ports[:6] + ([] if deadline else ports[67:])
-    assert result.failed == (ports[6:] if deadline else ports[6:67])
-    assert result.external == "passed" and verifier.runner.run.await_count == (2 if deadline else 3)
 
 
 @pytest.mark.asyncio
