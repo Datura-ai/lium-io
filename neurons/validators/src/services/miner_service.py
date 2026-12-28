@@ -299,11 +299,11 @@ class MinerService:
     def release_node_check(self, lease: NodeCheckLease) -> None:
         # the node's next check starts after what this one still runs: the cleanup of a check stopped at its limit
         # (it releases the node's ports), and a passed rental probe's removal of its container after the verdict
-        still_running = self.cleaning_up.get(lease.node) or running_teardown_of_node(lease.node)
-        if still_running is None:
-            self.node_locks.release(lease)
-        else:
-            still_running.add_done_callback(lambda _: self.release_node_check(lease))
+        for task in (self.cleaning_up.get(lease.node), running_teardown_of_node(lease.node)):
+            if task is not None and not task.done():
+                task.add_done_callback(lambda _: self.release_node_check(lease))
+                return
+        self.node_locks.release(lease)
 
     async def publish_new_executors_at_pass(self, job: dict | None) -> None:
         """A wave result that passed, for an executor no cycle has published yet, is published as

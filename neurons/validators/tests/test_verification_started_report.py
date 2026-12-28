@@ -317,8 +317,8 @@ async def test_rest_path_reports_the_miner_once_before_launching_its_executors(m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("job_timeout", [None, 110.0])
 async def test_the_deadline_of_the_wait_reaches_the_task(monkeypatch, job_timeout):
-    # the checks budget against it: an express recheck's own wait (DAH-5933 review), or the wave's 850 s less the
-    # 30 s tail and the 10 s cleanup of a stopped check, both counted from before the miner's answer
+    # the checks budget against the moment they are stopped: an express recheck's own wait (DAH-5933 review), counted
+    # from before the miner's answer, or a wave check's own 780 s when the miner answers at once
     service = _miner_service_recording([])
     service.rest.auth_headers = MagicMock(return_value={})
     service.rest.request = AsyncMock(return_value=(200, _accepted("exec-a").model_dump(mode="json")))
@@ -333,7 +333,7 @@ async def test_the_deadline_of_the_wait_reaches_the_task(monkeypatch, job_timeou
         )
 
     [deadline] = service.deadlines
-    limit = job_timeout or 810
+    limit = job_timeout or 780
     assert before + limit <= deadline <= time.monotonic() + limit
 
 
