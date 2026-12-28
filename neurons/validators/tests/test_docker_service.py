@@ -2285,6 +2285,39 @@ async def test_delete_container_remove_read_timeout_then_gone_with_external_volu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sibling_volume, volume_removed", [("volume_shared", False), ("volume_other", True)])
+async def test_delete_container_keeps_the_external_volume_another_starting_pod_mounts(
+    docker_service, monkeypatch, retry_ssh_mock, sibling_volume, volume_removed
+):
+    _patch_delete_container_connect(docker_service, monkeypatch, retry_ssh_mock)
+    client = docker_service.rental_docker_client_factory.client
+    payload = ContainerDeleteRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        container_name="pod_shared_volume",
+        external_volume="volume_shared",
+    )
+    plugin_removal = AsyncMock()
+    monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", plugin_removal)
+    creates = docker_service_module.inflight_creates
+
+    with creates.track("sibling-pod", docker_service_module.executor_key(payload)):
+        creates.mounts_external_volume("sibling-pod", sibling_volume)
+        result = await docker_service.delete_container(
+            payload=payload,
+            executor_info=_delete_container_executor_info(payload.executor_id),
+            keypair=Mock(ss58_address="validator-hotkey"),
+            private_key="encrypted",
+        )
+
+    assert isinstance(result, ContainerDeleted)
+    assert bool(client.removed_volumes) is volume_removed
+    assert bool(plugin_removal.await_count) is volume_removed
+
+
+@pytest.mark.asyncio
 async def test_delete_container_volume_in_use_after_a_plain_remove_stays_best_effort(
     docker_service, monkeypatch, retry_ssh_mock
 ):

@@ -3384,6 +3384,8 @@ class _InflightCreate:
     cancelled_by_delete: bool = False
     # attempts in their run step, which removes its own container after a delete (`removes_own_container`)
     removing_own: int = 0
+    # the rented Volume this create mounts
+    external_volume: str | None = None
     # set once a delete need not wait for this create: every attempt left, or each is in its run step
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -3524,6 +3526,18 @@ class _InflightCreateRegistry:
 
     def other_pods_starting_on(self, pod_id: str, executor: ExecutorKey) -> set[str]:
         return {pod for pod, node in self._creates if pod != pod_id and node == executor}
+
+    def mounts_external_volume(self, pod_id: str, volume_name: str) -> None:
+        for create in self._matching(pod_id, None):
+            create.external_volume = volume_name
+
+    def other_pod_starts_with_volume(self, pod_id: str, executor: ExecutorKey, volume_name: str) -> bool:
+        """Docker holds a volume only from `docker run` on. Removed before that, `docker run` makes a local one of the
+        same name and the pod's files never reach S3. That pod's own delete removes the Volume later."""
+        return any(
+            self._creates[pod, executor].external_volume == volume_name
+            for pod in self.other_pods_starting_on(pod_id, executor)
+        )
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
@@ -12884,6 +12898,8 @@ class DockerService:
         vulkan_icd: asyncio.Task | None = None
         local_volume = payload.local_volume
         external_volume_info = payload.external_volume_info
+        if external_volume_info:
+            inflight_creates.mounts_external_volume(payload.pod_id, external_volume_info.name)
 
         default_extra = {
             "miner_hotkey": payload.miner_hotkey,
@@ -14393,11 +14409,14 @@ class DockerService:
                             # keeps its pod, whose own delete removes them.
                             if edit_swap.replacement_is_up or not inflight_creates.is_only_create(payload.pod_id):
                                 return
+                            shared = inflight_creates.other_pod_starts_with_volume(
+                                payload.pod_id, executor_key(payload), external_volume_info.name
+                            )
                             await self._remove_host_volumes_of_refused_create(
                                 ssh_client,
                                 default_extra,
                                 local_volume=local_volume if created_local_volume else None,
-                                external_volume_name=external_volume_info.name,
+                                external_volume_name=None if shared else external_volume_info.name,
                             )
 
                         connections.push_async_callback(remove_volumes_unless_pod_is_up)
@@ -18508,7 +18527,9 @@ class DockerService:
                             retry_in_use=retry_volume_in_use,
                         )
 
-                if payload.external_volume:
+                if payload.external_volume and not inflight_creates.other_pod_starts_with_volume(
+                    payload.pod_id, executor_key(payload), payload.external_volume
+                ):
                     with _best_effort_delete_step(
                         log, "remove_volume_external", volume_name=payload.external_volume
                     ):
