@@ -96,7 +96,8 @@ class CheckRequestRecorder:
         answer = {
             "miner_hotkey": miner_hotkey,
             "is_rented": result.is_rented,
-            "check_started_at": result.check_started_at,
+            # a manual rental is reported without a check: the lane sets only its start
+            "check_started_at": result.check_started_at if result.check_finished_at else None,
             "check_finished_at": result.check_finished_at,
             "answered_at": answered_at,
             "answered_by": "express" if is_express_run else "cycle",

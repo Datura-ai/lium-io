@@ -336,3 +336,15 @@ async def test_a_request_added_after_the_lanes_last_read_is_still_answered(lane_
     await _tick(harness)
 
     assert [record["answered_by"] for record in closed()] == ["express"]
+
+
+@pytest.mark.asyncio
+async def test_a_result_the_lane_got_without_a_check_has_no_check_times(lane_of, closed) -> None:
+    node = str(uuid4())
+    harness = lane_of(node)  # its results have no check_finished_at, like a manual rental's
+    await _request_recheck(harness, node)
+
+    await _tick(harness)
+
+    [record] = closed()
+    assert (record["check_started_at"], record["check_finished_at"]) == (None, None)
