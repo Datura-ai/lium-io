@@ -140,6 +140,24 @@ def test_sysbox_finds_a_container_when_dockers_data_is_elsewhere(tmp_path, data_
     assert (os.readlink(seen) if seen.is_symlink() else None) == link
 
 
+@pytest.mark.parametrize("before", ["link to the old folder", "old folder not renamed"])
+def test_the_guide_starts_docker_only_with_the_containers_link_on_the_new_folder(tmp_path, before):
+    # Docker can start a pod by itself, before the installer or a validator check: its data must be found by then
+    guide = Path(SCRIPT).with_name("README.md").read_text().split("**Moving Docker's data-root", 1)[1].split("```")[1]
+    steps = "\n".join(line for line in guide.splitlines() if "ln -sfT" in line or "systemctl start docker" in line)
+    seen, new = tmp_path / "var/lib/docker/containers", tmp_path / "new"
+    (new / "containers").mkdir(parents=True)
+    seen.parent.mkdir(parents=True)
+    os.symlink(tmp_path / "old/containers", seen) if before == "link to the old folder" else seen.mkdir()
+    stand_ins = f'new={new}; sudo() {{ "$@"; }}; systemctl() {{ echo "started on $(readlink {seen})"; }}\n'
+
+    out = subprocess.run(
+        ["bash", "-c", stand_ins + steps.replace("/var/lib/docker", str(seen.parent))], capture_output=True, text=True
+    ).stdout
+
+    assert out == ("" if before == "old folder not renamed" else f"started on {new}/containers\n")
+
+
 def _install_on_a_live_host(
     root, enable_fails: bool, data_root: str = "/var/lib/docker", stand_ins: str = ""
 ) -> subprocess.CompletedProcess:

@@ -213,7 +213,8 @@ sudo systemctl restart sysbox
 # copy the folder, rename the old one, set the new "data-root" in /etc/docker/daemon.json
 # the containers link before Docker starts, so that no container can start on the old folder:
 [ "$new" = /var/lib/docker ] || { sudo mkdir -p /var/lib/docker && sudo ln -sfT "$new/containers" /var/lib/docker/containers; }
-sudo systemctl start docker
+# if this line starts nothing, the link is not right: rename the old folder and go back to the line above
+sudo test /var/lib/docker/containers -ef "$new/containers" && sudo systemctl start docker
 sudo ./nvidia_docker_sysbox_setup.sh --install-layer-reset   # writes the new folder into the boot reset
 docker start $running
 ```
