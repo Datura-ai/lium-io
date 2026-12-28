@@ -5903,11 +5903,20 @@ class DockerService:
             VolumeMount(source=local_volume, target=target, subpath=f".lium-image-volumes/{quote(target, safe='')}")
             for target in targets
         ]
-        made = await ssh_client.run(
-            f"timeout 60 /usr/bin/docker run --rm --network none -v {shlex.quote(local_volume)}:/v {ALPINE_HELPER_IMAGE} "
-            f"mkdir -p {' '.join(shlex.quote(f'/v/{mount.subpath}') for mount in mounts)}",
-            check=False,
+        volume = shlex.quote(local_volume)
+        command = (
+            f"/usr/bin/docker volume inspect {volume} >/dev/null || exit 3; "  # a run would make a deleted one anew
+            f"timeout 60 /usr/bin/docker run --rm --network none -v {volume}:/v {ALPINE_HELPER_IMAGE} "
+            f"mkdir -p {' '.join(shlex.quote(f'/v/{mount.subpath}') for mount in mounts)}"
         )
+        made = await ssh_client.run(command, check=False)
+        # an edit's first mount of the volume since the old container stopped: repaired once, as the pod's own start is
+        if (
+            made.exit_status
+            and _is_stale_vloopback_mountpoint_error(made.stderr or "")
+            and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra)
+        ):
+            made = await ssh_client.run(command, check=False)
         if made.exit_status:
             logger.warning(
                 _m("Image volume folders not made", extra=get_extra_info({**default_extra, "error": made.stderr}))
@@ -18577,7 +18586,11 @@ class DockerService:
                 # retried before the step gives it up; every volume failure stays best-effort. A
                 # re-ask after DeletionInProgress finds the container absent, not confirmed by
                 # inspect: the pod's marker keeps its volume cleanup on the retried path (review).
-                retry_volume_in_use = removal.confirmed_by_inspect
+                # So is one a cancelled create still in its run step mounts in its helper: that create, an edit, never
+                # removes the pod's volume itself.
+                retry_volume_in_use = removal.confirmed_by_inspect or inflight_creates.is_cancelled(
+                    payload.pod_id, executor_key(payload)
+                )
                 if pending_deletions.is_pending(payload.pod_id):
                     retry_volume_in_use = True
                     log.info(
