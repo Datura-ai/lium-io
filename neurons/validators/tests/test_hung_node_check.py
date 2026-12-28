@@ -1,10 +1,12 @@
 """A node check that hangs while it is being stopped costs only that node its result."""
 
 import asyncio
+import time
 from unittest.mock import AsyncMock
 
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from services.node_check_locks import CheckOwner, NodeOfMiner
 
 import services.miner_service as miner_service
 from tests.test_express_lane import _job_result
@@ -38,6 +40,7 @@ async def test_a_check_that_hangs_in_its_cleanup_leaves_the_other_nodes_their_re
 
     assert not cleaned_up.is_set()
     assert _uuids(out) == [LISTED]
+    assert rest_service.node_locks.is_held(hung) and not rest_service.node_locks.is_held(LISTED)
 
     # the cleanup releases the node's ports: until it ends, the next wave starts no second check there
     checks = rest_service.task_service.create_task
@@ -102,23 +105,22 @@ async def test_a_stopped_check_that_still_gives_a_result_keeps_it(rest_service, 
 
 
 @pytest.mark.asyncio
-async def test_two_cleanups_of_one_node_leave_it_out_until_both_end(rest_service, monkeypatch):  # noqa: F811
+async def test_an_express_check_stopped_at_its_limit_keeps_the_nodes_lock_until_it_has_cleaned_up(rest_service, monkeypatch):  # noqa: F811
     monkeypatch.setattr(miner_service, "CANCELLED_CHECK_GRACE_SECONDS", 0)
-    ends = [asyncio.Event(), asyncio.Event()]
+    node, connection_ended = NodeOfMiner.of("miner-a", LISTED), asyncio.Event()
+    lease = rest_service.node_locks.take(node, CheckOwner.EXPRESS)
 
-    async def check(end):
+    async def check():
         try:
             await asyncio.sleep(60)
         finally:
-            await end.wait()
+            await connection_ended.wait()
 
-    for end in ends:
-        with pytest.raises(TimeoutError):
-            await rest_service._run_node_check(LISTED, check(end), 0.01)
+    with pytest.raises(TimeoutError):
+        await rest_service._run_node_check(node, check(), time.monotonic() + 0.01)
+    rest_service.release_node_check(lease)
+    assert rest_service.node_locks.is_held(LISTED)
 
-    ends[0].set()
-    await asyncio.sleep(0.01)
-    assert list(rest_service.cleaning_up.values()) == [LISTED]
-    ends[1].set()
-    await asyncio.sleep(0.01)
-    assert rest_service.cleaning_up == {}
+    connection_ended.set()
+    await asyncio.wait_for(lease.released.wait(), 5)
+    assert not rest_service.node_locks.is_held(LISTED)

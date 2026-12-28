@@ -74,8 +74,9 @@ class MinerWave:
             for miner in start.miners
         }
 
-    async def collect_results(self, jobs: dict[asyncio.Task, str], job_batch_id: str) -> WaveResults:
+    async def collect_results(self, jobs: dict[asyncio.Task, str], start: WaveStart) -> WaveResults:
         # the miners' answers that came in before the cycle's wait ran out; the rest are cancelled
+        job_batch_id = start.inputs.job_batch_id
         wave = WaveResults(results_by_hotkey={}, coldkeys={}, timed_out_miners=0)
 
         # asyncio.wait rejects an empty set.
@@ -91,6 +92,15 @@ class MinerWave:
             self.log.error("[sync] Job_Timeout", miner_hotkey=jobs[task], job_batch_id=job_batch_id)
             task.cancel()
         wave.timed_out_miners = len(pending)
+
+        # DAH-8886: closed in the same step it is read in, so an express check that ends later is the next cycle's
+        self.miner_service.wave_results.close()
+        for miner in start.miners:
+            wave_rows = wave.results_by_hotkey.get(miner.hotkey, [])
+            newest_rows = self.miner_service.wave_results.with_newer_express_results(miner.hotkey, wave_rows)
+            if newest_rows:
+                wave.results_by_hotkey[miner.hotkey] = newest_rows
+                wave.coldkeys[miner.hotkey] = wave.coldkeys.get(miner.hotkey) or miner.coldkey
 
         # DAH-6951: no early publish may land after the cycle publishes its final results.
         await self.stop_early_publishes()
