@@ -198,10 +198,9 @@ async def test_a_dead_sysbox_daemon_takes_an_idle_node_off_the_listing_and_is_st
     )
 
     check = SysboxRequiredCheck(write=rental_list != "idle, dry run")
-    ctx = context_factory(state=state, ssh=mock_ssh_client)
-    if rental_list == "idle, no time left":  # the verdict and its reset come first
-        ctx.deadline_monotonic = time.monotonic() + 45
-    result = await check.run(ctx)
+    # with no time left the verdict and its reset come first
+    deadline = time.monotonic() + 45 if rental_list == "idle, no time left" else None
+    result = await check.run(context_factory(state=state, ssh=mock_ssh_client, deadline_monotonic=deadline))
 
     # only a node this cycle's list shows idle is touched, and a daemon that still runs is never restarted
     commands = [call.args[0] for call in mock_ssh_client.run.await_args_list]
