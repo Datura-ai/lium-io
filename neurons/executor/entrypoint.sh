@@ -202,4 +202,10 @@ do
     docker compose logs -f
     echo 'All containers died'
     sleep 10
+    # `docker compose up --remove-orphans` in the provider's checkout deletes the executor and the monitor: they
+    # share its project but are not in its file. Exit, so the restart policy runs this script again and creates them.
+    if containers=$(docker compose ps --all --quiet executor 2>/dev/null) && [ -z "$containers" ]; then
+        echo "The executor container was removed; starting the stack again."
+        exit 1
+    fi
 done
