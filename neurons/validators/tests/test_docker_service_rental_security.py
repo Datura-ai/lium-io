@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import shlex
+import subprocess
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -1347,7 +1348,7 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
     ("docker.io/mochoa/s3fs-volume-plugin:latest", "", False),
 ])
 async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
-    docker_service, monkeypatch, reference, sibling, other_pod_starts
+    docker_service, executor_info, keypair, monkeypatch, tmp_path, reference, sibling, other_pod_starts
 ):
     holders = "" if sibling == "late" else "exited pod_own__prev\nexited kept_unmounted_own_123\n" + sibling
     ssh_client = InstalledPluginSSHClient(reference, holders=holders, running=sibling)
@@ -1379,6 +1380,21 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
         assert changes[-1] == f"/usr/bin/docker plugin enable {alias}"
     command = docker_service.execute_and_stream_logs.await_args.kwargs["command"]
     assert f"volume create -d {alias} celium-volume-safe" in command
+
+    if not sibling and not other_pod_starts:
+        # Only our parked copies were listed, then another connector starts a pod before the disable arrives.
+        other = InstalledPluginSSHClient(reference, holders=holders)
+        _patch_create_harness(monkeypatch, docker_service, other)
+        payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
+        await _create_as_the_job_runner(docker_service, payload, executor_info, keypair)
+        await asyncio.to_thread(docker_service.rental_docker_client_factory.client.run_specs[0].before_start_call)
+        inspect = next(c for c in ssh_client.commands if "{{.Enabled}}" in c)
+        attach = next(c for c in other.commands if "echo attached" in c)
+        script = f"{inspect}\n({changes[0]}) || exit 2\n(late=created:pod_next; {changes[0]})\n{attach}\n({changes[0]})"
+        script = script.replace("/proc/1/root/run/", "./").replace("/usr/bin/docker", "docker")
+        stubs = 'flock() { :; }; docker() { case "$2" in -a) echo exited:pod_own__prev "$late";; disable) echo disabled;; esac; }; '
+        result = subprocess.run(["sh", "-c", stubs + script], cwd=tmp_path, capture_output=True)
+        assert result.stdout == b"disabled\n" and result.returncode == 1
 
 
 @pytest.mark.asyncio

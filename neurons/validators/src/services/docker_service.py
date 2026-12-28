@@ -448,6 +448,7 @@ S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 # 99 % of setups take under 40 s; one that hangs on the host's Docker lets the node's next pods go on after this
 S3FS_SETUP_SIZING_LOCK_SECONDS = 180
+S3FS_DRIVER_LOCK = "/proc/1/root/run/lium-{}.lock"
 # the host makes no cache disk later than this, so one begun in time has ended (cache_disk_command's own timeout and
 # kill, 70 s) when the lock goes, and none appears after the next pod sized its disk
 S3FS_CACHE_START_SECONDS = 100
@@ -10720,7 +10721,7 @@ class DockerService:
         """Install and configure the plugin instance that serves this one volume."""
         # A disable can outlive volume_turn on the host. The next start waits for it or supersedes it before attaching.
         turn = uuid4().hex
-        lock = f"/proc/1/root/run/lium-{plugin_alias}.lock"
+        lock = S3FS_DRIVER_LOCK.format(plugin_alias)
         enabled = await ssh_client.run(
             f"{{ flock -E 75 -w {S3FS_SETUP_SIZING_LOCK_SECONDS} 9 && echo {turn} >&9; }} 9<>{lock}; "
             "[ $? -ne 75 ] || exit 75; "  # without the lock (no flock, /run not writable) the driver stays as it is
@@ -10744,7 +10745,12 @@ class DockerService:
                 if any(state != "exited" or not name.startswith(own_names) for state, _, name in copies):
                     return []
                 # Docker counts even an unused S3 handle as a use. Let it refuse both operations if the volume is taken.
-                release = "" if copies else (
+                # Recheck parked copies under the lock start_with_volume takes between Docker create and start.
+                parked = "|".join(shlex.quote(f"exited:{name}") for _, _, name in copies)
+                release = (
+                    f"now=$(/usr/bin/docker ps -a --filter volume={volume} --format '{{{{.State}}}}:{{{{.Names}}}}') || exit 1; "
+                    f'for holder in $now; do case "$holder" in {parked}) ;; *) exit 1 ;; esac; done; '
+                ) if copies else (
                     f"case $(/usr/bin/docker volume inspect --format '{{{{.Driver}}}}' {volume}) in "
                     f"{plugin_alias}|{plugin_alias}:latest) /usr/bin/docker volume rm {volume} ;; esac; "
                 )
@@ -14728,6 +14734,18 @@ class DockerService:
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
+                if external_volume_name:
+                    loop = asyncio.get_running_loop()
+                    lock = S3FS_DRIVER_LOCK.format(_s3fs_plugin_alias(external_volume_name))
+                    timeout = S3FS_SETUP_SIZING_LOCK_SECONDS
+
+                    def start_with_volume() -> None:
+                        command = f"{{ flock -E 75 -w {timeout} 9 && echo attached >&9; }} 9<>{lock}; [ $? -ne 75 ]"
+                        claim = asyncio.wait_for(ssh_client.run(command, check=True), timeout)
+                        asyncio.run_coroutine_threadsafe(claim, loop).result()
+                        _refuse_start_after_delete(payload)
+
+                    run_spec.before_start_call = start_with_volume
                 if edit_swap.keeps_layer:
                     run_spec.create_token = edit_swap.create_token
                     run_spec.keep_layer = KeptLayer(edit_swap.layer, edit_swap.park_again)
