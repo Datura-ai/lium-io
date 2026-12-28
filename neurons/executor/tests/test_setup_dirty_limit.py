@@ -84,6 +84,7 @@ def run(
     docker_root: str = "/var/lib/docker",
     path: str | None = None,
     release_step: int = 1,
+    allowed_group: int = 7,
 ) -> subprocess.CompletedProcess[str]:
     env = {
             **os.environ,
@@ -95,6 +96,7 @@ def run(
             "DIRTY_LIMIT_DEV": dev,
             "DIRTY_LIMIT_HOST_ID": host_id,
             "DIRTY_LIMIT_RELEASE_STEP": str(release_step),
+            "DIRTY_LIMIT_ALLOWED_GROUP": str(allowed_group),
     }
     if volume_mounts is not None:
         env["DIRTY_LIMIT_VOLUME_MOUNTS"] = volume_mounts
@@ -238,7 +240,7 @@ def test_a_device_without_a_bdi_keeps_the_host_setting(root: Path) -> None:
 
 
 def test_a_host_in_a_later_group_is_not_touched(root: Path) -> None:
-    completed = run(root, host_id=HOST_ID_IN_GROUP_7)
+    completed = run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert node_limit(root) == (0, 0)
@@ -351,7 +353,7 @@ def test_a_host_that_left_the_release_gets_its_disk_setting_back(root: Path) -> 
     run(root)
     kernel_keeps_our_disk_limit_as(root, ratio=826)
 
-    completed = run(root, host_id=HOST_ID_IN_GROUP_7)
+    completed = run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert disk_ratio(root) == (0, NO_DISK_LIMIT_RATIO)
@@ -391,7 +393,7 @@ def test_a_limit_that_the_provider_changed_after_us_is_not_removed(root: Path) -
     kernel_keeps_our_disk_limit_as(root, ratio=826)
     (root / f"sys/class/bdi/{DISK}/max_ratio_fine").write_text("1700\n")
 
-    completed = run(root, host_id=HOST_ID_IN_GROUP_7)
+    completed = run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
 
     assert disk_ratio(root) == (1, 1700)
     assert "removed" not in completed.stdout
@@ -402,7 +404,7 @@ def test_the_values_before_our_first_write_are_kept_over_the_next_starts(root: P
     kernel_keeps_our_disk_limit_as(root, ratio=826)
     run(root, mb_per_s=1000)
 
-    run(root, host_id=HOST_ID_IN_GROUP_7)
+    run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
 
     assert disk_ratio(root) == (0, NO_DISK_LIMIT_RATIO)
 
@@ -423,7 +425,7 @@ def test_a_failed_removal_keeps_the_mark_for_the_next_start(root: Path) -> None:
     kernel_keeps_our_disk_limit_as(root, ratio=826)
     (root / f"sys/class/bdi/{DISK}/max_ratio_fine").chmod(0o444)
 
-    completed = run(root, host_id=HOST_ID_IN_GROUP_7)
+    completed = run(root, host_id=HOST_ID_IN_GROUP_7, allowed_group=6)
 
     assert "cannot remove the per-disk limit" in completed.stdout
     assert mark(root).exists()

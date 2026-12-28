@@ -97,7 +97,7 @@ _HOOK_LINE_START = "nvidia-container-cli:"
 _SYSBOX_HOOK_ERROR = "nvidia-container-cli: mount error:"
 # The toolkit's CDI mode refuses `--gpus`; that line has no `nvidia-container-cli:` prefix.
 _CDI_HOOK_ERROR = "invoking the NVIDIA Container Runtime Hook directly"
-# nvidia-container-runtime-hook's own refusal before it calls nvidia-container-cli: it cannot read the
+# nvidia-cdi-hook's refusal when Docker routes --gpus through CDI: under sysbox it cannot read the
 # container's config.json (a logrus `level=error msg=` line, so it has no `nvidia-container-cli:` prefix).
 _OCI_SPEC_HOOK_ERROR = "failed to open OCI spec file"
 _HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR, _OCI_SPEC_HOOK_ERROR)
@@ -124,8 +124,7 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
         ),
     ),
     (
-        # the GPUs work; the hook cannot read the container spec (runtime or toolkit setup or permissions,
-        # for example after a Docker root change), so "make nvidia-smi work" would be the wrong advice
+        # the GPUs work; CDI mode does not work with sysbox, so "make nvidia-smi work" would be the wrong advice
         _OCI_SPEC_HOOK_ERROR,
         DindLogCause(
             "NVIDIA_HOOK_SPEC_UNREADABLE",
@@ -202,8 +201,21 @@ def ssh_ready_timeout(deadline_monotonic: float | None) -> float:
     return max(DIND_MIN_SSH_READY_TIMEOUT_SECONDS, min(DIND_SSH_READY_TIMEOUT_SECONDS, left))
 
 
-# How long the removal of the probe container may take on the way out of a probe.
-REMOVE_TIMEOUT_SECONDS = 20
+# How long the removal of a probe container may take. Enforced on the node, as DIND_RUN_TIMEOUT_SECONDS is;
+# the grace covers an SSH link that died. 20 s in all: it runs inside the 60 s limit of a semi-batch chunk.
+REMOVE_TIMEOUT_SECONDS = 15
+REMOVE_SSH_GRACE_SECONDS = 5
+
+
+async def remove_probe_container(ssh_client: SSHClientConnection, name: str) -> None:
+    """Raises TimeoutError when the node's Docker did not answer in time."""
+    async with asyncio.timeout(REMOVE_TIMEOUT_SECONDS + REMOVE_SSH_GRACE_SECONDS):
+        result = await ssh_client.run(
+            f"timeout -s KILL {REMOVE_TIMEOUT_SECONDS} {DockerCommand.remove_with_volumes(name)}"
+        )
+    # `timeout` sent SIGKILL: 137 from a shell, -1 from asyncssh, 124 from the Rust coreutils of newer Ubuntu
+    if result.exit_status in (124, 137, -1):
+        raise TimeoutError(f"docker rm did not end within {REMOVE_TIMEOUT_SECONDS} s")
 
 
 class DindVerifier:
@@ -332,8 +344,7 @@ class DindVerifier:
 
     async def _remove_container(self, ssh_client: SSHClientConnection, name: str, log_ctx: dict[str, Any]) -> None:
         try:
-            async with asyncio.timeout(REMOVE_TIMEOUT_SECONDS):
-                await ssh_client.run(DockerCommand.remove_with_volumes(name))
+            await remove_probe_container(ssh_client, name)
         except Exception as e:  # noqa: BLE001 — the probe's own verdict is already decided
             logger.warning(
                 _m("DinD container removal failed", extra=get_extra_info({**log_ctx, "error": str(e)}))

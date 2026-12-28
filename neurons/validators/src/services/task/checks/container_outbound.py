@@ -28,7 +28,6 @@ from core.config import settings
 from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
 from services.rental_docker_sdk import (
-    RENTAL_NETWORK_LABELS,
     RENTAL_NETWORK_MTU_OPTION,
     RENTAL_NETWORK_NAME,
     RENTAL_NETWORK_OPTIONS,
@@ -40,7 +39,13 @@ from ..messages import ContainerOutboundMessages as Msg
 from ..messages import OutboundInternetMessages, render_message
 from ..models import AVAILABILITY_CATEGORY
 from ..pipeline import CheckResult, Context
-from .container_download_speed import FLEET_WINDOW_SECONDS, _fleet_reads_slow, validator_reaches
+from .container_download_speed import (
+    ENSURE_RENTAL_NETWORK,
+    FLEET_WINDOW_SECONDS,
+    _docker_flags,
+    _fleet_reads_slow,
+    validator_reaches,
+)
 from .outbound_internet import EGRESS_NETWORK_MARKER, egress_probe_script, parse_egress_networks
 from .rental_owner import rental_of_this_node
 from .rented_gpu_drop import POD_STATUS_RUNNING
@@ -80,15 +85,12 @@ def _prospective_bridge(i: int) -> str:
     session are removed first (a bridge still in use refuses removal). Sets $net to it and names the reading
     lium-rentals; a template still missing after its create, or a bridge that cannot be made, leaves the default
     bridge, a reading that judges nothing."""
-    options = " ".join(f"-o {shlex.quote(f'{k}={v}')}" for k, v in RENTAL_NETWORK_OPTIONS.items())
-    template_labels = " ".join(f"--label {shlex.quote(f'{k}={v}')}" for k, v in RENTAL_NETWORK_LABELS.items())
+    options = _docker_flags("-o", RENTAL_NETWORK_OPTIONS)
     mtu_format = shlex.quote('{{index .Options "' + RENTAL_NETWORK_MTU_OPTION + '"}}')
     return (
         f"/usr/bin/docker network ls -q --filter label={_PROBE_BRIDGE_LABEL} | xargs -r /usr/bin/docker network rm "
         f">/dev/null 2>&1; pnet=lium-outbound-net-$$-{i}; "
-        f"/usr/bin/docker network inspect {RENTAL_NETWORK_NAME} >/dev/null 2>&1 || /usr/bin/docker network create "
-        f"--driver bridge {options} {template_labels} {RENTAL_NETWORK_NAME} >/dev/null 2>&1; "
-        "net=bridge; shown=bridge; "
+        f"{ENSURE_RENTAL_NETWORK}; net=bridge; shown=bridge; "
         # only once the template exists: a probe bridge beside a missing one could take the template's subnet
         f"if mtu=$(/usr/bin/docker network inspect -f {mtu_format} {RENTAL_NETWORK_NAME} 2>/dev/null); then "
         "case \"$mtu\" in ''|*[!0-9]*) mtu=;; esac; "

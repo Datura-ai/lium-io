@@ -840,10 +840,11 @@ async def _after_the_cleanup_removed(ctx, removed: list[str], confirmed: bool = 
         cleanup_services.backend.get_pod_rental_active.return_value = PodRentalActiveResponse(
             active=False, rental_closed_at=datetime.now(timezone.utc), executor_id=owner
         )
-    services = ctx.services
-    ctx = ctx.model_copy(update={"services": cleanup_services})
+    services, ssh = ctx.services, ctx.ssh
+    reachable = AsyncMock(run=AsyncMock(return_value=MagicMock(exit_status=0, stdout="")))
+    ctx = ctx.model_copy(update={"services": cleanup_services, "ssh": reachable})
     result = await StaleContainerCleanupCheck().run(ctx)
-    return ctx.model_copy(update={**result.updates, "services": services})
+    return ctx.model_copy(update={**result.updates, "services": services, "ssh": ssh})
 
 
 @pytest.mark.asyncio
