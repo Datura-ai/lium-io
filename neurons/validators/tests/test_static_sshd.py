@@ -199,6 +199,36 @@ def test_the_image_path_keeps_what_a_session_already_finds(tmp_path):
         assert (login.returncode, login.stdout, login.stderr) == (0, f"done\n{after}", "")
 
 
+@pytest.mark.parametrize("broken", ["sed fails", "profile.d is a file", "the old login file stays"])
+def test_the_image_path_arrives_without_sed_or_a_login_file(tmp_path, broken):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    login_file = etc / "profile.d" / "00-lium-path.sh"
+    tools = tmp_path / "image-tools"
+    tools.mkdir()
+    if broken == "sed fails":
+        (tools / "sed").write_text("#!/bin/sh\nexit 1\n")
+        (tools / "sed").chmod(0o755)
+    elif broken == "profile.d is a file":
+        (etc / "profile.d").write_text("")
+    else:
+        login_file.mkdir(parents=True)  # root cannot write or remove it either
+    (etc / "environment").write_text("PATH=/usr/bin:/bin:/opt/tool/bin\n")
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(tmp_path / "opt"))
+              .replace("/etc/", f"{etc}/"))
+    path = f"{tools}:/usr/bin:/bin"
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30,
+                            env={"PATH": path})
+
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert (etc / "environment").read_text().splitlines()[1:] == [f"PATH={path}:/opt/tool/bin", "HF_TOKEN=x"]
+    if broken == "sed fails":
+        login = subprocess.run(["sh", "-c", f'PATH=/bin; . {login_file}; printf "%s" "$PATH"'],
+                               capture_output=True, text=True, timeout=30)
+        assert login.stdout == path
+
+
 # --- create: an image without sshd gets the build
 
 
