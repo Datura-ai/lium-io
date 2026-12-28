@@ -259,7 +259,8 @@ async def test_a_run_that_could_not_read_the_released_image_publishes_its_empty_
         state=build_state(specs={}, rented_data=SimpleNamespace(executors={})),
     )
     skipped = (await ExecutorImageCheck().run(context)).event
-    node = await _create_task(_task_service(pipeline_run=(True, [skipped], MagicMock(success=True))))
+    finished = MagicMock(success=True, **{"state.slow_module_hold": None})
+    node = await _create_task(_task_service(pipeline_run=(True, [skipped], finished)))
     service, _ = _publisher(monkeypatch, receivers=1, remembered=[SSH])
     service.cycle_published_availability = {}  # a validator just restarted
 

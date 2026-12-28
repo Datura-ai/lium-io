@@ -277,6 +277,7 @@ async def test_create_task_keeps_a_node_listed_on_any_other_failure() -> None:
 def _ctx():
     node = MagicMock(success=False, pipeline_id="p", default_extra={})
     node.executor.uuid = "node"
+    node.state.slow_module_hold = None
     return node
 
 
@@ -440,7 +441,8 @@ def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() 
 
 @pytest.mark.asyncio
 async def test_create_task_keeps_a_policy_score_zero_listed() -> None:
-    run = (True, [_event("score", "SCORING_EXCLUDED", "warning")], MagicMock(success=True))
+    context = MagicMock(success=True, **{"state.slow_module_hold": None})
+    run = (True, [_event("score", "SCORING_EXCLUDED", "warning")], context)
 
     result = await _create_task(_service(pipeline_run=run))
 
