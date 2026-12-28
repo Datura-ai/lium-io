@@ -13,6 +13,7 @@ from core.wave_rollout import WaveRollout
 from services.executor_rollout import ExecutorRolloutTracker
 from incentive.config import IncentiveConfig
 from services.task_service import JobResult
+from services.wave_node_results import WaveNodeResults
 
 
 @pytest.fixture
@@ -152,6 +153,7 @@ def validator_with_mocks(incentive_redis_service, mock_subtensor_client, mock_se
     validator.redis_service = incentive_redis_service
     validator.subtensor_client = mock_subtensor_client
     validator.miner_service = MagicMock()
+    validator.miner_service.wave_results = WaveNodeResults({})
     validator.snapshot_backup = AsyncMock()
     validator.rollout = WaveRollout(
         ExecutorRolloutTracker(validator.redis_service), validator.miner_service.task_service, validator.default_extra

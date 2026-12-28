@@ -236,8 +236,8 @@ NORMALIZATION_MAP: dict[str, str] = {
 
 # Every V100 board the driver names "Tesla V100-<board>-<16|32>GB[-LS]": SXM2, SXM3 (DGX-2), PCIE, FHHL, DGXS (DGX
 # Station). Listing boards one by one refused each one not listed yet (DGXS, 18 Nov); the VRAM range still judges the
-# card. V100S is another card ("Tesla V100S-PCIE-32GB") and does not match.
-V100_BOARD_NAME_RE = re.compile(r"Tesla V100-[A-Z0-9]+-(16|32)GB(-LS)?")
+# card. The V100S ("Tesla V100S-PCIE-32GB") is the same chip with higher clocks: listed and paid as a V100.
+V100_BOARD_NAME_RE = re.compile(r"Tesla V100S?-[A-Z0-9]+-(16|32)GB(-LS)?")
 V100 = "NVIDIA Tesla V100 Tensor Core GPU"
 # Every other Tesla the driver names without the "NVIDIA " prefix, bare or with its board and size ("Tesla P40",
 # "Tesla P100-PCIE-16GB", "Tesla M40 24GB"): its rate key is "NVIDIA Tesla <model>". A name whose key is not in
