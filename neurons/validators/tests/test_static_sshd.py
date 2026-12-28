@@ -193,10 +193,14 @@ def test_the_image_path_keeps_what_a_session_already_finds(tmp_path):
         assert (result.returncode, result.stderr) == (0, b"")
     assert (etc / "environment").read_text() == image_line + f"PATH={merged}\nHF_TOKEN=x\n" * 2
 
+    # a renter's own variables with the names the login file works with keep their values
+    names = [f"lium_{name}" for name in ("path", "lead", "tail", "shared", "rest", "dir")]
+    renter = {"PATH": path} | {name: f"r{i}" for i, name in enumerate(names, 1)}
+    shown = " ".join(f"${name}" for name in names)
     for before, after in (("/tmp/venv/bin:/usr/bin:/bin:/opt/tool/bin", merged), ("/usr/bin:/bin", path), ("", path)):
-        login_script = f'PATH="{before}"; . {etc}/profile.d/00-lium-path.sh; echo done; printf "%s" "$PATH"'
-        login = subprocess.run(["sh", "-c", login_script], capture_output=True, text=True, timeout=30)
-        assert (login.returncode, login.stdout, login.stderr) == (0, f"done\n{after}", "")
+        login_script = f'PATH="{before}"; . {etc}/profile.d/00-lium-path.sh; echo "{shown}"; printf "%s" "$PATH"'
+        login = subprocess.run(["sh", "-c", login_script], capture_output=True, text=True, timeout=30, env=renter)
+        assert (login.returncode, login.stdout, login.stderr) == (0, f"r1 r2 r3 r4 r5 r6\n{after}", "")
 
 
 @pytest.mark.parametrize("broken", ["sed fails", "profile.d is a file", "the old login file stays"])

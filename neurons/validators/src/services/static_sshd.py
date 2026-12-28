@@ -89,13 +89,13 @@ UNLOCK_SCRIPT = 'rmdir "$1" 2>/dev/null || true'
 # A session keeps the folders it already has: the ones ahead of the first folder it shares with the image stay ahead,
 # the others follow the image's. The last PATH line of /etc/environment wins, so ours takes in the image's own line.
 # Shell builtins only up to the login file: an image may lack sed, and that file may not be writable.
+# The login file works in a subshell, so a renter's variable of the same name keeps its value.
 MERGE_PATH_SCRIPT = (
     'lium_lead=; lium_tail=; lium_shared=; lium_rest="${PATH:+$PATH:}"; '
     'while [ -n "$lium_rest" ]; do lium_dir="${lium_rest%%:*}"; lium_rest="${lium_rest#*:}"; '
-    'case ":$lium_path$lium_tail:" in *":$lium_dir:"*) lium_shared=1;; '
-    '*) if [ -n "$lium_shared" ]; then lium_tail="$lium_tail:$lium_dir"; else lium_lead="$lium_lead$lium_dir:"; fi;; '
-    'esac; done; export PATH="$lium_lead$lium_path$lium_tail"; '
-    "unset lium_path lium_lead lium_tail lium_shared lium_rest lium_dir"
+    'case ":$lium_path$lium_tail:" in (*":$lium_dir:"*) lium_shared=1;; '
+    '(*) if [ -n "$lium_shared" ]; then lium_tail="$lium_tail:$lium_dir"; else lium_lead="$lium_lead$lium_dir:"; fi;; '
+    'esac; done; PATH="$lium_lead$lium_path$lium_tail"'
 )
 ENVIRONMENT_SCRIPT = (
     'image="$PATH"; old=; if [ -r /etc/environment ]; then while IFS= read -r line || [ -n "$line" ]; do '
@@ -106,7 +106,8 @@ ENVIRONMENT_SCRIPT = (
     r"""q="'"; quoted=; rest="$image"; while :; do case "$rest" in """
     r"""*"$q"*) quoted="$quoted${rest%%"$q"*}$q\\$q$q"; rest="${rest#*"$q"}";; *) break;; esac; done; """
     "f=/etc/profile.d/00-lium-path.sh; { mkdir -p /etc/profile.d; "
-    f"printf '%s\\n' \"lium_path=$q$quoted$rest$q\" '{MERGE_PATH_SCRIPT}' > \"$f\" || rm -f \"$f\"; }} 2>/dev/null; "
+    r"""printf '%s\n' 'export PATH="$(' "lium_path=$q$quoted$rest$q" """
+    f"""'{MERGE_PATH_SCRIPT}; printf %s "$PATH")"' > "$f" || rm -f "$f"; }} 2>/dev/null; """
     "{ printf 'PATH=%s\\n' \"$new\"; cat; } | "
     f"if [ -f {IN_CONTAINER_DIR}/SHA256SUMS ]; then "
     "mkdir -p /root/.ssh && tee -a /etc/environment >> /root/.ssh/environment; "
