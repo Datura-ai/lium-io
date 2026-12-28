@@ -14,7 +14,7 @@ import aiohttp
 from core.config import settings
 from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
-from services.redis_service import get_or_adopt_legacy
+from services.redis_service import EXPRESS_REDIS_SLOT, get_or_adopt_legacy
 from services.rental_docker_sdk import RENTAL_NETWORK_LABELS, RENTAL_NETWORK_NAME, RENTAL_NETWORK_OPTIONS
 from services.node_host import trusted_session
 
@@ -624,7 +624,10 @@ class ContainerDownloadSpeedCheck:
             await self._save(ctx, key, state)
         # a failing rented reading only makes the check due now and never counts toward the streak; an open streak keeps
         # its own retry spacing
-        due = now >= state.next_due_at()
+        # a check someone asked for (Recheck, the end of maintenance) reads a standing failure again: the owner may have
+        # just repaired the node, and the stored reading would answer that it still fails
+        stands = state.failing_readings_on_rentals_network >= READINGS_BEFORE_VERDICT
+        due = now >= state.next_due_at() or (stands and EXPRESS_REDIS_SLOT.get())
         if not due and not (state.failures_in_a_row == 0 and await rented_reading_failed_since(ctx, state.at)):
             return self._verdict(ctx, state, probed=False)
         anchor = state.interval_anchor()

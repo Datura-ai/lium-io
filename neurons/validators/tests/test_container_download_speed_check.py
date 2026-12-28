@@ -3,6 +3,7 @@ fetched from PyPI at under 1 Mbps. The check measures from inside a container, t
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
+from services.redis_service import EXPRESS_REDIS_SLOT
 from services.task.checks import container_download_speed as module
 from services.task.checks.container_download_speed import (
     CAP_BYTES,
@@ -251,6 +253,25 @@ async def test_slow_twice_fails_the_node():
         clock.now += 60
         third = await check.run(ctx)
         assert len(runner.commands) == 2 and third.passed is False
+
+
+async def test_a_requested_check_reads_a_standing_failure_again_but_never_confirms_one_early():
+    with flags() as clock:
+        ctx, runner, redis = make_ctx(SLOW, SLOW, FAST)
+        check = ContainerDownloadSpeedCheck()
+
+        async def requested():
+            EXPRESS_REDIS_SLOT.set(True)  # as the express lane does, in its own task
+            return await check.run(ctx)
+
+        await check.run(ctx)
+        clock.now += 60
+        assert (await asyncio.create_task(requested())).passed and len(runner.commands) == 1
+        clock.now += 30 * 60
+        assert not (await check.run(ctx)).passed
+        clock.now += 60
+        repaired = await asyncio.create_task(requested())
+        assert repaired.passed and repaired.event.reason_code == Msg.OK.reason and len(runner.commands) == 3
 
 
 def rented_reading(at: float, *, verdict="fail", min_mbps=10.0, network="lium-rentals") -> str:
