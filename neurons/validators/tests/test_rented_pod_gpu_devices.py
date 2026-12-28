@@ -1,6 +1,7 @@
 """A rented pod whose own container holds fewer GPU device nodes than it rents is a GPU drop, while the host's scrape
 lists every card (dogfood 2 Dec 2026: nvidia-smi in the pod listed 0 GPUs through 8 rented cycles that passed)."""
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ from neurons.validators.src.services.task.messages import RentedGpuDropMessages 
 
 from tests.test_gpu_fault_probe_check import FakeRunner
 from tests.test_gpu_memory_health_check import _report
-from tests.test_rented_gpu_drop_check import ECC_FLAGS, POD_ID, UUIDS, _ctx, _services, _states
+from tests.test_rented_gpu_drop_check import ECC_FLAGS, NOTIFIED, POD_ID, UUIDS, _ctx, _services, _states
 
 
 @pytest.fixture(autouse=True)
@@ -76,33 +77,78 @@ async def test_a_failed_device_read_does_not_recover_the_incident_and_a_full_rea
     assert _states(services) == ["fault", "recovered"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("second_memory_read", [_report("flagged", flags=ECC_FLAGS), _report("error", flags=[])])
-async def test_a_pod_short_of_its_own_gpus_is_reported_before_a_listed_card_fault(context_factory, second_memory_read):
-    services = _services()
-    given = f'[{{"DeviceIDs":["{UUIDS[0]}","{UUIDS[1]}"]}}]'
-    short = f"container_pod1|1|{UUIDS[1]}|{given}\ncontainer_pod2|6\n"
-    full = f"container_pod1|2|{UUIDS[0]} {UUIDS[1]}|{given}\ncontainer_pod2|6\n"
+GIVEN = f'[{{"DeviceIDs":["{UUIDS[0]}","{UUIDS[1]}"]}}]'
+SHORT = f"container_pod1|1|{UUIDS[1]}|{GIVEN}\ncontainer_pod2|6\n"
+FULL = f"container_pod1|2|{UUIDS[0]} {UUIDS[1]}|{GIVEN}\ncontainer_pod2|6\n"
+ECC = _report("flagged", flags=ECC_FLAGS)  # the other pod's card, still listed
+MEMORY_UNREAD = _report("error", flags=[])
+
+
+async def _split_cycle(context_factory, services, ssh: FakeSSH, memory) -> list[dict]:
+    """One cycle of a node split between two renters; what it posted for the first one."""
     pods = [
         rented_gpu_drop.RentedPod(pod_id=POD_ID, container_name="container_pod1", gpu_count=2, status="RUNNING"),
         rented_gpu_drop.RentedPod(pod_id="other", container_name="container_pod2", gpu_count=6, status="RUNNING"),
     ]
-    ecc = _report("flagged", flags=ECC_FLAGS)  # the other pod's card, still listed
+    services.backend.report_rented_gpu_drop.reset_mock()
+    ctx = _ctx(context_factory, services, listed=UUIDS, pods=pods)
+    await RentedGpuDropCheck().run(ctx.model_copy(update={"ssh": ssh, "runner": FakeRunner(memory)}))
+    return [c.kwargs for c in services.backend.report_rented_gpu_drop.await_args_list if c.args[0] == POD_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_memory_read", [ECC, MEMORY_UNREAD])
+async def test_a_pod_short_of_its_own_gpus_is_reported_before_a_listed_card_fault(context_factory, second_memory_read):
+    services = _services()
     posts = []
     for ssh, memory in (
-        (FakeSSH(short), ecc),
-        (FakeSSH(short), second_memory_read),
-        (FakeSSH(error=OSError("ssh gone")), ecc),  # unread devices: the report above stands
-        (FakeSSH(full), ecc),
+        (FakeSSH(SHORT), ECC),
+        (FakeSSH(SHORT), second_memory_read),
+        (FakeSSH(error=OSError("ssh gone")), ECC),  # unread devices: the report above stands
+        (FakeSSH(FULL), second_memory_read),  # the card's fault is reported again, also while its memory is unread
     ):
-        services.backend.report_rented_gpu_drop.reset_mock()
-        ctx = _ctx(context_factory, services, listed=UUIDS, pods=pods)
-        await RentedGpuDropCheck().run(ctx.model_copy(update={"ssh": ssh, "runner": FakeRunner(memory)}))
-        calls = services.backend.report_rented_gpu_drop.await_args_list
-        posts.append([(c.kwargs["faults"], c.kwargs["missing_uuids"]) for c in calls if c.args[0] == POD_ID])
+        calls = await _split_cycle(context_factory, services, ssh, memory)
+        posts.append([(c["faults"], c["missing_uuids"]) for c in calls])
 
     listed_fault = [([FAULT_ECC_UNCORRECTED], [UUIDS[3]])]
     assert posts == [listed_fault, [([FAULT_BELOW_RENTED], [UUIDS[0]])], [], listed_fault]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("memory_answer", [NOTIFIED, None])
+async def test_a_container_loss_counts_from_its_first_short_read_not_from_the_listed_fault(
+    context_factory, memory_answer
+):
+    services = _services(memory_answer)
+    await _split_cycle(context_factory, services, FakeSSH(FULL), ECC)
+    before = datetime.now(UTC).isoformat()
+    await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    after = datetime.now(UTC).isoformat()
+
+    times = []
+    for answer in (None, NOTIFIED):  # a report without an answer is sent again with the same start
+        services.backend.report_rented_gpu_drop.return_value = answer
+        [post] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+        assert post["faults"] == [FAULT_BELOW_RENTED]
+        times += [post["first_seen_at"], post["observed_at"]]
+    assert len(set(times)) == 1 and before <= times[0] <= after
+
+    # a second card lost later counts from its own scrape
+    none_left = FakeSSH(f"container_pod1|0||{GIVEN}\ncontainer_pod2|6\n")
+    [post] = await _split_cycle(context_factory, services, none_left, ECC)
+    assert post["first_seen_at"] == times[0] and post["observed_at"] > after
+
+
+@pytest.mark.asyncio
+async def test_a_report_sent_between_two_short_reads_is_not_newer_than_the_container_loss(context_factory):
+    services = _services(None)
+    await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+    [between] = await _split_cycle(context_factory, services, FakeSSH(error=OSError("ssh gone")), ECC)
+    [loss] = await _split_cycle(context_factory, services, FakeSSH(SHORT), ECC)
+
+    # the backend ignores the count of a scrape older than the newest it has
+    assert between["faults"] == [FAULT_ECC_UNCORRECTED] and loss["faults"] == [FAULT_BELOW_RENTED]
+    assert loss["observed_at"] == between["observed_at"]
 
 
 @pytest.mark.asyncio
