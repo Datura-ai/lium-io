@@ -12,7 +12,8 @@ when it is at least ``MIN_UTILIZATION_PCT`` busy and either
 - a thermal or hardware slowdown bit of the clocks-event reasons is set, or
 - its graphics clock is below ``MIN_CLOCK_RATIO`` of its max clock while no SW power-cap bit explains it
   (a power cap set on purpose also holds the clock down; GpuPowerLimitCheck judges that). A power-cap bit
-  with the power limit still at the card's default explains nothing: that is a host power fault.
+  with the power limit still at the card's default explains nothing: that is a host power fault. On a 700 W module
+  a cap from 70% of the default on explains it no better (DAH-8845, below).
 
 An idle card is not judged: an idle card downclocks by design. A scrape that predates these readings, or a
 driver that lacks the calls, leaves the fields missing and the GPU is not judged either.
@@ -52,6 +53,11 @@ card with the brake bit is a finding on its own (a warning), and collapses as ab
 cycle sees the same GPU braked again with no busy unbraked reading between (``gpu_power_brake_seen``). Only a brake
 reported together with HW_SLOWDOWN (0x88, 0x8c) is confirmed so; a bare 0x80 stays a warning until its prod count is
 known. A held card clears only on a busy reading without the brake too.
+
+DAH-8845: a 700 W module (H100, H200) keeps about two thirds of its max clock under full load even at 70% of its
+power. One that reaches its power cap under half of it gives the renter less than half its speed, whether the cap is
+70% or 100%. Such a reading is confirmed like a brake: a warning first, a collapse once a busy reading in a later
+cycle sees it again, and a held card clears only on a busy reading without it.
 
 A GPU whose clocks a renter locked (DAH-4663, a ``gpu_clock_lock:<uuid>`` record in Redis) is spared only the
 low-clock finding: the lock holds its clock down on purpose, but a thermal or hardware slowdown is still judged.
@@ -106,6 +112,10 @@ MIN_UTILIZATION_PCT = 80
 MIN_CLOCK_RATIO = 0.5
 # A power limit at least this share of the card's default counts as the default (not lowered on purpose).
 POWER_CAP_DEFAULT_RATIO = 0.98
+# DAH-8845: a 700 W module (H100, H200) keeps about two thirds of its max clock at 70% of its power, so there the
+# cap excuses no clock under half of it.
+MODULE_DEFAULT_WATTS = 700
+MODULE_CAP_RATIO = 0.7
 # Each cause judge_gpu can name: its words in the event title, and what the provider should check. A card can
 # report several causes at once, so no text rules out another cause's fix.
 CAUSES: dict[str, tuple[str, str]] = {
@@ -128,8 +138,9 @@ CAUSES: dict[str, tuple[str, str]] = {
     ),
     "power_cap": (
         "its power cap",
-        "The card is held by its power cap although its power limit is at the default: the board or the power "
-        "supply cannot deliver the power. Check the power supply and the GPU power cables.",
+        "The card reaches its power cap at less than half its clock although its power limit is at or near the "
+        "default: the board or the power supply cannot deliver the power, or the card wastes it. Check the power "
+        "supply, the GPU power cables and the board the GPU sits on.",
     ),
     "low_clock": (
         "an unreported cause",
@@ -201,11 +212,12 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
     # judges that). At the default limit, a cap holding a busy card under half its clock is a host power fault.
     limit = _to_number(detail.get("power_limit"))
     default_limit = _to_number(detail.get("power_default_limit"))
+    module = default_limit == MODULE_DEFAULT_WATTS
     cap_at_default = (
         power_capped
         and limit is not None
         and bool(default_limit)
-        and limit >= default_limit * POWER_CAP_DEFAULT_RATIO
+        and limit >= default_limit * (MODULE_CAP_RATIO if module else POWER_CAP_DEFAULT_RATIO)
     )
     low_clock = (
         clock_ratio is not None
@@ -242,7 +254,9 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
         "power_brake": power_brake,
         # Only the brake reported with HW_SLOWDOWN (0x88, 0x8c) is confirmed into a hold: it is the only class the
         # prod log replay covers (review 6223273500). A bare 0x80 is never logged on main, so it only warns for now.
-        "brake_confirmable": power_brake and bool(reasons & CLOCKS_EVENT_REASON_HW_SLOWDOWN),
+        # A module under half its clock at its power cap is confirmed the same way (DAH-8845).
+        "brake_confirmable": (power_brake and bool(reasons & CLOCKS_EVENT_REASON_HW_SLOWDOWN))
+        or (module and low_clock and power_capped),
         # Hard evidence of a heat fault: half the clock gone AND the driver says why. A brake at full clock
         # collapses only once confirmed (GpuThermalThrottleCheck._confirm_brakes).
         "collapsed": bool(thermal_reasons)
@@ -254,8 +268,13 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
 def _clears_hold(detail: dict[str, Any]) -> bool:
     """A busy, judgeable reading with no thermal slowdown or power brake bit: only that proves a held card (DAH-6469,
     DAH-7770). A ratio at or above MIN_CLOCK_RATIO with the bit set is a card still braking (H100, 7 Nov: 0.682 with
-    the bit, collapsed again an hour later at 0.439; a power brake reports the full clock)."""
-    return _judgeable_busy(detail) and not int(_to_number(detail.get("clocks_event_reasons")) or 0) & HOLD_REASONS
+    the bit, collapsed again an hour later at 0.439; a power brake reports the full clock). Nor does a module still
+    slow at its power cap (DAH-8845)."""
+    return (
+        _judgeable_busy(detail)
+        and not int(_to_number(detail.get("clocks_event_reasons")) or 0) & HOLD_REASONS
+        and not (judge_gpu(detail) or {}).get("brake_confirmable")
+    )
 
 
 def _judgeable_busy(detail: dict[str, Any]) -> bool:

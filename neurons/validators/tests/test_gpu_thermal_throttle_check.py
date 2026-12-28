@@ -793,6 +793,84 @@ async def test_a_dry_run_writes_no_brake_sighting(context_factory, monkeypatch):
 
 
 # --------------------------------------------------------------------------------------------------
+# DAH-8845: a 700 W module that reaches its power cap under half its clock
+# --------------------------------------------------------------------------------------------------
+def capped_module(**overrides: Any) -> dict[str, Any]:
+    return h100(
+        **{
+            "graphics_speed": 600,
+            "clocks_event_reasons": SW_POWER_CAP,
+            "power_limit": 630,
+            "power_default_limit": 700,
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [490, 630, 700])
+async def test_a_module_under_half_its_clock_at_its_power_cap_warns_then_collapses(context_factory, limit):
+    redis = FakeRedis()
+
+    first = await run(context_factory, capped_module(power_limit=limit), redis=redis)
+    second = await run(context_factory, capped_module(power_limit=limit), redis=redis)
+
+    assert first.passed is True
+    assert first.event.reason_code == Msg.THROTTLED.reason
+    assert first.event.what_we_saw["gpus"][0]["causes"] == ["power_cap"]
+    assert second.passed is False
+    assert second.event.reason_code == Msg.COLLAPSED.reason
+    assert second.event.event == "GPU clock collapsed by its power cap"
+    assert json.loads(redis.store[_hold_key(context_factory)])["gpus"] == ["GPU-aaaa"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row",
+    [
+        capped_module(power_limit=490, graphics_speed=1290),  # healthy at 70% of its power
+        capped_module(power_limit=420),  # capped lower than that: GpuPowerLimitCheck judges the cap
+        capped_module(power_limit=490, power_default_limit=600),  # another model: some run so when healthy
+    ],
+    ids=["healthy", "lower-cap", "other-model"],
+)
+async def test_a_capped_card_that_is_no_slow_module_passes_however_often_it_is_seen(context_factory, row):
+    redis = FakeRedis()
+
+    results = [await run(context_factory, row, redis=redis) for _ in range(2)]
+
+    assert [result.event.reason_code for result in results] == [Msg.OK.reason] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_slow_module_on_a_rented_node_only_warns_and_is_held_once_free(context_factory):
+    redis = FakeRedis()
+
+    await run(context_factory, capped_module(), rented=True, redis=redis)
+    rented = await run(context_factory, capped_module(), rented=True, redis=redis)
+    free = await run(context_factory, IDLE_ROW, redis=redis)
+
+    assert rented.passed is True
+    assert rented.event.reason_code == Msg.THROTTLED.reason
+    assert free.passed is False
+    assert free.event.what_we_saw["held_gpu_uuids"] == ["GPU-aaaa"]
+
+
+@pytest.mark.asyncio
+async def test_a_held_module_stays_while_it_is_slow_under_load_and_clears_at_its_normal_clock(context_factory):
+    redis = FakeRedis()
+    await run(context_factory, capped_module(), redis=redis)
+    await run(context_factory, capped_module(), redis=redis)
+
+    slow = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(capped_module()))
+    repaired = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(capped_module(graphics_speed=1410)))
+
+    assert slow.passed is False
+    assert slow.event.what_we_saw["collapsed_count"] == 1
+    assert repaired.passed is True
+
+
+# --------------------------------------------------------------------------------------------------
 # DAH-6469: the validator loads a held node's cards itself
 # --------------------------------------------------------------------------------------------------
 @pytest.mark.asyncio
