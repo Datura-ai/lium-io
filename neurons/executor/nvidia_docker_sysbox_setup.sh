@@ -1073,6 +1073,9 @@ docker_reload_runtime() {
     # dockerd rejects still exits 0, so the runtime Docker reports is read back
     [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] && return 0
     systemctl is-active -q docker || return 0
+    # Docker 29.0 to 29.2 loses its configured DNS servers on a reload, so containers started later resolve nothing
+    # (moby#52060). There the new path waits for Docker's next start.
+    docker_version_ge 29 0 && ! docker_version_ge 29 3 && return 0
     systemctl reload docker || return 1
     # the reload only signals dockerd, which applies it a moment later: until then `docker info` shows the old path
     local i

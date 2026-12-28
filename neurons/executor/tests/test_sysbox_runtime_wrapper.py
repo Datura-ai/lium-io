@@ -399,10 +399,30 @@ def test_the_reload_waits_for_docker_to_report_the_new_runtime(tmp_path, reads_b
         f"[ $n -gt {reads_before_applied} ] && p=/new || p=/old; "
         "echo '{\"sysbox-runc\": {\"path\": \"'$p'\"}}'; }\n"
     )
+    stubs += "docker_version_ge() { return 0; }\n"
     script = stubs + _function("docker_reload_runtime") + "docker_reload_runtime /new\n"
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                          env={k: v for k, v in os.environ.items() if k != "SYSBOX_SETUP_HOST_ROOT"})
     assert (out.returncode == 0) == ok, out.stderr
+
+
+@pytest.mark.parametrize(
+    "version, reloads", [("28.5.2", True), ("29.0.0", False), ("29.1.3", False), ("29.2.1", False), ("29.3.0", True)]
+)
+def test_a_docker_that_loses_its_dns_on_a_reload_is_not_reloaded(tmp_path, version, reloads):
+    called = tmp_path / "called"
+    script = (
+        f"systemctl() {{ [ $1 = reload ] && touch {called}; return 0; }}\n"
+        f"docker() {{ [ $1 = version ] && echo {version} || echo '{{\"sysbox-runc\": {{\"path\": \"/new\"}}}}'; }}\n"
+        + "".join(_function(n) for n in ("version_ge", "docker_server_version"))
+        + 'docker_version_ge() { version_ge "$(docker_server_version)" "$1" "$2"; }\n'
+        + _function("docker_reload_runtime")
+        + "docker_reload_runtime /new\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                         env={k: v for k, v in os.environ.items() if k != "SYSBOX_SETUP_HOST_ROOT"})
+    assert out.returncode == 0, out.stderr
+    assert called.exists() == reloads
 
 
 def test_install_runtime_wrapper_mode_answers_one_line_without_root():
