@@ -140,9 +140,10 @@ CAUSES: dict[str, tuple[str, str]] = {
     ),
     "power_cap": (
         "its power cap",
-        "The card reaches its power cap at less than half its clock, or under a load a healthy card runs far below "
-        "it, although its power limit is at or near the default: the board or the power supply cannot deliver the "
-        "power, or the card wastes it. Check the power supply, the GPU power cables and the board the GPU sits on.",
+        "The card reaches its power cap at less than half its clock, or under a load that leaves a healthy card far "
+        "below the cap, although its power limit is at or near the default: the board or the power supply cannot "
+        "deliver the power, or the card wastes it. Check the power supply, the GPU power cables and the board the "
+        "GPU sits on.",
     ),
     "low_clock": (
         "an unreported cause",
