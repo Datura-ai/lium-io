@@ -682,6 +682,8 @@ CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS = 600
 CACHE_SIZE_READ_TIMEOUT_SECONDS = 90
 # Allow a full size read and removal timeout, plus the disk readings before and after.
 CACHE_RECLAIM_TIMEOUT_SECONDS = 900
+# One deadline for the volume listing and all inspect retries under the node's sizing lock.
+VOLUME_SIZING_TIMEOUT_SECONDS = 300
 _KIB_PER_GIB = 1024 * 1024
 _LOCAL_VOLUME_TIMEOUT_THRESHOLD_GB = 100
 _LOCAL_VOLUME_TIMEOUT_BASE_SEC = 30
@@ -6962,6 +6964,7 @@ class DockerService:
         error = ''
         try:
             process = await ssh_client.create_process(command)
+            timed_out = False
             try:
                 if stdin_data is not None:
                     process.stdin.write(stdin_data)
@@ -6973,11 +6976,14 @@ class DockerService:
                     status, error = await asyncio.wait_for(streamed, timeout=timeout)
                 else:
                     status, error = await streamed
+            except TimeoutError:
+                timed_out = True
+                raise
             finally:
                 try:
                     await _close_channel_within(process, _STREAM_CHANNEL_CLOSE_TIMEOUT_SECONDS)
                 except SshSessionMayStillBeTakenError:
-                    if not asyncio.current_task().cancelling():
+                    if not timed_out and not asyncio.current_task().cancelling():
                         raise
         except TimeoutError:
             status = False
@@ -14247,7 +14253,7 @@ class DockerService:
 
                     # resolve effective sizing, then create docker volume
                     current_step = "volume_sizing"
-                    sizing = await self.resolve_volume_sizing(
+                    resolve_sizing = self.resolve_volume_sizing(
                         ssh_client=ssh_client,
                         payload=payload,
                         log_tag=log_tag,
@@ -14257,6 +14263,7 @@ class DockerService:
                         locked_df_error=locked_df_error,
                         flatten_copy_bytes=flatten_copy,
                     )
+                    sizing = await asyncio.wait_for(resolve_sizing, VOLUME_SIZING_TIMEOUT_SECONDS)
                     effective_volume_limit_gb = sizing.volume_limit_gb
                     effective_storage_limit_gb = sizing.storage_limit_gb
                     # only when a cache removal failed (the reclaim clamped the volume): checked on the final size,

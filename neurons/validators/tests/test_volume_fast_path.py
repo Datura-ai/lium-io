@@ -727,6 +727,40 @@ async def test_a_stalled_disk_read_during_cache_reclaim_releases_the_sizing_lock
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", ["ls", "inspect"])
+async def test_a_stalled_docker_volume_read_releases_the_sizing_lock(svc, monkeypatch, stall_at):
+    ssh_client = _deploy_ssh_client()
+    _patch_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.delattr(svc, "resolve_volume_sizing")
+    monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock(return_value=False))
+    monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=_disabled_plugin_probe()))
+    monkeypatch.setattr(docker_service_module, "wait_for_node_flatten", AsyncMock(return_value=90 * _SIZING_GB))
+    monkeypatch.setattr(docker_service_module, "VOLUME_SIZING_TIMEOUT_SECONDS", 0.01)
+    payload = _create_payload()
+    lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
+        docker_service_module.executor_key(payload), asyncio.Lock()
+    )
+    run = ssh_client.run
+    stalled = AsyncMock(side_effect=_hang)
+
+    async def read(command, *args, **kwargs):
+        if command.startswith(f"/usr/bin/docker volume {stall_at} "):
+            assert lock.locked()
+            return await stalled(command)
+        if command.startswith("/usr/bin/docker volume ls "):
+            return Mock(exit_status=0, stdout="volume_sibling vloopback:latest\n")
+        return await run(command, *args, **kwargs)
+
+    ssh_client.run = read
+    result = await asyncio.wait_for(_run_create_container(svc, payload), 5)
+
+    stalled.assert_awaited_once()
+    assert result.failure_step == "volume_sizing"
+    svc.create_local_volume.assert_not_awaited()
+    assert not lock.locked()
+
+
+@pytest.mark.asyncio
 async def test_sizing_wait_expiry_during_a_siblings_cache_reclaim_is_not_a_host_failure(svc, monkeypatch):
     _patch_happy(svc, monkeypatch, _deploy_ssh_client())
     monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=None))
