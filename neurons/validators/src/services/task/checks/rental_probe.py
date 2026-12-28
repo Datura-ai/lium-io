@@ -32,6 +32,7 @@ from core.nvidia_driver import (
 )
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
+from services.node_check_locks import NodeOfMiner
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
 from services.redis_service import (
     RENTAL_PROBE_FAILED_PREFIX,
@@ -1940,6 +1941,16 @@ async def _step_teardown(
 # Passed probes' teardowns still running: the loop keeps only a weak reference to a task.
 _TEARDOWNS_AFTER_VERDICT: set[asyncio.Task] = set()
 _TEARDOWN_TASK_PREFIX = "rental-probe-teardown:"
+
+
+def _teardown_task_name(node: NodeOfMiner) -> str:
+    return f"{_TEARDOWN_TASK_PREFIX}{node.miner_hotkey}:{node.executor_id}"
+
+
+def running_teardown_of_node(node: NodeOfMiner) -> asyncio.Task | None:
+    return next((task for task in _TEARDOWNS_AFTER_VERDICT if task.get_name() == _teardown_task_name(node)), None)
+
+
 # executor uuid -> the teardown of a probe that passed in a cycle with deferred proofs (True once the container is
 # removed); the deferred proofs wait on it (DAH-7730)
 _TEARDOWN_OF_EXECUTOR: dict[str, asyncio.Task[bool]] = {}
@@ -1991,7 +2002,8 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
     A teardown that does not finish clears the pass stamp, so the next cycle probes the node again, as
     an inconclusive run would; the leftover goes to the by-name removal and the stale-container sweep.
     """
-    task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=f"{_TEARDOWN_TASK_PREFIX}{ctx.miner_hotkey}")
+    node = NodeOfMiner.of(ctx.miner_hotkey, ctx.executor.uuid)
+    task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=_teardown_task_name(node))
     _TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(_TEARDOWNS_AFTER_VERDICT.discard)
     _PROBES_IN_FLIGHT[outcome.pod_id] = task
@@ -2000,14 +2012,20 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
         _TEARDOWN_OF_EXECUTOR[ctx.executor.uuid] = task
 
 
-async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float) -> None:
-    """Wait for the miner's background teardowns, so they end before the cycle removes the validator's SSH key.
+async def wait_for_teardowns_after_verdict(
+    miner_hotkey: str, max_seconds: float, executor_id: str | None = None
+) -> None:
+    """Wait for the miner's background teardowns (an express run: its one node's), so they end before the cycle removes the validator's SSH key.
 
     A teardown still running when the key goes fails with Permission denied and leaves its container to the
     stale-container sweep. The wait is capped at the teardown's deadline and at max_seconds, the time the miner's job
     has left; a teardown past either is left running.
     """
-    pending = [t for t in _TEARDOWNS_AFTER_VERDICT if t.get_name() == f"{_TEARDOWN_TASK_PREFIX}{miner_hotkey}"]
+    if executor_id is None:
+        pending = [t for t in _TEARDOWNS_AFTER_VERDICT if t.get_name().startswith(f"{_TEARDOWN_TASK_PREFIX}{miner_hotkey}:")]
+    else:
+        teardown = running_teardown_of_node(NodeOfMiner.of(miner_hotkey, executor_id))
+        pending = [teardown] if teardown else []
     if pending and max_seconds > 0:
         await asyncio.wait(pending, timeout=min(_teardown_deadline_seconds(), max_seconds))
 
