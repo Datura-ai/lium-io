@@ -1214,10 +1214,10 @@ class InstalledPluginSSHClient(RecordingSSHClient):
             if not self.reference:
                 return SimpleNamespace(stdout="", stderr="no such plugin", exit_status=1)
             return SimpleNamespace(stdout="false\n" if self.disabled else "true\n", stderr="", exit_status=0)
-        if command.startswith("/usr/bin/docker ps -aq --filter volume="):
+        if command.startswith(("/usr/bin/docker ps -aq --filter volume=", "/usr/bin/docker ps -a --filter volume=")):
             return SimpleNamespace(stdout=self.holders, stderr="", exit_status=0)
-        if command.startswith("pods=$(/usr/bin/docker ps -q --filter volume="):
-            return SimpleNamespace(stdout="", stderr="", exit_status=1 if self.running else 0)
+        if "docker plugin disable " in command and self.running and not command.endswith(" -f"):
+            return SimpleNamespace(stdout="", stderr="plugin is in use", exit_status=1)
         if command.startswith("/usr/bin/docker plugin enable "):
             self.disabled = False
         if command.startswith("/usr/bin/docker volume rm ") and self.disabled:
@@ -1334,9 +1334,12 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reference, running, other_pod_starts", [
+@pytest.mark.parametrize("reference, sibling, other_pod_starts", [
     (docker_service_module.S3FS_PLUGIN_IMAGE, "", True),  # another start has the Volume but no container yet
-    (docker_service_module.S3FS_PLUGIN_IMAGE, "0123456789ab\n", False),
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "running pod_next\n", False),
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "created pod_next\n", False),  # between Docker create and start
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "exited pod_next__prev\n", False),
+    (docker_service_module.S3FS_PLUGIN_IMAGE, "late", False),  # Docker takes the Volume after the listing
     # a reboot: only the pod's own stopped container has the Volume, whose keys may be new
     (docker_service_module.S3FS_PLUGIN_IMAGE, "", False),
     # review on #2397: that container keeps the volume, so `plugin rm` failed after `disable -f` and the pod came back
@@ -1344,9 +1347,10 @@ async def test_an_instance_of_another_build_is_removed_with_its_volume_or_the_re
     ("docker.io/mochoa/s3fs-volume-plugin:latest", "", False),
 ])
 async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
-    docker_service, monkeypatch, reference, running, other_pod_starts
+    docker_service, monkeypatch, reference, sibling, other_pod_starts
 ):
-    ssh_client = InstalledPluginSSHClient(reference, holders="0123456789ab\n", running=running)
+    holders = "" if sibling == "late" else "exited pod_own__prev\nexited kept_unmounted_own_123\n" + sibling
+    ssh_client = InstalledPluginSSHClient(reference, holders=holders, running=sibling)
     monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
 
     is_success, _ = await docker_service.create_s3fs_volume(
@@ -1357,22 +1361,20 @@ async def test_a_start_reuses_the_volume_plugin_only_while_another_pod_needs_it(
         sysbox_subuid_base=None,
         cache_before=0,
         reuse_enabled=lambda: other_pod_starts,
+        own_names=("pod_own", "kept_unmounted_own_"),
     )
 
     assert is_success is True
     alias = "s3fs-celium-volume-safe"
-    assert not any("docker volume rm" in c or f"plugin rm {alias}" in c for c in ssh_client.commands)
+    if sibling != "late":
+        assert not any("docker volume rm" in c or f"plugin rm {alias}" in c for c in ssh_client.commands)
     changes = [c for c in ssh_client.commands if "docker plugin" in c and "plugin inspect" not in c]
-    disable = (
-        "pods=$(/usr/bin/docker ps -q --filter volume=celium-volume-safe) && "
-        f'[ -z "$pods" ] && /usr/bin/docker plugin disable {alias} -f'
-    )
-    if other_pod_starts:
+    if sibling == "late":
+        assert len(changes) == 1 and changes[0].endswith(f"docker plugin disable {alias}")
+    elif other_pod_starts or sibling:
         assert changes == []
-    elif running:
-        assert changes == [disable]  # the host ends it before the disable
     else:
-        assert changes[0] == disable
+        assert changes[0].endswith(f"docker plugin disable {alias} -f")
         assert any(f"plugin set {alias} AWSACCESSKEYID=" in c for c in changes)
         assert changes[-1] == f"/usr/bin/docker plugin enable {alias}"
     command = docker_service.execute_and_stream_logs.await_args.kwargs["command"]
@@ -1457,7 +1459,7 @@ async def test_the_cache_disk_is_set_up_between_disable_and_enable(docker_servic
     )
 
     alias = "s3fs-celium-volume-safe"
-    order = [f"docker plugin disable {alias} -f", "s3fs_cache_ready", f"docker plugin enable {alias}"]
+    order = [f"docker plugin disable {alias}", "s3fs_cache_ready", f"docker plugin enable {alias}"]
     positions = [next(i for i, c in enumerate(ssh_client.commands) if step in c) for step in order]
     assert positions == sorted(positions)
     # the cache options are the plugin's own (s3fs_volume_plugin/s3fs): in the mount options a Docker restart would

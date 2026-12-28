@@ -10612,6 +10612,7 @@ class DockerService:
         cache_before: float,
         reuse_enabled: Callable[[], bool] = lambda: False,
         volume_turn: Callable[[], contextlib.AbstractAsyncContextManager[None]] = contextlib.nullcontext,
+        own_names: tuple[str, ...] = (),
     ):
         """From `cache_before` (time.monotonic()) on the host makes no cache disk: the Volume then works without one."""
         # The name arrives from the backend and lands in a plugin alias, a volume
@@ -10665,6 +10666,7 @@ class DockerService:
             cache_before=cache_before,
             reuse_enabled=reuse_enabled,
             volume_turn=volume_turn,
+            own_names=own_names,
         )
 
         create_command: str = (
@@ -10713,22 +10715,42 @@ class DockerService:
         cache_before: float,
         reuse_enabled: Callable[[], bool],
         volume_turn: Callable[[], contextlib.AbstractAsyncContextManager[None]],
+        own_names: tuple[str, ...],
     ) -> list[asyncssh.SSHCompletedProcess]:
         """Install and configure the plugin instance that serves this one volume."""
-        # A disable cuts every pod on the instance off its Volume, so another pod's running one stays as it is. A pod
-        # alone with it (its own old container is stopped by now) gets it set up again: the backend may have replaced
-        # the keys, and a restart of Docker drops the cache disk
-        enabled = await ssh_client.run(f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}")
+        # A disable can outlive volume_turn on the host. The next start waits for it or supersedes it before attaching.
+        turn = uuid4().hex
+        lock = f"/proc/1/root/run/lium-{plugin_alias}.lock"
+        enabled = await ssh_client.run(
+            f"{{ flock -E 75 -w {S3FS_SETUP_SIZING_LOCK_SECONDS} 9 && echo {turn} >&9; }} 9<>{lock}; "
+            "[ $? -ne 75 ] || exit 75; "  # without the lock (no flock, /run not writable) the driver stays as it is
+            f"/usr/bin/docker plugin inspect --format '{{{{.Enabled}}}}' {plugin_alias}"
+        )
+        if enabled.exit_status == 75:
+            raise RuntimeError("Could not take the Volume's driver lock")
         if enabled.exit_status == 0 and (enabled.stdout or "").strip() == "true":
             # no pod begins to start with the Volume from here until the disable has ended
             async with volume_turn():
                 if reuse_enabled():  # asked after the host read, which can outlast the sizing turn
                     return []
-                # one command on the host; a list it cannot read counts as a running pod. -f, because the pod's own
-                # volume already keeps the driver in use and Docker refuses to disable it without
+                volume = shlex.quote(volume_info.name)
+                holders = await ssh_client.run(
+                    f"/usr/bin/docker ps -a --filter volume={volume} --format '{{{{.State}}}} {{{{.Names}}}}'"
+                )
+                if holders.exit_status != 0 or reuse_enabled():
+                    return []
+                # Include a sibling between create and start. Only our own parked copies need -f to refresh the keys.
+                copies = [row.partition(" ") for row in (holders.stdout or "").splitlines()]
+                if any(state != "exited" or not name.startswith(own_names) for state, _, name in copies):
+                    return []
+                # Docker counts even an unused S3 handle as a use. Let it refuse both operations if the volume is taken.
+                release = "" if copies else (
+                    f"case $(/usr/bin/docker volume inspect --format '{{{{.Driver}}}}' {volume}) in "
+                    f"{plugin_alias}|{plugin_alias}:latest) /usr/bin/docker volume rm {volume} ;; esac; "
+                )
                 disabled = await ssh_client.run(
-                    f"pods=$(/usr/bin/docker ps -q --filter volume={shlex.quote(volume_info.name)}) && "
-                    f'[ -z "$pods" ] && /usr/bin/docker plugin disable {plugin_alias} -f'
+                    f'exec 9<>{lock}; flock -n 9 && read -r latest <&9 && [ "$latest" = {turn} ] || exit 1; '
+                    f"{release}/usr/bin/docker plugin disable {plugin_alias}" + (" -f" if copies else "")
                 )
             if disabled.exit_status != 0:
                 return [disabled]
@@ -14500,6 +14522,8 @@ class DockerService:
                         volume_turn=lambda: inflight_creates.external_volume_turn(
                             executor_key(payload), external_volume_info.name
                         ),
+                        # what an edit or reboot parks: the pod's name plus a suffix, or its kept copies
+                        own_names=(container_name, _kept_container_prefix(container_name)),
                     )
                     if success:
                         # Add profiler for docker volume creation
