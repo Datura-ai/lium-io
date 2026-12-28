@@ -727,8 +727,17 @@ async def test_a_stalled_disk_read_during_cache_reclaim_releases_the_sizing_lock
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stall_at", ["ls", "inspect"])
-async def test_a_stalled_docker_volume_read_releases_the_sizing_lock(svc, monkeypatch, stall_at):
+@pytest.mark.parametrize(
+    "stall_at, step, overrides",
+    [
+        ("volume ls", "volume_sizing", {}),
+        ("volume inspect", "volume_sizing", {}),
+        ("image inspect", "encrypted_volume_image_inspect", dict(is_sysbox=True, enable_volume_encryption=True)),
+        # the full-node flatten budget read, still reported under the step before it
+        ("image inspect", "volume_host_probe", dict(is_sysbox=True, disk_share=1.0)),
+    ],
+)
+async def test_a_stalled_docker_read_releases_the_sizing_lock(svc, monkeypatch, stall_at, step, overrides):
     ssh_client = _deploy_ssh_client()
     _patch_happy(svc, monkeypatch, ssh_client)
     monkeypatch.delattr(svc, "resolve_volume_sizing")
@@ -736,7 +745,8 @@ async def test_a_stalled_docker_volume_read_releases_the_sizing_lock(svc, monkey
     monkeypatch.setattr(svc, "probe_volume_host", AsyncMock(return_value=_disabled_plugin_probe()))
     monkeypatch.setattr(docker_service_module, "wait_for_node_flatten", AsyncMock(return_value=90 * _SIZING_GB))
     monkeypatch.setattr(docker_service_module, "VOLUME_SIZING_TIMEOUT_SECONDS", 0.01)
-    payload = _create_payload()
+    monkeypatch.setattr(svc, "probe_prerun_host", AsyncMock(return_value=None))
+    payload = _create_payload().model_copy(update=overrides)
     lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
         docker_service_module.executor_key(payload), asyncio.Lock()
     )
@@ -744,7 +754,7 @@ async def test_a_stalled_docker_volume_read_releases_the_sizing_lock(svc, monkey
     stalled = AsyncMock(side_effect=_hang)
 
     async def read(command, *args, **kwargs):
-        if command.startswith(f"/usr/bin/docker volume {stall_at} "):
+        if command.startswith(f"/usr/bin/docker {stall_at} "):
             assert lock.locked()
             return await stalled(command)
         if command.startswith("/usr/bin/docker volume ls "):
@@ -755,7 +765,7 @@ async def test_a_stalled_docker_volume_read_releases_the_sizing_lock(svc, monkey
     result = await asyncio.wait_for(_run_create_container(svc, payload), 5)
 
     stalled.assert_awaited_once()
-    assert result.failure_step == "volume_sizing"
+    assert result.failure_step == step
     svc.create_local_volume.assert_not_awaited()
     assert not lock.locked()
 

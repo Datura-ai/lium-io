@@ -682,7 +682,7 @@ CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS = 600
 CACHE_SIZE_READ_TIMEOUT_SECONDS = 90
 # Allow a full size read and removal timeout, plus the disk readings before and after.
 CACHE_RECLAIM_TIMEOUT_SECONDS = 900
-# One deadline for the volume listing and all inspect retries under the node's sizing lock.
+# Deadline for each read under the node's sizing lock; the volume listing's covers all inspect retries.
 VOLUME_SIZING_TIMEOUT_SECONDS = 300
 _KIB_PER_GIB = 1024 * 1024
 _LOCAL_VOLUME_TIMEOUT_THRESHOLD_GB = 100
@@ -14109,11 +14109,12 @@ class DockerService:
                 )
                 if use_encrypted_volume:
                     current_step = "encrypted_volume_image_inspect"
-                    if not await self._image_has_encrypted_volume_label(
+                    label_read = self._image_has_encrypted_volume_label(
                         ssh_client,
                         payload.docker_image,
                         host_probe=host_probe,
-                    ):
+                    )
+                    if not await asyncio.wait_for(label_read, VOLUME_SIZING_TIMEOUT_SECONDS):
                         use_encrypted_volume = False
                         volume_encryption_status = VolumeEncryptionStatus.UNSUPPORTED_IMAGE
                         await self.stream_log(
@@ -14143,9 +14144,8 @@ class DockerService:
                 ):
                     current_step = "encrypted_volume_check"
                     try:
-                        holds_gocryptfs = await self._volume_holds_gocryptfs(
-                            ssh_client, payload.local_volume, default_extra
-                        )
+                        volume_check = self._volume_holds_gocryptfs(ssh_client, payload.local_volume, default_extra)
+                        holds_gocryptfs = await asyncio.wait_for(volume_check, VOLUME_SIZING_TIMEOUT_SECONDS)
                     except WorkspaceVolumeMissingError:
                         current_step = WORKSPACE_VOLUME_MISSING_STEP
                         raise
@@ -14247,9 +14247,10 @@ class DockerService:
                         and payload.disk_share is not None
                         and payload.disk_share >= 1.0
                     ):
-                        flatten_copy = await _flatten_sizing_budget(
+                        flatten_budget = _flatten_sizing_budget(
                             ssh_client, payload.docker_image, container_name, image_facts, is_custom_build=is_custom_build
                         )
+                        flatten_copy = await asyncio.wait_for(flatten_budget, VOLUME_SIZING_TIMEOUT_SECONDS)
 
                     # resolve effective sizing, then create docker volume
                     current_step = "volume_sizing"
