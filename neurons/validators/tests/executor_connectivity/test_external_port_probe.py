@@ -81,6 +81,31 @@ async def test_the_validator_tests_only_the_ports_whose_outside_request_failed(m
 
 
 @pytest.mark.asyncio
+async def test_queued_chunks_leave_room_for_a_published_sample(mocker):
+    from services.executor_connectivity import port_verifiers
+
+    slots = asyncio.Semaphore(2)
+    mocker.patch.object(port_verifiers, "_PROBE_SLOTS", slots)
+    mocker.patch.object(port_verifiers, "_CHUNK_SLOTS", asyncio.Semaphore(1))
+    ports = [PortPair(9000 + i, 9000 + i) for i in range(3 + 64 + 10)]
+    other, _ = _verifier(mocker, lambda sample: sample if slots.locked() else None)
+    samples = []
+
+    async def reached(host, asked, token):
+        if len(asked) > 3:
+            # A second node needs its sample while this chunk is still in flight and the next is queued.
+            result = await other.verify(PORTS[:3], ssh_client=mocker.Mock(), host="5.6.7.8")
+            samples.append(result.external)
+        return asked
+
+    batch, _ = _verifier(mocker, None)
+    batch.external_probe.reached.side_effect = reached
+    await asyncio.wait_for(batch.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4"), 1)
+
+    assert samples == ["passed", "passed"]
+
+
+@pytest.mark.asyncio
 async def test_batch_skips_the_validator_fetch_when_the_prober_reached_every_port(mocker):
     verifier, port_tester = _verifier(mocker, lambda sample: sample)
 
