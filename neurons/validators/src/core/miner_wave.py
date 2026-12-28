@@ -130,12 +130,16 @@ class MinerWave:
         """One miner's wave request; its new executors that passed are listed now, and its unrented nodes that
         failed with an availability error are hidden now (DAH-5635), not at the cycle's end."""
         job = await self.miner_service.request_job_to_miner(**kwargs, hold_rollout_resets=True)
-        await self.miner_service.publish_new_executors_at_pass(job)
-        # DAH-6951: off the job's path: its registry read must not hold the job's results past the cycle's wait
-        publish = asyncio.create_task(self.miner_service.publish_unreachable_early(job))
+        # DAH-6951: off the job's path: a slow Redis or registry must not hold the job's results past the cycle's wait
+        publish = asyncio.create_task(self._publish_early(job))
         self.early_publishes.add(publish)
         publish.add_done_callback(self.early_publishes.discard)
         return job
+
+    async def _publish_early(self, job: dict | None) -> None:
+        await self.miner_service.publish_gpu_set_changes(job)
+        await self.miner_service.publish_new_executors_at_pass(job)
+        await self.miner_service.publish_unreachable_early(job)
 
     async def stop_early_publishes(self) -> None:
         for publish in self.early_publishes:
