@@ -5,12 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 from neurons.validators.src.services.task.checks import RentedGpuDropCheck, rented_gpu_drop
-from neurons.validators.src.services.task.checks.rented_gpu_drop import FAULT_BELOW_RENTED
+from neurons.validators.src.services.task.checks.rented_gpu_drop import (
+    FAULT_BELOW_RENTED,
+    FAULT_ECC_UNCORRECTED,
+)
 from neurons.validators.src.services.task.messages import RentedGpuDropMessages as Msg
 
 from tests.test_gpu_fault_probe_check import FakeRunner
 from tests.test_gpu_memory_health_check import _report
-from tests.test_rented_gpu_drop_check import UUIDS, _ctx, _services, _states
+from tests.test_rented_gpu_drop_check import ECC_FLAGS, POD_ID, UUIDS, _ctx, _services, _states
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +74,35 @@ async def test_a_failed_device_read_does_not_recover_the_incident_and_a_full_rea
     healed = await _cycle(context_factory, services, FakeSSH("container_pod1|8\n"))
     assert healed.event.reason_code == Msg.RECOVERED.reason
     assert _states(services) == ["fault", "recovered"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_memory_read", [_report("flagged", flags=ECC_FLAGS), _report("error", flags=[])])
+async def test_a_pod_short_of_its_own_gpus_is_reported_before_a_listed_card_fault(context_factory, second_memory_read):
+    services = _services()
+    given = f'[{{"DeviceIDs":["{UUIDS[0]}","{UUIDS[1]}"]}}]'
+    short = f"container_pod1|1|{UUIDS[1]}|{given}\ncontainer_pod2|6\n"
+    full = f"container_pod1|2|{UUIDS[0]} {UUIDS[1]}|{given}\ncontainer_pod2|6\n"
+    pods = [
+        rented_gpu_drop.RentedPod(pod_id=POD_ID, container_name="container_pod1", gpu_count=2, status="RUNNING"),
+        rented_gpu_drop.RentedPod(pod_id="other", container_name="container_pod2", gpu_count=6, status="RUNNING"),
+    ]
+    ecc = _report("flagged", flags=ECC_FLAGS)  # the other pod's card, still listed
+    posts = []
+    for ssh, memory in (
+        (FakeSSH(short), ecc),
+        (FakeSSH(short), second_memory_read),
+        (FakeSSH(error=OSError("ssh gone")), ecc),  # unread devices: the report above stands
+        (FakeSSH(full), ecc),
+    ):
+        services.backend.report_rented_gpu_drop.reset_mock()
+        ctx = _ctx(context_factory, services, listed=UUIDS, pods=pods)
+        await RentedGpuDropCheck().run(ctx.model_copy(update={"ssh": ssh, "runner": FakeRunner(memory)}))
+        calls = services.backend.report_rented_gpu_drop.await_args_list
+        posts.append([(c.kwargs["faults"], c.kwargs["missing_uuids"]) for c in calls if c.args[0] == POD_ID])
+
+    listed_fault = [([FAULT_ECC_UNCORRECTED], [UUIDS[3]])]
+    assert posts == [listed_fault, [([FAULT_BELOW_RENTED], [UUIDS[0]])], [], listed_fault]
 
 
 @pytest.mark.asyncio

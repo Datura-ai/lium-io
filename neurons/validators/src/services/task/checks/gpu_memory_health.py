@@ -416,8 +416,8 @@ class GpuMemoryHealthCheck:
     a GPU ban: verified job info is cleared, so it is not rented again until the host resets or
     replaces the card, and the failure is fatal only when no renter's pod is running (a live rental
     keeps being verified and billed). Under a live rental the verified job is cleared only when no
-    listed card still works, and only if the cycle fails (ResultHandler): the reset sets the node
-    inactive, which stops the rental's billing. Otherwise the renter keeps the rental and pays for it.
+    listed card works (of the renters' cards, when the backend names them), and only if the cycle
+    fails (ResultHandler): the reset sets the node inactive, which stops the rental's billing. Otherwise the renter keeps the rental and pays for it.
     DAH-4683: the failure is also a GPU_MEMORY_HEALTH_FAILED
     availability entry, so the backend hides the node and refuses new rentals while leaving a rental
     already on it alone: a split-rented node with one live pod otherwise kept its broken free card
