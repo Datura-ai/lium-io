@@ -272,6 +272,18 @@ def test_fallback_owns_bringup_when_image_never_starts_sshd(harness):
     assert harness.watchdog_spawned()
 
 
+def test_an_image_sshd_whose_config_is_gone_starts_with_a_key_only_one(harness):
+    harness.sshd_config.unlink()
+    harness.install_sshd_bin(SSHD_STARTS.replace("touch", f"[ -f '{harness.sshd_config}' ] || exit 1\ntouch", 1))
+
+    result = harness.run("--grace", "0")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    config = harness.sshd_config.read_text()
+    assert config.startswith("Subsystem sftp internal-sftp\n")
+    assert "\nPasswordAuthentication no\n" in config
+
+
 def test_no_grace_wait_when_image_ships_no_sshd_binary(harness):
     # LIUM_SSHD_BIN does not exist yet; the apt-get shim "installs" it.
     harness.stage_sshd_payload(SSHD_STARTS)

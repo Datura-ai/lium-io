@@ -466,6 +466,8 @@ prepare_sshd_runtime() {
         return 0
     fi
     ssh-keygen -A
+    # sshd does not start without its config: in a pod that lost the file no reboot would bring SSH back
+    [ -f "$SSHD_CONFIG" ] || printf 'Subsystem sftp internal-sftp\n' > "$SSHD_CONFIG" || true
     harden_sshd_config
 }
 
