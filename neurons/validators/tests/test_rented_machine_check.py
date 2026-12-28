@@ -1681,9 +1681,21 @@ def test_ssh_stays_closed_until_an_encrypted_volume_is_mounted(tmp_path, mounts,
     script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", str(tmp_path / "mounts"))
     script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
 
-    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env={"LIUM_RUN_DIR": str(tmp_path)})
 
     assert (result.returncode, result.stdout) == (0, "started\n" if runs else "")
+
+
+@pytest.mark.parametrize("args, kept", [([], False), (["--watchdog-loop"], True)])
+def test_reopening_ssh_forgets_a_watchdog_pid_another_process_took(tmp_path, args, kept):
+    (tmp_path / "bootstrap.sh").write_text("true\n")
+    script = rented_machine_module._REOPEN_SSH_SCRIPT.replace("/proc/mounts", "/dev/null")
+    script = script.replace("/tmp/lium-ssh-bootstrap.sh", str(tmp_path / "bootstrap.sh"))
+    with subprocess.Popen(["sh", "-c", "read x", "sh", *args], stdin=subprocess.PIPE) as process:
+        (tmp_path / "sshd-watchdog.pid").write_text(f"{process.pid}\n")
+        subprocess.run(["sh", "-c", script], check=True, env={"LIUM_RUN_DIR": str(tmp_path)})
+
+    assert (tmp_path / "sshd-watchdog.pid").exists() is kept
 
 
 def _recovery_redis(lock, marks: dict[str, str]) -> Mock:
