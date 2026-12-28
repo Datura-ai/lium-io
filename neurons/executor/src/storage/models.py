@@ -32,8 +32,6 @@ class WorkspaceMode(StrEnum):
 # Keys a spec must not carry at all. A validator that still sends one is refused before any
 # command is built, so the secret is never read past the parser.
 FORBIDDEN_WORKSPACE_KEYS = frozenset({"volume_passphrase"})
-# kernel views, and the encrypted volume's raw files (/lium-cipher): no renter data to back up or restore there
-SYSTEM_PATHS = ("/proc", "/sys", "/dev", "/lium-cipher")
 
 
 class ReporterResource(StrEnum):
@@ -112,8 +110,6 @@ class WorkspaceSpec:
         if mode is not WorkspaceMode.PLAIN_VOLUME and not container_name:
             raise OperationSpecError(f"workspace.container_name is required for {mode.value}")
         requested_path = _absolute_path(_required_string(value, "requested_path"), "workspace.requested_path")
-        if mode is WorkspaceMode.CONTAINER and any(requested_path.is_relative_to(path) for path in SYSTEM_PATHS):
-            raise OperationSpecError(f"{requested_path} is a system folder and cannot be backed up or restored")
         bootstrap = value.get("bootstrap", False)
         if not isinstance(bootstrap, bool):
             raise OperationSpecError("workspace.bootstrap must be a boolean")

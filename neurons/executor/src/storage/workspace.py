@@ -19,6 +19,8 @@ CONTAINER_HELPER_ACCESS = (
     "--pid", "host", "--cap-add", "SYS_ADMIN", "--cap-add", "SYS_PTRACE", "--security-opt", "no-new-privileges",
     "--security-opt", "apparmor=unconfined", "--security-opt", "label=disable",
 )
+# kernel views, and the encrypted volume's raw files (/lium-cipher): no renter data to back up or restore there
+SYSTEM_PATHS = ("/proc", "/sys", "/dev", "/lium-cipher")
 
 
 class WorkspaceResolutionError(RuntimeError):
@@ -114,10 +116,13 @@ class WorkspaceResolver:
         if not container_name:
             raise WorkspaceResolutionError("workspace is missing container_name")
         outside_volume = operation.workspace.mode is WorkspaceMode.CONTAINER
+        requested_path = operation.workspace.requested_path
+        # refused here and not in the spec parser: only a parsed spec has the reporter that tells the renter
+        if outside_volume and any(requested_path.is_relative_to(path) for path in SYSTEM_PATHS):
+            raise WorkspaceResolutionError(f"{requested_path} is a system folder and cannot be backed up or restored")
 
         identity, inspection = self._inspect_running_container(container_name)
         self._verify_container_cgroup(identity)
-        requested_path = operation.workspace.requested_path
         if not outside_volume:
             self._verify_cipher_volume_mount(inspection, operation.workspace.volume_name)
             self._verify_gocryptfs_mount(identity.pid, operation.workspace.volume_path)

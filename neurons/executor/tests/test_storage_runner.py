@@ -2284,9 +2284,20 @@ def test_only_a_backup_outside_the_volume_stays_on_one_file_system(
 
 
 @pytest.mark.parametrize("path", ["/proc", "//proc", "/./proc//1/root", "/sys", "/dev/shm", "/lium-cipher"])
-def test_a_system_folder_is_refused(path: str) -> None:
-    with pytest.raises(OperationSpecError, match="system folder"):
-        StorageOperationSpec.from_mapping(_operation_payload(mode="container", requested_path=path))
+def test_a_system_folder_is_refused_and_the_renter_is_told(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    session = _ReporterSession()
+    monkeypatch.setattr("storage.reporting.requests.Session", lambda: session)
+    reporter = {"api_url": "https://api.example", "auth_token": "token", "resource": "backup"}
+    payload = {**_operation_payload(mode="container", requested_path=path), "reporter": reporter}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr("sys.argv", ["storage_runner.py", "--spec", "-"])
+    monkeypatch.setattr(storage_runner.signal, "signal", lambda *a: None)
+    monkeypatch.setattr("storage.workspace.subprocess.run", lambda *a, **k: pytest.fail("docker was called"))
+
+    assert storage_runner.main() == 1
+    reported = session.requests[-1]["json"]
+    assert reported["status"] == "FAILED"
+    assert reported["error_message"].endswith("is a system folder and cannot be backed up or restored")
 
 
 def test_a_folder_outside_the_volume_needs_the_container() -> None:
