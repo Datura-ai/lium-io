@@ -1434,6 +1434,35 @@ async def test_create_container_puts_the_images_own_volumes_into_the_pods_volume
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refused_removals", [1, 2])
+async def test_a_first_container_docker_does_not_remove_is_removed_by_its_own_id(
+    docker_service, executor_info, keypair, monkeypatch, refused_removals
+):
+    # it still holds the pod's name, so the second run meets it: never kept as another create's container
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    client = docker_service.rental_docker_client_factory.client
+    payload = _base_create_payload()
+    uncovered = UncoveredImageVolumes(["/data"])
+    uncovered.container_id = "first-id"
+    conflict = Exception(f'409 Conflict. The container name "/pod_{payload.pod_id}" is already in use by container "x"')
+    client.run_container = AsyncMock(side_effect=[uncovered, conflict, "second-id"])
+    busy = Exception("driver failed to remove root filesystem: device or resource busy")
+    client.remove_container = AsyncMock(side_effect=[busy] * refused_removals + [None])
+
+    with docker_service_module.inflight_creates.track(payload.pod_id, docker_service_module.executor_key(payload)):
+        result = await docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=keypair, private_key="encrypted-private-key"
+        )
+
+    assert [call.kwargs["container_name"] for call in client.remove_container.await_args_list] == ["first-id"] * 2
+    failed = refused_removals == 2
+    assert isinstance(result, FailedContainerRequest) is failed
+    assert any("docker rm -fv first-id" in command for command in ssh_client.commands) is failed
+    assert any(f"docker volume rm volume_{payload.pod_id}" in command for command in ssh_client.commands) is failed
+
+
+@pytest.mark.asyncio
 async def test_create_container_emits_secret_safe_sdk_operation_logs(
     docker_service,
     executor_info,

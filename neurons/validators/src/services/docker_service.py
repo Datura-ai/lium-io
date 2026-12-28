@@ -5690,16 +5690,21 @@ class DockerService:
         """
         async def clear_failed_container(exc: Exception, warning_event: str) -> None:
             """The failed run's container still holds the pod's name (and a kept layer the pod's files)."""
+            nonlocal left_behind
             if run_spec.keep_layer is not None:
                 await run_spec.keep_layer.park_again()
                 return
-            await self._remove_failed_rental_container_for_retry(
+            created_id = created_container_id(exc)
+            removed = await self._remove_failed_rental_container_for_retry(
                 docker_client=docker_client,
-                container_name=created_container_id(exc) or container_name,
+                container_name=created_id or container_name,
                 default_extra=default_extra,
                 warning_event=warning_event,
             )
+            left_behind = None if removed else created_id
 
+        # the ID of this run's own failed container Docker would not remove yet: it still holds the pod's name
+        left_behind: str | None = None
         attempt = 0
         vloopback_mount_repair_attempted = False
         image_flattened = False
@@ -5765,10 +5770,14 @@ class DockerService:
                     )
                 ):
                     resumed = resumed_create.get()
-                    if not resumed and not (
-                        await self._leftover_container_never_started(docker_client, container_name)
-                        # another create may have registered (and started the pod) during the status read
-                        and inflight_creates.is_only_create(pod_id)
+                    if (
+                        left_behind is None
+                        and not resumed
+                        and not (
+                            await self._leftover_container_never_started(docker_client, container_name)
+                            # another create may have registered (and started the pod) during the status read
+                            and inflight_creates.is_only_create(pod_id)
+                        )
                     ):
                         raise _SameNameContainerKept(str(exc)) from exc
                     own_leftover_removed = True
@@ -5777,11 +5786,15 @@ class DockerService:
                     # meanwhile; a resumed create's leftover may be running, so that one is forced
                     if not await self._remove_failed_rental_container_for_retry(
                         docker_client=docker_client,
-                        container_name=container_name,
+                        container_name=left_behind or container_name,
                         default_extra=default_extra,
                         warning_event="OWN_LEFTOVER_CONTAINER_RM_FAILED",
-                        force=resumed,
+                        force=resumed or left_behind is not None,
                     ):
+                        if left_behind is not None:
+                            # the create's cleanup and an edit's undo remove it by its ID
+                            exc.container_id = left_behind
+                            raise
                         raise _SameNameContainerKept(str(exc)) from exc
                     continue
                 if _should_repair_stale_mountpoint(
@@ -15172,6 +15185,8 @@ class DockerService:
                         raise Exception("Run docker run command but container is not running")
                 except Exception as docker_run_error:
                     edit_swap.name_held_by_other = isinstance(docker_run_error, _SameNameContainerKept)
+                    if not edit_swap.keeps_layer:
+                        edit_swap.replacement_id = container_id or created_container_id(docker_run_error)
                     container_missing = await self.cleanup_failed_container_creation(
                         ssh_client=ssh_client,
                         default_extra=default_extra,

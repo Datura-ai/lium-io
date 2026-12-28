@@ -402,6 +402,26 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_failed_edits_undo_removes_the_failed_runs_container_by_its_id(svc, monkeypatch):
+    # Docker refused to remove it twice, so it can still hold the pod's name
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    in_use = RuntimeError("the container name is already in use")
+    in_use.container_id = "failed-id"
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=in_use))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert ssh.commands[-2:] == [
+        "/usr/bin/docker rm -fv failed-id",
+        f"/usr/bin/docker rename {_kept(payload)} {_pod_name(payload)}",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(svc, monkeypatch):
     # gateway review at 37f8176: the run kept a container under the pod's name that this edit did not make; the undo
     # has no replacement id, and must not remove that container by the pod's name
