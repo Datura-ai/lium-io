@@ -12,8 +12,10 @@ A network fails when it reaches none of OUTBOUND_TARGETS. That is a failed readi
 reaches a target and the fleet comparison does not show many nodes failing at once (then no verdict for anyone, and an
 error log alerts us). Failures are counted per network: READINGS_BEFORE_VERDICT failed readings in a row on the same
 network fail the node in the cycle that reads that network failing: an idle node fails the cycle; a rented node gets
-RentedThroughputCheck's failure (score 0) and its rental runs on. A probe that cannot start, or a cycle whose command
-returns no probe output (a dropped session), is no reading: it keeps each network's count and judges nothing.
+RentedThroughputCheck's failure (score 0) and its rental runs on. A pod's network goes on from the idle bridge's count,
+so a rental that starts between two readings does not start the count again. A probe that cannot start, or a cycle
+whose command returns no probe output (a dropped session), is no reading: it keeps each network's count and judges
+nothing.
 """
 
 from __future__ import annotations
@@ -223,11 +225,13 @@ class ContainerOutboundCheck:
         failures = dict(before)
         # one reading per asked network (the probed networks are distinct and a fallback reading is dropped above)
         verdicts = {name: reading["verdict"] for name, reading in readings}
+        if "ok" in verdicts.values():  # a rental's network works, so the idle bridge's failures are over
+            failures.pop(RENTAL_NETWORK_NAME, None)
         for name, here in verdicts.items():
             if here == "ok":
                 failures.pop(name, None)
             elif here == "no_egress" and judged:  # a cycle that judges no failure still takes each pass
-                failures[name] = failures.get(name, 0) + 1
+                failures[name] = max(failures.get(name, 0), failures.get(RENTAL_NETWORK_NAME, 0)) + 1
                 seen[name] = now
         failing = [
             name

@@ -418,7 +418,7 @@ _A_UNREAD_B_DOWN = "lium_net i=0 name=lium-rentals-pod_a\n" + network(
     1, "lium-rentals-pod_b", pypi="dns", hf="000", cf="000"
 )
 _A_UP_B_UNREAD = network(0, "lium-rentals-pod_a") + "lium_net i=1 name=lium-rentals-pod_b\n"
-_ONCE, _FAIL = Msg.NO_OUTBOUND_ONCE.reason, NO_OUTBOUND_INTERNET
+_OK, _ONCE, _FAIL = Msg.OK.reason, Msg.NO_OUTBOUND_ONCE.reason, NO_OUTBOUND_INTERNET
 
 
 @pytest.mark.parametrize(
@@ -462,6 +462,7 @@ async def test_a_probe_on_another_network_than_asked_judges_nothing(pod_ids, ran
 
 
 _C_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")
+_IDLE_DOWN = _DOWN_ON["lium-rentals"]
 _A_ONLY_DOWN = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000")
 
 
@@ -490,6 +491,25 @@ async def test_each_network_is_judged_on_its_own_reading_this_cycle(steps, expec
             reachable.pop(0)
     assert [r.event.reason_code for r in results] == expected
     assert results[-1].passed
+
+
+@pytest.mark.parametrize(
+    "steps, expected",
+    [
+        ([(_IDLE_DOWN, ""), (_A_ONLY_DOWN, "a")], [_ONCE, _FAIL]),
+        ([(_IDLE_DOWN, ""), (network(0, "lium-rentals-pod_a"), "a"), (_A_ONLY_DOWN, "a")], [_ONCE, _OK, _ONCE]),
+        ([(_IDLE_DOWN, ""), (_A_DOWN, "ab")], [_ONCE, _ONCE]),
+    ],
+    ids=["second-in-a-row", "a-pass-in-between", "another-pod-passes"],
+)
+async def test_a_pods_network_goes_on_from_the_idle_bridges_count(steps, expected):
+    redis, results = FleetRedis(), []
+    with flags() as clock:
+        for answer, pod_ids in steps:
+            pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in pod_ids]
+            data = {"rented_data": rented(*pods)} if pods else {}
+            results += await cycles(clock, make_ctx(FakeRunner(answer), redis, **data), 1)
+    assert [r.event.reason_code for r in results] == expected
 
 
 @pytest.mark.parametrize(
