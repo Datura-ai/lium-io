@@ -14337,24 +14337,6 @@ class DockerService:
                 if not external_volume_info:
                     await volume_sizing_turn.aclose()
                 external_volume_name = None
-                if payload.bootstrap_restore and not use_encrypted_volume:
-                    # A plain volume is restored before the container exists: the data is in
-                    # place when the image's entrypoint starts. An encrypted volume cannot be:
-                    # its plaintext exists only behind the gocryptfs mount inside the running
-                    # pod, so that restore runs after setup_encrypted_local_volume below —
-                    # through the pod's own mount, never with the passphrase (DAH-3274). That
-                    # path is on hold (_ENCRYPTED_BOOTSTRAP_RESTORE_ON_HOLD): the preflight
-                    # refused the create before this point.
-                    current_step = "bootstrap_restore"
-                    await self._run_bootstrap_restore(
-                        ssh_client=ssh_client,
-                        executor_info=executor_info,
-                        payload=payload,
-                        restore=payload.bootstrap_restore,
-                        local_volume=local_volume,
-                        local_volume_path=local_volume_path,
-                        encrypted=False,
-                    )
                 # a fresh rental fails before its container exists rather than start without what it asked for
                 is_fresh_create = not payload.local_volume
                 if external_volume_info:
@@ -14423,6 +14405,25 @@ class DockerService:
                         profilers.append(ProfilerStep.since(ProfilerStepName.DOCKER_VOLUME_CREATION_FAILED, prev_timestamp))
                         await self.stream_log("S3 volume setup failed", "error", log_tag)
                     await volume_sizing_turn.aclose()
+
+                if payload.bootstrap_restore and not use_encrypted_volume:
+                    # A plain volume is restored before the container exists: the data is in
+                    # place when the image's entrypoint starts. An encrypted volume cannot be:
+                    # its plaintext exists only behind the gocryptfs mount inside the running
+                    # pod, so that restore runs after setup_encrypted_local_volume below —
+                    # through the pod's own mount, never with the passphrase (DAH-3274). That
+                    # path is on hold (_ENCRYPTED_BOOTSTRAP_RESTORE_ON_HOLD): the preflight
+                    # refused the create before this point.
+                    current_step = "bootstrap_restore"
+                    await self._run_bootstrap_restore(
+                        ssh_client=ssh_client,
+                        executor_info=executor_info,
+                        payload=payload,
+                        restore=payload.bootstrap_restore,
+                        local_volume=local_volume,
+                        local_volume_path=local_volume_path,
+                        encrypted=False,
+                    )
 
                 # DAH-5301: a reboot re-creates the pod; while its old container is parked and stopped,
                 # reset a pod GPU that hung. Best-effort: the reboot goes on as before whatever happens.

@@ -9406,6 +9406,37 @@ async def test_create_container_bootstrap_restore_order_follows_the_volume_kind(
 
 
 @pytest.mark.asyncio
+async def test_create_container_restores_the_backup_after_the_volumes_are_ready(docker_service, monkeypatch):
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    payload = _create_payload(str(uuid4()), encrypted=False)
+    payload.external_volume_info = payload.bootstrap_restore.backup_volume_info
+    lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
+        docker_service_module.executor_key(payload), asyncio.Lock()
+    )
+    order = []
+
+    async def _s3_setup(**kwargs):
+        order.append(("s3_volume", lock.locked()))
+        return True, ""
+
+    async def _restore(**kwargs):
+        order.append(("restore", lock.locked()))
+
+    monkeypatch.setattr(docker_service, "create_s3fs_volume", _s3_setup)
+    monkeypatch.setattr(docker_service, "_run_bootstrap_restore", _restore)
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload, tdx_quote=None),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
+    assert order == [("s3_volume", True), ("restore", False)]
+
+
+@pytest.mark.asyncio
 async def test_create_container_ends_the_log_stream_when_attestation_fails(docker_service, monkeypatch):
     # Arrange: the attestation fails before the stream task ever ran
     _patch_create_container_happy_path(docker_service, monkeypatch)
