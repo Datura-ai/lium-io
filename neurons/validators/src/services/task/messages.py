@@ -451,9 +451,9 @@ class GpuThermalThrottleMessages:
         remediation="A busy GPU runs below half its max clock with a slowdown the driver reports, or was seen on two "
         "busy readings under a hardware power brake or, on a 700 W H100 or H200, below half its max clock at its power "
         "cap (see gpus[], held_gpu_uuids: causes, temperature_c, graphics_clock_mhz, max_graphics_clock_mhz, "
-        "reasons). The hold ends when the card runs busy at half its "
-        "max clock or more with no thermal slowdown or power brake (for example under the Lium filler or the "
-        "host's own load), or after 7 days, or when the card is replaced.",
+        "reasons). The hold ends when the card runs busy at half its max clock or more with no thermal slowdown or "
+        "power brake (for example under the Lium filler or the host's own load) and, on a 700 W H100 or H200, below "
+        "its power cap, or after 7 days, or when the card is replaced.",
     )
     OK = MessageTemplate(
         event="GPU clocks not throttled",

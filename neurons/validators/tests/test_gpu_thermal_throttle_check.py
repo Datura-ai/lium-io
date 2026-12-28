@@ -857,17 +857,31 @@ async def test_a_slow_module_on_a_rented_node_only_warns_and_is_held_once_free(c
 
 
 @pytest.mark.asyncio
-async def test_a_held_module_stays_while_it_is_slow_under_load_and_clears_at_its_normal_clock(context_factory):
+async def test_a_held_module_clears_only_on_a_busy_reading_below_its_power_cap(context_factory):
+    # slow modules on 28 Dec: 1170 MHz under a renter's load, 1800 MHz under the validator's, both at their cap
     redis = FakeRedis()
     await run(context_factory, capped_module(), redis=redis)
     await run(context_factory, capped_module(), redis=redis)
 
-    slow = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(capped_module()))
-    repaired = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(capped_module(graphics_speed=1410)))
+    await run(context_factory, capped_module(graphics_speed=1170), rented=True, redis=redis)
+    slow = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(capped_module(graphics_speed=1800)))
+    repaired = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(h100(power_default_limit=700)))
 
     assert slow.passed is False
+    assert slow.event.event == "GPU held back by its power cap"
     assert slow.event.what_we_saw["collapsed_count"] == 1
     assert repaired.passed is True
+
+
+@pytest.mark.asyncio
+async def test_another_model_at_its_power_cap_under_the_load_still_clears_the_hold(context_factory):
+    redis = FakeRedis()
+    await run(context_factory, COLLAPSED_ROW, redis=redis)
+    other = capped_module(power_default_limit=600, graphics_speed=1800)
+
+    result = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(other))
+
+    assert result.passed is True
 
 
 # --------------------------------------------------------------------------------------------------

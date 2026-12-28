@@ -57,7 +57,9 @@ known. A held card clears only on a busy reading without the brake too.
 DAH-8845: a 700 W module (H100, H200) keeps about two thirds of its max clock under full load even at 70% of its
 power. One that reaches its power cap under half of it gives the renter less than half its speed, whether the cap is
 70% or 100%. Such a reading is confirmed like a brake: a warning first, a collapse once a busy reading in a later
-cycle sees it again, and a held card clears only on a busy reading without it.
+cycle sees it again. The clock alone does not clear it: under the validator's own load such a card ran at 90% of its
+clock, but at its 630 W cap, where a healthy module needs under 400 W. So a held module clears only on a busy reading
+below its power cap, and one that reaches the cap under that load is judged like the slow reading.
 
 A GPU whose clocks a renter locked (DAH-4663, a ``gpu_clock_lock:<uuid>`` record in Redis) is spared only the
 low-clock finding: the lock holds its clock down on purpose, but a thermal or hardware slowdown is still judged.
@@ -138,9 +140,9 @@ CAUSES: dict[str, tuple[str, str]] = {
     ),
     "power_cap": (
         "its power cap",
-        "The card reaches its power cap at less than half its clock although its power limit is at or near the "
-        "default: the board or the power supply cannot deliver the power, or the card wastes it. Check the power "
-        "supply, the GPU power cables and the board the GPU sits on.",
+        "The card reaches its power cap at less than half its clock, or under a load a healthy card runs far below "
+        "it, although its power limit is at or near the default: the board or the power supply cannot deliver the "
+        "power, or the card wastes it. Check the power supply, the GPU power cables and the board the GPU sits on.",
     ),
     "low_clock": (
         "an unreported cause",
@@ -190,8 +192,10 @@ def _to_number(value: Any) -> float | None:
         return None
 
 
-def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
-    """The throttle finding for one gpu_details row, or None when the GPU is fine or cannot be judged."""
+def judge_gpu(detail: dict[str, Any], own_load: bool = False) -> dict[str, Any] | None:
+    """The throttle finding for one gpu_details row, or None when the GPU is fine or cannot be judged.
+
+    own_load: the row was read under the validator's load, which a healthy module runs far below its power cap."""
     utilization = _to_number(detail.get("gpu_utilization"))
     if utilization is None or utilization < MIN_UTILIZATION_PCT:
         return None
@@ -224,10 +228,11 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
         and clock_ratio < MIN_CLOCK_RATIO
         and (not power_capped or cap_at_default)
     )
+    slow_module = _module_at_cap(detail) and (low_clock or own_load)
     # judged on its own bit: under the brake NVML keeps reporting the max clock, with or without HW_SLOWDOWN
     power_brake = reasons is not None and bool(reasons & CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN)
 
-    if not thermal_reasons and not low_clock and not power_brake:
+    if not thermal_reasons and not low_clock and not power_brake and not slow_module:
         return None
     causes = []
     if reasons is not None and reasons & (CLOCKS_EVENT_REASON_SW_THERMAL_SLOWDOWN | CLOCKS_EVENT_REASON_HW_THERMAL_SLOWDOWN):
@@ -254,9 +259,8 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
         "power_brake": power_brake,
         # Only the brake reported with HW_SLOWDOWN (0x88, 0x8c) is confirmed into a hold: it is the only class the
         # prod log replay covers (review 6223273500). A bare 0x80 is never logged on main, so it only warns for now.
-        # A module under half its clock at its power cap is confirmed the same way (DAH-8845).
-        "brake_confirmable": (power_brake and bool(reasons & CLOCKS_EVENT_REASON_HW_SLOWDOWN))
-        or (module and low_clock and power_capped),
+        # A slow module is confirmed the same way (DAH-8845).
+        "brake_confirmable": (power_brake and bool(reasons & CLOCKS_EVENT_REASON_HW_SLOWDOWN)) or slow_module,
         # Hard evidence of a heat fault: half the clock gone AND the driver says why. A brake at full clock
         # collapses only once confirmed (GpuThermalThrottleCheck._confirm_brakes).
         "collapsed": bool(thermal_reasons)
@@ -268,12 +272,15 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
 def _clears_hold(detail: dict[str, Any]) -> bool:
     """A busy, judgeable reading with no thermal slowdown or power brake bit: only that proves a held card (DAH-6469,
     DAH-7770). A ratio at or above MIN_CLOCK_RATIO with the bit set is a card still braking (H100, 7 Nov: 0.682 with
-    the bit, collapsed again an hour later at 0.439; a power brake reports the full clock). Nor does a module still
-    slow at its power cap (DAH-8845)."""
-    return (
-        _judgeable_busy(detail)
-        and not int(_to_number(detail.get("clocks_event_reasons")) or 0) & HOLD_REASONS
-        and not (judge_gpu(detail) or {}).get("brake_confirmable")
+    the bit, collapsed again an hour later at 0.439; a power brake reports the full clock)."""
+    return _judgeable_busy(detail) and not int(_to_number(detail.get("clocks_event_reasons")) or 0) & HOLD_REASONS
+
+
+def _module_at_cap(detail: dict[str, Any]) -> bool:
+    """A 700 W module (H100, H200) at its power cap (DAH-8845)."""
+    reasons = int(_to_number(detail.get("clocks_event_reasons")) or 0)
+    return _to_number(detail.get("power_default_limit")) == MODULE_DEFAULT_WATTS and bool(
+        reasons & CLOCKS_EVENT_REASON_SW_POWER_CAP
     )
 
 
@@ -358,7 +365,7 @@ class GpuThermalThrottleCheck:
             and task_seconds_left(ctx) >= _load_probe_seconds(ctx)
         ):
             readings = await self._load_probe(ctx)
-            probe_findings = [finding for finding in map(judge_gpu, readings) if finding is not None]
+            probe_findings = [f for f in (judge_gpu(row, own_load=True) for row in readings) if f is not None]
             for finding in probe_findings:
                 # a held card still braking under the validator's load: the hold already confirms it
                 if finding["brake_confirmable"] and finding["uuid"] in held:
@@ -533,7 +540,8 @@ class GpuThermalThrottleCheck:
         rows = ctx.state.gpu_details if readings is None else readings
         details = [detail for detail in rows or [] if isinstance(detail, dict)]
         # only a busy reading judge_gpu can judge proves a card; one missing a clock or the reasons is not clean
-        proven = {detail.get("uuid") for detail in details if _clears_hold(detail)}
+        # nor is a module at its power cap: a slow one passes half its clock there under a light load (DAH-8845)
+        proven = {detail.get("uuid") for detail in details if _clears_hold(detail) and not _module_at_cap(detail)}
         present = [detail.get("uuid") for detail in details]
         # a marked card the scrape no longer lists was replaced (a lost card is GpuLossHoldCheck's);
         # a row without a uuid could be any marked card, so then none counts as replaced
