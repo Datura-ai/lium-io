@@ -14,6 +14,7 @@ import pytest
 from core.miner_wave import MinerWave, WaveResults
 from payload_models.payloads import MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from services.executor_rollout import REASONS_THE_CYCLE_END_MAY_WITHHOLD
 from services.miner_service import MinerService
 from services.node_check_locks import CheckOwner, NodeOfMiner
 from services.redis_service import MACHINE_SPEC_CHANNEL
@@ -260,6 +261,26 @@ async def test_a_failure_with_no_availability_finding_is_published_at_once(stand
     assert published_before_wave_end == [(WAVE_BATCH, 0.0)]
     if recheck.service.outage_tally is not None:
         assert recheck.service.outage_tally.published_early == {NodeOfMiner.of("miner-a", node)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason_code", ["RENTAL_NOT_VERIFIED", "EXECUTOR_TRANSPORT_UNREACHABLE"])
+async def test_a_failure_the_cycle_end_may_withhold_is_not_published_before_it(stand, reason_code: str) -> None:
+    node = str(uuid4())
+    recheck = stand(node)
+    await recheck.request_recheck(node)
+    await recheck.until_checks_started(1)
+    recheck.start_wave()
+    await recheck.let_the_wave_reach_the_lock()
+
+    recheck.checks[0].finish(passed=False, failure_reason_code=reason_code, failure_findings=())
+    await recheck.settle_express()
+    wave = await recheck.end_wave()
+
+    assert reason_code in REASONS_THE_CYCLE_END_MAY_WITHHOLD
+    assert recheck.published() == []
+    assert recheck.service.outage_tally.published_early == set()  # else the rental-change rule would skip the node
+    assert [row.failure_reason_code for row in wave.results_by_hotkey["miner-a"]] == [reason_code]
 
 
 @pytest.mark.asyncio

@@ -34,7 +34,7 @@ from clients.validator_portal_api import PortalExecutor, ValidatorPortalAPI, sta
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
-from services.executor_rollout import RolloutWindow, rollout_grace_reason
+from services.executor_rollout import REASONS_THE_CYCLE_END_MAY_WITHHOLD, RolloutWindow, rollout_grace_reason
 from services.miner_service import MinerService
 from services.node_check_locks import CheckOwner, NodeCheckLease, NodeOfMiner
 from services.redis_service import EXPRESS_REDIS_SLOT
@@ -854,19 +854,21 @@ class ExpressLane:
         return counted
 
     async def _may_publish_failure_early(self, node: NodeOfMiner, failed: JobResult) -> bool:
-        # an availability finding goes by the rule of the wave's own early failures, any other failure at once;
         # one held here is in the wave's results, for the cycle's report
         tally = self.miner_service.outage_tally
         is_trusted = tally is not None and bool(tally.add([failed], node.miner_hotkey))
-        if failed.availability_errors and (
-            not is_trusted
-            or await self.miner_service.rollout_window_may_open(tally)
-            or not self.miner_service.wave_results.is_open
-        ):
-            return False
-        if tally is not None:
+        if failed.availability_errors:
+            # by the rule of the wave's own early failures
+            may_publish = (
+                is_trusted
+                and not await self.miner_service.rollout_window_may_open(tally)
+                and self.miner_service.wave_results.is_open
+            )
+        else:
+            may_publish = failed.failure_reason_code not in REASONS_THE_CYCLE_END_MAY_WITHHOLD
+        if may_publish and tally is not None:
             tally.published_early.add(node)
-        return True
+        return may_publish
 
     async def _leave_to_wave(self, pending: _Pending, result: JobResult, miner_hotkey: str) -> None:
         # the wave that is open now or the next one judges the node; only its pods' states go out
