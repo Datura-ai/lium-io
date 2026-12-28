@@ -81,10 +81,7 @@ class _FakeProcess:
         self.exit_signal = None if exit_status is not None else ("KILL", False, "", "")
         self.stdin = _NullStdin()
 
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_) -> None:
+    def close(self) -> None:
         return None
 
     @property
@@ -119,7 +116,7 @@ class _FakeSSH:
         self.copy_status = copy_status
         self.commands: list[str] = []
 
-    def create_process(self, command: str) -> _FakeProcess:
+    async def create_process(self, command: str) -> _FakeProcess:
         self.commands.append(command)
         is_copy = "> /mnt/run_jupyter.sh" in command
         return _FakeProcess(self.copy_status if is_copy else 0)

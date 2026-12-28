@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import asyncssh
 import pytest
 from core.config import settings
-from payload_models.payloads import ContainerCreateRequest
+from payload_models.payloads import ContainerCreateRequest, WorkloadKind
 from services import docker_service as docker_service_module
 from services import loopback_plugin_setup as loopback_plugin_setup_module
 from services.image_flatten import FLATTEN_LOCK_PATH, FlattenLockTimedOut, FlattenMeasureFailed, flatten_wait_command
@@ -675,11 +675,16 @@ async def test_a_split_pod_is_sized_only_once_a_siblings_volume_exists(svc, monk
 
 
 @pytest.mark.asyncio
-async def test_a_queued_start_renews_its_ports_until_docker_binds_them(svc, monkeypatch):
+@pytest.mark.parametrize("workload_kind", [WorkloadKind.CUSTOMER_RENTAL, WorkloadKind.FILLER])
+async def test_a_queued_start_renews_its_ports_until_docker_binds_them(svc, monkeypatch, workload_kind):
     _patch_happy(svc, monkeypatch, _deploy_ssh_client())
+    monkeypatch.delattr(svc, "generate_portMappings")
+    svc.redis_service.probe_held_ports = AsyncMock(return_value=set())
+    svc.redis_service.pending_pod_port_claims = AsyncMock(return_value=[])
     payload = _create_payload()
+    payload.workload_kind = workload_kind
     renewed = asyncio.Event()
-    svc.redis_service.record_pending_pod_ports = AsyncMock(side_effect=lambda *a, **kw: renewed.set())
+    svc.redis_service.record_pending_pod_ports = AsyncMock(side_effect=lambda *a, **kw: kw["renew"] and renewed.set())
     monkeypatch.setattr(docker_service_module, "POD_PORTS_PENDING_TTL_SECONDS", 0.03)
     lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
         docker_service_module.executor_key(payload), asyncio.Lock()
@@ -687,9 +692,11 @@ async def test_a_queued_start_renews_its_ports_until_docker_binds_them(svc, monk
     async with lock:
         create = asyncio.create_task(_run_create_container(svc, payload))
         await asyncio.wait_for(renewed.wait(), 5)
-        svc.redis_service.record_pending_pod_ports.assert_awaited_with(
-            payload.executor_id, [20001], 0.03, pod_id=payload.pod_id, renew=True
-        )
+        claim, renewal = svc.redis_service.record_pending_pod_ports.await_args_list[:2]
+        assert claim.args == renewal.args == (payload.executor_id, [20001], 0.03)
+        assert claim.kwargs["pod_id"] == payload.pod_id
+        assert claim.kwargs["renew"] is False
+        assert renewal.kwargs == {**claim.kwargs, "renew": True}
         svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
 
     assert type(await asyncio.wait_for(create, 5)).__name__ == "ContainerCreated"

@@ -1283,6 +1283,7 @@ CUSTOM_BUILD_FAILED_MARKER = "BUILD_FAILED_RC="
 # process's own stderr is dropped with the cancelled stream. A failed build that PRINTED "process timed
 # out" comes back with its tail and the BUILD_FAILED_RC= marker around it, so it is not a timeout.
 STREAM_TIMEOUT_STDERR = "Process timed out"
+_STREAM_CHANNEL_CLOSE_TIMEOUT_SECONDS = 15
 # `docker save | docker load` fails on the HOST daemon's side (its paths, its disk); that stderr is
 # for ops, the renter's tail gets this fixed line.
 CUSTOM_BUILD_EXPORT_FAILED_REASON = "built image could not be loaded onto the executor"
@@ -6960,7 +6961,8 @@ class DockerService:
         status = True
         error = ''
         try:
-            async with ssh_client.create_process(command) as process:
+            process = await ssh_client.create_process(command)
+            try:
                 if stdin_data is not None:
                     process.stdin.write(stdin_data)
                     process.stdin.write_eof()
@@ -6971,6 +6973,12 @@ class DockerService:
                     status, error = await asyncio.wait_for(streamed, timeout=timeout)
                 else:
                     status, error = await streamed
+            finally:
+                try:
+                    await _close_channel_within(process, _STREAM_CHANNEL_CLOSE_TIMEOUT_SECONDS)
+                except SshSessionMayStillBeTakenError:
+                    if not asyncio.current_task().cancelling():
+                        raise
         except TimeoutError:
             status = False
             error = STREAM_TIMEOUT_STDERR
@@ -13050,6 +13058,7 @@ class DockerService:
             async def renew_ports() -> None:
                 while True:
                     await asyncio.sleep(POD_PORTS_PENDING_TTL_SECONDS / 3)
+                    # ZADD XX only extends the exact member generate_portMappings recorded, including for fillers.
                     await self._record_pending_pod_ports(
                         payload.executor_id, str(pod_uuid), [mapping[2] for mapping in port_maps], renew=True
                     )

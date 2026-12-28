@@ -808,29 +808,44 @@ async def test_edit_create_still_drops_sysbox_when_subuid_base_is_unusable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", ["install", "create"])
 async def test_external_volume_setup_and_cleanup_share_the_sizing_turn(
-    docker_service, executor_info, keypair, monkeypatch
+    docker_service, executor_info, keypair, monkeypatch, stall_at
 ):
-    _patch_create_harness(monkeypatch, docker_service, RecordingSSHClient())
     payload = _base_create_payload(external_volume_info=_s3fs_volume_info())
     lock = docker_service_module.inflight_creates.volume_sizing_locks.setdefault(
         docker_service_module.executor_key(payload), asyncio.Lock()
     )
     turns = []
+    process = Mock(stdout=asyncio.StreamReader(), wait_closed=AsyncMock(side_effect=asyncio.Event().wait))
+
+    class VolumeSSHClient(RecordingSSHClient):
+        async def create_process(self, command, *args, **kwargs):
+            if "docker volume create" in command:
+                turns.append(lock.locked())
+                return process
+            return await super().create_process(command, *args, **kwargs)
 
     async def stalled(*args, **kwargs):
         turns.append(lock.locked())
         await asyncio.Event().wait()
 
+    _patch_create_harness(monkeypatch, docker_service, VolumeSSHClient())
+    monkeypatch.delattr(docker_service, "execute_and_stream_logs")
+    monkeypatch.setattr(docker_service_module, "_STREAM_CHANNEL_CLOSE_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(docker_service_module, "S3FS_SETUP_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(docker_service_module, "S3FS_CLEANUP_TIMEOUT_SECONDS", 0.1)
-    monkeypatch.setattr(docker_service, "_install_s3fs_plugin_instance", stalled)
+    if stall_at == "install":
+        monkeypatch.setattr(docker_service, "_install_s3fs_plugin_instance", stalled)
     monkeypatch.setattr(docker_service, "remove_s3fs_volume_plugin", stalled)
     result = await asyncio.wait_for(_create_as_the_job_runner(docker_service, payload, executor_info, keypair), 5)
 
     assert result.failure_step == "external_volume_creation"
     assert turns == [True, True]
     assert not lock.locked()
+    if stall_at == "create":
+        process.close.assert_called_once()
+        process.wait_closed.assert_awaited_once()
 
 
 @pytest.mark.asyncio
