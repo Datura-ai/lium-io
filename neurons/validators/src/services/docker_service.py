@@ -194,6 +194,7 @@ from services.host_pid_max import (
     pid_max_refused,
 )
 from services.image_flatten import (
+    FLATTEN_DISK_MARGIN_BYTES,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
     FLATTEN_SIZING_SLACK_BYTES,
     FlattenLockTimedOut,
@@ -293,6 +294,7 @@ from services.rental_docker_sdk import (
     RentalPodNetworkMoveFailed,
     RentalDockerSdkClient,
     RentalDockerSdkClientFactory,
+    VolumeFileMount,
     VolumeMount,
     build_authorized_keys_exec_spec,
     build_container_command_argv,
@@ -1646,7 +1648,8 @@ def _flatten_reserved_bytes(
 # the CLI re-run the whole template on the raw JSON, where `index` of a null StorageOpt fails and SizeRw prints as a
 # float.
 _WRITABLE_LAYERS_COMMAND = (
-    "/usr/bin/docker ps -aq | xargs -r /usr/bin/docker inspect --size "
+    # not `docker ps | xargs`: a failed listing would read as a node without containers
+    'ids=$(/usr/bin/docker ps -aq) && echo "$ids" | xargs -r /usr/bin/docker inspect --size '
     "--format '{{.Name}} {{.ID}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}} "
     "{{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
     "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}'"
@@ -1664,14 +1667,15 @@ def _writable_layers_command() -> str:
     return f"/usr/bin/docker update --restart=no {ids} >/dev/null 2>&1; {_WRITABLE_LAYERS_COMMAND}"
 
 
-def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int:
+def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str, *, full_caps: bool = False) -> int:
     """What the node's other containers may still write: each one's layer cap less what it wrote, plus, for a Sysbox
     pod, its whole sparse inner-Docker volume (sized as its layer cap, the other half of its storage allowance; counted
     in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. The pod's own
     container and its parked ones (PARKED_SUFFIXES) are skipped: the pod's reserve holds that allowance. So is a
     filler a customer create killed whose every process was exiting (fillers_exiting_after_kill), once this listing
     shows it stopped with no restart policy (_writable_layers_command turned it off): it can write nothing more while
-    dockerd finishes its removal. Running again, or with a policy left, it counts like any neighbour. Raises
+    dockerd finishes its removal. Running again, or with a policy left, it counts like any neighbour. `full_caps` counts
+    each layer cap in full: what a neighbour wrote it can delete, and write again, after this listing. Raises
     ValueError on a line it cannot read and on a rental container with no layer cap (its writes are unbounded)."""
     own = {container_name, *(container_name + suffix for suffix in PARKED_SUFFIXES)}
     total = 0
@@ -1691,7 +1695,8 @@ def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int
         cap_bytes = _parse_volume_size_to_bytes(cap)
         if cap_bytes is None:
             raise ValueError(f"unreadable storage size {cap!r} on {name}")
-        total += max(cap_bytes - int(written or 0), 0) + (cap_bytes if any(inner_docker) else 0)
+        unwritten = cap_bytes if full_caps else max(cap_bytes - int(written or 0), 0)
+        total += unwritten + (cap_bytes if any(inner_docker) else 0)
     return total
 
 
@@ -4479,6 +4484,12 @@ def _is_stale_container_cgroup_error(error_text: str) -> bool:
     return "cgroup.procs" in error_text and "device or resource busy" in error_text
 
 
+# DAH-5846: where a rental finds the files of the model it starts, and the only volumes and names they come from
+CACHED_MODEL_TARGET = "/lium/model"
+_WEIGHTS_CACHE_VOLUME_RE = re.compile(rf"{DPHN_WEIGHTS_CACHE_VOLUME_PREFIX}[a-z0-9-]+")
+_HF_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
 def _is_safe_docker_volume_name(volume_name: str) -> bool:
     return bool(_DOCKER_VOLUME_NAME_RE.fullmatch(volume_name))
 
@@ -5432,6 +5443,7 @@ class DockerService:
         flatten_reserved_bytes: int | None = None,
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
+        without_model: tuple[ContainerRunSpec, int | None] | None = None,
         pod_id: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
@@ -5460,6 +5472,7 @@ class DockerService:
                     flatten_reserved_bytes=flatten_reserved_bytes,
                     before_flatten_retry=before_flatten_retry,
                     flatten_beside_other_create=flatten_beside_other_create,
+                    without_model=without_model,
                     flatten_lease=flatten_lease,
                     pod_id=pod_id,
                     bridge_hold=bridge_hold,
@@ -5633,6 +5646,7 @@ class DockerService:
         flatten_reserved_bytes: int | None = None,
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
+        without_model: tuple[ContainerRunSpec, int | None] | None = None,
         flatten_lease: list[str],
         pod_id: str | None = None,
         bridge_hold: _PodBridgeHold | None = None,
@@ -5647,6 +5661,10 @@ class DockerService:
         (the delete-cancellation check, which raises when the pod was deleted meanwhile). The copy also
         keeps free what the node's other containers may still write into their writable layers, and is
         refused while `flatten_beside_other_create` says another create on the node is still sizing.
+
+        Model files that went before the start: the run is retried without them, with the disk and the
+        `flatten_reserved_bytes` of `without_model` when the pod's disk had given way to them; refused when that
+        disk is not free beside a one-layer copy made before.
 
         Returns the container's ID, or None when the client gave none. A ContainerCreateRefused of
         the spec's `before_create` or `before_start` (checked on every attempt) is raised as is.
@@ -5776,6 +5794,30 @@ class DockerService:
                         # name and the retry would fail on a 409 name conflict
                         await clear_failed_container(exc, "STALE_MOUNT_RETRY_RM_FAILED")
                         continue
+
+                if run_spec.cached_model and run_spec.cached_model[0].source in str(exc):
+                    # the cache went after its files were read for this pod: it starts without them and downloads
+                    logger.warning(
+                        _m("CACHED_MODEL_MOUNT_RETRY", extra=get_extra_info({**default_extra, "error": str(exc)}))
+                    )
+                    await clear_failed_container(exc, "CACHED_MODEL_RETRY_RM_FAILED")
+                    run_spec.cached_model.clear()  # in place, so the create's reply, which reads its own spec, sees it
+                    if without_model is not None:
+                        whole_disk, flatten_reserved_bytes = without_model
+                        run_spec.storage_limit_gb = whole_disk.storage_limit_gb
+                        run_spec.driver_volumes = whole_disk.driver_volumes
+                        if image_flattened:
+                            # the flatten's own check kept only the smaller disk free
+                            await self._check_disk_beside_flattened_copy(
+                                ssh_client=ssh_client,
+                                container_name=container_name,
+                                reserved_bytes=flatten_reserved_bytes,
+                                default_extra=default_extra,
+                                log_tag=log_tag,
+                                beside_other_create=flatten_beside_other_create,
+                            )
+                    attempt += 1
+                    continue
 
                 if flatten_reserved_bytes is not None and not image_flattened and sysbox_many_layers_sentence(exc):
                     # the renter picked this node: start a one-layer copy of the image here (owner, 26 Oct)
@@ -5944,6 +5986,34 @@ class DockerService:
         )
         await self.stream_log("Single-layer copy ready; starting the pod", "success", log_tag)
         return flat_image
+
+    async def _check_disk_beside_flattened_copy(
+        self,
+        *,
+        ssh_client: asyncssh.SSHClientConnection,
+        container_name: str,
+        reserved_bytes: int,
+        default_extra: dict,
+        log_tag: str,
+        beside_other_create: Callable[[], bool] | None = None,
+    ) -> None:
+        """The flatten's disk check for a copy already on the node: raises ImageFlattenNoDisk unless the pod's
+        `reserved_bytes` and its neighbours' whole grants are free now (or when that cannot be read)."""
+        short_bytes, error = None, None
+        try:
+            layers = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
+            neighbours = _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name, full_caps=True)
+            async with asyncio.timeout(CACHE_SIZE_READ_TIMEOUT_SECONDS):
+                free = await self._get_fs_available_bytes(ssh_client, await self.get_docker_root_dir(ssh_client))
+            short_bytes = reserved_bytes + FLATTEN_DISK_MARGIN_BYTES + neighbours - free
+        except Exception as exc:
+            error = str(exc)
+        if short_bytes is not None and short_bytes <= 0 and not (beside_other_create and beside_other_create()):
+            return
+        extra = {**default_extra, "short_bytes": short_bytes, "error": error}
+        logger.warning(_m("SYSBOX_FLATTEN_NO_DISK", extra=get_extra_info(extra)))
+        await self.stream_log(FLATTEN_NO_DISK_RENTER_SENTENCE, "error", log_tag)
+        raise ImageFlattenNoDisk(short_bytes=short_bytes)
 
     async def _remove_failed_rental_container_for_retry(
         self,
@@ -6179,6 +6249,7 @@ class DockerService:
         image_command_fallback: tuple[str, ...] = (),
         docker_data_volume_driver: str | None = None,
         restart_policy: str | None = "unless-stopped",
+        cached_model: tuple[VolumeFileMount, ...] = (),
     ) -> ContainerRunSpec:
         # A sysbox pod's inner dockerd writes /var/lib/docker; without a mount there it lands in an
         # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. It
@@ -6264,6 +6335,7 @@ class DockerService:
                 if docker_data_volume_gb
                 else ()
             ),
+            cached_model=list(cached_model),
             restart_policy=restart_policy,
             runtime="sysbox-runc" if payload.is_sysbox else None,
             cap_add=self._capabilities_for(devices),
@@ -8976,6 +9048,147 @@ class DockerService:
             )
         )
         return expected_gb - held_gb
+
+    async def find_cached_model(
+        self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest, default_extra: dict
+    ) -> tuple[VolumeFileMount, ...]:
+        """The weights files of the model a customer rental starts, one mount each, when this node holds them; nothing,
+        and the pod downloads, otherwise. No folder is mounted: the volume is the idle job's whole ~/.cache. Only for a pod
+        that has the whole node: the mounts keep the volume there, and a neighbour's disk would have to fit beside it too.
+
+        Two helper containers without network look first, so what fails there never fails the rental. The first follows
+        the model's own snapshots to the files: a file lies in the model's blobs, in the store huggingface_hub 1.32 and
+        newer shares between models, or in the snapshot itself. The second makes the pod's own mounts in the pod's
+        runtime and reads them: a dockerd older than 26 ignores the file and would mount the whole volume."""
+        cached = payload.cached_model
+        if cached is None or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL or not payload.whole_host:
+            return ()
+
+        async def look(options: str, script: str) -> list[str]:
+            # `docker run` creates a volume that is missing: inspect it first
+            result = await asyncio.wait_for(
+                ssh_client.run(
+                    f"if /usr/bin/docker volume inspect {cached.volume} >/dev/null; then {REMOVE_CACHE_SWEEP_CONTAINER}; "
+                    f"timeout 60 /usr/bin/docker run --rm --name {CACHE_SWEEP_CONTAINER_NAME} --network none {options} "
+                    f"{ALPINE_HELPER_IMAGE} sh -c {shlex.quote(script)}; "
+                    f"code=$?; {REMOVE_CACHE_SWEEP_CONTAINER}; exit $code; fi"
+                ),
+                CACHE_SIZE_READ_TIMEOUT_SECONDS,
+            )
+            if result.exit_status != 0:
+                raise RuntimeError(f"the helper container ended with {result.exit_status}")
+            return (result.stdout or "").splitlines()
+
+        mount = f"--mount type=volume,src={cached.volume},readonly,dst="
+        files: dict[str, str] = {}
+        try:
+            if not _WEIGHTS_CACHE_VOLUME_RE.fullmatch(cached.volume) or not _HF_REPO_RE.fullmatch(cached.repo):
+                raise ValueError("unsafe volume or model name")
+            model = f"models--{cached.repo.replace('/', '--')}"
+            # "<what the snapshot's link names>|<the snapshot's file>|<the file it ends at>"
+            found = await look(
+                f"{mount}/v",
+                f"find /v -maxdepth 8 -path '*/{model}/snapshots/*/*.safetensors' | while read -r f; do "
+                '[ ! -f "$f" ] || echo "$(readlink "$f")|$f|$(readlink -f "$f")"; done',
+            )
+            for line in found:
+                if match := re.fullmatch(
+                    rf"(\.\./\.\./(?P<blob>blobs/[0-9a-f]{{64}}))?\|/v/([\w.-]+/)*{re.escape(model)}/"
+                    r"(?P<name>snapshots/[0-9a-f]{40}/[\w.-]+)\|/v/"
+                    rf"(?P<file>([\w.-]+/)*({re.escape(model)}/((?P=blob)|(?P=name))|blobs/[0-9a-f]{{2}}/[0-9a-f]{{64}}))",
+                    line,
+                    re.ASCII,
+                ):
+                    files[f"{CACHED_MODEL_TARGET}/{match['blob'] or match['name']}"] = match["file"]
+            seen = files and await look(
+                " ".join(
+                    ["--runtime sysbox-runc"] * bool(payload.is_sysbox)
+                    + [f"{mount}{target},volume-subpath={file}" for target, file in files.items()]
+                ),
+                f'find {CACHED_MODEL_TARGET} -type f | while read -r f; do [ -s "$f" ] && head -c1 "$f" >/dev/null && echo "$f"; done',
+            )
+            if files and set(seen) != set(files):
+                raise RuntimeError(f"the pod would see {len(seen)} files instead of {len(files)}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Could not mount the model's files; the pod downloads them",
+                    extra=get_extra_info({**default_extra, "error": str(exc)}),
+                )
+            )
+            return ()
+        logger.info(
+            _m(
+                "Mounting the model's files from this node" if files else "The model's files are not on this node",
+                extra=get_extra_info({**default_extra, "volume": cached.volume, "files": len(files)}),
+            )
+        )
+        return tuple(VolumeFileMount(cached.volume, target, file) for target, file in files.items())
+
+    async def _disk_limit_beside_cached_model(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        *,
+        container_name: str,
+        parked_id: str | None,
+        local_volume: str,
+        storage_limit_gb: int | None,
+        flatten_copy: int | None,
+        default_extra: dict,
+    ) -> int | None:
+        """The container disk of a pod that mounts a model's files, None when the pod must do without them. No sweep can
+        remove a cache whose files a pod mounts, while the listing counts it as free: so all the pod may write has to fit
+        on the disk that is free beside it, and the whole disk of any container still there. The container disk gives
+        way, by half at most: the pod downloads no model into it."""
+        if not storage_limit_gb:
+            return None  # no quota on this node: what the pod writes has no bound
+        try:
+            docker_root_dir = await asyncio.wait_for(
+                self.get_docker_root_dir(ssh_client), CACHE_SIZE_READ_TIMEOUT_SECONDS
+            )
+            volume = await ssh_client.run(
+                f"/usr/bin/docker volume inspect {shlex.quote(local_volume)} "
+                "--format '{{index .Status \"size-max\"}} {{index .Status \"size-allocated\"}}'",
+                check=True,
+                timeout=CACHE_SIZE_READ_TIMEOUT_SECONDS,
+            )
+            volume_size, volume_held = map(int, str(volume.stdout).split())
+            listing = await ssh_client.run(_writable_layers_command(), check=True, timeout=120)
+            # the container an edit parked never runs beside the new one, and what its layer holds stays taken: Docker
+            # tells only the apparent size, which a sparse file makes larger than its disk
+            others = [line for line in str(listing.stdout or "").splitlines() if line.split(" ")[1:2] != [parked_id]]
+            neighbours = _neighbours_unwritten_bytes("\n".join(others), container_name, full_caps=True)
+            free = await asyncio.wait_for(
+                self._get_fs_available_bytes(ssh_client, docker_root_dir), CACHE_SIZE_READ_TIMEOUT_SECONDS
+            )
+            room = (
+                free
+                - max(volume_size - volume_held, 0)
+                - (flatten_copy or 0)
+                - neighbours
+                - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "Could not read the disk beside the model's files; the pod downloads them",
+                    extra=get_extra_info({**default_extra, "error": str(exc)}),
+                )
+            )
+            return None
+        limit_gb = min(storage_limit_gb, room // _FRESH_SIZING_GB_BYTES)
+        fits = limit_gb * 2 >= storage_limit_gb
+        logger.info(
+            _m(
+                "The pod's disk fits beside the model's files" if fits else "The model's files leave too little disk",
+                extra=get_extra_info({**default_extra, "storage_limit_gb": storage_limit_gb, "beside_model_gb": limit_gb}),
+            )
+        )
+        return limit_gb if fits else None
 
     async def _remove_oversized_job_cache(
         self,
@@ -14220,6 +14433,7 @@ class DockerService:
                 # restart-edit path); the fresh-sizing path overrides them below.
                 effective_volume_limit_gb = payload.volume_limit_gb
                 effective_storage_limit_gb = payload.storage_limit_gb
+                flatten_copy: int | None = None
                 local_volume_driver = None
 
                 # Decided before the volume exists so a refusal below leaves nothing behind.
@@ -14359,7 +14573,6 @@ class DockerService:
                                 log_extra=default_extra,
                             )
 
-                    flatten_copy: int | None = None
                     preallocates_beside_uncapped_container = payload.storage_limit_gb is None and bool(payload.volume_limit_gb)
                     if (
                         (measures_host or preallocates_beside_uncapped_container)
@@ -14649,9 +14862,34 @@ class DockerService:
                                     ),
                                 )
                             )
+                # looked up last: a cache removed during the image pull or for this pod's volume is not mounted
+                cached_model = await self.find_cached_model(ssh_client, payload, default_extra)
+                limit_without_model_gb: int | None = None
+                if cached_model:
+                    ordered_gb = effective_storage_limit_gb
+                    if edit_swap.keeps_layer:
+                        # a kept layer keeps its limit, and a Sysbox pod gets its inner Docker's half of the order again
+                        inner_docker_gb = (effective_storage_limit_gb or 0) / 2 if payload.is_sysbox else 0
+                        ordered_gb = edit_swap.disk_limit_gb and math.ceil(edit_swap.disk_limit_gb + inner_docker_gb)
+                    # a create beside this one has not taken its disk yet
+                    limit_gb = None if customer_creates.others_running(payload) else await self._disk_limit_beside_cached_model(
+                        ssh_client,
+                        container_name=container_name,
+                        parked_id=edit_swap.parked_id,
+                        local_volume=local_volume,
+                        storage_limit_gb=ordered_gb,
+                        flatten_copy=flatten_copy,
+                        default_extra=default_extra,
+                    )
+                    # only a new rental's disk gives way: an edited or restarted pod would keep the smaller limit
+                    if limit_gb is None or (payload.local_volume and limit_gb < ordered_gb):
+                        cached_model = ()
+                    elif limit_gb < ordered_gb:
+                        limit_without_model_gb, effective_storage_limit_gb = ordered_gb, limit_gb
                 # host_pid_max was read and validated fail-closed before any host side-effect above
                 # (review finding on PR #1531); here it only sizes the container's pids.max.
-                run_spec = self._build_rental_container_run_spec(
+                build_run_spec = partial(
+                    self._build_rental_container_run_spec,
                     payload=payload,
                     container_name=container_name,
                     custom_options=custom_options,
@@ -14661,7 +14899,6 @@ class DockerService:
                     encrypted_local_volume=use_encrypted_volume,
                     external_volume_name=external_volume_name,
                     gpu_devices=gpu_config,
-                    effective_storage_limit_gb=effective_storage_limit_gb,
                     cpu_count=cpu_count,
                     host_pid_max=host_pid_max,
                     host_ram_kib=host_ram_kib,
@@ -14672,6 +14909,9 @@ class DockerService:
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
+                )
+                run_spec = build_run_spec(
+                    effective_storage_limit_gb=effective_storage_limit_gb, cached_model=cached_model
                 )
                 if edit_swap.keeps_layer:
                     run_spec.create_token = edit_swap.create_token
@@ -14792,7 +15032,15 @@ class DockerService:
                                 ssh_client, payload, default_extra, settle_early_probes
                             ),
                             flatten_beside_other_create=lambda: customer_creates.others_running(payload),
+                            without_model=limit_without_model_gb and (
+                                build_run_spec(effective_storage_limit_gb=limit_without_model_gb),
+                                _flatten_reserved_bytes(
+                                    limit_without_model_gb, effective_volume_limit_gb, payload.disk_share
+                                ),
+                            ),
                         )
+                    if limit_without_model_gb and not run_spec.cached_model:
+                        effective_storage_limit_gb = limit_without_model_gb  # the files went before the start
                     edit_swap.replacement_id = container_id
                     # the run waited for dockerd's outcome, which a delete may have overtaken: the handler
                     # below removes the container and its volume
@@ -15427,6 +15675,7 @@ class DockerService:
                     container_id=container_id,
                     image_layers=image_facts.layers,
                     image_size_bytes=image_facts.size_bytes,
+                    cached_model_mounted=bool(run_spec.cached_model),
                 )
                 if edit_swap.keeps_layer:
                     current_step = "commit_kept_layer"
